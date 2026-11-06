@@ -197,6 +197,11 @@ pub enum MaybeRow<R> {
 }
 ```
 
+Since [F132](../features/whole-partitions-in-answers.md) `MaybeRow` is `shoal-proto`'s
+(`shared/partitions.rs`), re-exported by the engine, and both kinds of partition archive *as*
+`shoal-proto`'s layouts, so a client that links no engine reads a partition's rows, a tombstone's place
+included, exactly as an archive holds them.
+
 `.../tables/partitions.rs:57-63`
 
 A delete in a sorted table does not remove the entry — it replaces it with a tombstone:

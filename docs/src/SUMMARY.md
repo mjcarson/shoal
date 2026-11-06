@@ -196,6 +196,7 @@
   - [F129. The drivers on the rebuilt walk](features/drivers-on-the-rebuilt-walk.md)
   - [F130. A loop's steps counted by kind, their own cpu beside](features/loop-steps-by-kind.md)
   - [F131. Times a row can hold](features/time-types.md)
+  - [F132. Whole partitions in answers](features/whole-partitions-in-answers.md)
 
 # Direction
 

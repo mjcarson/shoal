@@ -53,7 +53,7 @@ use crate::server::database::ShoalDatabase;
 use crate::server::errors::ShoalError;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
 use crate::server::shard::ShardContact;
-use crate::server::tables::walk::{PageDraws, WalkBounds, WalkRows, WalkedPartition};
+use crate::server::tables::walk::{PageDraws, PartitionBody, WalkBounds, WalkRows, WalkedPartition};
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, TableId};
 use crate::shared::placement::{tablet_range, TABLET_COUNT};
@@ -293,6 +293,22 @@ pub struct WalkPage {
 }
 
 impl WalkPage {
+    /// The page's partitions as an answer's body in partitions, the page's draw going with them
+    ///
+    /// Takes the partitions and the draw out of the page, leaving its figures - its cursor, its
+    /// boundary and its counts - for the answer's head
+    /// ([F132](../../../../docs/src/features/whole-partitions-in-answers.md)).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the partitions cannot be written as a body a client's reader would read.
+    pub fn partition_body(&mut self) -> Result<PartitionBody, ServerError> {
+        // the buffers and the draw that holds them, together
+        let partitions = std::mem::take(&mut self.partitions);
+        let drawn = std::mem::take(&mut self.drawn);
+        PartitionBody::of(partitions, drawn)
+    }
+
     /// Every partition of a page of a bucket's `StripeMeta` table, as its key and stripe row
     ///
     /// # Errors

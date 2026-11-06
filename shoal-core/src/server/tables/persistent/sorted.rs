@@ -264,6 +264,8 @@ struct FoldedPieces<R: ShoalSortedTable> {
     rows: u32,
     /// The pieces made, in sort order
     pieces: Vec<AlignedVec>,
+    /// The live rows of each piece made, beside it (F132)
+    piece_rows: Vec<u32>,
 }
 
 impl<R: ShoalSortedTable> FoldedPieces<R>
@@ -285,6 +287,7 @@ where
             counted: 0,
             rows: 0,
             pieces: Vec::new(),
+            piece_rows: Vec::new(),
         }
     }
 
@@ -317,23 +320,32 @@ where
         self.piece.check_disk = false;
         self.counted = 0;
         piece.strip_tombstones();
+        // its live rows, which a scan's answer names in the piece's chunk (F132)
+        let live = u32::try_from(piece.rows.len()).map_err(|_| {
+            ServerError::GlommioGeneric(format!(
+                "a piece of walked partition {:016x} holds more rows than a chunk can name",
+                self.key
+            ))
+        })?;
         let bytes = RkyvSupport::serialize(&piece)?;
         let made = bytes.len();
         self.pieces.push(bytes);
+        self.piece_rows.push(live);
         Ok(made)
     }
 
-    /// The partition's live rows and every piece, the last made, or none if no row lived
+    /// The partition's live rows, every piece, the last made, and each piece's live rows, or none
+    /// if no row lived
     ///
     /// # Errors
     ///
     /// Fails if the last piece cannot be serialized.
-    fn finish(mut self) -> Result<Option<(u32, Vec<AlignedVec>)>, ServerError> {
+    fn finish(mut self) -> Result<Option<(u32, Vec<AlignedVec>, Vec<u32>)>, ServerError> {
         // a piece left part filled is made too
         if !self.piece.rows.is_empty() {
             self.make()?;
         }
-        Ok((self.rows > 0).then_some((self.rows, self.pieces)))
+        Ok((self.rows > 0).then_some((self.rows, self.pieces, self.piece_rows)))
     }
 }
 

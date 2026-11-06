@@ -34,5 +34,12 @@ pub fn add(
                 #(#update_assignments)*
             }
         }
+
+        /// What a partition of this table archives as, which a scan in partitions hands out (F132)
+        #[automatically_derived]
+        impl ::shoal::shared::partitions::PartitionedRow for #name {
+            /// The unsorted layout of one row
+            type Partition = ::shoal::shared::partitions::ArchivedUnsortedPartitionLayout<#name>;
+        }
     });
 }

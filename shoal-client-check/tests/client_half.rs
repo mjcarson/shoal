@@ -329,3 +329,77 @@ fn shql_names_a_composite_sort_key_of_a_time() {
             .expect("a time reads from its string");
     assert_eq!(keys, vec![(starts, 1), (starts, 2)]);
 }
+
+/// A client reads its tables' partitions as a scan's answer carries them, with no engine linked
+///
+/// The table derives link each row to the layout its partitions archive as, and the reader is
+/// `shoal-proto`'s alone ([F132](../../docs/src/features/whole-partitions-in-answers.md)): a
+/// sorted and an unsorted table's partitions, built from the layouts as the engine archives its
+/// own, read into their rows.
+#[test]
+fn a_client_reads_its_tables_partitions_without_an_engine() {
+    use shoal::rkyv::util::AlignedVec;
+    use shoal::shared::partitions::{
+        MaybeRow, SortedPartitionLayout, UnsortedPartitionLayout, PARTITION_LAYOUT,
+    };
+    use shoal::shared::protocol::scan::{padding_of, ChunkHead, PageExpect, PartitionPage};
+    use shoal_client_check::MovieByKeyword;
+    use std::collections::BTreeMap;
+    /// A body of one whole partition, and what its answer says of it
+    fn body_of(root: &AlignedVec, rows: u32, key: u64) -> (AlignedVec, PageExpect) {
+        let mut body = AlignedVec::new();
+        body.extend_from_slice(&ChunkHead::partition(root.len() as u32, rows, key).encode());
+        body.extend_from_slice(root);
+        body.extend_from_slice(&[0u8; 16][..padding_of(root.len())]);
+        let expect = PageExpect {
+            layout: PARTITION_LAYOUT,
+            body_len: body.len() as u64,
+            chunks: 1,
+            partitions: 1,
+            rows,
+            reached: Some(key),
+            max_body: body.len() as u64,
+        };
+        (body, expect)
+    }
+    // an unsorted table's partition
+    let movie = Movie {
+        id: 1,
+        title: "Heat".into(),
+        watched: true,
+        data: "1995".into(),
+    };
+    let root = shoal::rkyv::to_bytes::<shoal::rkyv::rancor::Error>(&UnsortedPartitionLayout {
+        key: 11,
+        row: MaybeRow::Row(movie.clone()),
+        size: 0,
+    })
+    .unwrap();
+    let (body, expect) = body_of(&root, 1, 11);
+    let page = PartitionPage::<Movie>::read(body, &expect).expect("a client reads an unsorted partition");
+    assert_eq!(page.into_rows().unwrap(), vec![movie]);
+    // and a sorted one, its rows in sort order
+    let rows: Vec<MovieByKeyword> = ["Alien", "Brazil"]
+        .iter()
+        .map(|title| MovieByKeyword {
+            keyword: "dystopia".into(),
+            title: (*title).into(),
+            movie_id: title.len() as u64,
+        })
+        .collect();
+    let tree: BTreeMap<String, MaybeRow<MovieByKeyword>> = rows
+        .iter()
+        .map(|row| (row.title.clone(), MaybeRow::Row(row.clone())))
+        .collect();
+    let root = shoal::rkyv::to_bytes::<shoal::rkyv::rancor::Error>(&SortedPartitionLayout {
+        key: 12,
+        rows: tree,
+        size: 0,
+        check_disk: false,
+        tombstones: 0,
+    })
+    .unwrap();
+    let (body, expect) = body_of(&root, 2, 12);
+    let page = PartitionPage::<MovieByKeyword>::read(body, &expect).expect("a client reads a sorted partition");
+    assert_eq!(page.into_rows().unwrap(), rows);
+}

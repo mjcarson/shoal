@@ -419,7 +419,9 @@ The seam where lazy deserialization lives. Its buffer is a defaulted type parame
 makes the `Accessible` arm reachable from a test — see *ValidatedArchive*.
 
 **MaybeRow** — Either a `Row` or a `Tombstone`. Sorted partitions store these rather than rows
-directly.
+directly. `shoal-proto`'s since [F132](../features/whole-partitions-in-answers.md)
+(`shared/partitions.rs`), which the engine re-exports, so a client reads a partition's rows as the engine
+wrote them.
 
 **ValidatedArchive** — What `MaybeLoaded::Accessible` holds: a partition's archived bytes plus the
 fact that they were validated when the read that produced them landed. Its only constructor
@@ -449,6 +451,13 @@ row.
 
 **Partition key** — A `u64` produced by `gxhash`ing the `#[shoal(partition)]` fields. Because
 it is a hash, **partition keys collide**, and nothing detects it.
+
+**Partition layout** (`PARTITION_LAYOUT`) — What a partition archives as: `shoal-proto`'s
+`UnsortedPartitionLayout` and `SortedPartitionLayout`, which the engine's partitions archive *as* through
+rkyv's `as`, one archived definition for the archive on disk and a client's reader alike. Named by a
+version moved by hand beside a golden test, never mixed into a fingerprint, and carried by a scan's
+answer in partitions, a body of **chunks**, each a 32 byte head and a partition or a piece of one padded to
+sixteen ([F132](../features/whole-partitions-in-answers.md)).
 
 **Projection** — A struct naming a subset of a table's fields, which a get can ask to be answered
 with instead of whole rows. Declared with `#[derive(ShoalProjection)]` and listed on the database

@@ -40,7 +40,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use crate::shared::identity::BucketId;
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::queries::ConditionRefusal;
-use crate::shared::protocol::fingerprint::{mix_str, mix_u64, SEED};
+use crate::shared::protocol::fingerprint::{mix_str, mix_type, mix_u64, SEED};
 use crate::shared::traits::{QuerySupport, ShoalUnsortedTable};
 
 /// The longest path an object can have, in bytes
@@ -839,21 +839,6 @@ pub struct PendingBytes {
     pub chain: Vec<Label>,
     /// The data units and their new values, bounded by [`SMALL_WRITE_THRESHOLD`] in all
     pub units: Vec<PendingUnit>,
-}
-
-/// Fold one type's archived size and alignment into a layout hash
-///
-/// # Arguments
-///
-/// * `hash` - The hash to mix into
-/// * `name` - The type's name
-/// * `size` - The size of its archived form
-/// * `align` - The alignment of its archived form
-const fn mix_type(hash: u64, name: &str, size: usize, align: usize) -> u64 {
-    // what the type is called, then what it archives to
-    let hash = mix_str(hash, name);
-    let hash = mix_u64(hash, size as u64);
-    mix_u64(hash, align as u64)
 }
 
 /// The generated rows' layout, folded into the fingerprint of every schema that declares a bucket

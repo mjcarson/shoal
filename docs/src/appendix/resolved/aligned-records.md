@@ -39,7 +39,9 @@ multiple of sixteen long and never moves the next one off a boundary. The rows t
 ones whose `u128` sits **behind a pointer**: in a `Vec`, a `Box` or a nested struct. Their root
 is eight, so their length can end eight past a boundary, and the field inside still needs
 sixteen. `ObjectMeta.entries: Vec<ObjectEntry>` is that shape. So is any sorted partition of a row
-holding a `u128` at all, since a sorted partition keeps its rows in a `Vec`.
+holding a `u128` at all, since a sorted partition keeps its rows ~~in a `Vec`~~ behind a pointer, in
+the nodes of a `BTreeMap` (the `Vec` was stale, found by [F132](../../features/whole-partitions-in-answers.md)'s
+sweep).
 
 The intent log gives every staged buffer a block boundary of its own, so records sent one at a
 time never shared one: each started at a boundary. That is why the defect hid. Eight puts at once
@@ -67,7 +69,8 @@ test result: FAILED. 0 passed; 2 failed
 
 The first draft of that test gave each row an inline `u128`, and the intent half passed: a
 root of sixteen pads every record to a multiple of sixteen. The archive half failed anyway, on
-the sorted table, whose partitions hold their rows in a `Vec`:
+the sorted table, whose partitions hold their rows ~~in a `Vec`~~ behind a pointer, in a `BTreeMap`'s
+nodes:
 
 ```text
 test wide_rows_replay_from_an_intent_log ... ok

@@ -76,7 +76,9 @@ unless set, one partition always. Three steps make it:
    it, and~~ since [F125](page-reads-in-runs.md) a scan's in runs ahead of its merge, several in
    flight, taken in key order, and since [F129](drivers-on-the-rebuilt-walk.md) a driver's too, a backup archive's page
    alone as its merge reaches it. Since [F127](folds-in-steps.md) a scan's page hands a partition it
-   folded out in pieces of at most 64 KiB (`WalkedPartition::more`, read whole by `walked_rows`). A
+   folded out in pieces of at most 64 KiB (`WalkedPartition::more`, read whole by `walked_rows`), and
+   since [F132](whole-partitions-in-answers.md) each piece's live rows beside it (`more_rows`), which a
+   chunk of a scan's answer in partitions names. A
    record whose archive was removed
    under the page has moved: it is looked up again in the map as it is now, and left out if the
    map no longer holds it.

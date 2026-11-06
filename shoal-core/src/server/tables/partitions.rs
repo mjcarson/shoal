@@ -18,6 +18,7 @@ use std::marker::PhantomData;
 use std::ops::{Bound, Deref};
 use std::time::Instant;
 
+use crate::shared::partitions::{ArchivedSortedPartitionLayout, ArchivedUnsortedPartitionLayout};
 use crate::shared::queries::{
     ConditionRefusal, SortRange, SortSelect, SortedExists, SortedGet, SortedUpdate, UnsortedGet,
     UnsortedUpdate, WriteCondition,
@@ -276,16 +277,27 @@ impl<P: PartitionSupport, B> MaybeLoaded<P, B> {
     }
 }
 
-/// A row that may exist or may be a tombstone of a deleted row
-#[derive(Debug, Archive, Serialize, Deserialize, DeepSizeOf)]
-pub enum MaybeRow<R> {
-    /// A row that still exists
-    Row(R),
-    /// The tombstone of a deleted row
-    Tombstone,
-}
+/// A row that may exist or may be a tombstone of a deleted row, which `shoal-proto` defines so a
+/// client reads a partition's rows as the engine wrote them
+/// ([F132](../../../../docs/src/features/whole-partitions-in-answers.md))
+pub use crate::shared::partitions::{ArchivedMaybeRow, MaybeRow};
 
+/// The archived form of an unsorted partition: `shoal-proto`'s layout, which it archives as
+pub type ArchivedUnsortedPartition<R> = ArchivedUnsortedPartitionLayout<R>;
+
+/// The archived form of a sorted partition: `shoal-proto`'s layout over the table's sort key
+pub type ArchivedSortedPartition<T> =
+    ArchivedSortedPartitionLayout<<T as ShoalSortedTable>::Sort, T>;
+
+/// A partition of an unsorted table: one row, or the tombstone of its deleted row
+///
+/// It archives as `shoal-proto`'s [`ArchivedUnsortedPartitionLayout`], the one archived
+/// definition a client reads a scan's partitions through
+/// ([F132](../../../../docs/src/features/whole-partitions-in-answers.md)). Never give it an
+/// `archived =`, a `derive(..)` or a `bytecheck(..)` of rkyv's, which `as` refuses: put them on the
+/// layout, and keep its fields this struct's, in this order.
 #[derive(Debug, Archive, Serialize, Deserialize, DeepSizeOf)]
+#[rkyv(as = ArchivedUnsortedPartitionLayout<R>)]
 pub struct UnsortedPartition<R: ShoalUnsortedTable> {
     /// This partitions key
     pub key: u64,
@@ -608,7 +620,14 @@ impl<R: ShoalUnsortedTable> PartitionSupport for UnsortedPartition<R> {
 /// Not `DeepSizeOf`, since its sort key need not be: it keeps its own size as its rows change,
 /// each key's heap counted by [`SortKey::heap_bytes`]
 /// ([Resolved #207](../../../../docs/src/appendix/resolved/sort-keys-of-any-type.md)).
+///
+/// It archives as `shoal-proto`'s [`ArchivedSortedPartitionLayout`] over its sort key, the one
+/// archived definition a client reads a scan's partitions through
+/// ([F132](../../../../docs/src/features/whole-partitions-in-answers.md)). Never give it an
+/// `archived =`, a `derive(..)` or a `bytecheck(..)` of rkyv's, which `as` refuses: put them on the
+/// layout, and keep its fields this struct's, in this order, `tombstones` skipped on both.
 #[derive(Debug, Archive, Serialize, Deserialize)]
+#[rkyv(as = ArchivedSortedPartitionLayout<T::Sort, T>)]
 pub struct SortedPartition<T: ShoalSortedTable> {
     /// This partitions key
     key: u64,
@@ -1357,34 +1376,6 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     pub fn is_empty(&self) -> bool {
         // check if our rows is empty
         self.rows.is_empty()
-    }
-}
-
-impl<T: ShoalSortedTable> ArchivedSortedPartition<T>
-where
-    <<T as ShoalSortedTable>::Sort as Archive>::Archived: Ord,
-{
-    /// Iterate over only the live rows in this archived partition, skipping tombstones
-    pub fn live_rows(
-        &self,
-    ) -> impl Iterator<
-        Item = (
-            &<<T as ShoalSortedTable>::Sort as Archive>::Archived,
-            &<T as Archive>::Archived,
-        ),
-    > {
-        self.rows.iter().filter_map(|(k, v)| match v {
-            ArchivedMaybeRow::Row(row) => Some((k, row)),
-            ArchivedMaybeRow::Tombstone => None,
-        })
-    }
-
-    /// Iterate over only the live row values in this archived partition, skipping tombstones
-    pub fn live_row_values(&self) -> impl Iterator<Item = &<T as Archive>::Archived> {
-        self.rows.values().filter_map(|v| match v {
-            ArchivedMaybeRow::Row(row) => Some(row),
-            ArchivedMaybeRow::Tombstone => None,
-        })
     }
 }
 
@@ -4157,5 +4148,127 @@ mod tests {
             })
             .expect("a loaded partition is updated without being read")
             .is_none());
+    }
+
+    /// The engine's partitions archive to bytes frozen before their layout moved to `shoal-proto`
+    ///
+    /// Every archive record on disk, every snapshot a node streams and every page a walk hands out
+    /// is a partition archived as these bytes, so the move of their layout to `shoal-proto`, where a
+    /// client reads it ([F132](../../../../docs/src/features/whole-partitions-in-answers.md)), must
+    /// leave them exactly as they were. The values were frozen on the tree before the move; one that
+    /// moves means a record written before it no longer reads.
+    #[test]
+    fn engine_partitions_archive_to_frozen_bytes() {
+        use crate::shared::protocol::fingerprint::{mix_bytes, SEED};
+        // a row of the fixture's three strings, its payload named
+        let row = |sort: &str, data: &str| TestRow {
+            partition_key: "partition".to_owned(),
+            sort_key: sort.to_owned(),
+            data: data.to_owned(),
+        };
+        // a resident sorted partition: rows, a tombstone among them, its count and its disk flag
+        let mut rows = std::collections::BTreeMap::new();
+        rows.insert("a".to_owned(), MaybeRow::Row(row("a", "first")));
+        rows.insert("b".to_owned(), MaybeRow::Tombstone);
+        rows.insert("c".to_owned(), MaybeRow::Row(row("c", "third")));
+        let sorted = SortedPartition {
+            key: 0x5eed_0000_0000_0001,
+            rows,
+            size: 4242,
+            check_disk: true,
+            tombstones: 1,
+        };
+        // a piece as a walk's fold makes one: live rows alone, nothing on disk, no size
+        let mut rows = std::collections::BTreeMap::new();
+        rows.insert("d".to_owned(), MaybeRow::Row(row("d", "fourth")));
+        rows.insert("e".to_owned(), MaybeRow::Row(row("e", "fifth")));
+        let piece = SortedPartition {
+            key: 0x5eed_0000_0000_0001,
+            rows,
+            size: 0,
+            check_disk: false,
+            tombstones: 0,
+        };
+        // an unsorted row and an unsorted tombstone
+        let unsorted = UnsortedPartition {
+            key: 7,
+            row: MaybeRow::Row(row("", "only")),
+            size: 99,
+        };
+        let tombstone = UnsortedPartition::<TestRow>::tombstone(9);
+        // archive each as a record holds it
+        let sorted = RkyvSupport::serialize(&sorted).expect("a sorted partition archives");
+        let piece = RkyvSupport::serialize(&piece).expect("a piece archives");
+        let unsorted = RkyvSupport::serialize(&unsorted).expect("an unsorted partition archives");
+        let tombstone = RkyvSupport::serialize(&tombstone).expect("a tombstone archives");
+        // the archived types, by what they take
+        type Sorted = <SortedPartition<TestRow> as Archive>::Archived;
+        type Unsorted = <UnsortedPartition<TestRow> as Archive>::Archived;
+        type Maybe = <MaybeRow<TestRow> as Archive>::Archived;
+        // frozen on the tree before the layout moved (2026-11-06, F132)
+        let frozen = [
+            ("sorted length", sorted.len() as u64, 232),
+            ("sorted bytes", mix_bytes(SEED, &sorted), 18_180_394_589_738_047_439),
+            ("piece length", piece.len() as u64, 232),
+            ("piece bytes", mix_bytes(SEED, &piece), 4_451_425_540_733_159_831),
+            ("unsorted length", unsorted.len() as u64, 56),
+            ("unsorted bytes", mix_bytes(SEED, &unsorted), 11_880_137_469_778_685_403),
+            ("tombstone length", tombstone.len() as u64, 40),
+            ("tombstone bytes", mix_bytes(SEED, &tombstone), 18_216_534_853_109_502_348),
+            ("sorted size", std::mem::size_of::<Sorted>() as u64, 24),
+            ("sorted align", std::mem::align_of::<Sorted>() as u64, 8),
+            ("unsorted size", std::mem::size_of::<Unsorted>() as u64, 40),
+            ("unsorted align", std::mem::align_of::<Unsorted>() as u64, 8),
+            ("row or tombstone size", std::mem::size_of::<Maybe>() as u64, 28),
+            ("row or tombstone align", std::mem::align_of::<Maybe>() as u64, 4),
+        ];
+        // every value that moved, so one run names all of them
+        let moved: Vec<String> = frozen
+            .iter()
+            .filter(|(_, now, then)| now != then)
+            .map(|(name, now, then)| format!("{name}: {now} (frozen at {then})"))
+            .collect();
+        assert!(moved.is_empty(), "the engine's partitions archive to other bytes: {moved:#?}");
+    }
+
+    /// The engine's partitions archive as `shoal-proto`'s layouts, and read through them as the
+    /// engine wrote them (F132)
+    ///
+    /// A client reads a scan's partitions through `shoal-proto`'s types alone. That they are the
+    /// engine's archived types is a fact of the compiler's here, and what one holds is read back
+    /// through the client's trait.
+    #[test]
+    fn the_engines_partitions_archive_as_the_client_reads_them() {
+        use crate::shared::partitions::{
+            ArchivedPartition, ArchivedSortedPartitionLayout, ArchivedUnsortedPartitionLayout,
+        };
+        /// Compiles only where `P` archives as `A`
+        fn archives_as<P: Archive<Archived = A>, A>() {}
+        archives_as::<SortedPartition<TestRow>, ArchivedSortedPartitionLayout<String, TestRow>>();
+        archives_as::<UnsortedPartition<TestRow>, ArchivedUnsortedPartitionLayout<TestRow>>();
+        // a sorted partition with a tombstone among its rows, archived by the engine
+        let mut partition = SortedPartition::<TestRow>::new(11);
+        partition.rows.insert("a".to_owned(), MaybeRow::Row(TestRow::new("a")));
+        partition.rows.insert("b".to_owned(), MaybeRow::Tombstone);
+        partition.rows.insert("c".to_owned(), MaybeRow::Row(TestRow::new("c")));
+        let bytes = RkyvSupport::serialize(&partition).expect("a sorted partition archives");
+        // read through the client's layout, validated as a client validates it
+        let archived = rkyv::access::<ArchivedSortedPartitionLayout<String, TestRow>, rkyv::rancor::Error>(
+            &bytes,
+        )
+        .expect("the engine's bytes validate as the client's layout");
+        let judged = archived.judge();
+        assert_eq!((judged.live, judged.tombstones, judged.ordered), (2, 1, true));
+        let sorts: Vec<&str> = archived.live_values().map(|row| row.sort_key.as_str()).collect();
+        assert_eq!(sorts, vec!["a", "c"]);
+        assert_eq!(archived.key(), 11);
+        // and an unsorted one
+        let bytes = RkyvSupport::serialize(&UnsortedPartition::new(12, TestRow::new("z")))
+            .expect("an unsorted partition archives");
+        let archived =
+            rkyv::access::<ArchivedUnsortedPartitionLayout<TestRow>, rkyv::rancor::Error>(&bytes)
+                .expect("the engine's bytes validate as the client's layout");
+        assert_eq!(archived.key(), 12);
+        assert_eq!(archived.live_values().count(), 1);
     }
 }

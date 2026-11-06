@@ -573,6 +573,7 @@ deserializes anyway, so it gains nothing from alignment today.
 | Header, both directions | Version, type, and length against the frame bound, in a pure decoder over a fixed-size array |
 | Client → Server | `Queries::access` runs `bytecheck` validation before use (`shared/queries.rs`) |
 | Server → Client | `ShoalResponse::new` runs `RkyvSupport::access`, also validated (`client.rs`) |
+| Server → Client, a scan's answer in partitions (M24's frames) | `PartitionPage::read` (`shared/protocol/scan.rs`): the layout first, every length before anything is allocated, each chunk's head, each root validated as exactly its own bytes with its depth bounded, its B-tree's stored count against its entries and its keys' order, and the page's counts, all before any row is handed out ([F132](../features/whole-partitions-in-answers.md)) |
 | Connection open | Protocol version and schema fingerprint, in the handshake |
 
 There is one deliberately unchecked path: `ShoalDatabase::unarchive_queries` uses
@@ -595,6 +596,11 @@ Two things make that sound, and both are invariants rather than conventions:
 `unarchive_queries` is an `unsafe fn` carrying that precondition in a `# Safety` block. It used to
 be a safe fn wrapping `access_unchecked`, which meant any caller could hand it any bytes — a hole
 that existed for as long as the function had no callers at all.
+
+The other unchecked read is a `PartitionPage`'s (`partitions`, `rows`): it reads a root with
+`access_unchecked` only at a span its own `read` validated with that type, in a body the page owns and
+never writes, and a page exists only once every span of it passed
+([F132](../features/whole-partitions-in-answers.md)).
 
 ## Design notes
 

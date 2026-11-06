@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::shared::auth::AuthError;
 use crate::shared::protocol::error::ErrorCode;
+use crate::shared::protocol::scan::PartitionBodyError;
 use crate::shared::protocol::ProtocolError;
 use crate::shared::queries::ConditionRefusal;
 use crate::shared::responses::ResponseActionNames;
@@ -101,6 +102,9 @@ pub enum Errors {
     ShqlParse(ShqlParseError),
     /// A shoalctl error
     Shoalctl(String),
+    /// A scan's answer in partitions was refused whole, none of its rows handed out
+    /// ([F132](../../../docs/src/features/whole-partitions-in-answers.md))
+    PartitionBody(PartitionBodyError),
 }
 
 /// Which end of one of the clients internal channels went away
@@ -369,6 +373,17 @@ impl From<ProtocolError> for Errors {
     /// * `error` - The error to convert
     fn from(error: ProtocolError) -> Self {
         Errors::Protocol(error)
+    }
+}
+
+impl From<PartitionBodyError> for Errors {
+    /// Convert this error to our error type
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - The error to convert
+    fn from(error: PartitionBodyError) -> Self {
+        Errors::PartitionBody(error)
     }
 }
 

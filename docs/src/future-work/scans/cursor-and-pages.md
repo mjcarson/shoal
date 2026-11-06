@@ -51,6 +51,12 @@ wire. It leans on [W2](ordering.md) for the order a cursor is a position in and 
   and a page that needs more than the whole scan budget is refused `ResponseTooLarge`
   (`shoal-core/src/server/shard/walk.rs:548-566`). Nothing draws for a page's answer while it waits to
   be written: its permits go back when the page is dropped (`walk.rs:287-289`).
+- **The body in partitions is built** since [F132](../../features/whole-partitions-in-answers.md)
+  (2026-11-06), below the frames: the engine's partitions archive as `shoal-proto`'s layouts
+  (`shoal-proto/src/shared/partitions.rs`), `PARTITION_LAYOUT` names them, a chunk's head is
+  `ChunkHead`, the shard writes a page's partitions as a body with `WalkPage::partition_body`, which holds
+  the page's draw until it is dropped, and the client reads one with `PartitionPage::read`
+  (`shoal-proto/src/shared/protocol/scan.rs`). Nothing carries a body yet: the frames are M24's.
 
 ## The design
 
@@ -188,7 +194,7 @@ where it lies, never copied first.
 
 | Bytes | Field | Holds |
 | --- | --- | --- |
-| 0..4 | Length | The root's bytes, its padding apart: at most 64 KiB unless the chunk holds one row |
+| 0..4 | Length | The root's bytes, its padding apart: ~~at most 64 KiB unless the chunk holds one row~~ in an answer in rows at most 64 KiB unless the chunk holds one row; in one in partitions bounded by its body alone, since the walk hands an archived partition out whole and cuts a piece at a step's 64 KiB in memory and a row past it ([F132](../../features/whole-partitions-in-answers.md#design-choices)) |
 | 4..8 | Rows | The rows in it |
 | 8 | Kind | 1 rows (`GetRows<P>`), 2 a whole partition, 3 a piece of a sorted partition; rows only in an answer in rows, the others only in one in partitions |
 | 9 | Flags | Bit 0 `THROUGH`: a partition's last row is in this chunk; bit 1 `MORE`: a piece with more of its partition after it. Every other bit zero |
@@ -247,8 +253,10 @@ from its archive (`Rearchive`), exactly as a get's are, so a scan adds no encode
 
 **Partitions, when an unfiltered, unprojected scan asks** (`.partitions()`, a body kind in
 `ScanPage`). The answer carries the walk's partitions as the walk hands them out: the table's archived
-partition each, aligned to 16, holding no tombstone, a sorted one in the pieces of at most 64 KiB and a
-row that its fold makes ([F127](../../features/folds-in-steps.md)). The walk has already validated
+partition each, aligned to 16, holding no tombstone, a sorted one in the pieces ~~of at most 64 KiB and a
+row~~ that its fold makes ([F127](../../features/folds-in-steps.md)), each ended at a step's 64 KiB in memory
+and a row past it, or whole when it needed no fold, an archived one as it lies, however large
+([F132](../../features/whole-partitions-in-answers.md#design-choices)). The walk has already validated
 each on the shard, so the shard pays nothing past its walk. The client validates each piece and hands
 the caller the same rows a scan in rows would, paying the decode instead: 259 to 298 ns a row for
 `Big` against 39 to 80 in rows, by X17. A request for partitions with a filter or a projection, of a
@@ -621,13 +629,13 @@ a page puts on the wire against the rows it hands out are counted in every run (
 | `a_resume_token_resumes_and_is_refused_for_another_table` | M24 | A token resumes where it stopped, and another fingerprint's is refused by name |
 | `a_scan_is_refused_without_the_capability` | M24 | A client that did not ask for bit 5, or a server without streams or cancel, never sends or answers a page |
 | `a_cancelled_page_stops_at_its_next_step` | M24 | `Cancel` of a page in flight is answered once and the page reads no further |
-| `an_unfiltered_scan_in_partitions_hands_out_the_rows_a_scan_in_rows_does` | M24 | Both bodies hand the caller the same rows, of sorted partitions in pieces, resident, overlaid and archived alike |
+| `an_unfiltered_scan_in_partitions_hands_out_the_rows_a_scan_in_rows_does` | M24 | Both bodies hand the caller the same rows, of sorted partitions in pieces, resident, overlaid and archived alike. Its partitions half is built since F132, against the rows written and the walk's own decoders (`walked_partitions_read_on_the_client_as_the_rows_written`); M24 adds the rows body beside it |
 | `partitions_are_refused_with_a_filter_a_projection_or_a_listing` | M24 | A request for partitions with a filter, a projection, of a listing or a generated table is refused by name and reads nothing |
-| `a_partition_layout_the_client_does_not_know_is_refused_by_name` | M24 | An answer naming another `PARTITION_LAYOUT` is refused whole, no row of it read |
-| `the_partition_layout_is_pinned_by_its_canonical_bytes` | M24 | A change to a partition's archived bytes fails until `PARTITION_LAYOUT` moves, and the engine's partitions read as the client's |
-| `a_chunk_that_does_not_validate_hands_out_no_row_of_its_page` | M24 | A corrupt chunk or a length past its bound ends the scan by name before anything is allocated or handed out |
+| `a_partition_layout_the_client_does_not_know_is_refused_by_name` | M24 | An answer naming another `PARTITION_LAYOUT` is refused whole, no row of it read. Built since F132, against the reader (`shoal-proto`'s `protocol::scan`) |
+| `the_partition_layout_is_pinned_by_its_canonical_bytes` | M24 | A change to a partition's archived bytes fails until `PARTITION_LAYOUT` moves, and the engine's partitions read as the client's. Built since F132 in `shoal-proto`, the engine's half `the_engines_partitions_archive_as_the_client_reads_them` and its bytes before the move `engine_partitions_archive_to_frozen_bytes` |
+| `a_chunk_that_does_not_validate_hands_out_no_row_of_its_page` | M24 | A corrupt chunk or a length past its bound ends the scan by name before anything is allocated or handed out. The reader's half is built since F132, every check broken alone, beside `every_byte_of_a_body_flipped_never_panics`; M24 adds ending the scan |
 | `a_page_cut_off_mid_answer_is_asked_again_and_hands_out_nothing_twice` | M24 | A connection cut between a page's chunks: the page is asked again and every row is handed out once |
-| `the_scan_frames_heads_are_pinned_by_their_bytes` | M24 | `ScanPage`'s 96 byte head, `ScanAnswer`'s 80, a chunk's 32 and a resume token's 80 before its bitmap, each field at its offset and each section where its counts put it, pinned as F80's operation head is |
+| `the_scan_frames_heads_are_pinned_by_their_bytes` | M24 | `ScanPage`'s 96 byte head, `ScanAnswer`'s 80, a chunk's 32 and a resume token's 80 before its bitmap, each field at its offset and each section where its counts put it, pinned as F80's operation head is. A chunk's 32 are pinned since F132 (`a_chunks_head_is_pinned_by_its_bytes`) |
 | `a_scan_frame_that_cannot_be_right_ends_its_connection` | M24 | A count past its cap, sections that do not fill the frame, a reserved byte or bit set, a bit past the tablets, a cursor outside its tablets or out of order, a position before a build reads them, a page id reused in flight: the connection ends and nothing is read |
 | `an_answer_that_cannot_be_right_ends_its_scan_by_name` | M24 | A body past its bound, `reached` outside its tablets or behind a cursor, a refusal of a tablet not asked, `through` out of order or past `reached`: nothing allocated past the bound, no row handed on, and the scan resumable from its token |
 | `a_page_covers_its_tablets_as_one_ascending_position` | M24 | A page's tablets below `reached` are finished and the rest keep their cursors, a page of a filter that matched nothing moves `reached`, and a cursor starts its tablet past its key |

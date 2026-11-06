@@ -28,7 +28,9 @@ row** (`FoldedPieces`), the page's steps yielding to the scan queue after each.
 **A walked partition may come out in pieces.** `WalkedPartition::more` holds the pieces after the
 first (`bytes`), each a partition of a stretch of its live rows in sort order; `pieces()` reads them
 in order and `walked_rows` decodes every one. Every unsorted partition, and every partition that needed
-no fold, is one piece.
+no fold, is one piece. Since [F132](whole-partitions-in-answers.md) the fold keeps each piece's live rows
+beside it (`more_rows`, the first piece's by `first_rows()`), counted as it made the piece, since a chunk of
+a scan's answer in partitions names its rows and a client holds the piece to them.
 
 **The copy is checked first.** A page whose copy began an install, is installing or was quarantined
 while it read is refused `Unavailable` whatever its reads found (`Shard::copy_changed`): a read that

@@ -124,6 +124,12 @@ pub struct UnsortedPartition<R: ShoalUnsortedTable> {
 The `MaybeRow` is what lets a deleted partition stay in memory as a tombstone shadowing its
 archive copy ([Partitions](partitions.md#tombstones)).
 
+Neither struct defines its own archived form. Since [F132](../features/whole-partitions-in-answers.md)
+each archives *as* a layout of `shoal-proto`'s (`ArchivedUnsortedPartitionLayout`,
+`ArchivedSortedPartitionLayout` over the sort key), through rkyv's `as`, so the engine's archives and a
+client reading a scan's answer in partitions share one definition; the engine keeps
+`ArchivedSortedPartition` and `ArchivedUnsortedPartition` as aliases of them.
+
 One row per partition. Inserting to an existing key replaces the row outright
 (`.../persistent/unsorted.rs:349`) — there is no merge, since there is nothing to merge with.
 

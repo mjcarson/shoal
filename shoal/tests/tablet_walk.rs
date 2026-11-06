@@ -331,6 +331,16 @@ fn walk_tablets(
                 assert!(ask.after.is_none_or(|after| partition.key > after));
                 assert_eq!(tablet_of(partition.key), usize::from(tablet));
                 assert!(partition.rows > 0, "a partition with no live row was handed out");
+                // each piece after the first names its rows beside it, every piece some (F132)
+                assert_eq!(partition.more_rows.len(), partition.more.len());
+                assert!(partition.more_rows.iter().all(|rows| *rows > 0), "a piece of no rows");
+                assert!(
+                    partition.first_rows().is_some_and(|first| first > 0),
+                    "{:016x}'s pieces count {:?} of its {} rows",
+                    partition.key,
+                    partition.more_rows,
+                    partition.rows
+                );
                 last = Some(partition.key);
                 walk.partitions.push(Walked {
                     key: partition.key,

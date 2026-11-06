@@ -40,9 +40,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::instrument;
 
+pub mod body;
 mod reads;
 
 pub use reads::{READS_IN_FLIGHT, RUN_GAP, RUN_SPAN};
+pub use body::PartitionBody;
 use reads::{PageReads, ReadState};
 
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
@@ -290,10 +292,13 @@ pub struct WalkPart {
 /// * `steps` - The page's steps, which the fold yields at between its pieces
 pub type WalkPieces = for<'a> fn(u64, Vec<WalkPart>, Option<PartitionBytes>, &'a mut Steps) -> WalkFolding<'a>;
 
-/// A fold of a planned partition's parts under way: its live rows and every piece once it is done,
-/// or none if no row lived (M23)
-pub type WalkFolding<'a> =
-    futures::future::LocalBoxFuture<'a, Result<Option<(u32, Vec<AlignedVec>)>, ServerError>>;
+/// A fold of a planned partition's parts under way: its live rows, every piece and each piece's
+/// live rows once it is done, or none if no row lived (M23; each piece's rows since
+/// [F132](../../../../docs/src/features/whole-partitions-in-answers.md))
+pub type WalkFolding<'a> = futures::future::LocalBoxFuture<
+    'a,
+    Result<Option<(u32, Vec<AlignedVec>, Vec<u32>)>, ServerError>,
+>;
 
 /// One partition a page handed out
 #[derive(Debug)]
@@ -309,6 +314,11 @@ pub struct WalkedPartition {
     /// stretch of its live rows in sort order, at most a step's bytes of them; empty for every other
     /// partition (M23, [F127](../../../../docs/src/features/folds-in-steps.md))
     pub more: Vec<AlignedVec>,
+    /// The live rows of each piece in `more`, in its order; empty when `more` is
+    ///
+    /// A scan's answer in partitions names each piece's rows in its chunk's head, which a client
+    /// holds the piece to ([F132](../../../../docs/src/features/whole-partitions-in-answers.md)).
+    pub more_rows: Vec<u32>,
 }
 
 impl WalkedPartition {
@@ -316,6 +326,21 @@ impl WalkedPartition {
     pub fn pieces(&self) -> impl Iterator<Item = &AlignedVec> {
         // the first piece, which a partition not in pieces is whole in
         std::iter::once(&self.bytes).chain(self.more.iter())
+    }
+
+    /// The live rows of its first piece, `bytes`: every row less the rest's
+    ///
+    /// None if the rest's counts do not fit what it holds, which a body is never written from.
+    pub fn first_rows(&self) -> Option<u32> {
+        // a count for each piece after the first, and no more rows than the whole holds
+        if self.more_rows.len() != self.more.len() {
+            return None;
+        }
+        let rest = self
+            .more_rows
+            .iter()
+            .try_fold(0u32, |sum, rows| sum.checked_add(*rows))?;
+        self.rows.checked_sub(rest)
     }
 }
 
@@ -578,8 +603,9 @@ enum Encoded {
     /// The partition as one capture took it, needing no fold, and the chain its archive is read
     /// from where the merge reads it
     Captured(Option<Captured>, Option<ChainEntry>),
-    /// The partition folded a step at a time: its live rows and its pieces, or none if no row lived
-    Made(Option<(u32, Vec<AlignedVec>)>),
+    /// The partition folded a step at a time: its live rows, its pieces and each piece's live
+    /// rows, or none if no row lived
+    Made(Option<(u32, Vec<AlignedVec>, Vec<u32>)>),
 }
 
 /// A planned page's way to its shard's loop: a send of one ask, false once the loop is gone
@@ -1233,20 +1259,24 @@ impl PendingWalk {
                     return Err(ServerError::GlommioGeneric("a planned partition's step planned it again".into()));
                 }
                 }
-                .map(|(rows, bytes)| (rows, vec![bytes])),
+                // a partition of one piece, whose rows are its whole's
+                .map(|(rows, bytes)| (rows, vec![bytes], Vec::new())),
             };
             // the work counted into a step, which a scan's page yields at (F117)
             steps.take(handled).await;
             // hand it out, every piece of it, and stop once the page's bounds are met
-            if let Some((rows, mut pieces)) = walked {
+            if let Some((rows, mut pieces, piece_rows)) = walked {
                 let size: u64 = pieces.iter().map(|piece| piece.len() as u64).sum();
                 page.bytes = page.bytes.saturating_add(size);
                 let bytes = if pieces.is_empty() { AlignedVec::new() } else { pieces.remove(0) };
+                // the rows of each piece after the first, beside them: none for a partition whole
+                let more_rows = piece_rows.get(1..).map_or_else(Vec::new, <[u32]>::to_vec);
                 page.partitions.push(WalkedPartition {
                     key,
                     rows,
                     bytes,
                     more: pieces,
+                    more_rows,
                 });
                 if let Some(pace) = pace.as_ref() {
                     pace.progressed();

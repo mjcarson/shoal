@@ -10,6 +10,7 @@ pub mod grants;
 pub mod identity;
 pub mod lineage;
 pub mod objects;
+pub mod partitions;
 pub mod placement;
 pub mod placement_state;
 pub mod pool_placement;

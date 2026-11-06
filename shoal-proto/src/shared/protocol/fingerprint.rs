@@ -88,6 +88,25 @@ pub const fn mix_u64(hash: u64, value: u64) -> u64 {
     mix_sep(mix_bytes(hash, &value.to_le_bytes()))
 }
 
+/// Fold one type's archived size and alignment into a layout hash
+///
+/// A layout version moved by hand, `OBJECT_ROWS_LAYOUT` or `PARTITION_LAYOUT`, folds every type
+/// its archived bytes nest through this, so a change of one's size or alignment moves the layout
+/// even where nobody moved the version.
+///
+/// # Arguments
+///
+/// * `hash` - The hash to mix into
+/// * `name` - The type's name
+/// * `size` - The size of its archived form
+/// * `align` - The alignment of its archived form
+pub const fn mix_type(hash: u64, name: &str, size: usize, align: usize) -> u64 {
+    // what the type is called, then what it archives to
+    let hash = mix_str(hash, name);
+    let hash = mix_u64(hash, size as u64);
+    mix_u64(hash, align as u64)
+}
+
 /// Mix one field of one table into a hash
 ///
 /// The archived size and alignment are mixed alongside the spelling of the type because the

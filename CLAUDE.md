@@ -1368,6 +1368,16 @@ cargo test -p shoaladm --lib every_unit_runs_its_allocator_at_a_longer_purge_del
 # and a capture's step allocating as often whatever its keys, runs and delta entries, held by the unit tests' counting
 # allocator (`server/alloc_count.rs`, `allocations_of`), which no program links
 cargo test -p shoal-core --lib -- a_capture_allocates_alike_whatever_its_keys a_scans_start_allocates_alike
+# a scan's answer in partitions (F132), below M24's frames: the engine's partitions archive as shoal-proto's layouts
+# (`#[rkyv(as)]`), their bytes on disk pinned from the tree before the move; PARTITION_LAYOUT's golden bytes; the chunk
+# head and the client's reader, every check broken alone and every byte of a body flipped (which found item 368); the
+# shard's writer, its page's draw held until dropped; the whole path from real walks of a node in process, resident,
+# archived and overlaid; and the reader in a build with no engine. The reader's cost a row is an ignored timing
+cargo test -p shoal-proto --lib -- partitions:: protocol::scan::
+cargo test -p shoal-core --lib -- engine_partitions_archive the_engines_partitions_archive tables::walk::body
+cargo test -p shoal --test partition_bodies
+cargo test -p shoal-client-check --test client_half a_client_reads_its_tables_partitions
+taskset -c 12 cargo test --release -p shoal --test partition_bodies -- --ignored --nocapture the_readers_cost_a_row
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -1840,7 +1850,13 @@ go through `shoal`.**
   the lead score's too), and since F86 `shared/stripes.rs` (a stripe row's next states, labels and
   their marks, tags and commit identities, holes and floors), held to X1's model by
   `tests/stripe_model_conformance.rs` through a dev-dependency on `shoal-model`, and
-  `shared/protocol/peer/chunk.rs` (the object lane's frames, a stage's bytes `bytes::Bytes` since F106). **Links no async runtime.** Do not add tokio,
+  `shared/protocol/peer/chunk.rs` (the object lane's frames, a stage's bytes `bytes::Bytes` since F106). Since
+  [F132](docs/src/features/whole-partitions-in-answers.md) `shared/partitions.rs` is what a table's partition archives
+  as, which the engine's `SortedPartition` and `UnsortedPartition` archive *as* through rkyv's `as`: **never give the
+  engine's partitions an `archived =`, `derive(..)` or `bytecheck(..)`, keep the layouts' fields theirs in their order,
+  and move `PARTITION_LAYOUT_VERSION` with any change to those bytes**, which is an archive format change too; and
+  `shared/protocol/scan.rs` is a scan answer's chunk head and the client's reader of a body in partitions, which hands
+  out no row until every chunk of its page validated. **Links no async runtime.** Do not add tokio,
   glommio or kanal here
 - **shoal-channel** - `KeptReceiver`, a kanal receiver whose receive in progress survives the
   future that waited on it ([Resolved #152](docs/src/appendix/resolved/kanal-receive-races.md)).

@@ -55,6 +55,7 @@ pub mod handshake;
 pub mod object;
 pub mod peer;
 pub mod read;
+pub mod scan;
 pub mod stats;
 pub mod stream;
 pub mod trace;

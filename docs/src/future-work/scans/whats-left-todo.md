@@ -55,12 +55,15 @@ twin, and the step clause met with its remainders apart, each after M23. Every b
 [Finishing M23](#finishing-m23) is green. M24 is next. Since 2026-11-06 Q35 is settled with the user
 ([its record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)): rows encoded on the shard by
 default, and partitions for an unfiltered, unprojected scan that asks, which the box *Whole partitions in
-answers* builds with M24. Item 365, found on the way, is filed under *Found on the way, any time*.
+answers* ~~builds with M24~~ built ahead of it the same day, and its box is green
+([F132](../../features/whole-partitions-in-answers.md)): the body of an answer in partitions, below M24's
+frames, which M24 carries. Item 365, found on the way, is filed under *Found on the way, any time*.
 Q36 is settled the same day by design ([its record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)):
 a page's progress one key, cursors that are keys with a sort-key position reserved, floors a group
 learned from the answers, and fixed heads for `ScanPage` and `ScanAnswer`. The user settled it before
 X19, which still comes before M24 and decides whether M24 splits a sorted partition across pages in the
-reserved position. Item 366, found on the way, is filed beside 365.
+reserved position. Item 366, found on the way, is filed beside 365, and F132's items 367 and 368 beside
+them.
 
 **How to read them.**
 
@@ -310,7 +313,7 @@ flowchart LR
     M25["M25 Scans across<br>a cluster"]
     M26["M26 Listing a<br>bucket's objects"]
     X19["X19 The edges"]
-    Whole["Whole partitions<br>in answers"]
+    Whole["✅ Whole partitions<br>in answers"]:::done
     O149["O149 Larger WAL segments:<br>what 40 MiB costs a node"]
     Rate["W12's rate read again<br>at O149's segments"]
     O147["O147 A shard's io_uring<br>workers off its cpu"]
@@ -369,6 +372,8 @@ flowchart LR
         I363["Item 363: a copy that lost<br>an archive is not repaired"]
         I365["Item 365: a projection still<br>needs its partition key"]
         I366["Item 366: three wire comments<br>wrong, a head unpinned"]
+        I367["Item 367: the partitions<br>micro bench does not compile"]
+        I368["Item 368: a B-tree's count<br>unchecked by bytecheck"]
         I364["✅ Item 364: a dropped client's<br>last connect logs an ERROR"]:::done
         I362["✅ Item 362: a bundle its access<br>check refuses ended its node"]:::done
         I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done
@@ -382,8 +387,16 @@ flowchart LR
     end
 ```
 
-Whole partitions in answers feeds M24, since it changes what an answer carries and lands with it; a
+Whole partitions in answers feeds M24, since it changes what an answer carries ~~and lands with it~~; a
 listing's fields kept apart feeds M26 for the same reason, decided by X19 before buckets hold much.
+**Whole partitions in answers is done** (2026-11-06, [F132](../../features/whole-partitions-in-answers.md)),
+its scope the user's: the body below the frames. The engine's partitions archive as `shoal-proto`'s
+layouts, `PARTITION_LAYOUT` names them, the shard writes a page's partitions behind Q36's chunk heads with
+nothing copied, and the client's reader refuses a whole page by name unless every chunk of it holds. What
+is left of it is M24's, which carries the body: `.partitions()`, the request's body kind and its refusals,
+and `UnknownLayout`. Two items were found on the way and wait beside the rest: 367, the partitions micro
+bench, which does not compile, and 368, an archived B-tree's count that rkyv's check never compares with its
+entries, which F132's reader guards and a row's own map field does not.
 
 **Found on the way, worked through** (2026-11-05 and 06). The user asked for every open box of *Found on
 the way, any time* to be done, as they stood on 2026-11-05: items 349, 352, 358, 360, 361, 362 (the access
@@ -622,7 +635,7 @@ flowchart TB
     end
     Q35["✅ Q35 What a scan's<br>answer carries"]:::done
     Q36["✅ Q36 The cursor<br>and the frames"]:::done
-    Whole["Whole partitions<br>in answers"]
+    Whole["✅ Whole partitions<br>in answers"]:::done
     X19["X19 The edges"]
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]
@@ -663,6 +676,8 @@ flowchart TB
         I363["Item 363: a copy that lost<br>an archive is not repaired"]
         I365["Item 365: a projection still<br>needs its partition key"]
         I366["Item 366: three wire comments<br>wrong, a head unpinned"]
+        I367["Item 367: the partitions<br>micro bench does not compile"]
+        I368["Item 368: a B-tree's count<br>unchecked by bytecheck"]
         I364["✅ Item 364: a dropped client's<br>last connect logs an ERROR"]:::done
         I362["✅ Item 362: a bundle its access<br>check refuses ended its node"]:::done
         I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done

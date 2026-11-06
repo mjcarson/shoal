@@ -226,7 +226,12 @@ pages.
   tablets another shard hosts refused `HostedElsewhere`.
 - An answer's two bodies: rows encoded on the shard by default, and partitions for an unfiltered,
   unprojected scan that asks, under `PARTITION_LAYOUT`; each page's rows handed on once its answer is
-  whole and validated ([W4](cursor-and-pages.md#the-body-rows-or-partitions-on-request), Q35).
+  whole and validated ([W4](cursor-and-pages.md#the-body-rows-or-partitions-on-request), Q35). The body
+  in partitions is built since [F132](../../features/whole-partitions-in-answers.md): M24 carries
+  `PartitionBody` in `ScanAnswer`'s data frames, names its layout and counts in the answer's head, hands a
+  client's body to `PartitionPage` with the bound of the page it asked, and adds `.partitions()`, the
+  request's body kind, its refusals of a filter, a projection, a listing and a generated table, and
+  `UnknownLayout`.
 - The client's driver against one node: streams by hosting shard, resume tokens, `split(n)`
   ([W6](distribution.md), [W10](api.md#the-client)).
 - `MovieScan` generated beside each get, with its filter, limit and projection.
@@ -351,10 +356,14 @@ after M23's exit, are optional and not planned.
 
 **With M24**, as it first defines what an answer carries, so no later wire version is needed:
 
-- **Whole partitions in answers** for an unfiltered scan, the client decoding them
+- ✅ **Whole partitions in answers** for an unfiltered scan, the client decoding them
   ([Q35](contract.md#questions-to-answer)); [X17](page-rebuilt.md#rows-encoded-on-the-shard-against-walked-partitions)
   moved it forward. Its shape is settled since 2026-11-06 ([Q35's record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)):
   an opt-in, `.partitions()`, refused with a filter or a projection, under a layout version of its own.
+  **Done the same day** ([F132](../../features/whole-partitions-in-answers.md)), below M24's frames as the
+  user chose: one archived definition in `shoal-proto` the engine's partitions archive as,
+  `PARTITION_LAYOUT`, the chunk head, the shard's writer and the client's reader. M24 carries it and adds
+  the request's half.
 
 **After M24**, once a client scans one node:
 

@@ -237,6 +237,7 @@ flowchart TB
         direction TB
         I348["Item 348: a failed device's<br>left slice waits the grace"]
         I354["✅ Item 354: a move row's<br>premise failed by chance"]:::done
+        I369["Item 369: a position missed<br>by a put after the moves"]
     end
 ```
 
@@ -317,7 +318,9 @@ diagrams is left to do.~~ Since 2026-10-31 one box is: [item 348](../appendix/kn
 found by the drivers' rounds of the scans part's [M23 exit](../future-work/scans/m23-exit.md), a defect
 no gate waits on. ✅ [Item 354](../appendix/resolved/move-row-premise-by-chance.md), filed and fixed on
 2026-11-01, was S10's move row asserting a spread of twelve objects that placement gives about one run
-in 4,096 otherwise; the row now puts until the spread holds.
+in 4,096 otherwise; the row now puts until the spread holds. [Item 369](../appendix/known-issues.md#369-an_empty_group_moves_off_a_failed_device_without_a_slot-found-a-position-missed-among-its-puts-after-the-moves-under-load),
+found by F132's workspace run on 2026-11-06, is item 250's row counting one position missed among its puts
+after the moves, under load: a slow holder or a defect, which its next failure's logs tell apart.
 
 ~~A clone call in the glommio fork (optional, if X6 picks a clone)~~ fed M14 until 2026-10-04,
 and is dropped: [X6](device-store-ssd.md#3-a-partial-write) rejected the clone, so nothing waits

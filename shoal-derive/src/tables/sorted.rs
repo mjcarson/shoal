@@ -52,7 +52,7 @@ pub fn add(
     } else {
         composite_sort_select(sort_fields)
     };
-    // generate the ShoalUnsortedTable implementation
+    // generate the ShoalSortedTable implementation, and the partition a table of it archives as
     stream.extend(quote! {
         #[automatically_derived]
         impl ::shoal::shared::traits::ShoalSortedTable for #name {
@@ -73,6 +73,14 @@ pub fn add(
             fn update(&mut self, update: &::shoal::shared::queries::SortedUpdate<Self>) {
                 #(#update_assignments)*
             }
+        }
+
+        /// What a partition of this table archives as, which a scan in partitions hands out (F132)
+        #[automatically_derived]
+        impl ::shoal::shared::partitions::PartitionedRow for #name {
+            /// The sorted layout over this row's sort key
+            type Partition =
+                ::shoal::shared::partitions::ArchivedSortedPartitionLayout<#sort_type, #name>;
         }
 
         #[automatically_derived]
