@@ -147,9 +147,11 @@ stream for each ([W6](distribution.md#ordered-scans-and-spread)). The shard seek
 the placement value's encoding followed by the lower bound, walks it in byte order while it is below
 the upper bound, and hands each partition out in that order, resident or archived, through the same
 reader as any scan ([W5](tablet-reader.md)). A covering index answers a projection of covered fields
-without reading a partition. The cursor is the last encoding handed out, carried in the open cursor's
-reserved suffix ([W4](cursor-and-pages.md#the-request-scanpage)); the floor is the group's, as for any
-scan.
+without reading a partition. The cursor is the last encoding handed out, carried in ~~the open cursor's
+reserved suffix~~ its tablet's cursor's reserved position, which
+[Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06) keeps for an ordered scan's encoding as for
+a split partition's sort key ([W4](cursor-and-pages.md#the-cursor-and-the-resume-token)); the floor is
+the group's, as for any scan.
 
 ### Spread
 

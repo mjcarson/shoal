@@ -84,9 +84,9 @@ log's and `token` a session's, so none of them names anything here.
 | Scan | A read of every partition of a set of a table's tablets, without naming keys, a page at a time |
 | Page | One request's answer: the rows of partitions from one or more tablets of one shard, up to bounds on rows, bytes and work |
 | Short page | A page that ended before its row bound, on bytes, on work or at a tablet's end, or that held nothing. **Never the end of a scan**: the end is a flag |
-| Cursor | Where a tablet's next page starts: the last key handed out, as a sort range's cursor is ([F1](../../features/sort-key-ranges.md)) and the walk's is ([F87](../../features/tablet-walk.md)) |
+| Cursor | Where a tablet's next page starts: the last key ~~handed out~~ covered, as a sort range's cursor is ([F1](../../features/sort-key-ranges.md)) and the walk's is ([F87](../../features/tablet-walk.md)), which may be a key a page read past without handing out; a key and nothing else, a sort-key position reserved beside it ([Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06)) |
 | Boundary, floor | F87's words. A page's boundary is its copy's applied index when the page began. A group's floor is the highest boundary a scan has seen in it, and no later page of the group is read below it |
-| Resume token | What a client keeps of a scan: each group's floor, the tablets not finished, and each stream's open cursor. Under a kibibyte |
+| Resume token | What a client keeps of a scan: each group's floor, the tablets not finished, and ~~each stream's open cursor~~ the cursor of each tablet left part way, beside its cluster, its table's fingerprint and a digest of its filter and projection, checked by a CRC and not signed. ~~Under a kibibyte~~ 600 bytes and 16 a floor and a cursor ([W4](cursor-and-pages.md#the-resume-token)) |
 | Scan stream | A client's sequence of pages to one hosting shard, one page in flight at a time |
 | Tablet range | A set of tablets a caller scans as one part of a scan split over workers |
 | Scan class | What scans may use on a shard, apart from everything else: a task queue, a memory budget, an admission count and a device ceiling of their own |

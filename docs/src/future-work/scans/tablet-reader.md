@@ -112,7 +112,7 @@ be admitted is refused by name before anything is read.
 
 ### 2. Plan, on the loop, serializing nothing
 
-For each tablet in order from the open cursor, the shard **selects** the page's resident keys past
+For each tablet in order, from its cursor where the request carries one, the shard **selects** the page's resident keys past
 the cursor, the smallest few that could fit its bounds, rather than sorting every resident key of
 the tablet, and notes each one's size and kind from what the partition already records. It takes the
 archive map's view of the range up to the page's estimated end, and notes the boundary and the
@@ -236,7 +236,10 @@ and the walk's partitions as it hands them out for an unfiltered, unprojected sc
 
 The copy is checked again, as the walk checks it: an install begun or a quarantine set while the page
 read refuses it `Unavailable`, and none of its rows is sent. Otherwise its chunks go to the
-connection's writer, which every shard can reach (`shoal-core/src/server/shard.rs:7056-7066`). ✅ Since
+connection's writer, which every shard can reach (`shoal-core/src/server/shard.rs:7056-7066`), and since
+[Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06) the page's draw from the scan budget goes
+with them until its last frame is written, so a client that reads slowly holds its own page's bytes and
+no more ([W4](cursor-and-pages.md#cancel)). ✅ Since
 [F127](../../features/folds-in-steps.md) (2026-10-31) the copy is checked before what the page's reads
 found, so a read that met an install's files is refused for the install, never quarantined against
 the new copy.

@@ -53,9 +53,13 @@ while let Some(summary) = rows.next().await {
 | `.tablets(set)` | One part, over a tablet range a caller names |
 | `.start()` | Begins: rows with `.next()`, or whole pages with `.next_page()` |
 
-A running scan's **`checkpoint()`** is its resume token ([W4](cursor-and-pages.md#the-cursor-and-the-resume-token)),
+A running scan's **`checkpoint()`** is its resume token ([W4](cursor-and-pages.md#the-resume-token)),
 bytes a caller can store; **`client.resume(token, scan)`** carries on from it, from any client, after
-anything but a schema change of its table. Dropping a scan cancels its pages in flight
+anything but a schema change of its table. Since [Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06)
+a token carries its cluster, its table's fingerprint, a digest of the scan's filter and projection and
+a check of its own bytes, and `resume` refuses by name, before any page is sent, a token of another
+cluster, table or scan, or one damaged where it was kept. A token is not signed: it holds nothing a
+page could not ask, and every page is checked as it is asked. Dropping a scan cancels its pages in flight
 ([F75](../../features/client-cancel.md)). A limit on a scan stops the driver once that many rows are
 handed out. Every refusal a driver cannot route around ends the scan with the refusal by name.
 

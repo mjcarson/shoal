@@ -618,6 +618,38 @@ compile and answer a get, and keep its failure. Then drop the panic and the asse
 needs a projection's partition key, checking every caller of `PartitionKeySupport` on a projection, or
 otherwise correct both pages to say the requirement stands and why.
 
+### 366. Three comments in the wire's code say what it does not, and one head is pinned by no test
+
+`shoal-client/src/client/objects.rs` (the module's *Checksums* paragraph, beside `judge`);
+`shoal-proto/src/shared/protocol.rs` (`PROTOCOL_VERSION`'s history, at version 2);
+`shoal-proto/src/shared/objects.rs` (the doc comment above `a_label_is_ahead_at_another_tag_or_a_later_sequence`);
+`shoal-proto/src/shared/protocol/object.rs` (`ANSWER_HEAD_LEN`)
+
+**Low, a defect of comments and of a test's reach: nothing runs differently, but a reader of these lines
+reasons from what is not so.** Four things, found together:
+
+- The client's object module says a read's CRC-64/NVME "is checked here as the bytes come in". `judge`
+  checks it once, over the whole range after it is assembled. That a range which does not match is an
+  error and never a value holds.
+- `PROTOCOL_VERSION`'s history says, at version 2, that the constant "is also mixed into every schema
+  fingerprint". Since [F48](../features/rolling-compatibility.md) `CLIENT_WIRE_VERSION` is what a
+  fingerprint folds in (`CLIENT_WIRE_VERSION`'s own comment says so), so the sentence is true of its
+  day and false of the code.
+- The golden test `generated_rows_archive_to_frozen_bytes` has no doc comment of its own. Its paragraph
+  ("The generated rows' nested types archive to the same bytes they always have") sits above
+  `a_label_is_ahead_at_another_tag_or_a_later_sequence`, whose comment reads as two.
+- `an_operation_that_cannot_be_right_is_malformed` pins `OP_HEAD_LEN` at 56, but no test pins
+  `ANSWER_HEAD_LEN` at 80: a field added to an object answer's head would pass every test and move
+  every offset a client reads.
+
+**Established by reading the source** (2026-11-06), while Q36 fixed the scan frames' bytes on F80's
+pattern. Nothing to reproduce: each is a comment or a missing assertion.
+
+**Fix direction:** correct the three comments to say what the code does, give the golden test its
+paragraph back, and pin the answer's head as the operation's is, its length and a byte at each
+field's offset. The scan frames' heads are pinned from the start
+(`the_scan_frames_heads_are_pinned_by_their_bytes`, [W4](../future-work/scans/cursor-and-pages.md#acceptance-tests)).
+
 ### 221. A strong exists takes no read barrier, and is never refused as stale or steered off an installing copy
 
 `shoal-core/src/server/shard/reads.rs`, `await_read_barrier`; `shoal-core/src/server/shard/migrate.rs`,

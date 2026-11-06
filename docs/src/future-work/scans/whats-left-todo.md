@@ -56,6 +56,11 @@ twin, and the step clause met with its remainders apart, each after M23. Every b
 ([its record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)): rows encoded on the shard by
 default, and partitions for an unfiltered, unprojected scan that asks, which the box *Whole partitions in
 answers* builds with M24. Item 365, found on the way, is filed under *Found on the way, any time*.
+Q36 is settled the same day by design ([its record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)):
+a page's progress one key, cursors that are keys with a sort-key position reserved, floors a group
+learned from the answers, and fixed heads for `ScanPage` and `ScanAnswer`. The user settled it before
+X19, which still comes before M24 and decides whether M24 splits a sorted partition across pages in the
+reserved position. Item 366, found on the way, is filed beside 365.
 
 **How to read them.**
 
@@ -363,6 +368,7 @@ flowchart LR
         I361["✅ Item 361: a missing archive<br>fails every archive pass"]:::done
         I363["Item 363: a copy that lost<br>an archive is not repaired"]
         I365["Item 365: a projection still<br>needs its partition key"]
+        I366["Item 366: three wire comments<br>wrong, a head unpinned"]
         I364["✅ Item 364: a dropped client's<br>last connect logs an ERROR"]:::done
         I362["✅ Item 362: a bundle its access<br>check refuses ended its node"]:::done
         I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done
@@ -615,7 +621,7 @@ flowchart TB
         O155["O155 Two scan reads a device<br>collapse a scan (optional)"]:::optional
     end
     Q35["✅ Q35 What a scan's<br>answer carries"]:::done
-    Q36["Q36 The cursor<br>and the frames"]
+    Q36["✅ Q36 The cursor<br>and the frames"]:::done
     Whole["Whole partitions<br>in answers"]
     X19["X19 The edges"]
     M24["M24 Scans on<br>one node"]
@@ -656,6 +662,7 @@ flowchart TB
         I361["✅ Item 361: a missing archive<br>fails every archive pass"]:::done
         I363["Item 363: a copy that lost<br>an archive is not repaired"]
         I365["Item 365: a projection still<br>needs its partition key"]
+        I366["Item 366: three wire comments<br>wrong, a head unpinned"]
         I364["✅ Item 364: a dropped client's<br>last connect logs an ERROR"]:::done
         I362["✅ Item 362: a bundle its access<br>check refuses ended its node"]:::done
         I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done

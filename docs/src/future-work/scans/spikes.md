@@ -39,7 +39,7 @@ filesystem.
 | ✅ X16 | The walk beside the foreground, [reported](walk-beside-the-foreground.md) | Q33, Q34, Q37 in part | The lab | ~~Days~~ Done 2026-10-29 |
 | ✅ X17 | A page rebuilt, [reported](page-rebuilt.md), both halves | Q33, Q35 | X16 | ~~A week~~ Done 2026-10-30 |
 | ✅ X18 | Table reads paced by idle time, [reported](table-reads-paced.md) | Q34, Q37 | X16 | ~~Days~~ Done 2026-10-30 |
-| X19 | The edges | Q36, and what M24 and M26 must bound | X17 | Days |
+| X19 | The edges | ~~Q36, and~~ What M24 and M26 must bound, and whether M24 splits a sorted partition across pages (Q36 settled without it on 2026-11-06, with the user) | X17 | Days |
 | ✅ X20 | ScyllaDB's scan path, at the source *(optional)*, [read and run](scylladb-scan-sources.md) | W3's readings | Nothing | ~~Days~~ Done 2026-10-29 |
 | X21 | Declared order, priced | Q40 | M25 | A week |
 | X22 | The ordered listing, two ways | Q41 | M27 | A week |
@@ -96,8 +96,8 @@ defaults changed neither, cost nothing on the query path, and scanned a resident
 
 | Field | |
 | --- | --- |
-| **Question** | What does a scan cost at its edges: a table of 4096 empty tablets; a table of one sorted partition larger than a page; a listing of a bucket of inline objects, bytes read a listed entry against an inline threshold from 1 KiB to 16 MiB; a filter that keeps nothing, its pages ended by work? Q36, and what M24 and M26 must bound |
-| **What would change the design** | If a listing of inline objects reads too much against the budget, keeping a listing's fields apart from an object's bytes moves from optional to required before M26. If one huge sorted partition's page breaks the budget, splitting a sorted partition across pages moves before M24 and fills the cursor's reserved suffix. If an empty table costs more than a page a shard, the per-tablet counters are not what W4 assumes |
+| **Question** | What does a scan cost at its edges: a table of 4096 empty tablets; a table of one sorted partition larger than a page; a listing of a bucket of inline objects, bytes read a listed entry against an inline threshold from 1 KiB to 16 MiB; a filter that keeps nothing, its pages ended by work? ~~Q36, and~~ What M24 and M26 must bound. Q36 was settled by design on 2026-11-06, with the user, leaving X19 the one thing it bears on: whether M24 fills the cursor's reserved sort-key position ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)) |
+| **What would change the design** | If a listing of inline objects reads too much against the budget, keeping a listing's fields apart from an object's bytes moves from optional to required before M26. If one huge sorted partition's page breaks the budget, splitting a sorted partition across pages moves before M24 and fills the cursor's reserved ~~suffix~~ position, with [P20](contract.md#the-contract) restated for a partition handed out in pieces; otherwise M24 keeps refusing one whose answer passes a page's whole draw of 4 MiB by name, which ends its scan. If an empty table costs more than a page a shard, the per-tablet counters are not what W4 assumes |
 | **Method** | A standalone node in process for the empty table, the huge partition and the filter; a side cluster for the listing |
 | **Where** | europa in process; titan for the listing |
 | **Records** | Pages and time for each edge; bytes read a listed entry by threshold |
@@ -171,7 +171,7 @@ timeout. Recorded on W13 as [evidence for Q33, Q34 and Q37](contract.md#x20-run-
 | Gate | Decided first |
 | --- | --- |
 | M23 | Q33, Q34, ~~and~~ Q37's default and Q62, by X16, X17, X18 and X37 |
-| M24 | ~~Q35 and~~ Q36, by ~~X17,~~ X19 and design; Q35 settled 2026-11-06 by X17 and design, with the user ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)) |
+| M24 | ~~Q35 and Q36, by X17, X19 and design~~ Q35 settled 2026-11-06 by X17 and design, with the user ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)), and Q36 the same day by design, with the user's leave to settle it before X19 ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)); X19's bounds, and whether a sorted partition is split across pages |
 | M25 | Q38 by design, and Q39 with the user |
 | M26 | What a listing reads, by X19 |
 | M27 | Q40, by X21 |

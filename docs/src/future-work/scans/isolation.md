@@ -209,9 +209,11 @@ cannot take every shard's class, is a later addition that changes no frame.
 
 - **A scan rides connections set apart** for long streams, one pool to each node, never the
   connection a get is waiting on ([F73](../../features/bodies-across-frames.md)).
-- **A scan's data frames are at most 256 KiB under kTLS**, so the kernel's encryption of one holds the
+- **A scan's data frames are at most 256 KiB ~~under kTLS~~**, so the kernel's encryption of one holds the
   core a quarter of a millisecond, not a millisecond, and the outbox interleaves a get's answer
-  between them.
+  between them. Since [Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06) the bound is one
+  constant, `SCAN_DATA_FRAME_BYTES`, under kTLS or not, so a page has one shape on the wire
+  ([W4](cursor-and-pages.md#a-chunk)).
 - **No page crosses between nodes.** A client asks each node for what it holds.
 - **A scan's connection is a connection of bytes**: it keeps the kernel's minimum retransmission
   timeout, as the object lanes do since [Resolved #304](../../appendix/resolved/lone-frame-loss-probe.md),
@@ -316,7 +318,7 @@ the Optane and a disk.
 | `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` | M23 | A page that cannot draw within 250 ms is refused `Shedding`, and nothing is allocated past the budget |
 | `a_scan_reads_only_in_idle_time_or_its_trickle` | M23 | With a foreground read always in flight, a scan reads at its trickle and no faster |
 | `client_scans_never_shed_a_drivers_page` | M23 | With the scan class full, a backfill's walk pages are still read |
-| `a_scan_frame_under_ktls_is_written_in_pieces` | M24 | No data frame of a scan is longer than its bound |
+| `a_scan_frame_under_ktls_is_written_in_pieces` | M24 | No data frame of a scan is longer than its bound, `SCAN_DATA_FRAME_BYTES`, under kTLS and without it |
 
 ## Related
 

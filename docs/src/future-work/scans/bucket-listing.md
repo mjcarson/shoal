@@ -82,7 +82,7 @@ sequenceDiagram
     S->>M: the rebuilt walk: rows in key order
     M-->>S: each row's entries
     Note over S: keep live entries, every entry of a row,<br>project path, size, ETag, modified, type
-    S-->>C: ScanAnswer: up to 1,000 entries, finished, boundaries
+    S-->>C: ScanAnswer: up to 1,000 entries, reached, groups
     Note over C: hand entries on, keep the resume token
 ```
 

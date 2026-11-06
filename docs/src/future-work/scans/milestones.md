@@ -35,7 +35,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | Before M22 | ✅ The contract agreed, 2026-10-29 | P20–P26 | — |
 | M22 | ✅ The harness and the facts: the bench's scan, the fixture's oracle, the baseline, delivered 2026-10-30 (F122) | — | The bench's scan kind and `scan` event |
 | M23 | ✅ The walk rebuilt for load, the drivers moved onto it, judged by the budget and, since W42, by a scan's own rate and cost, delivered 2026-11-04 (F123 to F130) | Q33, Q34, Q37's default, Q62 | The scan class, the budget, device pacing, an admission class; one operation a record read, merges written in key order |
-| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 (settled 2026-11-06), Q36 | — |
+| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), X19 | — |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | Q38, Q39 | — |
 | M26 | Listing a bucket's objects, unordered | What a listing reads (X19) | — |
 | M27 | Ordered scans by declared order | Q40 | — |
@@ -213,11 +213,17 @@ design.
 ### M24. Scans on one node
 
 **Closed before it.** Q35, what an answer carries, ✅ settled 2026-11-06 with the user
-([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)); Q36, the cursor and the frames.
+([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)); Q36, the cursor and the frames,
+✅ settled the same day by design ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06));
+and [X19](spikes.md#x19-the-edges), the edges, which decides the bounds M24 must hold and, with the
+user's leave, whether M24 fills the cursor's reserved position and splits a sorted partition across
+pages.
 
 **Delivers.**
 - `ScanPage` and `ScanAnswer`, `CLIENT_CAP_SCANS`, refusals by name, `Cancel` of a page
-  ([W4](cursor-and-pages.md)).
+  ([W4](cursor-and-pages.md)), with the bytes Q36 fixed: fixed heads of 96 and 80 bytes, a page's
+  progress one key, cursors that are keys, chunks of a 32 byte head in data frames of 256 KiB, and the
+  tablets another shard hosts refused `HostedElsewhere`.
 - An answer's two bodies: rows encoded on the shard by default, and partitions for an unfiltered,
   unprojected scan that asks, under `PARTITION_LAYOUT`; each page's rows handed on once its answer is
   whole and validated ([W4](cursor-and-pages.md#the-body-rows-or-partitions-on-request), Q35).
@@ -354,7 +360,9 @@ after M23's exit, are optional and not planned.
 
 - **The next cursor sent ahead of a page's rows**, so a stream's next request leaves sooner
   ([W4](cursor-and-pages.md#alternatives-rejected)), which needs no new frame and is priced on M24's
-  streams.
+  streams. Since Q36 an answer's head, with its `reached`, goes before its body's data frames, and every
+  chunk names the last key it finished (`Through`), so neither this nor rows handed on chunk by chunk
+  needs a frame of its own.
 - **A scan connection handed to the executor of its slot**, saving the hop of a page's bytes
   ([W6](distribution.md#streams)).
 - **Saved positions between pages** ([W5](tablet-reader.md#saved-positions-optional)), priced on a

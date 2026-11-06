@@ -46,8 +46,10 @@ The driver:
 1. takes the scan's tablets (all 4096, a caller's tablet range, or a placement value's under a
    declared order) and for each chooses a copy ([below](#choosing-copies));
 2. groups the tablets by the hosting shard of their chosen copy, a node and a slot, and opens up to
-   two **streams** a shard over disjoint halves of its tablets;
-3. runs every stream as a loop: send a page with its remaining tablets, its open cursor and the
+   two **streams** a shard over disjoint halves of its tablets. A client of a standalone node knows no
+   slot, so its first page asks every tablet, and the tablets another shard of the node hosts come back
+   `HostedElsewhere` until it has a stream for each shard ([W4](cursor-and-pages.md#what-one-page-is));
+3. runs every stream as a loop: send a page with its remaining tablets, the cursors of those it left part way and the
    floors of their groups; take the answer; hand its rows on; drop the finished tablets, keep the
    new cursor, raise each group's floor to the boundary it read at; send any refused tablet
    elsewhere;
@@ -68,7 +70,7 @@ sequenceDiagram
         B-->>D: rows, finished, refused tablet 9: StaleTopology
     and
         D->>C: ScanPage: its tablets, floors
-        C-->>D: rows, next cursor in tablet 18
+        C-->>D: rows, reached inside tablet 18
     end
     Note over D: tablet 9's set moved: the next pushed map names its new copies
     D->>C: ScanPage: tablet 9 from its cursor, at least its group's floor
@@ -136,8 +138,16 @@ groups, the shard refuses a copy behind one by name (`at_least`), and the driver
 to the boundary the page reports. A tablet re-read on another copy therefore never sees a state older
 than one the scan already handed out.
 
-**At `Quorum`, one barrier a group, on its first page.** The first page of a group asks the shard for
-a barrier; the shard takes it from the group's leader, waits for its own apply through it, and reads
+**The driver learns each tablet's group from the answers**, never from its route table: a group's
+identity is the hash of the members it started on and a move keeps it over others, so no client can
+work it out ([W4](cursor-and-pages.md#which-group-a-tablet-is-in), [Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06)).
+A page asks for the map while any of its tablets' groups is unknown, and the answer names each
+requested tablet's group. A tablet whose group the driver had not learned can still be read on a copy
+behind a floor it holds, by a stream that asked it before any answer named its group; the driver drops
+such a page whole, before any of its rows is handed on, and asks it again with the floor.
+
+**At `Quorum`, one barrier a group, on its first page.** The first page of a group ~~asks the shard for
+a barrier~~ names no floor for it, so the shard takes a barrier; the shard takes it from the group's leader, waits for its own apply through it, and reads
 at or above it; the boundary it reports becomes the group's floor, and every later page of the group
 reads at or above that floor without another barrier. So every write acknowledged in a group before
 the scan reached it is visible to every page of it: a barrier on every page would add rounds and no
@@ -149,7 +159,9 @@ them: a page of a token's group waits for its index.
 | A page or a tablet answered | The driver |
 | --- | --- |
 | `StaleTopology`: this node holds no copy of the tablet | Waits for the next pushed map, chooses again, and asks the tablet's new copy from its cursor and its group's floor |
-| `Unavailable`: the copy is starting, down, installing, or behind the floor | Asks another copy of the tablet from its cursor and floor; if none is left, waits and asks again |
+| `Unavailable`: the copy is starting, down, installing, or behind the floor | Asks another copy of the tablet from its cursor and floor; if none is left, waits and asks again, and ends the scan by name once every copy has refused the tablet past its patience, a minute unless the caller names one |
+| `HostedElsewhere`: another shard of the node hosts the tablet | Asks the node for it in a stream of its own, from its cursor and its group's floor: a stale map on a cluster, and how a standalone node's shards are found |
+| A page with a group's boundary below the floor the driver holds for it | Drops the page whole, none of its rows handed on, and asks it again with the floor |
 | `Quarantined` | Asks another copy |
 | `Shedding`: the shard's scan class is full, or its budget could not be drawn in time | ~~Backs off with jitter and asks the same shard again~~ Puts the tablet back with its cursor and floors and asks another the stream holds, backing off with jitter only once it is shed again with nothing answered between: the bench's driver does so since [O139](../../appendix/optimizations.md#o139-a-scan-driver-asks-a-shed-tablet-again-where-another-tablet-would-be-answered) (2026-10-30), where asking the same shard again took some thirty sheds a page in X16 |
 | The connection failed, or the answer was cut part way | Drops the part received, asks again with the same cursor and floors, on a new connection or another copy |
@@ -240,7 +252,7 @@ node by the fixture, which checks every partition is handed out once.
 | `a_scan_survives_a_copy_killed_under_a_page` | M25 | The page is asked again elsewhere and nothing is handed out twice or missed |
 | `a_scan_survives_a_move_of_its_tablets` | M25 | `StaleTopology`, then the new copy from the cursor and floor |
 | `a_scan_never_reads_below_its_groups_floor` | M25 | A copy restarted behind the floor is refused, and the scan carries on |
-| `a_quorum_scan_takes_one_barrier_a_group` | M25 | One barrier before a group's first page, none after |
+| `a_quorum_scan_takes_one_barrier_a_group` | M25 | One barrier before a group's first page, none after; since [Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06) a group read by a stream before the driver learned its tablets' group takes at most one more, and none once it is learned |
 | `a_scan_never_reads_a_learner` | M25 | A learner's copy is never asked |
 | `a_scan_resumes_from_its_token_after_the_client_restarts` | M25 | A fresh client with the token finishes the scan, nothing twice and nothing missed |
 
