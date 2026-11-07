@@ -14,6 +14,7 @@
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
+use shoal::server::faults;
 use shoal::server::shard::walk::{WalkAsk, WalkPage, WalkRefusal};
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::tablet_of;
@@ -94,6 +95,17 @@ fn groups_in_one_tablet(from: u64, count: usize) -> (u16, Vec<u64>) {
         .take(count)
         .collect();
     (u16::try_from(tablet).expect("a tablet is twelve bits"), groups)
+}
+
+/// Held by every test of this binary for its whole length: a hold of a table's page reads is a
+/// process-wide static, and every test walks a table of one name
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take this binary's turn, whichever test before it panicked, with no page read held
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    let turn = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    faults::hold_page_reads(TableId::of("Wide").0, false);
+    turn
 }
 
 /// A node's conf for these tests: every loop evicts what has been compacted, so a partition
@@ -266,6 +278,7 @@ struct Scanned {
 /// asked again until its patience ran out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partition_no_scan_budget_holds_is_refused_by_name() -> Result<(), TestError> {
+    let _turn = turn();
     let temp_dir = utils::test_dir();
     let conf = conf(&temp_dir);
     // a partition of about 1.5 MiB, past half the budget, and one of about 0.4 MiB, under it,
@@ -324,6 +337,7 @@ async fn a_partition_no_scan_budget_holds_is_refused_by_name() -> Result<(), Tes
 /// holding nothing yet, was shed on every ask.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wave_reads_no_further_ahead_than_its_budget_holds() -> Result<(), TestError> {
+    let _turn = turn();
     let temp_dir = utils::test_dir();
     let conf = conf(&temp_dir);
     // two partitions of about 0.9 MiB in one tablet, each under half the budget
@@ -350,6 +364,75 @@ async fn a_wave_reads_no_further_ahead_than_its_budget_holds() -> Result<(), Tes
     Ok(())
 }
 
+/// A scan's page that finds no room for its partition's whole need is shed before it reads anything,
+/// never holding its read while it waits for room for its copy, so two pages of partitions the budget
+/// holds one at a time never each hold a read and wait for the other
+/// ([item 374](../../docs/src/appendix/resolved/scan-draws-held-and-waited.md))
+///
+/// A page drew its wave's read first and its merge's copy after. With the first page's read held in
+/// flight, the second drew and read its own partition too, and the two then each waited for room for
+/// a copy the other's read held: on the lab, eight streams over 16 MiB rows listed one in two minutes,
+/// shed 73,210 times, reading 7.46 GB.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_holds_no_read_while_it_waits_for_its_copy() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // two partitions of about 1.42 MiB, each in a tablet of its own, under a budget of 4 MiB: one
+    // page's read and copy, 2.84 MiB, fit beside the other page's admission of 1 MiB, and two reads
+    // and a copy, 4.26 MiB, do not
+    let mut conf = conf(&temp_dir);
+    conf.resources.scan_memory = Some(4 << 20);
+    let (first_tablet, first) = groups_in_one_tablet(0, 1);
+    let (second_tablet, second) = (1..)
+        .map(|from| groups_in_one_tablet(from, 1))
+        .find(|(tablet, _)| *tablet != first_tablet)
+        .expect("another tablet");
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = (0..1_400).flat_map(|seq| [wide(first[0], seq), wide(second[0], seq)]).collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[first_tablet, second_tablet]);
+    // the first page's read held in flight, once its wave has drawn
+    let table = TableId::of("Wide");
+    faults::hold_page_reads(table.0, true);
+    let ask = |tablet: u16| pool.ask_walk(WalkAsk::tablet(table, tablet).as_scan()).expect("the node took the page");
+    let a = ask(first_tablet);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while faults::page_reads_waiting() < 1 {
+        assert!(Instant::now() < deadline, "the first page's read never reached its hold");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // the second page, asked while the first holds its read: it is shed waiting for room, and never
+    // reaches a read of its own
+    let b = ask(second_tablet);
+    let watched = Instant::now() + Duration::from_millis(600);
+    let mut most_held = faults::page_reads_waiting();
+    let mut b_answer = None;
+    while Instant::now() < watched {
+        most_held = most_held.max(faults::page_reads_waiting());
+        if b_answer.is_none() {
+            b_answer = b.try_recv().ok().flatten();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    faults::hold_page_reads(table.0, false);
+    assert_eq!(most_held, 1, "the second page read its partition while the first held its own");
+    let b_answer = b_answer.expect("the second page was answered while the first held its read");
+    assert_eq!(b_answer.map(|page| page.partitions.len()).map_err(|refusal| refusal.code), Err(ErrorCode::Shedding));
+    // the first is handed out once let go, and the second after it
+    let a = a.recv_timeout(Duration::from_secs(30)).expect("the first page was answered");
+    assert_eq!(a.map(|page| page.partitions.len()).map_err(|refusal| refusal.code), Ok(1));
+    let scanned = scan_tablet(&pool, second_tablet, Duration::from_secs(5)).expect("the second partition was refused");
+    assert_eq!(scanned.partitions, 1);
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
 /// A scan's page over a tablet of partitions whose every row was deleted, archived as their
 /// records and the tombstones over them, ends once it has read its bound of them, its cursor past
 /// the last it read, and draws no more than a page of live partitions would; the scan walks the
@@ -362,6 +445,7 @@ async fn a_wave_reads_no_further_ahead_than_its_budget_holds() -> Result<(), Tes
 /// again from the same cursor, which was shed the same way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_over_dead_partitions_moves_its_cursor_within_its_draw() -> Result<(), TestError> {
+    let _turn = turn();
     let temp_dir = utils::test_dir();
     let conf = conf(&temp_dir);
     // six hundred partitions of eight kibibyte rows in one tablet: about 5 MiB of records, past

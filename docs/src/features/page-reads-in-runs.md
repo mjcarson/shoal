@@ -30,7 +30,9 @@ them as the merge will count them, up to the page's bounds of partitions and byt
    (`RUN_SPAN`), gaps of other bytes of at most 4 KiB (`RUN_GAP`). A partition written as fragments
    is read alone, its chain folded as a get's is.
 2. **The wave is drawn from the page's scan budget whole**, every run's span and every chain's
-   records, before any of it is read ([F118](scan-budget.md)). Since [F128](device-time-pace.md) a
+   records, before any of it is read ([F118](scan-budget.md)), and since
+   [Resolved #374](../appendix/resolved/scan-draws-held-and-waited.md) the copies its merge will make of them
+   with it, in one draw. Since [F128](device-time-pace.md) a
    wave holds at most what its device gives its scans in a second, and a page that has waited a
    second for its device ends short before its next. A wave the budget has no room for
    ends the page short at the last ~~partition it handed out~~ key it covered, handed out or found to

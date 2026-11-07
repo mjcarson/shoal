@@ -82,7 +82,10 @@ its warning reads word for word as before.
    is held beside the partition built from it; the shed is the same at either draw. Since Resolved
    #370 a wave plans no partition past its first that the budget could not hold beside the rest and
    their merge's copies, and since Resolved #371 the merge's draw for a partition that comes to nothing
-   is given back as it learns so, and what it read counts toward the page's byte bound.
+   is given back as it learns so, and what it read counts toward the page's byte bound. Since
+   [Resolved #374](../appendix/resolved/scan-draws-held-and-waited.md) **a wave draws its partitions'
+   copies with their reads, in one draw**, so a page holds a partition's whole need or nothing past its
+   admission, and the merge's draw finds the room already there.
 
 The permits ride the page's call across a routed hop, wait with it in the loop's second inbox, are
 held while it reads, and move into the `WalkPage`, so they drop with the page's bytes once its

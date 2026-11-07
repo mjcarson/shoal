@@ -1259,7 +1259,9 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_scan_page_repor
 cargo test -p shoal-core --lib -- budget conf::tests draws_tests
 # a partition no scan budget holds beside its read is refused `ResponseTooLarge` by its key at once, a draw judged by what
 # the page would hold, and a wave reads no further ahead than the budget holds (Resolved #370); a page over partitions with
-# no live row ends at its bound past them, every key it covers moving it (Resolved #371). Its own binary, a budget of 2 MiB
+# no live row ends at its bound past them, every key it covers moving it (Resolved #371); and a wave draws its partitions'
+# copies with its reads, so a page waits for a partition's whole need before it reads and holds no read while it waits
+# (Resolved #374). Its own binary, its rows one at a time, since `faults::hold_page_reads` is process wide
 cargo test -p shoal --test scan_edges
 # a scan's archived reads paced by their device's idle time (F119): one `TablePace` a device the node's tables' archives
 # are on (`server/scans.rs`), every scan byte drawn from its ceiling (`scans.ceiling`, 100 MiB/s) and from its trickle

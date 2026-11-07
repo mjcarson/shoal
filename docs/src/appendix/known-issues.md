@@ -88,8 +88,8 @@ it was filed here rather than fixed, because the fix turned on a question about 
 that reading `block_on_load` alone could not answer, and stayed here until somebody answered it
 ([Resolved #80](resolved/never-flushed-partitions.md)). **370 and 371 never appeared here either**: both were read from the code
 while [X19](../future-work/scans/spikes.md#x19-the-edges) was planned, reproduced, and fixed in the change that
-filed them ([Resolved #370](resolved/scan-partition-past-its-budget.md), [Resolved #371](resolved/scan-page-over-dead-partitions.md)). Nor did **372**, found by X19's own run and fixed in the change that filed it
-([Resolved #372](resolved/encode-cost-relearned.md)). The exceptions are items 20, 24, ~~32,~~ 54, 73, ~~250~~, 264 and 286, which were only
+filed them ([Resolved #370](resolved/scan-partition-past-its-budget.md), [Resolved #371](resolved/scan-page-over-dead-partitions.md)). Nor did **372** or **374**, found by X19's own runs and fixed in the changes that
+filed them ([Resolved #372](resolved/encode-cost-relearned.md), [Resolved #374](resolved/scan-draws-held-and-waited.md)). The exceptions are items 20, 24, ~~32,~~ 54, 73, ~~250~~, 264 and 286, which were only
 partly fixed: the open remainder is here and the rest is there. Items 9, 15, 16, 32, 51 and 250 were each one such
 exception until their last part was fixed, and are now on the resolved page alone - 16 in four
 parts, the last of which ([Resolved #16](resolved/hot-path-panics.md)) also found that the item's

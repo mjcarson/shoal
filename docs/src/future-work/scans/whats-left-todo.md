@@ -379,6 +379,7 @@ flowchart LR
         I370["✅ Item 370: a partition past half<br>the scan budget shed for ever"]:::done
         I371["✅ Item 371: a page over dead<br>partitions never moved"]:::done
         I372["✅ Item 372: a table's encode steps<br>held at a row or two"]:::done
+        I374["✅ Item 374: pages held a read<br>and waited for its copy"]:::done
         I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done
         O140["✅ O140 A resident read's tail<br>beside inserts (optional)"]:::done
         O156["✅ O156 An integer sort key beside<br>a padded string (optional)"]:::done
@@ -519,6 +520,10 @@ page holds it twice. It is optional, any time, and X19's huge partition prices i
 [Item 372](../../appendix/resolved/encode-cost-relearned.md) was found by X19's own run: one slow first encode
 step could hold a table's steps at a row or two for its shard's life, since a step of fewer than eight rows
 taught its cost nothing. It is fixed the same day, and its box is green.
+[Item 374](../../appendix/resolved/scan-draws-held-and-waited.md) was found by X19's listing on its side
+cluster: pages each read a large partition and waited for room for its copy, so eight streams over 16 MiB
+objects listed one in two minutes, their reads thrown away. It is fixed the same day, a wave drawing its
+partitions' copies with their reads, and its box is green.
 [Item 364](../../appendix/resolved/dropped-client-connects-quietly.md)
 was found in O156's runs on titan (2026-11-05): a client dropped while its pool was opening a connection
 logged an ERROR at the hand-off to its stopped proxy, in every bench run. It is fixed (2026-11-06): the
@@ -701,6 +706,7 @@ flowchart TB
         I370["✅ Item 370: a partition past half<br>the scan budget shed for ever"]:::done
         I371["✅ Item 371: a page over dead<br>partitions never moved"]:::done
         I372["✅ Item 372: a table's encode steps<br>held at a row or two"]:::done
+        I374["✅ Item 374: pages held a read<br>and waited for its copy"]:::done
         I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done
         O140["✅ O140 A resident read's tail<br>beside inserts (optional)"]:::done
         O156["✅ O156 An integer sort key beside<br>a padded string (optional)"]:::done

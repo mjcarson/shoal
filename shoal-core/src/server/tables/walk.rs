@@ -446,6 +446,38 @@ impl PageDraws {
         Ok(())
     }
 
+    /// Draw what the page needs to hold `more` bytes besides what it holds and room for `ahead` more
+    /// it will hold soon, in one draw, so it never holds the one while it waits for the other
+    /// ([item 374](../../../../docs/src/appendix/resolved/scan-draws-held-and-waited.md)): a wave's
+    /// reads drew alone and its merge's copies after, so pages each read a large partition and each
+    /// waited for room the others' reads held, and were shed with their reads thrown away
+    ///
+    /// # Arguments
+    ///
+    /// * `more` - The bytes about to be read
+    /// * `ahead` - The bytes the page will hold beside them once its merge copies them
+    ///
+    /// # Errors
+    ///
+    /// What the budget shed, once its wait ran out or at once for a page past the whole budget.
+    async fn cover_ahead(&mut self, more: u64, ahead: u64) -> Result<(), crate::server::budget::Shed> {
+        let wanted = self.held.saturating_add(more);
+        let room = wanted.saturating_add(ahead);
+        // a page that would hold more than the whole budget is told at once (item 370)
+        let limit = self.budget.limit();
+        if room > limit {
+            return Err(crate::server::budget::Shed { needed: room, limit });
+        }
+        // the reads and their copies drawn together, the copies left for the merge's covers to find
+        if room > self.drawn {
+            let permit = self.budget.draw(room - self.drawn, DRAW_WAIT).await?;
+            self.drawn += permit.bytes();
+            self.permits.push(permit);
+        }
+        self.held = wanted;
+        Ok(())
+    }
+
     /// Note that the page holds `bytes` it drew for no longer, so what it holds next fits in their
     /// room first; the permits stay with the page, which gives them back with its bytes (M23)
     ///

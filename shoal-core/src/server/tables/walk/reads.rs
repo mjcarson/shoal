@@ -499,9 +499,11 @@ impl PendingWalk {
         // issued in the order the merge needs them, so its next partition is never queued behind
         // ones it reaches later
         issue.sort_unstable_by_key(|(need, _)| *need);
-        // the whole wave drawn before any of it is read, so no buffer is read past the budget (F118)
+        // the whole wave drawn before any of it is read, so no buffer is read past the budget (F118),
+        // and its partitions' merge copies with it, so a page never holds its reads while it waits for
+        // room for their copies ([item 374](../../../../../docs/src/appendix/resolved/scan-draws-held-and-waited.md))
         if let Some(draws) = draws {
-            if let Err(shed) = draws.cover(wave_bytes).await {
+            if let Err(shed) = draws.cover_ahead(wave_bytes, planned_bytes).await {
                 return Ok(Err(shed));
             }
         }
@@ -1078,17 +1080,19 @@ mod tests {
             // every one of the six is in flight before any is answered
             const { assert!(READS_IN_FLIGHT >= 6) };
             held_reads(before + 6).await;
-            // the wave was drawn whole before any of it was read, a record and its checksum a run
+            // the wave was drawn whole before any of it was read, a record and its checksum a run,
+            // and its partitions' copies with it, so the page never holds its reads while it waits for
+            // room for their copies (item 374)
             let spans = 6 * (4096 + 8);
-            assert_eq!(budget.used(), spans, "the page's reads were not drawn before they were issued");
+            assert_eq!(budget.used(), spans + 6 * 4096, "the page's reads and copies were not drawn before they were issued");
             // and each read was paced by its device before it was issued
             assert!(device.idle_bytes() >= spans, "{} paced of {spans}", device.idle_bytes());
             faults::hold_page_reads(TableId::of(TABLE).0, false);
             let page = reading.await.expect("the page");
             assert_eq!(keys_of(&page, |_| 1), vec![10, 20, 30, 40, 50, 60]);
             assert_eq!(page.reads, 6);
-            // the partitions it handed out were drawn beside the wave, and every draw is given
-            // back once the page's bytes drop
+            // the partitions it handed out were drawn beside the wave, with it, and every draw is
+            // given back once the page's bytes drop
             assert_eq!(budget.used(), spans + 6 * 4096);
             drop(page);
             assert_eq!(budget.used(), 0);
