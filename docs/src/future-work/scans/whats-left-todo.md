@@ -61,9 +61,13 @@ frames, which M24 carries. Item 365, found on the way, is filed under *Found on 
 Q36 is settled the same day by design ([its record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)):
 a page's progress one key, cursors that are keys with a sort-key position reserved, floors a group
 learned from the answers, and fixed heads for `ScanPage` and `ScanAnswer`. The user settled it before
-X19, which still comes before M24 and decides whether M24 splits a sorted partition across pages in the
+X19, which ~~still comes~~ came before M24 and decided whether M24 splits a sorted partition across pages in the
 reserved position. Item 366, found on the way, is filed beside 365, and F132's items 367 and 368 beside
-them.
+them. **X19 reported on 2026-11-07** ([its record](the-edges.md)), and its box is green. The user decided from it
+([the decisions](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) that no partition may fail or
+go missing from a scan: M24 splits a sorted partition too large for a page across pages, and three pieces of work
+land before it, on [the work beside the gates](#the-work-beside-the-gates). A listing's fields kept apart is
+required before M26.
 
 **How to read them.**
 
@@ -106,7 +110,7 @@ flowchart LR
     X17["✅ X17 A page rebuilt:<br>its reads"]:::done
     X17b["✅ X17 A page rebuilt: plan,<br>encodes, positions"]:::done
     X18["✅ X18 Table reads paced<br>by idle time"]:::done
-    X19["X19 The edges"]
+    X19["✅ X19 The edges"]:::done
     M22["✅ M22 The harness<br>and the facts"]:::done
     X16 --> X17
     X16 --> X17b
@@ -135,7 +139,7 @@ flowchart TB
     X17["✅ X17 A page rebuilt:<br>its reads"]:::done
     X17b["✅ X17 A page rebuilt: plan,<br>encodes, positions"]:::done
     X18["✅ X18 Table reads paced<br>by idle time"]:::done
-    X19["X19 The edges"]
+    X19["✅ X19 The edges"]:::done
     Q39["Q39 decided<br>with the user"]
     X21["X21 Declared order,<br>priced"]
     X22["X22 The ordered listing,<br>two ways"]
@@ -312,8 +316,12 @@ flowchart LR
     M24["M24 Scans on<br>one node"]
     M25["M25 Scans across<br>a cluster"]
     M26["M26 Listing a<br>bucket's objects"]
-    X19["X19 The edges"]
+    X19["✅ X19 The edges"]:::done
     Whole["✅ Whole partitions<br>in answers"]:::done
+    Bounded["Large sorted partitions<br>as bounded records"]
+    I373["Item 373: a page holds its shard<br>through a whole record's verify"]
+    O162["O162 A walked record handed<br>out from its read buffer"]
+    Floor["A scan budget of at least<br>the largest row"]
     O149["O149 Larger WAL segments:<br>what 40 MiB costs a node"]
     Rate["W12's rate read again<br>at O149's segments"]
     O147["O147 A shard's io_uring<br>workers off its cpu"]
@@ -348,6 +356,9 @@ flowchart LR
     M23 -.-> O154
     M23 -.-> O155
     Whole --> M24
+    X19 --> Bounded --> I373 --> M24
+    X19 --> O162 --> M24
+    X19 --> Floor --> M24
     M24 --> Cursor
     M24 --> Handoff
     M24 --> Saved
@@ -388,12 +399,19 @@ flowchart LR
         O159["✅ O159 A segment's checkpoint<br>holds a shard's loop"]:::done
         O160["O160 A shard's tick and a<br>sealed segment (optional)"]:::optional
         O161["✅ O161 A WAL batch synced by a flush,<br>not a FUA write (optional)"]:::done
-        O162["O162 A walked archived partition<br>copied beside its run (optional)"]:::optional
+        O163["O163 A partition refused only<br>once it is read (optional)"]:::optional
     end
 ```
 
 Whole partitions in answers feeds M24, since it changes what an answer carries ~~and lands with it~~; a
-listing's fields kept apart feeds M26 for the same reason, decided by X19 before buckets hold much.
+listing's fields kept apart feeds M26 for the same reason, decided by X19 before buckets hold much: **required**
+since X19 reported (2026-11-07), a listing at the default threshold having read 58 times its entries' fields.
+X19's decisions put three more boxes before M24, each required: **large sorted partitions written as records of
+bounded size**, so a page verifies and folds a bounded record at a time, which cures
+[item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold),
+found by X19; **O162**, a walked record handed out from its read buffer, never copied; and **a scan budget of at
+least the largest row a node admits**, so any row fits alone and waits its turn, never refused for size
+([the milestones page](milestones.md#m24-scans-on-one-node) lists them).
 **Whole partitions in answers is done** (2026-11-06, [F132](../../features/whole-partitions-in-answers.md)),
 its scope the user's: the body below the frames. The engine's partitions archive as `shoal-proto`'s
 layouts, `PARTITION_LAYOUT` names them, the shard writes a page's partitions behind Q36's chunk heads with
@@ -516,7 +534,11 @@ by what it would hold, a partition past the budget refused by its key, and every
 it, dead bytes counting toward its bound. Their boxes are green.
 [O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)
 was found by item 370's fix: a walked archived partition is copied while its run's buffer holds it, so a
-page holds it twice. It is optional, any time, and X19's huge partition prices it.
+page holds it twice. It ~~is optional, any time, and X19's huge partition prices it~~ is required before M24
+since X19 (2026-11-07), and has left this subgraph for its place before M24.
+[O163](../../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
+was found by X19's huge partition: a partition the budget cannot hold is read, or encoded up to the budget,
+before it is refused. It is optional, and M24's split and floor leave nothing to refuse for size.
 [Item 372](../../appendix/resolved/encode-cost-relearned.md) was found by X19's own run: one slow first encode
 step could hold a table's steps at a row or two for its shard's life, since a step of fewer than eight rows
 taught its cost nothing. It is fixed the same day, and its box is green.
@@ -659,7 +681,11 @@ flowchart TB
     Q35["✅ Q35 What a scan's<br>answer carries"]:::done
     Q36["✅ Q36 The cursor<br>and the frames"]:::done
     Whole["✅ Whole partitions<br>in answers"]:::done
-    X19["X19 The edges"]
+    X19["✅ X19 The edges"]:::done
+    Bounded["Large sorted partitions<br>as bounded records"]
+    I373["Item 373: a page holds its shard<br>through a whole record's verify"]
+    O162["O162 A walked record handed<br>out from its read buffer"]
+    Floor["A scan budget of at least<br>the largest row"]
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]
         direction LR
@@ -715,7 +741,7 @@ flowchart TB
         O159["✅ O159 A segment's checkpoint<br>holds a shard's loop"]:::done
         O160["O160 A shard's tick and a<br>sealed segment (optional)"]:::optional
         O161["✅ O161 A WAL batch synced by a flush,<br>not a FUA write (optional)"]:::done
-        O162["O162 A walked archived partition<br>copied beside its run (optional)"]:::optional
+        O163["O163 A partition refused only<br>once it is read (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR
@@ -760,6 +786,9 @@ flowchart TB
     Q36 --> M24
     Whole --> M24
     X19 --> M24
+    X19 --> Bounded --> I373 --> M24
+    X19 --> O162 --> M24
+    X19 --> Floor --> M24
     M24 --> after24
     Q38 --> M25
     Q39 --> M25

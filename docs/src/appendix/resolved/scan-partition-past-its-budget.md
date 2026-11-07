@@ -121,10 +121,13 @@ says it does until M24 splits such a partition or does not.
 
 ## Still open
 
-- **Whether M24 splits a sorted partition across pages**, filling Q36's reserved position, is
-  [X19](../../future-work/scans/spikes.md#x19-the-edges)'s to decide with the user. Until then a
-  partition past half the budget ends its scan by name.
-- **An archived partition is held twice by its page**: [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it).
+- **Whether M24 splits a sorted partition across pages**, filling Q36's reserved position, ~~is
+  [X19](../../future-work/scans/spikes.md#x19-the-edges)'s to decide with the user~~ was decided by
+  [X19](../../future-work/scans/the-edges.md#what-it-says-for-the-design) with the user (2026-11-07): it
+  splits, from records of bounded size, and keeps a scan budget of at least the largest row, so no partition
+  is refused for size once M24 lands. Until then a partition past half the budget ends its scan by name.
+- **An archived partition is held twice by its page**: [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
+  required before M24 since X19.
 
 ## Tests
 

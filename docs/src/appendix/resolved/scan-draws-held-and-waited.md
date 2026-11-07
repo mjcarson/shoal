@@ -51,6 +51,21 @@ kept the pages in step, so it was not kept.
 holds the whole of its partitions' need or nothing past its admission: one that finds no room waits, and is
 shed, before it reads anything.
 
+**On the lab after the fix** (2026-11-07): X19's whole listing leg again on the fix, at `fc156277`, on a side
+cluster bootstrapped and filled for it, four rounds, the bucket of 32 inline objects of 16 MiB listed through
+one member by eight streams. Medians of the four rounds, the range in brackets:
+
+| Member and pace | Before: listed | Before: read an object | After: listed | After: read an object |
+| --- | --- | --- | --- | --- |
+| titan, paced | 1 of 32 in 120 s | 7,459 MB | 32 in 8.6 s [8.4, 8.7] | 16.8 MB |
+| titan, unpaced | 32 in 44.5 s [39.9, 45.5] | 172 MB | 32 in 0.7 s [0.7, 0.8] | 16.8 MB |
+| europa, paced | 32 in 34.7 s [33.0, 38.8] | 114 MB | 32 in 5.0 s [5.0, 5.1] | 16.8 MB |
+| europa, unpaced | 32 in 41.1 s [37.7, 53.2] | 168 MB | 32 in 0.3 s | 16.8 MB |
+
+Every object is read once, its own size. Every other bucket, 1 KiB to 4 MiB, listed at a rate within its rounds'
+range of the run before the fix, none disjoint, so drawing the copies ahead costs a page of small partitions
+nothing measurable.
+
 ## Alternatives rejected
 
 - **A budget whose waiters are served in turn**, as a device's scan takes are since item 355. That orders the
@@ -70,8 +85,21 @@ shed, before it reads anything.
 
 ## Still open
 
-A page's admission still draws its byte bound first, so with many pages admitted at once a partition needing
-nearly the whole budget may wait until most of them are done.
+- **A page that waits for room is still shed, and its stream asks again.** It reads nothing before it is
+  shed now, but on the lab a listing of 32 objects of 16 MiB was shed 1,870 to 5,270 times, titan's budget of
+  40 MiB holding one such partition's read and copy at a time. A budget whose waiters are served in turn, as a
+  device's scan takes are since item 355, would cut the round trips; M24's floor of the largest row and O162's
+  single copy let two such rows in at once.
+- A page's admission still draws its byte bound first, so with many pages admitted at once a partition needing
+  nearly the whole budget may wait until most of them are done.
+- **A wave draws a copy for every partition it reads, whether or not its merge copies it.** A page whose filter
+  keeps nothing copies nothing. X19's E4, run again on this fix, drew twice its work bound: 8.1 MiB at a 4 MiB
+  bound, at no cost in time. At 16 MiB the eight pages in flight outgrew a four-shard node's 32 MiB and waited
+  for room, a page's p99 rising from 80 to 299 ms unpaced
+  ([the record](../../future-work/scans/the-edges.md#e4-a-filter-that-keeps-nothing)). The same draw refuses an
+  archived partition whose read and copy pass the budget before it is read, where it was read first (a 17 MiB
+  one, 178 ms). [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
+  required before M24, removes the copy, and with it this half of the draw.
 
 ## Tests
 

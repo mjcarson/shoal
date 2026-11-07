@@ -22,7 +22,9 @@ Two things stood in the way of a client reading a partition:
   to: every archive, snapshot and backup is judged by one.
 
 M24's frames, which will carry a body (`ScanPage`, `ScanAnswer`, `CLIENT_CAP_SCANS`), are not built,
-and [X19](../future-work/scans/spikes.md#x19-the-edges) still comes before M24. **The user chose the
+and [X19](../future-work/scans/spikes.md#x19-the-edges) ~~still comes~~ came before M24, reported 2026-11-07
+([its record](../future-work/scans/the-edges.md)): M24 splits a sorted partition too large for a page across
+pages, so a body in partitions will carry a partition's pieces from more than one page. **The user chose the
 scope on 2026-11-06: the body, below the frames.** This feature is everything an answer in partitions
 is, proven in process from real walks, so M24 only carries it.
 
@@ -206,7 +208,9 @@ So the body takes both, and M24's outbox writes the parts as they are.
   Q36's `ResponseTooLarge` by key is M24's~~ The walk refuses one by its key only once the scan budget
   cannot hold it beside its read, about half the budget, since
   [Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md); one under that is handed out
-  whole, past the 4 MiB the Q36 record named, unless X19 decides to split such a partition across pages.
+  whole, past the 4 MiB the Q36 record named, ~~unless X19 decides to split such a partition across pages~~
+  until M24 splits such a partition across pages, which X19 decided with the user on 2026-11-07, from records
+  of bounded size, and refuses none for its size.
 - **The client's bound on a body is the caller's** (`PageExpect::max_body`). M24 sets it from the page
   it asked for.
 - **`check_disk` and `size` cross the wire and mean nothing to a client.** They are the engine's, and

@@ -156,8 +156,18 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   gross at an unpaced rate, where the idle node came to under half a microsecond a partition; at a
   paced rate the gross figure is mostly the idle node's quarter core spread over the partitions the
   pace lets through.
-- **An empty table**: one page a hosting shard. Set by [X19](spikes.md#x19-the-edges).
-- **A listing**: entries a second a node, beside the same foreground budget. Set by X19.
+- **An empty table**: one page a hosting shard. Set by [X19](spikes.md#x19-the-edges); ✅ set 2026-11-07
+  ([its record](the-edges.md)): a tablet its counters call empty is skipped on the loop, a counter's read, as
+  they are for a table never written and an unsorted table whose deletes were compacted. 4096 such tablets
+  were about 12.5 ms of four shards' pages at one a tablet. A sorted table emptied by deletes is read until a merge
+  rewrites its dead chains, 8,192 dead records in 1.9 s.
+- **A listing**: entries a second a node, beside the same foreground budget. Set by X19; ✅ measured
+  2026-11-07 reading whole rows, 901 entries a second a member at 16 KiB on titan at the pace and 9,823 at
+  1 KiB, a page a tablet, each page about 0.3 ms of the device's 75 ms share and 1.2 ms a megabyte. With its
+  fields kept apart, required before M26, M26's exit sets the line; ~~X19's estimate is about 350 device bytes an
+  entry, 30,000 to 45,000 entries a second a member at the same pace~~ by that fit a dense bucket of 64 objects a
+  tablet would list about 14,000 a second a member at the same pace, and a sparse one of four a tablet about
+  1,000 either way, until M24's pages cover several tablets ([X19's record](the-edges.md#e3-a-listing-of-inline-objects)).
 - **A declared order**: what a get and an insert of a declared-order table may lose against the same
   table placed by its whole key. Set by X21 before M27.
 

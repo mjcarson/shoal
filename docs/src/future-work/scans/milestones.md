@@ -35,9 +35,9 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | Before M22 | ✅ The contract agreed, 2026-10-29 | P20–P26 | — |
 | M22 | ✅ The harness and the facts: the bench's scan, the fixture's oracle, the baseline, delivered 2026-10-30 (F122) | — | The bench's scan kind and `scan` event |
 | M23 | ✅ The walk rebuilt for load, the drivers moved onto it, judged by the budget and, since W42, by a scan's own rate and cost, delivered 2026-11-04 (F123 to F130) | Q33, Q34, Q37's default, Q62 | The scan class, the budget, device pacing, an admission class; one operation a record read, merges written in key order |
-| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), X19 | — |
+| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | Bounded records for large sorted partitions; a walked record handed out uncopied; a scan budget's floor (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | Q38, Q39 | — |
-| M26 | Listing a bucket's objects, unordered | What a listing reads (X19) | — |
+| M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | A listing's fields kept apart from inline bytes (X19's decision) |
 | M27 | Ordered scans by declared order | Q40 | — |
 | M28 | The ordered listing | Q41 | — |
 
@@ -217,9 +217,23 @@ design.
 ✅ settled the same day by design ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06));
 and [X19](spikes.md#x19-the-edges), the edges, which decides the bounds M24 must hold and, with the
 user's leave, whether M24 fills the cursor's reserved position and splits a sorted partition across
-pages.
+pages: ✅ reported 2026-11-07 ([its record](the-edges.md), [the decisions](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)).
+No partition may fail or go missing from a scan, so M24 splits, and refuses no partition for its size.
+
+**Lands first**, decided by X19 with the user:
+- **A large sorted partition written as records of bounded size** by the merges, as fragments are
+  ([F61](../../features/fragmented-partitions.md)), so a page verifies and folds one bounded record at a time.
+  This cures [item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold).
+- **A walked archived record handed out from its read buffer**, never copied
+  ([O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)).
+- **A scan budget's floor of the largest row a node admits**, so any row fits alone and waits its turn,
+  never refused for size.
 
 **Delivers.**
+- **A sorted partition too large for a page split across pages**, the cursor's reserved sort-key position
+  filled, and [P20](contract.md#the-contract) restated for it: each live row once (X19).
+- **A page's bounds as W4 has them**, 1,000 rows, 1 MiB of answer bytes and 4 MiB of work, the work bound's
+  maximum 4 MiB (X19), and the tablets the counters call empty skipped on the loop.
 - `ScanPage` and `ScanAnswer`, `CLIENT_CAP_SCANS`, refusals by name, `Cancel` of a page
   ([W4](cursor-and-pages.md)), with the bytes Q36 fixed: fixed heads of 96 and 80 bytes, a page's
   progress one key, cursors that are keys, chunks of a 32 byte head in data frames of 256 KiB, and the
@@ -271,7 +285,11 @@ followers beside the same scan forced onto leaders.
 
 ### M26. Listing a bucket's objects
 
-**Closed before it.** What a listing reads against the inline threshold, by [X19](spikes.md#x19-the-edges).
+**Closed before it.** What a listing reads against the inline threshold, by [X19](spikes.md#x19-the-edges):
+✅ decided 2026-11-07 with the user ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)).
+At the default 16 KiB a listing read 58 times its entries' fields, so they are kept apart.
+
+**Lands first.** A listing's fields kept apart from an object's inline bytes, required (below).
 
 **Delivers.** The `BucketListing` target: live entries, every entry of a row, the listing's projection,
 never an object's bytes; `client.bucket::<M>().list()`; the bucket's `scan` grant; `shoalctl`'s bucket
@@ -389,11 +407,13 @@ after M23's exit, are optional and not planned.
 - **Scan work on executors of their own**, Q37 asked again then ([W7](isolation.md#cpu)); X17's and
   X18's cpu a partition at a ceiling's rate gave no reason to move it sooner.
 
-**Before M26**, decided by [X19](spikes.md#x19-the-edges), which prices a listing's bytes:
+**Before M26**, decided by [X19](spikes.md#x19-the-edges), which prices a listing's bytes, ✅ **required** since
+2026-11-07, with the user:
 
 - **A listing's fields kept apart from an object's inline bytes**, so a listing reads less
   ([W9](bucket-listing.md#what-a-listing-reads)); it changes what a bucket stores, so it costs least
-  before buckets hold much.
+  before buckets hold much. X19 measured a listing at the default threshold reading 18,139 device bytes an
+  entry for 312 of fields, 901 entries a second on titan at the pace.
 
 ## The order is a claim
 

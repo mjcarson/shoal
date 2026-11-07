@@ -1,7 +1,7 @@
 # Exploratory spikes
 
 ~~**No spike here has run.**~~ **X16 and X20 have run** (2026-10-29), **and X37, X17 and X18**
-(2026-10-30). This page is the list of what has to be measured before the
+(2026-10-30), **and X19** (2026-11-07). This page is the list of what has to be measured before the
 [milestones](milestones.md) of scans can be more than a guess, and how each would be measured.
 
 A milestone plan is a set of claims: that the walk rebuilt is fast enough and gentle enough, that a
@@ -39,7 +39,7 @@ filesystem.
 | ✅ X16 | The walk beside the foreground, [reported](walk-beside-the-foreground.md) | Q33, Q34, Q37 in part | The lab | ~~Days~~ Done 2026-10-29 |
 | ✅ X17 | A page rebuilt, [reported](page-rebuilt.md), both halves | Q33, Q35 | X16 | ~~A week~~ Done 2026-10-30 |
 | ✅ X18 | Table reads paced by idle time, [reported](table-reads-paced.md) | Q34, Q37 | X16 | ~~Days~~ Done 2026-10-30 |
-| X19 | The edges | ~~Q36, and~~ What M24 and M26 must bound, and whether M24 splits a sorted partition across pages (Q36 settled without it on 2026-11-06, with the user) | X17 | Days |
+| ✅ X19 | The edges, [reported](the-edges.md) | ~~Q36, and~~ What M24 and M26 must bound, and whether M24 splits a sorted partition across pages (Q36 settled without it on 2026-11-06, with the user) | X17 | ~~Days~~ Done 2026-11-07 |
 | ✅ X20 | ScyllaDB's scan path, at the source *(optional)*, [read and run](scylladb-scan-sources.md) | W3's readings | Nothing | ~~Days~~ Done 2026-10-29 |
 | X21 | Declared order, priced | Q40 | M25 | A week |
 | X22 | The ordered listing, two ways | Q41 | M27 | A week |
@@ -93,6 +93,17 @@ defaults changed neither, cost nothing on the query path, and scanned a resident
 | **Cost** | Days |
 
 ### X19. The edges
+
+**Reported 2026-11-07** on [its own page](the-edges.md), and recorded on W13 as
+[the decisions it closed](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07). The user's
+rule for every one of them: performance first, and no partition may fail or go missing from a scan. So M24
+splits a sorted partition too large for a page across pages, from records of bounded size, which also cures
+the whole-record hold X19 found on a shard's thread ([item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold)).
+A row that cannot be split is handed out from its read buffer under a budget floor of the largest row, never
+refused for size. A listing's fields kept apart from inline bytes is required before M26: at the default
+threshold a listing read 58 times its entries' fields. A page's work bound is at most 4 MiB. An empty table
+costs a counter's read a tablet, except a sorted table emptied by deletes, whose dead chains are read until
+merged. It found and fixed items 370, 371, 372 and 374, and filed item 373, O162 and O163.
 
 | Field | |
 | --- | --- |
@@ -171,9 +182,9 @@ timeout. Recorded on W13 as [evidence for Q33, Q34 and Q37](contract.md#x20-run-
 | Gate | Decided first |
 | --- | --- |
 | M23 | Q33, Q34, ~~and~~ Q37's default and Q62, by X16, X17, X18 and X37 |
-| M24 | ~~Q35 and Q36, by X17, X19 and design~~ Q35 settled 2026-11-06 by X17 and design, with the user ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)), and Q36 the same day by design, with the user's leave to settle it before X19 ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)); X19's bounds, and whether a sorted partition is split across pages |
+| M24 | ~~Q35 and Q36, by X17, X19 and design~~ Q35 settled 2026-11-06 by X17 and design, with the user ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)), and Q36 the same day by design, with the user's leave to settle it before X19 ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)); ~~X19's bounds, and whether a sorted partition is split across pages~~ X19's bounds and the split, decided 2026-11-07 with the user ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
 | M25 | Q38 by design, and Q39 with the user |
-| M26 | What a listing reads, by X19 |
+| M26 | ~~What a listing reads, by X19~~ Decided 2026-11-07 by X19 and the user: a listing's fields kept apart from inline bytes, required before M26 ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
 | M27 | Q40, by X21 |
 | M28 | Q41, by X22 |
 

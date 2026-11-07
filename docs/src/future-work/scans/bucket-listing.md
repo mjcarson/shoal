@@ -106,13 +106,16 @@ be a second set of invariants.
 
 ### What a listing reads
 
-**A listing reads whole rows, inline bytes and all.** The bytes are never sent, but an archived row is
-read whole to find its entries, so a bucket of small inline objects is listed at about the cost of
-reading their bytes: up to 16 KiB an object by default, up to 16 MiB on a pool that sets it.
-[X19](spikes.md#x19-the-edges) measures bytes read a listed entry against the threshold. Keeping a
-listing's fields where they can be read without an object's bytes, a covering index or the inline
-bytes kept apart, is a later gain that changes no listing's answer
-([beside the gates](milestones.md#beside-the-gates)).
+~~**A listing reads whole rows, inline bytes and all.**~~ **A listing reads its entries' fields kept apart
+from their objects' inline bytes**, required before M26 since [X19](the-edges.md) (2026-11-07, with the
+user). Read as rows hold them today, an archived row is read whole to find its entries, so a bucket of
+small inline objects is listed at about the cost of reading their bytes: up to 16 KiB an object by default,
+up to 16 MiB on a pool that sets it. X19 measured it on titan's 970 EVO at the product's pace: 1,514 device
+bytes an entry and 9,823 entries a second at 1 KiB, 18,139 bytes and 901 a second at 16 KiB, 50 a second at
+1 MiB, where an entry's fields are about 300 bytes. A page there covered one tablet, and the rates follow the
+buckets' objects a tablet as much as their bytes ([its record](the-edges.md#e3-a-listing-of-inline-objects)). Keeping a listing's fields where they can be read without
+an object's bytes, a covering index or the inline bytes kept apart, ~~is a later gain~~ changes no listing's
+answer, and is M26's first work ([beside the gates](milestones.md#beside-the-gates)).
 
 ### Where it is used
 
@@ -188,7 +191,8 @@ Scans across a cluster, [M25](milestones.md#m25-scans-across-a-cluster).
 
 ## How it would be measured
 
-[X19](spikes.md#x19-the-edges) measures bytes read a listed entry against the inline threshold;
+[X19](the-edges.md) measured bytes read a listed entry against the inline threshold, 58 times an entry's
+fields at the default (2026-11-07);
 [W12](performance.md)'s listing arms measure entries a second a node and the foreground beside a
 listing, by the same budget as a scan.
 

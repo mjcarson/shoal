@@ -88,7 +88,11 @@ the archive map counts each tablet's partitions (`TabletUsage`,
 `shoal-core/src/server/tables/storage/fs/map.rs:512-522`) and a table's resident partitions are held
 in a map a tablet (`shoal-core/src/server/tables/resident.rs:31-49`, its length the count), so a scan
 of an empty table is one page a hosting shard, about nine on three nodes of three slots,
-not 4096. A sparse table fills a page from as many tablets as it takes, so nothing has to grow a
+not 4096. [X19](the-edges.md) confirmed it (2026-11-07) for a table never written and an unsorted table whose
+deletes were compacted, whose counters were zero, 4096 tablets at a page each costing about 12.5 ms of four shards;
+a sparse table's empty tablets read 14.1 MiB of index pages a scan without the skip. It is not so for a sorted
+table emptied by deletes, whose tablets the counters call held, with dead chains a scan reads until a merge
+rewrites them (8,192 records, 1.9 s), nor for deletes a start has not compacted yet. A sparse table fills a page from as many tablets as it takes, so nothing has to grow a
 concurrency when pages come back thin, which is what ScyllaDB's coordinator does round by round
 ([W3](prior-art.md#scylladb)). And a page is one copy's, so what it promises is one copy's.
 
@@ -127,7 +131,7 @@ byte.
 | 66..68 | Reserved | Zero |
 | 68..72 | Rows | Rows the page may hand out: 1,000 when zero, 10,000 at most |
 | 72..76 | Answer bytes | 1 MiB when zero, 4 MiB at most, a page's whole draw (`SCAN_MAX_BYTES`) |
-| 76..80 | Work | Bytes the page may read, so a filter that matches little cannot read a whole tablet inside one page: 4 MiB when zero, 64 MiB at most |
+| 76..80 | Work | Bytes the page may read, so a filter that matches little cannot read a whole tablet inside one page: 4 MiB when zero, ~~64 MiB~~ 4 MiB at most since [X19](the-edges.md) (2026-11-07, with the user), since a page that keeps nothing draws about its work from the scan budget and a larger bound bought no speed |
 | 80..84 | Deadline | Milliseconds the page may take on its shard, the server's when zero; the page ends short at it with what it covered |
 | 84..88 | Spec length | The scan spec's bytes, at most 64 KiB |
 | 88..96 | Reserved | Zero |
@@ -309,9 +313,14 @@ page at first, read whole, which is the walk's limit too: its answer passes the 
 that one partition, up to ~~the page's whole draw of 4 MiB~~ what the node's scan budget holds of it
 beside its read, about half the budget, 4 MiB on a node of one shard and 16 MiB on one of four
 ([Resolved #370](../../appendix/resolved/scan-partition-past-its-budget.md)). ~~the cursor's reserved suffix~~ The cursor's
-reserved position is where splitting one would land ([below](#the-cursor-and-the-resume-token)). Until
-then a sorted partition ~~whose answer cannot fit that draw~~ the budget cannot hold is refused `ResponseTooLarge` by its key, and
-ends its scan by name; whether M24 splits it instead is [X19](spikes.md#x19-the-edges)'s to decide.
+reserved position is where splitting one would land ([below](#the-cursor-and-the-resume-token)). ~~Until
+then a sorted partition whose answer cannot fit that draw the budget cannot hold is refused `ResponseTooLarge` by its key, and
+ends its scan by name; whether M24 splits it instead is X19's to decide.~~ **Since [X19](the-edges.md)
+(2026-11-07, with the user) M24 splits it, and refuses no partition for its size**: no partition may fail
+or go missing from a scan. A large sorted partition is written as records of bounded size, a page reads and
+hands it out a record at a time and ends at its bounds, and its cursor's position says how far in it got. A
+row that cannot be split is handed out from its read buffer, never copied, under a scan budget of at least
+the largest row the node admits, so it fits alone and waits its turn for room.
 
 ### The cursor and the resume token
 
@@ -331,8 +340,11 @@ the position holds; an ordered scan, a target kind of its own at M27, would carr
 and its progress in the answer's `reached` position ([W8](declared-order.md#an-ordered-scan)). That is
 where splitting one sorted partition across pages lands without a new frame, should [X19](spikes.md#x19-the-edges)
 find that M24 needs it, decided with the user on 2026-11-06; it would also restate
-[P20](contract.md#the-contract) for a partition handed out in pieces at more than one boundary. Until a
-build reads positions, one is a frame that cannot be right.
+[P20](contract.md#the-contract) for a partition handed out in pieces at more than one boundary. ~~Until a
+build reads positions, one is a frame that cannot be right.~~ **X19 found M24 needs it** (2026-11-07, with the
+user, [the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)): M24 fills the
+position and P20 is restated, each of a split partition's live rows once. Until a build reads positions, one is
+a frame that cannot be right.
 
 **A group's floor is the highest boundary any page of the scan was read at in that group**:
 a page asked of any copy of the group says `at_least` that index, and a copy behind it refuses by
@@ -621,7 +633,8 @@ shard checks first.
 ## How it would be measured
 
 What a page costs on a shard, planned, read and encoded, is [X17](spikes.md#x17-a-page-rebuilt)'s;
-what an empty table and a page of empty tablets cost is [X19](spikes.md#x19-the-edges)'s; the bytes
+what an empty table and a page of empty tablets cost is [X19](spikes.md#x19-the-edges)'s, measured 2026-11-07
+([its record](the-edges.md#e1-4096-empty-tablets)); the bytes
 a page puts on the wire against the rows it hands out are counted in every run ([W12](performance.md)).
 
 ## Acceptance tests

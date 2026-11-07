@@ -896,6 +896,22 @@ sh shoal-spike-scan/results/x18-lab.sh start           # then status, stop, fetc
 DEPTH_ONLY=1 ROUND_FROM=5 sh shoal-spike-scan/results/x18-lab.sh start
 python3 -I shoal-spike-scan/results/x18-report.py shoal-spike-scan/results/x18 > shoal-spike-scan/results/x18-report.md
 
+# the X19 spike (2026-11-07): a scan at its edges - E1 4096 empty tablets, E2 one sorted partition past a page and E4 a
+# filter that keeps nothing (its pages ended by a bound on work), each in process on europa (the Optane, and the disk
+# for E4's second half), and E3 a listing of buckets of inline objects of 1 KiB to 16 MiB on a side cluster `x19` of
+# the lab's hosts. One spike build, branch x19-spike in target/lab/x19/wt-spike (never merged), its switches atomics a
+# scan page reads as it begins (`shoal-core/src/server/spike.rs`: EMPTY=skip, DROP=all, WORK=<bytes>). `start inproc`
+# and `start cluster` run in the same unit, one after the other; LEGS and TAG run some in-process legs again under a
+# name of their own. About 70 minutes in process and 50 on the cluster; the record is
+# docs/src/future-work/scans/the-edges.md, and the defects it found are scan_edges' rows above
+sh shoal-spike-scan/results/x19-lab.sh snapshot && sh shoal-spike-scan/results/x19-lab.sh build && sh shoal-spike-scan/results/x19-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/x19-lab.sh start inproc   # one round, short legs: every leg runs
+sh shoal-spike-scan/results/x19-lab.sh start inproc           # four rounds; then status, and `start cluster` once inactive
+LEGS="wide wide256" TAG=-again sh shoal-spike-scan/results/x19-lab.sh start inproc   # some legs again
+TAG=-after374 sh shoal-spike-scan/results/x19-lab.sh fetch && sh shoal-spike-scan/results/x19-lab.sh verify   # one tag's records
+python3 -I shoal-spike-scan/results/x19-report.py slim target/lab/x19/report shoal-spike-scan/results/x19/before374   # a set kept beside
+python3 -I shoal-spike-scan/results/x19-report.py shoal-spike-scan/results/x19 > shoal-spike-scan/results/x19-report.md
+
 # M23's exit (2026-10-31): the product's walk at the exit's commit on a side cluster `m23` of the lab's hosts at 4 GiB a
 # node, every scan setting its default: eight rounds of the cell beside a full scan of Big after a restart and of Keyword
 # (MovieByKeyword's stand-in, written into by X16's paced stream), Big and Keyword scanned alone beside that stream; the

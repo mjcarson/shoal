@@ -5419,10 +5419,30 @@ would answer otherwise, and the script runs there unchanged.
 
 | | |
 | --- | --- |
-| **Rank** | **any time**, optional, **to measure**: what a scan's archived page holds and copies, priced by [X19](../future-work/scans/spikes.md#x19-the-edges)'s huge partition. Found by [Resolved #370](resolved/scan-partition-past-its-budget.md) (2026-11-07) |
+| **Rank** | ~~**any time**, optional, **to measure**: what a scan's archived page holds and copies, priced by [X19](../future-work/scans/spikes.md#x19-the-edges)'s huge partition~~ **required before M24**, since [X19](../future-work/scans/the-edges.md#what-it-says-for-the-design) (2026-11-07): the user decided that a row that cannot be split is never refused for size, and a page that holds each archived row once scans two 16 MiB rows at once where it held one. Found by [Resolved #370](resolved/scan-partition-past-its-budget.md) (2026-11-07) |
 | **Impact** | Argued. A scan's page reads an archived partition into its wave's run buffer, and its merge's fold hands a record that needs no fold out as an aligned copy of it (`walk_fold` and `aligned`, `shoal-core/src/server/tables/persistent/sorted.rs` and `unsorted.rs`) while the run's buffer still holds it. The page draws both from the scan budget, so an archived partition costs a page twice its bytes, and a partition past half the budget is refused by name where the budget would hold it once. Every record starts at a sixteen byte boundary since [item 228](resolved/aligned-records.md), so the record already lies where a reader could validate it |
 | **Difficulty** | M. `WalkedPartition::bytes` is an owned `AlignedVec`, and every consumer takes it so: the partitions body ([F132](../features/whole-partitions-in-answers.md)), the drivers, the admin answer. A shared slice of the run's buffer, which [F120](../features/one-operation-a-record-read.md) already hands a walked record as, would have to be carried to each, and the run's buffer held until the page's answer is written |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | A page's run buffers live as long as its answer, so a page that hands out one record of a long run holds the whole run; the draw would follow the buffer, not the record |
 | **Benchmark** | [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2, an archived sorted partition at sizes up to the budget: a page's draw against its bytes, and its time, before and after |
+
+**Priced by X19** (2026-11-07, [its record](../future-work/scans/the-edges.md#e2-one-sorted-partition-past-a-page)):
+an archived 15 MiB partition of kibibyte rows drew 30.1 MiB of a four-shard node's 32 MiB budget, its read and
+its copy, and one of 17 MiB was refused by name; a 16 MiB inline object, a row no split can cut, needed about
+32 MiB, past the whole budget of a node of one or two shards. Since [Resolved #374](resolved/scan-draws-held-and-waited.md)
+a wave draws its partitions' copies with their reads, so a page that copies nothing draws them too: X19's filter
+that keeps nothing drew 8.1 MiB at a 4 MiB work bound, and at 16 MiB its pages outgrew the budget and waited for
+room, a page's p99 80 ms before that fix and 299 ms on it. With no copy a wave draws its reads alone.
+
+### O163. A partition the scan budget cannot hold is read, or encoded, before it is refused
+
+| | |
+| --- | --- |
+| **Rank** | **any time**, optional, and **moot once M24 lands**: M24 splits a sorted partition across pages and keeps a scan budget of at least the largest row, so nothing is left to refuse for size ([X19's decisions](../future-work/scans/the-edges.md#what-it-says-for-the-design)). Found by [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2 (2026-11-07) |
+| **Impact** | Measured, by X19 on europa in process: a resident 15 MiB sorted partition, past what a four-shard node's budget holds beside its encode steps' parts, was refused `ResponseTooLarge` after 226 ms of encode steps at every ask, and back-to-back asks of it raised the cell's insert p99 on its shard 2.8 times its p99 alone, more than any page that was served. An overlaid 17 MiB partition is read and folded for 259 ms before it is refused. Since [Resolved #370](resolved/scan-partition-past-its-budget.md) a page's draw is judged by what it would hold, but a resident partition's holding is known only as its steps encode it. ~~An archived 17 MiB partition is read whole before its merge's draw is refused, 178 ms~~: since [Resolved #374](resolved/scan-draws-held-and-waited.md) a wave draws a partition's copy with its read, so an archived one past the budget is refused before it is read |
+| **Difficulty** | S. A partition's size is known before it is read or encoded: an overlay's archived records from the map, a resident one's bytes from its charge. Judging those against the whole budget before the first read or step would refuse it at once |
+| **Depends on** | nothing |
+| **Blocks** | nothing |
+| **Tradeoff** | A resident partition's charge is an estimate of what its encode steps hold, so a refusal by charge alone could refuse one the steps would have fitted |
+| **Benchmark** | X19's E2 beside the cell: a page of a partition past the budget, its time to refusal and the cell's p99 beside it, before and after |
