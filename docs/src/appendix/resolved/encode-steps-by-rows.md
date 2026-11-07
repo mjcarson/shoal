@@ -40,8 +40,9 @@ A step is bounded by rows as well as bytes. `PieceAsk::rows` is the most rows it
 step takes a partition whole only if it fits in rows too.
 
 Each shard learns what a row of each table costs its encode steps (`EncodeCosts`,
-`shoal-core/src/server/shard/walk.rs`). A step of at least eight rows says it: the first outright,
-and each after it a quarter of the way. A step slowed by something else counts at most four times
+`shoal-core/src/server/shard/walk.rs`). A step of at least eight rows says it, ~~and only such a step~~ and
+since [item 372](encode-cost-relearned.md) a step of fewer that took every row the cost let it take: the
+first outright, and each after it a quarter of the way. A step slowed by something else counts at most four times
 what was learned, so one preempted step moves the cost at most 1.75 times.
 
 A step takes as many rows as `ENCODE_TIME`, 50 µs, half the budget, holds at that cost; before the
@@ -70,7 +71,10 @@ for a test.
   [item 350](encode-copy-deadline.md) nor more than its copy takes in `ENCODE_COPY_TIME`.
 - **A step's rows are learned from the step's own time on the loop**, never from its page's wait for
   it; since item 350, from its own cpu, never its wall.
-- **Only a step of enough rows teaches a row's cost**, so a step's lookup is never mistaken for one.
+- **Only a step of enough rows teaches a row's cost**, so a step's lookup is never mistaken for one;
+  ~~and only such a step~~ since [item 372](encode-cost-relearned.md) a step of fewer that took every row
+  its table's cost allowed teaches it too, since a cost below eight rows a step could otherwise never be
+  taught again.
 
 ## Still open
 

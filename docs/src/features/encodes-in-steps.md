@@ -71,8 +71,9 @@ to be waited for, so a test can change a copy under a page whose steps it holds.
 - **And by rows, at what a row has shown it costs** ([item 347](../appendix/resolved/encode-steps-by-rows.md)).
   ~~A step's bytes bound its hold.~~ A step's time is mostly per row, so 64 KiB of `Keyword`'s small
   rows held a Zen1 host's loop up to 477 µs. Each shard learns what a row of each table costs its
-  steps, from steps of eight rows or more, and a step takes as many rows as 50 µs holds, 32 until its
-  table's steps have shown it.
+  steps, from steps of eight rows or more, and since [item 372](../appendix/resolved/encode-cost-relearned.md)
+  from steps of fewer that took every row its cost allowed, and a step takes as many rows as 50 µs holds,
+  32 until its table's steps have shown it.
 - **And by its own copy's time** ([item 350](../appendix/resolved/encode-copy-deadline.md)). A count
   learned from other steps let pieces of `Keyword`'s large partitions take three to five times the rows
   50 µs holds, at twice the cpu a row, since whole partitions taken uncopied taught it. A piece's copy

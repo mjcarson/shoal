@@ -145,7 +145,9 @@ from a count learned elsewhere:
 - **A piece's deadline is set from its own step's start**, on its loop's thread, with nothing awaited.
 - **A piece's size is what `recounted` counts of its rows**, from its copies.
 - **The cursor moves strictly forward**: a piece's `last` is none only when no row lies past it.
-- **A row's cost is learned from a step's own cpu**, and only from a step of eight rows or more.
+- **A row's cost is learned from a step's own cpu**, and only from a step of eight rows or more, ~~and no
+  other~~ or since [item 372](encode-cost-relearned.md) from one of fewer that took every row its cost
+  allowed.
 
 ## Still open
 

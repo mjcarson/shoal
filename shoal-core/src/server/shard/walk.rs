@@ -628,8 +628,12 @@ impl EncodeCosts {
     /// * `held` - How long the step held its loop on its thread's own cpu
     /// * `rows` - How many rows it encoded
     fn learn(&mut self, table: TableId, held: Duration, rows: u32) {
-        // too few rows say more about the step's lookup than about a row
-        if rows < ENCODE_ROWS_LEARNED {
+        // too few rows say more about the step's lookup than about a row, unless they were every row
+        // the table's cost let the step take: then the cost is what held them few, and only such a
+        // step can show it was wrong, or one slow first step would hold the table's steps at a row
+        // or two for the shard's life ([item 372](../../../../docs/src/appendix/resolved/encode-cost-relearned.md))
+        let allowed = u32::try_from(self.rows_of(table)).unwrap_or(u32::MAX);
+        if rows < ENCODE_ROWS_LEARNED && rows < allowed {
             return;
         }
         let shown = (u64::try_from(held.as_nanos()).unwrap_or(u64::MAX) / u64::from(rows)).max(1);
@@ -2124,6 +2128,29 @@ mod tests {
             costs.learn(table, Duration::from_micros(16), 32);
         }
         assert_eq!(costs.rows_of(table), 100);
+    }
+
+    /// A table whose cost holds its steps below the rows a step needs to teach it is taught again
+    /// by every step that took all the rows its cost let it, so one slow first step never holds a
+    /// table's steps at a row or two for its shard's life
+    /// ([item 372](../../../../docs/src/appendix/resolved/encode-cost-relearned.md))
+    #[test]
+    fn a_tables_steps_are_taught_again_when_their_cost_holds_them_few() {
+        let table = TableId::of("Locked");
+        let mut costs = EncodeCosts::default();
+        // a cold first step, 20 rows in 200 µs: 10 µs a row, five rows a step
+        costs.learn(table, Duration::from_micros(200), 20);
+        assert_eq!(costs.rows_of(table), 5);
+        // steps of every row it lets them take, at half a microsecond a row, bring it back
+        for _ in 0..64 {
+            let rows = u32::try_from(costs.rows_of(table)).expect("a few rows");
+            costs.learn(table, Duration::from_nanos(500 * u64::from(rows)), rows);
+        }
+        assert!(costs.rows_of(table) >= 50, "held at {} rows a step", costs.rows_of(table));
+        // while a step cut short of its rows with too few teaches nothing, as before
+        let before = costs.rows_of(table);
+        costs.learn(table, Duration::from_micros(400), 4);
+        assert_eq!(costs.rows_of(table), before);
     }
 
     /// A driver's walk asks a shed page again after a while, up to its tries in all, and hands any

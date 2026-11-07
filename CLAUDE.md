@@ -1310,6 +1310,9 @@ cargo test -p shoal-core --lib tables::walk::reads::
 # (`EncodeCosts`), 32 before they have; `faults::fix_encode_row_cost` says a row's cost for a test
 cargo test -p shoal --test scan_encodes
 cargo test -p shoal-core --lib an_encode_steps_rows_are_learned_from_its_tables_steps
+# and a step of fewer than eight rows that took every row its table's cost allowed teaches the cost too, so one slow
+# first step never holds a table's steps at a row or two for its shard's life (Resolved #372)
+cargo test -p shoal-core --lib a_tables_steps_are_taught_again_when_their_cost_holds_them_few
 # and since item 350 a piece's copy ends once it has held its loop 25 µs (`ENCODE_COPY_TIME`, the clock read every fourth
 # row), a partition is taken whole and uncopied only within 64 rows, and a row's cost is learned from a step's own cpu;
 # `faults::slow_piece_rows` makes every row a piece copies cost a time on its thread's cpu

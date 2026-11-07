@@ -638,6 +638,7 @@
   - [364. A client dropped while its pool opened a connection logged an ERROR for it](appendix/resolved/dropped-client-connects-quietly.md)
   - [370. A partition the scan budget could not hold was shed on every ask, never refused by name](appendix/resolved/scan-partition-past-its-budget.md)
   - [371. A scan's page over partitions with no live row drew for each until it was shed, and never moved](appendix/resolved/scan-page-over-dead-partitions.md)
+  - [372. A table's encode steps could be held at a row or two for its shard's life by one slow first step](appendix/resolved/encode-cost-relearned.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)
