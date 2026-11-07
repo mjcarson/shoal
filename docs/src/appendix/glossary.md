@@ -550,7 +550,9 @@ shards. See [Partitioning](../architecture/partitioning.md#the-tablet-map).
 **Tablet walk** — A tablet's rows, or a key range of them, handed to a driver a page at a time
 in ascending key order ([F87](../features/tablet-walk.md)). Each page is read from its copy's
 state when it begins and reports that applied index, its *boundary*; the first page's is the
-walk's *floor*, which no later page goes below. The cursor is the last key a page handed out.
+walk's *floor*, which no later page goes below. The cursor is the last key a page ~~handed out~~
+covered, handed out or read and found to hold no live row
+([Resolved #371](resolved/scan-page-over-dead-partitions.md)).
 What M16's backfill reads a placement group's stripe rows by, and what the `walk` admin read and
 `tmdb-dataset-loader walk` ask a node's copy for. Not a scan a client can send.
 

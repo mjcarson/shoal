@@ -47,9 +47,12 @@ wire. It leans on [W2](ordering.md) for the order a cursor is a position in and 
   tell which tablets share a set today but not which group they are; the fixture's `SCAN` learns a
   tablet's group from its first page (`shoal/tests/cluster_fixture.rs:2026-2040`). A shard's tablets of
   one table belong to about as many groups as there are copies.
-- **A page's draw is at most 4 MiB** (`SCAN_MAX_BYTES`, `shoal-proto/src/shared/protocol/admin.rs:509`),
-  and a page that needs more than the whole scan budget is refused `ResponseTooLarge`
-  (`shoal-core/src/server/shard/walk.rs:548-566`). Nothing draws for a page's answer while it waits to
+- **A page's ~~draw~~ admission draws at most 4 MiB** (`SCAN_MAX_BYTES`, `shoal-proto/src/shared/protocol/admin.rs:509`),
+  and its reads draw past it, every archived record twice, its read and its merge's copy; a page that
+  needs more than the whole scan budget is refused `ResponseTooLarge`
+  (`shoal-core/src/server/shard/walk.rs:548-566`), ~~by each draw alone~~ counting everything it would
+  hold, by its partition's key, once it has covered no key
+  ([Resolved #370](../../appendix/resolved/scan-partition-past-its-budget.md)). Nothing draws for a page's answer while it waits to
   be written: its permits go back when the page is dropped (`walk.rs:287-289`).
 - **The body in partitions is built** since [F132](../../features/whole-partitions-in-answers.md)
   (2026-11-06), below the frames: the engine's partitions archive as `shoal-proto`'s layouts
@@ -303,9 +306,11 @@ A page always makes progress: it holds at least one partition, as the walk's doe
 cursor past what it read; only a page whose every tablet was refused, or whose deadline came before it
 covered a key, moves nothing, and is asked again. A sorted partition larger than the page is still one
 page at first, read whole, which is the walk's limit too: its answer passes the page's answer bytes by
-that one partition, up to the page's whole draw of 4 MiB. ~~the cursor's reserved suffix~~ The cursor's
+that one partition, up to ~~the page's whole draw of 4 MiB~~ what the node's scan budget holds of it
+beside its read, about half the budget, 4 MiB on a node of one shard and 16 MiB on one of four
+([Resolved #370](../../appendix/resolved/scan-partition-past-its-budget.md)). ~~the cursor's reserved suffix~~ The cursor's
 reserved position is where splitting one would land ([below](#the-cursor-and-the-resume-token)). Until
-then a sorted partition whose answer cannot fit that draw is refused `ResponseTooLarge` by its key, and
+then a sorted partition ~~whose answer cannot fit that draw~~ the budget cannot hold is refused `ResponseTooLarge` by its key, and
 ends its scan by name; whether M24 splits it instead is [X19](spikes.md#x19-the-edges)'s to decide.
 
 ### The cursor and the resume token

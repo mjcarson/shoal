@@ -33,7 +33,12 @@ them as the merge will count them, up to the page's bounds of partitions and byt
    records, before any of it is read ([F118](scan-budget.md)). Since [F128](device-time-pace.md) a
    wave holds at most what its device gives its scans in a second, and a page that has waited a
    second for its device ends short before its next. A wave the budget has no room for
-   ends the page short at the last partition it handed out, or sheds it if it handed out none.
+   ends the page short at the last ~~partition it handed out~~ key it covered, handed out or found to
+   hold no live row ([Resolved #371](../appendix/resolved/scan-page-over-dead-partitions.md)), or sheds
+   it if it covered none, refused by name if its partition never fits the budget
+   ([Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md)). Since Resolved #370 a
+   wave plans no partition past its first that the budget could not hold beside the rest, each counted
+   twice for its read and its merge's copy.
 3. **A reader of the page's own**, a task in the scan queue beside the merge, **issues the reads in
    the order the merge needs them**, each paced by its device before it is issued
    ([F119](scan-pacing.md)), at most sixteen in flight (`READS_IN_FLIGHT`).

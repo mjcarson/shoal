@@ -403,9 +403,10 @@ impl PendingWalk {
             return Ok(Ok(()));
         };
         let limit = self.bounds.limit.max(1);
-        // what the page holds already, counted as its merge counts it
+        // what the page holds already, counted as its merge counts it, the dead partitions it read
+        // past among its bytes (item 371)
         let mut count = page.partitions.len();
-        let mut bytes = page.bytes;
+        let mut bytes = page.bytes.saturating_add(page.passed);
         let mut resident = self.resident.iter().peekable();
         // the wave's whole records with their partitions' numbers, and its reads by when needed
         let mut records: Vec<(ArchiveEntry, u64)> = Vec::new();
@@ -453,6 +454,17 @@ impl PendingWalk {
             if !shadowed && matches!(ahead.state, ReadState::Unplanned) {
                 // a whole record goes into a run, and a chain is read alone
                 let partition_bytes = chain_bytes(&ahead.chain);
+                // past the wave's first partition, none the budget could not hold with the rest,
+                // each beside the copy its merge makes and a run's gap: a wave read ahead of a
+                // first partition the budget holds alone left it no room, and the page was shed
+                // on every ask (item 370)
+                let wave_need = planned_bytes
+                    .saturating_add(partition_bytes)
+                    .saturating_mul(2)
+                    .saturating_add((planned as u64 + 1).saturating_mul(RUN_GAP));
+                if planned > 0 && draws.as_deref().is_some_and(|draws| !draws.could_hold(wave_need)) {
+                    break;
+                }
                 if ahead.chain.fragments.is_empty() {
                     records.push((ahead.chain.base, seq));
                 } else {

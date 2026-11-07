@@ -202,8 +202,11 @@ So the body takes both, and M24's outbox writes the parts as they are.
 - **Nothing carries a body yet.** The frames, `.partitions()`, the request's refusals of a filter, a
   projection, a listing and a generated table, and `UnknownLayout` (75) are all M24's. Until then a body
   is written and read in process, by the tests.
-- **A sorted partition larger than a page's whole draw is still handed out.** Nothing refuses it by key:
-  Q36's `ResponseTooLarge` by key is M24's, unless X19 decides to split such a partition across pages.
+- **A sorted partition larger than a page's whole draw is still handed out.** ~~Nothing refuses it by key:
+  Q36's `ResponseTooLarge` by key is M24's~~ The walk refuses one by its key only once the scan budget
+  cannot hold it beside its read, about half the budget, since
+  [Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md); one under that is handed out
+  whole, past the 4 MiB the Q36 record named, unless X19 decides to split such a partition across pages.
 - **The client's bound on a body is the caller's** (`PageExpect::max_body`). M24 sets it from the page
   it asked for.
 - **`check_disk` and `size` cross the wire and mean nothing to a client.** They are the engine's, and

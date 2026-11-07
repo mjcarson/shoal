@@ -74,7 +74,7 @@ flowchart LR
 | **Total** | Every partition has one place, or a scan can miss it or hand it out twice | Every partition is a `u64`, and two keys that share one are one partition already |
 | **Stable** | A position written down has to mean the same thing later | The hash is a persistence format, frozen |
 | **Splittable** | A scan's parts run in parallel, each over a range that can be named | A tablet is one contiguous range of the order, and a request can carry many |
-| **Resumable** | A scan stops and starts, on another copy, after a restart | The cursor is the last key handed out; the next page starts past it |
+| **Resumable** | A scan stops and starts, on another copy, after a restart | The cursor is the last key ~~handed out~~ covered, handed out or not ([Resolved #371](../../appendix/resolved/scan-page-over-dead-partitions.md)); the next page starts past it |
 | **Free of places** | Copies move, lead changes, nodes restart | A position names a key, never a node; a later tablet split takes one more bit and keeps every position |
 | *Meaningful* | Nothing, for a scan that wants every row | It is not |
 

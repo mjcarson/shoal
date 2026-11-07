@@ -29,7 +29,10 @@ the walk for. The user decided three things on 2026-10-13, before anything was b
 - **The walk is monotone, from a floor.** Each page is read from its copy's state when the page
   begins. Every partition live when the first page begins, the walk's floor, and still live when
   the walk reaches its key is handed out exactly once, never older than the floor. Nothing is
-  held between pages, and the cursor is the last key handed out.
+  held between pages, and the cursor is the last key ~~handed out~~ the page covered, handed out or
+  read and found to hold no live row
+  ([Resolved #371](../appendix/resolved/scan-page-over-dead-partitions.md)), so a page may end holding
+  no partition with its cursor moved past the dead ones it read.
 - **A table's resident rows are held by tablet**, so a walk reads one tablet's resident
   partitions and not the whole table's, and every other question about one tablet does too.
 - **An operator asks through an admin read**, answered by the node it reaches from the copy that
@@ -262,8 +265,8 @@ placement group that holds it.
   map or nothing; a removal repoints the map moved into its place in the same step.
 - **Nothing on `ResidentPartitions` is traced or profiled.** Every query reaches a partition
   through it.
-- **A walk's keys ascend, each once.** The cursor is the last key handed out, and the next page
-  starts past it.
+- **A walk's keys ascend, each once.** The cursor is the last key ~~handed out~~ covered, at or past
+  the last handed out (Resolved #371), and the next page starts past it.
 
 ## Performance
 

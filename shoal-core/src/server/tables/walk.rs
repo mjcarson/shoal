@@ -353,6 +353,13 @@ pub struct WalkRows {
     pub bytes: u64,
     /// Where the next page starts, or none once the range is walked
     pub next: Option<u64>,
+    /// The last key the page's merge covered, handed out or read and found to hold no live row:
+    /// where a page that ends short of its bounds goes on from
+    /// ([item 371](../../../../docs/src/appendix/resolved/scan-page-over-dead-partitions.md))
+    pub covered: Option<u64>,
+    /// The bytes of the archived partitions its merge read and found to hold no live row, which
+    /// count toward its byte bound as the bytes it hands out do (item 371)
+    pub passed: u64,
     /// How many partitions came from memory
     pub resident: u32,
     /// How many came from an archive, merged with an overlay or not
@@ -422,6 +429,14 @@ impl PageDraws {
     /// What the budget shed, once its wait ran out or at once for a page past the whole budget.
     async fn cover(&mut self, more: u64) -> Result<(), crate::server::budget::Shed> {
         let wanted = self.held.saturating_add(more);
+        // a page that would hold more than the whole budget is never given it however long it
+        // waits, so it is told at once, and its partition refused by name if it holds nothing else
+        // (item 370): judged by one draw alone, past half the budget the second of a partition's
+        // two draws found no room, and the page was shed on every ask
+        let limit = self.budget.limit();
+        if wanted > limit {
+            return Err(crate::server::budget::Shed { needed: wanted, limit });
+        }
         if wanted > self.drawn {
             let permit = self.budget.draw(wanted - self.drawn, DRAW_WAIT).await?;
             self.drawn += permit.bytes();
@@ -440,6 +455,18 @@ impl PageDraws {
     fn release(&mut self, bytes: u64) {
         // what it drew it keeps, and only its count of what it holds moves
         self.held = self.held.saturating_sub(bytes);
+    }
+
+    /// Whether the page could hold `more` bytes besides what it holds within the whole budget,
+    /// which a wave asks of each partition past its first before it plans it (item 370)
+    ///
+    /// # Arguments
+    ///
+    /// * `more` - The bytes it would hold
+    #[must_use]
+    pub(super) fn could_hold(&self, more: u64) -> bool {
+        // what it holds, and the more, against everything the budget may hold
+        self.held.saturating_add(more) <= self.budget.limit()
     }
 }
 
@@ -1134,7 +1161,7 @@ impl PendingWalk {
                             return Ok(self.ended(page, Some(next), draws, pace.as_ref()));
                         }
                         if let Err(shed) = self.plan_reads(&page, draws.as_mut(), pace.as_ref()).await? {
-                            return self.short(page, &shed, draws, pace.as_ref());
+                            return self.short(page, key, &shed, draws, pace.as_ref());
                         }
                     }
                     self.reads.wait_front().await?;
@@ -1173,7 +1200,7 @@ impl PendingWalk {
                             made = Some(pieces);
                             (None, None, ReadState::Unplanned)
                         }
-                        Err(shed) => return self.short(page, &shed, draws, pace.as_ref()),
+                        Err(shed) => return self.short(page, key, &shed, draws, pace.as_ref()),
                     }
                 }
                 other => (other, chain, state),
@@ -1191,12 +1218,16 @@ impl PendingWalk {
                     return Ok(self.ended(page, Some(next), draws, pace.as_ref()));
                 }
             }
-            let shed = match (draws.as_mut(), chain.as_ref(), reads) {
-                (Some(draws), Some(chain), true) => draws.cover(chain_bytes(chain)).await.err(),
+            let drew = match (draws.as_ref(), chain.as_ref(), reads) {
+                (Some(_), Some(chain), true) => chain_bytes(chain),
+                _ => 0,
+            };
+            let shed = match draws.as_mut() {
+                Some(draws) if drew > 0 => draws.cover(drew).await.err(),
                 _ => None,
             };
             if let Some(shed) = shed {
-                return self.short(page, &shed, draws, pace.as_ref());
+                return self.short(page, key, &shed, draws, pace.as_ref());
             }
             // and one the merge reads alone waits for its device's idle time under its ceiling,
             // or its trickle, as the reader's reads did before they were issued (F119)
@@ -1264,7 +1295,7 @@ impl PendingWalk {
             };
             // the work counted into a step, which a scan's page yields at (F117)
             steps.take(handled).await;
-            // hand it out, every piece of it, and stop once the page's bounds are met
+            // hand it out, every piece of it
             if let Some((rows, mut pieces, piece_rows)) = walked {
                 let size: u64 = pieces.iter().map(|piece| piece.len() as u64).sum();
                 page.bytes = page.bytes.saturating_add(size);
@@ -1278,23 +1309,35 @@ impl PendingWalk {
                     more: pieces,
                     more_rows,
                 });
-                if let Some(pace) = pace.as_ref() {
-                    pace.progressed();
+            } else {
+                // a partition with no live row hands out nothing: what the merge drew to hand it out
+                // goes back, and what it read counts toward the page's bound as bytes handed out
+                // do, so a page over dead partitions ends at its bound as any page does, rather
+                // than planning and drawing past every one of them until it is shed (item 371)
+                if let Some(draws) = draws.as_mut() {
+                    draws.release(drew);
                 }
-                if page.partitions.len() >= limit || page.bytes >= self.bounds.max_bytes {
-                    // nothing left to read means the range is done, not the page
-                    let more = !self.resident.is_empty()
-                        || self.reads.head(&mut self.archived).await?.is_some()
-                        || self.end < self.bounds.high;
-                    return Ok(self.ended(page, more.then_some(key), draws, pace.as_ref()));
-                }
+                page.passed = page.passed.saturating_add(handled as u64);
+            }
+            // the key is covered either way, which is the page moving and where it goes on from
+            page.covered = Some(key);
+            if let Some(pace) = pace.as_ref() {
+                pace.progressed();
+            }
+            // and the page stops once its bounds are met
+            if page.partitions.len() >= limit || page.bytes.saturating_add(page.passed) >= self.bounds.max_bytes {
+                // nothing left to read means the range is done, not the page
+                let more = !self.resident.is_empty()
+                    || self.reads.head(&mut self.archived).await?.is_some()
+                    || self.end < self.bounds.high;
+                return Ok(self.ended(page, more.then_some(key), draws, pace.as_ref()));
             }
         }
     }
 
-    /// Where a scan's page that its device has held back past its bound ends, once it holds a
-    /// partition and no read a wave paid for is still ahead of its merge: at the last partition it
-    /// handed out (F128)
+    /// Where a scan's page that its device has held back past its bound ends, once it has covered
+    /// a key and no read a wave paid for is still ahead of its merge: at the last key it covered,
+    /// handed out or found to hold no live row (F128, item 371)
     ///
     /// # Arguments
     ///
@@ -1303,7 +1346,7 @@ impl PendingWalk {
     fn paced_out(&self, page: &WalkRows, pace: Option<&PagePace>) -> Option<u64> {
         // the merge's waits and its readers' together, and a wave's reads handed out first
         let pace = pace?;
-        let last = page.partitions.last()?.key;
+        let last = page.covered?;
         let waited = pace.waited() + self.reads.paced() >= PACED_BOUND;
         (waited && !self.reads.holds_reads()).then_some(last)
     }
@@ -1331,35 +1374,42 @@ impl PendingWalk {
         page
     }
 
-    /// The page as a draw on its budget left it: short at the last partition it handed out, or
-    /// refused if it handed out none or a draw could never fit the whole budget (F118)
+    /// The page as a draw on its budget left it: short at the last key it covered, or refused if
+    /// it covered none (F118)
+    ///
+    /// A page that covered a key ends short there whatever shed it, even a draw past the whole
+    /// budget: its next page starts at the partition that did not fit, alone, and is refused by
+    /// that partition's key if it never fits on its own (item 370).
     ///
     /// # Arguments
     ///
     /// * `page` - The page
+    /// * `key` - The partition whose draw was shed
     /// * `shed` - What the budget shed
     /// * `draws` - The page's draws on its node's scan budget
     /// * `pace` - The page's pace through its device
     ///
     /// # Errors
     ///
-    /// The budget's refusal, for a page that could hand out nothing.
+    /// The budget's refusal, naming the partition, for a page that covered no key.
     fn short(
         &self,
         page: WalkRows,
+        key: u64,
         shed: &Shed,
         draws: Option<PageDraws>,
         pace: Option<&PagePace>,
     ) -> Result<WalkRows, ServerError> {
-        // a page holding partitions ends short where it stands, its next page going on from them
-        if page.partitions.is_empty() || shed.never_fits() {
+        // a page that covered no key has nothing to end at, and is refused
+        let Some(covered) = page.covered else {
             return Err(ServerError::Shoal(ShoalError::ScanBudget {
                 needed: shed.needed,
                 limit: shed.limit,
+                key,
             }));
-        }
-        let next = page.partitions.last().map(|partition| partition.key);
-        Ok(self.ended(page, next, draws, pace))
+        };
+        // one that covered some ends short where it stands, its next page going on from them
+        Ok(self.ended(page, Some(covered), draws, pace))
     }
 
     /// An archived partition's bytes for this page: as the page's reader read them, or read now

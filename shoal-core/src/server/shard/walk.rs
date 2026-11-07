@@ -556,19 +556,24 @@ pub struct QueuedCapture {
 /// A refusal of a scan's page that found no room in its node's scan budget
 ///
 /// Shed, to be asked again after a while, unless it needed more than the whole budget holds,
-/// which no wait answers ([F118](../../../../docs/src/features/scan-budget.md)).
+/// which no wait answers ([F118](../../../../docs/src/features/scan-budget.md)), and which names the
+/// partition that did not fit when a partition was what it needed the room for
+/// ([item 370](../../../../docs/src/appendix/resolved/scan-partition-past-its-budget.md)).
 ///
 /// # Arguments
 ///
 /// * `shed` - What the budget shed
-fn scan_refusal(shed: Shed) -> WalkRefusal {
+/// * `key` - The partition that needed the room, if the page's reads did
+fn scan_refusal(shed: Shed, key: Option<u64>) -> WalkRefusal {
     if shed.never_fits() {
+        // the page's partition, by its key, or the page itself when its admission was too large
+        let what = match key {
+            Some(key) => format!("partition {key:016x} needs a scan's page to hold {} bytes", shed.needed),
+            None => format!("a scan's page needs {} bytes", shed.needed),
+        };
         WalkRefusal::shed(
             ErrorCode::ResponseTooLarge,
-            format!(
-                "a scan's page needs {} bytes, past the whole scan budget of {}; raise resources.scan_memory",
-                shed.needed, shed.limit
-            ),
+            format!("{what}, past the whole scan budget of {}; raise resources.scan_memory", shed.limit),
             ShedCause::Budget,
         )
     } else {
@@ -1241,7 +1246,7 @@ where
                     let bytes = page_bytes(&ask);
                     budget
                         .try_draw(bytes)
-                        .ok_or_else(|| scan_refusal(budget.note_shed(bytes)))?
+                        .ok_or_else(|| scan_refusal(budget.note_shed(bytes), None))?
                 }
             };
             self.walks.queued += 1;
@@ -1499,7 +1504,7 @@ where
                 let mut total: u64 = drawn.iter().map(Permit::bytes).sum();
                 if captured > total {
                     let more = captured - total;
-                    drawn.push(budget.try_draw(more).ok_or_else(|| scan_refusal(budget.note_shed(more)))?);
+                    drawn.push(budget.try_draw(more).ok_or_else(|| scan_refusal(budget.note_shed(more), None))?);
                     total += more;
                 }
                 Some(PageDraws::new(budget, total, captured))
@@ -1773,8 +1778,8 @@ where
         let answer = match (changed, outcome) {
             (Some(refusal), _) => Err(refusal),
             // a scan page whose reads found no room in the scan budget is shed by it (F118)
-            (None, Err(ServerError::Shoal(ShoalError::ScanBudget { needed, limit }))) => {
-                Err(scan_refusal(Shed { needed, limit }))
+            (None, Err(ServerError::Shoal(ShoalError::ScanBudget { needed, limit, key }))) => {
+                Err(scan_refusal(Shed { needed, limit }, Some(key)))
             }
             // a record that failed its checksum quarantines its copy, as a read that met it would
             (None, Err(ServerError::Shoal(ShoalError::CorruptArchive {
@@ -2001,7 +2006,7 @@ where
                                 }
                             }
                             Err(shed) => {
-                                let _ = reply.try_send(Err(scan_refusal(shed)));
+                                let _ = reply.try_send(Err(scan_refusal(shed, None)));
                             }
                         }
                     })

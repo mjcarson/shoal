@@ -376,6 +376,8 @@ flowchart LR
         I368["Item 368: a B-tree's count<br>unchecked by bytecheck"]
         I364["✅ Item 364: a dropped client's<br>last connect logs an ERROR"]:::done
         I362["✅ Item 362: a bundle its access<br>check refuses ended its node"]:::done
+        I370["✅ Item 370: a partition past half<br>the scan budget shed for ever"]:::done
+        I371["✅ Item 371: a page over dead<br>partitions never moved"]:::done
         I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done
         O140["✅ O140 A resident read's tail<br>beside inserts (optional)"]:::done
         O156["✅ O156 An integer sort key beside<br>a padded string (optional)"]:::done
@@ -384,6 +386,7 @@ flowchart LR
         O159["✅ O159 A segment's checkpoint<br>holds a shard's loop"]:::done
         O160["O160 A shard's tick and a<br>sealed segment (optional)"]:::optional
         O161["✅ O161 A WAL batch synced by a flush,<br>not a FUA write (optional)"]:::done
+        O162["O162 A walked archived partition<br>copied beside its run (optional)"]:::optional
     end
 ```
 
@@ -501,6 +504,17 @@ lost archive, counted and warned of once, and goes on, and its box is green
 [Item 363](../../appendix/known-issues.md#363-a-copy-that-lost-an-archive-is-not-repaired) was found by
 that fix: a cluster copy that lost an archive keeps refusing its records and is never repaired from its
 peers. It waits on no gate.
+[Item 370](../../appendix/resolved/scan-partition-past-its-budget.md) and
+[item 371](../../appendix/resolved/scan-page-over-dead-partitions.md) were found by reading the walk while
+[X19](spikes.md#x19-the-edges) was planned (2026-11-07): a partition past half the scan budget, which a
+page holds twice, was shed on every ask and never refused by name, and a page over partitions every row
+of which was deleted drew for each until it was shed and never moved its cursor, so either scan never
+finished. The user chose to fix both inside X19, and both are fixed the same day: a page's draw is judged
+by what it would hold, a partition past the budget refused by its key, and every key a page covers moves
+it, dead bytes counting toward its bound. Their boxes are green.
+[O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)
+was found by item 370's fix: a walked archived partition is copied while its run's buffer holds it, so a
+page holds it twice. It is optional, any time, and X19's huge partition prices it.
 [Item 364](../../appendix/resolved/dropped-client-connects-quietly.md)
 was found in O156's runs on titan (2026-11-05): a client dropped while its pool was opening a connection
 logged an ERROR at the hand-off to its stopped proxy, in every bench run. It is fixed (2026-11-06): the
@@ -680,6 +694,8 @@ flowchart TB
         I368["Item 368: a B-tree's count<br>unchecked by bytecheck"]
         I364["✅ Item 364: a dropped client's<br>last connect logs an ERROR"]:::done
         I362["✅ Item 362: a bundle its access<br>check refuses ended its node"]:::done
+        I370["✅ Item 370: a partition past half<br>the scan budget shed for ever"]:::done
+        I371["✅ Item 371: a page over dead<br>partitions never moved"]:::done
         I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done
         O140["✅ O140 A resident read's tail<br>beside inserts (optional)"]:::done
         O156["✅ O156 An integer sort key beside<br>a padded string (optional)"]:::done
@@ -688,6 +704,7 @@ flowchart TB
         O159["✅ O159 A segment's checkpoint<br>holds a shard's loop"]:::done
         O160["O160 A shard's tick and a<br>sealed segment (optional)"]:::optional
         O161["✅ O161 A WAL batch synced by a flush,<br>not a FUA write (optional)"]:::done
+        O162["O162 A walked archived partition<br>copied beside its run (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR

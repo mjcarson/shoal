@@ -1252,11 +1252,15 @@ cargo test -p shoal-core --lib -- shard::walk::tests
 cargo test -p shoal-core --lib -- steps::tests idle::tests
 cargo test -p shoal --test tablet_walk
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_scan_page_reports_the_boundary_of_its_capture
-# a budget for transient read buffers (F118): every buffer a scan's page holds drawn from `resources.scan_memory` (4 MiB a
-# shard unless set, none with scans off) before it is allocated - the bound off the loop, the capture's excess, each
+# a budget for transient read buffers (F118): every buffer a scan's page holds drawn from `resources.scan_memory` (8 MiB a
+# shard unless set since F125, none with scans off) before it is allocated - the bound off the loop, the capture's excess, each
 # archived record (`PageDraws`) - shed `Shedding` after 250 ms or refused `ResponseTooLarge`; the object store's budget
 # is the same kind (`server/budget.rs`), and the admission binary's tests take one turn each
 cargo test -p shoal-core --lib -- budget conf::tests draws_tests
+# a partition no scan budget holds beside its read is refused `ResponseTooLarge` by its key at once, a draw judged by what
+# the page would hold, and a wave reads no further ahead than the budget holds (Resolved #370); a page over partitions with
+# no live row ends at its bound past them, every key it covers moving it (Resolved #371). Its own binary, a budget of 2 MiB
+cargo test -p shoal --test scan_edges
 # a scan's archived reads paced by their device's idle time (F119): one `TablePace` a device the node's tables' archives
 # are on (`server/scans.rs`), every scan byte drawn from its ceiling (`scans.ceiling`, 100 MiB/s) and from its trickle
 # (`scans.trickle`, 2 MiB/s) too while any shard has a get's or a write's partition read in flight on the device, counted

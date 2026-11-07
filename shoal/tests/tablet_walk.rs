@@ -350,10 +350,14 @@ fn walk_tablets(
                 });
             }
             assert!(page.partitions.len() <= limit as usize);
-            // the cursor is the last key handed out, and a page short of its bound ends the range
+            // the cursor is a key of the tablet at or past the last key handed out and past the
+            // last cursor, since a page that read partitions with no live row goes on past them
+            // (item 371), and a page short of its bound ends the range
             match page.next {
                 Some(next) => {
-                    assert_eq!(Some(next), page.partitions.last().map(|partition| partition.key));
+                    assert_eq!(tablet_of(next), usize::from(tablet));
+                    assert!(page.partitions.last().is_none_or(|partition| next >= partition.key));
+                    assert!(ask.after.is_none_or(|after| next > after), "the cursor did not move");
                     ask.after = Some(next);
                 }
                 None => break,

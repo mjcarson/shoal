@@ -1,0 +1,404 @@
+//! A scan's page at the edges of what its node's scan budget holds
+//! ([X19](../../docs/src/future-work/scans/spikes.md#x19-the-edges))
+//!
+//! A scan's page draws every buffer it holds from its node's scan budget before the buffer is
+//! allocated ([F118](../../docs/src/features/scan-budget.md)). These walk a sorted table on a
+//! standalone node in process, with a budget of a few mebibytes, at the two edges X19 found it
+//! wrong at: one partition the budget cannot hold beside the buffer it was read into, which was
+//! shed on every ask and never refused by name
+//! ([item 370](../../docs/src/appendix/resolved/scan-partition-past-its-budget.md)), and a tablet of
+//! partitions every row of which was deleted, whose page drew for every dead record it read
+//! until it was shed, and was asked again from the same cursor for ever
+//! ([item 371](../../docs/src/appendix/resolved/scan-page-over-dead-partitions.md)).
+
+use deepsize2::DeepSizeOf;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::client::Shoal;
+use shoal::server::shard::walk::{WalkAsk, WalkPage, WalkRefusal};
+use shoal::shared::identity::TableId;
+use shoal::shared::placement::tablet_of;
+use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::traits::PartitionKeySupport;
+use shoal::storage::FileSystem;
+use shoal::tables::PersistentSortedTable;
+use shoal::server::conf::Conf;
+use shoal::ShoalPool;
+use shoal_derive::{db, ShoalSortedTable};
+use std::time::{Duration, Instant};
+
+mod utils;
+use utils::TestError;
+
+/// A row of the sorted table the scans walk
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "EdgeDb")]
+pub struct Wide {
+    /// The partition key
+    #[shoal(partition)]
+    pub group: u64,
+    /// The sort key, zero padded so it sorts as its number
+    #[shoal(sort)]
+    pub seq: String,
+    /// A kibibyte of bytes, so a row has a size
+    pub body: String,
+}
+
+/// A schema of one sorted table
+#[db]
+pub struct EdgeDb {
+    /// The table walked
+    pub wide: PersistentSortedTable<Wide, FileSystem>,
+}
+
+/// The scan budget every test here runs its node with: a few partitions' room, so an edge is
+/// reached with megabytes rather than the hundreds a default node would need
+const SCAN_MEMORY: usize = 2 << 20;
+
+/// A row of a group
+///
+/// # Arguments
+///
+/// * `group` - Its partition
+/// * `seq` - Its place in the partition
+fn wide(group: u64, seq: u64) -> Wide {
+    Wide {
+        group,
+        seq: format!("{seq:06}"),
+        body: "x".repeat(1024),
+    }
+}
+
+/// The partition key of a group
+///
+/// # Arguments
+///
+/// * `group` - The group
+fn key_of(group: u64) -> u64 {
+    wide(group, 0).get_partition_key()
+}
+
+/// The first groups past `from` whose partitions all lie in one tablet, and that tablet
+///
+/// # Arguments
+///
+/// * `from` - Where to start looking
+/// * `count` - How many groups
+fn groups_in_one_tablet(from: u64, count: usize) -> (u16, Vec<u64>) {
+    // the tablet of the first group, and every later group hashed into it
+    let tablet = tablet_of(key_of(from));
+    let groups: Vec<u64> = (from..)
+        .filter(|group| tablet_of(key_of(*group)) == tablet)
+        .take(count)
+        .collect();
+    (u16::try_from(tablet).expect("a tablet is twelve bits"), groups)
+}
+
+/// A node's conf for these tests: every loop evicts what has been compacted, so a partition
+/// written before a start is read from its archive after it, and a scan budget of
+/// [`SCAN_MEMORY`]
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage
+fn conf(temp_dir: &tempfile::TempDir) -> Conf {
+    let mut conf = utils::build_config(temp_dir);
+    conf.resources.memory = 1;
+    conf.resources.scan_memory = Some(SCAN_MEMORY);
+    conf
+}
+
+/// Wait until a driver's walk of the tablets finds nothing of them in memory, so every page after
+/// reads its partitions from their archives
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `tablets` - The tablets
+fn until_evicted(pool: &ShoalPool<EdgeDb>, tablets: &[u16]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // every page of every tablet, as a driver walks it, counting what came from memory
+        let mut resident = 0u32;
+        for tablet in tablets {
+            let mut ask = WalkAsk::tablet(TableId::of("Wide"), *tablet);
+            loop {
+                let page = pool.walk(ask).expect("the node took the page").expect("a driver's page");
+                resident += page.resident;
+                match page.next {
+                    Some(next) => ask.after = Some(next),
+                    None => break,
+                }
+            }
+        }
+        if resident == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{resident} partitions never left memory");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Insert every row through the client, a bundle at a time
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `rows` - The rows
+async fn insert_all(client: &Shoal<EdgeDbClient>, rows: &[Wide]) -> Result<(), TestError> {
+    for chunk in rows.chunks(500) {
+        let mut bundle = client.query();
+        for row in chunk {
+            bundle = bundle.add(row.clone());
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write failed");
+        }
+    }
+    Ok(())
+}
+
+/// Delete every row of the groups through the client, a bundle at a time
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `groups` - The groups
+/// * `rows` - How many rows each holds
+async fn delete_all(client: &Shoal<EdgeDbClient>, groups: &[u64], rows: u64) -> Result<(), TestError> {
+    let deletes: Vec<(u64, u64)> = groups.iter().flat_map(|group| (0..rows).map(move |seq| (*group, seq))).collect();
+    for chunk in deletes.chunks(500) {
+        let mut bundle = client.query();
+        for (group, seq) in chunk {
+            bundle = bundle.add(WideDelete::new(*group, format!("{seq:06}")));
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a delete failed");
+        }
+    }
+    Ok(())
+}
+
+/// Ask one page of a scan of a tablet, after a cursor
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `tablet` - The tablet
+/// * `after` - The cursor, none for the tablet's first page
+fn scan_page(pool: &ShoalPool<EdgeDb>, tablet: u16, after: Option<u64>) -> Result<WalkPage, WalkRefusal> {
+    let mut ask = WalkAsk::tablet(TableId::of("Wide"), tablet).as_scan();
+    ask.after = after;
+    pool.walk(ask).expect("the node took the page")
+}
+
+/// Ask a scan of a tablet until it is walked whole or refused, asking a shed page again from
+/// where it was, as a client's scan does, for a while at most
+///
+/// Returns the pages it took and the partitions they handed out, or the refusal that ended it
+/// and how many times it was shed first.
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `tablet` - The tablet
+/// * `patience` - How long a scan goes on asking pages that are shed
+fn scan_tablet(pool: &ShoalPool<EdgeDb>, tablet: u16, patience: Duration) -> Result<Scanned, (WalkRefusal, u32)> {
+    let started = Instant::now();
+    let mut scanned = Scanned::default();
+    let mut after = None;
+    let mut sheds = 0u32;
+    loop {
+        match scan_page(pool, tablet, after) {
+            Ok(page) => {
+                scanned.pages += 1;
+                scanned.partitions += page.partitions.len();
+                scanned.reads += page.reads;
+                // what the page drew beside its admission, which it held until it was dropped
+                let drawn: u64 = page.drawn.iter().map(|permit| permit.bytes()).sum();
+                scanned.most_drawn = scanned.most_drawn.max(drawn);
+                // a cursor never goes back, and stays in its tablet
+                if let Some(next) = page.next {
+                    assert!(after.is_none_or(|after| next > after), "the cursor went back to {next:016x}");
+                    assert_eq!(tablet_of(next), usize::from(tablet), "the cursor left its tablet");
+                }
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => return Ok(scanned),
+                }
+            }
+            // a shed page is asked again from where it was, while the scan's patience lasts
+            Err(refusal) if refusal.is_transient() && started.elapsed() < patience => {
+                sheds += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(refusal) => return Err((refusal, sheds)),
+        }
+    }
+}
+
+/// What a scan of a tablet came to
+#[derive(Debug, Default)]
+struct Scanned {
+    /// The pages it took
+    pages: u64,
+    /// The partitions they handed out
+    partitions: usize,
+    /// The archive reads they issued
+    reads: u64,
+    /// The most any page drew from the scan budget past its admission
+    most_drawn: u64,
+}
+
+/// A partition the node's scan budget cannot hold beside the buffer it was read into is refused
+/// `ResponseTooLarge` by its key at once, archived or resident, and never shed to be asked again;
+/// one the budget holds is handed out whole
+/// ([item 370](../../docs/src/appendix/resolved/scan-partition-past-its-budget.md))
+///
+/// A page holds an archived record's read and the copy its fold makes at once, and a resident
+/// partition's steps beside the pieces its fold makes, so a partition of `S` bytes needs about
+/// `2S` of the budget. Each draw was judged alone: past half the budget the second draw found no
+/// room within its wait, and the page, holding nothing, was shed, every time, so the scan was
+/// asked again until its patience ran out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_no_scan_budget_holds_is_refused_by_name() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    // a partition of about 1.5 MiB, past half the budget, and one of about 0.4 MiB, under it,
+    // each alone in a tablet of its own
+    let (large_tablet, large) = groups_in_one_tablet(0, 1);
+    let (small_tablet, small) = (1..)
+        .map(|from| groups_in_one_tablet(from, 1))
+        .find(|(tablet, _)| *tablet != large_tablet)
+        .expect("another tablet");
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = (0..1_500).map(|seq| wide(large[0], seq)).chain((0..400).map(|seq| wide(small[0], seq))).collect();
+    insert_all(&client, &rows).await?;
+    // a start compacts every intent log, so after one both are read from their archives
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[large_tablet, small_tablet]);
+    // the small one is handed out whole
+    let scanned = scan_tablet(&pool, small_tablet, Duration::from_secs(5)).expect("the small partition was refused");
+    assert_eq!(scanned.partitions, 1);
+    // the large one is refused by name at once, and by its key, every time it is asked
+    for _ in 0..3 {
+        let started = Instant::now();
+        let (refusal, sheds) = scan_tablet(&pool, large_tablet, Duration::from_secs(2)).expect_err("a partition past the budget was handed out");
+        assert_eq!(refusal.code, ErrorCode::ResponseTooLarge, "{refusal:?} after {sheds} sheds");
+        assert_eq!(sheds, 0, "the page was shed {sheds} times before it was refused");
+        assert!(refusal.msg.contains(&format!("{:016x}", key_of(large[0]))), "{refusal:?}");
+        assert!(started.elapsed() < Duration::from_millis(250), "the refusal waited {:?}", started.elapsed());
+    }
+    // a resident partition as large, written after the start and kept in its log, is refused so too
+    let (resident_tablet, resident) = (2..)
+        .map(|from| groups_in_one_tablet(from, 1))
+        .find(|(tablet, _)| *tablet != large_tablet && *tablet != small_tablet)
+        .expect("a third tablet");
+    let rows: Vec<Wide> = (0..1_500).map(|seq| wide(resident[0], seq)).collect();
+    insert_all(&client, &rows).await?;
+    let (refusal, sheds) = scan_tablet(&pool, resident_tablet, Duration::from_secs(2)).expect_err("a resident partition past the budget was handed out");
+    assert_eq!(refusal.code, ErrorCode::ResponseTooLarge, "{refusal:?} after {sheds} sheds");
+    assert_eq!(sheds, 0, "the resident page was shed {sheds} times before it was refused");
+    // nothing was ever drawn past the budget, and every draw came back
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A wave of a scan's archived reads plans no partition past its first that the budget could not
+/// hold beside the rest, so two partitions each within the budget alone, read ahead together past
+/// it, are each handed out, a page each, and neither is shed nor refused
+/// ([item 370](../../docs/src/appendix/resolved/scan-partition-past-its-budget.md))
+///
+/// A page whose bound one partition does not reach plans the next into its wave too, and each is
+/// held once as its read and once as its merge's copy: two of 0.9 MiB under a budget of 2 MiB need
+/// 3.6 MiB together, so the first's copy found no room behind the wave's reads, and the page,
+/// holding nothing yet, was shed on every ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wave_reads_no_further_ahead_than_its_budget_holds() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    // two partitions of about 0.9 MiB in one tablet, each under half the budget
+    let (tablet, groups) = groups_in_one_tablet(0, 2);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = groups.iter().flat_map(|group| (0..900).map(move |seq| wide(*group, seq))).collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[tablet]);
+    // both are handed out, neither shed nor refused
+    let scanned = scan_tablet(&pool, tablet, Duration::from_secs(2)).map_err(|(refusal, sheds)| {
+        TestError::from(std::io::Error::other(format!(
+            "the scan of two partitions within the budget ended {refusal:?} after {sheds} sheds"
+        )))
+    })?;
+    assert_eq!(scanned.partitions, 2, "{scanned:?}");
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A scan's page over a tablet of partitions whose every row was deleted, archived as their
+/// records and the tombstones over them, ends once it has read its bound of them, its cursor past
+/// the last it read, and draws no more than a page of live partitions would; the scan walks the
+/// tablet in a few pages and hands out nothing
+/// ([item 371](../../docs/src/appendix/resolved/scan-page-over-dead-partitions.md))
+///
+/// A dead partition hands out nothing, so it counted against no bound of its page: its waves
+/// went on planning past every one of them, each drawn and drawn again at the merge and never
+/// given back, until a draw found no room and the page, holding nothing, was shed, and asked
+/// again from the same cursor, which was shed the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_over_dead_partitions_moves_its_cursor_within_its_draw() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    // six hundred partitions of eight kibibyte rows in one tablet: about 5 MiB of records, past
+    // the budget, each base large enough that a merge writes its deletes as a fragment over it
+    let (tablet, groups) = groups_in_one_tablet(0, 600);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = groups.iter().flat_map(|group| (0..8).map(move |seq| wide(*group, seq))).collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    // archived, then every row deleted, and archived again as tombstones over their bases; a
+    // start loads what its compaction of the last log rewrote, which stays in memory until a log
+    // after it rotates, so a second start leaves every one of them only in its archive
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    delete_all(&client, &groups, 8).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    // the scan walks the tablet whole, reading its dead records, and hands out nothing
+    let scanned = scan_tablet(&pool, tablet, Duration::from_secs(10)).map_err(|(refusal, sheds)| {
+        TestError::from(std::io::Error::other(format!(
+            "the scan of the dead tablet ended {refusal:?} after {sheds} sheds"
+        )))
+    })?;
+    assert_eq!(scanned.partitions, 0, "a dead partition was handed out");
+    assert!(scanned.reads > 0, "the dead records were never read: {scanned:?}");
+    // in pages of about a page's bound of records each, never one page for the tablet
+    assert!(scanned.pages >= 3, "{scanned:?}");
+    // and no page drew past what a page of live partitions holds: its bound twice, beside its record
+    assert!(scanned.most_drawn <= SCAN_MEMORY as u64, "{scanned:?}");
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}

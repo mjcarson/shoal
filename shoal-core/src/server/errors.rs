@@ -312,8 +312,9 @@ pub enum ShoalError {
     PartitionNotFound { partition_id: u64 },
     /// A scan page's buffers found no room in its node's scan budget within their wait
     /// ([F118](../../../docs/src/features/scan-budget.md)): shed, to be asked again, unless the
-    /// page needed more than the whole budget holds
-    ScanBudget { needed: u64, limit: u64 },
+    /// page needed more than the whole budget holds, which names the partition that did not fit
+    /// ([item 370](../../../docs/src/appendix/resolved/scan-partition-past-its-budget.md))
+    ScanBudget { needed: u64, limit: u64, key: u64 },
     /// An archive a partition entry points at is not on disk
     ///
     /// The archive map is what says which archive holds a partition, and the compactor

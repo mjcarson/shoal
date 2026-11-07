@@ -5,7 +5,10 @@ object store's memory and before the rows' budget, and **every buffer a scan's p
 from it before it is allocated**: the page's byte bound before the page reaches a loop, its
 capture's excess before its reads start, and every archived record past what it drew before the
 record is read. A draw that finds no room waits a quarter second and is shed by name; a page that
-needs more than the whole budget is refused by a code no scan asks again. The permits travel with
+needs more than the whole budget is refused by a code no scan asks again, ~~judged by each draw
+alone~~ judged by everything the page would hold since
+[Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md), naming the partition that
+did not fit. The permits travel with
 the page and are given back when its bytes are dropped, so a slow client holds budget, never
 unbounded memory. Unless named, a node keeps ~~four~~ eight mebibytes a shard since
 [F125](page-reads-in-runs.md), settled at its start, and none where it answers no scans. The object store's budget is now the same kind of budget, its face
@@ -65,12 +68,21 @@ its warning reads word for word as before.
    made and their room released after.
 3. **Before each archived record is read.** `PageDraws` (`shoal-core/src/server/tables/walk.rs`)
    draws whatever the page's next record, its base and fragments, takes past what the page drew, so
-   no record is read past the budget. A page that finds no room ends short at the last partition it
-   handed out, its next page going on from there; one that has handed out nothing is shed. Since
+   no record is read past the budget. A page that finds no room ends short at the last ~~partition it
+   handed out~~ key it covered, handed out or found to hold no live row
+   ([Resolved #371](../appendix/resolved/scan-page-over-dead-partitions.md)), its next page going on
+   from there; one that has covered nothing is shed. **Each draw is judged by what the page would hold
+   with it**: a page that would hold more than the whole budget is told so at once, and a page that
+   covered no key is then refused `ResponseTooLarge` by its partition's key
+   ([Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md)). Judged a draw at a time,
+   a partition past half the budget, which a page holds twice, was shed on every ask. Since
    [F125](page-reads-in-runs.md) a scan's page reads its archives in waves ahead of its merge, and
    **draws a wave whole before any of its reads is issued**, every run's span and every chain's
    records, then **each partition the wave read again as its merge folds it**, since the run's buffer
-   is held beside the partition built from it; the shed is the same at either draw.
+   is held beside the partition built from it; the shed is the same at either draw. Since Resolved
+   #370 a wave plans no partition past its first that the budget could not hold beside the rest and
+   their merge's copies, and since Resolved #371 the merge's draw for a partition that comes to nothing
+   is given back as it learns so, and what it read counts toward the page's byte bound.
 
 The permits ride the page's call across a routed hop, wait with it in the loop's second inbox, are
 held while it reads, and move into the `WalkPage`, so they drop with the page's bytes once its
@@ -81,7 +93,7 @@ answer is built.
 | Refused | When |
 | --- | --- |
 | `Shedding`, "the scan budget is spent" | A draw found no room within 250 ms, at any of the three points; a scan asks again after a while |
-| `ResponseTooLarge` | The page needs more than the whole budget holds; no wait answers it, and the message names `resources.scan_memory` |
+| `ResponseTooLarge` | The page needs more than the whole budget holds, ~~at one draw~~ counting everything it would hold at once, and has covered no key (Resolved #370); no wait answers it, and the message names the partition by its key and `resources.scan_memory` |
 
 ## Design choices
 
@@ -93,9 +105,9 @@ before they are copied or read, so the budget is a bound, never a count of what 
 walk's handler draws on a task of its own and sends the page to the loop holding its permit, as W7
 has a client's scan's page draw before it is admitted.
 
-**A short page rather than a failed one.** The walk's cursor is the last key a page handed out, so a
-page that runs out of room after handing some out ends there, and nothing is lost or asked twice; a
-page that could hand out nothing is shed, as a full count sheds one.
+**A short page rather than a failed one.** The walk's cursor is the last key a page ~~handed out~~
+covered (Resolved #371), so a page that runs out of room after covering some ends there, and nothing is
+lost or asked twice; a page that could cover nothing is shed, as a full count sheds one.
 
 **Settled at the start, as the object cache is.** The default depends on the shard count, which only
 a start knows; settling there leaves every config a test or a tool builds as it reads, so the row
@@ -149,7 +161,9 @@ first; the drivers move onto the rebuilt walk at M23, with their own budget or n
 - **No buffer of a scan's page is allocated past the node's scan budget**: the bound before the page
   reaches a loop, the capture's excess before its reads, each record before it is read.
 - **A page's permits drop with its bytes**, never before: they move into the `WalkPage`.
-- **A scan's page that needs more than the whole budget is refused by a code no scan asks again.**
+- **A scan's page that needs more than the whole budget is refused by a code no scan asks again**,
+  its need counted as everything it would hold at once, and only once it has covered no key
+  (Resolved #370): a page that covered one ends short there.
 - **A node answering no scans carves nothing for them and refuses their pages before drawing.**
 - **The reservations a node starts with leave the rows something of `node_memory`**, or the start
   is refused by name.
@@ -169,6 +183,7 @@ mebibytes a shard was not revisited (X16's limitations).
 
 | Test | Proves |
 | --- | --- |
+| `a_partition_no_scan_budget_holds_is_refused_by_name`, `a_wave_reads_no_further_ahead_than_its_budget_holds`, `a_page_over_dead_partitions_moves_its_cursor_within_its_draw` (`shoal/tests/scan_edges.rs`) | A partition past half the budget is refused by name at once, a wave reads no further ahead than the budget holds, and a page over dead partitions ends at its bound past them ([Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md), [#371](../appendix/resolved/scan-page-over-dead-partitions.md)) |
 | `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` (`shoal/tests/scan_admission.rs`) | With the budget held by one page in flight, the next is shed by name after its wait, a page past the whole budget is refused `ResponseTooLarge` at once, nothing is drawn past the budget, and every draw comes back once the pages are answered. W7's M23 row, proved now |
 | `a_pages_reads_draw_past_what_it_was_admitted_with` (`shoal-core/src/server/tables/walk.rs`) | A page's reads draw only what passes what it holds and drew, keep the permits, and are shed past the budget |
 | `a_scan_budget_comes_out_of_node_memory` (`shoal-core/src/server/conf.rs`) | Four mebibytes a shard once settled, a named one kept, none with scans off, carved out of the rows' budget, and a budget that takes the node refused by name in one sentence |

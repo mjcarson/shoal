@@ -3,8 +3,8 @@
 //! The lab's check of the tablet walk ([F87](../../../docs/src/features/tablet-walk.md)). Through
 //! each member in turn it walks every tablet of each table it is asked for, page by page, with
 //! the admin read that answers from the copy that member holds. Every page is checked as it
-//! lands: its keys ascend past the cursor and stay inside the tablet, its cursor is its last key,
-//! and its applied index never goes below an earlier page's. Every member's keys of a table are
+//! lands: its keys ascend past the cursor and stay inside the tablet, its cursor is in the tablet at
+//! or past its last key, and its applied index never goes below an earlier page's. Every member's keys of a table are
 //! then compared with every other member's and, given the csv, with the partition keys of what
 //! `load` wrote, a keyword's rows with the movies that carry it. A bucket's stripe table is
 //! walked too, each stripe's key checked against the stripe it names and the placement group
@@ -129,9 +129,16 @@ impl PageCheck {
             }
             last = Some(*key);
         }
-        // the cursor is the last key handed out
-        if page.next.is_some() && page.next != page.keys.last().copied() {
-            broken.push(format!("the cursor {:?} is not the page's last key", page.next));
+        // the cursor is a key of the tablet at or past the last key handed out and past the last
+        // cursor: a page that read partitions with no live row ends past them, having handed out
+        // none of them ([item 371](../../../docs/src/appendix/resolved/scan-page-over-dead-partitions.md))
+        if let Some(next) = page.next {
+            if !(low..=high).contains(&next) {
+                broken.push(format!("the cursor {next:016x} is not a key of tablet {}", self.tablet));
+            }
+            if last.is_some_and(|last| next < last) || self.after.is_some_and(|after| next <= after) {
+                broken.push(format!("the cursor {next:016x} is behind the page's last key or the walk's last cursor"));
+            }
         }
         // and the applied index never goes back
         if let (Some(floor), Some(boundary)) = (self.floor, page.boundary) {
@@ -549,7 +556,13 @@ mod tests {
         let mut check = PageCheck::new(3);
         assert!(check.observe(&page(vec![low, low + 5], Some(low + 5), Some(10))).is_empty());
         assert!(check.observe(&page(vec![low + 9, high], None, Some(12))).is_empty());
-        // keys out of order, a key of another tablet, a cursor that is not the last key, and a
+        // a page that handed out nothing past partitions with no live row moves its cursor past
+        // them, and one that moved nothing breaks the rule (item 371)
+        let mut check = PageCheck::new(3);
+        assert!(check.observe(&page(vec![low + 5], Some(low + 5), None)).is_empty());
+        assert!(check.observe(&page(vec![], Some(low + 9), None)).is_empty());
+        assert_eq!(check.observe(&page(vec![], Some(low + 9), None)).len(), 1);
+        // keys out of order, a key of another tablet, a cursor behind the last key, and a
         // boundary below the walk's floor
         let mut check = PageCheck::new(3);
         assert!(check.observe(&page(vec![low + 5], Some(low + 5), Some(10))).is_empty());

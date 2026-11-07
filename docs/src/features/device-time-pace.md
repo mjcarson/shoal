@@ -75,7 +75,9 @@ step:
   the ceiling, the trickle while a foreground read is in flight, and the share at what a byte has
   shown it costs. A wave holds at least one partition.
 - **A page that has waited a second for its device** (`PACED_BOUND`, the merge's waits and its
-  readers' together) **and holds a partition ends short** at the last partition it handed out. It
+  readers' together) **and ~~holds a partition~~ has covered a key ends short** at the last ~~partition it
+  handed out~~ key it covered, handed out or found to hold no live row
+  ([Resolved #371](../appendix/resolved/scan-page-over-dead-partitions.md)). It
   checks before it plans another wave, reads a partition alone, or encodes a planned one, once every
   read its last wave paid for is handed out (`PageReads::holds_reads`), and its next page goes on
   from there.

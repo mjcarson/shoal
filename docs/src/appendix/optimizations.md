@@ -5414,3 +5414,15 @@ write costs it twice what a write and a flush do, rested. The WAL's `fdatasync` 
 here, and ScyllaDB's synced insert of 2.5 ms in O140's run is mostly its FUA write. Nothing is taken. A
 drive whose FUA is cheaper than its flush, as an enterprise drive with power-loss protection may be,
 would answer otherwise, and the script runs there unchanged.
+
+### O162. A walked archived partition is copied while its run's buffer holds it
+
+| | |
+| --- | --- |
+| **Rank** | **any time**, optional, **to measure**: what a scan's archived page holds and copies, priced by [X19](../future-work/scans/spikes.md#x19-the-edges)'s huge partition. Found by [Resolved #370](resolved/scan-partition-past-its-budget.md) (2026-11-07) |
+| **Impact** | Argued. A scan's page reads an archived partition into its wave's run buffer, and its merge's fold hands a record that needs no fold out as an aligned copy of it (`walk_fold` and `aligned`, `shoal-core/src/server/tables/persistent/sorted.rs` and `unsorted.rs`) while the run's buffer still holds it. The page draws both from the scan budget, so an archived partition costs a page twice its bytes, and a partition past half the budget is refused by name where the budget would hold it once. Every record starts at a sixteen byte boundary since [item 228](resolved/aligned-records.md), so the record already lies where a reader could validate it |
+| **Difficulty** | M. `WalkedPartition::bytes` is an owned `AlignedVec`, and every consumer takes it so: the partitions body ([F132](../features/whole-partitions-in-answers.md)), the drivers, the admin answer. A shared slice of the run's buffer, which [F120](../features/one-operation-a-record-read.md) already hands a walked record as, would have to be carried to each, and the run's buffer held until the page's answer is written |
+| **Depends on** | nothing |
+| **Blocks** | nothing |
+| **Tradeoff** | A page's run buffers live as long as its answer, so a page that hands out one record of a long run holds the whole run; the draw would follow the buffer, not the record |
+| **Benchmark** | [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2, an archived sorted partition at sizes up to the budget: a page's draw against its bytes, and its time, before and after |
