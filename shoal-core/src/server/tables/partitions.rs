@@ -30,6 +30,14 @@ use crate::shared::traits::{
 
 /// A partition a table holds, whatever its kind
 pub trait PartitionSupport {
+    /// What a partition read where it lies is held as: one validated archive, or for a sorted
+    /// partition the validated archives of the records a large one is written in
+    /// ([F133](../../../../docs/src/features/bounded-records.md))
+    ///
+    /// A type of its own for each kind, so a reader of a sorted partition held in place cannot read
+    /// its first record and miss the rest: it has no single archive to read.
+    type Resident<B>: Resident;
+
     /// Get this partitions size
     ///
     /// Each kind keeps its own figure as its rows change, so this reads it and walks nothing. It
@@ -37,6 +45,27 @@ pub trait PartitionSupport {
     /// sorted partition need `DeepSizeOf`, and so its sort key, which a `Uuid` cannot be
     /// ([Resolved #207](../../../../docs/src/appendix/resolved/sort-keys-of-any-type.md)).
     fn size(&self) -> usize;
+
+    /// A partition of one record, validated, as this kind holds it in place
+    ///
+    /// # Arguments
+    ///
+    /// * `archive` - The record's validated archive
+    fn resident<B>(archive: ValidatedArchive<Self, B>) -> Self::Resident<B>
+    where
+        Self: Sized;
+}
+
+/// What a partition held where it lies answers for every kind: the bytes it holds
+pub trait Resident: std::fmt::Debug {
+    /// The archived bytes held, which memory accounting charges for
+    fn len(&self) -> usize;
+
+    /// Whether nothing is held, which no validated archive is
+    fn is_empty(&self) -> bool {
+        // an archive is never empty
+        self.len() == 0
+    }
 }
 
 /// A buffer of archived bytes that never move and never change
@@ -104,6 +133,29 @@ impl Clone for PartitionBytes {
 
 // SAFETY: both arms are `StableBytes`, and which arm a value is never changes
 unsafe impl StableBytes for PartitionBytes {}
+
+/// A partition read for a get, as the table holds it
+/// ([F133](../../../../docs/src/features/bounded-records.md))
+#[derive(Debug, Clone)]
+pub enum PartitionRead {
+    /// One whole partition: its one record, or its chain folded
+    Whole(PartitionBytes),
+    /// The records of a partition in pieces with no fragment over them, in sort order, each
+    /// verified against its checksum and held as it lies, more than one
+    Pieces(Vec<ReadResult>),
+}
+
+impl PartitionRead {
+    /// The bytes of each record read, in sort order: the whole partition's alone, or every piece's
+    #[must_use]
+    pub fn records(&self) -> Vec<&[u8]> {
+        // a whole partition is one record's bytes, folded or not
+        match self {
+            PartitionRead::Whole(bytes) => vec![&bytes[..]],
+            PartitionRead::Pieces(pieces) => pieces.iter().map(|piece| &piece[..]).collect(),
+        }
+    }
+}
 
 /// An archive whose bytes were validated when they were read, and are not validated again
 ///
@@ -218,6 +270,90 @@ impl<P, B: StableBytes> ValidatedArchive<P, B> {
     }
 }
 
+impl<P, B> Resident for ValidatedArchive<P, B> {
+    /// The bytes validation saw
+    fn len(&self) -> usize {
+        // the inherent figure, recorded once
+        ValidatedArchive::len(self)
+    }
+}
+
+/// A sorted partition held where it lies: the validated archive of its one record, or of every
+/// record a large one is written in, in sort order
+/// ([F133](../../../../docs/src/features/bounded-records.md))
+///
+/// Each record was validated by its own [`ValidatedArchive::new`], so nothing here is unsafe; a
+/// reader takes every piece through [`Self::pieces`], and there is no single archive to read. Never
+/// empty: its constructors are the only way to build one, and both hold at least one record.
+pub struct ValidatedPieces<P, B = ReadResult>(Held<P, B>);
+
+/// How a sorted partition's records are held: one inline, as almost every partition is, or several
+/// behind one allocation, so a table's map holds no wider entry for the few that are large
+enum Held<P, B> {
+    /// A partition of one record
+    One(ValidatedArchive<P, B>),
+    /// A partition in pieces: its base's archive and each piece's after it, at least two
+    Many(Box<[ValidatedArchive<P, B>]>),
+}
+
+impl<P, B> ValidatedPieces<P, B> {
+    /// A partition of one record
+    ///
+    /// # Arguments
+    ///
+    /// * `archive` - Its record's validated archive
+    #[must_use]
+    pub fn one(archive: ValidatedArchive<P, B>) -> Self {
+        // held inline, with nothing allocated
+        ValidatedPieces(Held::One(archive))
+    }
+
+    /// A partition of the records given, one record held as one
+    ///
+    /// Returns nothing for no records, which no partition is.
+    ///
+    /// # Arguments
+    ///
+    /// * `pieces` - Each record's validated archive, in sort order
+    #[must_use]
+    pub fn from_pieces(mut pieces: Vec<ValidatedArchive<P, B>>) -> Option<Self> {
+        // one record needs no allocation of its own
+        match pieces.len() {
+            0 => None,
+            1 => pieces.pop().map(Self::one),
+            _ => Some(ValidatedPieces(Held::Many(pieces.into_boxed_slice()))),
+        }
+    }
+
+    /// Every record's validated archive, in sort order, never empty
+    #[must_use]
+    pub fn pieces(&self) -> &[ValidatedArchive<P, B>] {
+        // one record is a slice of one, borrowed in place
+        match &self.0 {
+            Held::One(archive) => std::slice::from_ref(archive),
+            Held::Many(pieces) => pieces,
+        }
+    }
+}
+
+impl<P, B> Resident for ValidatedPieces<P, B> {
+    /// Every record's bytes
+    fn len(&self) -> usize {
+        // what validation saw of each piece
+        self.pieces().iter().map(ValidatedArchive::len).sum()
+    }
+}
+
+impl<P, B> std::fmt::Debug for ValidatedPieces<P, B> {
+    /// How many records and how many bytes, never the bytes
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedPieces")
+            .field("pieces", &self.pieces().len())
+            .field("len", &Resident::len(self))
+            .finish()
+    }
+}
+
 impl<P, B> ValidatedArchive<P, B> {
     /// Get the number of archived bytes this holds
     ///
@@ -256,7 +392,10 @@ pub enum MaybeLoaded<P: PartitionSupport, B = ReadResult> {
     /// ([Resolved #150](../../../../docs/src/appendix/resolved/inline-partition-buckets.md)).
     Loaded { partition: Box<P>, generation: u64 },
     /// An accessible but not fully loaded partition
-    Accessible(ValidatedArchive<P, B>),
+    ///
+    /// Held as its kind holds a partition in place: one archive for an unsorted one, and every
+    /// record's archive for a sorted one ([F133](../../../../docs/src/features/bounded-records.md)).
+    Accessible(P::Resident<B>),
 }
 
 impl<P: PartitionSupport, B> MaybeLoaded<P, B> {
@@ -610,8 +749,16 @@ where
 impl<T: ShoalUnsortedTable> RkyvSupport for UnsortedPartition<T> {}
 
 impl<R: ShoalUnsortedTable> PartitionSupport for UnsortedPartition<R> {
+    /// A row is one record, held as its one archive
+    type Resident<B> = ValidatedArchive<Self, B>;
+
     fn size(&self) -> usize {
         self.size
+    }
+
+    /// A row's one archive is how it is held
+    fn resident<B>(archive: ValidatedArchive<Self, B>) -> Self::Resident<B> {
+        archive
     }
 }
 
@@ -1377,6 +1524,132 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         // check if our rows is empty
         self.rows.is_empty()
     }
+
+    /// What one entry of this partition counts toward the records it is cut into: its slot's share
+    /// of a node, its key's heap, and its row's heap if it is live
+    ///
+    /// # Arguments
+    ///
+    /// * `sort` - The entry's sort key
+    /// * `row` - The entry
+    fn entry_bytes(sort: &T::Sort, row: &MaybeRow<T>) -> usize {
+        // a node holds about eight entries, so each takes an eighth of one, as `nodes` counts them
+        let share = Self::NODE_BYTES.div_ceil(8);
+        match row {
+            MaybeRow::Row(row) => share + Self::key_heap(sort) + Self::row_heap(row),
+            MaybeRow::Tombstone => share + Self::key_heap(sort),
+        }
+    }
+
+    /// A partition of some of this one's rows, each counted as a partition counts them
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `rows` - Its rows, taken from a partition being cut
+    /// * `check_disk` - Whether the partition they were cut from may have rows on disk
+    fn of_rows(key: u64, rows: BTreeMap<T::Sort, MaybeRow<T>>, check_disk: bool) -> Self {
+        // the rows as they were, their tombstones and their size counted again
+        let tombstones = rows
+            .values()
+            .filter(|row| matches!(row, MaybeRow::Tombstone))
+            .count();
+        let mut partition = SortedPartition {
+            key,
+            rows,
+            size: 0,
+            check_disk,
+            tombstones,
+        };
+        partition.recount();
+        partition
+    }
+
+    /// Cut this partition into partitions of consecutive rows in sort order, each holding about
+    /// `target` bytes as a partition counts them, and at least one row
+    ///
+    /// What a merge writes a large partition's records from: each piece is a whole partition of the
+    /// rows after the piece before it, so the records verify and fold apart and a fold of them in
+    /// order is the partition again
+    /// ([F133](../../../../docs/src/features/bounded-records.md)). Nothing is copied: the tree is
+    /// split where the pieces meet. An empty partition is itself alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - About how many bytes each piece holds
+    #[must_use]
+    pub fn split_records(mut self, target: usize) -> Vec<Self> {
+        // the first key of every piece after the first, found in one walk of the rows
+        let mut cuts: Vec<T::Sort> = Vec::new();
+        let mut counted = 0usize;
+        let mut rows = self.rows.iter().peekable();
+        while let Some((sort, row)) = rows.next() {
+            counted = counted.saturating_add(Self::entry_bytes(sort, row));
+            // a piece ends once it holds its target, if any row follows it
+            if counted >= target {
+                if let Some((next, _)) = rows.peek() {
+                    cuts.push((*next).clone());
+                    counted = 0;
+                }
+            }
+        }
+        // the tree split at each cut from the last, so every split moves only the rows past it
+        let mut pieces = Vec::with_capacity(cuts.len() + 1);
+        for cut in cuts.iter().rev() {
+            let tail = self.rows.split_off(cut);
+            pieces.push(Self::of_rows(self.key, tail, self.check_disk));
+        }
+        let rest = std::mem::take(&mut self.rows);
+        pieces.push(Self::of_rows(self.key, rest, self.check_disk));
+        // in sort order, the first piece first
+        pieces.reverse();
+        pieces
+    }
+
+    /// Cut this partition in two at its middle row, the lower half first; a partition of one row
+    /// or none is itself and an empty partition
+    #[must_use]
+    pub fn halve(mut self) -> (Self, Self) {
+        // the key half the rows lie below, if there are two rows to split between
+        let middle = self.rows.keys().nth(self.rows.len() / 2).cloned();
+        let high = match middle {
+            Some(middle) if self.rows.len() > 1 => self.rows.split_off(&middle),
+            _ => BTreeMap::new(),
+        };
+        let low = std::mem::take(&mut self.rows);
+        (
+            Self::of_rows(self.key, low, self.check_disk),
+            Self::of_rows(self.key, high, self.check_disk),
+        )
+    }
+
+    /// One partition of the records a large one was written in, deserialized in sort order
+    ///
+    /// Each record holds the rows after the record before it, so its rows are appended whole and
+    /// the size counted once at the end; one record is returned as it came
+    /// ([F133](../../../../docs/src/features/bounded-records.md)). None for no records.
+    ///
+    /// # Arguments
+    ///
+    /// * `pieces` - Each record deserialized, in sort order
+    #[must_use]
+    pub fn join(pieces: Vec<Self>) -> Option<Self> {
+        let mut pieces = pieces.into_iter();
+        // the first record is the partition as far as it goes
+        let mut partition = pieces.next()?;
+        let mut joined = false;
+        for mut piece in pieces {
+            // every row of a later record sorts after every row before it
+            partition.rows.append(&mut piece.rows);
+            partition.tombstones += piece.tombstones;
+            joined = true;
+        }
+        // what the partition holds now is counted once from its rows
+        if joined {
+            partition.recount();
+        }
+        Some(partition)
+    }
 }
 
 /// The archived forms of the sort keys a get or exists selected
@@ -1672,30 +1945,42 @@ where
             // SortedPartition::get, and measuring both here would double count it.
             MaybeLoaded::Accessible(read) => {
                 hotpath::measure_block!("MaybeLoaded::get_archived", {
-                    // this partition came from disk so access it in place
-                    let access = read.archived();
+                    // this partition came from disk so access it in place, every record of it in
+                    // sort order: one for almost every partition, and each piece of a large one,
+                    // whose rows follow the piece before it's (F133)
+                    let pieces = read.pieces();
                     // put this gets keys in the form this archives keys are in, once per query
-                    let seek = seek.get_or_insert_with(|| SeekBytes::new(&params.sort_select));
+                    let seek: &SeekBytes<R::Sort> =
+                        seek.get_or_insert_with(|| SeekBytes::new(&params.sort_select));
                     // visit the rows this get selected, however it chose to select them
                     match &params.sort_select {
                         // this get asked for the whole archive, so walk it (tombstones skipped)
                         SortSelect::All => {
-                            Self::collect_archived(params, access.live_row_values(), found);
-                        }
-                        // this get named its rows, so seek each of them instead of walking to it
-                        SortSelect::Keys(_) => {
-                            let rows = seek
-                                .keys()
-                                .filter_map(|raw| Self::seek_archived(access, raw));
+                            let rows = pieces
+                                .iter()
+                                .flat_map(|piece| piece.archived().live_row_values());
                             Self::collect_archived(params, rows, found);
                         }
-                        // this get bounded its rows, so seek to the lower bound and walk up
+                        // this get named its rows, so seek each of them instead of walking to it,
+                        // in the one record that holds it
+                        SortSelect::Keys(_) => {
+                            let rows = seek.keys().filter_map(|raw| {
+                                pieces
+                                    .iter()
+                                    .find_map(|piece| Self::seek_archived(piece.archived(), raw))
+                            });
+                            Self::collect_archived(params, rows, found);
+                        }
+                        // this get bounded its rows, so seek to the lower bound and walk up, record
+                        // after record
                         SortSelect::Range(range) => {
                             // a range that cannot contain a key holds no rows, and panics a seek
                             if range.is_empty() {
                                 return;
                             }
-                            let rows = Self::archived_rows_in_range(access, range, seek);
+                            let rows = pieces.iter().flat_map(|piece| {
+                                Self::archived_rows_in_range(piece.archived(), range, seek)
+                            });
                             Self::collect_archived(params, rows, found);
                         }
                     }
@@ -1720,28 +2005,40 @@ where
             // this partition is already in memory so check it directly
             MaybeLoaded::Loaded { partition, .. } => partition.exists(params),
             MaybeLoaded::Accessible(read) => {
-                // this partition came from disk so access it in place
-                let access = read.archived();
+                // this partition came from disk so access it in place, every record of it (F133)
+                let pieces = read.pieces();
                 // put this exists keys in the form this archives keys are in, once per query
-                let seek = seek.get_or_insert_with(|| SeekBytes::new(&params.sort_select));
+                let seek: &SeekBytes<R::Sort> =
+                    seek.get_or_insert_with(|| SeekBytes::new(&params.sort_select));
                 // visit the rows this exists selected, however it chose to select them
                 match &params.sort_select {
                     // this exists asks about this archive and not about any row in particular
-                    SortSelect::All => Self::any_archived(params, access.live_row_values()),
-                    // this exists named its rows, so seek each of them instead of walking
-                    SortSelect::Keys(_) => {
-                        let rows = seek
-                            .keys()
-                            .filter_map(|raw| Self::seek_archived(access, raw));
+                    SortSelect::All => {
+                        let rows = pieces
+                            .iter()
+                            .flat_map(|piece| piece.archived().live_row_values());
                         Self::any_archived(params, rows)
                     }
-                    // this exists bounded its rows, so seek to the lower bound and walk up
+                    // this exists named its rows, so seek each of them instead of walking, in the
+                    // one record that holds it
+                    SortSelect::Keys(_) => {
+                        let rows = seek.keys().filter_map(|raw| {
+                            pieces
+                                .iter()
+                                .find_map(|piece| Self::seek_archived(piece.archived(), raw))
+                        });
+                        Self::any_archived(params, rows)
+                    }
+                    // this exists bounded its rows, so seek to the lower bound and walk up, record
+                    // after record
                     SortSelect::Range(range) => {
                         // a range that cannot contain a key holds no rows, and panics a seek
                         if range.is_empty() {
                             return false;
                         }
-                        let rows = Self::archived_rows_in_range(access, range, seek);
+                        let rows = pieces.iter().flat_map(|piece| {
+                            Self::archived_rows_in_range(piece.archived(), range, seek)
+                        });
                         Self::any_archived(params, rows)
                     }
                 }
@@ -1789,14 +2086,22 @@ impl<T: ShoalSortedTable> PartitionSupport for SortedPartition<T>
 where
     <<T as ShoalSortedTable>::Sort as Archive>::Archived: Ord,
 {
+    /// A partition of one record or of the records a large one is written in
+    type Resident<B> = ValidatedPieces<Self, B>;
+
     fn size(&self) -> usize {
         self.size
+    }
+
+    /// A partition of one record is held as one piece
+    fn resident<B>(archive: ValidatedArchive<Self, B>) -> Self::Resident<B> {
+        ValidatedPieces::one(archive)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MaybeLoaded, MaybeRow, SortedPartition, UnsortedPartition, ValidatedArchive};
+    use super::{MaybeLoaded, MaybeRow, SortedPartition, UnsortedPartition, ValidatedArchive, ValidatedPieces};
     use crate::server::tables::persistent::sorted::{replay_update, SortedIntents};
     use crate::server::tables::persistent::unsorted::UnsortedIntents;
     use crate::server::tables::persistent::RowSink;
@@ -2473,7 +2778,7 @@ mod tests {
             // then up to eight fragments, each archived, read back and folded in turn
             for batch in 1..9 {
                 let intents = made_up_batch(&mut state, batch);
-                let fragment = match SortedPartition::<TestRow>::fragment(0, clone_batch(&intents)) {
+                let fragment = match SortedPartition::<TestRow>::fragment(0, clone_batch(&intents), usize::MAX) {
                     Ok(fragment) => fragment,
                     Err(_) => panic!("a batch of inserts and deletes was handed back"),
                 };
@@ -2527,7 +2832,7 @@ mod tests {
                 },
             }),
         ];
-        let Err(back) = SortedPartition::<TestRow>::fragment(0, batch) else {
+        let Err(back) = SortedPartition::<TestRow>::fragment(0, batch, usize::MAX) else {
             panic!("a batch with a conditional write became a fragment");
         };
         // every intent comes back, in order, for the merge to judge and apply whole
@@ -2614,7 +2919,7 @@ mod tests {
                 update: "two".to_owned(),
             }),
         ];
-        let Err(back) = SortedPartition::<TestRow>::fragment(0, batch) else {
+        let Err(back) = SortedPartition::<TestRow>::fragment(0, batch, usize::MAX) else {
             panic!("a batch with an update became a fragment");
         };
         // every intent comes back, in order, for the merge to apply whole
@@ -2633,6 +2938,7 @@ mod tests {
         let Ok(fragment) = SortedPartition::<TestRow>::fragment(
             0,
             vec![SortedIntents::delete(0, "a".to_owned()), SortedIntents::insert(written("c", "new"))],
+            usize::MAX,
         ) else {
             panic!("inserts and deletes were handed back");
         };
@@ -3807,7 +4113,7 @@ mod tests {
         let raw =
             <SortedPartition<TestRow> as RkyvSupport>::serialize(&partition_of(sort_keys)).unwrap();
         // hold it as an archive rather than as rows, validated the way a load validates it
-        MaybeLoaded::Accessible(ValidatedArchive::new(raw).unwrap())
+        MaybeLoaded::Accessible(ValidatedPieces::one(ValidatedArchive::new(raw).unwrap()))
     }
 
     /// Archive a partition the way a compaction would have written it
@@ -4059,7 +4365,7 @@ mod tests {
             .unwrap();
         let len = raw.len();
         let partition: MaybeLoaded<SortedPartition<TestRow>, AlignedVec> =
-            MaybeLoaded::Accessible(ValidatedArchive::new(raw).unwrap());
+            MaybeLoaded::Accessible(ValidatedPieces::one(ValidatedArchive::new(raw).unwrap()));
         // an archive costs what it takes up, not what it would take up as rows
         assert_eq!(partition.size(), len);
         // and it can always be evicted, since dropping it loses nothing
@@ -4270,5 +4576,219 @@ mod tests {
                 .expect("the engine's bytes validate as the client's layout");
         assert_eq!(archived.key(), 12);
         assert_eq!(archived.live_values().count(), 1);
+    }
+
+    /// A partition of rows of many sizes, made up from a seed: its sort keys in order, each row's
+    /// payload a few bytes to a few kibibytes
+    ///
+    /// # Arguments
+    ///
+    /// * `seed` - Where the made up sequence starts
+    /// * `rows` - How many rows it holds
+    fn made_up_partition(seed: &mut u64, rows: usize) -> SortedPartition<TestRow> {
+        // a small generator is enough: the point is many sizes of row in one partition
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let mut partition = SortedPartition::<TestRow>::new(0);
+        for row in 0..rows {
+            let size = (next() % 4096) as usize;
+            partition.insert(written(&format!("k{row:06}"), &"x".repeat(size)));
+        }
+        partition
+    }
+
+    #[test]
+    /// A partition cut into records holds every row once, in sort order, each record at least one
+    /// row and past its target only by its last row, and its records join back into it (F133)
+    fn a_partition_is_cut_into_records_that_join_back() {
+        for seed in 1..60u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let partition = made_up_partition(&mut state, 50 + (seed as usize % 7) * 40);
+            let before = live(&partition);
+            let target = 16 << 10;
+            let pieces = partition.split_records(target);
+            // every record holds a row, and only its last row takes it past its target
+            for piece in &pieces {
+                assert!(!piece.rows.is_empty(), "seed {seed}: an empty record");
+                let without_last: usize = piece
+                    .rows
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .map(|(sort, row)| SortedPartition::<TestRow>::entry_bytes(sort, row))
+                    .sum();
+                assert!(without_last < target, "seed {seed}: a record ran past its target");
+                assert_eq!(piece.size, piece.recounted(), "seed {seed}: a record miscounted");
+            }
+            // and every row is in exactly one, in order
+            let cut: Vec<(String, String)> = pieces.iter().flat_map(live).collect();
+            assert_eq!(cut, before, "seed {seed}: the records do not hold the partition's rows");
+            // joined, they are the partition again, counted as one
+            let joined = SortedPartition::join(pieces).expect("records");
+            assert_eq!(live(&joined), before);
+            assert_eq!(joined.size, joined.recounted());
+        }
+        // a partition of one row, or none, is itself alone
+        let one = partition_of(&["a"]);
+        assert_eq!(one.split_records(1).len(), 1);
+        assert_eq!(SortedPartition::<TestRow>::new(0).split_records(1).len(), 1);
+        // and halving splits at the middle row, a partition of one row keeping it
+        let (low, high) = partition_of(&["a", "b", "c", "d", "e"]).halve();
+        assert_eq!(live(&low).len() + live(&high).len(), 5);
+        assert_eq!(live(&low).len(), 2);
+        let (low, high) = partition_of(&["a"]).halve();
+        assert_eq!((live(&low).len(), live(&high).len()), (1, 0));
+    }
+
+    #[test]
+    /// A merge archives a partition under the bound as the one record it always was, and one past
+    /// it as records of at most the bound, a row past it alone, never more than a page names (F133)
+    fn a_partition_is_archived_in_bounded_records() {
+        use crate::server::tables::storage::fs::MAX_BASE_RECORDS;
+        // under the bound: one record, the bytes a whole archive is
+        let small = partition_of(&["a", "b", "c"]);
+        let whole = RkyvSupport::serialize(&small).unwrap();
+        let records = IntentReadSupport::into_records(small, 1 << 20).expect("archived");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].as_slice(), whole.as_slice());
+        // past it: records of at most the bound that read back as the partition
+        for seed in 1..20u64 {
+            let mut state = seed.wrapping_mul(0xd1b5_4a32_d192_ed03);
+            let partition = made_up_partition(&mut state, 400);
+            let before = live(&partition);
+            let bound = 64 << 10;
+            let records = IntentReadSupport::into_records(partition, bound).expect("archived");
+            assert!(records.len() > 1, "seed {seed}: a large partition was one record");
+            assert!(records.len() <= MAX_BASE_RECORDS);
+            let pieces: Vec<SortedPartition<TestRow>> = records
+                .iter()
+                .map(|record| {
+                    let piece = SortedPartition::<TestRow>::decode(record).expect("a record reads");
+                    assert!(
+                        record.len() <= bound || piece.rows.len() == 1,
+                        "seed {seed}: a record of {} bytes passed its bound",
+                        record.len()
+                    );
+                    piece
+                })
+                .collect();
+            let joined = SortedPartition::join(pieces).expect("records");
+            assert_eq!(live(&joined), before, "seed {seed}: the records lost rows");
+        }
+        // a row past the bound is a record of its own
+        let mut wide = SortedPartition::<TestRow>::new(0);
+        wide.insert(written("a", "small"));
+        wide.insert(written("b", &"y".repeat(200_000)));
+        wide.insert(written("c", "small"));
+        let records = IntentReadSupport::into_records(wide, 64 << 10).expect("archived");
+        let sizes: Vec<usize> = records
+            .iter()
+            .map(|record| SortedPartition::<TestRow>::decode(record).unwrap().rows.len())
+            .collect();
+        assert!(sizes.contains(&1));
+        assert_eq!(sizes.iter().sum::<usize>(), 3);
+        // a partition too large for a page's count of records at the bound fills that count
+        let mut state = 7u64;
+        let huge = made_up_partition(&mut state, 3000);
+        let records = IntentReadSupport::into_records(huge, 1).expect("archived");
+        assert!(records.len() <= MAX_BASE_RECORDS);
+        assert!(records.len() > MAX_BASE_RECORDS / 2);
+    }
+
+    /// Hold a partition the way a large one is held after it is read back: each of its records'
+    /// archives, cut at a target of their own
+    ///
+    /// # Arguments
+    ///
+    /// * `sort_keys` - The sort keys to build rows for
+    /// * `target` - About how many bytes each record holds
+    fn accessible_in_pieces(
+        sort_keys: &[&str],
+        target: usize,
+    ) -> MaybeLoaded<SortedPartition<TestRow>, AlignedVec> {
+        // each record archived as a merge writes it, and validated as a load does
+        let pieces = partition_of(sort_keys)
+            .split_records(target)
+            .iter()
+            .map(|piece| {
+                ValidatedArchive::new(<SortedPartition<TestRow> as RkyvSupport>::serialize(piece).unwrap()).unwrap()
+            })
+            .collect();
+        MaybeLoaded::Accessible(ValidatedPieces::from_pieces(pieces).expect("records"))
+    }
+
+    #[test]
+    /// A sorted partition held in place takes no more of a table's map than one archive does, so the
+    /// few partitions in pieces widen no other's entry (F133)
+    ///
+    /// The holder is one archive inline and a tag; the table's entry folds that tag into its own, so
+    /// a sorted entry is the size an unsorted one is, which holds its one archive alone.
+    fn a_partition_held_in_pieces_widens_no_entry() {
+        use glommio::io::ReadResult;
+        // the holder is its one archive and a tag at most
+        assert!(
+            std::mem::size_of::<ValidatedPieces<SortedPartition<TestRow>, ReadResult>>()
+                <= std::mem::size_of::<ValidatedArchive<SortedPartition<TestRow>, ReadResult>>() + 8
+        );
+        // and the table's entry holds no more than an unsorted one does
+        assert_eq!(
+            std::mem::size_of::<MaybeLoaded<SortedPartition<TestRow>>>(),
+            std::mem::size_of::<MaybeLoaded<UnsortedPartition<TestRow>>>(),
+        );
+    }
+
+    #[test]
+    /// A partition held in pieces answers every selection the way a resident one does, its rows
+    /// read in place a record after another, and counts every record's bytes (F133)
+    fn a_partition_in_pieces_and_a_loaded_one_agree() {
+        let keys: Vec<String> = (0..200).map(|key| format!("k{key:03}")).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let pieces = accessible_in_pieces(&keys, 1 << 10);
+        let loaded = resident(&keys);
+        // held as many records, which together are its size
+        let MaybeLoaded::Accessible(held) = &pieces else {
+            panic!("a partition in pieces is held in place");
+        };
+        assert!(held.pieces().len() > 4, "the partition was cut into a few records");
+        let bytes: usize = held.pieces().iter().map(ValidatedArchive::len).sum();
+        assert_eq!(pieces.size(), bytes);
+        // every way a get can select rows, run against both, records spanned and not
+        let gets = [
+            get_with_limit(None),
+            get_with_limit(Some(3)),
+            get_with_limit(Some(150)),
+            get_with_sort_keys(&["k199", "k000", "k100", "k050"], None),
+            get_with_sort_keys(&["z"], None),
+            get_with_sort_keys(&["k010", "k190"], Some(1)),
+            get_with_range(range_of(Bound::Included("k020"), Bound::Excluded("k180")), None),
+            get_with_range(range_of(Bound::Excluded("k020"), Bound::Included("k021")), None),
+            get_with_range(range_of(Bound::Unbounded, Bound::Unbounded), Some(77)),
+            get_with_range(range_of(Bound::Included("k180"), Bound::Excluded("k020")), None),
+        ];
+        for get in &gets {
+            assert_eq!(
+                sort_keys_of(&archived_get(&pieces, get)),
+                sort_keys_of(&archived_get(&loaded, get)),
+            );
+        }
+        // and every way an exists can ask about them
+        let checks = [
+            exists_with_sort_keys(&["k150"]),
+            exists_with_sort_keys(&["z"]),
+            exists_with_range(range_of(Bound::Included("k120"), Bound::Excluded("k121"))),
+            exists_with_range(range_of(Bound::Included("y"), Bound::Excluded("z"))),
+        ];
+        for check in &checks {
+            let mut pieces_seek = None;
+            let mut loaded_seek = None;
+            assert_eq!(
+                pieces.exists(check, &mut pieces_seek),
+                loaded.exists(check, &mut loaded_seek),
+            );
+        }
     }
 }

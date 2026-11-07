@@ -6,6 +6,7 @@ use rkyv::bytecheck::CheckBytes;
 use rkyv::validation::archive::ArchiveValidator;
 use rkyv::validation::shared::SharedValidator;
 use rkyv::validation::Validator;
+use rkyv::util::AlignedVec;
 use rkyv::{de::Pool, rancor::Strategy, Archive};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -532,14 +533,46 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
     /// carry - an update needs the row it changes - are handed back, and the partition is
     /// merged whole. The default carries none: a partition of one row gains nothing from one.
     ///
+    /// A batch whose fragment would count past `max_bytes` is handed back too, so no fragment is
+    /// a record past the bound a merge cuts partitions at
+    /// ([F133](../../../../docs/src/features/bounded-records.md)).
+    ///
     /// # Arguments
     ///
     /// * `key` - The partition key
     /// * `intents` - The intents to write, in the order they were committed
-    fn fragment(key: u64, intents: Vec<Self::Intent>) -> Result<Self, Vec<Self::Intent>> {
+    /// * `max_bytes` - The most bytes the fragment may count
+    fn fragment(
+        key: u64,
+        intents: Vec<Self::Intent>,
+        max_bytes: usize,
+    ) -> Result<Self, Vec<Self::Intent>> {
         // nothing to write as a fragment for a partition of one row
-        let _ = key;
+        let _ = (key, max_bytes);
         Err(intents)
+    }
+
+    /// Whether a partition of this type is ever written in more than one record: a sorted one may
+    /// be, an unsorted one, a row, never is, so no reader decodes one to find out
+    /// ([F133](../../../../docs/src/features/bounded-records.md))
+    const CUTS_RECORDS: bool = false;
+
+    /// Archive this partition as the records a merge writes it in, in sort order
+    ///
+    /// One record, unless the partition is a sorted one whose archive passes `max_bytes`: that is
+    /// cut into a base and the pieces its rows continue in, each a partition of the rows after the
+    /// record before it, of at most `max_bytes` unless it holds one row alone, and at most
+    /// [`crate::server::tables::storage::fs::MAX_BASE_RECORDS`] of them, larger once that many no
+    /// longer hold it ([F133](../../../../docs/src/features/bounded-records.md)). The default is one
+    /// record: an unsorted partition is one row, which cannot be cut.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_bytes` - The most bytes one record holds
+    fn into_records(self, max_bytes: usize) -> Result<Vec<AlignedVec>, ServerError> {
+        // a partition of one row is its one record, however large
+        let _ = max_bytes;
+        Ok(vec![RkyvSupport::serialize(&self)?])
     }
 
     /// Fold a fragment over this partition, the fragment being the newer

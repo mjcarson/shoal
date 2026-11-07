@@ -22,7 +22,7 @@ Every host was identical to its snapshot after. The answers:
 | Edge | What it costs | So |
 | --- | --- | --- |
 | **4096 empty tablets** | About 12.5 ms of four shards' pages, 23 µs a page, for a table never written or an unsorted table whose deletes were compacted. 1.9 s for a sorted table emptied by deletes, whose 8,192 dead records the counters call held until a merge rewrites them | W12's empty-table line holds where the counters say a tablet is empty, and M24's page skips those tablets on the loop |
-| **One sorted partition past a page** | Served whole on a node of four shards up to 15 MiB archived or overlaid, its page drawing twice its bytes, and refused by name past that; an archived one is refused before it is read. A resident one is refused from 8 MiB. A whole record's checksum and fold hold the shard's thread 1.25 ms at 15 MiB and 7.12 ms at 64 MiB, with no yield ([item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold)) | M24 hands such a partition out across pages, from records of bounded size the merges write. It refuses no row for its size: a walked record is handed out uncopied ([O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)), under a scan budget of at least the largest row |
+| **One sorted partition past a page** | Served whole on a node of four shards up to 15 MiB archived or overlaid, its page drawing twice its bytes, and refused by name past that; an archived one is refused before it is read. A resident one is refused from 8 MiB. A whole record's checksum and fold hold the shard's thread 1.25 ms at 15 MiB and 7.12 ms at 64 MiB, with no yield ([item 373](../../appendix/resolved/whole-record-holds.md)) | M24 hands such a partition out across pages, from records of bounded size the merges write. It refuses no row for its size: a walked record is handed out uncopied ([O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)), under a scan budget of at least the largest row |
 | **A listing of inline objects** | Every listed object's whole row: 18,139 device bytes an entry at the default 16 KiB, 58 times its fields. Titan listed 901 entries a second at the product's pace | A listing's fields are kept apart from inline bytes, required before M26 |
 | **A filter that keeps nothing** | A page draws twice its work bound until O162 ends the copy: 8.1 MiB at 4 MiB. A larger bound buys no speed: a gibibyte filtered to nothing took 15.2 s paced at 4 MiB and 15.9 s at 16 MiB | A page's work bound is 4 MiB by default and at most |
 
@@ -138,7 +138,7 @@ Five defects, four of them reproduced by a test and fixed, and two optimizations
 - **[Item 372](../../appendix/resolved/encode-cost-relearned.md)**, found by E2's first rounds: one slow first
   encode step could hold a table's steps at a row or two for its shard's life. A resident partition of 17 MiB
   of small rows took 247,580 steps and drew nine times its bytes. Fixed, and E2 run again on the fix.
-- **[Item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold)**,
+- **[Item 373](../../appendix/resolved/whole-record-holds.md)**,
   found by E2: a scan's page holds its shard's thread for a whole archived partition's checksum and fold, past
   W7's 100 µs from about 2 MiB, and no step counter sees it. Filed, and cured before M24 by large sorted
   partitions written as records of bounded size ([below](#what-it-says-for-the-design)).
@@ -207,7 +207,7 @@ written after the node's start is an overlay over its own archived rows once its
 encode steps' parts, its archive and the pieces folded from both: about four times its bytes.
 
 The longest synchronous whole-record call a page made on its shard's thread, its own cpu, with no yield
-inside ([item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold)):
+inside ([item 373](../../appendix/resolved/whole-record-holds.md)):
 
 | Partition | Archived, kibibyte rows | Archived, 32-byte rows | Overlaid | Resident |
 | --- | --- | --- | --- | --- |
@@ -325,7 +325,7 @@ table holds.
 
 | Decision | Evidence |
 | --- | --- |
-| **M24 hands out a sorted partition too large for one page across pages, from records of bounded size.** Merges write a large sorted partition as several records of at most a bounded size, as fragments already are ([F61](../../features/fragmented-partitions.md)). A page reads, verifies and hands out the partition a record at a time, and ends where the budget or its bounds stop it. Its cursor's reserved sort-key position, Q36's, says how far into the partition it got, so the next page goes on from that row. [P20](contract.md#the-contract) is restated for a partition handed out in pieces: each of its live rows once. This also cures [item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold), since no single verification or fold holds a shard's thread for more than one bounded record | A whole record's verification and fold held a shard's thread about 0.1 ms a mebibyte of kibibyte rows and 0.16 of 32-byte ones, 1.25 ms at 15 MiB and 7.12 ms at 64, with no yield inside. A record bounded near a mebibyte keeps that near W7's 100 µs step. A split across pages over whole records would re-read and re-verify the record at every page: a 64 MiB partition in pages of 1 MiB would read about 4 GiB. Beside the cell, a huge partition's pages were gentler than the same bytes in kibibyte partitions (the shard's get p99 1.16 times against 3.07), so handing one out costs a scan nothing per byte that a table of small partitions does not |
+| **M24 hands out a sorted partition too large for one page across pages, from records of bounded size.** Merges write a large sorted partition as several records of at most a bounded size, as fragments already are ([F61](../../features/fragmented-partitions.md)). A page reads, verifies and hands out the partition a record at a time, and ends where the budget or its bounds stop it. Its cursor's reserved sort-key position, Q36's, says how far into the partition it got, so the next page goes on from that row. [P20](contract.md#the-contract) is restated for a partition handed out in pieces: each of its live rows once. This also cures [item 373](../../appendix/resolved/whole-record-holds.md), since no single verification or fold holds a shard's thread for more than one bounded record | A whole record's verification and fold held a shard's thread about 0.1 ms a mebibyte of kibibyte rows and 0.16 of 32-byte ones, 1.25 ms at 15 MiB and 7.12 ms at 64, with no yield inside. A record bounded near a mebibyte keeps that near W7's 100 µs step. A split across pages over whole records would re-read and re-verify the record at every page: a 64 MiB partition in pages of 1 MiB would read about 4 GiB. Beside the cell, a huge partition's pages were gentler than the same bytes in kibibyte partitions (the shard's get p99 1.16 times against 3.07), so handing one out costs a scan nothing per byte that a table of small partitions does not |
 | **A row that cannot be split is never refused for size.** A walked archived record is handed out from the buffer its read put it in, never copied ([O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it), required before M24 by this decision). Every node keeps a scan budget of at least the largest row it admits, so any row fits alone, and a page waits its turn for room | A page held an archived partition twice, its read and its copy: 30.1 MiB drawn for 15 MiB. A 16 MiB inline object needed about 32 MiB, refused outright on a node of one shard. Without the copy, a node of four shards scans two such rows at once rather than one, and a floor of one largest row costs memory only on a node of one or two shards |
 | **A listing's fields are kept apart from an object's inline bytes, required before M26** | A listing read every listed object's whole row: at the default threshold of 16 KiB, 18,139 device bytes an entry, 58 times the entry's 312 bytes of fields, and titan listed 901 entries a second at the product's pace. Both lines the predictions fixed before the run were crossed: more than ten times the fields' bytes, and fewer than 2,000 entries a second. The bytes line is the row's size alone; the rate line is as much the bucket's four objects a tablet, at a page a tablet. Kept apart, by the pages' fit, a dense bucket of 16 KiB objects would list about five times as fast at the pace |
 | **A page's work bound is 4 MiB by default and at most 4 MiB**, its rows 1,000 and its answer bytes 1 MiB, as [W4](cursor-and-pages.md#bounds-and-short-pages) has them | A larger bound buys no speed: a gibibyte filtered to nothing took 15.2 s paced at 4 MiB and 15.9 s at 16 MiB, 2.5 and 2.7 s unpaced, and on a disk a 16 MiB page took up to 1.8 s. A page that keeps nothing draws its work bound from the budget, and on item 374's fix twice that until O162 ends the copy: 8.1 MiB at 4 MiB, 18.7 at 16, where its pages outgrew a 32 MiB budget and a page's p99 rose to 299 ms unpaced. At 4 MiB that draw cost no time |
@@ -333,7 +333,8 @@ table holds.
 
 **What it leaves.**
 
-- **M24's work grows**: bounded records for large sorted partitions, a walked record handed out from its read
+- **M24's work grows**: bounded records for large sorted partitions (✅ built before M24 as
+  [F133](../../features/bounded-records.md), 2026-11-07), a walked record handed out from its read
   buffer, a scan budget's floor, the split across pages in the reserved position, P20 restated, and the work
   bound's maximum.
 - **The sizes are M24's to settle**: a record's bound, the floor's exact size, and how a partition's pieces lie
@@ -377,7 +378,7 @@ table holds.
 - [Resolved #370](../../appendix/resolved/scan-partition-past-its-budget.md),
   [#371](../../appendix/resolved/scan-page-over-dead-partitions.md) and
   [#372](../../appendix/resolved/encode-cost-relearned.md), fixed on the way;
-  [item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold),
+  [item 373](../../appendix/resolved/whole-record-holds.md),
   [O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)
   and [O163](../../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused),
   filed.

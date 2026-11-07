@@ -898,6 +898,7 @@ fn a_read_follows_a_partition_a_pass_moved_under_it() {
         *map.active.borrow_mut() = Uuid::new_v4();
         let chain = ChainEntry {
             base: old,
+            pieces: Vec::new(),
             fragments: Vec::new(),
         };
         let moved = one_record(&map, Some(&chain)).await;
@@ -927,6 +928,7 @@ fn a_read_of_a_partition_pruned_under_it_finds_nothing() {
         // the partition pruned from the map, then its archive removed and unlinked
         let chain = ChainEntry {
             base: old,
+            pieces: Vec::new(),
             fragments: Vec::new(),
         };
         map.remove_partition(7, Some(&chain));
@@ -1206,6 +1208,7 @@ fn tablet_bytes_follow_the_map() {
         let mut held: HashMap<u64, ChainEntry> = HashMap::new();
         let chain = |entry: ArchiveEntry| ChainEntry {
             base: entry,
+            pieces: Vec::new(),
             fragments: Vec::new(),
         };
         let archive = Uuid::new_v4();
@@ -1431,6 +1434,7 @@ fn a_range_scan_returns_only_its_range() {
         map.set_partition(removed, walk_entry(removed, archive), None);
         let old = super::map::ChainEntry {
             base: walk_entry(removed, archive),
+            pieces: Vec::new(),
             fragments: Vec::new(),
         };
         map.remove_partition(removed, Some(&old));
@@ -1466,6 +1470,7 @@ fn a_range_scan_is_the_map_as_it_stood() {
         map.set_partition(low + 4, walk_entry(low + 4, archive), None);
         let old = super::map::ChainEntry {
             base: walk_entry(low + 2, archive),
+            pieces: Vec::new(),
             fragments: Vec::new(),
         };
         map.remove_partition(low + 2, Some(&old));
@@ -1527,7 +1532,7 @@ fn a_moved_record_is_read_where_it_moved() {
         writer.sync().await.unwrap();
         writer.close().await.unwrap();
         let new = ArchiveEntry { key: moved, archive: second, offset: new_at, size: 64 };
-        let chain = |entry: ArchiveEntry| ChainEntry { base: entry, fragments: Vec::new() };
+        let chain = |entry: ArchiveEntry| ChainEntry { base: entry, pieces: Vec::new(), fragments: Vec::new() };
         map.set_partition(moved, new, Some(&chain(old)));
         map.remove_partition(gone, Some(&chain(gone_entry)));
         map.remove_archive(&first).await;

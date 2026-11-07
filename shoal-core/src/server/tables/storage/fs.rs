@@ -37,7 +37,9 @@ mod tests;
 
 use compactor::FileSystemCompactor;
 use index::Probe;
-pub use map::{ArchiveMap, ChainEntry, FoldFn, OpenArchive, TabletUsage};
+pub use map::{
+    ArchiveMap, ChainEntry, ChainRead, FoldFn, OpenArchive, TabletUsage, MAX_BASE_RECORDS,
+};
 use reader::IntentLogReader;
 use stream::StreamWriter;
 
@@ -298,7 +300,8 @@ impl<D: ShoalDatabase> FileSystem<D> {
         // format verifies its reads whatever the map does with the archive meanwhile (item 341)
         let mut handles: HashMap<Uuid, OpenArchive> = HashMap::new();
         for chain in &entries {
-            for entry in std::iter::once(&chain.base).chain(chain.fragments.iter()) {
+            // every record's archive, a piece's as much as its base's (F133)
+            for entry in chain.records() {
                 if !handles.contains_key(&entry.archive) {
                     let handle = self.map.get_archive(&entry.archive).await?;
                     handles.insert(entry.archive, handle);
@@ -357,8 +360,8 @@ impl<D: ShoalDatabase> FileSystem<D> {
                 let archive = ValidatedArchive::new(partition_read)?;
                 // update the memory usage for this partition, only once it is known to be good
                 *memory_usage.borrow_mut() += archive.len();
-                // wrap this partition as being accessible
-                let wrapped = MaybeLoaded::Accessible(archive);
+                // wrap this partition as being accessible, held as its kind holds one record (F133)
+                let wrapped = MaybeLoaded::Accessible(P::resident(archive));
                 // load this partition
                 partitions.insert(partition_key, wrapped);
             }

@@ -98,7 +98,7 @@ defaults changed neither, cost nothing on the query path, and scanned a resident
 [the decisions it closed](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07). The user's
 rule for every one of them: performance first, and no partition may fail or go missing from a scan. So M24
 splits a sorted partition too large for a page across pages, from records of bounded size, which also cures
-the whole-record hold X19 found on a shard's thread ([item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold)).
+the whole-record hold X19 found on a shard's thread ([item 373](../../appendix/resolved/whole-record-holds.md)).
 A row that cannot be split is handed out from its read buffer under a budget floor of the largest row, never
 refused for size. A listing's fields kept apart from inline bytes is required before M26: at the default
 threshold a listing read 58 times its entries' fields. A page's work bound is at most 4 MiB. An empty table

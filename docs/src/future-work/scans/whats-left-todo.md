@@ -318,8 +318,8 @@ flowchart LR
     M26["M26 Listing a<br>bucket's objects"]
     X19["✅ X19 The edges"]:::done
     Whole["✅ Whole partitions<br>in answers"]:::done
-    Bounded["Large sorted partitions<br>as bounded records"]
-    I373["Item 373: a page holds its shard<br>through a whole record's verify"]
+    Bounded["✅ Large sorted partitions<br>as bounded records"]:::done
+    I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
     O162["O162 A walked record handed<br>out from its read buffer"]
     Floor["A scan budget of at least<br>the largest row"]
     O149["O149 Larger WAL segments:<br>what 40 MiB costs a node"]
@@ -400,6 +400,11 @@ flowchart LR
         O160["O160 A shard's tick and a<br>sealed segment (optional)"]:::optional
         O161["✅ O161 A WAL batch synced by a flush,<br>not a FUA write (optional)"]:::done
         O163["O163 A partition refused only<br>once it is read (optional)"]:::optional
+        I375["Item 375: a page of 64 MiB delays<br>a get past 1 ms once a page"]
+        O164["O164 A partition past 128<br>records grows them (optional)"]:::optional
+        O165["O165 A get validates its pieces<br>in one call (optional)"]:::optional
+        O166["O166 A snapshot cut folds a<br>partition in pieces (optional)"]:::optional
+        O167["O167 A merge rewrites every<br>piece (optional)"]:::optional
     end
 ```
 
@@ -408,8 +413,10 @@ listing's fields kept apart feeds M26 for the same reason, decided by X19 before
 since X19 reported (2026-11-07), a listing at the default threshold having read 58 times its entries' fields.
 X19's decisions put three more boxes before M24, each required: **large sorted partitions written as records of
 bounded size**, so a page verifies and folds a bounded record at a time, which cures
-[item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold),
-found by X19; **O162**, a walked record handed out from its read buffer, never copied; and **a scan budget of at
+[item 373](../../appendix/resolved/whole-record-holds.md),
+found by X19, **done** (2026-11-07, [F133](../../features/bounded-records.md)), its two boxes green: a merge
+writes a sorted partition past 1 MiB as a base and pieces, a page folds a record a step, and a get reads the
+pieces in place, the user's choice; **O162**, a walked record handed out from its read buffer, never copied; and **a scan budget of at
 least the largest row a node admits**, so any row fits alone and waits its turn, never refused for size
 ([the milestones page](milestones.md#m24-scans-on-one-node) lists them).
 **Whole partitions in answers is done** (2026-11-06, [F132](../../features/whole-partitions-in-answers.md)),
@@ -546,6 +553,18 @@ taught its cost nothing. It is fixed the same day, and its box is green.
 cluster: pages each read a large partition and waited for room for its copy, so eight streams over 16 MiB
 objects listed one in two minutes, their reads thrown away. It is fixed the same day, a wave drawing its
 partitions' copies with their reads, and its box is green.
+[O164](../../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones),
+[O165](../../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call),
+[O166](../../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record) and
+[O167](../../appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)
+were found building [F133](../../features/bounded-records.md) (2026-11-07): a partition past 128 records has its
+records grown to fit an index page's count, a get's load still validates every piece in one call, a snapshot cut
+and an export fold a partition in pieces, and a merge that rewrites a large partition rewrites every piece. Each is
+optional, any time, and none is before M24.
+[Item 375](../../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page)
+was found by F133's timing: a page of a 64 MiB partition in bounded records still delays a get on its shard past
+a millisecond about once a page, at most 2.7 ms, unchanged by a smaller bound. It is to be attributed first; M24's
+split and O162 each cut the fresh memory a page holds, the first suspect. It waits on no gate.
 [Item 364](../../appendix/resolved/dropped-client-connects-quietly.md)
 was found in O156's runs on titan (2026-11-05): a client dropped while its pool was opening a connection
 logged an ERROR at the hand-off to its stopped proxy, in every bench run. It is fixed (2026-11-06): the
@@ -682,8 +701,8 @@ flowchart TB
     Q36["✅ Q36 The cursor<br>and the frames"]:::done
     Whole["✅ Whole partitions<br>in answers"]:::done
     X19["✅ X19 The edges"]:::done
-    Bounded["Large sorted partitions<br>as bounded records"]
-    I373["Item 373: a page holds its shard<br>through a whole record's verify"]
+    Bounded["✅ Large sorted partitions<br>as bounded records"]:::done
+    I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
     O162["O162 A walked record handed<br>out from its read buffer"]
     Floor["A scan budget of at least<br>the largest row"]
     M24["M24 Scans on<br>one node"]
@@ -742,6 +761,11 @@ flowchart TB
         O160["O160 A shard's tick and a<br>sealed segment (optional)"]:::optional
         O161["✅ O161 A WAL batch synced by a flush,<br>not a FUA write (optional)"]:::done
         O163["O163 A partition refused only<br>once it is read (optional)"]:::optional
+        I375["Item 375: a page of 64 MiB delays<br>a get past 1 ms once a page"]
+        O164["O164 A partition past 128<br>records grows them (optional)"]:::optional
+        O165["O165 A get validates its pieces<br>in one call (optional)"]:::optional
+        O166["O166 A snapshot cut folds a<br>partition in pieces (optional)"]:::optional
+        O167["O167 A merge rewrites every<br>piece (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR

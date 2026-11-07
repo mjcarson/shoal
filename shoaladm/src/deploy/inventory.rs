@@ -558,6 +558,13 @@ pub struct ReplicationSpec {
     /// ([F61](../../../docs/src/features/fragmented-partitions.md)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fragment_max_chain: Option<usize>,
+    /// The most bytes a merge writes in one record of a sorted partition (`1MiB`)
+    ///
+    /// Rendered as `storage.default.filesystem.throughput_sensitive.max_record_bytes`: a partition
+    /// past it is written as a base and the pieces its rows continue in
+    /// ([F133](../../../docs/src/features/bounded-records.md)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_record_bytes: Option<String>,
     /// How many moves one member may be the source of, and the destination of, at once (`1`)
     ///
     /// Rendered as `cluster.rebalance.moves_per_node`: a rebuild onto a node takes this many of
@@ -879,6 +886,7 @@ impl Inventory {
                 ("stream_bytes_per_sec", &replication.stream_bytes_per_sec),
                 ("segment_bytes", &replication.segment_bytes),
                 ("fragment_min_bytes", &replication.fragment_min_bytes),
+                ("max_record_bytes", &replication.max_record_bytes),
             ] {
                 if let Some(bytes) = bytes {
                     if byte_unit::Byte::parse_str(bytes, true).is_err() {
@@ -1926,6 +1934,7 @@ mod tests {
             segment_bytes: Some("32MiB".into()),
             fragment_min_bytes: Some("64KiB".into()),
             fragment_max_chain: Some(4),
+            max_record_bytes: Some("512KiB".into()),
             moves_per_node: Some(2),
             migration_timeout: Some("2h".into()),
             snapshot_timeout: Some("10m".into()),
@@ -1935,6 +1944,9 @@ mod tests {
         let mut bad = inventory.clone();
         bad.replication.as_mut().unwrap().fragment_min_bytes = Some("big".into());
         assert!(bad.validate().unwrap_err().to_string().contains("fragment_min_bytes"));
+        let mut bad = inventory.clone();
+        bad.replication.as_mut().unwrap().max_record_bytes = Some("huge".into());
+        assert!(bad.validate().unwrap_err().to_string().contains("max_record_bytes"));
         let mut bad = inventory.clone();
         bad.replication.as_mut().unwrap().retained_bytes = Some("lots".into());
         assert!(bad.validate().unwrap_err().to_string().contains("retained_bytes"));

@@ -225,6 +225,21 @@ fn default_fragment_max_chain() -> usize {
     16
 }
 
+/// Set the most bytes a merge writes in one record of a partition, 1 MiB
+///
+/// A sorted partition larger than this is written as a base and the pieces its rows continue in,
+/// each a record of at most this many bytes, so no reader verifies or folds more than one record's
+/// bytes without a yield between them. X19 measured a whole record's checksum and fold at about
+/// 0.07 ms a MiB of kibibyte rows and 0.16 ms of 32-byte rows on europa
+/// ([F133](../../../../../../docs/src/features/bounded-records.md)).
+fn default_max_record_bytes() -> usize {
+    1 << 20
+}
+
+/// The smallest record bound a table takes: a bound below it is read as it, since a record of a
+/// few rows would cost a partition more reads and index slots than its holds save
+pub const MIN_RECORD_BYTES: usize = 64 << 10;
+
 /// The settings to use for a specific writer
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileSystemThroughputWriterConf {
@@ -256,6 +271,11 @@ pub struct FileSystemThroughputWriterConf {
     /// How many fragments a chain holds before a merge writes the partition whole, zero for none
     #[serde(default = "default_fragment_max_chain")]
     pub fragment_max_chain: usize,
+    /// The most bytes a merge writes in one record of a partition, past which a sorted one is
+    /// written in pieces ([F133](../../../../../../docs/src/features/bounded-records.md))
+    #[serde(default = "default_max_record_bytes")]
+    #[serde(deserialize_with = "utils::deserialize_byte_size")]
+    pub max_record_bytes: usize,
 }
 
 impl Default for FileSystemThroughputWriterConf {
@@ -270,6 +290,7 @@ impl Default for FileSystemThroughputWriterConf {
             archive_pass_live_percent: default_archive_pass_live_percent(),
             fragment_min_bytes: default_fragment_min_bytes(),
             fragment_max_chain: default_fragment_max_chain(),
+            max_record_bytes: default_max_record_bytes(),
         }
     }
 }
@@ -346,6 +367,23 @@ impl FileSystemThroughputWriterConf {
     pub fn fragment_max_chain(mut self, fragments: usize) -> Self {
         self.fragment_max_chain = fragments;
         self
+    }
+
+    /// Set the most bytes a merge writes in one record of a partition
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bound, read as [`MIN_RECORD_BYTES`] if it is below it
+    pub fn max_record_bytes(mut self, bytes: usize) -> Self {
+        self.max_record_bytes = bytes;
+        self
+    }
+
+    /// The record bound a table's merges cut by: the setting, or [`MIN_RECORD_BYTES`] if it is below
+    #[must_use]
+    pub fn record_bound(&self) -> usize {
+        // a bound of a few rows is no bound worth its reads
+        self.max_record_bytes.max(MIN_RECORD_BYTES)
     }
 }
 

@@ -314,7 +314,8 @@ async fn every_bucket_reads_back_through_a_paged_map() -> Result<(), TestError> 
 
 /// Every record of a table's partitions, read from its map on disk once its server stopped
 ///
-/// Returns each partition's key and where each of its records is, its base first.
+/// Returns each partition's key and where each of its records is, its base first, then its pieces and
+/// its fragments.
 ///
 /// # Arguments
 ///
@@ -336,8 +337,8 @@ fn records_on_disk(dir: &Path, table: &str) -> Vec<(u64, Vec<(Uuid, u64)>)> {
             let mut records = Vec::new();
             let mut scan = map.scan_all();
             while let Some((key, chain)) = scan.next().await.expect("the map scans") {
-                let mut at = vec![(chain.base.archive, chain.base.offset)];
-                at.extend(chain.fragments.iter().map(|fragment| (fragment.archive, fragment.offset)));
+                // the base, its pieces (F133) and its fragments, in the order a fold takes them
+                let at = chain.records().map(|record| (record.archive, record.offset)).collect();
                 records.push((key, at));
             }
             drop(scan);

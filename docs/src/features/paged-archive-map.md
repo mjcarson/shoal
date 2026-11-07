@@ -56,6 +56,9 @@ a `PagedIndex` (`shoal-core/src/server/tables/storage/fs/index/`) in place of th
   footer with each page's first key, the run's archive table, its filter and its counts. A page
   is a header and fixed 28 byte slots in key order, then the fragments of the slots that have
   any, under a checksum; about 145 partitions a page. A run is written once and never changed.
+  Since [F133](bounded-records.md) a slot's later records are its pieces, then its fragments, and
+  the seven bits of its flags byte above `REMOVED` count its pieces, so a page written before it
+  reads as it did and a base continues in at most 127 pieces.
 - **A page cache**, the least recently used pages point lookups read.
 - **The manifest**, `maps/Shard-N`: the runs it is made of, the next run's id, and what the map
   counts (`all_archives`, bytes, partitions and chains per tablet, live bytes per archive).

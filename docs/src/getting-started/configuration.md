@@ -114,6 +114,7 @@ storage:
         archive_pass_live_percent: 50 # an archive at least this live is left alone by a pass; 1-99 (O74)
         fragment_min_bytes: "4KiB"   # a sorted partition this large takes a merge as a fragment (F61)
         fragment_max_chain: 16       # fragments before it is written whole again; 0 for never (F61)
+        max_record_bytes: "1MiB"     # a sorted partition past this is written in pieces this large (F133); at least 64 KiB
       map:                           # the archive map, paged (F76); per table, per shard
         delta_entries: 16384         # changed partitions held in memory before a flush into a run
         page_cache_bytes: "2MiB"     # index pages kept cached; below one page caches none

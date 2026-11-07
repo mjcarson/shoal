@@ -54,7 +54,7 @@ use crate::server::step_clock::CaptureClock;
 use crate::server::steps::{Steps, STEP};
 use crate::server::tables::partitions::{ArchivedMaybeRow, SortedPartition, UnsortedPartition};
 use crate::server::tables::storage::fs::index::Scan;
-use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry};
+use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
 use crate::server::tables::PartitionBytes;
 use crate::server::ServerError;
 use crate::shared::objects::ObjectQueries;
@@ -175,10 +175,12 @@ pub enum Captured {
         rows: u32,
     },
     /// A resident partition held as its archive's validated bytes, shared by an encode step rather
-    /// than copied on the loop, and folded off it as an archived record is (M23)
+    /// than copied on the loop, and folded off it as an archived record is (M23); a partition in
+    /// pieces is every record's, each folded alone
+    /// ([F133](../../../../docs/src/features/bounded-records.md))
     Shared {
-        /// Its bytes, the table's own, which nothing changes
-        bytes: PartitionBytes,
+        /// Each record's bytes in sort order, the table's own, which nothing changes
+        pieces: Vec<PartitionBytes>,
     },
 }
 
@@ -287,10 +289,11 @@ pub struct WalkPart {
 ///
 /// * `key` - The partition key, for an error
 /// * `parts` - Its parts, in their order
-/// * `archived` - Its archive as the map held it after the last part's step, where an overlay's
-///   rows lie over it or the rest of the partition lies in it
+/// * `archived` - Its archive's records as the map held them after the last part's step, each
+///   verified and none folded, where an overlay's rows lie over them or the rest of the partition
+///   lies in them ([F133](../../../../docs/src/features/bounded-records.md))
 /// * `steps` - The page's steps, which the fold yields at between its pieces
-pub type WalkPieces = for<'a> fn(u64, Vec<WalkPart>, Option<PartitionBytes>, &'a mut Steps) -> WalkFolding<'a>;
+pub type WalkPieces = for<'a> fn(u64, Vec<WalkPart>, Option<ChainRead>, &'a mut Steps) -> WalkFolding<'a>;
 
 /// A fold of a planned partition's parts under way: its live rows, every piece and each piece's
 /// live rows once it is done, or none if no row lived (M23; each piece's rows since
@@ -523,7 +526,8 @@ impl std::fmt::Debug for ArchivedWalk {
 ///
 /// * `chain` - Where the view says its records are
 fn chain_bytes(chain: &ChainEntry) -> u64 {
-    chain.base.size as u64 + chain.fragments.iter().map(|fragment| fragment.size as u64).sum::<u64>()
+    // the base, every piece and every fragment (F133)
+    chain.bytes()
 }
 
 impl ArchivedWalk {
@@ -578,9 +582,10 @@ impl ArchivedWalk {
         }
     }
 
-    /// Read an archived partition, looking it up again if its archive moved
+    /// Read an archived partition's records, each verified apart and none folded, looking it up
+    /// again if its archive moved
     ///
-    /// Returns the partition's bytes, or nothing if the map no longer holds it, and whether it
+    /// Returns the records, or nothing if the map no longer holds the partition, and whether it
     /// was looked up again.
     ///
     /// # Arguments
@@ -591,7 +596,7 @@ impl ArchivedWalk {
         &self,
         key: u64,
         chain: &ChainEntry,
-    ) -> Result<(Option<PartitionBytes>, bool), ServerError> {
+    ) -> Result<(Option<ChainRead>, bool), ServerError> {
         // nothing is archived without a map
         let Some((map, _)) = &self.inner else {
             return Ok((None, false));
@@ -599,7 +604,22 @@ impl ArchivedWalk {
         // first where the view says, then where the map says now: the one rule every read of a
         // partition by its key keeps, a partition deleted since the page began left out
         // ([Resolved #343](../../../../docs/src/appendix/resolved/moved-partition-read-again.md))
-        map.read_current_from(key, chain.clone()).await
+        map.read_records_from(key, chain.clone()).await
+    }
+
+    /// One whole partition of a chain's records: its one record, or every record folded
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The chain's records
+    fn join(&self, read: ChainRead) -> Result<PartitionBytes, ServerError> {
+        // records are only ever read through a map
+        match &self.inner {
+            Some((map, _)) => map.join(read),
+            None => Err(ServerError::GlommioGeneric(
+                "a walk of an engine that stores nothing read an archive".into(),
+            )),
+        }
     }
 }
 
@@ -811,7 +831,7 @@ impl PendingWalk {
             // the step's bytes or given back short of them
             let copied = encoded.as_ref().map_or(0, Captured::bytes);
             let held = match &encoded {
-                Some(Captured::Shared { bytes }) => bytes.len() as u64,
+                Some(Captured::Shared { pieces }) => pieces.iter().map(|piece| piece.len() as u64).sum(),
                 _ => copied,
             };
             page.largest_step = page.largest_step.max(copied);
@@ -870,15 +890,18 @@ impl PendingWalk {
                     });
                     break;
                 }
-                // held as its archive's bytes now: copied off the loop, its rows past the last
-                // piece the rest
-                Some(Captured::Shared { bytes }) => {
-                    parts.push(WalkPart {
-                        rows: Some(aligned(&bytes)),
-                        overlay: false,
-                        after: after.take(),
-                        last: None,
-                    });
+                // held as its archive's records now: each copied off the loop, its rows past the
+                // last piece the rest, every record bounded by the same cursor, since a record
+                // after the first may hold rows the steps before took too (F133)
+                Some(Captured::Shared { pieces }) => {
+                    for piece in &pieces {
+                        parts.push(WalkPart {
+                            rows: Some(aligned(piece)),
+                            overlay: false,
+                            after: after.clone(),
+                            last: None,
+                        });
+                    }
                     break;
                 }
                 // no live row now, so nothing past the last piece
@@ -1270,47 +1293,49 @@ impl PendingWalk {
                 }
             }
             // the partition this key comes to, if any of it is live, and the bytes it took: a
-            // partition folded in steps is its pieces, the rest a partition of one
+            // partition folded in steps is its pieces, one held or read in records is folded a
+            // record a step (F133), and the rest a partition of one
             let mut handled = 0usize;
             let walked = match (made, captured) {
                 (Some(made), _) => made,
-                (None, captured) => match captured {
                 // a whole resident copy is the state, and its archive is not read
-                Some(Captured::Whole { rows, bytes, strip }) => {
+                (None, Some(Captured::Whole { rows, bytes, strip })) => {
                     page.resident += 1;
                     handled = bytes.len();
-                    if strip {
+                    let walked = if strip {
                         (self.fold)(key, None, Some(&bytes))?
                     } else {
                         Some((rows, bytes))
-                    }
+                    };
+                    walked.map(whole)
                 }
                 // a deleted partition hides its archived copy
-                Some(Captured::Shadow) => None,
-                // a resident partition its step shared as its archive's bytes, folded off the loop as
-                // an archived record is, and its archive not read (M23)
-                Some(Captured::Shared { bytes }) => {
+                (None, Some(Captured::Shadow)) => None,
+                // a resident partition its step shared as its archive's records, each folded off the
+                // loop as an archived record is, and its archive not read (M23, F133)
+                (None, Some(Captured::Shared { pieces })) => {
                     page.resident += 1;
-                    handled = bytes.len();
-                    (self.fold)(key, Some(&bytes), None)?
+                    self.fold_apart(key, pieces, &mut steps).await?
                 }
-                // an overlay's new rows over whatever its archive holds
-                Some(Captured::Overlay { bytes, .. }) => {
+                // an overlay's new rows over whatever its archive holds, read whole: only a captured
+                // page, a backup's, holds an overlay as one
+                (None, Some(Captured::Overlay { bytes, .. })) => {
                     let read = match &chain {
-                        Some(chain) => self.read(key, chain, &mut page).await?,
+                        Some(chain) => self.read_whole(key, chain, &mut page).await?,
                         None => None,
                     };
                     page.resident += 1;
                     handled = bytes.len() + read.as_ref().map_or(0, |read| read.len());
-                    (self.fold)(key, read.as_deref(), Some(&bytes))?
+                    (self.fold)(key, read.as_deref(), Some(&bytes))?.map(whole)
                 }
-                // a partition only its archive holds, as the page's reader read it or read now
-                None => match &chain {
+                // a partition only its archive holds, as the page's reader read it or read now: one
+                // record folded as it lies, a partition in pieces a record a step, and one with
+                // fragments over it folded in steps of the scan queue (F133)
+                (None, None) => match &chain {
                     Some(chain) => match self.archived_partition(key, chain, state, &mut page).await? {
                         Some(read) => {
                             page.archived += 1;
-                            handled = read.len();
-                            (self.fold)(key, Some(&read), None)?
+                            self.fold_records(key, read, &mut steps).await?
                         }
                         None => None,
                     },
@@ -1318,12 +1343,9 @@ impl PendingWalk {
                 },
                 // a step always captures, so a planned partition is never planned again, and its
                 // pieces are folded before the merge reaches it
-                Some(Captured::Planned { .. }) | Some(Captured::Piece { .. }) => {
+                (None, Some(Captured::Planned { .. })) | (None, Some(Captured::Piece { .. })) => {
                     return Err(ServerError::GlommioGeneric("a planned partition's step planned it again".into()));
                 }
-                }
-                // a partition of one piece, whose rows are its whole's
-                .map(|(rows, bytes)| (rows, vec![bytes], Vec::new())),
             };
             // the work counted into a step, which a scan's page yields at (F117)
             steps.take(handled).await;
@@ -1444,10 +1466,12 @@ impl PendingWalk {
         Ok(self.ended(page, Some(covered), draws, pace))
     }
 
-    /// An archived partition's bytes for this page: as the page's reader read them, or read now
+    /// An archived partition's records for this page: as the page's reader read them, or read now
     ///
     /// A record a run read and refused is refused here with the error a read of it alone
-    /// answers, as the merge reaches it; a partition the reader did not read is read now.
+    /// answers, as the merge reaches it; a partition the reader did not read is read now, a record
+    /// at a time, each verified apart and none folded
+    /// ([F133](../../../../docs/src/features/bounded-records.md)).
     ///
     /// # Arguments
     ///
@@ -1461,12 +1485,16 @@ impl PendingWalk {
         chain: &ChainEntry,
         state: ReadState,
         page: &mut WalkRows,
-    ) -> Result<Option<PartitionBytes>, ServerError> {
+    ) -> Result<Option<ChainRead>, ServerError> {
         match state {
             // a record a run read, verified as a read of it alone is
-            ReadState::Record(read) => Ok(Some(PartitionBytes::Record(read?))),
-            // a partition the reader read alone, followed if it had moved
-            ReadState::Partition(read) => {
+            ReadState::Record(read) => Ok(Some(ChainRead {
+                chain: chain.clone(),
+                base: vec![read?],
+                fragments: Vec::new(),
+            })),
+            // a chain the reader read alone, followed if it had moved
+            ReadState::Chain(read) => {
                 let (read, reprobed) = read?;
                 if reprobed {
                     page.reprobed += 1;
@@ -1480,19 +1508,19 @@ impl PendingWalk {
         }
     }
 
-    /// Read an archived partition for this page, counting a record that had moved
+    /// Read an archived partition's records for this page, counting a record that had moved
     ///
     /// # Arguments
     ///
     /// * `key` - The partition's key
     /// * `chain` - Where the page's view says its records are
-    /// * `page` - The page, whose count of moved records this keeps
+    /// * `page` - The page, whose counts of reads and moved records this keeps
     async fn read(
         &self,
         key: u64,
         chain: &ChainEntry,
         page: &mut WalkRows,
-    ) -> Result<Option<PartitionBytes>, ServerError> {
+    ) -> Result<Option<ChainRead>, ServerError> {
         // a scan page's read holds its place among its device's scan reads in flight (F128), and a
         // page given up while it waited for one reads nothing (item 355)
         let _place = match &self.device {
@@ -1504,12 +1532,123 @@ impl PendingWalk {
         };
         // read where the view says, or where the map says now, a chain's records a read each
         let (read, reprobed) = self.archived.read(key, chain).await?;
-        page.reads += 1 + chain.fragments.len() as u64;
+        page.reads += chain.records().count() as u64;
         if reprobed {
             page.reprobed += 1;
         }
         Ok(read)
     }
+
+    /// Read an archived partition for this page as one whole partition, its records folded
+    ///
+    /// What an overlay a captured page holds is merged over: a captured page, a backup's, copies
+    /// the partition whole on the loop already.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `chain` - Where the page's view says its records are
+    /// * `page` - The page, whose counts this keeps
+    async fn read_whole(
+        &self,
+        key: u64,
+        chain: &ChainEntry,
+        page: &mut WalkRows,
+    ) -> Result<Option<PartitionBytes>, ServerError> {
+        // every record, then one partition of them
+        match self.read(key, chain, page).await? {
+            Some(read) => Ok(Some(self.archived.join(read)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Fold a partition's records apart, one record a step, into the pieces a page hands out
+    ///
+    /// Each record is validated, its live rows counted and copied by the table's fold alone, and
+    /// the page's steps take its bytes before the next, so no fold holds the loop for more than one
+    /// record ([F133](../../../../docs/src/features/bounded-records.md),
+    /// [item 373](../../../../docs/src/appendix/resolved/whole-record-holds.md)). A record with no
+    /// live row hands out nothing.
+    ///
+    /// Returns the live rows, every piece and each piece's live rows, or nothing if no row lived.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `records` - Its records in sort order, each a whole partition of the rows after the last
+    /// * `steps` - The page's steps, which take each record's bytes as it is folded
+    async fn fold_apart(
+        &self,
+        key: u64,
+        records: Vec<impl std::ops::Deref<Target = [u8]>>,
+        steps: &mut Steps,
+    ) -> Result<Option<(u32, Vec<AlignedVec>, Vec<u32>)>, ServerError> {
+        let mut rows = 0u32;
+        let mut pieces = Vec::with_capacity(records.len());
+        let mut piece_rows = Vec::with_capacity(records.len());
+        for record in records {
+            // one record validated and folded, then let go before the step is taken
+            let len = record.len();
+            if let Some((live, bytes)) = (self.fold)(key, Some(&record), None)? {
+                rows = rows.saturating_add(live);
+                pieces.push(bytes);
+                piece_rows.push(live);
+            }
+            drop(record);
+            // the record's work counted into a step, which a scan's page yields at (F117)
+            steps.take(len).await;
+        }
+        // a partition of one piece is handed out whole, as one was before pieces
+        if pieces.is_empty() {
+            return Ok(None);
+        }
+        if pieces.len() == 1 {
+            piece_rows.clear();
+        }
+        Ok(Some((rows, pieces, piece_rows)))
+    }
+
+    /// Fold an archived partition's records into the pieces a page hands out: its records apart
+    /// when nothing lies over them, and its fragments folded over its base and pieces a step of the
+    /// scan queue at a time when something does
+    /// ([F133](../../../../docs/src/features/bounded-records.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `read` - Its records, each verified
+    /// * `steps` - The page's steps
+    async fn fold_records(
+        &self,
+        key: u64,
+        read: ChainRead,
+        steps: &mut Steps,
+    ) -> Result<Option<(u32, Vec<AlignedVec>, Vec<u32>)>, ServerError> {
+        // a base and its pieces with no fragment are folded a record at a time
+        if read.fragments.is_empty() {
+            return self.fold_apart(key, read.base, steps).await;
+        }
+        // fragments lie over every record, so the whole of it is laid out a step at a time, as
+        // the rest of a planned partition whose resident copy is gone is (F127)
+        let part = WalkPart {
+            rows: None,
+            overlay: true,
+            after: None,
+            last: None,
+        };
+        (self.pieces)(key, vec![part], Some(read), steps).await
+    }
+}
+
+/// A walked partition of one piece, as a page hands out a partition it folded whole
+///
+/// # Arguments
+///
+/// * `walked` - Its live rows and its archived bytes
+fn whole(walked: (u32, AlignedVec)) -> (u32, Vec<AlignedVec>, Vec<u32>) {
+    // its rows are its one piece's
+    let (rows, bytes) = walked;
+    (rows, vec![bytes], Vec::new())
 }
 
 #[cfg(test)]

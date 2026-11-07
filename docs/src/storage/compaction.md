@@ -255,7 +255,9 @@ repoint names what it replaces.
 `fragment_min_bytes`, whose chain has room, and whose batch holds only inserts and deletes is
 written as a fragment built from its intents alone. It is never read. Every other partition is
 loaded as its base with its chain folded over it, and is written whole in step 4, which ends
-the chain.
+the chain. Since [F133](../features/bounded-records.md) a base is judged by its base and its pieces,
+no fragment counting past `max_record_bytes` is written, and none is that a page could not hold
+beside its chain.
 
 ### 3. Apply
 
@@ -333,7 +335,10 @@ records of its segment in one stretch, which a scan's page reads forward; before
 iteration order, a `HashMap`'s, which std seeds at random ([O142](../appendix/optimizations.md#o142-a-merge-writes-its-partitions-in-a-hash-maps-order),
 [W42](../future-work/scans/scan-speed.md#how-a-tablets-records-lie-on-disk)). A fragment is written the same way. Its intent is `MapIntent::Chain`, naming the
 base and every fragment, oldest first, and it is published with `set_chain`
-([F61](../features/fragmented-partitions.md)):
+([F61](../features/fragmented-partitions.md)). Since [F133](../features/bounded-records.md) a sorted
+partition whose archive passes `max_record_bytes` is written as a base and its pieces, records of at
+most the bound back to back (`into_records`, `write_records`), under one `MapIntent::Pieces` and
+published with `set_chain` too:
 
 ```rust
 self.writer.sync().await?;
@@ -461,6 +466,12 @@ The rules:
 
 - **Empty archives are deleted outright**, unless active — an empty active archive might just
   not have been written to yet (`.../fs/compactor.rs:541-546`).
+- **A partition in pieces moves as its records, and a whole record past the bound moves in pieces.**
+  Since [F133](../features/bounded-records.md) a pass copies a partition in pieces with no fragment
+  record for record, folds a chain with fragments and writes it in the records a merge would, and
+  cuts a whole sorted record past `max_record_bytes`, which only a build before F133 wrote, into
+  pieces as it moves it. An archive's pieces count toward its live bytes, so one holding pieces
+  alone is never taken for empty.
 
 Live entries are copied into the active archive with the same size-prefix framing, their
 `ArchiveEntry` is updated to the new location, and a `MapIntent::Entry` is logged

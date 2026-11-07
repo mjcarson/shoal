@@ -282,19 +282,19 @@ async fn read_known(
     let log = conf.get_archive_intent_path(table).join(name);
     if log.exists() {
         for intent in read_intents(&log).await? {
+            // every archive a chain's records are in, a piece's as much as its base's (F133)
+            if let Some(chain) = intent.chain() {
+                read.known.extend(chain.records().map(|record| record.archive));
+                continue;
+            }
             match intent {
                 MapIntent::Entry(entry) => {
                     read.known.insert(entry.archive);
                 }
-                MapIntent::Chain(chain) => {
-                    read.known.insert(chain.base.archive);
-                    read.known
-                        .extend(chain.fragments.iter().map(|fragment| fragment.archive));
-                }
                 MapIntent::DeleteArchive(id) => {
                     read.deleted.insert(id);
                 }
-                MapIntent::Remove(_) => (),
+                MapIntent::Remove(_) | MapIntent::Chain(_) | MapIntent::Pieces(_) => (),
             }
         }
     }
@@ -796,24 +796,32 @@ mod tests {
         on_executor(|| async {
             let dir = test_dir();
             let conf = table_conf(&dir).await;
-            // a commit that knows nothing, then an entry and a chain's fragment logged after it
+            // a commit that knows nothing, then an entry, a chain's fragment and a partition's
+            // pieces logged after it, a piece alone in its archive (F133)
             commit_map(&conf, "Shard-0", &[]).await;
             let (whole, base, fragment) = (write_archive(&conf), write_archive(&conf), write_archive(&conf));
+            let (first, piece) = (write_archive(&conf), write_archive(&conf));
             log_intents(
                 &conf,
                 "Shard-0",
                 &[
                     MapIntent::Entry(entry(1, whole)),
-                    MapIntent::Chain(ChainEntry {
+                    MapIntent::of_chain(&ChainEntry {
                         base: entry(2, base),
+                        pieces: vec![],
                         fragments: vec![entry(2, fragment)],
+                    }),
+                    MapIntent::of_chain(&ChainEntry {
+                        base: entry(3, first),
+                        pieces: vec![entry(3, piece)],
+                        fragments: vec![],
                     }),
                 ],
             )
             .await;
             let swept = sweep_table(&conf, TABLE).await.expect("a sweep");
             assert_eq!((swept.candidates, swept.removed.len()), (0, 0));
-            assert_eq!(left(&conf), HashSet::from([whole, base, fragment]));
+            assert_eq!(left(&conf), HashSet::from([whole, base, fragment, first, piece]));
         });
     }
 

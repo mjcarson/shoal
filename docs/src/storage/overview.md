@@ -51,7 +51,9 @@ and a much larger write. So writes go to the log and the merge is deferred.
 extent, found by one map lookup and read with one `read_at`.~~ A partition's current state lives
 in one archive extent, or, for a large sorted partition, in a base extent and up to
 `fragment_max_chain` fragments merged over it since, found by one map lookup and folded as they
-are read ([F61](../features/fragmented-partitions.md)). The log is never consulted at read time
+are read ([F61](../features/fragmented-partitions.md)); since [F133](../features/bounded-records.md)
+a sorted partition past `max_record_bytes` has its base continue in pieces, extents of at most that
+size, which a get reads in place and a scan's page a record at a time. The log is never consulted at read time
 — only at startup.
 
 **Compaction is where the two meet.** It converts a log of mutations into whole partitions,

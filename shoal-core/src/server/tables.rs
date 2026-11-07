@@ -21,7 +21,7 @@ pub mod walk;
 
 pub use bucket::Bucket;
 pub use ephemeral::{EphemeralSortedTable, EphemeralUnsortedTable};
-pub use partitions::PartitionBytes;
+pub use partitions::{PartitionBytes, PartitionRead};
 pub use persistent::{
     intent_row, ApplyStep, PartitionLoad, PersistentSortedTable, PersistentUnsortedTable,
 };

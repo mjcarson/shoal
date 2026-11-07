@@ -81,9 +81,12 @@ asks, under a layout version of their own.
 ## Limitations
 
 - **An archived record is validated whole, once**, a unit its size, for every archived partition a
-  page reads as before.
+  page reads as before. ~~A large sorted partition is one such record.~~ Since
+  [F133](bounded-records.md) a sorted partition past `max_record_bytes` is several, each validated in a
+  step of its own.
 - **A partition that needs no fold is handed out whole**: an archived record, validated and copied, a
-  whole resident copy, and a shared one copied off the loop.
+  whole resident copy, and a shared one copied off the loop. Since [F133](bounded-records.md) a
+  partition in pieces is handed out a record a piece.
 - **A walked sorted partition's readers read every piece.** A reader of `bytes` alone misses the rows
   past its first piece; `walked_rows` reads them all.
 - ~~**Drivers fold as before** until M23's seventh step.~~ Since [F129](drivers-on-the-rebuilt-walk.md) a driver's page folds in

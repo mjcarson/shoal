@@ -27,6 +27,7 @@ use crate::server::replication::digest::{hash_partition, PartitionDigest, Pendin
 use crate::server::replication::{CommandResult, ResultKind};
 use crate::server::stage_profile::{StageOp, StageStamps};
 use crate::server::tables::partitions::SortedPartition;
+use crate::server::tables::storage::fs::{ChainRead, MAX_BASE_RECORDS};
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
 use crate::server::steps::Steps;
@@ -59,7 +60,10 @@ use crate::storage::{
     link_released, FullArchiveMap, IntentReadSupport, LoaderMsg, Loaders, LogFault,
     PendingResponse, RecoveryStats, ShouldPrune, StorageSupport,
 };
-use crate::tables::partitions::{ArchivedMaybeRow, MaybeLoaded, MaybeRow, PartitionSupport, ValidatedArchive};
+use crate::tables::partitions::{
+    ArchivedMaybeRow, MaybeLoaded, MaybeRow, PartitionRead, PartitionSupport, Resident, StableBytes,
+    ValidatedArchive, ValidatedPieces,
+};
 use rkyv::util::AlignedVec;
 
 /// Apply an update to a partition during recovery and count it if it was dropped
@@ -250,6 +254,120 @@ where
     lru: Arc<RefCell<crate::server::memory::EvictionList<(N, u64)>>>,
     /// What replaying this tables intent logs had to discard
     recovery: RecoveryStats,
+}
+
+/// An archived sorted entry: its sort key and its row or tombstone, as a walk reads it in place
+type ArchivedEntry<'a, R> = (
+    &'a <<R as ShoalSortedTable>::Sort as Archive>::Archived,
+    &'a ArchivedMaybeRow<R>,
+);
+
+/// An archived partition's rows in sort order, read in place from the records it is written in:
+/// its base's and pieces' one after another, with each fragment's laid over them, the newest
+/// record holding a key winning and a tombstone left for the reader to hide its key by
+/// ([F133](../../../../docs/src/features/bounded-records.md))
+///
+/// What a fold of the records would hold, without the fold: a piece holds rows no record before it
+/// holds, so the pieces are read one after another, and a fragment's row or tombstone replaces
+/// whatever the records before it hold at its key, as `fold_fragment` replaces it.
+struct DiskRows<'a, R: ShoalSortedTable> {
+    /// The base's rows, then each piece's, in sort order
+    base: std::iter::Peekable<Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a>>,
+    /// Each fragment's rows, oldest first
+    fragments: Vec<std::iter::Peekable<Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a>>>,
+    /// The next entry, merged and not yet taken
+    head: Option<ArchivedEntry<'a, R>>,
+}
+
+impl<'a, R: ShoalSortedTable> DiskRows<'a, R>
+where
+    <<R as ShoalSortedTable>::Sort as Archive>::Archived: Ord,
+{
+    /// The rows of a partition's records, validated already
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The base's and each piece's validated archive, in sort order
+    /// * `fragments` - Each fragment's validated archive, oldest first
+    fn new<B: StableBytes>(
+        base: &'a [ValidatedArchive<SortedPartition<R>, B>],
+        fragments: &'a [ValidatedArchive<SortedPartition<R>, B>],
+    ) -> Self {
+        // the base and its pieces read one after another, as they hold rows in sort order
+        let chained: Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a> =
+            Box::new(base.iter().flat_map(|piece| piece.archived().rows.iter()));
+        // and each fragment's own rows beside them
+        let fragments = fragments
+            .iter()
+            .map(|fragment| {
+                let rows: Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a> =
+                    Box::new(fragment.archived().rows.iter());
+                rows.peekable()
+            })
+            .collect();
+        DiskRows {
+            base: chained.peekable(),
+            fragments,
+            head: None,
+        }
+    }
+
+    /// Merge the next entry into the head if none is waiting there
+    fn fill(&mut self) {
+        // an entry waiting is the next one
+        if self.head.is_some() {
+            return;
+        }
+        // the lowest key any record holds next
+        let mut lowest = self.base.peek().map(|(sort, _)| *sort);
+        for fragment in &mut self.fragments {
+            if let Some((sort, _)) = fragment.peek() {
+                if lowest.is_none_or(|lowest| *sort < lowest) {
+                    lowest = Some(*sort);
+                }
+            }
+        }
+        let Some(lowest) = lowest else {
+            return;
+        };
+        // every record holding it moves past it, and the newest one's entry is the one read
+        let mut chosen = self.base.next_if(|(sort, _)| *sort == lowest);
+        for fragment in &mut self.fragments {
+            if let Some(entry) = fragment.next_if(|(sort, _)| *sort == lowest) {
+                chosen = Some(entry);
+            }
+        }
+        self.head = chosen;
+    }
+
+    /// The next entry, without taking it
+    fn peek(&mut self) -> Option<ArchivedEntry<'a, R>> {
+        // merged once, and kept until taken
+        self.fill();
+        self.head
+    }
+
+    /// The next entry, taken
+    fn next(&mut self) -> Option<ArchivedEntry<'a, R>> {
+        // merged if it was not yet, then taken
+        self.fill();
+        self.head.take()
+    }
+
+    /// The next entry, taken only if it is one the predicate holds for
+    ///
+    /// # Arguments
+    ///
+    /// * `predicate` - What the entry has to be to be taken
+    fn next_if(&mut self, predicate: impl FnOnce(&ArchivedEntry<'a, R>) -> bool) -> Option<ArchivedEntry<'a, R>> {
+        // looked at, and taken only if it holds
+        let head = self.peek()?;
+        if predicate(&head) {
+            self.head.take()
+        } else {
+            None
+        }
+    }
 }
 
 /// The pieces a fold of a walked partition has made, and the one it fills (M23)
@@ -588,8 +706,10 @@ where
                 // named, since a pattern that quietly did not match is how this was once silent
                 // ([Resolved #30](../../../../docs/src/appendix/resolved/resident-copy-collision.md))
                 MaybeLoaded::Accessible(resident) => {
-                    // compare the two, saying so if they disagree; nothing is kept or charged
-                    settle_resident_read(self.table_name, partition_id, resident, &loaded.data);
+                    // compare the two record by record, saying so if they disagree; nothing is
+                    // kept or charged
+                    let held: Vec<&[u8]> = resident.pieces().iter().map(ValidatedArchive::as_bytes).collect();
+                    settle_resident_read(self.table_name, partition_id, &held, &loaded.data.records());
                 }
                 // if this partition is loaded then insert its current rows ontop of this loaded data
                 MaybeLoaded::Loaded { partition, .. } => {
@@ -601,8 +721,7 @@ where
                     // release the queries parked on it rather than propagate: an error out of
                     // here ends the shard, and every one of those queries is parked on a
                     // `blocked` entry that only a completed load ever drains
-                    let merged = SortedPartition::<R>::access(&loaded.data)
-                        .and_then(|accessed| SortedPartition::<R>::deserialize(&accessed));
+                    let merged = decode_read::<R>(&loaded.data);
                     let new = match merged {
                         Ok(new) => new,
                         Err(error) => {
@@ -643,10 +762,12 @@ where
                 // a chain folded into one partition was deserialized to be folded, so it is
                 // held loaded rather than read in place; generation zero, since every row of it
                 // is on disk already and it can be evicted as soon as nothing waits on it
-                // ([F61](../../../../docs/src/features/fragmented-partitions.md))
-                let read = match loaded.data {
-                    PartitionBytes::Record(read) => read,
-                    PartitionBytes::Folded(folded) => {
+                // ([F61](../../../../docs/src/features/fragmented-partitions.md)); a partition
+                // in pieces is held as its records lie, each validated apart (F133)
+                let reads = match loaded.data {
+                    PartitionRead::Whole(PartitionBytes::Record(read)) => vec![read],
+                    PartitionRead::Pieces(reads) => reads,
+                    PartitionRead::Whole(PartitionBytes::Folded(folded)) => {
                         let decoded = SortedPartition::<R>::access(&folded)
                             .and_then(|accessed| SortedPartition::<R>::deserialize(&accessed));
                         let mut partition = match decoded {
@@ -683,16 +804,36 @@ where
                         return Ok(self.release_loaded(partition_id, &read_span));
                     }
                 };
-                // validate this archive once, here, instead of on every query that reads it
+                // validate each record once, here, instead of on every query that reads it
                 let validated = hotpath::measure_block!("ValidatedArchive::new", {
-                    ValidatedArchive::new(read)
+                    reads
+                        .into_iter()
+                        .map(ValidatedArchive::new)
+                        .collect::<Result<Vec<_>, _>>()
                 });
                 // a corrupt archive releases the queries parked on it rather than propagating
                 //
                 // returning the error here would end the shard, and would leave every query
                 // parked on this partition in `blocked`, which only a completed load drains
-                let archive = match validated {
-                    Ok(archive) => archive,
+                let archive = match validated.map(ValidatedPieces::from_pieces) {
+                    Ok(Some(archive)) => archive,
+                    // a read of no records is no partition, refused as one that does not validate
+                    Ok(None) => {
+                        event!(
+                            Level::ERROR,
+                            msg = "A loaded partition was read as no records",
+                            table = %self.table_name,
+                            partition_id,
+                        );
+                        return Ok(PartitionLoad::Failed(
+                            self.fail_partition(
+                                partition_id,
+                                &read_span,
+                                Some(&corrupt_archive(self.table_name, partition_id)),
+                            )
+                            .unwrap_or_default(),
+                        ));
+                    }
                     Err(error) => {
                         event!(
                             Level::ERROR,
@@ -713,7 +854,7 @@ where
                     }
                 };
                 // get the size of our data, which is only charged once it is known to be good
-                let size = archive.len();
+                let size = Resident::len(&archive);
                 // wrap our raw data so that we can access it only when needed
                 let wrapped = MaybeLoaded::Accessible(archive);
                 // insert our newly loaded and wrapped data
@@ -1093,7 +1234,7 @@ where
         let archived = match &slot {
             Entry::Occupied(occupied) => match occupied.get() {
                 MaybeLoaded::Accessible(read) => {
-                    match SortedPartition::<R>::deserialize(read.archived()) {
+                    match deserialize_resident(read) {
                         Ok(partition) => Some(partition),
                         Err(error) => return unreadable(meta, self.table_name, key, &error),
                     }
@@ -1650,10 +1791,9 @@ where
                     }
                     // this partition is loaded from disk but not deserialized
                     MaybeLoaded::Accessible(read) => {
-                        // access this partitions data
-                        let accessible = read.archived();
+                        // every record of this partition's data, joined (F133)
                         // deserialize our partition so we can modify it
-                        let mut partition = match SortedPartition::<R>::deserialize(accessible) {
+                        let mut partition = match deserialize_resident(read) {
                             Ok(partition) => partition,
                             Err(error) => return unreadable(meta, self.table_name, key, &error),
                         };
@@ -1771,7 +1911,7 @@ where
             }
             // a partition resident as its archive holds every row it has
             Some(MaybeLoaded::Accessible(read)) => {
-                match SortedPartition::<R>::deserialize(read.archived()) {
+                match deserialize_resident(read) {
                     Ok(partition) => Some(partition.judge_whole(&sort, &conditional.condition)),
                     Err(error) => return unreadable(meta, self.table_name, key, &error),
                 }
@@ -1923,10 +2063,9 @@ where
                     }
                     // this partition is loaded from disk but not deserialized
                     MaybeLoaded::Accessible(read) => {
-                        // access this partitions data
-                        let accessible = read.archived();
+                        // every record of this partition's data, joined (F133)
                         // deserialize our partition so we can update it
-                        let mut partition = match SortedPartition::<R>::deserialize(accessible) {
+                        let mut partition = match deserialize_resident(read) {
                             Ok(partition) => partition,
                             Err(error) => {
                                 return unreadable(
@@ -2167,7 +2306,7 @@ where
                     }
                     // a partition resident as its archive holds every row it has
                     Some(MaybeLoaded::Accessible(read)) => {
-                        match SortedPartition::<R>::deserialize(read.archived()) {
+                        match deserialize_resident(read) {
                             Ok(partition) => partition.judge_whole(&sort, &conditional.condition),
                             Err(error) => {
                                 return ApplyStep::Refused(format!(
@@ -2225,7 +2364,7 @@ where
                 partition.insert(row)
             }
             MaybeLoaded::Accessible(read) => {
-                let mut partition = match SortedPartition::<R>::deserialize(read.archived()) {
+                let mut partition = match deserialize_resident(read) {
                     Ok(partition) => partition,
                     Err(error) => {
                         return ApplyStep::Refused(format!(
@@ -2286,7 +2425,7 @@ where
                 let MaybeLoaded::Accessible(read) = &*entry else {
                     unreachable!()
                 };
-                let mut partition = match SortedPartition::<R>::deserialize(read.archived()) {
+                let mut partition = match deserialize_resident(read) {
                     Ok(partition) => partition,
                     Err(error) => {
                         return ApplyStep::Refused(format!(
@@ -2350,7 +2489,7 @@ where
                 let MaybeLoaded::Accessible(read) = &*entry else {
                     unreachable!()
                 };
-                let mut partition = match SortedPartition::<R>::deserialize(read.archived()) {
+                let mut partition = match deserialize_resident(read) {
                     Ok(partition) => partition,
                     Err(error) => {
                         return ApplyStep::Refused(format!(
@@ -2463,7 +2602,7 @@ where
                     partition
                 }
                 Some(MaybeLoaded::Accessible(read)) => {
-                    owned = SortedPartition::<R>::deserialize(read.archived()).ok();
+                    owned = deserialize_resident(read).ok();
                     match &owned {
                         Some(partition) => partition,
                         None => continue,
@@ -2562,7 +2701,7 @@ where
             let partition: &SortedPartition<R> = match entry {
                 MaybeLoaded::Loaded { partition, .. } => partition,
                 MaybeLoaded::Accessible(read) => {
-                    owned = SortedPartition::<R>::deserialize(read.archived()).ok();
+                    owned = deserialize_resident(read).ok();
                     match &owned {
                         Some(partition) => partition,
                         None => continue,
@@ -2677,7 +2816,14 @@ where
                     }
                     rkyv::to_bytes::<rkyv::rancor::Error>(&**partition).map(|bytes| bytes.to_vec())
                 }
-                MaybeLoaded::Accessible(read) => Ok(read.as_bytes().to_vec()),
+                // one record is its bytes as they lie, and a partition in pieces one partition of
+                // every piece's rows, since a snapshot's record is a whole partition (F133)
+                MaybeLoaded::Accessible(read) => match read.pieces() {
+                    [one] => Ok(one.as_bytes().to_vec()),
+                    _ => deserialize_resident(read).and_then(|partition| {
+                        rkyv::to_bytes::<rkyv::rancor::Error>(&partition).map(|bytes| bytes.to_vec())
+                    }),
+                },
             };
             match bytes {
                 Ok(bytes) => records.push((*key, bytes)),
@@ -2757,7 +2903,7 @@ where
                         }
                     }
                     MaybeLoaded::Accessible(read) => {
-                        if read.archived().live_row_values().next().is_some() {
+                        if resident_has_live_row(read) {
                             Captured::Planned {
                                 overlay: false,
                                 live: true,
@@ -2774,19 +2920,32 @@ where
             let captured = match entry {
                 MaybeLoaded::Loaded { partition, .. } => Self::capture_loaded(partition)?,
                 // an archive held in memory is the partition as its archive holds it
-                MaybeLoaded::Accessible(read) => {
-                    let archived = read.archived();
-                    let live = archived.live_row_values().count();
-                    if live == 0 {
-                        Captured::Shadow
-                    } else {
-                        Captured::Whole {
-                            rows: live as u32,
-                            bytes: aligned(read.as_bytes()),
-                            strip: live != archived.rows.len(),
+                MaybeLoaded::Accessible(read) => match read.pieces() {
+                    [one] => {
+                        let archived = one.archived();
+                        let live = archived.live_row_values().count();
+                        if live == 0 {
+                            Captured::Shadow
+                        } else {
+                            Captured::Whole {
+                                rows: live as u32,
+                                bytes: aligned(one.as_bytes()),
+                                strip: live != archived.rows.len(),
+                            }
                         }
                     }
-                }
+                    // a partition in pieces is captured whole as a loaded one is, which only a
+                    // capture asked for - a backup's - ever copies on the loop (F133)
+                    _ => {
+                        let partition = deserialize_resident(read).map_err(|error| {
+                            ServerError::GlommioGeneric(format!(
+                                "a resident partition of {} does not decode: {error}",
+                                self.table_name
+                            ))
+                        })?;
+                        Self::capture_loaded(&partition)?
+                    }
+                },
             };
             Ok(Some(captured))
         })?;
@@ -2871,11 +3030,16 @@ where
         let partition = match entry {
             // an archive held in memory: its bytes shared, its live rows found off the loop
             MaybeLoaded::Accessible(read) => {
-                if read.archived().live_row_values().next().is_none() {
+                if !resident_has_live_row(read) {
                     return Ok(Captured::Shadow);
                 }
+                // every record shared as it lies, each folded off the loop alone (F133)
                 return Ok(Captured::Shared {
-                    bytes: PartitionBytes::Record(read.shared()),
+                    pieces: read
+                        .pieces()
+                        .iter()
+                        .map(|piece| PartitionBytes::Record(piece.shared()))
+                        .collect(),
                 });
             }
             MaybeLoaded::Loaded { partition, .. } => partition,
@@ -2920,7 +3084,10 @@ where
     /// queue at a time, its live rows handed out in sort order as pieces of at most a step's bytes
     /// each (M23, [F127](../../../../docs/src/features/folds-in-steps.md))
     ///
-    /// The archive is validated once and its rows read in order once, in archived form, beside each
+    /// The archive's records are each validated once, a step after each, and its rows read in order
+    /// once, in archived form: its base's and pieces' in sort order, with each fragment's laid over
+    /// them, the newest holding a key winning and a tombstone hiding it
+    /// ([F133](../../../../docs/src/features/bounded-records.md)), beside each
     /// part's own rows within the part's bounds: a resident row is the newer wherever both hold a
     /// key and a tombstone hides its key, an overlay's or an evicted rest's archived rows lie under
     /// its own, and a whole copy's shadow the archive within its bounds. Only rows handed out are
@@ -2937,7 +3104,7 @@ where
     fn walk_pieces<'a>(
         key: u64,
         parts: Vec<WalkPart>,
-        archived: Option<PartitionBytes>,
+        archived: Option<ChainRead>,
         steps: &'a mut Steps,
     ) -> WalkFolding<'a> {
         Box::pin(async move {
@@ -2947,12 +3114,26 @@ where
                     "walked partition {key:016x}'s parts do not validate: {error}"
                 ))
             };
-            // the archive validated once for every part laid over it, its rows read in order once
-            let disk = match archived {
-                Some(bytes) => Some(ValidatedArchive::<SortedPartition<R>, PartitionBytes>::new(bytes).map_err(named)?),
-                None => None,
+            // every record of the archive validated once for every part laid over it, a step taken
+            // after each so no validation holds the loop for more than one bounded record (F133)
+            let (base, fragments) = match archived {
+                Some(read) => (read.base, read.fragments),
+                None => (Vec::new(), Vec::new()),
             };
-            let mut disk_rows = disk.as_ref().map(|disk| disk.archived().rows.iter().peekable());
+            let mut base_held = Vec::with_capacity(base.len());
+            for record in base {
+                let len = record.len();
+                base_held.push(ValidatedArchive::<SortedPartition<R>, ReadResult>::new(record).map_err(named)?);
+                steps.take(len).await;
+            }
+            let mut fragments_held = Vec::with_capacity(fragments.len());
+            for record in fragments {
+                let len = record.len();
+                fragments_held.push(ValidatedArchive::<SortedPartition<R>, ReadResult>::new(record).map_err(named)?);
+                steps.take(len).await;
+            }
+            // its rows read in order once, the fragments laid over its base and pieces
+            let mut disk_rows = DiskRows::<R>::new(&base_held, &fragments_held);
             let mut folded = FoldedPieces::<R>::new(key);
             for part in &parts {
                 // the part's bounds in archived sort keys, and its own rows, each validated
@@ -2973,9 +3154,7 @@ where
                 let within = |sort: &<R::Sort as Archive>::Archived| last.is_none_or(|last| sort <= last);
                 // what lies at or before the part's start was an earlier part's, or a whole copy's
                 // shadow over its archive
-                if let Some(rows) = disk_rows.as_mut() {
-                    while rows.next_if(|(sort, _)| !started(sort)).is_some() {}
-                }
+                while disk_rows.next_if(|(sort, _)| !started(sort)).is_some() {}
                 if let Some(rows) = own_rows.as_mut() {
                     while rows.next_if(|(sort, _)| !started(sort)).is_some() {}
                 }
@@ -2987,10 +3166,7 @@ where
                         .and_then(|rows| rows.peek().copied())
                         .filter(|(sort, _)| within(sort));
                     let disk_next = if part.overlay {
-                        disk_rows
-                            .as_mut()
-                            .and_then(|rows| rows.peek().copied())
-                            .filter(|(sort, _)| within(sort))
+                        disk_rows.peek().filter(|(sort, _)| within(sort))
                     } else {
                         None
                     };
@@ -2998,7 +3174,7 @@ where
                         (None, None) => break,
                         // the resident row is the newer where both hold a key
                         (Some(own), Some(disk)) if own.0 == disk.0 => {
-                            disk_rows.as_mut().and_then(Iterator::next);
+                            disk_rows.next();
                             own_rows.as_mut().and_then(Iterator::next);
                             own
                         }
@@ -3007,7 +3183,7 @@ where
                             own
                         }
                         (Some(_), Some(disk)) | (None, Some(disk)) => {
-                            disk_rows.as_mut().and_then(Iterator::next);
+                            disk_rows.next();
                             disk
                         }
                         (Some(own), None) => {
@@ -3376,6 +3552,110 @@ where
     }
 }
 
+/// Archive a sorted partition past a record's bound as a base and the pieces its rows continue in
+///
+/// Cut by its rows' counted bytes at the bound, or at what fills [`MAX_BASE_RECORDS`] records once
+/// the partition is too large for that many to hold it at the bound; a record whose archive still
+/// passes the bound is halved again while it holds two rows and the records number fewer than
+/// the most an index page names ([F133](../../../../docs/src/features/bounded-records.md)).
+///
+/// Returns every record's archived bytes in sort order.
+///
+/// # Arguments
+///
+/// * `partition` - The partition
+/// * `max_bytes` - The most bytes one record holds
+fn archive_in_records<T: ShoalSortedTable>(
+    partition: SortedPartition<T>,
+    max_bytes: usize,
+) -> Result<Vec<AlignedVec>, ServerError>
+where
+    SortedPartition<T>: RkyvSupport + PartitionSupport,
+{
+    // the bound, or what spreads the partition over the most records a page names
+    let target = max_bytes.max(partition.size().div_ceil(MAX_BASE_RECORDS));
+    let mut queue: std::collections::VecDeque<SortedPartition<T>> =
+        partition.split_records(target).into();
+    let mut records = Vec::with_capacity(queue.len());
+    while let Some(piece) = queue.pop_front() {
+        let bytes = RkyvSupport::serialize(&piece)?;
+        // a piece whose archive passes the bound is halved, while it has two rows to halve and the
+        // records stay within a page's count
+        let room = records.len() + queue.len() + 2 <= MAX_BASE_RECORDS;
+        if bytes.len() > target && piece.rows.len() > 1 && room {
+            let (low, high) = piece.halve();
+            queue.push_front(high);
+            queue.push_front(low);
+            continue;
+        }
+        records.push(bytes);
+    }
+    Ok(records)
+}
+
+/// A sorted partition held where it lies, deserialized whole: every record's rows joined in sort
+/// order ([F133](../../../../docs/src/features/bounded-records.md))
+///
+/// # Arguments
+///
+/// * `read` - The partition's validated records
+fn deserialize_resident<R: ShoalSortedTable, B: StableBytes>(
+    read: &ValidatedPieces<SortedPartition<R>, B>,
+) -> Result<SortedPartition<R>, rkyv::rancor::Error>
+where
+    SortedPartition<R>: RkyvSupport,
+    <SortedPartition<R> as Archive>::Archived:
+        rkyv::Deserialize<SortedPartition<R>, Strategy<Pool, rkyv::rancor::Error>>,
+{
+    // each record deserialized where it lies, then their rows joined
+    let mut pieces = Vec::with_capacity(read.pieces().len());
+    for piece in read.pieces() {
+        pieces.push(SortedPartition::<R>::deserialize(piece.archived())?);
+    }
+    // never empty, since no held partition is; an empty one is an empty partition
+    Ok(SortedPartition::join(pieces).unwrap_or_else(|| SortedPartition::new(0)))
+}
+
+/// A partition a get's read produced, deserialized whole: its one record, its folded chain, or
+/// every piece's rows joined in sort order, each record validated first
+/// ([F133](../../../../docs/src/features/bounded-records.md))
+///
+/// # Arguments
+///
+/// * `read` - What the read produced
+fn decode_read<R: ShoalSortedTable>(read: &PartitionRead) -> Result<SortedPartition<R>, rkyv::rancor::Error>
+where
+    SortedPartition<R>: RkyvSupport,
+    <SortedPartition<R> as Archive>::Archived:
+        rkyv::Deserialize<SortedPartition<R>, Strategy<Pool, rkyv::rancor::Error>>,
+    for<'a> <SortedPartition<R> as Archive>::Archived:
+        CheckBytes<Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>>,
+{
+    // each record validated and deserialized, then their rows joined
+    let records = read.records();
+    let mut pieces = Vec::with_capacity(records.len());
+    for record in records {
+        let accessed = SortedPartition::<R>::access(record)?;
+        pieces.push(SortedPartition::<R>::deserialize(accessed)?);
+    }
+    Ok(SortedPartition::join(pieces).unwrap_or_else(|| SortedPartition::new(0)))
+}
+
+/// Whether any record of a sorted partition held in place holds a live row
+///
+/// # Arguments
+///
+/// * `read` - The partition's validated records
+fn resident_has_live_row<R: ShoalSortedTable, B: StableBytes>(read: &ValidatedPieces<SortedPartition<R>, B>) -> bool
+where
+    <<R as ShoalSortedTable>::Sort as Archive>::Archived: Ord,
+{
+    // a live row in any piece is a live row of the partition
+    read.pieces()
+        .iter()
+        .any(|piece| piece.archived().live_row_values().next().is_some())
+}
+
 impl<T: ShoalSortedTable + RkyvSupport> IntentReadSupport<T> for SortedPartition<T>
 where
     <T as Archive>::Archived: rkyv::Deserialize<T, Strategy<Pool, rkyv::rancor::Error>>,
@@ -3404,13 +3684,19 @@ where
         Ok(<Self as RkyvSupport>::deserialize(<Self as RkyvSupport>::access(bytes)?)?)
     }
 
-    /// Build a fragment from inserts and deletes, handing back a batch holding an update
+    /// Build a fragment from inserts and deletes, handing back a batch holding an update, or one
+    /// whose fragment would count past a record's bound
     ///
     /// # Arguments
     ///
     /// * `key` - The partition key
     /// * `intents` - The intents to write, in the order they were committed
-    fn fragment(key: u64, intents: Vec<Self::Intent>) -> Result<Self, Vec<Self::Intent>> {
+    /// * `max_bytes` - The most bytes the fragment may count
+    fn fragment(
+        key: u64,
+        intents: Vec<Self::Intent>,
+        max_bytes: usize,
+    ) -> Result<Self, Vec<Self::Intent>> {
         // an update changes a row the fragment does not have, and a conditional write is judged
         // against one, so a batch holding either is merged whole
         // ([F68](../../../../docs/src/features/conditional-writes.md))
@@ -3421,6 +3707,27 @@ where
             )
         }) {
             return Err(intents);
+        }
+        // a batch whose rows and tombstones count past a record's bound is merged whole, written in
+        // the bounded records a merge cuts a partition into, so no fragment is a record past the
+        // bound a reader verifies and folds in one step (F133); counted before anything is built,
+        // as a partition counts each entry, its node's share left out
+        let slot = std::mem::size_of::<(T::Sort, MaybeRow<T>)>();
+        let mut counted = 0usize;
+        for intent in &intents {
+            counted = counted.saturating_add(match intent {
+                SortedIntents::Insert(row) => {
+                    slot + SortedPartition::<T>::key_heap(&row.get_sort())
+                        + SortedPartition::<T>::row_heap(row)
+                }
+                SortedIntents::Delete { sort_key, .. } => {
+                    slot + SortedPartition::<T>::key_heap(sort_key)
+                }
+                SortedIntents::Update(_) | SortedIntents::Conditional(_) => 0,
+            });
+            if counted > max_bytes {
+                return Err(intents);
+            }
         }
         // the rows the batch wrote, and a tombstone for each it deleted, in commit order
         let mut fragment = SortedPartition::new(key);
@@ -3447,6 +3754,28 @@ where
     /// * `fragment` - The fragment
     fn fold(&mut self, fragment: Self) {
         self.fold_fragment(fragment);
+    }
+
+    /// A sorted partition is cut into records once it passes a record's bound
+    const CUTS_RECORDS: bool = true;
+
+    /// Archive this partition as one record, or as a base and the pieces its rows continue in once
+    /// its archive passes a record's bound
+    /// ([F133](../../../../docs/src/features/bounded-records.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `max_bytes` - The most bytes one record holds
+    fn into_records(self, max_bytes: usize) -> Result<Vec<AlignedVec>, ServerError> {
+        // a partition its count holds near the bound is archived whole first, and kept whole if its
+        // archive fits; one counting far past it is cut without that serialize spent
+        if self.size() <= max_bytes.saturating_mul(2) || self.rows.len() <= 1 {
+            let whole = RkyvSupport::serialize(&self)?;
+            if whole.len() <= max_bytes || self.rows.len() <= 1 {
+                return Ok(vec![whole]);
+            }
+        }
+        archive_in_records(self, max_bytes)
     }
 
     /// The intent type to use
@@ -3668,10 +3997,9 @@ where
                         diff
                     }
                     MaybeLoaded::Accessible(read) => {
-                        // access this partitions data
-                        let accessible = read.archived();
+                        // every record of this partition's data, joined (F133)
                         // deserialize our partition so we can insert this row
-                        let mut partition = SortedPartition::<T>::deserialize(accessible)?;
+                        let mut partition = deserialize_resident(read)?;
                         // partitions that come from reads never have to go back to disk
                         partition.check_disk = false;
                         //  insert this new row
@@ -3710,10 +4038,9 @@ where
                         partition.tombstone(&sort_key)
                     }
                     MaybeLoaded::Accessible(read) => {
-                        // access this partitions data
-                        let accessible = read.archived();
+                        // every record of this partition's data, joined (F133)
                         // deserialize our partition so we can tombstone this row
-                        let mut partition = SortedPartition::<T>::deserialize(accessible)?;
+                        let mut partition = deserialize_resident(read)?;
                         // partitions that come from reads never have to go back to disk
                         partition.check_disk = false;
                         // insert a tombstone unconditionally so it overlays disk data later
@@ -3748,10 +4075,9 @@ where
                         replay_update(partition, &update, stats)
                     }
                     MaybeLoaded::Accessible(read) => {
-                        // access this partitions data
-                        let accessible = read.archived();
+                        // every record of this partition's data, joined (F133)
                         // deserialize our partition so we can update this row
-                        let mut partition = SortedPartition::<T>::deserialize(accessible)?;
+                        let mut partition = deserialize_resident(read)?;
                         // partitions that come from reads never have to go back to disk
                         partition.check_disk = false;
                         // apply the update to the target row
@@ -3776,7 +4102,7 @@ where
                         .judge(&sort, &conditional.condition)
                         .unwrap_or_else(|| conditional.condition.judge(None)),
                     Some(MaybeLoaded::Accessible(read)) => {
-                        SortedPartition::<T>::deserialize(read.archived())?
+                        deserialize_resident(read)?
                             .judge_whole(&sort, &conditional.condition)
                     }
                     None => conditional.condition.judge(None),

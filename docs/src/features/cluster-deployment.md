@@ -102,7 +102,8 @@ An inventory is YAML, one per cluster (`shoaladm/src/deploy/inventory.rs`). It n
   `stream_bytes_per_sec`, rendered into `cluster.migration`, which is how the lab stages a step
   too large to send within the retention. Round 15 added `fragment_min_bytes` and `fragment_max_chain`
   ([F61](fragmented-partitions.md)), rendered beside the archives' path in
-  `storage.default.filesystem.throughput_sensitive`, and `moves_per_node` and `migration_timeout`,
+  `storage.default.filesystem.throughput_sensitive`, as is `max_record_bytes` since
+  [F133](bounded-records.md), and `moves_per_node` and `migration_timeout`,
   rendered as `cluster.rebalance.moves_per_node` and `cluster.migration.timeout`, which is how the
   lab rebuilt a node six steps at a time. Since [F100](lease-reads.md) `lease_reads: true`, rendered as
   `cluster.replication.lease_reads`, serves every node's strong reads inside their leaders' leases;

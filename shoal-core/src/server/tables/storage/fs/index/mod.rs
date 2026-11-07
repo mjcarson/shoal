@@ -37,7 +37,7 @@ use super::conf::ArchiveMapConf;
 use super::map::ChainEntry;
 use cache::PageCache;
 use manifest::{Manifest, MapState};
-pub use page::Change;
+pub use page::{chain_fits, Change};
 use page::Page;
 use run::{run_files, run_path, Run, RunCursor, RunWriter};
 
@@ -709,14 +709,16 @@ impl PagedIndex {
     /// The bytes the index holds in memory: the delta, every run's directory and filter, the cache
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        // a delta entry is its key and change in a B-tree node, and its fragments on the heap
+        // a delta entry is its key and change in a B-tree node, and its pieces and fragments on
+        // the heap
         let delta = self.delta.borrow();
         let per_entry = std::mem::size_of::<(u64, Change)>() + 16;
         let fragments: usize = delta
             .values()
             .filter_map(Change::chain)
             .map(|chain| {
-                chain.fragments.capacity() * std::mem::size_of::<super::map::ArchiveEntry>()
+                (chain.pieces.capacity() + chain.fragments.capacity())
+                    * std::mem::size_of::<super::map::ArchiveEntry>()
             })
             .sum();
         let runs: usize = self
@@ -798,15 +800,12 @@ mod tests {
     /// * `archive` - The archive
     /// * `offset` - Where its record is
     fn chain(key: u64, archive: Uuid, offset: u64) -> ChainEntry {
-        ChainEntry {
-            base: ArchiveEntry {
-                key,
-                archive,
-                offset,
-                size: 100,
-            },
-            fragments: Vec::new(),
-        }
+        ChainEntry::single(ArchiveEntry {
+            key,
+            archive,
+            offset,
+            size: 100,
+        })
     }
 
     /// Spread a counter over the key space the way partition keys are

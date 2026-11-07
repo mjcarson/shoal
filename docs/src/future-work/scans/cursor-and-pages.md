@@ -262,8 +262,9 @@ from its archive (`Rearchive`), exactly as a get's are, so a scan adds no encode
 `ScanPage`). The answer carries the walk's partitions as the walk hands them out: the table's archived
 partition each, aligned to 16, holding no tombstone, a sorted one in the pieces ~~of at most 64 KiB and a
 row~~ that its fold makes ([F127](../../features/folds-in-steps.md)), each ended at a step's 64 KiB in memory
-and a row past it, or whole when it needed no fold, an archived one as it lies, however large
-([F132](../../features/whole-partitions-in-answers.md#design-choices)). The walk has already validated
+and a row past it, or whole when it needed no fold, an archived one as it lies, ~~however large~~
+a record at most `max_record_bytes` since [F133](../../features/bounded-records.md), a partition past it
+in a piece a record ([F132](../../features/whole-partitions-in-answers.md#design-choices)). The walk has already validated
 each on the shard, so the shard pays nothing past its walk. The client validates each piece and hands
 the caller the same rows a scan in rows would, paying the decode instead: 259 to 298 ns a row for
 `Big` against 39 to 80 in rows, by X17. A request for partitions with a filter or a projection, of a

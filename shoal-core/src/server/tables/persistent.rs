@@ -15,7 +15,6 @@ pub use unsorted::{intent_row, PersistentUnsortedTable};
 
 use crate::server::messages::{Answer, QueryMetadata};
 use crate::server::stage_profile::StageStamps;
-use crate::server::tables::partitions::{StableBytes, ValidatedArchive};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::responses::{GetRows, Response, ResponseAction, ResponseError, RowGroup};
 use crate::shared::row_ref::RowRef;
@@ -977,21 +976,23 @@ pub(crate) fn adjust_memory_usage(memory_usage: &RefCell<usize>, diff: isize) {
 ///
 /// The two copies are compared rather than assumed to agree, because this is the end of an IO
 /// path and a disagreement here would otherwise pass in silence. Returns whether they differed.
+/// A partition in pieces is compared record by record, as each was read
+/// ([F133](../../../docs/src/features/bounded-records.md)).
 ///
 /// # Arguments
 ///
 /// * `table` - The table the partition belongs to
 /// * `partition_id` - The partition the read landed on
-/// * `resident` - The archive already resident for it
-/// * `read` - The bytes the read produced
-pub(crate) fn settle_resident_read<T: std::fmt::Display, P, B: StableBytes>(
+/// * `resident` - The bytes of each record already resident for it, in sort order
+/// * `read` - The bytes of each record the read produced, in sort order
+pub(crate) fn settle_resident_read<T: std::fmt::Display>(
     table: T,
     partition_id: u64,
-    resident: &ValidatedArchive<P, B>,
-    read: &[u8],
+    resident: &[&[u8]],
+    read: &[&[u8]],
 ) -> bool {
-    // a duplicate read of the same extent holds the same bytes
-    if resident.as_bytes() == read {
+    // a duplicate read of the same extent holds the same bytes, record for record
+    if resident == read {
         // which is expected when two reads raced, so it is not worth more than a debug line
         event!(
             Level::DEBUG,
@@ -1007,8 +1008,10 @@ pub(crate) fn settle_resident_read<T: std::fmt::Display, P, B: StableBytes>(
         msg = "A read landed on a resident copy it disagrees with",
         table = %table,
         partition_id,
-        resident_len = resident.len(),
-        read_len = read.len(),
+        resident_len = resident.iter().map(|record| record.len()).sum::<usize>(),
+        read_len = read.iter().map(|record| record.len()).sum::<usize>(),
+        resident_records = resident.len(),
+        read_records = read.len(),
     );
     true
 }

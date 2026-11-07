@@ -1462,8 +1462,9 @@ where
 pub struct LoadedPartition {
     /// The partition that is being read from disk
     pub partition_id: u64,
-    /// The whole partition's bytes, its one record or its chain folded
-    pub data: crate::server::tables::PartitionBytes,
+    /// The partition as read: its one record or its chain folded, or the records of a partition
+    /// in pieces, each verified ([F133](../../../../docs/src/features/bounded-records.md))
+    pub data: crate::server::tables::PartitionRead,
     /// The span of the read that produced this
     ///
     /// A load releases every query parked on its partition, so the queries it unblocks are

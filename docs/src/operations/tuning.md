@@ -97,6 +97,11 @@ Throughput, not service time, so read the `queries/s` column rather than the per
   partitions, and the half-the-base rule consolidates a small one again after a fragment or two.
   `fragment_max_chain: 0` writes every partition whole, as before F61. An inventory names both in
   its `replication:` block.
+- **`throughput_sensitive.max_record_bytes`** (1 MiB) bounds every record a merge writes of a sorted
+  partition: one past it is written as a base and the pieces its rows continue in
+  ([F133](../features/bounded-records.md)). A smaller bound holds a scan's page to a shorter step at a
+  read and an index slot more a record; below 64 KiB it is read as 64 KiB. An inventory names it in
+  its `replication:` block.
 - **`networking.max_frame_bytes`** bounds one batch, and a frame length is used as an allocation size
   before the body arrives — so it is a bound on what one client can make a shard allocate as much as
   it is a bound on a batch. Lower it if you do not trust your clients; the sweep says what it costs

@@ -5446,3 +5446,51 @@ room, a page's p99 80 ms before that fix and 299 ms on it. With no copy a wave d
 | **Blocks** | nothing |
 | **Tradeoff** | A resident partition's charge is an estimate of what its encode steps hold, so a refusal by charge alone could refuse one the steps would have fitted |
 | **Benchmark** | X19's E2 beside the cell: a page of a partition past the budget, its time to refusal and the cell's p99 beside it, before and after |
+
+### O164. A partition past 128 bounded records is cut into 128 larger ones
+
+| | |
+| --- | --- |
+| **Rank** | **any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
+| **Impact** | Argued. An index page's slot counts a partition's pieces in the seven bits its flags byte has free, so a base continues in at most 127 pieces (`MAX_BASE_RECORDS`, 128 records). Past 128 times `max_record_bytes`, 128 MiB at the default, a merge cuts the partition into 128 records of a 128th of it each. A page then verifies and folds a record of more than the bound in one call, as item 373 measured: about 0.1 ms a MiB of small rows on europa. No partition on the lab is near 128 MiB |
+| **Difficulty** | M. A slot has no spare byte left. A page of a new format, a wider slot with a count of its own named by the header's reserved word, would read old pages by their format; or a chain past a page's room could name a record that lists its pieces, at a read more for every reader of it |
+| **Depends on** | nothing |
+| **Blocks** | nothing |
+| **Tradeoff** | A wider slot fits fewer partitions on a page, about 4% more pages for every map; a list record costs every read of a large partition one more read |
+| **Benchmark** | `bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard` at 256 MiB, before and after |
+
+### O165. A get's load of a partition in pieces validates every piece in one handler call
+
+| | |
+| --- | --- |
+| **Rank** | **any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
+| **Impact** | Argued. A get's read of an archived partition is validated where its answer lands, on the shard's loop, in one call. Since F133 a large partition arrives as its pieces, and the call validates each in turn: a hold of the whole partition's validation, as before F133, and no longer. It is the foreground's twin of [item 373](resolved/whole-record-holds.md), which F133 cured for a scan's page alone |
+| **Difficulty** | M. The pieces could be validated in the loader's task, a step between each, if a validated archive could cross from it to the table; today `ValidatedArchive::new` is its only constructor, by design (F4), and the loader holds no partition type. A table's fold function pointer, as F61 hands the map one, could build the `ValidatedPieces` there |
+| **Depends on** | nothing |
+| **Blocks** | nothing |
+| **Tradeoff** | A get of a large partition answers no sooner; only the loop's other work is answered sooner beside it |
+| **Benchmark** | A get of a 64 MiB partition beside the reference cell on its shard, the cell's p99 before and after |
+
+### O166. A snapshot cut and an export fold a partition in pieces into one record
+
+| | |
+| --- | --- |
+| **Rank** | **any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
+| **Impact** | Argued. A snapshot file and a backup's export hold one record a partition, so a cut folds a partition in pieces as it folds an F61 chain: every piece deserialized, joined and serialized again, where a whole record before F133 was read as it lay. The install then cuts it again. Only partitions past the bound pay, on paths no client waits for, but a cut of a group with many such partitions holds its compactor's thread for the folds |
+| **Difficulty** | M. A snapshot record of a partition could be a piece, several records of one key in sort order, once the snapshot's format says so: a version the cluster activates (F48), since an older install would write the second over the first |
+| **Depends on** | nothing |
+| **Blocks** | nothing |
+| **Tradeoff** | A receiver's pieces would be the sender's cut, which no rule depends on, so only the format moves |
+| **Benchmark** | A snapshot cut of a group holding a 64 MiB partition, its time and its compactor's longest job, before and after |
+
+### O167. A merge rewrites every piece of a large partition it merges whole
+
+| | |
+| --- | --- |
+| **Rank** | **any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
+| **Impact** | Argued. A merge of a batch an F61 fragment cannot carry - an update, a conditional write, a batch past a record's bound, a chain full - reads every record of the partition, folds them, applies the batch and writes every piece again, as it rewrote the one record before. A batch touching one piece of a 64 MiB partition writes 64 MiB |
+| **Difficulty** | L. The merge would find each intent's piece by its sort key and rewrite only those pieces, keeping the rest's records, which needs each piece's last key: the map holds none, and reading every piece's to find them is the cost this removes |
+| **Depends on** | nothing |
+| **Blocks** | nothing |
+| **Tradeoff** | A chain of pieces some of which were rewritten and some kept spreads a partition over more archives, which a pass then moves record by record |
+| **Benchmark** | F61's keyword load on the lab, the keyword table's archive writes, before and after, with partitions past the bound |

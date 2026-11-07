@@ -27,13 +27,25 @@ flushed into a run at `delta_entries` partitions ([F76](../features/paged-archiv
 
 **Chain** (archive) — A large sorted partition as the archive map names it since
 [F61](../features/fragmented-partitions.md): a base record, a whole partition, and the
-*fragments* merged over it since it was last written whole, oldest first. Every reader is handed
+*fragments* merged over it since it was last written whole, oldest first. Since
+[F133](../features/bounded-records.md) the base may continue in *pieces*, before the fragments. Every reader is handed
 the chain folded into one partition. A whole record ends it: a merge that has to read the
 partition, an update, a chain at `fragment_max_chain`, or the archive pass.
 
 **Fragment** — A record holding only the rows one merge wrote into a large sorted partition and a
 tombstone for each row it deleted, appended to the partition's chain instead of rewriting the
 partition ([F61](../features/fragmented-partitions.md)). The one place a tombstone is on disk.
+
+**Piece** (archive) — One of the records a sorted partition past `max_record_bytes` is written in
+after its base, since [F133](../features/bounded-records.md): a whole partition of the rows after the
+record before it, in sort order, at most the bound, with no tombstone. A chain is a base, its pieces
+and its fragments; a get reads the pieces in place and a scan's page folds them a record at a time.
+Not a walk's *piece*, the stretch of rows an encode step or a fold hands out
+([F127](../features/folds-in-steps.md)), though a page hands each record out as one.
+
+**Bounded record** — A record of at most `max_record_bytes` (1 MiB), which every sorted partition's
+records are since [F133](../features/bounded-records.md), unless the record holds one row or the
+partition passes 128 records.
 
 **Floor** (a node's) — What a node holds resident that eviction cannot free: its executors and their
 rings, its groups, its indexes, the allocator's pages, and rows past their last archive. A node is

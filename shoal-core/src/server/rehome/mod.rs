@@ -638,10 +638,7 @@ async fn archives_step(
     }
     drop(scan);
     moving.sort_by_key(|chain| (chain.base.archive, chain.base.offset));
-    let total_bytes: u64 = moving
-        .iter()
-        .map(|chain| u64::try_from(chain.base.size).unwrap_or(u64::MAX))
-        .sum();
+    let total_bytes: u64 = moving.iter().map(ChainEntry::bytes).sum();
     // a redo: an archive the destination's map names is a copy that finished before the
     // crash, whose records count as moved since the crashed run never wrote its count down;
     // one it does not name is the partial the crash left, and goes before the copy is redone
@@ -675,12 +672,13 @@ async fn archives_step(
     let mut records = 0u64;
     let mut bytes = 0u64;
     for chain in &moving {
-        // every record of the partition's chain, its base first: each read verified, written as
-        // a fresh record, and named in the destination's chain in the same order
-        // ([F61](../../../docs/src/features/fragmented-partitions.md))
+        // every record of the partition's chain, its base first, then its pieces and fragments:
+        // each read verified, written as a fresh record, and named in the destination's chain in
+        // the same order ([F61](../../../docs/src/features/fragmented-partitions.md),
+        // [F133](../../../docs/src/features/bounded-records.md))
         let key = chain.base.key;
-        let mut copied = Vec::with_capacity(1 + chain.fragments.len());
-        for record in std::iter::once(&chain.base).chain(chain.fragments.iter()) {
+        let mut copied = Vec::with_capacity(1 + chain.pieces.len() + chain.fragments.len());
+        for record in chain.records() {
             let payload = src.read_record(record).await?;
             let offset = write_record(&mut writer, &payload[..]).await?;
             copied.push(ArchiveEntry {
@@ -692,13 +690,15 @@ async fn archives_step(
             records += 1;
             bytes += u64::try_from(record.size).unwrap_or(u64::MAX);
         }
-        // the base, then the fragments over it, over whatever the destination held for it
+        // the base, its pieces, then the fragments over them, over whatever the destination held
         let base = copied.remove(0);
+        let fragments = copied.split_off(chain.pieces.len());
         let old = dst.chain_of(key).await?;
         dst.set_chain(
             ChainEntry {
                 base,
-                fragments: copied,
+                pieces: copied,
+                fragments,
             },
             old.as_ref(),
         );

@@ -144,7 +144,8 @@ held one row, and Q35's record named the pieces "at most 64 KiB and a row". A wa
 partitions that way:
 
 - **Archived partitions go out whole.** A sorted partition read from its archive with every row live is
-  handed out as it lies, and is megabytes when the partition is. On the lab's `Big` it is one row; in
+  handed out as it lies, ~~and is megabytes when the partition is~~ and since
+  [F133](bounded-records.md) a record at most 1 MiB, a partition past it a piece a record. On the lab's `Big` it is one row; in
   this feature's test it is 300 kibibyte rows.
 - **Pieces are cut by memory, not by bytes.** The fold ends a piece at a step's 64 KiB *in memory* and
   one row past it, so its archived length can pass 64 KiB.

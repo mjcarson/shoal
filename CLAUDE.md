@@ -1403,6 +1403,14 @@ cargo test -p shoal-core --lib -- engine_partitions_archive the_engines_partitio
 cargo test -p shoal --test partition_bodies
 cargo test -p shoal-client-check --test client_half a_client_reads_its_tables_partitions
 taskset -c 12 cargo test --release -p shoal --test partition_bodies -- --ignored --nocapture the_readers_cost_a_row
+# large sorted partitions as bounded records (F133): a merge writes a sorted partition past `max_record_bytes` (1 MiB)
+# as a base and the pieces its rows continue in, a page folds one record a step, a get reads the pieces in place.
+# The index page's slot and the map's intents, a `Chain` intent's bytes pinned; cutting and reading in place;
+# a server's round trip, an archive pass and a scan's page; and the ignored timing of item 373 before and after
+cargo test -p shoal-core --lib -- fs::index::page:: a_logged_chain_is_the_bytes a_partition_in_pieces \
+    a_partition_is_cut_into_records a_partition_is_archived_in_bounded_records an_archive_only_the_log_names_is_kept
+cargo test -p shoal --test bounded_records
+cargo test --release -p shoal --test bounded_records -- --ignored --nocapture the_longest_hold
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -1903,7 +1911,13 @@ go through `shoal`.**
     Since [Resolved #340](docs/src/appendix/resolved/orphan-archives-swept.md) a start sweeps every table's
     `archives/` of the files no map names (`fs/sweep.rs`), after the rehome and before any shard opens a table:
     **a file is removed only once no map on disk names it, its log replayed and its index read, and never while
-    a shard runs**, since a fresh active archive is created before `all_archives` names it
+    a shard runs**, since a fresh active archive is created before `all_archives` names it.
+    Since [F133](docs/src/features/bounded-records.md) a sorted partition past `max_record_bytes` is a base and
+    the pieces its rows continue in (`ChainEntry::pieces`): **every reader of a chain reads its pieces** -
+    "no fragments" is not "one record", which is `is_single()` - above all the counters and the sweep, or an
+    archive holding pieces alone is deleted as empty; **`MapIntent` is append only and no larger than it was**
+    (`Pieces` is boxed: a reader finds an old frame's root by the enum's size), `LoggedChain`'s bytes are
+    pinned, and a slot's flags keep bit 0 for `REMOVED` and bits 1-7 for its piece count
   - `server/devices/` - A node's devices ([F85](docs/src/features/devices-and-pools.md)): the
     claim (`claim.rs`, three outcomes, a path never created), the probe (`probe.rs`, tmpfs and btrfs
     refused, a test's facts through `SHOAL_TEST_DEVICE_FACTS`), and `NodeDevices`, what was claimed,

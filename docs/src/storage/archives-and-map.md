@@ -168,7 +168,11 @@ verified, and fold them with the `FoldFn` into `PartitionBytes::Folded`; a parti
 comes back as `PartitionBytes::Record`, the read itself. `set_partition` ends a chain,
 `set_chain` sets one whole, `remove_partition` drops both, and ~~`entries_of`~~ `gather` leaves
 chained bases out of an archive's records so the archive pass never copies a base alone.
-`TabletUsage` counts fragments as bytes and each chain once in `chained`.
+`TabletUsage` counts fragments as bytes and each chain once in `chained`. Since
+[F133](../features/bounded-records.md) an entry's base may continue in *pieces*, bounded records of
+the rows after it, which every counter, gather, replay and sweep counts as it counts a fragment;
+`chained` still counts only a chain with fragments, and `read_records` reads every record verified
+and unfolded for the readers that take them a record at a time.
 
 `RefCell` throughout, and shared as `Arc<ArchiveMap>` between the table, the loader, and the
 compactor — all on the same thread. Same pattern as the shard's `memory_usage`
@@ -271,16 +275,23 @@ three times in `compact_archives` and `shutdown` (`.../fs/compactor.rs:390-407`,
 `:502-519`) — the same fifteen lines repeated. A `DeleteArchive` variant call would collapse
 them.
 
-~~Two intent kinds~~ Four intent kinds, new ones appended:
+~~Two intent kinds~~ ~~Four intent kinds~~ Five intent kinds, new ones appended:
 
 ```rust
 pub enum MapIntent {
     DeleteArchive(Uuid),
     Entry(ArchiveEntry),
     Remove(u64),
-    Chain(ChainEntry),   // F61: the base and every fragment, oldest first
+    Chain(LoggedChain),          // F61: the base and every fragment, oldest first
+    Pieces(Box<LoggedPieces>),   // F133: the base, its pieces, then its fragments
 }
 ```
+
+Since [F133](../features/bounded-records.md) a chain whose base continues in pieces is a `Pieces`
+intent, boxed so the archived enum is no larger than it was: a reader finds a frame's root by the
+enum's size, and a larger one would read every frame an older build logged as no intent. A chain
+without pieces is still a `Chain`, the bytes it always was (`LoggedChain` is the old `ChainEntry`
+field for field).
 
 `Chain` names the whole chain rather than the fragment added, so replaying an intent log twice,
 which a crash between a map save and the log's deletion does, lands on the same chain. A chain

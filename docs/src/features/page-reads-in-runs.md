@@ -28,7 +28,9 @@ them as the merge will count them, up to the page's bounds of partitions and byt
 1. **Their whole records are sorted by archive and offset and cut into runs** (`run_ranges`, the
    map's rule a snapshot cut also cuts by): one archive, a span of at most a mebibyte
    (`RUN_SPAN`), gaps of other bytes of at most 4 KiB (`RUN_GAP`). A partition written as fragments
-   is read alone, its chain folded as a get's is.
+   is read alone, ~~its chain folded as a get's is~~ since [F133](bounded-records.md) a record at a
+   time, each verified apart and none folded, as is one in pieces, which its merge folds a record a
+   step.
 2. **The wave is drawn from the page's scan budget whole**, every run's span and every chain's
    records, before any of it is read ([F118](scan-budget.md)), and since
    [Resolved #374](../appendix/resolved/scan-draws-held-and-waited.md) the copies its merge will make of them

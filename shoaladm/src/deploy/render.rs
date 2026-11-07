@@ -187,6 +187,9 @@ pub struct ThroughputConf {
     /// How many fragments a chain holds before a merge writes the partition whole
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fragment_max_chain: Option<usize>,
+    /// The most bytes a merge writes in one record of a sorted partition (F133)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_record_bytes: Option<String>,
 }
 
 /// The `tracing:` section
@@ -521,6 +524,10 @@ pub fn node_conf(
                             .replication
                             .as_ref()
                             .and_then(|spec| spec.fragment_max_chain),
+                        max_record_bytes: inventory
+                            .replication
+                            .as_ref()
+                            .and_then(|spec| spec.max_record_bytes.clone()),
                     },
                 },
             },
@@ -686,6 +693,7 @@ mod tests {
             segment_bytes: Some("32MiB".into()),
             fragment_min_bytes: None,
             fragment_max_chain: Some(0),
+            max_record_bytes: Some("2MiB".into()),
             moves_per_node: Some(6),
             migration_timeout: Some("1h".into()),
             snapshot_timeout: Some("10m".into()),
@@ -698,6 +706,9 @@ mod tests {
         // the chain setting lands beside the archives' path, and the unnamed one nowhere
         assert!(shrunk.contains("fragment_max_chain: 0"), "{shrunk}");
         assert!(!shrunk.contains("fragment_min_bytes"), "{shrunk}");
+        // the record bound beside them, and nowhere unless named (F133)
+        assert!(shrunk.contains("max_record_bytes: 2MiB"), "{shrunk}");
+        assert!(!first.contains("max_record_bytes"), "{first}");
         assert!(!first.contains("fragment_"), "{first}");
         assert!(shrunk.contains("rebalance:\n    moves_per_node: 6"), "{shrunk}");
         assert!(shrunk.contains("timeout: 1h"), "{shrunk}");

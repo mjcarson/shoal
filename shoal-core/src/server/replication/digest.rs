@@ -185,8 +185,9 @@ pub enum DigestAnswer {
 /// each carries its archive's format, so a read through it is verified after a pass removed the
 /// archive ([Resolved #341](../../../../docs/src/appendix/resolved/held-handle-reads-verified.md)).
 pub struct ArchivedCut {
-    /// Where every non-resident partition's records are, in key order: its base and any
-    /// fragments over it ([F61](../../../docs/src/features/fragmented-partitions.md))
+    /// Where every non-resident partition's records are, in key order: its base, its pieces and any
+    /// fragments over them ([F61](../../../docs/src/features/fragmented-partitions.md),
+    /// [F133](../../../docs/src/features/bounded-records.md))
     entries: Vec<ChainEntry>,
     /// An open handle per distinct archive
     handles: HashMap<Uuid, OpenArchive>,
@@ -247,7 +248,7 @@ impl ArchivedCut {
 ///
 /// * `map` - The map the records belong to
 /// * `handles` - The cut's handle per archive
-/// * `chain` - The partition's base and fragments
+/// * `chain` - The partition's base, pieces and fragments
 async fn read_cut_chain(
     map: &ArchiveMap,
     handles: &HashMap<Uuid, OpenArchive>,
@@ -263,14 +264,16 @@ async fn read_cut_chain(
         })
     };
     let base = map.read_record_from(handle_of(&chain.base)?, &chain.base).await?;
-    if chain.fragments.is_empty() {
+    if chain.is_single() {
         return Ok(PartitionBytes::Record(base));
     }
-    let mut fragments = Vec::with_capacity(chain.fragments.len());
-    for fragment in &chain.fragments {
-        fragments.push(map.read_record_from(handle_of(fragment)?, fragment).await?);
+    // its pieces in sort order, then its fragments oldest first, folded over its base: a
+    // partition digests the same whichever records it was written in (F133)
+    let mut later = Vec::with_capacity(chain.pieces.len() + chain.fragments.len());
+    for record in chain.pieces.iter().chain(chain.fragments.iter()) {
+        later.push(map.read_record_from(handle_of(record)?, record).await?);
     }
-    map.fold_records(chain.base.key, &base, &fragments)
+    map.fold_records(chain.base.key, &base, &later)
 }
 
 /// How a table hashes one partition a cut read: its archived record, a resident overlay laid over

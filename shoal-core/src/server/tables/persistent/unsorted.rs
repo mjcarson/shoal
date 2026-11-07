@@ -26,6 +26,7 @@ use crate::server::replication::digest::{hash_partition, PartitionDigest, Pendin
 use crate::server::replication::{CommandResult, ResultKind};
 use crate::server::stage_profile::{StageOp, StageStamps};
 use crate::server::tables::partitions::UnsortedPartition;
+use crate::server::tables::partitions::PartitionRead;
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
 use crate::server::tables::walk::{aligned, ArchivedWalk, Captured, PendingWalk, WalkBounds, WalkPart};
@@ -496,7 +497,12 @@ where
                 // whole partition ([Resolved #120](../../../../docs/src/appendix/resolved/resident-copy-collision.md))
                 MaybeLoaded::Accessible(resident) => {
                     // compare the two, saying so if they disagree; nothing is kept or charged
-                    settle_resident_read(self.table_name, partition_id, resident, &loaded.data);
+                    settle_resident_read(
+                        self.table_name,
+                        partition_id,
+                        &[resident.as_bytes()],
+                        &loaded.data.records(),
+                    );
                 }
                 // a loaded partition is either newer than what we read or a tombstone
                 // shadowing it, and in both cases our freshly read data is stale
@@ -504,10 +510,11 @@ where
             },
             // this partition does not have any already loaded data
             hash_map::Entry::Vacant(entry) => {
-                // an unsorted partition is one row and is never written as fragments, so a
-                // folded chain here is a map that is not this table's
-                // ([F61](../../../../docs/src/features/fragmented-partitions.md))
-                let PartitionBytes::Record(read) = loaded.data else {
+                // an unsorted partition is one row and is never written as fragments or pieces,
+                // so a folded chain or a partition in pieces here is a map that is not this table's
+                // ([F61](../../../../docs/src/features/fragmented-partitions.md),
+                // [F133](../../../../docs/src/features/bounded-records.md))
+                let PartitionRead::Whole(PartitionBytes::Record(read)) = loaded.data else {
                     event!(
                         Level::ERROR,
                         msg = "An unsorted partition was read as a chain",
@@ -2196,7 +2203,7 @@ where
             },
             MaybeLoaded::Accessible(read) => match &read.archived().row {
                 ArchivedMaybeRow::Row(_) => Ok(Captured::Shared {
-                    bytes: PartitionBytes::Record(read.shared()),
+                    pieces: vec![PartitionBytes::Record(read.shared())],
                 }),
                 ArchivedMaybeRow::Tombstone => Ok(Captured::Shadow),
             },
@@ -2215,7 +2222,7 @@ where
     fn walk_pieces<'a>(
         key: u64,
         _parts: Vec<WalkPart>,
-        _archived: Option<PartitionBytes>,
+        _archived: Option<crate::server::tables::storage::fs::ChainRead>,
         _steps: &'a mut crate::server::steps::Steps,
     ) -> crate::server::tables::walk::WalkFolding<'a> {
         // always refused, since a step takes an unsorted partition whole

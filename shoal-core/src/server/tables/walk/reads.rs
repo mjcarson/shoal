@@ -5,7 +5,9 @@
 //! as its merge reached it waited out a device's latency for every partition. A scan's page
 //! instead plans the archived partitions it could still hand out before it reads any of them, a
 //! wave at a time: their whole records sorted by where they lie and cut into runs across gaps of
-//! a few KiB, each run one read, and a partition written as fragments read alone. The wave is
+//! a few KiB, each run one read, and a partition written as fragments or in pieces read alone, a
+//! record at a time, each verified apart and none folded, so its merge folds one bounded record a
+//! step ([F133](../../../../../docs/src/features/bounded-records.md)). The wave is
 //! drawn from the page's budget before any of it is read, and a reader of the page's own, off its
 //! merge, issues the reads in the order the merge needs them, each group of them paced by its
 //! device before any of it is issued and at most sixteen in flight, and sends each read's records
@@ -49,8 +51,7 @@ use crate::server::budget::Shed;
 use crate::server::faults;
 use crate::server::scans::{PageWatch, PagePace};
 use crate::server::tables::storage::fs::map::{run_ranges, ArchiveEntry};
-use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry};
-use crate::server::tables::PartitionBytes;
+use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
 use crate::server::ServerError;
 
 /// The widest gap of other bytes a page's run reads through rather than start a new read: X17's,
@@ -79,9 +80,10 @@ pub(super) enum ReadState {
     Planned,
     /// Read in a run: its payload, or why it was refused, as a read of it alone would answer
     Record(Result<ReadResult, ServerError>),
-    /// Read alone as a whole partition: its bytes, or none if the map no longer holds it, and
-    /// whether it was looked up again
-    Partition(Result<(Option<PartitionBytes>, bool), ServerError>),
+    /// Read alone as a chain: every record of it, each verified apart and none folded, or none if
+    /// the map no longer holds it, and whether it was looked up again
+    /// ([F133](../../../../../docs/src/features/bounded-records.md))
+    Chain(Result<(Option<ChainRead>, bool), ServerError>),
     /// Its run could not be read whole, so its merge reads it alone
     Alone,
 }
@@ -90,8 +92,8 @@ impl ReadState {
     /// Whether the page's reader read this partition, so its merge reads nothing of it again
     #[must_use]
     pub(super) fn is_read(&self) -> bool {
-        // a run's record, or a partition read alone by the reader
-        matches!(self, ReadState::Record(_) | ReadState::Partition(_))
+        // a run's record, or a chain read alone by the reader
+        matches!(self, ReadState::Record(_) | ReadState::Chain(_))
     }
 }
 
@@ -111,7 +113,7 @@ pub(super) struct Ahead {
 enum Issue {
     /// A run of whole records, as a range of the wave's records in disk order
     Run(Range<usize>),
-    /// A partition written as fragments, read alone as a whole partition
+    /// A partition written as fragments or in pieces, read alone a record at a time
     Chain {
         /// Its number among the partitions the page looked ahead to
         seq: u64,
@@ -170,12 +172,12 @@ enum Answer {
         /// How many records it holds
         len: usize,
     },
-    /// A partition read alone
-    Partition {
+    /// A chain read alone
+    Chain {
         /// Its number among the partitions the page looked ahead to
         seq: u64,
-        /// Its bytes, or none if the map no longer holds it, and whether it was looked up again
-        read: Result<(Option<PartitionBytes>, bool), ServerError>,
+        /// Its records, or none if the map no longer holds it, and whether it was looked up again
+        read: Result<(Option<ChainRead>, bool), ServerError>,
     },
 }
 
@@ -324,10 +326,10 @@ impl PageReads {
                     }
                 }
             }
-            // a partition read alone
-            Answer::Partition { seq, read } => {
+            // a chain read alone
+            Answer::Chain { seq, read } => {
                 if let Some(ahead) = self.numbered(seq) {
-                    ahead.state = ReadState::Partition(read);
+                    ahead.state = ReadState::Chain(read);
                 }
             }
         }
@@ -465,7 +467,9 @@ impl PendingWalk {
                 if planned > 0 && draws.as_deref().is_some_and(|draws| !draws.could_hold(wave_need)) {
                     break;
                 }
-                if ahead.chain.fragments.is_empty() {
+                // a partition in pieces is read alone as a chain is, never as its base in a run,
+                // which would hand out its first record's rows alone (F133)
+                if ahead.chain.is_single() {
                     records.push((ahead.chain.base, seq));
                 } else {
                     wave_bytes += partition_bytes;
@@ -696,19 +700,20 @@ async fn read_one(
                 }
             }
         }
-        // a chain's records a read each, folded into one partition, followed if it moved, all of
-        // them under one place among the device's scan reads, since they are read one at a time
+        // a chain's records a read each, each verified apart and none folded, followed if it
+        // moved, all of them under one place among the device's scan reads, since they are read one
+        // at a time (F133)
         Issue::Chain { seq, key, chain } => {
             figures
                 .issued
-                .set(figures.issued.get() + 1 + chain.fragments.len() as u64);
+                .set(figures.issued.get() + (1 + chain.pieces.len() + chain.fragments.len()) as u64);
             let _place = match &device {
                 Some(device) => match device.read(bytes, watch.as_deref()).await {
                     Some(place) => Some(place),
                     // a page given up while it waited reads nothing, and its merge ends on this
                     // answer, the page counted as given up whatever it came to (item 355)
                     None => {
-                        return Answer::Partition {
+                        return Answer::Chain {
                             seq,
                             read: Err(super::given_up()),
                         }
@@ -716,9 +721,9 @@ async fn read_one(
                 },
                 None => None,
             };
-            Answer::Partition {
+            Answer::Chain {
                 seq,
-                read: map.read_current_from(key, chain).await,
+                read: map.read_records_from(key, chain).await,
             }
         }
     }

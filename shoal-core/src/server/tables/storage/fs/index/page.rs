@@ -1,15 +1,19 @@
 //! A page of a run: partitions' entries in key order, in four kibibytes
 //!
-//! A page is a header, then a fixed size slot for every entry in key order, then the fragments
-//! of the entries that have any. Every slot is the same length, so a lookup is a binary search of
-//! the page as it was read, and nothing is decoded but the entry found
-//! ([F76](../../../../../../../docs/src/features/paged-archive-map.md)).
+//! A page is a header, then a fixed size slot for every entry in key order, then the records
+//! after the base of the entries that have any: their pieces, then their fragments. Every slot is
+//! the same length, so a lookup is a binary search of the page as it was read, and nothing is
+//! decoded but the entry found ([F76](../../../../../../../docs/src/features/paged-archive-map.md)).
 //!
 //! ```text
 //! header   [checksum u64][entries u16][fragments u16][reserved u32]
 //! entry    [key u64][offset u64][archive u32][size u32][first fragment u16][fragments u8][flags u8]
 //! fragment [offset u64][archive u32][size u32]
 //! ```
+//!
+//! An entry's `fragments` counts every record after its base, and the top seven bits of its flags
+//! how many of those are pieces, which come first: a page written before pieces holds zero there,
+//! and reads as it always did ([F133](../../../../../../../docs/src/features/bounded-records.md)).
 
 use gxhash::GxHasher;
 use std::collections::HashMap;
@@ -36,6 +40,33 @@ const FRAGMENT_LEN: usize = 16;
 /// The flag an entry carries when the partition it names was removed
 const REMOVED: u8 = 1;
 
+/// How far up an entry's flags its count of pieces sits: the seven bits above `REMOVED`
+const PIECES_SHIFT: u32 = 1;
+
+/// The most pieces an entry's flags can count
+const MAX_PIECES: usize = (u8::MAX >> PIECES_SHIFT) as usize;
+
+// a base and the most pieces a slot counts are the most records a merge writes a partition in
+const _: () = assert!(MAX_PIECES + 1 == super::super::map::MAX_BASE_RECORDS);
+
+/// Whether a chain of a base, its pieces and its fragments fits one page, which every chain has to
+///
+/// Its count of records after its base is one byte, its pieces seven bits of another, and all of it
+/// has to fit an empty page ([F133](../../../../../../../docs/src/features/bounded-records.md)).
+///
+/// # Arguments
+///
+/// * `pieces` - How many pieces its base continues in
+/// * `fragments` - How many fragments lie over them
+#[must_use]
+pub fn chain_fits(pieces: usize, fragments: usize) -> bool {
+    // every record after the base takes a fragment's slot of the page
+    let later = pieces.saturating_add(fragments);
+    pieces <= MAX_PIECES
+        && later <= usize::from(u8::MAX)
+        && HEADER_LEN + ENTRY_LEN + FRAGMENT_LEN.saturating_mul(later) <= PAGE_SIZE
+}
+
 /// What the index holds for a partition: where its records are, or that it was removed
 ///
 /// A removal is held as itself until a merge reaches the oldest run, so a newer run or the delta
@@ -53,7 +84,9 @@ impl Change {
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         match self {
-            Change::Set(chain) => ENTRY_LEN + FRAGMENT_LEN * chain.fragments.len(),
+            Change::Set(chain) => {
+                ENTRY_LEN + FRAGMENT_LEN * (chain.pieces.len() + chain.fragments.len())
+            }
             Change::Removed => ENTRY_LEN,
         }
     }
@@ -155,9 +188,11 @@ impl PageBuilder {
     /// * `change` - The change
     #[must_use]
     pub fn fits_alone(change: &Change) -> bool {
-        // its fragment count is one byte, and the whole of it has to fit an empty page
-        let fragments = change.chain().map_or(0, |chain| chain.fragments.len());
-        fragments <= usize::from(u8::MAX) && HEADER_LEN + change.encoded_len() <= PAGE_SIZE
+        // a removal is a slot alone, and a chain has to fit as `chain_fits` says
+        match change.chain() {
+            Some(chain) => chain_fits(chain.pieces.len(), chain.fragments.len()),
+            None => HEADER_LEN + change.encoded_len() <= PAGE_SIZE,
+        }
     }
 
     /// Add an entry to this page, whose key is above every key pushed before it
@@ -198,12 +233,16 @@ impl PageBuilder {
                         .copy_from_slice(&archives.number(chain.base.archive).to_le_bytes());
                     page[slot + 20..slot + 24]
                         .copy_from_slice(&saturate(chain.base.size).to_le_bytes());
-                    // where its fragments start among the page's, and how many it has
+                    // where its later records start among the page's, how many it has, and how
+                    // many of them are pieces, which a page that fits it can count (F133)
                     let first = u16::try_from(fragments).unwrap_or(u16::MAX);
                     page[slot + 24..slot + 26].copy_from_slice(&first.to_le_bytes());
-                    page[slot + 26] = u8::try_from(chain.fragments.len()).unwrap_or(u8::MAX);
-                    // and each fragment, oldest first
-                    for fragment in &chain.fragments {
+                    let later = chain.pieces.len() + chain.fragments.len();
+                    page[slot + 26] = u8::try_from(later).unwrap_or(u8::MAX);
+                    let pieces = u8::try_from(chain.pieces.len().min(MAX_PIECES)).unwrap_or(0);
+                    page[slot + 27] = pieces << PIECES_SHIFT;
+                    // and each piece in sort order, then each fragment oldest first
+                    for fragment in chain.pieces.iter().chain(chain.fragments.iter()) {
                         page[fragment_at..fragment_at + 8]
                             .copy_from_slice(&fragment.offset.to_le_bytes());
                         page[fragment_at + 8..fragment_at + 12]
@@ -368,14 +407,16 @@ impl<'a> PageView<'a> {
             archive: archive(u32::from_le_bytes(read4(&self.bytes[slot + 16..slot + 20]))),
             size: u32::from_le_bytes(read4(&self.bytes[slot + 20..slot + 24])) as usize,
         };
-        // and each fragment over it, from where the slot says they start
+        // and each record after it, from where the slot says they start: its pieces first, as
+        // many as its flags count, then its fragments
         let first = usize::from(u16::from_le_bytes([
             self.bytes[slot + 24],
             self.bytes[slot + 25],
         ]));
         let count = usize::from(self.bytes[slot + 26]);
+        let pieces = usize::from(self.bytes[slot + 27] >> PIECES_SHIFT).min(count);
         let start = HEADER_LEN + self.count * ENTRY_LEN + first * FRAGMENT_LEN;
-        let fragments = (0..count)
+        let mut fragments: Vec<ArchiveEntry> = (0..count)
             .map(|at| {
                 let fragment = start + at * FRAGMENT_LEN;
                 ArchiveEntry {
@@ -389,7 +430,12 @@ impl<'a> PageView<'a> {
                 }
             })
             .collect();
-        Change::Set(ChainEntry { base, fragments })
+        let pieces = fragments.drain(..pieces).collect();
+        Change::Set(ChainEntry {
+            base,
+            pieces,
+            fragments,
+        })
     }
 }
 
@@ -469,6 +515,7 @@ mod tests {
                 3,
                 Change::Set(ChainEntry {
                     base: at(3, a, 16, 700),
+                    pieces: vec![],
                     fragments: vec![],
                 }),
             ),
@@ -477,13 +524,32 @@ mod tests {
                 12,
                 Change::Set(ChainEntry {
                     base: at(12, b, 4096, 9000),
+                    pieces: vec![],
                     fragments: vec![at(12, a, 800, 40), at(12, b, 99_999, 41)],
+                }),
+            ),
+            // a partition in pieces, and one in pieces with fragments over them (F133)
+            (
+                13,
+                Change::Set(ChainEntry {
+                    base: at(13, a, 20_000, 1 << 20),
+                    pieces: vec![at(13, a, 1_068_592, 1 << 20), at(13, b, 16, 512)],
+                    fragments: vec![],
+                }),
+            ),
+            (
+                14,
+                Change::Set(ChainEntry {
+                    base: at(14, b, 3_000_000, 1 << 20),
+                    pieces: vec![at(14, b, 4_048_592, 900_000)],
+                    fragments: vec![at(14, a, 7, 33), at(14, a, 77, 34), at(14, b, 777, 35)],
                 }),
             ),
             (
                 u64::MAX,
                 Change::Set(ChainEntry {
                     base: at(u64::MAX, a, 1, 2),
+                    pieces: vec![],
                     fragments: vec![],
                 }),
             ),
@@ -509,6 +575,13 @@ mod tests {
         assert_eq!(view.find(4), None);
         assert_eq!(view.find(0), None);
         assert_eq!(view.lower_bound(10), 2);
+        // a chain with no pieces leaves its flags as a page before pieces did, so every page
+        // written before F133 reads as it was written
+        let slot = |index: usize| 16 + index * 28;
+        assert_eq!(bytes[slot(0) + 27], 0, "a whole record's flags are unchanged");
+        assert_eq!(bytes[slot(2) + 27], 0, "a chain of fragments' flags are unchanged");
+        assert_eq!(bytes[slot(3) + 27], 2 << 1, "a chain counts its pieces in its flags");
+        assert_eq!(bytes[slot(1) + 27], 1, "a removal is its flag alone");
         // a flipped byte anywhere is refused
         let mut torn = bytes.clone();
         torn[2000] ^= 1;
@@ -525,6 +598,7 @@ mod tests {
                 offset: 0,
                 size: 1,
             },
+            pieces: vec![],
             fragments: vec![],
         });
         let mut builder = PageBuilder::default();
@@ -535,24 +609,52 @@ mod tests {
         }
         // 4080 bytes of 28 byte slots
         assert_eq!(key, 145);
-        let long = Change::Set(ChainEntry {
-            base: ArchiveEntry {
-                key: 0,
-                archive: Uuid::nil(),
-                offset: 0,
-                size: 1,
-            },
-            fragments: vec![
-                ArchiveEntry {
-                    key: 0,
-                    archive: Uuid::nil(),
-                    offset: 0,
-                    size: 1
-                };
-                300
-            ],
-        });
-        assert!(!PageBuilder::fits_alone(&long));
+        let record = ArchiveEntry {
+            key: 0,
+            archive: Uuid::nil(),
+            offset: 0,
+            size: 1,
+        };
+        let chain = |pieces: usize, fragments: usize| {
+            Change::Set(ChainEntry {
+                base: record,
+                pieces: vec![record; pieces],
+                fragments: vec![record; fragments],
+            })
+        };
+        assert!(!PageBuilder::fits_alone(&chain(0, 300)));
         assert!(PageBuilder::fits_alone(&entry));
+        // a base continues in at most 127 pieces, which its flags count, with room for fragments
+        // after them while the page holds the whole chain (F133)
+        assert!(PageBuilder::fits_alone(&chain(127, 16)));
+        assert!(!PageBuilder::fits_alone(&chain(128, 0)));
+        assert!(!PageBuilder::fits_alone(&chain(127, 127)));
+    }
+
+    /// The most pieces a page holds for one partition read back as pieces, and its fragments after
+    /// them as fragments (F133)
+    #[test]
+    fn a_page_reads_back_a_bases_most_pieces() {
+        let archive = Uuid::new_v4();
+        let at = |offset: u64| ArchiveEntry {
+            key: 7,
+            archive,
+            offset,
+            size: 1 << 20,
+        };
+        let change = Change::Set(ChainEntry {
+            base: at(16),
+            pieces: (1..=127).map(|n| at(16 + n * (1 << 21))).collect(),
+            fragments: (0..16).map(|n| at(1 << 40 | n)).collect(),
+        });
+        let mut builder = PageBuilder::default();
+        assert!(builder.fits(&change));
+        builder.push(7, change.clone());
+        let mut archives = ArchiveTable::default();
+        let bytes = builder.encode(&mut archives);
+        let page = Page::new(&bytes).expect("a good page");
+        let view = page.view();
+        let index = view.find(7).expect("the key the page holds");
+        assert_eq!(view.change(index, &archives.ids), change);
     }
 }

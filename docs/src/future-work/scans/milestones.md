@@ -35,7 +35,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | Before M22 | ✅ The contract agreed, 2026-10-29 | P20–P26 | — |
 | M22 | ✅ The harness and the facts: the bench's scan, the fixture's oracle, the baseline, delivered 2026-10-30 (F122) | — | The bench's scan kind and `scan` event |
 | M23 | ✅ The walk rebuilt for load, the drivers moved onto it, judged by the budget and, since W42, by a scan's own rate and cost, delivered 2026-11-04 (F123 to F130) | Q33, Q34, Q37's default, Q62 | The scan class, the budget, device pacing, an admission class; one operation a record read, merges written in key order |
-| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | Bounded records for large sorted partitions; a walked record handed out uncopied; a scan budget's floor (X19's decisions) |
+| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); a walked record handed out uncopied; a scan budget's floor (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | Q38, Q39 | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | A listing's fields kept apart from inline bytes (X19's decision) |
 | M27 | Ordered scans by declared order | Q40 | — |
@@ -221,9 +221,12 @@ pages: ✅ reported 2026-11-07 ([its record](the-edges.md), [the decisions](cont
 No partition may fail or go missing from a scan, so M24 splits, and refuses no partition for its size.
 
 **Lands first**, decided by X19 with the user:
-- **A large sorted partition written as records of bounded size** by the merges, as fragments are
+- ✅ **A large sorted partition written as records of bounded size** by the merges, as fragments are
   ([F61](../../features/fragmented-partitions.md)), so a page verifies and folds one bounded record at a time.
-  This cures [item 373](../../appendix/known-issues.md#373-a-scans-page-holds-its-shards-thread-for-a-whole-archived-partitions-verify-and-fold).
+  This cures [item 373](../../appendix/resolved/whole-record-holds.md). **Done** (2026-11-07,
+  [F133](../../features/bounded-records.md)): records of at most 1 MiB, a page folding one a step, a get
+  reading them in place. What it leaves M24 is the split across pages: a page still holds and draws the
+  whole partition.
 - **A walked archived record handed out from its read buffer**, never copied
   ([O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)).
 - **A scan budget's floor of the largest row a node admits**, so any row fits alone and waits its turn,

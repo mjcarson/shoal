@@ -27,7 +27,9 @@ until a round that did not have to keep the lab's data.
 ## What it does
 
 **A map entry can name a chain.** A partition's record in `to_archive` is its *base*, a whole
-partition as before. ~~The fragments merged over it since it was last written whole sit in a side
+partition as before; since [F133](bounded-records.md) a sorted partition past `max_record_bytes` is
+a base and the *pieces* its rows continue in, each a bounded record, the fragments lying over all of
+them, and `ChainEntry` is `{ base, pieces, fragments }`. ~~The fragments merged over it since it was last written whole sit in a side
 map, `ArchiveMap::fragments`, oldest first. Only partitions that have fragments appear there.~~
 Since the map was paged ([F76](paged-archive-map.md)) the fragments merged over it since it was
 last written whole are part of its entry, oldest first, in the delta and in an index page alike.
@@ -62,7 +64,8 @@ and each fragment, verifying every record against its checksum. A chain is folde
 `FoldFn`. The table's storage sets it when it opens the map (`compactor::fold_chain::<P, R>`),
 since the map holds no partition type. The folded bytes come back as `PartitionBytes::Folded`
 beside `PartitionBytes::Record`, and both dereference to one whole partition's archived bytes.
-Each reader handles a chain as follows:
+Each reader handles a chain as follows (and since [F133](bounded-records.md) a partition in pieces,
+which its page's table says what each reader does with):
 
 | Reader | What it does with a chain |
 | --- | --- |
@@ -147,14 +150,17 @@ would put apply logic on the read path. The keyword table is written by inserts 
   both end the chain. A path that wrote a base and kept the old fragments would fold stale rows
   over new ones.
 - **A `Chain` intent names the whole chain, oldest first**, and replaying one is idempotent. Never
-  add an intent that appends.
+  add an intent that appends. Since [F133](bounded-records.md) a chain with pieces is a `Pieces`
+  intent, boxed so the archived enum keeps its size, and a `Chain` intent's bytes are what they
+  always were.
 - **A fold leaves no tombstones.** `merge_from_disk` takes a partition read from disk as the base
   and trusts it to hold none.
 - **~~`entries_of`~~ `gather` never returns a chained base among an archive's records.** The archive
   pass copies those as single records, and folds the chains it gathers whole.
 - **Every reader that wants a partition goes through `read_partition` / `read_chain`, or folds the
   chain itself.** A new reader of `to_archive` that reads only the base loses the fragments'
-  rows, silently.
+  rows, silently, and since [F133](bounded-records.md) its pieces' rows too: "no fragments" is not
+  "one record", which is `ChainEntry::is_single`.
 - **The map's `FoldFn` is set wherever a typed table opens its map**: `FileSystem::new`,
   `fold_intents` and `export_archives`. The rehome opens maps untyped and never folds.
 - **A fragment is only ever written for a partition whose base the map names.** `split_fragments`
