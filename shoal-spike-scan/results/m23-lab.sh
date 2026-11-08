@@ -253,16 +253,16 @@ WAL_MODE=${WAL_MODE:-}
 # o155-report.py group rounds by. A run of both settings names each in a LAB of its own
 AB_SIDES=${AB_SIDES:-}
 # O150's rounds (REWRITE_ONLY=1): the cell overwriting rows archived before a restart, side against side
-# by AB_ORDER. A side-round bootstraps the cluster fresh, preloads REWRITE_DATASET's cell of the first
-# REWRITE_ROWS rows alone, restarts so every row starts from its archives, then runs rw50 on the cell with
-# its feed wrapping at once, so every insert overwrites a row archived, warmed 100 s past item 351's change
-# of flush and measured CELL_SECS, every member's own figures read each second. Its capture keeps each
-# host's device counters, which give the device reads an insert; the wrap guard is skipped for it alone
+# by AB_ORDER. REWRITE_DATASET's cell is the rounds' first REWRITE_ROWS rows twice over: a side-round
+# bootstraps the cluster fresh, preloads the first copy alone, restarts so every row starts from its
+# archives, then runs rw50 on the cell, whose feed inserts the second copy, so every insert overwrites a
+# row archived (a feed inserts only rows its preload did not take, a repeated key as an overwrite, and
+# wraps onto the second copy again), warmed 100 s past item 351's change of flush and measured CELL_SECS,
+# every member's own figures read each second. Its capture keeps each host's device counters, which give
+# the device reads an insert; the wrap guard is skipped for it alone
 REWRITE_DATASET=${REWRITE_DATASET:-$REPO/target/lab/o150/dataset}
 REWRITE_ROWS=${REWRITE_ROWS:-100000}
-# one row fewer than the folder holds is preloaded: the bench refuses an inserting arm with no row left after its
-# preload, wrapping or not, so the feed inserts that one and wraps onto the rows archived at once
-REWRITE_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=$((REWRITE_ROWS - 1))"
+REWRITE_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=$REWRITE_ROWS"
 CELL_ARMS=${CELL_ARMS:-rw50,read100}
 CELL_SECS=${CELL_SECS:-120}
 CELL_REST=${CELL_REST:-60}
@@ -445,13 +445,15 @@ cmd_check() {
 cmd_rewrite_data() {
     [ -s "$DATASET/Cell.jsonl" ] || die "no cell at $DATASET: \`data\` writes it"
     mkdir -p "$REWRITE_DATASET"
+    # the rows twice: the preload takes the first copy, and the feed inserts the second over it
     head -n "$REWRITE_ROWS" "$DATASET/Cell.jsonl" > "$REWRITE_DATASET/Cell.jsonl.tmp" || die "the rewrite cell was not written"
+    head -n "$REWRITE_ROWS" "$DATASET/Cell.jsonl" >> "$REWRITE_DATASET/Cell.jsonl.tmp" || die "the rewrite cell was not written"
     mv "$REWRITE_DATASET/Cell.jsonl.tmp" "$REWRITE_DATASET/Cell.jsonl"
     for rd_table in Big Keyword; do
         ln -f "$DATASET/$rd_table.jsonl" "$REWRITE_DATASET/$rd_table.jsonl" \
             || die "$rd_table.jsonl could not be linked from $DATASET: put REWRITE_DATASET on its filesystem"
     done
-    printf '`Cell.jsonl` is the first %s rows of `%s/Cell.jsonl`, and `Big.jsonl` and `Keyword.jsonl` its own, linked by m23-lab.sh for O150.\n' \
+    printf '`Cell.jsonl` is the first %s rows of `%s/Cell.jsonl` twice over, and `Big.jsonl` and `Keyword.jsonl` its own, linked by m23-lab.sh for O150.\n' \
         "$REWRITE_ROWS" "$DATASET" > "$REWRITE_DATASET/README.md"
     wc -l "$REWRITE_DATASET/Cell.jsonl"
 }
