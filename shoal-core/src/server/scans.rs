@@ -44,7 +44,6 @@
 //! **A foreground read is counted from before it asks its device for a byte until its last is
 //! read**, on every way out, and never while its outcome waits for its shard to take it.
 
-use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -53,6 +52,7 @@ use std::time::{Duration, Instant};
 use super::budget::Budget;
 use super::conf::Conf;
 use super::devices::Ceiling;
+use super::turns::Turns;
 
 /// The bytes a scan takes from its device's pace at once: one lock a credit, never one a partition
 pub const CREDIT: u64 = 64 << 10;
@@ -123,55 +123,6 @@ impl PageWatch {
     #[must_use]
     pub fn is_abandoned(&self) -> bool {
         self.abandoned.load(Ordering::Acquire)
-    }
-}
-
-/// The waiters on one of a device's resources, served in the order they came
-/// ([item 355](../../../docs/src/appendix/resolved/scan-pages-served-in-turn.md))
-#[derive(Debug, Default)]
-struct Turns {
-    /// The next ticket, and the tickets waiting, the head's turn first
-    state: Mutex<(u64, VecDeque<u64>)>,
-}
-
-impl Turns {
-    /// Take a place at the back of the queue, left again when the place drops
-    fn enter(&self) -> Turn<'_> {
-        // the ticket and its place together, so the order is the order of entry
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let ticket = state.0;
-        state.0 = state.0.wrapping_add(1);
-        state.1.push_back(ticket);
-        Turn { turns: self, ticket }
-    }
-
-}
-
-/// One waiter's place in a queue of a device's, left on every way out, so no place a waiter gave
-/// up holds the queue
-struct Turn<'a> {
-    /// The queue
-    turns: &'a Turns,
-    /// Its ticket
-    ticket: u64,
-}
-
-impl Turn<'_> {
-    /// Whether it is this waiter's turn: its ticket at the head
-    fn is_mine(&self) -> bool {
-        self.turns.state.lock().unwrap_or_else(PoisonError::into_inner).1.front() == Some(&self.ticket)
-    }
-}
-
-impl Drop for Turn<'_> {
-    /// Leave the queue, from the head or from wherever the waiter gave up
-    fn drop(&mut self) {
-        let mut state = self.turns.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.1.front() == Some(&self.ticket) {
-            state.1.pop_front();
-        } else {
-            state.1.retain(|ticket| *ticket != self.ticket);
-        }
     }
 }
 
@@ -895,7 +846,8 @@ impl Paces {
 /// What every shard of a node shares for a scan's pages
 #[derive(Debug)]
 pub struct ScanResources {
-    /// The memory every scan page's buffers on this node are drawn from
+    /// The memory every scan page's buffers on this node are drawn from, its waiting draws served
+    /// in turn (F135)
     pub budget: Arc<Budget>,
     /// The pace of every device a table's archives are on, none on a node that answers no scans
     /// (F119)
@@ -912,7 +864,9 @@ impl ScanResources {
     #[must_use]
     pub fn new(conf: &Conf, shards: usize) -> Self {
         ScanResources {
-            budget: Budget::new("the scan budget", conf.resources.scan_budget() as u64),
+            // its waiting draws served in the order they came, so a page whose row fits the budget
+            // alone is never starved of its room by smaller pages (F135)
+            budget: Budget::in_turn("the scan budget", conf.resources.scan_budget() as u64),
             paces: conf
                 .scans
                 .enabled

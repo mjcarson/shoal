@@ -89,11 +89,15 @@ nothing measurable.
 
 ## Still open
 
-- **A page that waits for room is still shed, and its stream asks again.** It reads nothing before it is
+- ~~**A page that waits for room is still shed, and its stream asks again.**~~ It reads nothing before it is
   shed now, but on the lab a listing of 32 objects of 16 MiB was shed 1,870 to 5,270 times, titan's budget of
   40 MiB holding one such partition's read and copy at a time. A budget whose waiters are served in turn, as a
   device's scan takes are since item 355, would cut the round trips; M24's floor of the largest row and O162's
   single copy let two such rows in at once, ~~O162~~ built as [F134](../../features/walked-records-uncopied.md).
+  Both the rest are built since [F135](../../features/scan-budget-floor.md) (2026-11-08): the scan budget serves
+  its waiting draws in turn, its head waiting past 250 ms for its room, and every node keeps a budget of at
+  least the largest row it admits. Only a page behind the head is still shed at its 250 ms, and asks again at
+  the back. The listing's sheds were not counted again on the lab.
 - A page's admission still draws its byte bound first, so with many pages admitted at once a partition needing
   nearly the whole budget may wait until most of them are done.
 - **A wave draws a copy for every partition it reads, whether or not its merge copies it.** A page whose filter

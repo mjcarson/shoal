@@ -100,7 +100,8 @@ rule for every one of them: performance first, and no partition may fail or go m
 splits a sorted partition too large for a page across pages, from records of bounded size, which also cures
 the whole-record hold X19 found on a shard's thread ([item 373](../../appendix/resolved/whole-record-holds.md)).
 A row that cannot be split is handed out from its read buffer under a budget floor of the largest row, never
-refused for size. A listing's fields kept apart from inline bytes is required before M26: at the default
+refused for size (built as [F134](../../features/walked-records-uncopied.md) and
+[F135](../../features/scan-budget-floor.md)). A listing's fields kept apart from inline bytes is required before M26: at the default
 threshold a listing read 58 times its entries' fields. A page's work bound is at most 4 MiB. An empty table
 costs a counter's read a tablet, except a sorted table emptied by deletes, whose dead chains are read until
 merged. It found and fixed items 370, 371, 372 and 374, and filed item 373, O162 and O163.

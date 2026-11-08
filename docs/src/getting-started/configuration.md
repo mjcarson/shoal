@@ -40,7 +40,7 @@ resources:
   object_cpus: [1]                   # optional; one object executor a cpu, never a shard's (F85); required with storage.devices
   object_memory: 256MiB              # default; what object buffers may hold, carved out of node_memory before the rows'
   # object_cache: 2GiB               # an eighth of node_memory unless set, on a node with devices (F107), 0 for none; the units object reads verified, held to answer a read again without its device (F102)
-  # scan_memory: 64MiB               # eight mebibytes a shard unless set (F125), none with scans off (F118); every scan page's buffers drawn from it
+  # scan_memory: 64MiB               # eight mebibytes a shard unless set (F125), none with scans off (F118); every scan page's buffers drawn from it; never under the largest row admitted and 64 KiB (F135)
 
 networking:
   interface: "127.0.0.1"             # default
@@ -193,7 +193,12 @@ is what a node's scans' pages may hold, every buffer drawn from it before it is 
 shard's rows are held to the smaller of `memory` and `(node_memory − object work's − scan_memory) /
 shards`, and a node where the two leave the rows nothing is refused at start, whether or not it runs
 object work. A draw that does not fit waits up to 250 ms and is shed `Shedding`; a page that needs
-more than the whole budget is refused `ResponseTooLarge`.
+more than the whole budget is refused `ResponseTooLarge`. Since [F135](../features/scan-budget-floor.md)
+the budget is **never less than the largest row the node admits and a row's slack of 64 KiB**: its request
+body bound, `networking.max_request_body_bytes` or `max_frame_bytes`, about 64 MiB at the defaults. A default
+or a named budget under that is raised to it, said once at the start, so lowering the frame is what lowers
+it. Its waiting draws are served in turn: the first to wait waits up to 10 s for its room, or until its page
+is given up, and the draws behind it are shed at their 250 ms.
 
 `object_cache`, ~~none unless set~~ an eighth of `node_memory` unless set on a node that claims
 devices since [F107](../features/cache-default-share.md), `0` for none, is what the units object

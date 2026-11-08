@@ -15,7 +15,9 @@ On the lab it was about a hundred megabytes of a nine gigabyte node, so a node's
 Where `node_memory` is set, a shard's share is what is left once object work's reservation and,
 since [F118](../features/scan-budget.md), the scan budget are taken out of it: a scan's pages hold
 their buffers in that budget, drawn before they are allocated, and never make a partition resident,
-so a scan of a table larger than memory moves nothing here.
+so a scan of a table larger than memory moves nothing here. Since [F135](../features/scan-budget-floor.md)
+the scan budget is never less than the largest row the node admits, about 64 MiB at the default frame, so a
+node of fewer than eight shards gives its rows that much less than eight mebibytes a shard would.
 
 **A node has a floor**, what it holds resident that no row does: its executors and their rings, its
 groups, its indexes and the allocator's pages. A node whose `node_memory` is below it can never get

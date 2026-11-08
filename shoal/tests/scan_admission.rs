@@ -195,18 +195,24 @@ async fn queued_captures_drain_with_no_other_message() -> Result<(), TestError> 
 }
 
 /// A scan's page draws its bytes from its node's scan budget before it is read: with the budget
-/// held by one page in flight, the next is shed by name after its wait, a page larger than the
-/// whole budget is refused at once, nothing is ever drawn past the budget, and every draw is given
-/// back once the pages are answered
+/// held by one page in flight, the next waits its turn for the room and is served once it is given
+/// back, a page behind it is shed by name after its wait, a page larger than the whole budget is
+/// refused at once, nothing is ever drawn past the budget, and every draw is given back once the
+/// pages are answered
 ///
 /// W7's `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` (F118), proved before M23.
+/// Until [F135](../../docs/src/features/scan-budget-floor.md) served the scan budget's waiting
+/// draws in turn, the next page was shed after its quarter second as the one behind it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it() -> Result<(), TestError> {
     let _turn = serial();
     let temp_dir = utils::test_dir();
-    // a budget of one page of the default megabyte, on a node of two shards
+    // a budget of one page of the default megabyte, on a node of two shards, its frames small
+    // enough that the largest row it admits and that row's slack, which its scan budget is never
+    // under (F135), stay under that megabyte
     let mut conf = utils::build_config(&temp_dir);
     conf.resources = conf.resources.scan_memory("1MiB").expect("a size");
+    conf.networking.max_frame_bytes = 512 << 10;
     let (client, pool) = utils::start_with_conf::<AdmitDb>(conf).await?;
     let client = Arc::new(client);
     let budget = pool.scan_budget().clone();
@@ -220,7 +226,19 @@ async fn a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it() -> Result<
     };
     until_held(1).await;
     assert_eq!(budget.used(), 1 << 20);
-    // the next waits its quarter second and is shed, naming the budget
+    // the next waits its turn for the room, past a draw's quarter second
+    let next = {
+        let client = client.clone();
+        tokio::spawn(async move { ask(&client, Some(WalkClass::Scan)).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while budget.waiting() < 1 {
+        assert!(Instant::now() < deadline, "the next page never waited its turn");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!next.is_finished(), "the next page was answered while it waited its turn: {:?}", next.await);
+    // a page behind it waits its quarter second and is shed, naming the budget
     let started = Instant::now();
     let shed = ask(&client, Some(WalkClass::Scan)).await.expect_err("a page drew past the budget");
     assert_eq!(shed.0, ErrorCode::Shedding, "{shed:?}");
@@ -247,9 +265,13 @@ async fn a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it() -> Result<
     // nothing was ever drawn past the budget, and the sheds are counted
     assert!(budget.peak() <= budget.limit());
     assert!(budget.shed() >= 2);
-    // let go, the held page is answered, and every draw comes back once it is
+    // let go, the held page is answered, then the page that waited its turn, and every draw comes
+    // back once they are
     faults::hold_walk_reads(table, WalkClass::Scan, false);
     held.await.expect("the page's task").expect("the held page was refused");
+    let waited = next.await.expect("the page's task").expect("the page that waited its turn was refused");
+    assert_eq!(waited.tablet, 0);
+    assert!(budget.waited() >= 1, "no draw was served after waiting its turn");
     let deadline = Instant::now() + Duration::from_secs(5);
     while budget.used() > 0 {
         assert!(Instant::now() < deadline, "{} bytes stayed drawn", budget.used());

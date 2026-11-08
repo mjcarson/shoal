@@ -54,6 +54,7 @@ pub mod steps;
 pub mod tables;
 pub mod tls;
 pub mod trace;
+pub mod turns;
 pub mod wal;
 
 pub use crate::shared::protocol::admin::{AdminKind, AdminRequest, AdminResponse};
@@ -281,9 +282,11 @@ where
         let (placement, cpus) = resolve_executors(&conf)?;
         // the scan budget, eight mebibytes a shard unless named and none with scans off, carved out
         // of the node's memory beside object work's, a node whose reservations leave the rows
-        // nothing refused by name whether or not it runs object work (F118)
+        // nothing refused by name whether or not it runs object work (F118); never less than the
+        // largest row the node admits and its slack, so any row fits a scan's page alone (F135)
         let scans_enabled = conf.scans.enabled;
-        conf.resources.settle_scan_memory(cpus.len(), scans_enabled);
+        let scan_floor = conf.scan_floor();
+        conf.resources.settle_scan_memory(cpus.len(), scans_enabled, scan_floor);
         conf.resources
             .check_object_memory()
             .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?;

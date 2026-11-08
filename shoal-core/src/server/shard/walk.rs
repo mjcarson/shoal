@@ -1511,7 +1511,8 @@ where
                     drawn.push(budget.try_draw(more).ok_or_else(|| scan_refusal(budget.note_shed(more), None))?);
                     total += more;
                 }
-                Some(PageDraws::new(budget, total, captured))
+                // its draws waiting their turn for room stop once its waiter gives it up (F135)
+                Some(PageDraws::new(budget, total, captured).watched(progress.clone()))
             }
         };
         // the page is known by a number until its reads land
@@ -1982,8 +1983,8 @@ where
                 progress: None,
             }),
             // a scan's page on a node answering none is refused by name before it draws (F116);
-            // otherwise it draws its bytes first, waiting up to a quarter second off the loop, and
-            // reaches the loop only once it holds them (F118)
+            // otherwise it draws its bytes first off the loop, waiting its turn for room until its
+            // waiter gives it up (F135), and reaches the loop only once it holds them (F118)
             WalkClass::Scan => match self.answers_scans(&ask) {
                 Err(refusal) => {
                     let _ = reply.try_send(Err(refusal));
@@ -1993,7 +1994,7 @@ where
                     let loop_tx = self.shard_local_tx.clone();
                     let progress = progress.clone();
                     glommio::spawn_local(async move {
-                        match budget.draw(page_bytes(&ask), DRAW_WAIT).await {
+                        match budget.draw_until(page_bytes(&ask), DRAW_WAIT, || progress.is_abandoned()).await {
                             Ok(permit) => {
                                 let call = WalkCall {
                                     ask,

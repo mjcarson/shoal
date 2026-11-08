@@ -282,7 +282,9 @@ the engine does not read, such as `cieling`, refuses the start by name rather th
 default in place unsaid. Unset keys are the engine's defaults, and an inventory with no `scans` renders
 none. A change is a restart: `reconfigure` writes the new files and restarts the nodes whose file
 moved. The wizard has no fields for it and keeps an inventory's as it is. `scan_memory`, the buffers a
-node's scan pages may hold, is a node's `resources` setting and is not rendered by the inventory yet.
+node's scan pages may hold, is a node's `resources` setting and is not rendered by the inventory yet. A
+deployed node keeps eight mebibytes a shard and never less than the largest row it admits and its slack, about
+64 MiB at the default frame ([F135](../features/scan-budget-floor.md)).
 
 ## The config
 

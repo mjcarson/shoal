@@ -321,7 +321,7 @@ flowchart LR
     Bounded["✅ Large sorted partitions<br>as bounded records"]:::done
     I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
     O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
-    Floor["A scan budget of at least<br>the largest row"]
+    Floor["✅ A scan budget of at least<br>the largest row"]:::done
     O149["O149 Larger WAL segments:<br>what 40 MiB costs a node"]
     Rate["W12's rate read again<br>at O149's segments"]
     O147["O147 A shard's io_uring<br>workers off its cpu"]
@@ -408,6 +408,8 @@ flowchart LR
         I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
         O168["O168 A fold over fragments holds<br>every record (optional)"]:::optional
         O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
+        I377["Item 377: a resident row past half<br>the scan budget refused"]
+        I378["Item 378: a row past its node's<br>body bound refusable"]
     end
 ```
 
@@ -424,7 +426,11 @@ pieces in place, the user's choice; **O162**, a walked record handed out from it
 heap buffers its page carries across threads, a record whole hands out where its read put it, and a page draws its
 reads alone and copy room only for the pieces a fold over fragments makes; and **a scan budget of at
 least the largest row a node admits**, so any row fits alone and waits its turn, never refused for size
-([the milestones page](milestones.md#m24-scans-on-one-node) lists them).
+([the milestones page](milestones.md#m24-scans-on-one-node) lists them), **done** (2026-11-08,
+[F135](../../features/scan-budget-floor.md)), its box green: every node keeps a scan budget of at least its
+request body bound and a row's slack, about 64 MiB at the defaults, the user's choice of the floor's
+measure and of once the row, and the scan budget serves its waiting draws in turn, its head waiting past a
+draw's quarter second for its room.
 **Whole partitions in answers is done** (2026-11-06, [F132](../../features/whole-partitions-in-answers.md)),
 its scope the user's: the body below the frames. The engine's partitions archive as `shoal-proto`'s
 layouts, `PARTITION_LAYOUT` names them, the shard writes a page's partitions behind Q36's chunk heads with
@@ -554,7 +560,9 @@ since X19 (2026-11-07), and has left this subgraph for its place before M24. It 
 [F134](../../features/walked-records-uncopied.md)), and its box is green.
 [O163](../../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
 was found by X19's huge partition: a partition the budget cannot hold is read, or encoded up to the budget,
-before it is refused. It is optional, and M24's split and floor leave nothing to refuse for size.
+before it is refused. It is optional, and M24's split and floor leave nothing to refuse for size~~.~~ but a
+resident or overlaid row past half the budget, item 377, since the floor ([F135](../../features/scan-budget-floor.md))
+holds a row once.
 [Item 372](../../appendix/resolved/encode-cost-relearned.md) was found by X19's own run: one slow first encode
 step could hold a table's steps at a row or two for its shard's life, since a step of fewer than eight rows
 taught its cost nothing. It is fixed the same day, and its box is green.
@@ -588,6 +596,12 @@ was found by F133's timing: a page of a 64 MiB partition in bounded records stil
 a millisecond about once a page, at most 2.7 ms, unchanged by a smaller bound. It is to be attributed first; M24's
 split ~~and O162 each cut~~ cuts the fresh memory a page holds, the first suspect. O162, built as F134, halved that
 memory, and the tail stayed as it was (2026-11-08). It waits on no gate.
+[Item 377](../../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)
+and [item 378](../../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan)
+were found building [F135](../../features/scan-budget-floor.md) (2026-11-08). The floor holds a row once, the user's
+choice, so a resident or overlaid row, which its page holds about twice, is still refused past half the budget, a
+row past 32 MiB at the defaults. And a node floors its budget by its own request body bound, so a row an update grew
+past it, or one written through a peer of a larger frame, can still be refused. Neither is named before a gate.
 [Item 364](../../appendix/resolved/dropped-client-connects-quietly.md)
 was found in O156's runs on titan (2026-11-05): a client dropped while its pool was opening a connection
 logged an ERROR at the hand-off to its stopped proxy, in every bench run. It is fixed (2026-11-06): the
@@ -727,7 +741,7 @@ flowchart TB
     Bounded["✅ Large sorted partitions<br>as bounded records"]:::done
     I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
     O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
-    Floor["A scan budget of at least<br>the largest row"]
+    Floor["✅ A scan budget of at least<br>the largest row"]:::done
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]
         direction LR
@@ -792,6 +806,8 @@ flowchart TB
         I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
         O168["O168 A fold over fragments holds<br>every record (optional)"]:::optional
         O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
+        I377["Item 377: a resident row past half<br>the scan budget refused"]
+        I378["Item 378: a row past its node's<br>body bound refusable"]
     end
     subgraph anytime["Optional, any time"]
         direction LR

@@ -35,7 +35,10 @@ that budget's shape for a node's scans.
 
 `Budget` (`shoal-core/src/server/budget.rs`) is the accounting the object store's budget had: atomics
 behind an `Arc`, `try_draw`, `draw` waiting up to `DRAW_WAIT` (250 ms) and then shedding by name, a
-`Permit` that gives its bytes back when dropped on any thread. It gains a name its warnings carry,
+`Permit` that gives its bytes back when dropped on any thread. Since [F135](scan-budget-floor.md) the scan
+budget is made `Budget::in_turn` and serves its waiting draws in the order they came: a draw that does not
+wait is refused while one waits, the head alone draws and waits past 250 ms, up to `TURN_WAIT` (10 s) or
+until its page is given up, and a draw behind it is shed at its 250 ms. The object store's has no turns. It gains a name its warnings carry,
 its own warning throttle, so one budget's sheds never silence another's, and the most it ever held
 (`peak`). The object store's `objects::budget::Budget` is now a thin face over it, answering a shed
 as the `StoreError::Budget` it always did and counting a stream's socket buffers beside its window;
@@ -47,7 +50,10 @@ its warning reads word for word as before.
   to ~~four~~ eight mebibytes a shard (`DEFAULT_SCAN_MEMORY_A_SHARD`): room for two pages of the
   default mebibyte, each since [F125](page-reads-in-runs.md) beside the buffers its archive reads
   were read into, and what a partition past a page holds. A node whose `scans.enabled` is false keeps
-  none, whatever it names, since nothing would draw on it. ~~Provisional until X16's figures.~~
+  none, whatever it names, since nothing would draw on it. ~~Provisional until X16's figures.~~ Since
+  [F135](scan-budget-floor.md) it is **never less than the largest row the node admits and a row's slack**
+  (`Conf::scan_floor`, about 64 MiB at the defaults), so any row fits a page alone: a default under it is
+  raised to it, and so is a named budget, said once at the start.
 - **Carved out of `node_memory`**: `shard_budget` divides what is left once object work's
   reservation and the scan budget are taken. A start whose reservations leave the rows nothing is
   refused by name, naming both, whether or not the node runs object work (the check used to run
@@ -99,7 +105,7 @@ answer is built.
 
 | Refused | When |
 | --- | --- |
-| `Shedding`, "the scan budget is spent" | A draw found no room within 250 ms, at any of the three points; a scan asks again after a while |
+| `Shedding`, "the scan budget is spent" | A draw found no room within 250 ms, at any of the three points; a scan asks again after a while. Since [F135](scan-budget-floor.md), a draw behind the one waiting at the head of the budget's queue, after its 250 ms, or a draw that does not wait while one waits; the head itself only after `TURN_WAIT` or once its page is given up |
 | `ResponseTooLarge` | The page needs more than the whole budget holds, ~~at one draw~~ counting everything it would hold at once, and has covered no key (Resolved #370); no wait answers it, and the message names the partition by its key and `resources.scan_memory` |
 
 ## Design choices
@@ -126,7 +132,8 @@ fix to both; the object store keeps its own face of it, so not one object path c
 **~~Four~~ Eight mebibytes a shard.** Two pages at once a shard (F116's count), each of the default
 mebibyte plus what one partition past a page holds, ~~a twentieth~~ a tenth of a percent of a node of
 eight gibibytes a shard; doubled by [F125](page-reads-in-runs.md), whose pages hold their reads'
-buffers beside the partitions folded from them.
+buffers beside the partitions folded from them. Since [F135](scan-budget-floor.md) never less than the
+largest row the node admits and its slack, which sets the budget on a node of fewer than eight shards.
 
 ## Alternatives rejected
 
@@ -161,7 +168,8 @@ first; the drivers move onto the rebuilt walk at M23, with their own budget or n
   it folded, about twice its bound. No capture yet says what a node's scans hold at their peak
   ([O144](../appendix/optimizations.md#o144-a-scan-page-holds-its-reads-beside-the-partitions-folded-from-them)).
   Since [F134](walked-records-uncopied.md) a page holds its bytes once, the default about four pages a
-  shard, and it is left where it is.
+  shard, and it is left where it is. Since [F135](scan-budget-floor.md) a node keeps at least the largest row
+  it admits and its slack, about 64 MiB at the defaults.
 - **No figure in a node's stats yet.** The budget's use, peak and sheds are read in process; a
   node's counters of scans are M23's.
 
@@ -174,6 +182,8 @@ first; the drivers move onto the rebuilt walk at M23, with their own budget or n
   its need counted as everything it would hold at once, and only once it has covered no key
   (Resolved #370): a page that covered one ends short there.
 - **A node answering no scans carves nothing for them and refuses their pages before drawing.**
+- **A node answering scans keeps at least `Conf::scan_floor`**, the largest row it admits and its slack
+  ([F135](scan-budget-floor.md)), and **its budget never lets a draw overtake one waiting its turn**.
 - **The reservations a node starts with leave the rows something of `node_memory`**, or the start
   is refused by name.
 - **Each budget throttles its own warnings.**
@@ -193,7 +203,7 @@ mebibytes a shard was not revisited (X16's limitations).
 | Test | Proves |
 | --- | --- |
 | `a_partition_no_scan_budget_holds_is_refused_by_name`, `a_wave_reads_no_further_ahead_than_its_budget_holds`, `a_page_over_dead_partitions_moves_its_cursor_within_its_draw` (`shoal/tests/scan_edges.rs`) | A partition past half the budget is refused by name at once, a wave reads no further ahead than the budget holds, and a page over dead partitions ends at its bound past them ([Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md), [#371](../appendix/resolved/scan-page-over-dead-partitions.md)) |
-| `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` (`shoal/tests/scan_admission.rs`) | With the budget held by one page in flight, the next is shed by name after its wait, a page past the whole budget is refused `ResponseTooLarge` at once, nothing is drawn past the budget, and every draw comes back once the pages are answered. W7's M23 row, proved now |
+| `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` (`shoal/tests/scan_admission.rs`) | With the budget held by one page in flight, ~~the next is shed by name after its wait~~ the next waits its turn and is served once the room comes back, a page behind it is shed by name after its wait ([F135](scan-budget-floor.md)), a page past the whole budget is refused `ResponseTooLarge` at once, nothing is drawn past the budget, and every draw comes back once the pages are answered. W7's M23 row, proved now |
 | `a_pages_reads_draw_past_what_it_was_admitted_with` (`shoal-core/src/server/tables/walk.rs`) | A page's reads draw only what passes what it holds and drew, keep the permits, and are shed past the budget |
 | `a_scan_budget_comes_out_of_node_memory` (`shoal-core/src/server/conf.rs`) | Four mebibytes a shard once settled, a named one kept, none with scans off, carved out of the rows' budget, and a budget that takes the node refused by name in one sentence |
 | `a_budget_holds_what_is_drawn_and_no_more`, `a_draw_is_shed_by_its_own_budget` (`shoal-core/src/server/budget.rs`) | The shared budget's accounting, its peak, and sheds counted by the budget that shed them |

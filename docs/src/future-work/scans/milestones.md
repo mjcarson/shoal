@@ -35,7 +35,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | Before M22 | ✅ The contract agreed, 2026-10-29 | P20–P26 | — |
 | M22 | ✅ The harness and the facts: the bench's scan, the fixture's oracle, the baseline, delivered 2026-10-30 (F122) | — | The bench's scan kind and `scan` event |
 | M23 | ✅ The walk rebuilt for load, the drivers moved onto it, judged by the budget and, since W42, by a scan's own rate and cost, delivered 2026-11-04 (F123 to F130) | Q33, Q34, Q37's default, Q62 | The scan class, the budget, device pacing, an admission class; one operation a record read, merges written in key order |
-| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); a walked record handed out uncopied; a scan budget's floor (X19's decisions) |
+| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | Q38, Q39 | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | A listing's fields kept apart from inline bytes (X19's decision) |
 | M27 | Ordered scans by declared order | Q40 | — |
@@ -233,7 +233,11 @@ No partition may fail or go missing from a scan, so M24 splits, and refuses no p
   heap buffers its page carries across threads, a whole record is handed out where its read put it, and a page
   draws copy room only for what a fold over fragments makes.
 - **A scan budget's floor of the largest row a node admits**, so any row fits alone and waits its turn,
-  never refused for size.
+  never refused for size. **Done** (2026-11-08, [F135](../../features/scan-budget-floor.md)): a node's scan
+  budget is never less than its request body bound and a row's slack, about 64 MiB at the defaults, and the
+  scan budget serves its waiting draws in turn. A resident or overlaid row, which a page still holds about
+  twice, is refused past half the budget
+  ([item 377](../../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)).
 
 **Delivers.**
 - **A sorted partition too large for a page split across pages**, the cursor's reserved sort-key position

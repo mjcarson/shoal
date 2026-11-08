@@ -118,7 +118,7 @@ spreads it fairly; and the cell beside it is as it was, its read p99 a little lo
 
 **A device serves its scans' waiting takes and reads in the order they came** (`server/scans.rs`):
 
-- **Its takes wait in a queue** (`TablePace::takes`, a `Turns`): a page's take enters it, and only the
+- **Its takes wait in a queue** (`TablePace::takes`, a `Turns`, shared from `server/turns.rs` since [F135](../../features/scan-budget-floor.md), whose scan budget serves its draws the same way): a page's take enters it, and only the
   head asks the buckets. The head keeps its turn through its own waits, for its share, its ceiling, its
   trickle while a foreground read is in flight, and a chunk sized again, until all of its bytes are
   taken; the rest look again every `PACE_POLL`. A wait is then bounded by the takes ahead of it, each

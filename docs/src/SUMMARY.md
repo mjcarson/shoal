@@ -199,6 +199,7 @@
   - [F132. Whole partitions in answers](features/whole-partitions-in-answers.md)
   - [F133. Large sorted partitions as bounded records](features/bounded-records.md)
   - [F134. A walked record handed out from its read buffer](features/walked-records-uncopied.md)
+  - [F135. A scan budget of at least the largest row](features/scan-budget-floor.md)
 
 # Direction
 

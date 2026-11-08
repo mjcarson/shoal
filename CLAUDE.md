@@ -1418,6 +1418,13 @@ cargo test --release -p shoal --test bounded_records -- --ignored --nocapture th
 # bound again. The scan_edges binary holds a process-wide fault, so its rows run one at a time
 cargo test -p shoal-core --lib -- walk::reads::tests a_record_off_a_boundary what_a_query_carries
 cargo test -p shoal --test scan_edges -- --test-threads 1
+# a scan budget of at least the largest row a node admits (F135): the floor its request body bound and a row's slack of
+# 64 KiB (`Conf::scan_floor`), a default or a named budget under it raised, and the scan budget's waiting draws served in
+# turn, its head waiting past 250 ms up to `TURN_WAIT` (10 s) or until its page is given up (`Budget::in_turn`, item
+# 355's `Turns` shared from `server/turns.rs`). The rows of scan_edges and scan_admission that name a small budget name a
+# small frame too, so the floor stays under it
+cargo test -p shoal-core --lib -- budget:: turns:: a_scan_budget_is_at_least_the_largest_row a_scan_floor_past_node_memory
+cargo test -p shoal --test scan_admission a_scans_buffers_are_drawn_from_its_budget
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -2459,7 +2466,13 @@ go through `shoal`.**
   355 **a device serves its scans' waiting takes, and their reads waiting for a place, in the order they came**, the head
   alone asking and keeping its turn through its own waits, its place left on every way out (a bucket grants a take only
   whole, so a page asking a burst starved behind pages taking less), and **a page its waiter gave up takes and reads
-  nothing more** (`PageWatch`): its waits end, its merge ends at its next step, and it is counted as given up
+  nothing more** (`PageWatch`): its waits end, its merge ends at its next step, and it is counted as given up.
+  Since [F135](docs/src/features/scan-budget-floor.md) **a node's scan budget is never less than the largest row it
+  admits** (`Conf::scan_floor`: its request body bound and 64 KiB), and **the scan budget serves its waiting draws in
+  turn** (`Budget::in_turn`): a draw that does not wait is refused while one waits, and only the head waits past its
+  own bound. **Never let a draw behind the head wait past its own bound**, or the head waits on room a draw queued
+  behind it holds; **never await a draw on a shard's loop**, and **never make the object store's budget `in_turn`**
+  until its draws are shown to need it
 - Uses `glommio` LocalExecutor for thread-per-core async I/O
 - `kanal` channels for lock-free inter-shard communication
 - Consistent hash ring for partition routing
@@ -2574,7 +2587,7 @@ resources:
   object_cpus: [1]             # F85: one object executor a cpu, needed by any device
   object_memory: 256MiB        # F85: the object budget, carved out of memory before the rows'
   object_cache: 2GiB           # F102: the units reads verified, answered again without a device; F107: an eighth of memory unless set, 0 for none
-  scan_memory: 64MiB           # F118: a scan page's buffers, drawn before allocated; 8 MiB a shard unless set (F125), none with scans off
+  scan_memory: 64MiB           # F118: a scan page's buffers, drawn before allocated; 8 MiB a shard unless set (F125), none with scans off; never under the largest row admitted and 64 KiB (F135)
 storage:
   default:
     filesystem:

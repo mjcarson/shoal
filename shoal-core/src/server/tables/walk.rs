@@ -425,6 +425,9 @@ pub struct PageDraws {
     held: u64,
     /// The permits drawn past admission's, handed back with the page
     permits: Vec<Permit>,
+    /// Where the page's waiter says it gave the page up, so a draw waiting its turn for room stops
+    /// waiting then (F135); none for a page no waiter watches
+    watch: Option<Arc<PageWatch>>,
 }
 
 impl PageDraws {
@@ -442,7 +445,40 @@ impl PageDraws {
             drawn,
             held,
             permits: Vec::new(),
+            watch: None,
         }
+    }
+
+    /// The same draws, each of which waiting its turn for room stops waiting once the page's waiter
+    /// gives the page up ([F135](../../../../docs/src/features/scan-budget-floor.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `watch` - Where the page's waiter says it gave the page up, if anything waits on it
+    #[must_use]
+    pub fn watched(self, watch: Option<Arc<PageWatch>>) -> Self {
+        PageDraws { watch, ..self }
+    }
+
+    /// Draw `bytes` from the budget, waiting its turn for room until the page is given up (F135)
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes past what the page drew already
+    ///
+    /// # Errors
+    ///
+    /// What the budget shed, once its wait ran out or the page was given up.
+    async fn draw(&mut self, bytes: u64) -> Result<(), crate::server::budget::Shed> {
+        // a page its waiter gave up waits for no room
+        let watch = self.watch.clone();
+        let permit = self
+            .budget
+            .draw_until(bytes, DRAW_WAIT, || watch.as_ref().is_some_and(|watch| watch.is_abandoned()))
+            .await?;
+        self.drawn += permit.bytes();
+        self.permits.push(permit);
+        Ok(())
     }
 
     /// Draw what the page needs to hold `more` bytes besides what it holds, waiting a while for it
@@ -465,9 +501,7 @@ impl PageDraws {
             return Err(crate::server::budget::Shed { needed: wanted, limit });
         }
         if wanted > self.drawn {
-            let permit = self.budget.draw(wanted - self.drawn, DRAW_WAIT).await?;
-            self.drawn += permit.bytes();
-            self.permits.push(permit);
+            self.draw(wanted - self.drawn).await?;
         }
         self.held = wanted;
         Ok(())
@@ -497,9 +531,7 @@ impl PageDraws {
         }
         // the reads and their copies drawn together, the copies left for the merge's covers to find
         if room > self.drawn {
-            let permit = self.budget.draw(room - self.drawn, DRAW_WAIT).await?;
-            self.drawn += permit.bytes();
-            self.permits.push(permit);
+            self.draw(room - self.drawn).await?;
         }
         self.held = wanted;
         Ok(())

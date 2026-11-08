@@ -60,6 +60,11 @@ pub struct EdgeDb {
 /// reached with megabytes rather than the hundreds a default node would need
 const SCAN_MEMORY: usize = 2 << 20;
 
+/// The largest frame every test here but the default budget's runs its node with: a bundle of 500
+/// rows of a kibibyte fits it, and the scan budget's floor of the largest row it admits stays under
+/// [`SCAN_MEMORY`] and every budget below it a test names (F135)
+const FRAME_BYTES: u32 = 1 << 20;
+
 /// A row of a group
 ///
 /// # Arguments
@@ -114,6 +119,10 @@ fn turn() -> std::sync::MutexGuard<'static, ()> {
 /// written before a start is read from its archive after it, and a scan budget of
 /// [`SCAN_MEMORY`]
 ///
+/// A node keeps a scan budget of at least the largest row it admits, its request body bound and a
+/// row's slack ([F135](../../docs/src/features/scan-budget-floor.md)), so these take bundles of
+/// [`FRAME_BYTES`] at most, which keeps that floor under every budget they name.
+///
 /// # Arguments
 ///
 /// * `temp_dir` - The node's storage
@@ -121,6 +130,7 @@ fn conf(temp_dir: &tempfile::TempDir) -> Conf {
     let mut conf = utils::build_config(temp_dir);
     conf.resources.memory = 1;
     conf.resources.scan_memory = Some(SCAN_MEMORY);
+    conf.networking.max_frame_bytes = FRAME_BYTES;
     conf
 }
 
@@ -370,10 +380,12 @@ async fn a_wave_reads_no_further_ahead_than_its_budget_holds() -> Result<(), Tes
     Ok(())
 }
 
-/// A scan's page that finds no room for its partition's whole need is shed before it reads anything,
-/// never holding its read while it waits for room for what its fold makes, so two pages of
-/// partitions the budget holds one at a time never each hold a read and wait for the other
-/// ([item 374](../../docs/src/appendix/resolved/scan-draws-held-and-waited.md))
+/// A scan's page that finds no room for its partition's whole need waits for it before it reads
+/// anything, never holding its read while it waits for room for what its fold makes, so two pages
+/// of partitions the budget holds one at a time never each hold a read and wait for the other
+/// ([item 374](../../docs/src/appendix/resolved/scan-draws-held-and-waited.md)); since
+/// [F135](../../docs/src/features/scan-budget-floor.md) it waits its turn and is served once the
+/// room is given back, where it was shed
 ///
 /// A page drew its wave's read first and its merge's copy after. With the first page's read held in
 /// flight, the second drew and read its own partition too, and the two then each waited for room for
@@ -418,8 +430,9 @@ async fn a_page_holds_no_read_while_it_waits_for_its_copy() -> Result<(), TestEr
         assert!(Instant::now() < deadline, "the first page's read never reached its hold");
         std::thread::sleep(Duration::from_millis(1));
     }
-    // the second page, asked while the first holds its read: it is shed waiting for room, and never
-    // reaches a read of its own
+    // the second page, asked while the first holds its read: it waits its turn for room, past a
+    // draw's quarter second, and never reaches a read of its own while it waits; it was shed after
+    // that quarter second until its waiters were served in turn (F135)
     let b = ask(second_tablet);
     let watched = Instant::now() + Duration::from_millis(600);
     let mut most_held = faults::page_reads_waiting();
@@ -433,13 +446,16 @@ async fn a_page_holds_no_read_while_it_waits_for_its_copy() -> Result<(), TestEr
     }
     faults::hold_page_reads(table.0, false);
     assert_eq!(most_held, 1, "the second page read its partition while the first held its own");
-    let b_answer = b_answer.expect("the second page was answered while the first held its read");
-    assert_eq!(b_answer.map(|page| page.partitions.len()).map_err(|refusal| refusal.code), Err(ErrorCode::Shedding));
-    // the first is handed out once let go, and the second after it
+    assert!(
+        b_answer.is_none(),
+        "the second page was answered while it waited its turn: {:?}",
+        b_answer.map(|answer| answer.map(|page| page.partitions.len()).map_err(|refusal| refusal.code))
+    );
+    // the first is handed out once let go, and the second has its room once the first is dropped
     let a = a.recv_timeout(Duration::from_secs(30)).expect("the first page was answered");
     assert_eq!(a.map(|page| page.partitions.len()).map_err(|refusal| refusal.code), Ok(1));
-    let scanned = scan_tablet(&pool, second_tablet, Duration::from_secs(5)).expect("the second partition was refused");
-    assert_eq!(scanned.partitions, 1);
+    let b = b.recv_timeout(Duration::from_secs(30)).expect("the second page was answered");
+    assert_eq!(b.map(|page| page.partitions.len()).map_err(|refusal| refusal.code), Ok(1));
     let budget = pool.scan_budget();
     assert!(budget.peak() <= budget.limit());
     drop(client);
@@ -637,6 +653,145 @@ async fn an_archived_partition_past_half_the_budget_is_handed_out_from_its_reads
     assert!(drawn >= page.bytes, "the page drew {drawn} for {} bytes", page.bytes);
     assert!(drawn <= page.bytes + (64 << 10), "the page drew {drawn} for {} bytes", page.bytes);
     drop(page);
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A row past what a node of one shard's default scan budget held is handed out, its node keeping a
+/// scan budget of at least the largest row it admits
+/// ([F135](../../docs/src/features/scan-budget-floor.md))
+///
+/// A node's scan budget was eight mebibytes a shard unless named, so a node of one shard refused
+/// any row past eight mebibytes by name, a 16 MiB inline object among them, though it admitted rows
+/// to its request body bound of 64 MiB. A row cannot be split across pages, so a scan of its table
+/// ended there ([X19](../../docs/src/future-work/scans/the-edges.md#what-it-says-for-the-design)).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_past_a_one_shard_nodes_default_budget_is_handed_out() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // a node of one shard at the default frame, its scan budget left to its start to settle
+    let mut conf = conf(&temp_dir);
+    conf.resources.cores = Some(1);
+    conf.resources.scan_memory = None;
+    conf.networking.max_frame_bytes = shoal::shared::protocol::DEFAULT_MAX_FRAME_BYTES;
+    // one row of twelve mebibytes, alone in its partition and its tablet
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let row = Wide {
+        group: groups[0],
+        seq: format!("{:06}", 0),
+        body: "x".repeat(12 << 20),
+    };
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    insert_all(&client, std::slice::from_ref(&row)).await?;
+    // a start compacts every intent log, so after one it is read from its archive
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[tablet]);
+    // the row is handed out whole, never refused for its size
+    let page = scan_page(&pool, tablet, None).map_err(|refusal| {
+        TestError::from(std::io::Error::other(format!(
+            "a row the node admits was refused by its scan: {refusal:?}"
+        )))
+    })?;
+    assert_eq!(page.partitions.len(), 1, "the page did not hand out the row's partition");
+    assert_eq!(page.partitions[0].rows, 1);
+    drop(page);
+    // since the budget holds the largest row the node admits, a bundle of the default frame
+    let budget = pool.scan_budget().clone();
+    let largest = u64::from(shoal::shared::protocol::DEFAULT_MAX_FRAME_BYTES);
+    assert!(budget.limit() >= largest, "a scan budget of {} under the {largest} a row may hold", budget.limit());
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A scan's page whose partition fits its node's scan budget alone, but not beside a page already
+/// reading, waits its turn for the room and is handed its partition once the room is given back,
+/// and a page asked after it never takes that room first
+/// ([F135](../../docs/src/features/scan-budget-floor.md))
+///
+/// A draw that found no room polled for a quarter second and was shed, with nothing to order the
+/// draws waiting, so a page of a large partition could lose its room to smaller pages on every ask
+/// until its walk gave it up ([item 374](../../docs/src/appendix/resolved/scan-draws-held-and-waited.md)'s
+/// Still open).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_partitions_page_waits_its_turn() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // under a budget of 4 MiB: a partition of about 1.42 MiB whose page reads first, one of about
+    // 3 MiB that fits alone but not beside it, and a small one whose page of a mebibyte would fit
+    // beside the first page and the second's admission, each in a tablet of its own
+    let mut conf = conf(&temp_dir);
+    conf.resources.scan_memory = Some(4 << 20);
+    let (first_tablet, first) = groups_in_one_tablet(0, 1);
+    let (large_tablet, large) = (1..)
+        .map(|from| groups_in_one_tablet(from, 1))
+        .find(|(tablet, _)| *tablet != first_tablet)
+        .expect("another tablet");
+    let (small_tablet, small) = (2..)
+        .map(|from| groups_in_one_tablet(from, 1))
+        .find(|(tablet, _)| *tablet != first_tablet && *tablet != large_tablet)
+        .expect("a third tablet");
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = (0..1_400)
+        .map(|seq| wide(first[0], seq))
+        .chain((0..3_000).map(|seq| wide(large[0], seq)))
+        .chain((0..100).map(|seq| wide(small[0], seq)))
+        .collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[first_tablet, large_tablet, small_tablet]);
+    // the first page's read held in flight once its wave has drawn
+    let table = TableId::of("Wide");
+    faults::hold_page_reads(table.0, true);
+    let ask = |tablet: u16| pool.ask_walk(WalkAsk::tablet(table, tablet).as_scan()).expect("the node took the page");
+    let first_page = ask(first_tablet);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while faults::page_reads_waiting() < 1 {
+        assert!(Instant::now() < deadline, "the first page's read never reached its hold");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // the large page, asked while the first holds its room: it waits past a draw's quarter second
+    let large_page = ask(large_tablet);
+    std::thread::sleep(Duration::from_millis(100));
+    // and a small page asked behind it never takes the room it waits for
+    let small_page = ask(small_tablet);
+    let watched = Instant::now() + Duration::from_millis(600);
+    let (mut large_answer, mut small_answer) = (None, None);
+    while Instant::now() < watched && large_answer.is_none() {
+        large_answer = large_page.try_recv().ok().flatten();
+        if small_answer.is_none() {
+            small_answer = small_page.try_recv().ok().flatten();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let held = faults::page_reads_waiting();
+    faults::hold_page_reads(table.0, false);
+    assert!(
+        large_answer.is_none(),
+        "the large page was answered while it waited its turn: {:?}",
+        large_answer.map(|answer| answer.map(|page| page.partitions.len()))
+    );
+    assert_eq!(held, 1, "a page read beside the first while the large page waited for its room");
+    match small_answer {
+        Some(Err(refusal)) => assert_eq!(refusal.code, ErrorCode::Shedding, "{refusal:?}"),
+        Some(Ok(page)) => panic!("the small page took room ahead of the large page: {} partitions", page.partitions.len()),
+        None => panic!("the small page was not refused while the large page waited its turn"),
+    }
+    // the first is handed out once let go, and once its page is dropped the large page has its room
+    let first_answer = first_page.recv_timeout(Duration::from_secs(30)).expect("the first page was answered");
+    assert_eq!(first_answer.map(|page| page.partitions.len()).map_err(|refusal| refusal.code), Ok(1));
+    let large_answer = large_page.recv_timeout(Duration::from_secs(30)).expect("the large page was answered");
+    assert_eq!(large_answer.map(|page| page.partitions.len()).map_err(|refusal| refusal.code), Ok(1));
     let budget = pool.scan_budget();
     assert!(budget.peak() <= budget.limit());
     assert_eq!(budget.used(), 0);

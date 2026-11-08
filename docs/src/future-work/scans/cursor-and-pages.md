@@ -323,7 +323,10 @@ ends its scan by name; whether M24 splits it instead is X19's to decide.~~ **Sin
 or go missing from a scan. A large sorted partition is written as records of bounded size, a page reads and
 hands it out a record at a time and ends at its bounds, and its cursor's position says how far in it got. A
 row that cannot be split is handed out from its read buffer, never copied, under a scan budget of at least
-the largest row the node admits, so it fits alone and waits its turn for room.
+the largest row the node admits, so it fits alone and waits its turn for room. Both are built:
+[F134](../../features/walked-records-uncopied.md) hands a record out uncopied, and
+[F135](../../features/scan-budget-floor.md) keeps the budget at least the node's request body bound and a row's
+slack, its waiting draws served in turn.
 
 ### The cursor and the resume token
 

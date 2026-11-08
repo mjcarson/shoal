@@ -126,7 +126,10 @@ they should ([W5](tablet-reader.md#5-fold-filter-project-and-encode-in-the-scan-
 object budget and the rows': a page being read, a run of archive read in one I/O, an answer's chunks
 waiting to be written. A draw is taken before the bytes are allocated and its permit travels with
 them to the connection's writer, so a slow client holds budget, not unbounded memory. A draw that
-waits 250 ms is shed by name, `Shedding`, and the client backs off. Nothing a scan reads is inserted
+waits 250 ms is shed by name, `Shedding`, and the client backs off. Since
+[F135](../../features/scan-budget-floor.md) the budget is never less than the largest row the node admits, and
+its waiting draws are served in turn: the first to wait keeps waiting for its room, up to 10 s or until its page
+is given up, and only the draws behind it are shed at their 250 ms. Nothing a scan reads is inserted
 into a table, so its budget is the whole of what it costs a node's memory, and a node past
 `node_memory` because of a scan is a defect, not an eviction.
 
@@ -245,7 +248,7 @@ is a device, which the ceiling bounds.
 | Setting | Means | Default |
 | --- | --- | --- |
 | `scans.enabled` | Whether this node answers clients' scans at all; its drivers' walks go on either way | On; ✅ built by [F116](../../features/scan-admission.md) |
-| ~~`scans.memory`~~ `resources.scan_memory` | The scan budget, carved out of `node_memory` beside `object_memory`; in `resources` since [F118](../../features/scan-budget.md), where the rows' budget is carved | ~~Set by X16~~ ~~Four mebibytes a shard until [X16](spikes.md#x16-the-walk-beside-the-foreground) sets it~~ Eight mebibytes a shard since [F125](../../features/page-reads-in-runs.md), whose pages hold their reads beside the partitions folded from them; ✅ built by F118 |
+| ~~`scans.memory`~~ `resources.scan_memory` | The scan budget, carved out of `node_memory` beside `object_memory`; in `resources` since [F118](../../features/scan-budget.md), where the rows' budget is carved | ~~Set by X16~~ ~~Four mebibytes a shard until [X16](spikes.md#x16-the-walk-beside-the-foreground) sets it~~ Eight mebibytes a shard since [F125](../../features/page-reads-in-runs.md), whose pages hold their reads beside the partitions folded from them, and never under the largest row the node admits and its slack since [F135](../../features/scan-budget-floor.md); ✅ built by F118 |
 | `scans.pages_in_flight` | Client scan pages a shard reads at once | 2; ✅ built by [F116](../../features/scan-admission.md) |
 | `scans.ceiling` | Bytes a second a device gives every shard's scans together | ~~Near 100 MiB/s a node, set by [X18](spikes.md#x18-table-reads-paced-by-idle-time)~~ 100 MiB a second a device ~~until X18 sets it~~ ~~until M23's plan sets it from [X18's record](table-reads-paced.md), which found about 32 MiB the pace that held the cell's insert p99 on the lab's SSDs~~, kept as the bound under `scans.device_time` by M23's plan; ✅ built by [F119](../../features/scan-pacing.md) |
 | `scans.trickle` | Bytes a second a scan reads even while ~~its shard is never idle~~ any shard has a foreground read in flight on its device | ~~Set by X18~~ 2 MiB a second ~~until X18 sets it~~, which X18 found never engaged beside a warm foreground; ✅ built by F119 |

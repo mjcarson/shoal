@@ -20,6 +20,13 @@
 //!
 //! **Each budget says its own sheds**: a budget's warnings are throttled by the budget, so one
 //! budget shedding never silences another's.
+//!
+//! **A budget in turn serves its waiting draws in the order they came** (the scan budget, since
+//! [F135](../../../docs/src/features/scan-budget-floor.md)): a draw that does not wait is refused
+//! while any draw waits, the head alone draws, and only the head waits past its own bound, up to
+//! [`TURN_WAIT`] or until its caller gives it up. A waiter behind the head is shed at its own bound,
+//! so one that holds permits gives them back and the head is never waiting on a draw queued behind
+//! it. A budget made by [`Budget::new`] has no turns and draws as it always did.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,9 +35,19 @@ use std::time::{Duration, Instant};
 use tracing::{event, Level};
 
 use super::objects::inflight::{Throttle, WARN_EVERY};
+use super::turns::Turns;
 
 /// How long a draw that does not fit waits for room before it is shed
 pub const DRAW_WAIT: Duration = Duration::from_millis(250);
+
+/// The longest a draw at the head of a budget in turn waits for room, counted from when it began
+/// to wait ([F135](../../../docs/src/features/scan-budget-floor.md))
+///
+/// Under the eleven seconds a scan page's waiter goes without progress before it gives the page up,
+/// so a page whose caller gives none up is shed by name before it would be. Room frees within it:
+/// every page in flight ends in bounded time, a paced one short once it waited a second for its
+/// device, and a waiter behind the head is shed at its own bound.
+pub const TURN_WAIT: Duration = Duration::from_secs(10);
 
 /// A draw that found no room: what it needed, and what the budget holds at most
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +79,12 @@ pub struct Budget {
     peak: AtomicU64,
     /// The draws shed since it was made
     shed: AtomicU64,
+    /// The draws that found no room at once and were served after waiting their turn
+    waited: AtomicU64,
     /// Its warnings that a draw was shed, one logged every [`WARN_EVERY`] with the count of the rest
     warned: Throttle,
+    /// Its waiting draws in the order they came, for a budget that serves them in turn (F135)
+    turns: Option<Turns>,
 }
 
 /// Bytes drawn from a budget, given back when dropped
@@ -91,7 +112,7 @@ impl Drop for Permit {
 }
 
 impl Budget {
-    /// A budget of so many bytes
+    /// A budget of so many bytes, whose draws find room in no order
     ///
     /// # Arguments
     ///
@@ -99,23 +120,67 @@ impl Budget {
     /// * `limit` - The bytes it may hold
     #[must_use]
     pub fn new(name: &'static str, limit: u64) -> Arc<Self> {
-        Arc::new(Budget {
+        Arc::new(Self::build(name, limit, None))
+    }
+
+    /// A budget of so many bytes that serves its waiting draws in the order they came
+    /// ([F135](../../../docs/src/features/scan-budget-floor.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - What it is, as its warnings name it
+    /// * `limit` - The bytes it may hold
+    #[must_use]
+    pub fn in_turn(name: &'static str, limit: u64) -> Arc<Self> {
+        Arc::new(Self::build(name, limit, Some(Turns::default())))
+    }
+
+    /// A budget of so many bytes, with turns or without
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - What it is, as its warnings name it
+    /// * `limit` - The bytes it may hold
+    /// * `turns` - Its queue of waiting draws, if it serves them in turn
+    fn build(name: &'static str, limit: u64, turns: Option<Turns>) -> Self {
+        Budget {
             name,
             limit,
             used: AtomicU64::new(0),
             peak: AtomicU64::new(0),
             shed: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
             warned: Throttle::new(),
-        })
+            turns,
+        }
     }
 
-    /// Draw bytes if they fit now
+    /// Whether a draw is waiting its turn, which a draw that does not wait never overtakes
+    fn someone_waits(&self) -> bool {
+        // one atomic load, and nothing at all for a budget without turns
+        self.turns.as_ref().is_some_and(|turns| !turns.is_empty())
+    }
+
+    /// Draw bytes if they fit now, and on a budget in turn only while no draw waits for room
     ///
     /// # Arguments
     ///
     /// * `bytes` - The bytes
     #[must_use]
     pub fn try_draw(self: &Arc<Self>, bytes: u64) -> Option<Permit> {
+        // a draw waiting its turn is never overtaken by one that does not wait (F135)
+        if self.someone_waits() {
+            return None;
+        }
+        self.take(bytes)
+    }
+
+    /// Take bytes if they fit now, whoever waits
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes
+    fn take(self: &Arc<Self>, bytes: u64) -> Option<Permit> {
         let mut used = self.used.load(Ordering::Acquire);
         loop {
             let after = used.checked_add(bytes)?;
@@ -144,19 +209,79 @@ impl Budget {
     /// # Arguments
     ///
     /// * `bytes` - The bytes
-    /// * `wait` - How long to wait for room
+    /// * `wait` - How long to wait for room, past which a budget in turn waits only at its head
     ///
     /// # Errors
     ///
     /// [`Shed`] once the wait runs out, or at once for a draw past the whole budget.
     pub async fn draw(self: &Arc<Self>, bytes: u64, wait: Duration) -> Result<Permit, Shed> {
-        let deadline = Instant::now() + wait;
-        loop {
-            if let Some(permit) = self.try_draw(bytes) {
+        self.draw_until(bytes, wait, || false).await
+    }
+
+    /// Draw bytes, waiting for room until a bound or until the caller gives the draw up, then shed
+    /// by name
+    ///
+    /// A budget without turns waits up to `wait`, as every draw did. A budget in turn queues a draw
+    /// that finds no room at once, or finds a draw waiting before it: the head alone draws, and
+    /// waits until it fits, `given_up` says its caller no longer wants it, or [`TURN_WAIT`] has
+    /// passed since it began to wait; a draw behind the head is shed once `wait` has passed
+    /// ([F135](../../../docs/src/features/scan-budget-floor.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes
+    /// * `wait` - How long a draw waits for room anywhere but at the head of a budget in turn
+    /// * `given_up` - Whether the draw's caller has given it up, asked between its tries
+    ///
+    /// # Errors
+    ///
+    /// [`Shed`] once its wait runs out or its caller gives it up, or at once for a draw past the
+    /// whole budget.
+    pub async fn draw_until<G: Fn() -> bool>(
+        self: &Arc<Self>,
+        bytes: u64,
+        wait: Duration,
+        given_up: G,
+    ) -> Result<Permit, Shed> {
+        // a draw no wait can ever satisfy is shed at once
+        if bytes > self.limit {
+            return Err(self.note_shed(bytes));
+        }
+        let Some(turns) = &self.turns else {
+            // a budget without turns: room found in no order, up to the draw's wait
+            let deadline = Instant::now() + wait;
+            loop {
+                if let Some(permit) = self.take(bytes) {
+                    return Ok(permit);
+                }
+                if Instant::now() >= deadline || given_up() {
+                    return Err(self.note_shed(bytes));
+                }
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        // nobody waiting and room free: drawn at once, as a budget without turns draws
+        if turns.is_empty() {
+            if let Some(permit) = self.take(bytes) {
                 return Ok(permit);
             }
-            // a draw no wait can ever satisfy is shed at once
-            if bytes > self.limit || Instant::now() >= deadline {
+        }
+        // otherwise it waits its turn, its place left on every way out
+        let started = Instant::now();
+        let turn = turns.enter();
+        loop {
+            let mine = turn.is_mine();
+            // the head alone draws, so no draw behind it takes the room it waits for
+            if mine {
+                if let Some(permit) = self.take(bytes) {
+                    self.waited.fetch_add(1, Ordering::Relaxed);
+                    return Ok(permit);
+                }
+            }
+            // the head waits up to its own bound, and a draw behind it up to the draw's
+            let bound = if mine { TURN_WAIT.max(wait) } else { wait };
+            if started.elapsed() >= bound || given_up() {
+                drop(turn);
                 return Err(self.note_shed(bytes));
             }
             glommio::timer::sleep(Duration::from_millis(1)).await;
@@ -217,13 +342,27 @@ impl Budget {
     pub fn shed(&self) -> u64 {
         self.shed.load(Ordering::Relaxed)
     }
+
+    /// The draws that found no room at once and were served after waiting their turn (F135)
+    #[must_use]
+    pub fn waited(&self) -> u64 {
+        self.waited.load(Ordering::Relaxed)
+    }
+
+    /// How many draws are waiting their turn now, none on a budget without turns (F135)
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.turns.as_ref().map_or(0, Turns::waiting)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Budget, DRAW_WAIT};
+    use super::{Budget, DRAW_WAIT, TURN_WAIT};
     use glommio::LocalExecutorBuilder;
-    use std::time::Instant;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     /// A draw fits or it does not, a permit gives its bytes back on drop, and the peak is kept
     #[test]
@@ -260,6 +399,85 @@ mod tests {
                 drop(held);
                 assert!(budget.draw(1, DRAW_WAIT).await.is_ok());
                 assert_eq!((budget.shed(), other.shed()), (2, 0));
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// A budget in turn serves its waiting draws in the order they came: its head waits past a
+    /// draw's bound for the room it needs and is served once the room is given back, a draw that
+    /// does not wait is refused while it waits, a draw behind it is shed at its own bound, and a head
+    /// its caller gives up is shed at once ([F135](../../../docs/src/features/scan-budget-floor.md))
+    #[test]
+    fn a_budgets_waiters_are_served_in_turn() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                let budget = Budget::in_turn("a test's budget", 10 << 20);
+                // six of ten mebibytes held, so a draw of six waits
+                let held = budget.try_draw(6 << 20).expect("fits");
+                let head = {
+                    let budget = budget.clone();
+                    glommio::spawn_local(async move { budget.draw(6 << 20, DRAW_WAIT).await })
+                };
+                // past a draw's bound the head still waits, at the head of the queue
+                glommio::timer::sleep(DRAW_WAIT + Duration::from_millis(100)).await;
+                assert_eq!(budget.waiting(), 1, "the head was shed at a draw's bound");
+                // four mebibytes are free, and a draw that does not wait is refused them
+                assert!(budget.try_draw(1 << 20).is_none(), "a draw that does not wait overtook the head");
+                // a draw behind the head waits its own bound and is shed, never served first
+                let started = Instant::now();
+                let behind = budget.draw(1 << 20, DRAW_WAIT).await.expect_err("a draw behind the head was served first");
+                assert!(!behind.never_fits());
+                assert!(started.elapsed() >= DRAW_WAIT && started.elapsed() < TURN_WAIT, "{:?}", started.elapsed());
+                // the room given back, the head is served
+                drop(held);
+                let served = head.await.expect("the head was served once its room was given back");
+                assert_eq!(served.bytes(), 6 << 20);
+                assert_eq!((budget.waited(), budget.shed(), budget.waiting()), (1, 1, 0));
+                // and a head whose caller gives it up is shed then, not at its bound
+                let given_up = Rc::new(Cell::new(false));
+                let abandoned = {
+                    let (budget, given_up) = (budget.clone(), given_up.clone());
+                    glommio::spawn_local(async move { budget.draw_until(6 << 20, DRAW_WAIT, || given_up.get()).await })
+                };
+                glommio::timer::sleep(Duration::from_millis(50)).await;
+                let started = Instant::now();
+                given_up.set(true);
+                assert!(abandoned.await.is_err(), "a given up head was served");
+                assert!(started.elapsed() < DRAW_WAIT, "a given up head waited {:?}", started.elapsed());
+                assert_eq!(budget.waiting(), 0, "a given up head kept its place");
+                // nobody waiting, a draw that fits is drawn at once
+                drop(served);
+                assert!(budget.try_draw(10 << 20).is_some());
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// A budget without turns finds room for its draws in no order, as every budget did before
+    /// F135: a draw that does not wait takes room while another waits, and the waiting draw is shed
+    /// at its bound
+    #[test]
+    fn a_budget_out_of_turn_is_unchanged() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                let budget = Budget::new("a test's budget", 10 << 20);
+                let held = budget.try_draw(6 << 20).expect("fits");
+                let waiting = {
+                    let budget = budget.clone();
+                    glommio::spawn_local(async move { budget.draw(6 << 20, DRAW_WAIT).await })
+                };
+                glommio::timer::sleep(Duration::from_millis(50)).await;
+                // the small draw takes the free room beside the waiting one
+                assert!(budget.try_draw(1 << 20).is_some(), "a budget without turns refused a draw that fits");
+                assert_eq!(budget.waiting(), 0);
+                // and the waiting draw is shed at its bound, as before
+                let shed = waiting.await.expect_err("the draw was served with its room held");
+                assert!(!shed.never_fits());
+                assert_eq!((budget.waited(), budget.shed()), (0, 1));
+                drop(held);
             })
             .expect("an executor")
             .join()

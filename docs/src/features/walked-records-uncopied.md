@@ -16,7 +16,7 @@ was found by [Resolved #370](../appendix/resolved/scan-partition-past-its-budget
 M24: a row that cannot be split is never refused for size. A page that holds each archived row once
 scans two 16 MiB rows at once on a node of four shards, where it scanned one. It is a box of its own on
 [the scans plan](../future-work/scans/whats-left-todo.md#the-work-beside-the-gates), beside the scan
-budget's floor of the largest row, which is the next box.
+budget's floor of the largest row, which is the next box, built as [F135](scan-budget-floor.md).
 
 **The copy was not only for alignment.** A `WalkPage` crosses threads. Its answer reaches whoever asked
 from the executor hosting its tablet, through a `kanal::Sender` inside `ServerMsg::Walk`, and
@@ -166,8 +166,10 @@ their entries.
   page and writing fragments over it between.
 - **The plan sizes buffers by one alignment a table**, the widest of its archives opened so far, since
   every archive of a table is in one directory on one device.
-- **The scan budget's default is unchanged**, eight mebibytes a shard, though a page now holds its bytes
-  once and the default holds about four pages of the default mebibyte.
+- ~~**The scan budget's default is unchanged**, eight mebibytes a shard, though a page now holds its bytes
+  once and the default holds about four pages of the default mebibyte.~~ The default is eight mebibytes a
+  shard as it was, and since [F135](scan-budget-floor.md) never less than the largest row the node admits and
+  a row's slack, about 64 MiB at the defaults.
 
 ## Invariants to uphold
 

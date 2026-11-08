@@ -128,7 +128,12 @@ says it does until M24 splits such a partition or does not.
   [X19](../../future-work/scans/the-edges.md#what-it-says-for-the-design) with the user (2026-11-07): it
   splits, from records of bounded size, and keeps a scan budget of at least the largest row, so no partition
   is refused for size once M24 lands. Until then a partition past half the budget ends its scan by name,
-  ~~archived or resident~~ and since F134 an archived one only past the whole budget.
+  ~~archived or resident~~ and since F134 an archived one only past the whole budget. The floor is built
+  (2026-11-08, [F135](../../features/scan-budget-floor.md)): a node's scan budget is never less than its
+  request body bound and a row's slack, so an archived row it admits always fits a page alone. A resident or
+  overlaid row past half the budget is still refused
+  ([item 377](../known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)),
+  and so is a sorted partition of many rows past the whole budget until M24 splits it.
 - ~~**An archived partition is held twice by its page**: [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
   required before M24 since X19.~~ Done (2026-11-07, [F134](../../features/walked-records-uncopied.md)):
   an archived partition is held once, where its read put it. A resident one is still held about twice, its

@@ -91,7 +91,9 @@ pub struct Resources {
     pub object_cache: Option<usize>,
     /// The memory a node's scans may hold, in bytes, every scan page's buffers drawn from it:
     /// eight mebibytes a shard unless set, settled at a node's start, and none on a node that
-    /// answers no scans ([F118](../../../docs/src/features/scan-budget.md))
+    /// answers no scans ([F118](../../../docs/src/features/scan-budget.md)); since
+    /// [F135](../../../docs/src/features/scan-budget-floor.md) never less than the largest row the
+    /// node admits and [`ROW_SLACK`], whatever it names, so any row fits a page alone
     ///
     /// Carved out of `node_memory` beside object work's, so a scan's pages never push the node
     /// past its budget and have every shard evict rows for bytes that are not theirs
@@ -102,6 +104,10 @@ pub struct Resources {
         deserialize_with = "utils::deserialize_optional_byte_size"
     )]
     pub scan_memory: Option<usize>,
+    /// The least scan budget the node's start settled, the largest row it admits and its slack,
+    /// or none before a start or with scans off (F135); kept so a refusal can say what set it
+    #[serde(skip)]
+    pub scan_floor: usize,
 }
 
 /// The memory object work holds when a node names none: 256 MiB
@@ -115,6 +121,15 @@ pub const OBJECT_IO_MEMORY: usize = 16 << 20;
 /// ([F125](../../../docs/src/features/page-reads-in-runs.md)), and what one partition past a page
 /// holds ([F118](../../../docs/src/features/scan-budget.md))
 pub const DEFAULT_SCAN_MEMORY_A_SHARD: usize = 8 << 20;
+
+/// The room a scan's page needs beside the bytes of the largest row its node admits, which the
+/// node's scan budget keeps above that row ([F135](../../../docs/src/features/scan-budget-floor.md))
+///
+/// A row lone in a page is read as its partition's record: the record's header and its partition's
+/// own fields; for an inline object its entry's fields too, a path of at most 1 KiB and attributes
+/// of at most 16 KiB; the read rounded out to its device's blocks at both ends, 4 KiB each on the
+/// lab's drives; and a run's gap of 4 KiB. Sixty-four kibibytes holds every one of them.
+pub const ROW_SLACK: usize = 64 << 10;
 
 /// The share of `node_memory` a node's cache of read units takes unless `object_cache` names one:
 /// an eighth, the user's choice with the rows measured under it ([F107](../../../docs/src/features/cache-default-share.md))
@@ -226,22 +241,58 @@ impl Resources {
         self.scan_memory.unwrap_or(0)
     }
 
-    /// Settle the scan budget a node keeps where `scan_memory` names none: eight mebibytes a shard,
-    /// and none on a node that answers no scans, whatever it names, since nothing would draw on it
-    /// ([F118](../../../docs/src/features/scan-budget.md))
+    /// Settle the scan budget a node keeps: eight mebibytes a shard where `scan_memory` names none
+    /// ([F118](../../../docs/src/features/scan-budget.md)), never less than `floor`, the largest
+    /// row the node admits and its slack, whatever it names
+    /// ([F135](../../../docs/src/features/scan-budget-floor.md)), and none on a node that answers
+    /// no scans, whatever it names, since nothing would draw on it
+    ///
+    /// A budget named below the floor is raised to it and said once, since a row the node admits
+    /// that no page could hold would end every scan of its table by name.
     ///
     /// # Arguments
     ///
     /// * `shards` - How many shards the node runs
     /// * `enabled` - Whether the node answers scans
-    pub fn settle_scan_memory(&mut self, shards: usize, enabled: bool) {
-        // a node that answers no scan holds nothing for them
+    /// * `floor` - The least budget the node keeps, [`Conf::scan_floor`], or zero for none
+    pub fn settle_scan_memory(&mut self, shards: usize, enabled: bool, floor: usize) {
+        // a node that answers no scan holds nothing for them, and keeps no floor
         if !enabled {
             self.scan_memory = Some(0);
+            self.scan_floor = 0;
             return;
         }
-        if self.scan_memory.is_none() {
-            self.scan_memory = Some(shards.max(1) * DEFAULT_SCAN_MEMORY_A_SHARD);
+        self.scan_floor = floor;
+        match self.scan_memory {
+            // unnamed: eight mebibytes a shard, or the floor where it is more
+            None => self.scan_memory = Some(shards.max(1).saturating_mul(DEFAULT_SCAN_MEMORY_A_SHARD).max(floor)),
+            // named under the floor: raised to it, and the operator told what set it
+            Some(named) if named < floor => {
+                tracing::event!(
+                    tracing::Level::WARN,
+                    named,
+                    floor,
+                    msg = "resources.scan_memory is raised to the largest row this node admits and its slack, \
+                           set by networking.max_frame_bytes and networking.max_request_body_bytes, so every row fits a scan's page"
+                );
+                self.scan_memory = Some(floor);
+            }
+            // named at or past it: kept
+            Some(_) => {}
+        }
+    }
+
+    /// What a refusal of the node's reservations says of its scan budget's floor where the floor
+    /// set the budget, and nothing otherwise (F135)
+    fn scan_floor_note(&self) -> String {
+        if self.scan_floor > 0 && self.scan_budget() == self.scan_floor {
+            format!(
+                ", at least the {} the largest row this node admits needs, set by networking.max_frame_bytes \
+                 and networking.max_request_body_bytes",
+                self.scan_floor
+            )
+        } else {
+            String::new()
         }
     }
 
@@ -304,12 +355,19 @@ impl Resources {
         };
         let objects = self.object_reserved();
         let scans = self.scan_budget();
-        let reserved = objects + scans;
+        let reserved = objects.saturating_add(scans);
         if reserved > 0 && reserved >= node {
+            // the scan budget's floor named where it set the budget (F135)
+            let floor = self.scan_floor_note();
+            let lower = if floor.is_empty() {
+                "object_memory, object_cache or scan_memory"
+            } else {
+                "object_memory, object_cache, scan_memory or the largest bundle this node assembles"
+            };
             return Err(format!(
                 "resources.object_memory, resources.object_cache and the object executors' rings take {objects} bytes \
-                 and resources.scan_memory {scans} of node_memory's {node}, which leaves the rows nothing; lower \
-                 object_memory, object_cache or scan_memory, or raise node_memory"
+                 and resources.scan_memory {scans}{floor} of node_memory's {node}, which leaves the rows nothing; lower \
+                 {lower}, or raise node_memory"
             ));
         }
         Ok(())
@@ -343,9 +401,11 @@ impl Resources {
         let (objects, scans) = (self.object_reserved(), self.scan_budget());
         let needs = floor.saturating_add(objects).saturating_add(scans);
         if needs >= node {
+            // the scan budget's floor named where it set the budget (F135)
+            let note = self.scan_floor_note();
             return Err(format!(
                 "this node holds {resident} bytes resident at ready, {rows} of them rows, so {floor} before any row; \
-                 with object work's {objects} and resources.scan_memory's {scans} that is past node_memory's {node}, \
+                 with object work's {objects} and resources.scan_memory's {scans}{note} that is past node_memory's {node}, \
                  which leaves the rows nothing and the node past its memory for good; raise resources.node_memory \
                  past {needs} with room for the rows"
             ));
@@ -2382,6 +2442,38 @@ impl Conf {
         self.scans = scans;
         self
     }
+
+    /// The largest row this node admits, in bytes ([F135](../../../docs/src/features/scan-budget-floor.md))
+    ///
+    /// A client's row arrives in a bundle no longer than the body this server assembles
+    /// ([`Networking::request_body_bound`]), and an inline object's row holds at most its pool's
+    /// threshold, which a start already holds to that bound; the larger of the two, so the floor
+    /// stands whichever check moves. Nothing bounds a row an update grows, nor one written through a
+    /// peer whose frame is larger than this node's.
+    #[must_use]
+    pub fn largest_row(&self) -> u64 {
+        // the longest bundle a client's write arrives in
+        let bundle = self.networking.request_body_bound();
+        // and the most bytes an object held in its row has, of every pool this node names
+        let inline = self
+            .storage
+            .pools
+            .values()
+            .map(PoolSpec::inline_threshold)
+            .max()
+            .unwrap_or(0);
+        bundle.max(inline)
+    }
+
+    /// The least scan budget this node keeps: the largest row it admits and [`ROW_SLACK`], so a
+    /// page holds any row alone and no row is refused by a scan for its size
+    /// ([F135](../../../docs/src/features/scan-budget-floor.md))
+    #[must_use]
+    pub fn scan_floor(&self) -> usize {
+        // the row and the room a page needs beside it, held to what a size can be
+        let floor = self.largest_row().saturating_add(ROW_SLACK as u64);
+        usize::try_from(floor).unwrap_or(usize::MAX)
+    }
 }
 
 #[cfg(test)]
@@ -2447,25 +2539,103 @@ mod tests {
         assert_eq!(node().shard_budget(4), gib / 4);
         // settled: eight mebibytes a shard, out of the rows' budget
         let mut settled = node();
-        settled.settle_scan_memory(4, true);
+        settled.settle_scan_memory(4, true, 0);
         assert_eq!(super::DEFAULT_SCAN_MEMORY_A_SHARD, 8 << 20);
         assert_eq!(settled.scan_budget(), 4 * super::DEFAULT_SCAN_MEMORY_A_SHARD);
         assert_eq!(settled.shard_budget(4), (gib - (32 << 20)) / 4);
         assert!(settled.check_object_memory().is_ok());
         // one named is kept, and a node answering no scans holds none whatever it names
         let mut named = node().scan_memory("64MiB").unwrap();
-        named.settle_scan_memory(4, true);
+        named.settle_scan_memory(4, true, 0);
         assert_eq!(named.scan_budget(), 64 << 20);
         let mut off = node().scan_memory("64MiB").unwrap();
-        off.settle_scan_memory(4, false);
+        off.settle_scan_memory(4, false, 0);
         assert_eq!(off.scan_budget(), 0);
         // a scan budget that takes the node leaves the rows nothing, and is refused by name
         let mut starved = node().scan_memory("1GiB").unwrap();
-        starved.settle_scan_memory(4, true);
+        starved.settle_scan_memory(4, true, 0);
         let refused = starved.check_object_memory().expect_err("the rows were left nothing");
         assert!(refused.contains("scan_memory") && refused.contains("leaves the rows nothing"), "{refused}");
         // and the message reads as one sentence, its lines joined
         assert!(!refused.contains("  "), "{refused}");
+    }
+
+    /// A node's scan budget is never less than the largest row it admits and a row's slack: its
+    /// request body bound, or an inline threshold past it, raising a default or a named budget under
+    /// it and keeping one past it, and none with scans off
+    /// ([F135](../../../docs/src/features/scan-budget-floor.md))
+    #[test]
+    fn a_scan_budget_is_at_least_the_largest_row_a_node_admits() {
+        use crate::shared::pools::{PoolSpec, Redundancy};
+        let (mib, slack) = (1usize << 20, super::ROW_SLACK);
+        // the largest row a default node admits is a bundle of its default frame
+        let conf = Conf::default();
+        assert_eq!(conf.largest_row(), u64::from(DEFAULT_MAX_FRAME_BYTES));
+        assert_eq!(conf.scan_floor(), DEFAULT_MAX_FRAME_BYTES as usize + slack);
+        // a longer body the node assembles is a longer row, and an inline threshold past it larger still
+        let mut longer = Conf::default();
+        longer.networking = Networking::default().max_request_body_bytes(256 << 20);
+        assert_eq!(longer.largest_row(), 256 << 20);
+        let mut inline = Conf::default();
+        inline.networking = Networking::default().max_frame_bytes(1 << 20);
+        inline.storage.pools.insert("fast".to_string(), PoolSpec::new("ssd", Redundancy::Replicas(3)).inline(4 << 20));
+        assert_eq!(inline.largest_row(), 4 << 20);
+        // settled with the floor of a default node: a node of one shard keeps the row, not 8 MiB
+        let floor = conf.scan_floor();
+        let mut one = Resources::default();
+        one.settle_scan_memory(1, true, floor);
+        assert_eq!(one.scan_budget(), floor);
+        assert_eq!(one.scan_floor, floor);
+        // a node of sixteen shards keeps its eight mebibytes a shard, past the floor
+        let mut sixteen = Resources::default();
+        sixteen.settle_scan_memory(16, true, floor);
+        assert_eq!(sixteen.scan_budget(), 16 * super::DEFAULT_SCAN_MEMORY_A_SHARD);
+        // a budget named under the floor is raised to it, and one past it kept
+        let mut under = Resources::default().scan_memory("8MiB").unwrap();
+        under.settle_scan_memory(1, true, floor);
+        assert_eq!(under.scan_budget(), floor);
+        let mut past = Resources::default().scan_memory("1GiB").unwrap();
+        past.settle_scan_memory(1, true, floor);
+        assert_eq!(past.scan_budget(), 1 << 30);
+        // a floor of nothing raises nothing, and a node answering no scans keeps none and no floor
+        let mut none = Resources::default().scan_memory("2MiB").unwrap();
+        none.settle_scan_memory(1, true, 0);
+        assert_eq!(none.scan_budget(), 2 * mib);
+        let mut off = Resources::default().scan_memory("8MiB").unwrap();
+        off.settle_scan_memory(1, false, floor);
+        assert_eq!((off.scan_budget(), off.scan_floor), (0, 0));
+        // and a floor past what a size can hold is held to it
+        let mut huge = Conf::default();
+        huge.networking = Networking::default().max_request_body_bytes(1 << 62);
+        assert_eq!(huge.scan_floor(), (1usize << 62) + slack);
+    }
+
+    /// A scan budget's floor that leaves the rows nothing of the node's memory is refused at its
+    /// start by name, naming the settings that set the floor, which a budget named past it does not
+    /// ([F135](../../../docs/src/features/scan-budget-floor.md))
+    #[test]
+    fn a_scan_floor_past_node_memory_is_refused_by_name() {
+        // a node of 64 MiB whose largest row is a bundle of the default 64 MiB frame
+        let floor = Conf::default().scan_floor();
+        let mut small = Resources::default().memory(1024usize).unwrap();
+        small.node_memory = Some(64 << 20);
+        small.settle_scan_memory(1, true, floor);
+        let refused = small.check_object_memory().expect_err("a floor past the node's memory was taken");
+        assert!(refused.contains("networking.max_frame_bytes") && refused.contains("leaves the rows nothing"), "{refused}");
+        assert!(!refused.contains("  "), "{refused}");
+        // and its floor is named at ready too, where it is what the resident set is judged beside
+        let mut tight = Resources::default().memory(1024usize).unwrap();
+        tight.node_memory = Some(128 << 20);
+        tight.settle_scan_memory(1, true, floor);
+        assert!(tight.check_object_memory().is_ok());
+        let refused = tight.check_floor(100 << 20, 0).expect_err("a floor past the node's memory was taken");
+        assert!(refused.contains("max_request_body_bytes"), "{refused}");
+        // a budget the operator named past the floor is the operator's, and its refusal names none
+        let mut named = Resources::default().memory(1024usize).unwrap().scan_memory("80MiB").unwrap();
+        named.node_memory = Some(64 << 20);
+        named.settle_scan_memory(1, true, floor);
+        let refused = named.check_object_memory().expect_err("a budget past the node's memory was taken");
+        assert!(!refused.contains("max_frame_bytes"), "{refused}");
     }
 
     /// A node's scans read a device at 100 MiB a second and 2 MiB while it is busy unless named, a
@@ -2507,7 +2677,7 @@ mod tests {
         // a node of 1 GiB with 8 MiB of scans carved out of it
         let node = || {
             let mut node = Resources::default().memory(1024usize).unwrap().node_memory(1024usize).unwrap();
-            node.settle_scan_memory(1, true);
+            node.settle_scan_memory(1, true, 0);
             node
         };
         // 600 MiB resident before any row leaves the rows room
