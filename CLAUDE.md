@@ -1411,6 +1411,13 @@ cargo test -p shoal-core --lib -- fs::index::page:: a_logged_chain_is_the_bytes 
     a_partition_is_cut_into_records a_partition_is_archived_in_bounded_records an_archive_only_the_log_names_is_kept
 cargo test -p shoal --test bounded_records
 cargo test --release -p shoal --test bounded_records -- --ignored --nocapture the_longest_hold
+# a walked record handed out from its read buffer (F134, O162): every walk reads its archives into heap buffers its page
+# carries across threads (`read_run_shared`, `read_record_shared`, the fork's `read_into_at`), a record whose every row is
+# live handed out where its read put it (`RecordBytes`), and a page drawing its reads in whole blocks and copy room only
+# for the pieces a fold over fragments makes; and item 376, a dead archived partition's bytes counted toward its page's
+# bound again. The scan_edges binary holds a process-wide fault, so its rows run one at a time
+cargo test -p shoal-core --lib -- walk::reads::tests a_record_off_a_boundary what_a_query_carries
+cargo test -p shoal --test scan_edges -- --test-threads 1
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -1995,7 +2002,13 @@ go through `shoal`.**
     is timed by its parts, by the wall alone (`CaptureClock`): **its parts lie inside its step's clock**,
     so its rest, the step's wall less its parts, is never below zero, and **a capture's step allocates a fixed
     number of times whatever its tablet's keys, its map's runs and its delta's entries**: every collection it makes
-    is sized once, the delta's copy counted first and one copy of its ranges shared by every run's cursor
+    is sized once, the delta's copy counted first and one copy of its ranges shared by every run's cursor.
+    Since [F134](docs/src/features/walked-records-uncopied.md) every walk's archive read fills a buffer of the
+    heap's (`read_run_shared`, `read_record_shared`) and a record whose every row is live is handed out where
+    its read put it (`RecordBytes`): **a walk's record never leaves its executor as a glommio `ReadResult`**,
+    since a page's answer crosses threads and `ServerMsg`'s `unsafe impl Send` checks none of it, **a walked
+    partition's bytes are held no longer than its page's draw**, and a wave draws its reads in whole blocks at
+    its map's read alignment and copy room only where a fold will make bytes
   - `pub use shoal_proto::shared` - so the whole of `server/` names the protocol unchanged.
     Depends on `shoal-proto`, and **never** on `shoal-client`
 - **shoal-derive** - Procedural macros. Emits `::shoal::` paths only and depends on no shoal crate

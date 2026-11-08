@@ -1496,7 +1496,7 @@ fn a_range_scan_is_the_map_as_it_stood() {
 #[test]
 fn a_moved_record_is_read_where_it_moved() {
     use super::map::{write_record, ArchiveEntry, ChainEntry};
-    use crate::server::tables::walk::{aligned, ArchivedWalk, PendingWalk, WalkBounds};
+    use crate::server::tables::walk::{ArchivedWalk, PendingWalk, WalkBounds};
     use crate::shared::placement::tablet_range;
     use futures::AsyncWriteExt;
     use std::collections::VecDeque;
@@ -1540,7 +1540,7 @@ fn a_moved_record_is_read_where_it_moved() {
         // the page reads the moved record where it is, and leaves the deleted one out
         let bounds = WalkBounds { tablet: 3, start: low, high, limit: 10, max_bytes: 1 << 20, plan: false, piece: None };
         let fold: crate::server::tables::walk::WalkFold =
-            |_, archived, _| Ok(archived.map(|bytes| (1, aligned(bytes))));
+            |_, archived, _| Ok(archived.map(|_| crate::server::tables::walk::Folded::AsItLies(1)));
         let pieces: crate::server::tables::walk::WalkPieces = |_, _, _, _| Box::pin(async { Ok(None) });
         let page = PendingWalk::new(bounds, high, VecDeque::new(), view, fold, pieces)
             .finish(crate::server::steps::Steps::unyielding(), None, None)

@@ -29,7 +29,7 @@ use crate::server::tables::partitions::UnsortedPartition;
 use crate::server::tables::partitions::PartitionRead;
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
-use crate::server::tables::walk::{aligned, ArchivedWalk, Captured, PendingWalk, WalkBounds, WalkPart};
+use crate::server::tables::walk::{aligned, ArchivedWalk, Captured, Folded, PendingWalk, WalkBounds, WalkPart};
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
     adjust_memory_usage, open, read_not_asked, refuse, shed, storage_write, unreadable, ApplyStep,
@@ -2222,7 +2222,7 @@ where
     fn walk_pieces<'a>(
         key: u64,
         _parts: Vec<WalkPart>,
-        _archived: Option<crate::server::tables::storage::fs::ChainRead>,
+        _archived: Option<crate::server::tables::storage::fs::ChainRead<crate::server::tables::partitions::RecordBytes>>,
         _steps: &'a mut crate::server::steps::Steps,
     ) -> crate::server::tables::walk::WalkFolding<'a> {
         // always refused, since a step takes an unsorted partition whole
@@ -2236,7 +2236,8 @@ where
     /// Make the partition a walk hands out from an archived record
     ///
     /// An unsorted partition is one row, so a resident copy is always whole and is never folded;
-    /// an archived record is handed out as it lies if its row is live.
+    /// an archived record is handed out as it lies if its row is live, never copied
+    /// ([F134](../../../../docs/src/features/walked-records-uncopied.md)).
     ///
     /// # Arguments
     ///
@@ -2247,7 +2248,7 @@ where
         key: u64,
         archived: Option<&[u8]>,
         resident: Option<&[u8]>,
-    ) -> Result<Option<(u32, AlignedVec)>, ServerError> {
+    ) -> Result<Option<Folded>, ServerError> {
         // a resident copy is the newer, if one is ever handed in
         let Some(bytes) = resident.or(archived) else {
             return Ok(None);
@@ -2259,7 +2260,9 @@ where
             ))
         })?;
         match &partition.row {
-            ArchivedMaybeRow::Row(_) => Ok(Some((1, aligned(bytes)))),
+            // a resident copy handed in is copied, and an archived record is handed out as it lies
+            ArchivedMaybeRow::Row(_) if resident.is_some() => Ok(Some(Folded::Made(1, aligned(bytes)))),
+            ArchivedMaybeRow::Row(_) => Ok(Some(Folded::AsItLies(1))),
             ArchivedMaybeRow::Tombstone => Ok(None),
         }
     }

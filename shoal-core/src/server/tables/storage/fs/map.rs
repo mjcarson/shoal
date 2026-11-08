@@ -1,7 +1,7 @@
 //! A map of archives for the file system storage engine
 
 use futures::AsyncWriteExt;
-use glommio::io::{DmaFile, DmaStreamWriter, DmaStreamWriterBuilder, OpenOptions, ReadResult};
+use glommio::io::{DmaFile, DmaStreamWriter, DmaStreamWriterBuilder, OpenOptions, OwnedDmaBuffer, ReadResult};
 use glommio::GlommioError;
 use gxhash::GxHasher;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -31,7 +31,7 @@ const MOVES_FOLLOWED: usize = 3;
 
 use crate::server::errors::ShoalError;
 use crate::server::scans::{ForegroundRead, TablePace};
-use crate::server::tables::partitions::PartitionRead;
+use crate::server::tables::partitions::{PartitionRead, RecordBytes};
 use crate::server::tables::PartitionBytes;
 use crate::server::ServerError;
 use crate::shared::traits::TableNameSupport;
@@ -63,6 +63,11 @@ pub const RECORD_PREFIX_LEN: u64 = 16;
 /// at one; records written back to back left a payload eight past a boundary whenever the one
 /// before it ended there ([Resolved #228](../../../../../../docs/src/appendix/resolved/aligned-records.md)).
 pub const ARCHIVE_RECORD_ALIGN: u64 = 16;
+
+/// The direct I/O alignment a walk's draws assume before a table's map has opened an archive: a
+/// page's size, which glommio aligns a device's logical blocks up to at most
+/// ([F134](../../../../../../docs/src/features/walked-records-uncopied.md))
+pub const UNKNOWN_READ_ALIGN: u64 = 4096;
 
 /// Zeros to pad an archive up to its next record boundary with
 const RECORD_PAD: [u8; ARCHIVE_RECORD_ALIGN as usize] = [0; ARCHIVE_RECORD_ALIGN as usize];
@@ -231,6 +236,54 @@ pub async fn write_record(
     // then the payload itself
     writer.write_all(payload).await?;
     Ok(offset)
+}
+
+/// The bytes of a format 2 record's checksum, which a verified read of it reads ahead of its
+/// payload
+pub const RECORD_PREFIX_CHECKSUM: usize = 8;
+
+/// A buffer of the heap's that a walk's read of an archive filled, which may cross to another
+/// thread, held by every record sliced from it
+/// ([F134](../../../../../../docs/src/features/walked-records-uncopied.md))
+struct HeapRead(OwnedDmaBuffer);
+
+impl AsRef<[u8]> for HeapRead {
+    /// Every byte the read returned
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+/// Read a range of an archive into a buffer of the heap's, aligned for direct I/O at both ends
+/// (F134)
+///
+/// The ring's registered buffers cannot be lent to another thread, so a read whose records cross
+/// with a walk's page fills a heap buffer of its own, as an object read whose answer crosses does
+/// ([F110](../../../../../../docs/src/features/store-checks-in-place.md)). At the archive's end the
+/// device returns less than the aligned length, which each record's own check judges: a short read
+/// here is not an error.
+///
+/// Returns the buffer and where the range starts in it.
+///
+/// # Arguments
+///
+/// * `file` - The archive's file
+/// * `start` - Where the range starts
+/// * `len` - How many bytes it spans
+async fn read_heap(file: &DmaFile, start: u64, len: usize) -> Result<(bytes::Bytes, usize), ServerError> {
+    // the whole blocks the range touches
+    let from = file.align_down(start);
+    let to = file.align_up(start + len as u64);
+    let size = usize::try_from(to - from)
+        .map_err(|_| ServerError::GlommioGeneric(format!("an archive read of {} bytes is past what memory holds", to - from)))?;
+    let buffer = OwnedDmaBuffer::new(size)
+        .ok_or_else(|| ServerError::GlommioGeneric(format!("no heap buffer of {size} bytes for an archive read")))?;
+    // read into it, and shared from here on by every record sliced from it
+    let read = file.read_into_at(buffer, from).await?;
+    // truncation cannot happen: the offset is under one alignment
+    #[allow(clippy::cast_possible_truncation)]
+    let at = (start - from) as usize;
+    Ok((bytes::Bytes::from_owner(HeapRead(read)), at))
 }
 
 /// An archive open for reads, and the format its records were written in
@@ -813,17 +866,61 @@ pub struct ArchiveContents {
 
 /// Every record of one partition's chain as read, each verified apart and none folded
 /// ([F133](../../../../../../docs/src/features/bounded-records.md))
+///
+/// Each record is held as its reader holds it: where glommio's read left it on its executor, or
+/// for a walk in a buffer of the heap's that may cross to another thread with its page
+/// ([F134](../../../../../../docs/src/features/walked-records-uncopied.md)).
 #[derive(Debug)]
-pub struct ChainRead {
+pub struct ChainRead<B = ReadResult> {
     /// The chain the records were read from, which may be where a moved partition was followed to
     pub chain: ChainEntry,
     /// The base's payload and each piece's after it, in sort order, never empty
-    pub base: Vec<ReadResult>,
+    pub base: Vec<B>,
     /// Each fragment's payload, oldest first
-    pub fragments: Vec<ReadResult>,
+    pub fragments: Vec<B>,
 }
 
-impl ChainRead {
+/// How a reader of a chain reads each record of it: into glommio's own buffer, which never leaves
+/// its executor, or into a buffer of the heap's a walk's page carries to another thread (F134)
+pub trait RecordRead: Sized {
+    /// Read one record of a map, verified as every read of a record is
+    ///
+    /// The read's own future, never one wrapped around it, so a chain read this way nests no
+    /// deeper than it did before it was generic.
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The archive map
+    /// * `entry` - Where the record is
+    fn read_from<'a>(
+        map: &'a ArchiveMap,
+        entry: &'a ArchiveEntry,
+    ) -> impl std::future::Future<Output = Result<Self, ServerError>> + 'a;
+}
+
+impl RecordRead for ReadResult {
+    /// The record where glommio's read left it
+    fn read_from<'a>(
+        map: &'a ArchiveMap,
+        entry: &'a ArchiveEntry,
+    ) -> impl std::future::Future<Output = Result<Self, ServerError>> + 'a {
+        // the read every get, merge and cut makes
+        map.read_record(entry)
+    }
+}
+
+impl RecordRead for RecordBytes {
+    /// The record in a heap buffer of its own, which may cross to another thread
+    fn read_from<'a>(
+        map: &'a ArchiveMap,
+        entry: &'a ArchiveEntry,
+    ) -> impl std::future::Future<Output = Result<Self, ServerError>> + 'a {
+        // the read a walk makes (F134)
+        map.read_record_shared(entry)
+    }
+}
+
+impl<B: std::ops::Deref<Target = [u8]>> ChainRead<B> {
     /// The payload bytes every record of the chain holds
     #[must_use]
     pub fn len(&self) -> usize {
@@ -883,6 +980,10 @@ pub struct ArchiveMap {
     pub loaded_archives: RefCell<HashMap<Uuid, OpenArchive>>,
     /// Whether `close_all` ran, after which no archive is kept open
     closed: Cell<bool>,
+    /// The widest direct I/O alignment of any archive this map has opened, zero before it has opened
+    /// one: what a walk's draws size a heap read's buffer by before they read
+    /// ([F134](../../../../../../docs/src/features/walked-records-uncopied.md))
+    read_align: Cell<u64>,
     /// What this table's archives have seen of their own integrity
     pub integrity: IntegrityCounters,
     /// All archives this shard knows about
@@ -935,6 +1036,7 @@ impl ArchiveMap {
             archive_bytes: RefCell::new(state.archive_bytes.into_iter().collect()),
             loaded_archives: RefCell::new(HashMap::with_capacity(1000)),
             closed: Cell::new(false),
+            read_align: Cell::new(0),
             integrity: IntegrityCounters::default(),
             all_archives: RefCell::new(state.all_archives.into_iter().collect()),
             map_path: map_dir.join(shard_name),
@@ -1596,6 +1698,8 @@ impl ArchiveMap {
             .write(true)
             .dma_open(&path)
             .await?;
+        // its alignment is every archive's of this table, which a walk's draws size its reads by
+        self.note_alignment(file.alignment());
         // add this archive to our active archive set, only once it exists: one named here
         // that the open failed to create would be opened by every later archive compaction
         self.all_archives.borrow_mut().insert(*self.active.borrow());
@@ -1613,6 +1717,31 @@ impl ArchiveMap {
         // write the header, so a reader can tell this archive's records carry checksums
         writer.write_all(&ArchiveFormat::header()).await?;
         Ok(writer)
+    }
+
+    /// Keep the widest direct I/O alignment any archive of this map was opened at
+    ///
+    /// # Arguments
+    ///
+    /// * `alignment` - An archive's alignment, as its file reports it
+    fn note_alignment(&self, alignment: u64) {
+        // the widest seen, since a draw sized by a narrower one would hold less than a read fills
+        self.read_align.set(self.read_align.get().max(alignment));
+    }
+
+    /// The direct I/O alignment a walk sizes a heap read's buffer by before it reads
+    ///
+    /// Every archive of a table is in one directory, on one device, so one alignment serves them
+    /// all; before this map has opened any archive it is [`UNKNOWN_READ_ALIGN`], which no device's
+    /// is above, so a draw made then holds at least what its read fills
+    /// ([F134](../../../../../../docs/src/features/walked-records-uncopied.md)).
+    #[must_use]
+    pub fn read_alignment(&self) -> u64 {
+        // the widest seen, or the widest any device has before one is
+        match self.read_align.get() {
+            0 => UNKNOWN_READ_ALIGN,
+            alignment => alignment,
+        }
     }
 
     /// Read a whole partition: its one record, or its chain folded into one partition
@@ -1638,16 +1767,16 @@ impl ArchiveMap {
     /// # Arguments
     ///
     /// * `chain` - The partition's chain
-    pub async fn read_records(&self, chain: &ChainEntry) -> Result<ChainRead, ServerError> {
+    pub async fn read_records<B: RecordRead>(&self, chain: &ChainEntry) -> Result<ChainRead<B>, ServerError> {
         // the base and each piece in sort order, every one verified as it is read
         let mut base = Vec::with_capacity(1 + chain.pieces.len());
         for record in chain.base_records() {
-            base.push(self.read_record(record).await?);
+            base.push(B::read_from(self, record).await?);
         }
         // then every fragment, oldest first
         let mut fragments = Vec::with_capacity(chain.fragments.len());
         for fragment in &chain.fragments {
-            fragments.push(self.read_record(fragment).await?);
+            fragments.push(B::read_from(self, fragment).await?);
         }
         Ok(ChainRead {
             chain: chain.clone(),
@@ -1660,19 +1789,19 @@ impl ArchiveMap {
     /// archive pass moved it, each record verified apart and none folded
     ///
     /// The rule `read_current_from` keeps, for a reader of records
-    /// ([Resolved #343](../../../../../../docs/src/appendix/resolved/moved-partition-read-again.md)).
-    /// Returns the records, or nothing if the map no longer names the partition, and whether it was
-    /// looked up again.
+    /// ([Resolved #343](../../../../../../docs/src/appendix/resolved/moved-partition-read-again.md)),
+    /// whichever way the records are held (F134). Returns the records, or nothing if the map no
+    /// longer names the partition, and whether it was looked up again.
     ///
     /// # Arguments
     ///
     /// * `id` - The partition's key
     /// * `chain` - Where the view says its records are
-    pub async fn read_records_from(
+    pub async fn read_records_from<B: RecordRead>(
         &self,
         id: u64,
         mut chain: ChainEntry,
-    ) -> Result<(Option<ChainRead>, bool), ServerError> {
+    ) -> Result<(Option<ChainRead<B>>, bool), ServerError> {
         let mut looked_again = false;
         // where the view says first, then where the map says it moved, a few moves at most
         for _ in 0..MOVES_FOLLOWED {
@@ -1759,11 +1888,11 @@ impl ArchiveMap {
     /// * `key` - The partition's key, for the error
     /// * `base` - The base record's payload
     /// * `fragments` - Each later record's payload: the pieces, then the fragments oldest first
-    pub fn fold_records(
+    pub fn fold_records<F: std::ops::Deref<Target = [u8]>>(
         &self,
         key: u64,
         base: &[u8],
-        fragments: &[ReadResult],
+        fragments: &[F],
     ) -> Result<PartitionBytes, ServerError> {
         // a chain this map cannot fold is one written by a table it was not opened for
         let Some(fold) = self.folder.get() else {
@@ -1832,6 +1961,8 @@ impl ArchiveMap {
             // any other failure to open is reported as the IO error it is
             Err(error) => return Err(error.into()),
         };
+        // its alignment, which a walk's draws size its reads by (F134)
+        self.note_alignment(file.alignment());
         // decide this archive's format from its first bytes, once for the life of the handle
         let head = file.read_at(0, ARCHIVE_HEADER_LEN).await?;
         let format = ArchiveFormat::detect(&head);
@@ -1999,6 +2130,134 @@ impl ArchiveMap {
         Ok(records)
     }
 
+    /// Read one partition's record out of its archive into a buffer of the heap's and verify it,
+    /// for a walk, whose records cross to another thread with its page
+    /// ([F134](../../../../../../docs/src/features/walked-records-uncopied.md))
+    ///
+    /// The record is verified exactly as [`ArchiveMap::read_record`] verifies one, counted once if
+    /// it fails, and handed back where the read put it, never copied, unless it lies off a sixteen
+    /// byte boundary. The handle is released whether or not the read succeeded.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where the partition's record is
+    pub async fn read_record_shared(&self, entry: &ArchiveEntry) -> Result<RecordBytes, ServerError> {
+        // the archive holding this record, shared with every other read of it
+        let archive = self.get_archive(&entry.archive).await?;
+        // read the record, then let the handle go whether or not that worked
+        let read = self.read_record_shared_from(&archive, entry).await;
+        let released = archive.release().await;
+        // a corrupt record is never hidden behind a failed close
+        let read = read?;
+        released?;
+        Ok(read)
+    }
+
+    /// The heap read and the check of one record, apart from the handle's lifetime (F134)
+    ///
+    /// # Arguments
+    ///
+    /// * `archive` - The open archive
+    /// * `entry` - Where the partition's record is
+    async fn read_record_shared_from(
+        &self,
+        archive: &OpenArchive,
+        entry: &ArchiveEntry,
+    ) -> Result<RecordBytes, ServerError> {
+        // a format 1 record has no checksum ahead of it, so its read starts at the record itself
+        let verified = archive.format != ArchiveFormat::Unverified;
+        let lead = if verified { RECORD_PREFIX_CHECKSUM } else { 0 };
+        // the checksum and the payload in one read, aligned for direct I/O
+        let (buffer, at) = read_heap(&archive.file, entry.offset - lead as u64, entry.size + lead).await?;
+        let payload = if verified {
+            self.verified_range(entry, &buffer, at)?
+        } else {
+            // counted the way a single unverified read is
+            self.integrity
+                .unverified_reads
+                .set(self.integrity.unverified_reads.get() + 1);
+            self.record_range(entry, &buffer, at, entry.size)?
+        };
+        // the payload where the read put it, inside the buffer since its range was judged so
+        Ok(RecordBytes::read(buffer.slice(payload)))
+    }
+
+    /// Read a run of records that sit near each other in one archive with one read into a buffer
+    /// of the heap's, each record verified apart and handed back where the read put it (F134)
+    ///
+    /// The run is read from its first record's checksum to its last one's end, aligned for direct
+    /// I/O, the bytes of other partitions between them included, and each record is judged exactly
+    /// as [`ArchiveMap::read_run_each`] judges one: refused with the error a read of it alone
+    /// answers, counted once, and the records beside it handed on. Every record handed back shares
+    /// the one buffer, which lives as long as any of them.
+    ///
+    /// Returns each record's payload, or why it was refused, in the run's order.
+    ///
+    /// # Arguments
+    ///
+    /// * `archive` - The open archive
+    /// * `run` - The records, all in `archive`
+    ///
+    /// # Errors
+    ///
+    /// Fails if the run cannot be read at all, which says nothing of any one record.
+    pub async fn read_run_shared(
+        &self,
+        archive: &OpenArchive,
+        run: &[ArchiveEntry],
+    ) -> Result<Vec<Result<RecordBytes, ServerError>>, ServerError> {
+        // a format 1 archive has no checksums ahead of its records, so its run starts at the
+        // first record itself
+        let verified = archive.format != ArchiveFormat::Unverified;
+        let lead = if verified { RECORD_PREFIX_CHECKSUM as u64 } else { 0 };
+        // the span from the lowest record's checksum to the furthest record's end, nothing to
+        // read for no records
+        let start = run.iter().map(|entry| entry.offset - lead).min();
+        let end = run.iter().map(|entry| entry.offset + entry.size as u64).max();
+        let (Some(start), Some(end)) = (start, end) else {
+            return Ok(Vec::new());
+        };
+        // truncation cannot happen: a run is bounded far below usize by its caller
+        #[allow(clippy::cast_possible_truncation)]
+        let (buffer, base) = read_heap(&archive.file, start, (end - start) as usize).await?;
+        // each record judged and sliced as a read of it alone would be, from the one buffer
+        let records = run
+            .iter()
+            .map(|entry| {
+                // where this record's checksum (or payload) sits inside the buffer
+                #[allow(clippy::cast_possible_truncation)]
+                let at = base + (entry.offset - lead - start) as usize;
+                let payload = if verified {
+                    self.verified_range(entry, &buffer, at)?
+                } else {
+                    // counted the way a single unverified read is
+                    self.integrity
+                        .unverified_reads
+                        .set(self.integrity.unverified_reads.get() + 1);
+                    self.record_range(entry, &buffer, at, entry.size)?
+                };
+                Ok(RecordBytes::read(buffer.slice(payload)))
+            })
+            .collect();
+        Ok(records)
+    }
+
+    /// The bytes of the heap buffer a walk's read of a span fills: the span aligned out to this
+    /// map's read alignment at both ends, which a page draws before it reads (F134)
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Where the span starts in its archive
+    /// * `len` - How many bytes it spans
+    #[must_use]
+    pub fn read_buffer_len(&self, start: u64, len: u64) -> u64 {
+        // the device reads whole blocks, so the buffer holds every block the span touches
+        let alignment = self.read_alignment();
+        let from = start - start % alignment;
+        let to = start.saturating_add(len).div_ceil(alignment).saturating_mul(alignment);
+        to - from
+    }
+
     /// Verify one record's checksum inside a buffer and slice its payload out
     ///
     /// # Arguments
@@ -2012,24 +2271,9 @@ impl ArchiveMap {
         read: &ReadResult,
         at: usize,
     ) -> Result<ReadResult, ServerError> {
-        // the checksum and the payload together, or a torn record
-        let record = self.short_record(entry, read, at, entry.size + 8)?;
-        // the payload has to hash to the checksum written beside it
-        let expected = u64::from_le_bytes(record[..8].try_into()?);
-        let found = record_checksum(&record[8..]);
-        if expected != found {
-            self.integrity
-                .checksum_failures
-                .set(self.integrity.checksum_failures.get() + 1);
-            return Err(ServerError::Shoal(ShoalError::CorruptArchive {
-                archive: entry.archive,
-                partition_id: entry.key,
-                expected,
-                found,
-            }));
-        }
-        // hand back the payload alone, which is what the map entry describes
-        self.short_record(entry, &record, 8, entry.size)
+        // the payload verified where it lies, then sliced out as the map entry describes it
+        let payload = self.verified_range(entry, read, at)?;
+        Self::slice_of(entry, read, payload)
     }
 
     /// Slice a record's bytes out of a buffer, or name it torn when the buffer is short
@@ -2047,9 +2291,67 @@ impl ArchiveMap {
         at: usize,
         len: usize,
     ) -> Result<ReadResult, ServerError> {
+        // the bytes judged whole first, then sliced
+        let range = self.record_range(entry, read, at, len)?;
+        Self::slice_of(entry, read, range)
+    }
+
+    /// Where a record's payload lies in a buffer holding its checksum and payload, verified
+    ///
+    /// The one check every read of a format 2 record makes, whatever holds its buffer: a record
+    /// that does not hash to its checksum, or one the buffer is short of, is
+    /// [`ShoalError::CorruptArchive`] and counted once.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where the partition's record is
+    /// * `bytes` - A buffer holding the record's checksum and payload
+    /// * `at` - Where in `bytes` the record's checksum starts
+    fn verified_range(
+        &self,
+        entry: &ArchiveEntry,
+        bytes: &[u8],
+        at: usize,
+    ) -> Result<std::ops::Range<usize>, ServerError> {
+        // the checksum and the payload together, or a torn record
+        let record = self.record_range(entry, bytes, at, entry.size + 8)?;
+        let payload = record.start + 8..record.end;
+        // the payload has to hash to the checksum written beside it
+        let expected = u64::from_le_bytes(bytes[record.start..payload.start].try_into()?);
+        let found = record_checksum(&bytes[payload.clone()]);
+        if expected != found {
+            self.integrity
+                .checksum_failures
+                .set(self.integrity.checksum_failures.get() + 1);
+            return Err(ServerError::Shoal(ShoalError::CorruptArchive {
+                archive: entry.archive,
+                partition_id: entry.key,
+                expected,
+                found,
+            }));
+        }
+        // the payload alone, which is what the map entry describes
+        Ok(payload)
+    }
+
+    /// Where a record's bytes lie in a buffer, or name it torn when the buffer is short of them
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where the partition's record is
+    /// * `bytes` - The buffer
+    /// * `at` - Where in `bytes` the record's bytes start
+    /// * `len` - How many bytes
+    fn record_range(
+        &self,
+        entry: &ArchiveEntry,
+        bytes: &[u8],
+        at: usize,
+        len: usize,
+    ) -> Result<std::ops::Range<usize>, ServerError> {
         // a short read is a torn record, which is corruption of a different shape
-        match ReadResult::slice(read, at, len) {
-            Some(slice) if slice.len() == len => Ok(slice),
+        match at.checked_add(len) {
+            Some(end) if end <= bytes.len() => Ok(at..end),
             _ => {
                 self.integrity
                     .checksum_failures
@@ -2061,6 +2363,31 @@ impl ArchiveMap {
                     found: 0,
                 }))
             }
+        }
+    }
+
+    /// Slice a range a record's checks judged whole out of a read's buffer
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where the partition's record is, for the error
+    /// * `read` - The buffer
+    /// * `range` - Where the bytes lie in it, inside it
+    fn slice_of(
+        entry: &ArchiveEntry,
+        read: &ReadResult,
+        range: std::ops::Range<usize>,
+    ) -> Result<ReadResult, ServerError> {
+        // a range inside the buffer always slices; refused rather than unwrapped all the same
+        let len = range.len();
+        match ReadResult::slice(read, range.start, len) {
+            Some(slice) if slice.len() == len => Ok(slice),
+            _ => Err(ServerError::Shoal(ShoalError::CorruptArchive {
+                archive: entry.archive,
+                partition_id: entry.key,
+                expected: 0,
+                found: 0,
+            })),
         }
     }
 

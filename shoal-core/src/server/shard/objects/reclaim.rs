@@ -322,6 +322,9 @@ where
                     return;
                 }
             };
+            // its rows read, the page's buffers are let go before the entries are reclaimed, since a
+            // walked record holds the whole buffer its read filled (F134)
+            drop(page);
             for (_, row) in rows {
                 for entry in &row.entries {
                     // the bucket's live objects, counted once on the leader of their group (F93)

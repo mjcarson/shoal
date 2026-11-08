@@ -88,7 +88,9 @@ cursor.
 - **A page that covered a key is never refused for its budget or its pace**: it ends short at the last
   key it covered.
 - **A page's byte bound counts what it read and could not hand out** beside what it handed out, so no
-  page reads an unbounded run of dead records.
+  page reads an unbounded run of dead records. F133 lost this for an archived partition, whose fold
+  steps on its own, and [Resolved #376](dead-archived-bytes-counted.md) restored it: the bytes a
+  partition's records hold are counted apart from the work an arm steps.
 - **A draw for a copy that is never made is given back as the merge learns it**, so a page never holds
   for nothing.
 - **A page's `next` may be a key it did not hand out**, at or past its last partition's. Nothing reads
@@ -116,4 +118,6 @@ cursor.
 [F118](../../features/scan-budget.md), the scan budget; [F125](../../features/page-reads-in-runs.md),
 the waves; [F128](../../features/device-time-pace.md) and [item 355](scan-pages-served-in-turn.md),
 the pace and the waiter; [Resolved #370](scan-partition-past-its-budget.md), the other edge of the same
-draws; [F61](../../features/fragmented-partitions.md), the chains a sorted table keeps its deletes in.
+draws; [F61](../../features/fragmented-partitions.md), the chains a sorted table keeps its deletes in;
+[Resolved #376](dead-archived-bytes-counted.md), which restored this page's byte bound for an archived
+partition after F133.

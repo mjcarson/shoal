@@ -142,6 +142,7 @@ Each failed once and is filed at its next failure.
 | `certificate_rotation_binds_identity` | Setup | ws7 | a setup write refused: *NotLeader … group 2d1dd65041d0a271 is electing on 817c12a6-…/0; nobody leads it here yet*; passing alone after |
 | `a_move_waits_out_an_arrival_down_for_a_moment` | Setup | ws11 | *the initialization was not applied: NotLeader: no control leader could be reached*, both voters reachable from the asking node; passing alone after |
 | `one_reads_converge_without_exposing_uncommitted_state` | Deadline | ws11 | a note written with a follower cut answered *OutcomeUnknown: group … did not commit the write within the deadline*, the row's write timeout of 500 ms; passing alone after |
+| `a_routed_clients_strong_reads_follow_a_lead_moved_back` | Fixture | ws15 | *no routed write hopped, so the client was told of no leader to keep* (`cluster_fixture.rs:25508`): the row's premise, that some of its 300 writes reach a group still led away from its preferred leader, failed, which a balancer that settled every lead before the writes under load would give; passing again at three threads and alone |
 
 ## Runs
 
@@ -228,6 +229,7 @@ notes of #253's and F94's runs name only some of their failures.
 | ws9 | the workspace with [item 355](resolved/scan-pages-served-in-turn.md)'s fix on `ae270f9d`, as ws1, before its commit | 2026-11-03 | 1 of 2,970: `barrier_read_observes_prior_quorum_write`, Setup, its cluster's initialization finding no control leader in 15 s, both voters reachable, passing alone: [item 358](resolved/control-answers-waited-for.md) |
 | ws10 | the workspace with the scans plan's *Found on the way* (items 349, 352, 358, 360 to 362, 364, 204, O156, O158, O159) on `5014f6bc`, as ws1 | 2026-11-06 | 1 of 3,059: `a_nodes_stream_budget_is_one_for_every_shard`, the test's own claim of fairness within a second, changed in the same change ([Left the page](#left-the-page)) |
 | ws11 | the workspace with [F132](../features/whole-partitions-in-answers.md) on `e3cb62b3`, as ws1, before its commit | 2026-11-06 | 4 of 3,076, every one passing again at three threads: `an_empty_group_moves_off_a_failed_device_without_a_slot`, an Outcome failure filed as [369](known-issues.md#369-an_empty_group_moves_off_a_failed_device_without_a_slot-found-a-position-missed-among-its-puts-after-the-moves-under-load); `an_erasure_coded_write_is_atomic_at_every_crash_point` and `a_move_waits_out_an_arrival_down_for_a_moment`, Setup, each cluster's initialization finding no control leader; and `one_reads_converge_without_exposing_uncommitted_state`, Deadline. The root filesystem went from 67 GB free to 21 during it, never full, and no message names a full device |
+| ws15 | the workspace with [F134](../features/walked-records-uncopied.md) and [item 376](resolved/dead-archived-bytes-counted.md)'s fix on `915a10ad`, as ws1, before their commit | 2026-11-08 | 1 of 3,100: `a_routed_clients_strong_reads_follow_a_lead_moved_back`, Fixture, the row's own premise ([single failures](#single-failures)); passing again at three threads and alone |
 
 ## Left the page
 

@@ -117,7 +117,9 @@ A refusal is a `PartitionBodyError`, converted into the client's `Errors::Partit
   cursor, boundary and counts for M24's head.
 - A partition whose fold made one piece is a whole partition (kind 2). One in pieces is kind 3, with
   `MORE` on each piece but the last, which ends it.
-- `parts()` hands out the heads, the walk's own buffers and a static padding, with nothing copied.
+- `parts()` hands out the heads, the walk's own buffers and a static padding, with nothing copied. Since
+  [F134](walked-records-uncopied.md) an archived record's buffer is the heap buffer its read filled, so a
+  body's root is where the device put it.
   `to_aligned()` copies them into one buffer, as a client lands one.
 - The body holds the draw until it is dropped.
 - It writes nothing the reader would refuse: keys out of order, an empty piece, a piece of no rows,

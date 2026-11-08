@@ -42,15 +42,18 @@ them as the merge will count them, up to the page's bounds of partitions and byt
    it if it covered none, refused by name if its partition never fits the budget
    ([Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md)). Since Resolved #370 a
    wave plans no partition past its first that the budget could not hold beside the rest, each counted
-   twice for its read and its merge's copy.
+   ~~twice for its read and its merge's copy~~ once for its read since
+   [F134](walked-records-uncopied.md), and again only for the pieces a fold over its fragments makes.
 3. **A reader of the page's own**, a task in the scan queue beside the merge, **issues the reads in
    the order the merge needs them**, each paced by its device before it is issued
    ([F119](scan-pacing.md)), at most sixteen in flight (`READS_IN_FLIGHT`).
-4. **Each run is one read** (`ArchiveMap::read_run_each`), **every record in it verified apart**
-   exactly as a read of it alone verifies it, and the reader sends the run's records to the merge in
-   one message once read.
-5. **The merge takes each partition in key order** once its read is answered, draws the bytes it
-   hands out, and folds it as it always did.
+4. **Each run is one read** (~~`ArchiveMap::read_run_each`~~ `ArchiveMap::read_run_shared` since
+   [F134](walked-records-uncopied.md), into a buffer of the heap's), **every record in it verified
+   apart** exactly as a read of it alone verifies it, and the reader sends the run's records to the
+   merge in one message once read.
+5. **The merge takes each partition in key order** once its read is answered, ~~draws the bytes it
+   hands out, and folds it as it always did~~ and hands each record out where the run's read put it,
+   drawing nothing more (F134).
 
 A record a run read and refused, its checksum failed or torn, fails the page when the merge reaches
 it, with the error a read of it alone answers, counted once. A run that cannot be read whole, its
@@ -65,7 +68,9 @@ drivers.~~ Since [F129](drivers-on-the-rebuilt-walk.md) a driver's page reads in
 
 The scan budget's default is twice what it was: a page holds the buffers its reads were read into
 beside the partitions it builds from them, so ~~four mebibytes a shard~~ eight mebibytes a shard
-hold two pages of the default mebibyte ([below](#design-choices)).
+hold two pages of the default mebibyte ([below](#design-choices)). Since
+[F134](walked-records-uncopied.md) the buffers are the partitions it hands out, so a page holds its bytes
+once and the default holds about four such pages; it is left where it is.
 
 ## Design choices
 
@@ -83,12 +88,14 @@ hold two pages of the default mebibyte ([below](#design-choices)).
   a fresh layout, so every run's buffer lives until the merge passes its last record, near the page's
   end: the wave's buffers are held together whatever the draws say. Drawn once, the reader never waits
   for room its own page holds.
-- **The partitions handed out drawn again.** The merge's fold copies each partition out of its run's
+- ~~**The partitions handed out drawn again.** The merge's fold copies each partition out of its run's
   buffer, and the buffer stays while any record of its run waits, so a page holds its reads and its
   partitions at once, about twice its byte bound; drawing both keeps F118's rule that no buffer of a
   scan's page is allocated past the budget. The default doubled with it, by F118's own reasoning: two
   pages at once a shard, each of the default mebibyte, now beside its reads, and what one partition
-  past a page holds.
+  past a page holds.~~ Since [F134](walked-records-uncopied.md) nothing is copied out of a run's
+  buffer but a record that fills little of it or lies off a boundary, so a wave draws its buffers and
+  those copies, and the merge draws only the pieces a fold over fragments makes.
 - **One message a run, no allocation a record.** The reader answers a run once, a vector of its
   records' payloads, each a slice of the run's one buffer; X17's profile counted the spike's oneshot
   channel and its allocations a record among a partition's costs.
@@ -132,8 +139,9 @@ hold two pages of the default mebibyte ([below](#design-choices)).
   most sixteen, so a node's shards scanning one device at two pages each can hold many more.~~ Since
   [F128](device-time-pace.md) at most four of a node's scan reads are in flight on a device, each
   page's sixteen waiting their turn.
-- **A page holds about twice its byte bound** while it reads, its runs' buffers beside its
-  partitions, which the doubled default pays for (O144).
+- ~~**A page holds about twice its byte bound** while it reads, its runs' buffers beside its
+  partitions, which the doubled default pays for (O144).~~ Since [F134](walked-records-uncopied.md) a
+  page holds its bytes once, its partitions being its runs' buffers; O144 is moot.
 - **A partition the merge reads alone is read alone**: a resident partition's archive after its encode
   step, one evicted since the plan, and every record of a run that could not be read whole.
 - **A wave's reads are issued whole**, so a page that ends sooner than its wave planned, because a

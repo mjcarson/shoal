@@ -198,6 +198,7 @@
   - [F131. Times a row can hold](features/time-types.md)
   - [F132. Whole partitions in answers](features/whole-partitions-in-answers.md)
   - [F133. Large sorted partitions as bounded records](features/bounded-records.md)
+  - [F134. A walked record handed out from its read buffer](features/walked-records-uncopied.md)
 
 # Direction
 
@@ -643,6 +644,7 @@
   - [372. A table's encode steps could be held at a row or two for its shard's life by one slow first step](appendix/resolved/encode-cost-relearned.md)
   - [373. A scan's page held its shard's thread for a whole archived partition's verify and fold](appendix/resolved/whole-record-holds.md)
   - [374. Scan pages each read a large partition and waited for room for its copy, shed with their reads thrown away](appendix/resolved/scan-draws-held-and-waited.md)
+  - [376. A scan's page over dead archived partitions read past its bound to the end of its range](appendix/resolved/dead-archived-bytes-counted.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

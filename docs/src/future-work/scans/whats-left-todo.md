@@ -320,13 +320,13 @@ flowchart LR
     Whole["✅ Whole partitions<br>in answers"]:::done
     Bounded["✅ Large sorted partitions<br>as bounded records"]:::done
     I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
-    O162["O162 A walked record handed<br>out from its read buffer"]
+    O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
     Floor["A scan budget of at least<br>the largest row"]
     O149["O149 Larger WAL segments:<br>what 40 MiB costs a node"]
     Rate["W12's rate read again<br>at O149's segments"]
     O147["O147 A shard's io_uring<br>workers off its cpu"]
     Host["Polled NVMe queues,<br>the WAL apart"]
-    O144["O144 A page's reads let go<br>as they fold (optional)"]:::optional
+    O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
     O145["O145 Partitions together<br>in a step (optional)"]:::optional
     O150["O150 No merge read of a row<br>an insert replaces (optional)"]:::optional
     O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
@@ -405,6 +405,7 @@ flowchart LR
         O165["O165 A get validates its pieces<br>in one call (optional)"]:::optional
         O166["O166 A snapshot cut folds a<br>partition in pieces (optional)"]:::optional
         O167["O167 A merge rewrites every<br>piece (optional)"]:::optional
+        I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
     end
 ```
 
@@ -416,7 +417,10 @@ bounded size**, so a page verifies and folds a bounded record at a time, which c
 [item 373](../../appendix/resolved/whole-record-holds.md),
 found by X19, **done** (2026-11-07, [F133](../../features/bounded-records.md)), its two boxes green: a merge
 writes a sorted partition past 1 MiB as a base and pieces, a page folds a record a step, and a get reads the
-pieces in place, the user's choice; **O162**, a walked record handed out from its read buffer, never copied; and **a scan budget of at
+pieces in place, the user's choice; **O162**, a walked record handed out from its read buffer, never copied, **done**
+(2026-11-07, [F134](../../features/walked-records-uncopied.md)), its box green: every walk reads its archives into
+heap buffers its page carries across threads, a record whole hands out where its read put it, and a page draws its
+reads alone and copy room only for the pieces a fold over fragments makes; and **a scan budget of at
 least the largest row a node admits**, so any row fits alone and waits its turn, never refused for size
 ([the milestones page](milestones.md#m24-scans-on-one-node) lists them).
 **Whole partitions in answers is done** (2026-11-06, [F132](../../features/whole-partitions-in-answers.md)),
@@ -442,7 +446,9 @@ this diagram drew until then. M23's exit found that consolidation is not needed 
 records together a read, so what remains is what a larger segment costs a node's foreground, memory
 and start. W12's rate is read again at the segments O149 sets, since a cheaper mebibyte buys the same
 share more bytes than more device time would. O144 and O145 are optimizations of the rebuilt walk that
-the exit did not take up: optional, after it. O150 and O151 were found by item 351's run (2026-11-01),
+the exit did not take up: optional, after it. O144 is moot since
+[F134](../../features/walked-records-uncopied.md) (2026-11-07): a page holds its bytes once because what it
+hands out is its reads' own buffers, so no copy is left to let them go for, and its box is green. O150 and O151 were found by item 351's run (2026-11-01),
 in the cell's own write path: a merge reads the archived row an insert replaces whole, and a node's
 WAL syncs are bound by its 970 EVO's flushes once the drive is loaded. Both are optional, after M23,
 which reads the cell as it is. O152 was found while F130 was built (2026-11-01): a step's own cpu
@@ -542,7 +548,8 @@ it, dead bytes counting toward its bound. Their boxes are green.
 [O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)
 was found by item 370's fix: a walked archived partition is copied while its run's buffer holds it, so a
 page holds it twice. It ~~is optional, any time, and X19's huge partition prices it~~ is required before M24
-since X19 (2026-11-07), and has left this subgraph for its place before M24.
+since X19 (2026-11-07), and has left this subgraph for its place before M24. It is done (2026-11-07,
+[F134](../../features/walked-records-uncopied.md)), and its box is green.
 [O163](../../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
 was found by X19's huge partition: a partition the budget cannot hold is read, or encoded up to the budget,
 before it is refused. It is optional, and M24's split and floor leave nothing to refuse for size.
@@ -561,6 +568,10 @@ were found building [F133](../../features/bounded-records.md) (2026-11-07): a pa
 records grown to fit an index page's count, a get's load still validates every piece in one call, a snapshot cut
 and an export fold a partition in pieces, and a merge that rewrites a large partition rewrites every piece. Each is
 optional, any time, and none is before M24.
+[Item 376](../../appendix/resolved/dead-archived-bytes-counted.md) was found by a review of O162's design
+(2026-11-07): since F133 a dead archived partition's bytes counted toward no bound of its page, so a page over
+dead partitions read past every one of them to its range's end, ended only by its budget. It is fixed in F134's
+change, and its box is green.
 [Item 375](../../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page)
 was found by F133's timing: a page of a 64 MiB partition in bounded records still delays a get on its shard past
 a millisecond about once a page, at most 2.7 ms, unchanged by a smaller bound. It is to be attributed first; M24's
@@ -688,7 +699,7 @@ flowchart TB
     end
     subgraph after23opt["After M23, optional"]
         direction LR
-        O144["O144 A page's reads let go<br>as they fold (optional)"]:::optional
+        O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
         O145["O145 Partitions together<br>in a step (optional)"]:::optional
         O150["O150 No merge read of a row<br>an insert replaces (optional)"]:::optional
         O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
@@ -703,7 +714,7 @@ flowchart TB
     X19["✅ X19 The edges"]:::done
     Bounded["✅ Large sorted partitions<br>as bounded records"]:::done
     I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
-    O162["O162 A walked record handed<br>out from its read buffer"]
+    O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
     Floor["A scan budget of at least<br>the largest row"]
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]
@@ -766,6 +777,7 @@ flowchart TB
         O165["O165 A get validates its pieces<br>in one call (optional)"]:::optional
         O166["O166 A snapshot cut folds a<br>partition in pieces (optional)"]:::optional
         O167["O167 A merge rewrites every<br>piece (optional)"]:::optional
+        I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
     end
     subgraph anytime["Optional, any time"]
         direction LR

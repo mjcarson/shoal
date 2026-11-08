@@ -99,7 +99,8 @@ says it does until M24 splits such a partition or does not.
   thing F118 promises never happens. Handing a record out from its run's buffer instead of copying it
   would halve what an archived page holds. That is
   [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
-  an optimization, not a fix.
+  an optimization, not a fix, built since as [F134](../../features/walked-records-uncopied.md): a record is
+  now handed out where its read put it, so it is drawn once because it is held once.
 - **Refuse a partition past `SCAN_MAX_BYTES`, 4 MiB**, as the Q36 record put it. That bound is a page's
   answer bytes, not its memory. A node whose budget holds a 6 MiB partition would refuse one, and a
   node of one shard would still shed one of 3 MiB. The budget is what measures memory, so it is what
@@ -110,8 +111,9 @@ says it does until M24 splits such a partition or does not.
 
 ## Invariants to uphold
 
-- **No page holds more than the whole scan budget**, counting every buffer it holds at once: a record's
-  read and its copy, an encode's parts and pieces.
+- **No page holds more than the whole scan budget**, counting every buffer it holds at once: ~~a record's
+  read and its copy~~ a record's read, in whole blocks, and any copy made of it, a fold's pieces, an
+  encode's parts and pieces ([F134](../../features/walked-records-uncopied.md)).
 - **A page refused `ResponseTooLarge` for its budget covered no key**, and its partition alone needs
   more than the whole budget. A page that covered a key is never refused for its budget: it ends short.
 - **`Shed::needed` of a page's draw is what the page would hold**, so `never_fits` is the page's whole
@@ -125,9 +127,12 @@ says it does until M24 splits such a partition or does not.
   [X19](../../future-work/scans/spikes.md#x19-the-edges)'s to decide with the user~~ was decided by
   [X19](../../future-work/scans/the-edges.md#what-it-says-for-the-design) with the user (2026-11-07): it
   splits, from records of bounded size, and keeps a scan budget of at least the largest row, so no partition
-  is refused for size once M24 lands. Until then a partition past half the budget ends its scan by name.
-- **An archived partition is held twice by its page**: [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
-  required before M24 since X19.
+  is refused for size once M24 lands. Until then a partition past half the budget ends its scan by name,
+  ~~archived or resident~~ and since F134 an archived one only past the whole budget.
+- ~~**An archived partition is held twice by its page**: [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
+  required before M24 since X19.~~ Done (2026-11-07, [F134](../../features/walked-records-uncopied.md)):
+  an archived partition is held once, where its read put it. A resident one is still held about twice, its
+  encode steps' parts beside its fold's pieces.
 
 ## Tests
 

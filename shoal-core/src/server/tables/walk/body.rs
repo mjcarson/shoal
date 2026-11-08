@@ -177,7 +177,7 @@ impl PartitionBody {
         self.heads.iter().zip(roots).flat_map(|(head, root)| {
             [
                 head.as_slice(),
-                root.as_slice(),
+                &root[..],
                 &PADDING[..padding_of(root.len())],
             ]
         })
@@ -198,6 +198,7 @@ impl PartitionBody {
 mod tests {
     use super::*;
     use crate::server::budget::Budget;
+    use crate::server::tables::partitions::RecordBytes;
     use crate::shared::partitions::{
         ArchivedSortedPartitionLayout, MaybeRow, PartitionedRow, SortedPartitionLayout,
     };
@@ -265,8 +266,8 @@ mod tests {
         WalkedPartition {
             key,
             rows: counts.iter().sum(),
-            bytes,
-            more: pieces,
+            bytes: bytes.into(),
+            more: pieces.into_iter().map(RecordBytes::from).collect(),
             more_rows: counts[1..].to_vec(),
         }
     }
@@ -368,7 +369,7 @@ mod tests {
             .contains("holds no row"));
         // and an empty piece
         let mut partition = walked(3, &[0..2]);
-        partition.bytes = AlignedVec::new();
+        partition.bytes = RecordBytes::default();
         assert!(PartitionBody::of(vec![partition], Vec::new())
             .unwrap_err()
             .to_string()

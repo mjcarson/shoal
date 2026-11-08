@@ -48,7 +48,9 @@ wire. It leans on [W2](ordering.md) for the order a cursor is a position in and 
   tablet's group from its first page (`shoal/tests/cluster_fixture.rs:2026-2040`). A shard's tablets of
   one table belong to about as many groups as there are copies.
 - **A page's ~~draw~~ admission draws at most 4 MiB** (`SCAN_MAX_BYTES`, `shoal-proto/src/shared/protocol/admin.rs:509`),
-  and its reads draw past it, every archived record twice, its read and its merge's copy; a page that
+  and its reads draw past it, ~~every archived record twice, its read and its merge's copy~~ every archived
+  record once, the heap buffer its read fills, since [F134](../../features/walked-records-uncopied.md) hands a
+  record out where its read put it, and copy room only for the pieces a fold over fragments makes; a page that
   needs more than the whole scan budget is refused `ResponseTooLarge`
   (`shoal-core/src/server/shard/walk.rs:548-566`), ~~by each draw alone~~ counting everything it would
   hold, by its partition's key, once it has covered no key

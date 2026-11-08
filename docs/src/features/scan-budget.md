@@ -85,7 +85,11 @@ its warning reads word for word as before.
    is given back as it learns so, and what it read counts toward the page's byte bound. Since
    [Resolved #374](../appendix/resolved/scan-draws-held-and-waited.md) **a wave draws its partitions'
    copies with their reads, in one draw**, so a page holds a partition's whole need or nothing past its
-   admission, and the merge's draw finds the room already there.
+   admission, and the merge's draw finds the room already there. Since
+   [F134](walked-records-uncopied.md) a record is handed out where its read put it, in a buffer of the
+   heap's, so ~~each partition the wave read is drawn again as its merge folds it~~ **a wave draws the
+   buffers its reads fill, in whole blocks**, the copies its reader makes of a run its records fill little
+   of or a record off a boundary, and **copy room only for the pieces a fold over fragments makes**.
 
 The permits ride the page's call across a routed hop, wait with it in the loop's second inbox, are
 held while it reads, and move into the `WalkPage`, so they drop with the page's bytes once its
@@ -156,6 +160,8 @@ first; the drivers move onto the rebuilt walk at M23, with their own budget or n
   but a page holds every one it read until its merge passes their last records, beside the partitions
   it folded, about twice its bound. No capture yet says what a node's scans hold at their peak
   ([O144](../appendix/optimizations.md#o144-a-scan-page-holds-its-reads-beside-the-partitions-folded-from-them)).
+  Since [F134](walked-records-uncopied.md) a page holds its bytes once, the default about four pages a
+  shard, and it is left where it is.
 - **No figure in a node's stats yet.** The budget's use, peak and sheds are read in process; a
   node's counters of scans are M23's.
 

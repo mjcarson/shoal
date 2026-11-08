@@ -134,6 +134,119 @@ impl Clone for PartitionBytes {
 // SAFETY: both arms are `StableBytes`, and which arm a value is never changes
 unsafe impl StableBytes for PartitionBytes {}
 
+/// The boundary a record read where it lies is handed out at, the widest rkyv aligns any archived
+/// type to, which every archive record starts at since
+/// [item 228](../../../../docs/src/appendix/resolved/aligned-records.md)
+pub const RECORD_BYTES_ALIGN: usize = 16;
+
+/// A record's archived bytes as a walk hands them out, which may cross to another thread
+/// ([F134](../../../../docs/src/features/walked-records-uncopied.md))
+///
+/// A record is either where its read put it, a range of a buffer of the heap's that the read filled
+/// and every other record of that read shares, or bytes of its own: a copy, or what a fold or a
+/// capture made. A glommio [`ReadResult`] never leaves its executor, so a walk's reads fill heap
+/// buffers instead, whose records cross with the page that hands them out.
+///
+/// # Invariants
+///
+/// **A read record is always at a [`RECORD_BYTES_ALIGN`] boundary.** [`RecordBytes::read`] is the
+/// only way to make one, and it copies a record that does not lie at one, so a reader in process
+/// accesses either kind where it lies.
+///
+/// **A read record holds its whole read buffer**, other records' bytes included, until the last
+/// record of that read is dropped; a page's draw on its scan budget covers the buffer for as long as
+/// the page holds any of them.
+#[derive(Clone, Default)]
+pub struct RecordBytes {
+    /// What holds the bytes, private so a read record is made only by [`RecordBytes::read`]
+    held: HeldBytes,
+}
+
+/// What holds a [`RecordBytes`]'s bytes
+#[derive(Clone)]
+enum HeldBytes {
+    /// A range of a heap buffer a read filled, at a sixteen byte boundary, shared with that read's
+    /// other records
+    Read(bytes::Bytes),
+    /// Bytes of their own
+    Owned(AlignedVec),
+}
+
+impl Default for HeldBytes {
+    /// No bytes, of their own
+    fn default() -> Self {
+        HeldBytes::Owned(AlignedVec::new())
+    }
+}
+
+impl RecordBytes {
+    /// A record where its read put it, or a copy of it if it does not lie at a sixteen byte boundary
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The record's range of the buffer its read filled
+    #[must_use]
+    pub fn read(bytes: bytes::Bytes) -> Self {
+        // a record written before item 228, or by a format 1 archive, may lie anywhere: copied so
+        // every reader can access it in place
+        if (bytes.as_ptr() as usize) % RECORD_BYTES_ALIGN != 0 {
+            let mut owned = AlignedVec::with_capacity(bytes.len());
+            owned.extend_from_slice(&bytes);
+            return RecordBytes {
+                held: HeldBytes::Owned(owned),
+            };
+        }
+        RecordBytes {
+            held: HeldBytes::Read(bytes),
+        }
+    }
+
+    /// Whether these are a record where its read put it, never copied
+    #[must_use]
+    pub fn is_read(&self) -> bool {
+        // a read record is a range of its read's buffer
+        matches!(self.held, HeldBytes::Read(_))
+    }
+}
+
+impl From<AlignedVec> for RecordBytes {
+    /// Bytes of their own, as a fold or a capture made them
+    fn from(owned: AlignedVec) -> Self {
+        RecordBytes {
+            held: HeldBytes::Owned(owned),
+        }
+    }
+}
+
+impl Deref for RecordBytes {
+    type Target = [u8];
+
+    /// The record's archived bytes, where they lie
+    fn deref(&self) -> &[u8] {
+        match &self.held {
+            HeldBytes::Read(read) => read,
+            HeldBytes::Owned(owned) => owned,
+        }
+    }
+}
+
+impl std::fmt::Debug for RecordBytes {
+    /// Its length and whether it is where its read put it, never its bytes
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RecordBytes")
+            .field("len", &self.len())
+            .field("read", &self.is_read())
+            .finish()
+    }
+}
+
+// SAFETY: a `bytes::Bytes` changes its pointer or length only through `&mut self`, which a
+// `RecordBytes` never hands out, and the heap buffer behind one a read filled is never written once
+// the read is done: `Bytes::from_owner` reaches it through `AsRef` alone. An `AlignedVec` moves its
+// buffer only through `&mut self` too. Which arm a value is never changes.
+unsafe impl StableBytes for RecordBytes {}
+
 /// A partition read for a get, as the table holds it
 /// ([F133](../../../../docs/src/features/bounded-records.md))
 #[derive(Debug, Clone)]
@@ -2110,6 +2223,30 @@ mod tests {
         ConditionRefusal, SortRange, SortSelect, SortedConditional, SortedExists, SortedGet,
         SortedUpdate, SortedWrite, UnsortedConditional, UnsortedWrite, WriteCondition,
     };
+
+    /// A record a read handed back off a sixteen byte boundary is copied to one, and a record at one
+    /// is kept where it lies, its read's buffer shared, never copied
+    /// ([F134](../../../../docs/src/features/walked-records-uncopied.md))
+    #[test]
+    fn a_record_off_a_boundary_is_copied_and_one_on_it_is_kept_where_it_lies() {
+        use super::RecordBytes;
+        // a buffer at a boundary, as every heap read's is, holding bytes that say where they are
+        let mut owned = rkyv::util::AlignedVec::<16>::with_capacity(64);
+        owned.extend_from_slice(&(0..64u8).collect::<Vec<u8>>());
+        let buffer = bytes::Bytes::from_owner(owned);
+        // a record sixteen bytes in is kept in the buffer, where its read put it
+        let kept = RecordBytes::read(buffer.slice(16..48));
+        assert!(kept.is_read());
+        assert_eq!(kept.as_ptr(), buffer[16..].as_ptr());
+        assert_eq!(&kept[..], &buffer[16..48]);
+        // one eight bytes in, as an archive from before item 228 may hold, is copied to a boundary
+        let copied = RecordBytes::read(buffer.slice(8..40));
+        assert!(!copied.is_read());
+        assert_eq!(copied.as_ptr() as usize % super::RECORD_BYTES_ALIGN, 0);
+        assert_eq!(&copied[..], &buffer[8..40]);
+        // and either says only its length and kind
+        assert_eq!(format!("{kept:?}"), "RecordBytes { len: 32, read: true }");
+    }
 
     /// A table's map holds a loaded partition by pointer, never its row inline (item 150)
     ///

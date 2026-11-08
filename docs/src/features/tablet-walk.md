@@ -81,7 +81,9 @@ unless set, one partition always. Three steps make it:
    alone as its merge reaches it. Since [F127](folds-in-steps.md) a scan's page hands a partition it
    folded out in pieces of at most 64 KiB (`WalkedPartition::more`, read whole by `walked_rows`), and
    since [F132](whole-partitions-in-answers.md) each piece's live rows beside it (`more_rows`), which a
-   chunk of a scan's answer in partitions names. A
+   chunk of a scan's answer in partitions names. Since [F134](walked-records-uncopied.md) every archive
+   read of a walk fills a buffer of the heap's, which the page's answer carries across threads, and a
+   record whose every row is live is handed out where its read put it (`RecordBytes`), never copied. A
    record whose archive was removed
    under the page has moved: it is looked up again in the map as it is now, and left out if the
    map no longer holds it.

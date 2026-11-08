@@ -26,13 +26,13 @@ use crate::server::messages::{Answer, LoadedPartition, QueryMetadata, SealReply,
 use crate::server::replication::digest::{hash_partition, PartitionDigest, PendingDigest};
 use crate::server::replication::{CommandResult, ResultKind};
 use crate::server::stage_profile::{StageOp, StageStamps};
-use crate::server::tables::partitions::SortedPartition;
+use crate::server::tables::partitions::{RecordBytes, SortedPartition};
 use crate::server::tables::storage::fs::{ChainRead, MAX_BASE_RECORDS};
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
 use crate::server::steps::Steps;
 use crate::server::tables::walk::{
-    aligned, ArchivedWalk, Captured, PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
+    aligned, ArchivedWalk, Captured, Folded, PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -3104,7 +3104,7 @@ where
     fn walk_pieces<'a>(
         key: u64,
         parts: Vec<WalkPart>,
-        archived: Option<ChainRead>,
+        archived: Option<ChainRead<RecordBytes>>,
         steps: &'a mut Steps,
     ) -> WalkFolding<'a> {
         Box::pin(async move {
@@ -3123,13 +3123,13 @@ where
             let mut base_held = Vec::with_capacity(base.len());
             for record in base {
                 let len = record.len();
-                base_held.push(ValidatedArchive::<SortedPartition<R>, ReadResult>::new(record).map_err(named)?);
+                base_held.push(ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(record).map_err(named)?);
                 steps.take(len).await;
             }
             let mut fragments_held = Vec::with_capacity(fragments.len());
             for record in fragments {
                 let len = record.len();
-                fragments_held.push(ValidatedArchive::<SortedPartition<R>, ReadResult>::new(record).map_err(named)?);
+                fragments_held.push(ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(record).map_err(named)?);
                 steps.take(len).await;
             }
             // its rows read in order once, the fragments laid over its base and pieces
@@ -3210,7 +3210,10 @@ where
 
     /// Make the partition a walk hands out from an archived record, a resident copy, or both
     ///
-    /// An archived record with no tombstone is handed out as it lies. A resident overlay is
+    /// An archived record handed in alone is never copied: every row of it live, it is handed out as
+    /// it lies, and one holding a tombstone, which no merge writes, is said so, for its page to draw
+    /// its copy and hand it back as a whole copy to strip
+    /// ([F134](../../../../docs/src/features/walked-records-uncopied.md)). A resident overlay is
     /// merged over its archived rows as a read merges it, and a resident copy holding tombstones
     /// has them taken out, so every partition handed out holds its live rows alone.
     ///
@@ -3223,7 +3226,7 @@ where
         key: u64,
         archived: Option<&[u8]>,
         resident: Option<&[u8]>,
-    ) -> Result<Option<(u32, AlignedVec)>, ServerError> {
+    ) -> Result<Option<Folded>, ServerError> {
         // a record that does not validate is named by its key
         let named = |error: rkyv::rancor::Error| {
             ServerError::GlommioGeneric(format!(
@@ -3232,7 +3235,8 @@ where
         };
         let partition = match (archived, resident) {
             (None, None) => return Ok(None),
-            // an archived record alone passes through unless it holds a tombstone
+            // an archived record alone is handed out as it lies, validated and its live rows counted,
+            // unless it holds a tombstone
             (Some(archived), None) => {
                 let access = <SortedPartition<R> as RkyvSupport>::access(archived).map_err(named)?;
                 let live = access.live_row_values().count();
@@ -3242,9 +3246,10 @@ where
                 // truncation cannot happen: a partition's rows are far below u32
                 #[allow(clippy::cast_possible_truncation)]
                 if live == access.rows.len() {
-                    return Ok(Some((live as u32, aligned(archived))));
+                    return Ok(Some(Folded::AsItLies(live as u32)));
                 }
-                SortedPartition::<R>::deserialize(access).map_err(named)?
+                // its copy made only once its page has drawn it, handed back as a whole copy
+                return Ok(Some(Folded::Strip));
             }
             // the resident rows, over the archived ones if there are any
             (archived, Some(resident)) => {
@@ -3266,7 +3271,7 @@ where
         // truncation cannot happen: a partition's rows are far below u32
         #[allow(clippy::cast_possible_truncation)]
         let rows = partition.rows.len() as u32;
-        Ok(Some((rows, RkyvSupport::serialize(&partition)?)))
+        Ok(Some(Folded::Made(rows, RkyvSupport::serialize(&partition)?)))
     }
 
     /// Drop every resident partition of some tablets, whatever generation it is stamped with

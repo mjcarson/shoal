@@ -1512,5 +1512,10 @@ mod tests {
         assert_send::<super::Reply>();
         // and a lane handed to the executor hosting its slot, which crosses by design (F84)
         assert_send::<crate::server::peer::handoff::HandedLane>();
+        // and a walk's page, whose answer reaches whoever asked from the executor hosting its tablet,
+        // its records where their reads put them (F134): a glommio read's buffer, which never leaves
+        // its executor, would compile here inside `ServerMsg::Walk` and fail this
+        assert_send::<crate::server::shard::walk::WalkPage>();
+        assert_send::<crate::server::tables::RecordBytes>();
     }
 }

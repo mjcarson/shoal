@@ -225,7 +225,8 @@ of gets alone made none past 1 ms. The third of three runs:
   get a page still passed 1 ms, and a quarter of the bound made it no shorter. It is filed as
   [item 375](../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page),
   not attributed: the page's fresh memory, about 128 MiB of reads and copies, is the first suspect,
-  which M24's split and O162 each cut.
+  which M24's split and O162 each cut. O162 is built as [F134](walked-records-uncopied.md), whose page
+  has this timing run again on it.
 - **Records are about three quarters of the bound.** The cut is by the rows' counted bytes, which
   count more than these rows archive: 2 MiB came to 3 records and 64 MiB to 85, not 64. Each record
   more is a read and a 16 byte slot more.

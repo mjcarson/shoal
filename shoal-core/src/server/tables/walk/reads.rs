@@ -34,10 +34,15 @@
 //!
 //! **A wave is planned only once every partition of the one before it was taken**, so one reader
 //! at a time answers a page, and the answers of a wave name partitions still ahead of its merge.
+//!
+//! **A wave draws the heap buffers its reads fill, never less**: each read's span aligned out to
+//! its map's read alignment, and the copies its reader makes, a run's whose records fill less than
+//! half its buffer and a record's that lies off a sixteen byte boundary
+//! ([F134](../../../../../docs/src/features/walked-records-uncopied.md)). Every other record is
+//! handed out where its read put it, and its buffer is held as long as any of them is.
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::StreamExt;
-use glommio::io::ReadResult;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -46,10 +51,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{event, Level};
 
-use super::{chain_bytes, ArchivedWalk, PageDraws, PendingWalk, WalkRows};
+use super::{aligned, chain_bytes, chain_need, misaligned_copy, ArchivedWalk, PageDraws, PendingWalk, WalkRows};
 use crate::server::budget::Shed;
 use crate::server::faults;
 use crate::server::scans::{PageWatch, PagePace};
+use crate::server::tables::partitions::RecordBytes;
 use crate::server::tables::storage::fs::map::{run_ranges, ArchiveEntry};
 use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
 use crate::server::ServerError;
@@ -78,12 +84,13 @@ pub(super) enum ReadState {
     Unplanned,
     /// In a wave, its read not answered yet
     Planned,
-    /// Read in a run: its payload, or why it was refused, as a read of it alone would answer
-    Record(Result<ReadResult, ServerError>),
+    /// Read in a run: its payload, or why it was refused, as a read of it alone would answer, where
+    /// the run's read put it or copied out of a run its records fill little of (F134)
+    Record(Result<RecordBytes, ServerError>),
     /// Read alone as a chain: every record of it, each verified apart and none folded, or none if
     /// the map no longer holds it, and whether it was looked up again
     /// ([F133](../../../../../docs/src/features/bounded-records.md))
-    Chain(Result<(Option<ChainRead>, bool), ServerError>),
+    Chain(Result<(Option<ChainRead<RecordBytes>>, bool), ServerError>),
     /// Its run could not be read whole, so its merge reads it alone
     Alone,
 }
@@ -112,7 +119,17 @@ pub(super) struct Ahead {
 #[derive(Debug)]
 enum Issue {
     /// A run of whole records, as a range of the wave's records in disk order
-    Run(Range<usize>),
+    Run {
+        /// Its records, as a range of the wave's records in disk order
+        run: Range<usize>,
+        /// Whether its records fill so little of its buffer that its reader copies them out and
+        /// lets the buffer go (F134)
+        copy: bool,
+        /// The bytes of the heap buffer its read fills
+        buffer: u64,
+        /// What its wave drew for it: its buffer and the copies its reader makes
+        drawn: u64,
+    },
     /// A partition written as fragments or in pieces, read alone a record at a time
     Chain {
         /// Its number among the partitions the page looked ahead to
@@ -134,10 +151,23 @@ impl Issue {
     fn bytes(&self, entries: &[ArchiveEntry]) -> u64 {
         // a run from its first record's checksum to its last record's end
         match self {
-            Issue::Run(run) => span_of(&entries[run.clone()]),
+            Issue::Run { run, .. } => span_of(&entries[run.clone()]),
             Issue::Chain { chain, .. } => chain_bytes(chain),
         }
     }
+}
+
+/// Where one read of a run starts: its lowest record's checksum
+///
+/// # Arguments
+///
+/// * `run` - The run's records
+fn span_start(run: &[ArchiveEntry]) -> u64 {
+    // the records of a run are in offset order, but its start is taken whatever their order
+    run.iter()
+        .map(|entry| entry.offset.saturating_sub(RECORD_LEAD))
+        .min()
+        .unwrap_or(0)
 }
 
 /// The bytes one read of a run spans, from its first record's checksum to its furthest end
@@ -163,7 +193,9 @@ enum Answer {
         /// Where the run starts among the wave's records in disk order
         first: usize,
         /// Each record's payload, or why it was refused
-        records: Vec<Result<ReadResult, ServerError>>,
+        records: Vec<Result<RecordBytes, ServerError>>,
+        /// The bytes its reader let go: its buffer, once its records were copied out of it (F134)
+        freed: u64,
     },
     /// A run that could not be read whole, whose records the merge reads alone
     Failed {
@@ -171,13 +203,16 @@ enum Answer {
         first: usize,
         /// How many records it holds
         len: usize,
+        /// What its wave drew for it, which nothing holds now, so the merge's reads of its records
+        /// alone find the room (F134)
+        freed: u64,
     },
     /// A chain read alone
     Chain {
         /// Its number among the partitions the page looked ahead to
         seq: u64,
         /// Its records, or none if the map no longer holds it, and whether it was looked up again
-        read: Result<(Option<ChainRead>, bool), ServerError>,
+        read: Result<(Option<ChainRead<RecordBytes>>, bool), ServerError>,
     },
 }
 
@@ -205,6 +240,9 @@ pub(super) struct PageReads {
     reader: Option<glommio::Task<()>>,
     /// What the page's readers counted
     figures: Rc<ReaderFigures>,
+    /// The bytes the page's readers let go since its merge last asked, which the page holds no
+    /// longer (F134)
+    freed: u64,
 }
 
 impl std::fmt::Debug for PageReads {
@@ -311,15 +349,18 @@ impl PageReads {
     fn take(&mut self, answer: Answer) {
         match answer {
             // each record of a run on its partition, verified as a read of it alone would be
-            Answer::Run { first, records } => {
+            Answer::Run { first, records, freed } => {
+                self.freed = self.freed.saturating_add(freed);
                 for (at, record) in records.into_iter().enumerate() {
                     if let Some(ahead) = self.slot(first + at) {
                         ahead.state = ReadState::Record(record);
                     }
                 }
             }
-            // a run that failed whole leaves each of its records to be read alone
-            Answer::Failed { first, len } => {
+            // a run that failed whole leaves each of its records to be read alone, in the room
+            // its read held
+            Answer::Failed { first, len, freed } => {
+                self.freed = self.freed.saturating_add(freed);
                 for at in first..first + len {
                     if let Some(ahead) = self.slot(at) {
                         ahead.state = ReadState::Alone;
@@ -355,6 +396,13 @@ impl PageReads {
         // a number behind the front was taken already
         let at = usize::try_from(seq.checked_sub(self.front)?).ok()?;
         self.ahead.get_mut(at)
+    }
+
+    /// The bytes the page's readers let go since this was last asked, which the page's draws count
+    /// as held no longer (F134)
+    pub(super) fn take_freed(&mut self) -> u64 {
+        // each byte let go counted once
+        std::mem::take(&mut self.freed)
     }
 
     /// The archive reads the page's readers issued
@@ -413,7 +461,12 @@ impl PendingWalk {
         // the wave's whole records with their partitions' numbers, and its reads by when needed
         let mut records: Vec<(ArchiveEntry, u64)> = Vec::new();
         let mut issue: Vec<(u64, Issue)> = Vec::new();
+        // what the wave holds once read: the heap buffers its reads fill and the copies its readers
+        // make; and the pieces its merge's folds over fragments will make (F134)
         let mut wave_bytes = 0u64;
+        let mut copy_bytes = 0u64;
+        // what the planned partitions may hold at most, for item 370's judgement of the next
+        let mut planned_need = 0u64;
         // a wave holds at most what its device gives its scans in a second, so a page its device
         // holds back reads no further ahead than it can hand out soon (F128)
         let second = pace.map(|pace| pace.device().second_bytes());
@@ -456,23 +509,29 @@ impl PendingWalk {
             if !shadowed && matches!(ahead.state, ReadState::Unplanned) {
                 // a whole record goes into a run, and a chain is read alone
                 let partition_bytes = chain_bytes(&ahead.chain);
-                // past the wave's first partition, none the budget could not hold with the rest,
-                // each beside the copy its merge makes and a run's gap: a wave read ahead of a
-                // first partition the budget holds alone left it no room, and the page was shed
-                // on every ask (item 370)
-                let wave_need = planned_bytes
-                    .saturating_add(partition_bytes)
-                    .saturating_mul(2)
-                    .saturating_add((planned as u64 + 1).saturating_mul(RUN_GAP));
+                // what it may hold at most: its records' buffers as if each were read alone, with a
+                // run's gap, and the pieces a fold over its fragments makes, which no other record
+                // of it needs since each is handed out where its read put it (F134)
+                let folded = if ahead.chain.fragments.is_empty() { 0 } else { partition_bytes };
+                let need = chain_need(&map, &ahead.chain)
+                    .saturating_add(folded)
+                    .saturating_add(RUN_GAP);
+                // past the wave's first partition, none the budget could not hold with the rest: a
+                // wave read ahead of a first partition the budget holds alone left it no room, and
+                // the page was shed on every ask (item 370)
+                let wave_need = planned_need.saturating_add(need);
                 if planned > 0 && draws.as_deref().is_some_and(|draws| !draws.could_hold(wave_need)) {
                     break;
                 }
+                planned_need = wave_need;
+                copy_bytes = copy_bytes.saturating_add(folded);
                 // a partition in pieces is read alone as a chain is, never as its base in a run,
                 // which would hand out its first record's rows alone (F133)
                 if ahead.chain.is_single() {
                     records.push((ahead.chain.base, seq));
                 } else {
-                    wave_bytes += partition_bytes;
+                    // a record a buffer, each handed out where its read put it
+                    wave_bytes = wave_bytes.saturating_add(chain_need(&map, &ahead.chain));
                     issue.push((
                         seq,
                         Issue::Chain {
@@ -495,19 +554,43 @@ impl PendingWalk {
         let (entries, slots): (Vec<ArchiveEntry>, Vec<u64>) = records.into_iter().unzip();
         for run in run_ranges(&entries, RUN_GAP, RUN_SPAN) {
             // a run is needed from its first partition in key order, and its read spans its
-            // records' checksums and the bytes between them
+            // records' checksums and the bytes between them, in whole blocks
             let need = slots[run.clone()].iter().copied().min().unwrap_or(u64::MAX);
-            wave_bytes += span_of(&entries[run.clone()]);
-            issue.push((need, Issue::Run(run)));
+            let run_records = &entries[run.clone()];
+            let buffer = map.read_buffer_len(span_start(run_records), span_of(run_records));
+            // a run whose records fill less than half its buffer is copied out and its buffer let
+            // go, so a page of scattered small records holds their bytes, never a block each; any
+            // other's records are handed out where the read put them, but for a record that lies
+            // off a boundary, which is copied (F134)
+            let held: u64 = run_records.iter().map(|entry| entry.size as u64).sum();
+            let copy = held.saturating_mul(2) < buffer;
+            let copies = if copy {
+                held
+            } else {
+                run_records.iter().map(misaligned_copy).sum()
+            };
+            let drawn = buffer.saturating_add(copies);
+            wave_bytes = wave_bytes.saturating_add(drawn);
+            issue.push((
+                need,
+                Issue::Run {
+                    run,
+                    copy,
+                    buffer,
+                    drawn,
+                },
+            ));
         }
         // issued in the order the merge needs them, so its next partition is never queued behind
         // ones it reaches later
         issue.sort_unstable_by_key(|(need, _)| *need);
         // the whole wave drawn before any of it is read, so no buffer is read past the budget (F118),
-        // and its partitions' merge copies with it, so a page never holds its reads while it waits for
-        // room for their copies ([item 374](../../../../../docs/src/appendix/resolved/scan-draws-held-and-waited.md))
+        // and the pieces its merge's folds will make with it, so a page never holds its reads while it
+        // waits for room for what its folds make
+        // ([item 374](../../../../../docs/src/appendix/resolved/scan-draws-held-and-waited.md)); a
+        // record handed out where its read put it needs no more (F134)
         if let Some(draws) = draws {
-            if let Err(shed) = draws.cover_ahead(wave_bytes, planned_bytes).await {
+            if let Err(shed) = draws.cover_ahead(wave_bytes, copy_bytes).await {
                 return Ok(Err(shed));
             }
         }
@@ -651,7 +734,12 @@ async fn read_one(
     // what the read takes of its device, which its place among the device's scan reads counts
     let bytes = issue.bytes(&entries);
     match issue {
-        Issue::Run(run) => {
+        Issue::Run {
+            run,
+            copy,
+            buffer,
+            drawn,
+        } => {
             figures.issued.set(figures.issued.get() + 1);
             let records = &entries[run.clone()];
             // one read of the run, every record in it verified apart, its archive let go whether
@@ -675,7 +763,8 @@ async fn read_one(
                     },
                     None => None,
                 };
-                let read = map.read_run_each(&archive, records).await;
+                // into a buffer of the heap's, whose records cross with the page (F134)
+                let read = map.read_run_shared(&archive, records).await;
                 drop(place);
                 let released = archive.release().await;
                 let read = read?;
@@ -684,10 +773,25 @@ async fn read_one(
             }
             .await;
             match read {
-                Ok(records) => Answer::Run {
-                    first: run.start,
-                    records,
-                },
+                Ok(mut records) => {
+                    // a run its records fill little of is copied out, its buffer let go with the last
+                    // of its records (F134)
+                    let freed = if copy {
+                        for record in records.iter_mut().flatten() {
+                            if record.is_read() {
+                                *record = RecordBytes::from(aligned(record));
+                            }
+                        }
+                        buffer
+                    } else {
+                        0
+                    };
+                    Answer::Run {
+                        first: run.start,
+                        records,
+                        freed,
+                    }
+                }
                 // an archive gone under the page, or a read that failed whole: each record is
                 // read alone as the merge reaches it, followed to where it moved as a read of it
                 // alone would be
@@ -696,6 +800,7 @@ async fn read_one(
                     Answer::Failed {
                         first: run.start,
                         len: run.len(),
+                        freed: drawn,
                     }
                 }
             }
@@ -723,7 +828,7 @@ async fn read_one(
             };
             Answer::Chain {
                 seq,
-                read: map.read_records_from(key, chain).await,
+                read: map.read_records_from::<RecordBytes>(key, chain).await,
             }
         }
     }
@@ -742,7 +847,9 @@ mod tests {
     };
     use crate::server::tables::storage::fs::map::write_record;
     use crate::server::tables::storage::fs::ArchiveMap;
-    use crate::server::tables::walk::{aligned, ArchivedWalk, PageDraws, PendingWalk, WalkBounds, WalkRows, PACED_BOUND};
+    use crate::server::tables::walk::{
+        ArchivedWalk, Folded, PageDraws, PendingWalk, WalkBounds, WalkRows, PACED_BOUND,
+    };
     use crate::server::ServerError;
     use crate::shared::identity::TableId;
     use futures::AsyncWriteExt;
@@ -865,8 +972,9 @@ mod tests {
         _key: u64,
         archived: Option<&[u8]>,
         _resident: Option<&[u8]>,
-    ) -> Result<Option<(u32, AlignedVec)>, ServerError> {
-        Ok(archived.map(|bytes| (1, aligned(bytes))))
+    ) -> Result<Option<Folded>, ServerError> {
+        // every archived record handed out as it lies, as a table's fold hands one out (F134)
+        Ok(archived.map(|_| Folded::AsItLies(1)))
     }
 
     /// A page of the table's archived partitions in a range, nothing resident
@@ -1067,7 +1175,13 @@ mod tests {
                 records.push((Some(key * 10), 4096));
                 records.push((None, 64 << 10));
             }
-            write(&map, &records, 1).await;
+            let written = write(&map, &records, 1).await;
+            // the heap buffer each run's read fills: its record and checksum in whole blocks (F134)
+            let buffers: u64 = written
+                .iter()
+                .filter(|entry| entry.key != u64::MAX)
+                .map(|entry| map.read_buffer_len(entry.offset - 8, entry.size as u64 + 8))
+                .sum();
             // a budget and a device of the page's own, and its reads held once drawn and paced
             let budget = Budget::new("a test's scan budget", 64 << 20);
             let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
@@ -1085,20 +1199,21 @@ mod tests {
             // every one of the six is in flight before any is answered
             const { assert!(READS_IN_FLIGHT >= 6) };
             held_reads(before + 6).await;
-            // the wave was drawn whole before any of it was read, a record and its checksum a run,
-            // and its partitions' copies with it, so the page never holds its reads while it waits for
-            // room for their copies (item 374)
+            // the wave was drawn whole before any of it was read, a record and its checksum a run in
+            // the heap buffer its read fills, and nothing for a copy, since each record is handed out
+            // where its read put it (F134)
             let spans = 6 * (4096 + 8);
-            assert_eq!(budget.used(), spans + 6 * 4096, "the page's reads and copies were not drawn before they were issued");
+            assert_eq!(budget.used(), buffers, "the page's reads were not drawn as the buffers they fill before they were issued");
             // and each read was paced by its device before it was issued
             assert!(device.idle_bytes() >= spans, "{} paced of {spans}", device.idle_bytes());
             faults::hold_page_reads(TableId::of(TABLE).0, false);
             let page = reading.await.expect("the page");
             assert_eq!(keys_of(&page, |_| 1), vec![10, 20, 30, 40, 50, 60]);
             assert_eq!(page.reads, 6);
-            // the partitions it handed out were drawn beside the wave, with it, and every draw is
+            // every partition handed out where its read put it, never copied, and the wave's draw
             // given back once the page's bytes drop
-            assert_eq!(budget.used(), spans + 6 * 4096);
+            assert!(page.partitions.iter().all(|partition| partition.bytes.is_read()));
+            assert_eq!(budget.used(), buffers);
             drop(page);
             assert_eq!(budget.used(), 0);
             map.close_all().await.unwrap();
@@ -1122,8 +1237,19 @@ mod tests {
             let failures = map.integrity.checksum_failures.get();
             let archive = map.get_archive(&written[0].archive).await.unwrap();
             let records = map.read_run_each(&archive, &written).await.expect("the run was read");
-            archive.release().await.unwrap();
             assert_eq!(map.integrity.checksum_failures.get(), failures + 1);
+            // and the read a walk makes into a buffer of the heap's judges each record the same,
+            // counted once more and refused with the same error (F134)
+            let shared = map.read_run_shared(&archive, &written).await.expect("the run was read");
+            archive.release().await.unwrap();
+            assert_eq!(map.integrity.checksum_failures.get(), failures + 2);
+            let shared_refused = shared[1].as_ref().expect_err("a flipped byte read as valid in a shared run");
+            assert_eq!(format!("{shared_refused:?}"), format!("{:?}", records[1].as_ref().unwrap_err()));
+            for (entry, record) in [(&written[0], &shared[0]), (&written[2], &shared[2])] {
+                let payload = record.as_ref().expect("a sound record beside a corrupt one");
+                assert_eq!(&payload[..], &payload_of(entry.key, 1, entry.size)[..]);
+                assert!(payload.is_read(), "a sound record of a shared run was copied");
+            }
             let lone = map.read_record(&written[1]).await.expect_err("a flipped byte read as valid");
             let refused = records[1].as_ref().expect_err("a flipped byte read as valid in a run");
             assert!(
@@ -1156,6 +1282,89 @@ mod tests {
                 .expect("a page beside a corrupt record");
             assert_eq!(keys_of(&short, |_| 1), vec![10, 20]);
             assert_eq!(short.reads, 1);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// The records of one run are handed out where the run's one read put them: each in the same
+    /// buffer, at its own offset's place in it, at a sixteen byte boundary, never copied, and the
+    /// page draws the buffer and nothing more
+    /// ([F134](../../../../../docs/src/features/walked-records-uncopied.md))
+    #[test]
+    fn a_runs_records_are_handed_out_from_its_one_buffer() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // four records side by side, so they are one run, and each fills most of its share
+            let written = write(&map, &[(Some(10), 3000), (Some(20), 1000), (Some(30), 5000), (Some(40), 2000)], 1).await;
+            let start = written[0].offset - 8;
+            let end = written[3].offset + written[3].size as u64;
+            let buffer = map.read_buffer_len(start, end - start);
+            // a scan's page of them, drawn from a budget of its own
+            let budget = Budget::new("a test's scan budget", 64 << 20);
+            let draws = PageDraws::new(budget.clone(), 0, 0);
+            let page = page_of(&map, 0, 1000, true)
+                .finish(Steps::yielding(), Some(draws), None)
+                .await
+                .expect("the page");
+            assert_eq!(keys_of(&page, |_| 1), vec![10, 20, 30, 40]);
+            assert_eq!(page.reads, 1, "the four were not read as one run");
+            // each where the read put it: one buffer, each record at its own offset's place in it
+            let first = page.partitions[0].bytes.as_ptr() as u64;
+            for (partition, entry) in page.partitions.iter().zip(&written) {
+                assert!(partition.bytes.is_read(), "partition {} was copied", partition.key);
+                assert_eq!(partition.bytes.as_ptr() as usize % 16, 0, "partition {} lies off a boundary", partition.key);
+                let at = partition.bytes.as_ptr() as u64 - first;
+                assert_eq!(at, entry.offset - written[0].offset, "partition {} is not in its run's buffer", partition.key);
+            }
+            // the page drew the buffer its read filled, and no copy
+            assert_eq!(budget.used(), buffer);
+            drop(page);
+            assert_eq!(budget.used(), 0);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A run whose records fill less than half the buffer its read fills is copied out by its
+    /// reader and its buffer let go, so a page of scattered small records holds their bytes, never a
+    /// block each; the page draws the buffer and the copies before it reads
+    /// ([F134](../../../../../docs/src/features/walked-records-uncopied.md))
+    #[test]
+    fn a_run_its_records_fill_little_of_is_copied_out() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // three records of 64 bytes, each 64 KiB of other bytes from the next, a run each
+            let mut records = Vec::new();
+            for key in 1..=3u64 {
+                records.push((Some(key * 10), 64));
+                records.push((None, 64 << 10));
+            }
+            let written = write(&map, &records, 1).await;
+            let drawn: u64 = written
+                .iter()
+                .filter(|entry| entry.key != u64::MAX)
+                .map(|entry| map.read_buffer_len(entry.offset - 8, entry.size as u64 + 8) + entry.size as u64)
+                .sum();
+            // a scan's page of them
+            let budget = Budget::new("a test's scan budget", 64 << 20);
+            let draws = PageDraws::new(budget.clone(), 0, 0);
+            let page = page_of(&map, 0, 1000, true)
+                .finish(Steps::yielding(), Some(draws), None)
+                .await
+                .expect("the page");
+            assert_eq!(keys_of(&page, |_| 1), vec![10, 20, 30]);
+            // each a copy of its own, its bytes the record's, at a boundary
+            for partition in &page.partitions {
+                assert!(!partition.bytes.is_read(), "partition {} pins a block for 64 bytes", partition.key);
+                assert_eq!(partition.bytes.as_ptr() as usize % 16, 0);
+            }
+            // drawn as each buffer and its copy, before any was read, and given back with the page
+            assert_eq!(budget.used(), drawn);
+            drop(page);
+            assert_eq!(budget.used(), 0);
             map.close_all().await.unwrap();
         });
     }

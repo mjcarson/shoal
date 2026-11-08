@@ -229,6 +229,9 @@ No partition may fail or go missing from a scan, so M24 splits, and refuses no p
   whole partition.
 - **A walked archived record handed out from its read buffer**, never copied
   ([O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it)).
+  **Done** (2026-11-07, [F134](../../features/walked-records-uncopied.md)): every walk reads its archives into
+  heap buffers its page carries across threads, a whole record is handed out where its read put it, and a page
+  draws copy room only for what a fold over fragments makes.
 - **A scan budget's floor of the largest row a node admits**, so any row fits alone and waits its turn,
   never refused for size.
 

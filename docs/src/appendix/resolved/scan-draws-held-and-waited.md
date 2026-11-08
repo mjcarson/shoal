@@ -78,7 +78,11 @@ nothing measurable.
 ## Invariants to uphold
 
 - **A page never holds part of a partition's need while it waits for the rest**: a wave draws its reads and
-  their copies together.
+  ~~their copies~~ the pieces its folds will make together. Since [F134](../../features/walked-records-uncopied.md)
+  a record is handed out where its read put it, so a partition's need is its read alone unless fragments lie
+  over it, whose fold makes pieces of its own: only those are drawn ahead. A read that followed a moved
+  partition onto fragments its view did not name draws its fold's pieces at the merge, the one place a page may
+  wait while it holds a read.
 - **A merge's cover of a partition its wave drew finds the room already drawn**, and draws nothing.
 - **A partition past the whole budget is still refused by name at once** (item 370): the wave's single draw is
   judged whole.
@@ -89,7 +93,7 @@ nothing measurable.
   shed now, but on the lab a listing of 32 objects of 16 MiB was shed 1,870 to 5,270 times, titan's budget of
   40 MiB holding one such partition's read and copy at a time. A budget whose waiters are served in turn, as a
   device's scan takes are since item 355, would cut the round trips; M24's floor of the largest row and O162's
-  single copy let two such rows in at once.
+  single copy let two such rows in at once, ~~O162~~ built as [F134](../../features/walked-records-uncopied.md).
 - A page's admission still draws its byte bound first, so with many pages admitted at once a partition needing
   nearly the whole budget may wait until most of them are done.
 - **A wave draws a copy for every partition it reads, whether or not its merge copies it.** A page whose filter
@@ -99,14 +103,17 @@ nothing measurable.
   ([the record](../../future-work/scans/the-edges.md#e4-a-filter-that-keeps-nothing)). The same draw refuses an
   archived partition whose read and copy pass the budget before it is read, where it was read first (a 17 MiB
   one, 178 ms). [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
-  required before M24, removes the copy, and with it this half of the draw.
+  required before M24, removes the copy, and with it this half of the draw. ~~Open~~ Done (2026-11-07,
+  [F134](../../features/walked-records-uncopied.md)): a wave draws the heap buffers its reads fill and the
+  pieces a fold over fragments makes, and nothing for a record handed out as it lies; E4 run again on it is on
+  F134's page.
 
 ## Tests
 
 | Test | Where | Breaks if |
 | --- | --- | --- |
-| `a_page_holds_no_read_while_it_waits_for_its_copy` | `shoal/tests/scan_edges.rs` | A page reads its partition while another holds the room its copy needs, or is refused where it should wait |
-| `a_scan_page_keeps_its_reads_in_flight` | `shoal-core/src/server/tables/walk/reads.rs` | A wave's reads are drawn without their partitions' copies, or the copies are drawn twice |
+| `a_page_holds_no_read_while_it_waits_for_its_copy` | `shoal/tests/scan_edges.rs` | A page reads its partition while another holds the room its copy needs, or is refused where it should wait; since F134 its partitions have a fragment over each, whose fold makes the pieces it waits for room for |
+| `a_scan_page_keeps_its_reads_in_flight` | `shoal-core/src/server/tables/walk/reads.rs` | ~~A wave's reads are drawn without their partitions' copies, or the copies are drawn twice~~ A wave's reads are not drawn as the buffers they fill before they are issued, or a copy is drawn for a record handed out as it lies (F134) |
 
 ## Related
 
