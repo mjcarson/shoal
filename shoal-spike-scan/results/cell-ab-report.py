@@ -8,6 +8,8 @@ whether the ranges are disjoint, which is all a difference is judged by.
     python3 -I shoal-spike-scan/results/cell-ab-report.py shoal-spike-scan/results/found-<item>/cell
 """
 
+import datetime
+import gzip
 import json
 import os
 import re
@@ -88,6 +90,72 @@ def peak_resident(capture):
     return peaks
 
 
+def written_rates(run):
+    """Each host's MiB written a second over a run to the devices its roots are on, summed
+
+    The counters span the run's warm-up and its measured window together, as /proc/diskstats read
+    before and after it does. They are a root's device's, an LV on the Zen1 hosts, which counts no
+    flush: a WAL mode's flushes are read from the whole NVMe's samples instead (`nvme_flushes`).
+
+    Arguments:
+        run: the run
+    """
+    rates = {}
+    for entry in run.get("devices") or []:
+        devices = entry.get("devices") or []
+        secs = max((device.get("secs") or 0 for device in devices), default=0)
+        if secs:
+            written = sum(device.get("written_bytes", 0) for device in devices)
+            rates[entry.get("host")] = written / secs / (1 << 20)
+    return rates
+
+
+def nvme_flushes(mem_dir, host, low, high):
+    """A host's whole NVMe's flushes a second between two times, from a side-round's samples
+
+    The samples are m23-fall-sample.sh's, every host's /proc/diskstats each second; a flush is
+    the 18th stat of a whole device's line (F138, O151). None without samples for the host.
+
+    Arguments:
+        mem_dir: the side-round's memory directory, where its samples are
+        host: the host
+        low: the window's start, unix seconds
+        high: its end
+    """
+    path = os.path.join(mem_dir, "samples-%s.log.gz" % host)
+    if not os.path.exists(path):
+        return None
+    points = []
+    at = None
+    with gzip.open(path, "rt") as handle:
+        for line in handle:
+            if line.startswith("@ "):
+                at = float(line.split()[1])
+                continue
+            fields = line.split()
+            if at is not None and len(fields) > 18 and fields[2] == "nvme0n1":
+                points.append((at, int(fields[18])))
+    inside = [point for point in points if low <= point[0] <= high]
+    if len(inside) < 2 or inside[-1][0] <= inside[0][0]:
+        return None
+    return (inside[-1][1] - inside[0][1]) / (inside[-1][0] - inside[0][0])
+
+
+def measured_window(run):
+    """A run's measured window, unix seconds, from its start, its warm-up and its length
+
+    Arguments:
+        run: the run
+    """
+    started = run.get("started_at")
+    if not started:
+        return None
+    start = datetime.datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
+    warm = ((run.get("warmup") or {}).get("secs")) or 0
+    secs = ((run.get("measured") or {}).get("secs")) or 0
+    return start + warm, start + warm + secs
+
+
 def main(root):
     """Print the report for one results directory
 
@@ -116,6 +184,14 @@ def main(root):
                         value = latency(measured, kind, field)
                         if value is not None:
                             figures.setdefault("%s %s %s" % (workload, kind, field), []).append(value)
+                # each host's writes a second over the run, and its whole NVMe's flushes a second over
+                # the measured window where the side-round sampled them (F138)
+                for host, written in written_rates(run).items():
+                    figures.setdefault("%s MiB written/s %s" % (workload, host), []).append(written)
+                    window = measured_window(run)
+                    flushes = nvme_flushes(mem_dir, host, *window) if window else None
+                    if flushes is not None:
+                        figures.setdefault("%s NVMe flushes/s %s" % (workload, host), []).append(flushes)
         for host, peak in peak_resident(capture).items():
             figures.setdefault("peak resident MiB %s" % host, []).append(peak)
         for (when, host), values in resident(mem_dir).items():

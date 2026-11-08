@@ -1032,6 +1032,10 @@ sh shoal-spike-scan/results/m23-lab.sh rewrite-data && REWRITE_ONLY=1 AB_A=<wt> 
 python3 -I shoal-spike-scan/results/ab-report.py rewrite|keyword|big <out>/m23
 python3 -I shoal-spike-scan/results/ab-report.py pace <out-n2>/m23 <out-n4>/m23 <out-n8>/m23 <out-n16>/m23
 sh shoal-spike/results/o151-lab.sh start && sh shoal-spike/results/o151-lab.sh status   # then fetch, report
+# and F138's: the cell alone with each side's WALs in a mode of its own (AB_A_WAL, AB_B_WAL, rendered as its inventory's
+# `replication.wal_mode`), every host's whole NVMe sampled each second for its flushes, which cell-ab-report.py reads
+CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_WAL=shared LAB=target/lab/<x> OUT=<out> \
+    sh shoal-spike-scan/results/m23-lab.sh start
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"

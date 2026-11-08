@@ -242,6 +242,10 @@ AB_B=${AB_B:-$BUILD}
 AB_A_ENV=${AB_A_ENV:-}
 AB_B_ENV=${AB_B_ENV:-}
 AB_ORDER=${AB_ORDER:-"A B B A A B B A"}
+# the WAL mode each side's inventory names (F138, O151's A/B), the engine's buffered where a side names none
+AB_A_WAL=${AB_A_WAL:-}
+AB_B_WAL=${AB_B_WAL:-}
+WAL_MODE=${WAL_MODE:-}
 # KEYWORD_ONLY's and BIG_ONLY's rounds one side against another (AB_SIDES=1, 2026-11-08, the scans plan's
 # After M23 optional box): round n is the nth side of AB_ORDER, its build AB_A's or AB_B's and its
 # environment AB_A_ENV's or AB_B_ENV's, as a cell side-round's are; the side is written beside the round's
@@ -474,12 +478,17 @@ cmd_data() {
 inventory() {
     in_segment=${1:-}; in_path=$2
     mkdir -p "$(dirname "$in_path")"
+    # the replication block: the WAL's segments the size named, and its mode a side names (F138)
+    in_replication=""
     if [ -n "$in_segment" ]; then
-        in_replication="replication:
+        in_replication="$in_replication
   segment_bytes: $in_segment"
-    else
-        in_replication=""
     fi
+    if [ -n "${WAL_MODE:-}" ]; then
+        in_replication="$in_replication
+  wal_mode: $WAL_MODE"
+    fi
+    [ -z "$in_replication" ] || in_replication="replication:$in_replication"
     # a scan setting moved from the product's default for a trial run, as SCANS="device_reads: 16"
     if [ -n "${SCANS:-}" ]; then
         in_scans="scans:
@@ -725,8 +734,8 @@ cell_round() {
             && die "$LAB/captures/$ce_prefix-$ce_which is there already: another LAB, or OVERWRITE=1 to take it again"
     done
     case $ce_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL ;;
         *) die "AB_ORDER names $ce_side, not A or B" ;;
     esac
     build_ok
@@ -734,7 +743,7 @@ cell_round() {
     if [ -n "${QUICK:-}" ]; then ce_secs=15; ce_warm=5; ce_rest=5; fi
     ce_dir=$LAB/captures/$ce_prefix-mem
     mkdir -p "$ce_dir"
-    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]" > "$ce_dir/side.txt"
+    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]" > "$ce_dir/side.txt"
     node_env_set
     bootstrap
     node_env_read "$ce_dir/env.txt"
@@ -742,8 +751,16 @@ cell_round() {
     capture "$ce_prefix-load" "$CELL_LOAD" "$CELL_PRELOAD"
     m23_cmd stats -i "$LAB/inventories/m23.yml" --json --watch 1 > "$ce_dir/stats.json" 2> "$ce_dir/stats.err" &
     ce_stats=$!
+    # a WAL mode's A/B reads every host's whole NVMe each second, which alone counts its flushes (F138)
+    if [ -n "$AB_A_WAL$AB_B_WAL" ]; then
+        samplers_start "$ce_dir" $(($(date +%s) + 1800)) "$SAMPLER_CPU"
+    fi
     capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1" "$CELL_PRELOAD"
     kill_tree "$ce_stats"
+    if [ -n "$AB_A_WAL$AB_B_WAL" ]; then
+        samplers_stop
+        gzip -f "$ce_dir"/samples-*.log
+    fi
     node_rss "$ce_dir/rss.txt" loaded
     sleep "$ce_rest"
     node_rss "$ce_dir/rss.txt" rest
@@ -924,13 +941,13 @@ ab_side() {
     [ -n "${AB_SIDES:-}${REWRITE_ONLY:-}" ] || return 0
     as_side=$(echo "$AB_ORDER" | awk -v n="$1" '{ print $n }')
     case $as_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL ;;
         *) die "AB_ORDER names no side A or B for round $1" ;;
     esac
     build_ok
     mkdir -p "$LAB/captures"
-    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]" \
+    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]" \
         > "$LAB/captures/m23-r$1-side.txt"
 }
 
@@ -1440,6 +1457,7 @@ cmd_start() {
         --setenv=FALL_ONLY="${FALL_ONLY:-}" --setenv=REST_SECS="$REST_SECS" \
         --setenv=CELL_ONLY="${CELL_ONLY:-}" --setenv=AB_A="$AB_A" --setenv=AB_B="$AB_B" \
         --setenv=AB_A_ENV="$AB_A_ENV" --setenv=AB_B_ENV="$AB_B_ENV" --setenv=AB_ORDER="$AB_ORDER" \
+        --setenv=AB_A_WAL="$AB_A_WAL" --setenv=AB_B_WAL="$AB_B_WAL" --setenv=WAL_MODE="$WAL_MODE" \
         --setenv=CELL_ARMS="$CELL_ARMS" --setenv=CELL_SECS="$CELL_SECS" --setenv=CELL_REST="$CELL_REST" \
         --setenv=LOAD_ONLY="${LOAD_ONLY:-}" --setenv=LOAD_ROUNDS="$LOAD_ROUNDS" \
         --setenv=KEYWORD_ONLY="${KEYWORD_ONLY:-}" --setenv=KEYWORD_ROUNDS="$KEYWORD_ROUNDS" \
@@ -1493,6 +1511,8 @@ cmd_fetch() {
             *-mem)
                 mkdir -p "$OUT/cell/$name"
                 cp "$dir/side.txt" "$dir/env.txt" "$dir/rss.txt" "$OUT/cell/$name/" 2>/dev/null
+                # and every host's samples where a WAL mode's A/B took them (F138)
+                cp "$dir"/samples-*.log.gz "$OUT/cell/$name/" 2>/dev/null
                 gzip -c "$dir/stats.json" > "$OUT/cell/$name/stats.json.gz" ;;
             *-cell)
                 mkdir -p "$OUT/cell"
