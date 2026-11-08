@@ -5221,7 +5221,7 @@ by its owned keys, 21.3 ns on europa and 49.4 on titan, and finds them by name s
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Filed when [item 353](resolved/capture-allocations.md)'s fix closed (2026-11-02), decided with the user. **Built** (2026-11-08) as [F136](../features/capture-allocates-nothing.md), to be measured on the lab: a warmed capture's step asks the allocator for nothing |
+| **Rank** | ~~**after M23**, optional.~~ Filed when [item 353](resolved/capture-allocations.md)'s fix closed (2026-11-02), decided with the user. ~~**Built** (2026-11-08) as [F136](../features/capture-allocates-nothing.md), to be measured on the lab~~ **Applied** (2026-11-08) as [F136](../features/capture-allocates-nothing.md), measured on the lab below: a warmed capture's step asks the allocator for nothing. The Zen1 hosts' long `Big` captures fell from 21 in 36,428 to 1 in 35,992, not disjoint round by round, kept as work removed with no figure lost |
 | **Impact** | Measured as what is left: after item 353's fix the Zen1 hosts' `Big` captures pass 100 µs on their own cpu 11.4 times a 10,000, against `Keyword`'s 0.6, and 39 of those 65 are held by their view, 26 by its copy of the delta's entries and 13 by its run cursors, with the same 9 or 10 entries and 2 or 3 runs as every capture (`shoal-spike-scan/results/m23-i353f-fixed/`). Each is an allocator event, not the view's work: a capture's view still allocates four times on its shard's loop, the delta's copy, its ranges shared by the cursors, its sources and the merge's heads, and the page around it twice more. A view that allocates nothing would leave the allocator's slow paths out of the step altogether |
 | **Difficulty** | Moderate: the delta a view reads kept as a snapshot it can share rather than copy (a persistent map, or the delta's entries in an `Rc` slice made again only when it changes), and a scan's cursors and merge made at its first read off the loop; the index's invariant that a scan sees the map as it stood when it began kept by the snapshot |
 | **Depends on** | nothing |
@@ -5238,6 +5238,28 @@ inline; and the capture's keys, its captured partitions and its page's reader fi
 its thread kept or are made with its first wave. In process, a capture and a scan's start that made 2
 and 4 allocations, 405 with 200 chained delta entries, make none warmed. A shared snapshot of the whole
 delta was not built: every compactor commit would have paid for it on the loop's thread.
+
+**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`b0fe6516`) against after
+(`382f2c19`), six rounds a side in the order A B B A A B B A A B B A, each a round's preload and its `Big`
+capture on a cluster bootstrapped fresh, the hosts at the `performance` governor (`BIG_ONLY=1 AB_SIDES=1` in
+`m23-lab.sh`, `ab-report.py big`, `shoal-spike-scan/results/o154/`). Medians and ranges of the six:
+
+| Figure | Before | After | After / before | Disjoint |
+| --- | --- | --- | --- | --- |
+| Zen1 captures past 100 µs on their own cpu a 10,000, `Big` alone | 7.26 [0, 8.64] | 0 [0, 1.67] | 0 | no |
+| of those, held by their view, a 10,000 | 2.49 [0, 6.31] | 0 [0, 0] | 0 | no |
+| `Big` alone, partitions a second | 30,280 [27,360, 41,600] | 29,350 [26,920, 46,200] | 0.97 | no |
+| node cpu ms a 1,000 partitions, `Big` alone | 158.7 [117.6, 176.4] | 164.6 [106.8, 173.0] | 1.04 | no |
+| the cell's inserts a second beside the scan | 1,605 [1,586, 1,621] | 1,610 [1,566, 1,616] | 1.00 | no |
+| the cell's read p99 ms beside the scan | 3.64 [3.56, 3.93] | 3.67 [3.56, 4.25] | 1.01 | no |
+
+The long captures are rare events, a handful a round, so a round's figure is often zero. Summed over the six
+rounds, the Zen1 hosts' long captures fell from 21 in 36,428 to 1 in 35,992, 5.8 a 10,000 to 0.28. Before,
+3 were held by their keys, 3 by their plan, 9 by their view and 6 by the rest; after, the one was held by its
+plan. One round before had none and one after had one, so no figure is disjoint round by round, and by the
+rule the change is kept as work removed: a warmed capture's allocations fall to none in process (F136's
+table), no figure is lost, and nothing the cell or the scan reads moved. A capture's view time now reads as
+taking its runs, its cursors' cost being the page's first read's.
 
 ### O155. Two scan reads a device collapse a scan's rate ninefold
 

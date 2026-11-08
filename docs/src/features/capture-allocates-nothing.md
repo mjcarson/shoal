@@ -129,7 +129,20 @@ semantics need, in a buffer that is already there.
 | A capture past 65,536 keys | 2 | 1 |
 
 On the lab the benchmark is O154's own: the long `Big` captures a 10,000 by the part that held them,
-beside the cell's inserts a second, on M23's side cluster, six side-rounds a side.
+beside the cell's inserts a second, on M23's side cluster, six side-rounds a side in the order A B B A
+(2026-11-08, `b0fe6516` against `382f2c19`, the Zen1 hosts at `performance`,
+`shoal-spike-scan/results/o154/`). Summed over each side's rounds of `Big` scanned alone:
+
+| Zen1 hosts | Before | After |
+| --- | --- | --- |
+| Captures | 36,428 | 35,992 |
+| Past 100 µs on their own cpu | 21 (5.8 a 10,000) | 1 (0.28) |
+| Held by their keys, plan, view, rest | 3, 3, 9, 6 | 0, 1, 0, 0 |
+| A round's figure, median [range] | 7.26 [0, 8.64] | 0 [0, 1.67] |
+
+The rounds' ranges overlap, since one round before had none and one after had one, so by the scans plan's
+rule this is work removed with no figure lost rather than a disjoint result. The scan's rate, its cpu a
+partition, and the cell's inserts a second and read p99 beside it did not move (O154's entry has them).
 
 ## Tests
 

@@ -332,7 +332,7 @@ flowchart LR
     O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
     O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
     O153["O153 Measuring logic behind<br>a feature, measured (optional)"]:::optional
-    O154["O154 A capture's view allocates<br>nothing on the loop (optional)"]:::optional
+    O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
     O155["O155 Two scan reads a device<br>collapse a scan (optional)"]:::optional
     Cursor["The next cursor sent<br>ahead of a page's rows"]
     Handoff["A scan connection<br>handed to its slot"]
@@ -473,7 +473,10 @@ first. Optional, after M23.
 when item 353's fix closed (2026-11-02): the view a capture takes still allocates a few times on its
 shard's loop, its delta's copy, its run cursors and their merge, and the allocator's events inside
 them hold the long `Big` captures left, about one in 900 on the Zen1 hosts. Optional, after M23,
-decided with the user. ~~Item 353 was found by item 350's
+decided with the user. It is applied (2026-11-08) as [F136](../../features/capture-allocates-nothing.md)
+and its box is green: a warmed capture allocates nothing, and the Zen1 hosts' long `Big` captures fell from
+21 in 36,428 to 1 in 35,992 over six rounds a side, not disjoint round by round, the cell and the scan
+unmoved. ~~Item 353 was found by item 350's
 run (2026-11-01): light steps past 100 µs on their own cpu, which on the lab's kernels holds the
 interrupts their cpu takes.~~ Item 353, found by item 350's run, is M23's since 2026-11-01 and is drawn
 under [Finishing M23](#finishing-m23). [Item 355](../../appendix/resolved/scan-pages-served-in-turn.md)
@@ -733,7 +736,7 @@ flowchart TB
         O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
         O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
         O153["O153 Measuring logic behind<br>a feature, measured (optional)"]:::optional
-        O154["O154 A capture's view allocates<br>nothing on the loop (optional)"]:::optional
+        O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
         O155["O155 Two scan reads a device<br>collapse a scan (optional)"]:::optional
     end
     Q35["✅ Q35 What a scan's<br>answer carries"]:::done

@@ -167,8 +167,9 @@ out, and every round records each node's environment (`env.txt`).
   inside the allocations a capture still makes. The step clause reads them as the steps' own, decided
   with the user; a view that allocates nothing on the loop is
   [O154](../optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop), optional, after M23,
-  built on 2026-11-08 as [F136](../../features/capture-allocates-nothing.md) and measured on the lab
-  beside its figures here.
+  built on 2026-11-08 as [F136](../../features/capture-allocates-nothing.md) and ~~measured on the lab
+  beside its figures here~~ applied: on the lab its long `Big` captures fell from 21 in 36,428 to 1 in
+  35,992 summed over six rounds a side, not disjoint round by round.
 - **The cell reads faster without a scan since this fix's builds** ~~, and a scan of `Big` then costs
   it past W7's ten per cent~~. On the loaded drives, the cell's read p99 before a scan of `Big` fell
   from 5.63–5.78 ms to 5.09–5.23 between `9a0dc4c8` and `345e17dd`. Those builds set this page's
