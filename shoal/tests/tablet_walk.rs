@@ -1120,11 +1120,12 @@ async fn every_walk_test_passes_on_the_rebuilt_engine() -> Result<(), TestError>
     };
     assert_eq!(planned.partitions.len(), ids.len());
     assert_eq!(pairs(&planned), pairs(&whole));
-    // the rebuilt walk planned every rewritten partition and encoded each in a step at least, and
-    // read its archived ones several records a read
+    // the rebuilt walk planned every rewritten partition and encoded them several to a step, at most
+    // 64 a step ([F137](../../docs/src/features/encode-steps-together.md)), and read its archived
+    // ones several records a read
     assert_eq!(planned.planned as usize, ids.len().div_ceil(10), "{} planned", planned.planned);
     assert!(
-        planned.encode_steps >= planned.planned,
+        planned.encode_steps < planned.planned && planned.encode_steps >= planned.planned.div_ceil(64),
         "{} encode steps for {} planned partitions",
         planned.encode_steps,
         planned.planned

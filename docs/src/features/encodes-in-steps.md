@@ -100,8 +100,10 @@ to be waited for, so a test can change a copy under a page whose steps it holds.
 
 ## Limitations
 
-- **A planned partition is a step of its own**, however small, each a message through its loop
-  ([O145](../appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each)).
+- ~~**A planned partition is a step of its own**, however small, each a message through its loop
+  ([O145](../appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each)).~~
+  Since [F137](encode-steps-together.md) a partition's first step takes the small planned partitions
+  after it too, each whole or not at all, up to 64 keys and a step's bytes and rows together.
 - **A row larger than a step is one step of its size.** An unsorted partition is one row, and a
   sorted piece takes a row at least.
 - ~~**The partition made from its pieces is encoded whole, once, in the scan queue**: off the loop, but
@@ -119,7 +121,9 @@ to be waited for, so a test can change a copy under a page whose steps it holds.
 
 ## Invariants to uphold
 
-- **No step on the loop takes more of a partition than a step by its own count, and one row**, nor
+- **No step on the loop takes more of a partition than a step by its own count, and one row**, nor,
+  since [F137](encode-steps-together.md), more of its partitions together, each after the first taken
+  whole and none started past the copy's deadline; nor
   more rows than its table's steps have shown 50 µs holds
   ([item 347](../appendix/resolved/encode-steps-by-rows.md)), nor more than its copy takes in 25 µs and
   three rows, nor, uncopied, more than 64 rows ([item 350](../appendix/resolved/encode-copy-deadline.md)).

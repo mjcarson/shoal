@@ -450,6 +450,14 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#variant_ident => self.#field_ident.walk(bounds),
         }
     });
+    // build our encode tablet arms, an encode step of a table's planned partitions (F137)
+    let encode_tablet_arms = schema.tables.iter().map(|table| {
+        let field_ident = &table.access;
+        let variant_ident = &table.row;
+        quote! {
+            #table_names_ident::#variant_ident => self.#field_ident.encode_batch(batch, out),
+        }
+    });
     // build our walked stripe arms, one for each bucket's stripe table
     let walked_stripe_arms = schema.buckets.iter().map(|bucket| {
         let marker = &bucket.marker;
@@ -820,6 +828,18 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             fn walk_tablet(&self, table: Self::TableNames, bounds: &::shoal::server::tables::walk::WalkBounds) -> Result<::shoal::server::tables::walk::PendingWalk, ::shoal::server::ServerError> {
                 match table {
                     #(#walk_tablet_arms)*
+                }
+            }
+
+            /// An encode step of some of a table's planned partitions (F137)
+            fn encode_tablet(
+                &self,
+                table: Self::TableNames,
+                batch: &::shoal::server::tables::walk::EncodeBatch,
+                out: &mut Vec<Option<::shoal::server::tables::walk::Captured>>,
+            ) -> Result<::shoal::server::tables::walk::EncodeTook, ::shoal::server::ServerError> {
+                match table {
+                    #(#encode_tablet_arms)*
                 }
             }
 

@@ -5011,13 +5011,23 @@ judged by M23's exit, beside the device-time share that came with it.
 
 | | |
 | --- | --- |
-| **Rank** | ~~**to measure at M23's exit**, beside the drivers' own figures and a resident table's scan cost~~ **optional, after M23**: the exit's drivers' figures were no worse (2026-10-31), so it is not M23's; to price beside a resident table's scan cost |
+| **Rank** | ~~**to measure at M23's exit**, beside the drivers' own figures and a resident table's scan cost~~ ~~**optional, after M23**~~: the exit's drivers' figures were no worse (2026-10-31), so it is not M23's; to price beside a resident table's scan cost. **Built** (2026-11-08) as [F137](../features/encode-steps-together.md), to be measured on the lab |
 | **Impact** | Found building [F129](../features/drivers-on-the-rebuilt-walk.md) (2026-10-31). Argued from the source. A planned page encodes each resident partition in a step of its own (`ServerMsg::EncodeStep`): a message on its loop's channel, a dispatch, a fresh lookup and a oneshot answer. A page of a thousand small resident partitions makes a thousand round trips through its loop, where a capture made one step. A scan's step also waits for the second inbox's idle time. A driver's is taken in order with the loop's messages, so under load each waits behind whatever the loop has queued, and a driver's page over a placement group of many resident stripe rows waits that many times. Batching consecutive small partitions into one step keeps every bound [F126](../features/encodes-in-steps.md) holds, a fresh lookup each and at most 64 KiB together, and divides the round trips by the partitions a step holds |
 | **Difficulty** | Moderate: an encode ask names several keys, each looked up fresh in one step, its answers in order; a partition taken in pieces keeps its cursor of one key's rows |
 | **Depends on** | nothing |
 | **Blocks** | nothing; a regression in the drivers' figures at M23's exit would make it M23's |
 | **Tradeoff** | A step of several partitions holds its loop for up to 64 KiB of them, as one large partition's step does now |
 | **Benchmark** | M23's exit: the drivers' figures, a rebuild's and a move's time beside the reference cell, before and after; and X17's `Keyword` scan's cpu a partition |
+
+**As built** (2026-11-08), [F137](../features/encode-steps-together.md). A partition's first step asks
+for the small planned partitions after it in its page's capture, up to `ENCODE_KEYS` (64) and a step's
+bytes by their estimates; one table call a step (`encode_tablet`) takes the first as before and each
+after it whole into what is left of the step's bytes and rows, or leaves it for a step of its own, never
+cut, and starts none past the copy's deadline. The difficulty this entry named, a key's cursor of rows
+taken in pieces, is met by asking a continued partition alone. The tradeoff it named holds: a step of
+several partitions holds its loop up to 64 KiB of them, as one large partition's step does. Item 372's
+rule needed one change, that a step its rows allowance ended teaches however few rows it took. In
+process, 200 one-row partitions take 7 steps where they took 200.
 
 ### O146. Four scan reads a device held a scan alone to two thirds of its rate
 

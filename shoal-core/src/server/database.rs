@@ -440,6 +440,29 @@ where
         bounds: &crate::server::tables::walk::WalkBounds,
     ) -> Result<crate::server::tables::walk::PendingWalk, ServerError>;
 
+    /// An encode step of some of a table's planned partitions, each as a fresh lookup of its key
+    /// finds it: the first as a step of one partition takes it, and each after it whole into the
+    /// room the step has left or not at all
+    /// ([F137](../../../docs/src/features/encode-steps-together.md))
+    ///
+    /// Returns what the step encoded; every key it took is answered in `out`, in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `batch` - What the step asks for
+    /// * `out` - Where each key's answer goes
+    ///
+    /// # Errors
+    ///
+    /// Fails if a step's cursor does not validate, or a partition cannot be serialized.
+    fn encode_tablet(
+        &self,
+        table: Self::TableNames,
+        batch: &crate::server::tables::walk::EncodeBatch,
+        out: &mut Vec<Option<crate::server::tables::walk::Captured>>,
+    ) -> Result<crate::server::tables::walk::EncodeTook, ServerError>;
+
     /// A walked partition of a bucket's `StripeMeta` table as a stripe row, or none for any other table
     ///
     /// # Arguments

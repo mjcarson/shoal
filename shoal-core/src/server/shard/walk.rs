@@ -106,6 +106,12 @@ pub const ENCODE_ROWS_WHOLE: usize = 2 * ENCODE_ROWS_FIRST;
 /// lookup of its key is no large part of what it shows
 const ENCODE_ROWS_LEARNED: u32 = 8;
 
+/// The most planned partitions one encode step takes: the one its page's merge reached and the small
+/// ones after it, each looked up fresh and taken whole
+/// ([F137](../../../../docs/src/features/encode-steps-together.md),
+/// [O145](../../../../docs/src/appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each))
+pub const ENCODE_KEYS: usize = 64;
+
 /// The most times what a row cost in one step counts past what it was learned to cost, so one step
 /// slowed by something else, its core taken or its pages faulted in, moves it at most 1.75 times
 const ENCODE_RISE: u64 = 4;
@@ -624,16 +630,23 @@ impl EncodeCosts {
     ///
     /// # Arguments
     ///
+    /// A step of several partitions teaches over them all, each key's lookup inside its cost a row,
+    /// which errs toward smaller steps ([F137](../../../../docs/src/features/encode-steps-together.md)).
+    ///
+    /// # Arguments
+    ///
     /// * `table` - The table
     /// * `held` - How long the step held its loop on its thread's own cpu
     /// * `rows` - How many rows it encoded
-    fn learn(&mut self, table: TableId, held: Duration, rows: u32) {
+    /// * `held_by_rows` - Whether the rows its table's cost allowed are what ended the step
+    fn learn(&mut self, table: TableId, held: Duration, rows: u32, held_by_rows: bool) {
         // too few rows say more about the step's lookup than about a row, unless they were every row
         // the table's cost let the step take: then the cost is what held them few, and only such a
         // step can show it was wrong, or one slow first step would hold the table's steps at a row
-        // or two for the shard's life ([item 372](../../../../docs/src/appendix/resolved/encode-cost-relearned.md))
+        // or two for the shard's life ([item 372](../../../../docs/src/appendix/resolved/encode-cost-relearned.md));
+        // a step of several partitions its rows allowance ended is such a step, however few it took
         let allowed = u32::try_from(self.rows_of(table)).unwrap_or(u32::MAX);
-        if rows < ENCODE_ROWS_LEARNED && rows < allowed {
+        if rows == 0 || (rows < ENCODE_ROWS_LEARNED && rows < allowed && !held_by_rows) {
             return;
         }
         let shown = (u64::try_from(held.as_nanos()).unwrap_or(u64::MAX) / u64::from(rows)).max(1);
@@ -1330,43 +1343,57 @@ where
     /// # Arguments
     ///
     /// * `ask` - The partition, and where its capture goes
-    pub(super) fn encode_step(&mut self, ask: crate::server::tables::walk::EncodeAsk) {
-        // a fresh lookup of the key: the table's own step over a range of that key alone, its rows
-        // past the last piece's, at most a step's bytes of them, the rows its time holds and what
-        // its copy takes before its deadline (M23, item 350), timed by the wall and on this
-        // thread's own cpu (F130)
+    pub(super) fn encode_step(&mut self, mut ask: crate::server::tables::walk::EncodeAsk) {
+        // a fresh lookup of each key: the first's rows past its last piece's, at most a step's
+        // bytes of them, the rows its time holds and what its copy takes before its deadline (M23,
+        // item 350), and every key after it whole into what is left or not at all (F137), timed by
+        // the wall and on this thread's own cpu (F130)
         let clock = StepClock::start();
-        let bounds = WalkBounds {
+        let batch = crate::server::tables::walk::EncodeBatch {
             tablet: ask.tablet,
-            start: ask.key,
-            high: ask.key,
-            limit: 1,
-            max_bytes: u64::MAX,
-            plan: false,
-            piece: Some(crate::server::tables::walk::PieceAsk {
-                after: ask.after,
+            keys: &ask.keys,
+            piece: crate::server::tables::walk::PieceAsk {
+                after: ask.after.take(),
                 bytes: STEP as u64,
                 rows: self.walks.encodes.rows_of(ask.table),
-                until: Some(clock.began() + ENCODE_COPY_TIME),
-            }),
+                until: Some(clock.began() + faults::encode_copy_time().unwrap_or(ENCODE_COPY_TIME)),
+            },
         };
-        let captured = D::table_of_id(ask.table)
-            .and_then(|table| self.tables.walk_tablet(table, &bounds).ok())
-            .and_then(|mut pending| pending.take_resident(ask.key));
+        // the answers into the room the page made for them, so the step allocates none
+        let mut answers = std::mem::take(&mut ask.answers);
+        answers.clear();
+        let took = match D::table_of_id(ask.table) {
+            Some(table) => self.tables.encode_tablet(table, &batch, &mut answers).ok(),
+            None => None,
+        };
+        // a step that could not encode answers its first key as resident no longer, its archive read
+        // as the map holds it, as a step of one key that failed did; never with nothing, which its
+        // page would ask again for ever
+        if took.is_none() {
+            answers.clear();
+            answers.push(None);
+        }
         // a test may lengthen the step inside its clock, on its cpu or off it
         faults::stretch_step(StepKind::Encode);
         let time = clock.stop();
-        // an encode step of its page's class: one key looked up again, and what it copied off the loop
-        let (rows, bytes) = captured.as_ref().map_or((0, 0), |captured| (captured.copied_rows(), captured.bytes()));
-        self.walks.count_step(ask.class, StepKind::Encode, &time.sample(1, rows, bytes), None, ask.table, ask.tablet);
+        // an encode step of its page's class: every key it looked up again, and what it copied off
+        // the loop
+        let (rows, bytes) = answers
+            .iter()
+            .flatten()
+            .fold((0, 0), |(rows, bytes), captured| (rows + captured.copied_rows(), bytes + captured.bytes()));
+        let keys = answers.len() as u64;
+        self.walks.count_step(ask.class, StepKind::Encode, &time.sample(keys, rows, bytes), None, ask.table, ask.tablet);
         self.walks.class_figures(ask.class).resident_bytes += bytes;
         // what its rows cost the loop on its own cpu, which sizes the table's next steps (items
-        // 347 and 350)
-        if let Some(rows) = captured.as_ref().and_then(crate::server::tables::walk::Captured::encoded_rows) {
-            self.walks.encodes.learn(ask.table, Duration::from_nanos(time.cpu_ns), rows);
+        // 347, 350 and 372)
+        if let Some(took) = took {
+            self.walks
+                .encodes
+                .learn(ask.table, Duration::from_nanos(time.cpu_ns), took.encoded_rows, took.held_by_rows);
         }
         // the page waits for it on its own task, which a dropped reply fails
-        let _ = ask.reply.send(captured);
+        let _ = ask.reply.send(answers);
     }
 
     /// Refuse a scan's page the loop's second inbox held, for a shard that is stopping
@@ -1641,7 +1668,6 @@ where
             // a scan's page is planned on the loop, its partitions encoded in steps, and since
             // M23's seventh step a driver's too, unless it asked to be captured whole
             plan: ask.class == WalkClass::Scan || ask.plan,
-            piece: None,
         }))
     }
 
@@ -2115,18 +2141,18 @@ mod tests {
         let mut costs = EncodeCosts::default();
         assert_eq!(costs.rows_of(table), ENCODE_ROWS_FIRST);
         // a step of four rows says nothing of a row
-        costs.learn(table, Duration::from_micros(400), 4);
+        costs.learn(table, Duration::from_micros(400), 4, false);
         assert_eq!(costs.rows_of(table), ENCODE_ROWS_FIRST);
         // the first step of enough rows says it, for its table alone: 1 µs a row, fifty a step
-        costs.learn(table, Duration::from_micros(32), 32);
+        costs.learn(table, Duration::from_micros(32), 32, false);
         assert_eq!(costs.rows_of(table), 50);
         assert_eq!(costs.rows_of(other), ENCODE_ROWS_FIRST);
         // a step held a hundred times as long counts four times: 1.75 µs a row, twenty eight a step
-        costs.learn(table, Duration::from_micros(3_200), 32);
+        costs.learn(table, Duration::from_micros(3_200), 32, false);
         assert_eq!(costs.rows_of(table), 28);
         // and quicker steps bring it down to what they show: half a microsecond, a hundred a step
         for _ in 0..32 {
-            costs.learn(table, Duration::from_micros(16), 32);
+            costs.learn(table, Duration::from_micros(16), 32, false);
         }
         assert_eq!(costs.rows_of(table), 100);
     }
@@ -2140,17 +2166,43 @@ mod tests {
         let table = TableId::of("Locked");
         let mut costs = EncodeCosts::default();
         // a cold first step, 20 rows in 200 µs: 10 µs a row, five rows a step
-        costs.learn(table, Duration::from_micros(200), 20);
+        costs.learn(table, Duration::from_micros(200), 20, false);
         assert_eq!(costs.rows_of(table), 5);
         // steps of every row it lets them take, at half a microsecond a row, bring it back
         for _ in 0..64 {
             let rows = u32::try_from(costs.rows_of(table)).expect("a few rows");
-            costs.learn(table, Duration::from_nanos(500 * u64::from(rows)), rows);
+            costs.learn(table, Duration::from_nanos(500 * u64::from(rows)), rows, false);
         }
         assert!(costs.rows_of(table) >= 50, "held at {} rows a step", costs.rows_of(table));
         // while a step cut short of its rows with too few teaches nothing, as before
         let before = costs.rows_of(table);
-        costs.learn(table, Duration::from_micros(400), 4);
+        costs.learn(table, Duration::from_micros(400), 4, false);
+        assert_eq!(costs.rows_of(table), before);
+    }
+
+    /// A step of several partitions its rows allowance ended teaches what its rows cost however few
+    /// it took, as a step of every row it was let take does; one its bytes or its deadline ended
+    /// with too few teaches nothing, and one that encoded no row never does
+    /// ([F137](../../../../docs/src/features/encode-steps-together.md), item 372)
+    #[test]
+    fn a_batch_its_rows_ended_teaches_however_few_it_took() {
+        let table = TableId::of("Batched");
+        let mut costs = EncodeCosts::default();
+        // a cold first step of five rows in 200 µs that its rows ended: 40 µs a row, one a step
+        costs.learn(table, Duration::from_micros(200), 5, true);
+        assert_eq!(costs.rows_of(table), 1);
+        // batches of the one row allowed, each its rows ended at a microsecond a row, bring it back
+        for _ in 0..64 {
+            let rows = u32::try_from(costs.rows_of(table)).expect("a few rows");
+            costs.learn(table, Duration::from_micros(u64::from(rows)), rows, true);
+        }
+        assert!(costs.rows_of(table) >= 40, "held at {} rows a step", costs.rows_of(table));
+        // one its bytes or its deadline ended with too few teaches nothing
+        let before = costs.rows_of(table);
+        costs.learn(table, Duration::from_micros(400), 4, false);
+        assert_eq!(costs.rows_of(table), before);
+        // and a step that encoded no row, a batch of shadows and shared partitions, never teaches
+        costs.learn(table, Duration::from_micros(400), 0, true);
         assert_eq!(costs.rows_of(table), before);
     }
 

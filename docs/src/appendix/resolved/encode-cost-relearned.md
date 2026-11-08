@@ -71,7 +71,8 @@ what the rows cost. Once a step takes eight or more rows, it learns as it always
 ## Invariants to uphold
 
 - **No table's cost can stop being taught.** Whatever the cost allows, a step that took all of it teaches
-  it.
+  it. Since [F137](../../features/encode-steps-together.md) a step of several small partitions that its
+  rows allowance ended is such a step, however few rows it took (`EncodeTook::held_by_rows`).
 - **A step cut short of its allowance by its bytes or its deadline, with fewer than eight rows, teaches
   nothing.**
 - **A step's own cpu teaches it, never its wall** (item 350).

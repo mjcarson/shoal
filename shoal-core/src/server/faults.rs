@@ -923,6 +923,31 @@ pub fn encode_row_cost() -> Option<u64> {
     (nanos > 0).then_some(nanos)
 }
 
+/// How long a test says an encode step's copy may hold its loop, in nanoseconds; zero for the
+/// engine's own `ENCODE_COPY_TIME`
+static ENCODE_COPY_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Say how long an encode step's copy may hold its loop, as a test's build speed would otherwise
+/// decide how many partitions a step takes before its deadline, or none to go back to the engine's
+/// ([F137](../../../docs/src/features/encode-steps-together.md))
+///
+/// # Arguments
+///
+/// * `time` - How long a step's copy may hold its loop, none for the engine's own
+pub fn fix_encode_copy_time(time: Option<std::time::Duration>) {
+    // a time said is at least a nanosecond, so none stays zero
+    let nanos = time.map_or(0, |time| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX).max(1));
+    ENCODE_COPY_NANOS.store(nanos, Ordering::Release);
+}
+
+/// How long a test says an encode step's copy may hold its loop, if it says
+#[must_use]
+pub fn encode_copy_time() -> Option<std::time::Duration> {
+    // nothing said: one load
+    let nanos = ENCODE_COPY_NANOS.load(Ordering::Acquire);
+    (nanos > 0).then(|| std::time::Duration::from_nanos(nanos))
+}
+
 /// How a test lengthens a walk page's steps on its loop
 /// ([F130](../../../docs/src/features/loop-steps-by-kind.md))
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -998,7 +998,6 @@ mod tests {
             limit: 1000,
             max_bytes: 1 << 20,
             plan: scan,
-            piece: None,
         };
         let archived = ArchivedWalk::new(map.clone(), map.scan_range(low, high));
         PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))

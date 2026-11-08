@@ -50,7 +50,8 @@ too, and only a backup archive's is captured.
   same where nobody could see it.
 - **An encode step is the table's own capture of one key.** It reuses every table kind's capture rule
   exactly, the overlay's and a tombstoned partition's included, so a step and a page captured whole
-  can never disagree about what a partition is.
+  can never disagree about what a partition is. Since [F137](encode-steps-together.md) a step takes the
+  small planned partitions after its first too, each by the same rule, whole or not at all.
 - **An overlay's archive is the map's after its step.** W5's third fact: an overlay folded over an older
   archive state than its own could lose a tombstone that a merge swept from it in between, and hand a
   deleted row back. The page asks the map after the step answers, so the archive it folds over is the

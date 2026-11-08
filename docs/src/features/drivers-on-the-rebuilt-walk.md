@@ -95,7 +95,9 @@ shed page. `TabletWalk` now asks a shed page again for every driver
   fresh lookup and an answer each, where the capture took the page in one step. Under load each waits
   behind what its loop has queued. Batching small partitions into one step is
   [O145](../appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each),
-  weighed at M23's exit beside the drivers' own figures.
+  weighed at M23's exit beside the drivers' own figures, and built as
+  [F137](encode-steps-together.md) (2026-11-08): a partition's first step takes the small planned ones
+  after it too, so a placement group of many small stripe rows takes a few steps.
 - **The backup's walk still captures whole on the loop**, as every page did before M23.
 - **A driver's page has no paced bound** ([F128](device-time-pace.md)). Its walk's deadline is the
   node's own, 30 s, as before.

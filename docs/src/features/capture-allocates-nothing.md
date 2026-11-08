@@ -146,4 +146,5 @@ beside the cell's inserts a second, on M23's side cluster, six side-rounds a sid
 
 [Item 353](../appendix/resolved/capture-allocations.md), whose fix this finishes;
 [F76](paged-archive-map.md), the index whose scan this changes; [F87](tablet-walk.md), the as-it-stood
-rule the copy keeps; and [F130](loop-steps-by-kind.md), whose capture parts it moves.
+rule the copy keeps; [F130](loop-steps-by-kind.md), whose capture parts it moves; and
+[F137](encode-steps-together.md), built beside it on the pages it plans.

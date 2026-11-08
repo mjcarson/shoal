@@ -31309,12 +31309,18 @@ async fn a_nodes_walk_pages_are_counted_by_class() -> Result<(), FixtureError> {
         assert!(figure("steps") >= pages[class], "{name}: {figures}");
         assert!(figure("longest_step_us") > 0, "{name}: {figures}");
         // a capture a page, each looking at every resident key of the tablet, copying nothing of a
-        // planned page; an encode step a note, each one key and its one row (F130)
+        // planned page; a note's key and its one row encoded once, several notes to a step and no
+        // more than the page of three may hand out (F130,
+        // [F137](../../docs/src/features/encode-steps-together.md))
         let kind = |kind: &str, totals: &str, key: &str| figures[kind][totals][key].as_u64().unwrap_or(0);
         assert_eq!(kind("captures", "all", "steps"), pages[class], "{name}: {figures}");
         assert_eq!(kind("captures", "all", "keys"), pages[class] * partitions as u64, "{name}: {figures}");
         assert_eq!(kind("captures", "all", "rows"), 0, "{name}: {figures}");
-        assert_eq!(kind("encodes", "all", "steps"), partitions as u64, "{name}: {figures}");
+        let encodes = kind("encodes", "all", "steps");
+        assert!(
+            encodes <= partitions as u64 && encodes >= (partitions as u64).div_ceil(3),
+            "{name}: {encodes} encode steps for {partitions} notes: {figures}"
+        );
         assert_eq!(kind("encodes", "all", "keys"), partitions as u64, "{name}: {figures}");
         assert_eq!(kind("encodes", "all", "rows"), partitions as u64, "{name}: {figures}");
         assert_eq!(

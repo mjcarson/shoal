@@ -1124,8 +1124,8 @@ pub enum StepKind {
     /// A page's capture: its tablet's resident keys looked at, its own selected, each captured or
     /// planned, and its archive's view taken
     Capture,
-    /// An encode step: one planned partition looked up again and a piece of it, the whole of it or
-    /// its archive's bytes taken
+    /// An encode step: a planned partition looked up again and a piece of it, the whole of it or its
+    /// archive's bytes taken, and since F137 the small planned partitions after it, each whole
     Encode,
 }
 
@@ -1193,8 +1193,8 @@ pub struct StepSample {
     /// How much of that its thread spent on its own cpu, in nanoseconds, never more than its wall:
     /// the rest the thread was off its cpu, preempted by another thread or the kernel
     pub cpu_ns: u64,
-    /// The resident keys it looked at: every resident key of a capture's tablet, one for an
-    /// encode step's fresh lookup
+    /// The resident keys it looked at: every resident key of a capture's tablet, and an encode
+    /// step's fresh lookups, one a partition it answered (several since F137)
     pub keys: u64,
     /// The rows it copied off the loop: a piece's, a whole partition's live rows; none for a
     /// planned page's capture, which copies nothing

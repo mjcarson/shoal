@@ -29,7 +29,10 @@ use crate::server::tables::partitions::UnsortedPartition;
 use crate::server::tables::partitions::PartitionRead;
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
-use crate::server::tables::walk::{aligned, ArchivedWalk, Captured, Folded, PendingWalk, WalkBounds, WalkPart};
+use crate::server::tables::walk::{
+    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeTook, Folded, PendingWalk, WalkBounds,
+    WalkPart,
+};
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
     adjust_memory_usage, open, read_not_asked, refuse, shed, storage_write, unreadable, ApplyStep,
@@ -2096,24 +2099,6 @@ where
     pub fn walk(&self, bounds: &WalkBounds) -> Result<PendingWalk, ServerError> {
         // the tablet's own map, and nothing of any other tablet
         let map = self.partitions.tablet_map(bounds.tablet);
-        // an encode step of one planned partition, as a fresh lookup finds it: its archive's view
-        // is the page's to take after the step, never the step's (M23)
-        if bounds.piece.is_some() {
-            let captured = match map.and_then(|map| map.get(&bounds.start)) {
-                Some(entry) => Some(Self::walk_step(entry)?),
-                None => None,
-            };
-            let resident: std::collections::VecDeque<_> =
-                captured.map(|captured| (bounds.start, captured)).into_iter().collect();
-            return Ok(PendingWalk::new(
-                bounds.clone(),
-                bounds.start,
-                resident,
-                ArchivedWalk::empty(),
-                Self::walk_fold,
-                Self::walk_pieces,
-            ));
-        }
         // the capture's clock of its parts, by the wall, from its keys to its view
         // ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
         let mut clock = CaptureClock::start();
@@ -2192,6 +2177,70 @@ where
     ///
     /// Fails if a loaded partition cannot be serialized.
     fn walk_step(entry: &MaybeLoaded<UnsortedPartition<R>>) -> Result<Captured, ServerError> {
+        Self::walk_row(entry)
+    }
+
+    /// An encode step of some planned partitions, each as a fresh lookup of its key finds it: one
+    /// row each, the first as [`walk_step`](Self::walk_step) takes it and each after it whole into
+    /// the room the step has left, or not at all; their archives' views are their page's to take
+    /// after the step, never the step's (M23, [F137](../../../../docs/src/features/encode-steps-together.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - What the step asks for
+    /// * `out` - Where each key's answer goes
+    ///
+    /// # Errors
+    ///
+    /// Fails if a loaded partition cannot be serialized.
+    pub fn encode_batch(
+        &self,
+        batch: &EncodeBatch,
+        out: &mut Vec<Option<Captured>>,
+    ) -> Result<EncodeTook, ServerError> {
+        // the tablet's own map, and nothing of any other tablet
+        let map = self.partitions.tablet_map(batch.tablet);
+        encode_batch(
+            batch,
+            out,
+            |key| map.and_then(|map| map.get(&key)),
+            |entry, _| Self::walk_step(entry),
+            |entry, room| {
+                // a deleted row hides its archived copy and needs no room
+                let live = match entry {
+                    MaybeLoaded::Loaded { partition, .. } => matches!(partition.row, MaybeRow::Row(_)),
+                    MaybeLoaded::Accessible(read) => matches!(read.archived().row, ArchivedMaybeRow::Row(_)),
+                };
+                if !live {
+                    return Ok(EncodeFit::Taken(Captured::Shadow, 0));
+                }
+                // one row, and its bytes as the table counts them or as its archive holds them
+                if room.rows == 0 {
+                    return Ok(EncodeFit::Untaken { by_rows: true });
+                }
+                let bytes = match entry {
+                    MaybeLoaded::Loaded { .. } => entry.size() as u64,
+                    MaybeLoaded::Accessible(read) => read.as_bytes().len() as u64,
+                };
+                if bytes > room.bytes {
+                    return Ok(EncodeFit::Untaken { by_rows: false });
+                }
+                Ok(EncodeFit::Taken(Self::walk_row(entry)?, 1))
+            },
+        )
+    }
+
+    /// One planned row as an encode step takes it: a loaded one serialized whole, one held as its
+    /// archive's bytes shared, a deleted one a shadow (M23)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The partition, as the table holds it
+    ///
+    /// # Errors
+    ///
+    /// Fails if a loaded partition cannot be serialized.
+    fn walk_row(entry: &MaybeLoaded<UnsortedPartition<R>>) -> Result<Captured, ServerError> {
         // a deleted row hides its archived copy either way
         match entry {
             MaybeLoaded::Loaded { partition, .. } => match &partition.row {

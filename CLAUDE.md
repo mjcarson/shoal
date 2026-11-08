@@ -1337,6 +1337,11 @@ cargo test -p shoal-core --lib an_encode_steps_rows_are_learned_from_its_tables_
 # and a step of fewer than eight rows that took every row its table's cost allowed teaches the cost too, so one slow
 # first step never holds a table's steps at a row or two for its shard's life (Resolved #372)
 cargo test -p shoal-core --lib a_tables_steps_are_taught_again_when_their_cost_holds_them_few
+# small planned partitions several to an encode step (F137): each after the first taken whole into the step's bytes and
+# rows or left, never cut, none started past the copy's deadline, and a batch its rows ended teaching however few it took;
+# `faults::fix_encode_copy_time` sets the deadline so a build's speed decides nothing the integration rows count
+cargo test -p shoal-core --lib -- batch_tests a_batch_its_rows_ended_teaches_however_few_it_took
+cargo test -p shoal --test scan_encodes -- small_planned_partitions_are_encoded a_large_partition_among_small_ones
 # and since item 350 a piece's copy ends once it has held its loop 25 µs (`ENCODE_COPY_TIME`, the clock read every fourth
 # row), a partition is taken whole and uncopied only within 64 rows, and a row's cost is learned from a step's own cpu;
 # `faults::slow_piece_rows` makes every row a piece copies cost a time on its thread's cpu
@@ -2459,7 +2464,12 @@ go through `shoal`.**
   **nor more rows than its table's steps on the shard have shown 50 µs holds** (item 347, `EncodeCosts`),
   **nor more than its copy takes in 25 µs of its loop, and a partition is taken whole and uncopied only within 64 rows**
   (item 350, `ENCODE_COPY_TIME`, `ENCODE_ROWS_WHOLE`):
-  a sorted partition's rows past the last piece's a step, an accessible one's bytes shared, and **every piece of an
+  a sorted partition's rows past the last piece's a step, an accessible one's bytes shared. Since
+  [F137](docs/src/features/encode-steps-together.md) a partition's first step takes the small planned partitions after
+  it too (`ENCODE_KEYS`, 64, one `encode_tablet` call a step): **those bounds are the step's sum, every partition after
+  its first is taken whole or left, never cut, none starts past the copy's deadline**, a continued partition is asked
+  alone, and **a step its rows allowance ended teaches however few rows it took** (`EncodeTook::held_by_rows`). And
+  **every piece of an
   overlay folded over its archive as the map holds it after the last step, never before any piece's**. Since
   [F127](docs/src/features/folds-in-steps.md) **a fold of a scan's page yields after every 64 KiB of rows**, a partition
   handed out in pieces (`WalkedPartition::more`: **a reader of a sorted walked partition reads every piece**), and **a

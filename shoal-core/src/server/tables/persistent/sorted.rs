@@ -32,7 +32,8 @@ use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
 use crate::server::steps::Steps;
 use crate::server::tables::walk::{
-    aligned, ArchivedWalk, Captured, Folded, PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
+    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded,
+    PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -2854,24 +2855,6 @@ where
     pub fn walk(&self, bounds: &WalkBounds) -> Result<PendingWalk, ServerError> {
         // the tablet's own map, and nothing of any other tablet
         let map = self.partitions.tablet_map(bounds.tablet);
-        // an encode step's piece of one planned partition, as a fresh lookup finds it: its
-        // archive's view is the page's to take after the step, never the step's (M23)
-        if let Some(piece) = &bounds.piece {
-            let captured = match map.and_then(|map| map.get(&bounds.start)) {
-                Some(entry) => Some(Self::walk_piece(entry, piece)?),
-                None => None,
-            };
-            let resident: std::collections::VecDeque<_> =
-                captured.map(|captured| (bounds.start, captured)).into_iter().collect();
-            return Ok(PendingWalk::new(
-                bounds.clone(),
-                bounds.start,
-                resident,
-                ArchivedWalk::empty(),
-                Self::walk_fold,
-                Self::walk_pieces,
-            ));
-        }
         // the capture's clock of its parts, by the wall, from its keys to its view
         // ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
         let mut clock = CaptureClock::start();
@@ -3000,6 +2983,83 @@ where
             bytes: RkyvSupport::serialize(partition)?,
             strip: live != partition.rows.len(),
         })
+    }
+
+    /// An encode step of some planned partitions, each as a fresh lookup of its key finds it: the
+    /// first as [`walk_piece`](Self::walk_piece) takes it, and each after it whole into the room the
+    /// step has left, or not at all; their archives' views are their page's to take after the step,
+    /// never the step's (M23, [F137](../../../../docs/src/features/encode-steps-together.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - What the step asks for
+    /// * `out` - Where each key's answer goes
+    ///
+    /// # Errors
+    ///
+    /// Fails if the first's cursor does not validate, or a partition cannot be serialized.
+    pub fn encode_batch(
+        &self,
+        batch: &EncodeBatch,
+        out: &mut Vec<Option<Captured>>,
+    ) -> Result<EncodeTook, ServerError> {
+        // the tablet's own map, and nothing of any other tablet
+        let map = self.partitions.tablet_map(batch.tablet);
+        encode_batch(
+            batch,
+            out,
+            |key| map.and_then(|map| map.get(&key)),
+            Self::walk_piece,
+            Self::walk_whole,
+        )
+    }
+
+    /// A planned partition after an encode step's first, taken whole into the room the step has left
+    /// or left for a step of its own, never cut: a partition held as its archive's bytes shared if
+    /// they fit, a loaded one captured whole if its bytes and its rows fit (F137)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The partition, as the table holds it
+    /// * `room` - What the step has left
+    ///
+    /// # Errors
+    ///
+    /// Fails if a loaded partition cannot be serialized.
+    fn walk_whole(entry: &MaybeLoaded<SortedPartition<R>>, room: EncodeRoom) -> Result<EncodeFit, ServerError> {
+        match entry {
+            // an archive held in memory: shared whole if the step can hold its records
+            MaybeLoaded::Accessible(read) => {
+                if !resident_has_live_row(read) {
+                    return Ok(EncodeFit::Taken(Captured::Shadow, 0));
+                }
+                let bytes: u64 = read.pieces().iter().map(|piece| piece.as_bytes().len() as u64).sum();
+                if bytes > room.bytes {
+                    return Ok(EncodeFit::Untaken { by_rows: false });
+                }
+                Ok(EncodeFit::Taken(
+                    Captured::Shared {
+                        pieces: read
+                            .pieces()
+                            .iter()
+                            .map(|piece| PartitionBytes::Record(piece.shared()))
+                            .collect(),
+                    },
+                    0,
+                ))
+            }
+            // a loaded one whole and uncopied if its bytes and its rows fit, which no deadline cuts
+            MaybeLoaded::Loaded { partition, .. } => {
+                let rows = partition.rows.len();
+                if rows > room.rows {
+                    return Ok(EncodeFit::Untaken { by_rows: true });
+                }
+                if partition.size() as u64 > room.bytes {
+                    return Ok(EncodeFit::Untaken { by_rows: false });
+                }
+                Ok(EncodeFit::Taken(Self::capture_loaded(partition)?, rows))
+            }
+        }
     }
 
     /// One encode step of a planned partition, as a fresh lookup of its key finds it (M23)

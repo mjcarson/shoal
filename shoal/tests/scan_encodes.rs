@@ -11,7 +11,10 @@
 //! since [item 350](../../docs/src/appendix/resolved/encode-copy-deadline.md) makes the rows a
 //! piece copies cost more, through `faults::slow_piece_rows`; since
 //! [item 353](../../docs/src/appendix/resolved/capture-allocations.md)
-//! a row stretches one part of a capture, through `faults::stretch_capture_part`.
+//! a row stretches one part of a capture, through `faults::stretch_capture_part`; and since
+//! [F137](../../docs/src/features/encode-steps-together.md) a row sets the copy's deadline, through
+//! `faults::fix_encode_copy_time`, so a build's speed decides nothing a step of several partitions
+//! takes.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -79,6 +82,7 @@ fn turn() -> MutexGuard<'static, ()> {
     faults::hold_evictions(false);
     faults::override_node_memory(None);
     faults::fix_encode_row_cost(None);
+    faults::fix_encode_copy_time(None);
     faults::stretch_steps(StepKind::Capture, None);
     faults::stretch_steps(StepKind::Encode, None);
     faults::slow_piece_rows(None);
@@ -888,6 +892,119 @@ async fn a_scan_never_causes_a_resident_eviction() -> Result<(), TestError> {
     faults::override_node_memory(None);
     assert_eq!(handed, 48, "the scan did not hand out every group");
     assert_eq!(passes, 0, "a scan began {passes} eviction passes by the process's memory");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// Groups of one row each on the walked group's tablet, none of them the group itself
+///
+/// # Arguments
+///
+/// * `count` - How many
+fn small_groups(count: usize) -> Vec<u64> {
+    (100_000u64..)
+        .filter(|group| tablet_of(row_of(*group, 0, 0).get_partition_key()) as u16 == tablet())
+        .take(count)
+        .collect()
+}
+
+/// Every partition a page handed out, by its key, with its rows
+///
+/// # Arguments
+///
+/// * `page` - The page
+fn partitions_of(page: &WalkPage) -> BTreeMap<u64, Vec<Entry>> {
+    page.partitions
+        .iter()
+        .map(|partition| (partition.key, walked_rows::<Entry>(partition).expect("a partition reads back")))
+        .collect()
+}
+
+/// The group's tablet walked by a driver's page captured whole on the loop, as every page was before
+/// M23, which a planned page's partitions are compared with
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn captured_whole(pool: &ShoalPool<EncodeDb>) -> WalkPage {
+    match pool.walk(ask_of(WalkClass::Driver).captured()) {
+        Ok(Ok(page)) => page,
+        other => panic!("a page was refused: {other:?}"),
+    }
+}
+
+/// A page's small resident partitions are encoded several to a step, each looked up fresh and taken
+/// whole, so 200 partitions of one row take a few steps where they took 200, and the page hands out
+/// what a page captured whole does
+/// ([F137](../../docs/src/features/encode-steps-together.md),
+/// [O145](../../docs/src/appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each))
+#[tokio::test(flavor = "multi_thread")]
+async fn small_planned_partitions_are_encoded_several_to_a_step() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf).await?;
+    let groups = small_groups(200);
+    let rows: Vec<Entry> = groups.iter().map(|group| row_of(*group, 0, 1)).collect();
+    write(&client, &rows).await?;
+    // a row said to cost a microsecond: fifty rows a step of 50 µs, fewer than a step's bytes hold;
+    // and a copy's deadline of a second, so this build's speed decides nothing a step takes, which
+    // `no_later_partition_starts_past_the_copys_deadline` holds the deadline to
+    faults::fix_encode_row_cost(Some(Duration::from_micros(1)));
+    faults::fix_encode_copy_time(Some(Duration::from_secs(1)));
+    let before = walks(&pool).scan;
+    let scan = page(&pool, WalkClass::Scan);
+    let after = walks(&pool).scan;
+    faults::fix_encode_copy_time(None);
+    faults::fix_encode_row_cost(None);
+    let whole = captured_whole(&pool);
+    assert_eq!(scan.planned, 200);
+    // a few steps, each of fifty rows or a step's bytes of them as the table counts them, about
+    // thirty of these, and at most 64 keys
+    let steps = u64::from(scan.encode_steps);
+    assert!(steps <= 200 / 20 && steps >= 200u64.div_ceil(64), "{steps} encode steps for 200 partitions");
+    assert!(scan.largest_step <= (64 << 10) + 2_048, "a step copied {} bytes", scan.largest_step);
+    // every partition looked up and its row encoded once, in the steps the page counted
+    let encodes = (
+        after.encodes.all.steps - before.encodes.all.steps,
+        after.encodes.all.keys - before.encodes.all.keys,
+        after.encodes.all.rows - before.encodes.all.rows,
+    );
+    assert_eq!(encodes, (steps, 200, 200));
+    // and the page hands out what a page captured whole does
+    assert_eq!(partitions_of(&scan), partitions_of(&whole));
+    assert_eq!(scan.partitions.len(), 200);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A large resident partition among small ones is never cut to fit a step that took small ones
+/// before it: it is left for steps of its own, taken in pieces, and every partition hands out what a
+/// page captured whole does (F137)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_partition_among_small_ones_is_taken_alone_in_pieces() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf).await?;
+    let groups = small_groups(100);
+    let mut rows: Vec<Entry> = groups.iter().map(|group| row_of(*group, 0, 1)).collect();
+    // the group itself, four hundred rows of a kibibyte, among them in key order
+    rows.extend((0..ROWS).map(|seq| entry(seq, 1)));
+    write(&client, &rows).await?;
+    let scan = page(&pool, WalkClass::Scan);
+    let whole = captured_whole(&pool);
+    assert_eq!(scan.planned, 101);
+    // the group's pieces, a step's bytes each, beside the steps of small ones; no step past a step's
+    // bytes and a row
+    let pieces = (ROWS as usize * 1_000).div_ceil(64 << 10);
+    assert!(scan.encode_steps as usize > pieces, "{} encode steps", scan.encode_steps);
+    assert!(scan.largest_step <= (64 << 10) + 2_048, "a step copied {} bytes", scan.largest_step);
+    let expected: BTreeMap<String, Entry> = (0..ROWS).map(|seq| (format!("{seq:06}"), entry(seq, 1))).collect();
+    assert_eq!(group_of(&scan), expected);
+    assert_eq!(partitions_of(&scan), partitions_of(&whole));
     pool.exit()?;
     drop(client);
     Ok(())
