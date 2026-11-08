@@ -144,10 +144,14 @@ out, and every round records each node's environment (`env.txt`).
 
 ## Invariants to uphold
 
-- **A capture's step allocates a fixed number of times whatever its tablet's keys, its map's runs and
+- ~~**A capture's step allocates a fixed number of times whatever its tablet's keys, its map's runs and
   its delta's entries.** Every collection it makes is sized once, the delta's copy counted first, one
-  copy of the ranges shared by every run's cursor. A collection grown as it fills on the loop is a draw
-  on the allocator's slow paths a fill; the two `alloc_count` tests hold it.
+  copy of the ranges shared by every run's cursor.~~ Since [F136](../../features/capture-allocates-nothing.md)
+  (2026-11-08) **a warmed capture's step allocates nothing within its thread's pools' bounds, and past
+  them at most once a collection, whatever its tablet's keys, its map's runs and its delta's entries.**
+  Every collection is given its room before it is filled, from a buffer its thread kept. A collection
+  grown as it fills on the loop is a draw on the allocator's slow paths a fill; the two `alloc_count`
+  tests hold it.
 - **Every node's unit runs its allocator at a purge delay inside one memory check, never `-1`**: a
   node's budget is judged on its resident memory, so memory it frees has to leave the resident set by
   the next check.
@@ -162,7 +166,9 @@ out, and every round records each node's environment (`env.txt`).
   10,000 against `Keyword`'s 0.6, 39 of 65 held by their view, its delta's one copy and its cursors,
   inside the allocations a capture still makes. The step clause reads them as the steps' own, decided
   with the user; a view that allocates nothing on the loop is
-  [O154](../optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop), optional, after M23.
+  [O154](../optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop), optional, after M23,
+  built on 2026-11-08 as [F136](../../features/capture-allocates-nothing.md) and measured on the lab
+  beside its figures here.
 - **The cell reads faster without a scan since this fix's builds** ~~, and a scan of `Big` then costs
   it past W7's ten per cent~~. On the loaded drives, the cell's read p99 before a scan of `Big` fell
   from 5.63–5.78 ms to 5.09–5.23 between `9a0dc4c8` and `345e17dd`. Those builds set this page's
@@ -171,8 +177,8 @@ out, and every round records each node's environment (`env.txt`).
   ([item 359](the-cells-own-climb.md)). That rise is the cell's own climb at that place in a capture,
   not the scan's: a twin with its scan paced to almost nothing rose as far (Resolved #359, 2026-11-04).
   Which of the two builds made the cell faster is not yet known.
-- **A chained partition's fragments are copied with its entry** in the delta's copy, an allocation each;
-  `Big`'s have none.
+- ~~**A chained partition's fragments are copied with its entry** in the delta's copy, an allocation each;
+  `Big`'s have none.~~ Since F136 the delta's values are shared, so the copy clones no chain on the loop.
 - **The rare long encode steps**, about once in 10,000 on every host, are read by the step clause as the
   steps' own, decided with the user before this fix. Europa's `Keyword` residual, 69 to 91 rows at ten
   times the cpu a row, is [Resolved #350](encode-copy-deadline.md#still-open)'s.
@@ -187,8 +193,8 @@ out, and every round records each node's environment (`env.txt`).
 
 | Test | Breaks if reverted |
 | --- | --- |
-| `a_capture_allocates_alike_whatever_its_keys` (`shoal-core/src/server/tables/walk.rs`) | A capture's kept keys or its captures grown as they fill: 1, 5 and 3 allocations for 3, 40 and 40 selected keys |
-| `a_scans_start_allocates_alike_whatever_its_runs_and_entries` (`shoal-core/src/server/tables/storage/fs/index/mod.rs`) | A scan's delta copy grown as it fills, its sources grown by its runs, or a range deque a cursor: 6 and 15 allocations for 1 run and 2 entries and 4 runs and 200 |
+| `a_capture_allocates_alike_whatever_its_keys` (`shoal-core/src/server/tables/walk.rs`) | A capture's kept keys or its captures grown as they fill: 1, 5 and 3 allocations for 3, 40 and 40 selected keys; since F136, any allocation of a warmed capture |
+| `a_scans_start_allocates_alike_whatever_its_runs_and_entries` (`shoal-core/src/server/tables/storage/fs/index/mod.rs`) | A scan's delta copy grown as it fills, its sources grown by its runs, or a range deque a cursor: 6 and 15 allocations for 1 run and 2 entries and 4 runs and 200; since F136, any allocation of a warmed scan's start, chained entries' among them |
 | `every_unit_runs_its_allocator_at_a_longer_purge_delay` (`shoaladm/src/deploy/unit.rs`) | A unit without `MIMALLOC_PURGE_DELAY=100` in its service, before it starts, alone, plaintext or colocated |
 | `a_capture_is_timed_by_its_parts` (`shoal/tests/scan_encodes.rs`) | A capture's parts not counted, or not summing to its wall, or a stretched part not the one that held it |
 | `a_captures_parts_are_counted_by_the_part_that_held_it` (`shoal-proto/src/shared/protocol/stats.rs`) | The parts' figures: the rest, the part and the view's part that held a long capture, a shard's sums |

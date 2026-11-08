@@ -2861,7 +2861,8 @@ where
                 Some(entry) => Some(Self::walk_piece(entry, piece)?),
                 None => None,
             };
-            let resident = captured.map(|captured| (bounds.start, captured)).into_iter().collect();
+            let resident: std::collections::VecDeque<_> =
+                captured.map(|captured| (bounds.start, captured)).into_iter().collect();
             return Ok(PendingWalk::new(
                 bounds.clone(),
                 bounds.start,

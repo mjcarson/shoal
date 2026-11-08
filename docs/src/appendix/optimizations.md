@@ -5140,13 +5140,23 @@ fault keeps (`CORRUPT <table> <key> kept`), and
 
 | | |
 | --- | --- |
-| **Rank** | **after M23**, optional. Filed when [item 353](resolved/capture-allocations.md)'s fix closed (2026-11-02), decided with the user |
+| **Rank** | ~~**after M23**, optional.~~ Filed when [item 353](resolved/capture-allocations.md)'s fix closed (2026-11-02), decided with the user. **Built** (2026-11-08) as [F136](../features/capture-allocates-nothing.md), to be measured on the lab: a warmed capture's step asks the allocator for nothing |
 | **Impact** | Measured as what is left: after item 353's fix the Zen1 hosts' `Big` captures pass 100 µs on their own cpu 11.4 times a 10,000, against `Keyword`'s 0.6, and 39 of those 65 are held by their view, 26 by its copy of the delta's entries and 13 by its run cursors, with the same 9 or 10 entries and 2 or 3 runs as every capture (`shoal-spike-scan/results/m23-i353f-fixed/`). Each is an allocator event, not the view's work: a capture's view still allocates four times on its shard's loop, the delta's copy, its ranges shared by the cursors, its sources and the merge's heads, and the page around it twice more. A view that allocates nothing would leave the allocator's slow paths out of the step altogether |
 | **Difficulty** | Moderate: the delta a view reads kept as a snapshot it can share rather than copy (a persistent map, or the delta's entries in an `Rc` slice made again only when it changes), and a scan's cursors and merge made at its first read off the loop; the index's invariant that a scan sees the map as it stood when it began kept by the snapshot |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | A shared snapshot makes every write to the delta pay for it, a copy on write or a persistent map's nodes, where today only a scan's start pays; and a cursor made off the loop must take the runs as they stood at the scan's start, never as they stand at its first read |
 | **Benchmark** | M23's exit rounds on the Zen1 hosts, the long `Big` captures a 10,000 by the part that held them (`m23-report.py`'s captures by their parts), against item 353's confirmation, and the cell's inserts a second beside them |
+
+**As built** (2026-11-08), [F136](../features/capture-allocates-nothing.md). Of the two ways this entry
+named, the second: the delta's copy stays at the scan's start, which a page's view of the map as it
+stood needs, and goes into a buffer its thread kept from an ended scan; the delta's values are
+`Rc<Change>`, so the copy takes counts and never clones a chain's pieces or fragments on the loop; the
+runs are taken by their `Rc` and their cursors and merge made at the first read; the range is held
+inline; and the capture's keys, its captured partitions and its page's reader figures come from buffers
+its thread kept or are made with its first wave. In process, a capture and a scan's start that made 2
+and 4 allocations, 405 with 200 chained delta entries, make none warmed. A shared snapshot of the whole
+delta was not built: every compactor commit would have paid for it on the loop's thread.
 
 ### O155. Two scan reads a device collapse a scan's rate ninefold
 

@@ -238,8 +238,10 @@ pub(super) struct PageReads {
     answers: Option<UnboundedReceiver<Answer>>,
     /// The wave's reader, cancelled with the page
     reader: Option<glommio::Task<()>>,
-    /// What the page's readers counted
-    figures: Rc<ReaderFigures>,
+    /// What the page's readers counted, made with its first wave, so a page's capture allocates
+    /// none on its shard's loop
+    /// ([O154](../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop))
+    figures: Option<Rc<ReaderFigures>>,
     /// The bytes the page's readers let go since its merge last asked, which the page holds no
     /// longer (F134)
     freed: u64,
@@ -408,13 +410,15 @@ impl PageReads {
     /// The archive reads the page's readers issued
     #[must_use]
     pub(super) fn issued(&self) -> u64 {
-        self.figures.issued.get()
+        // a page that read no wave issued nothing
+        self.figures.as_ref().map_or(0, |figures| figures.issued.get())
     }
 
     /// How long the page's readers waited for their device
     #[must_use]
     pub(super) fn paced(&self) -> Duration {
-        self.figures.paced.get()
+        // a page that read no wave waited for nothing
+        self.figures.as_ref().map_or(Duration::ZERO, |figures| figures.paced.get())
     }
 }
 
@@ -602,7 +606,8 @@ impl PendingWalk {
             issue.into_iter().map(|(_, issue)| issue).collect(),
             pace.map(PagePace::beside),
             answers,
-            self.reads.figures.clone(),
+            // made with the page's first wave (O154)
+            self.reads.figures.get_or_insert_with(Rc::default).clone(),
         );
         self.reads.slots = slots;
         self.reads.answers = Some(answered);

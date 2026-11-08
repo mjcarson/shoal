@@ -1375,13 +1375,15 @@ impl ArchiveMap {
     /// * `high` - The last key of the range
     #[must_use]
     pub fn scan_range(&self, low: u64, high: u64) -> Scan {
-        self.index.scan(vec![(low, high)])
+        // its range held inline, so a walk page's view asks the allocator for nothing on its
+        // shard's loop ([O154](../../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop))
+        self.index.scan_one(low, high)
     }
 
     /// Every live partition in key order, as the map stands now
     #[must_use]
     pub fn scan_all(&self) -> Scan {
-        self.index.scan(vec![(0, u64::MAX)])
+        self.index.scan_one(0, u64::MAX)
     }
 
     /// Whether the map holds any partition of some tablets

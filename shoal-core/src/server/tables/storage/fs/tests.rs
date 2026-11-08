@@ -1452,20 +1452,41 @@ fn a_range_scan_returns_only_its_range() {
 /// A scan is the map as it stood when it was taken, whatever changes after
 ///
 /// A page captures its resident partitions and takes the map's view in one step; a view that saw
-/// a later change would describe another moment than the capture.
+/// a later change would describe another moment than the capture. Since
+/// [O154](../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop)
+/// the view copies the delta and takes the runs at its start and makes its cursors over them at its
+/// first read, so the commit between them also merges the run the view took into a new one and
+/// removes its file: the view still reads the run as it was.
 #[test]
 fn a_range_scan_is_the_map_as_it_stood() {
     use crate::shared::placement::tablet_range;
     LocalExecutor::default().run(async {
         let temp_dir = test_dir();
-        let (_, map) = archive_map(&temp_dir).await;
+        let (conf, map) = archive_map(&temp_dir).await;
         let archive = Uuid::new_v4();
         let (low, high) = tablet_range(5);
         let before = [low + 1, low + 2, low + 3];
-        for key in before {
-            map.set_partition(key, walk_entry(key, archive), None);
+        // two of them in a run of the map's, and one in its delta
+        for key in &before[..2] {
+            map.set_partition(*key, walk_entry(*key, archive), None);
         }
-        // the view, then a key added, one removed, and the delta flushed to a run
+        std::fs::write(&map.intent_path, b"").unwrap();
+        map.commit().await.unwrap();
+        assert_eq!(map.index().run_count(), 1);
+        let runs_dir = conf.get_archive_map_path("TestRecord");
+        let run_files = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(&runs_dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().contains(".run-")))
+                .collect()
+        };
+        let taken = run_files();
+        assert_eq!(taken.len(), 1, "the map holds runs {taken:?}");
+        map.set_partition(before[2], walk_entry(before[2], archive), None);
+        // the view, then a key added, one removed, and the delta flushed to a run merged with the
+        // one the view took, whose file goes
         let scan = map.scan_range(low, high);
         map.set_partition(low + 4, walk_entry(low + 4, archive), None);
         let old = super::map::ChainEntry {
@@ -1476,6 +1497,12 @@ fn a_range_scan_is_the_map_as_it_stood() {
         map.remove_partition(low + 2, Some(&old));
         std::fs::write(&map.intent_path, b"").unwrap();
         map.commit().await.unwrap();
+        assert_eq!(map.index().run_count(), 1, "the commit's run was not merged with the view's");
+        assert!(
+            taken.iter().all(|path| !path.exists()),
+            "the run the view took was not removed: {taken:?} beside {:?}",
+            run_files()
+        );
         // the view saw none of it
         assert_eq!(scanned(scan).await, before.to_vec());
         // and a view taken now sees all of it

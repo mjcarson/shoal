@@ -1412,7 +1412,8 @@ impl CapturePart {
 pub enum ViewPart {
     /// The archive map's delta entries in its range copied, its ranges sorted and joined first
     Delta,
-    /// A cursor made for each of the map's runs, and their merge
+    /// The map's runs taken: a cursor made for each and their merge until O154, which makes those at
+    /// the view's first read, off the loop
     Runs,
     /// The rest of its view: the call to its table's storage, the view made around its scan, and
     /// whatever the capture dropped as its plan ended
@@ -1459,11 +1460,13 @@ pub struct CaptureParts {
     pub planned: u64,
     /// The archive map's delta entries its view copied
     pub delta_entries: u64,
-    /// The archive map's runs its view made a cursor for
+    /// The archive map's runs its view took, each read by a cursor of its own
     pub runs: u64,
     /// Of its view's time, the copy of the delta's entries, in nanoseconds
     pub view_delta_ns: u64,
-    /// Of its view's time, the cursors over the runs and their merge, in nanoseconds
+    /// Of its view's time, the runs taken, in nanoseconds: the cursors over them and their merge
+    /// until [O154](../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop),
+    /// which makes those at the view's first read, off the loop
     pub view_runs_ns: u64,
 }
 

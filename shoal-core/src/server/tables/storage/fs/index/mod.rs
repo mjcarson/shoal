@@ -44,6 +44,109 @@ use run::{run_files, run_path, Run, RunCursor, RunWriter};
 /// How many pages a batch of lookups reads at once
 const LOOKUP_READS_IN_FLIGHT: usize = 32;
 
+/// How many of its scans' delta copies a thread keeps for the scans after them
+///
+/// A walk page's view copies the delta's entries in its range on its shard's loop, and a buffer
+/// kept from an earlier scan takes them without asking the allocator
+/// ([O154](../../../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop)).
+const DELTA_POOL_BUFFERS: usize = 8;
+
+/// The most entries a kept delta copy holds room for; a larger one is let go when its scan ends
+const DELTA_POOL_ENTRIES: usize = 256;
+
+/// The entries a delta copy made fresh holds room for, so the copies a thread keeps grow to what
+/// its scans take in a few scans rather than one entry at a time
+const DELTA_FRESH_ENTRIES: usize = 32;
+
+thread_local! {
+    /// The delta copies of this thread's ended scans, empty and kept for the next ones (O154)
+    static DELTA_POOL: RefCell<Vec<VecDeque<(u64, Rc<Change>)>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A scan's copy of the delta's entries in its ranges, in a buffer its thread keeps between scans
+///
+/// The entries are the delta's own `Rc`s, so the copy takes a count each and never clones a
+/// chain's pieces or fragments on the loop; a source hands each entry out by value off it (O154).
+struct DeltaCopy {
+    /// The entries, in key order, the next at the front
+    entries: VecDeque<(u64, Rc<Change>)>,
+}
+
+impl DeltaCopy {
+    /// A copy with room for some entries: a kept buffer if the thread has one, else a fresh one
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The entries it is to hold
+    fn with_room(count: usize) -> Self {
+        // nothing to copy needs no buffer at all
+        if count == 0 {
+            return DeltaCopy {
+                entries: VecDeque::new(),
+            };
+        }
+        // a copy larger than any buffer the thread keeps is made fresh, and the kept ones are left
+        // for the scans they hold
+        if count > DELTA_POOL_ENTRIES {
+            return DeltaCopy {
+                entries: VecDeque::with_capacity(count),
+            };
+        }
+        // the last buffer an ended scan kept, which a thread's scans grow to what they take
+        let kept = DELTA_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let mut entries = kept.unwrap_or_else(|| VecDeque::with_capacity(count.max(DELTA_FRESH_ENTRIES)));
+        // a kept buffer with room already takes them without asking the allocator
+        entries.reserve(count);
+        DeltaCopy { entries }
+    }
+}
+
+impl Drop for DeltaCopy {
+    /// Empty the buffer and keep it for the thread's next scan, unless the thread keeps enough or
+    /// it grew past what a kept buffer holds
+    fn drop(&mut self) {
+        // its entries go first: they are the delta's counts, or ones its source never handed out
+        self.entries.clear();
+        let room = self.entries.capacity();
+        if room == 0 || room > DELTA_POOL_ENTRIES {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        // a thread being torn down keeps nothing
+        let _ = DELTA_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < DELTA_POOL_BUFFERS {
+                pool.push(entries);
+            }
+        });
+    }
+}
+
+/// The key ranges a scan reads: one held inline, as a walk page's view reads, or several
+enum ScanRanges {
+    /// One inclusive range
+    One(u64, u64),
+    /// Several, sorted and disjoint
+    Many(Vec<(u64, u64)>),
+}
+
+/// What a scan's start took, from which its first read makes its merge off the loop
+///
+/// The delta's entries are copied at the start, since a compactor's change to the delta before
+/// the first read would otherwise be seen; the runs are taken as they stood then, by their `Rc`,
+/// so the cursors made later read them as they were (O154).
+struct ScanStart {
+    /// The delta's entries in the ranges
+    delta: DeltaCopy,
+    /// The runs as they stood, newest first
+    runs: Rc<Vec<Rc<Run>>>,
+    /// The ranges
+    ranges: ScanRanges,
+}
+
 /// The entries a merged run holds from which its merge is logged at info, not debug
 ///
 /// A merge holds the compactor while it runs, and one into the oldest run of a large map is the
@@ -64,7 +167,7 @@ pub enum Probe {
 /// One source of entries in key order: the delta as it was, or a run
 enum Source {
     /// The delta's entries in the scanned ranges, copied when the scan began
-    Delta(VecDeque<(u64, Change)>),
+    Delta(DeltaCopy),
     /// A run, read a few pages at a time
     Run(RunCursor),
 }
@@ -73,7 +176,11 @@ impl Source {
     /// The source's next entry in key order
     async fn next(&mut self) -> Result<Option<(u64, Change)>, ServerError> {
         match self {
-            Source::Delta(entries) => Ok(entries.pop_front()),
+            // handed out by value off the loop, cloned only while the delta still holds it
+            Source::Delta(copy) => Ok(copy
+                .entries
+                .pop_front()
+                .map(|(key, change)| (key, Rc::unwrap_or_clone(change)))),
             Source::Run(cursor) => cursor.next().await,
         }
     }
@@ -143,16 +250,23 @@ impl MergeCursor {
 }
 
 /// The live chains of some key ranges in key order, as the index stood when the scan began
+///
+/// Its start copies the delta's entries and takes the runs; its cursors over the runs and their
+/// merge are made at its first read, which a walk page's view takes off its shard's loop
+/// ([O154](../../../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop)).
 pub struct Scan {
-    /// The merge of the delta and every run
-    merge: MergeCursor,
+    /// What its start took, until its first read makes its merge of it
+    start: Option<ScanStart>,
+    /// The merge of the delta and every run, made at the first read
+    merge: Option<MergeCursor>,
     /// The delta's entries the scan copied when it began
     delta_entries: usize,
-    /// The runs it took a cursor over when it began
+    /// The runs it took when it began, each read by a cursor of its own
     runs: usize,
     /// How long it took to copy the delta's entries, by the wall, in nanoseconds
     delta_ns: u64,
-    /// How long it took to make its cursors over the runs and their merge, by the wall, in nanoseconds
+    /// How long it took to take the runs, by the wall, in nanoseconds: since O154 the cursors over
+    /// them and their merge are made at the first read, so this is a count and an `Rc`'s
     runs_ns: u64,
 }
 
@@ -165,25 +279,48 @@ impl Scan {
         self.delta_entries
     }
 
-    /// The runs it took a cursor over when it began (item 353)
+    /// The runs it took when it began, each read by a cursor of its own (item 353)
     #[must_use]
     pub fn runs(&self) -> usize {
         self.runs
     }
 
-    /// How long it took, by the wall, to copy the delta's entries and to make its cursors over the
-    /// runs and their merge, in nanoseconds, which a walk page's capture counts its view's parts by
+    /// How long it took, by the wall, to copy the delta's entries and to take the runs, in
+    /// nanoseconds, which a walk page's capture counts its view's parts by
     /// ([item 353](../../../../../../../docs/src/appendix/resolved/capture-allocations.md))
     #[must_use]
     pub fn took_ns(&self) -> (u64, u64) {
         (self.delta_ns, self.runs_ns)
     }
 
+    /// The merge of what the start took, made at the first read (O154)
+    fn merge(&mut self) -> &mut MergeCursor {
+        if self.merge.is_none() {
+            // a scan holds its start until its first read, and its merge from then on
+            let ScanStart { delta, runs, ranges } =
+                self.start.take().expect("a scan holds its start until it is merged");
+            // every run's cursor over one shared copy of the ranges
+            let shared: Rc<[(u64, u64)]> = match ranges {
+                ScanRanges::One(low, high) => Rc::from([(low, high)]),
+                ScanRanges::Many(ranges) => Rc::from(ranges),
+            };
+            let mut sources = Vec::with_capacity(1 + runs.len());
+            sources.push(Source::Delta(delta));
+            sources.extend(
+                runs.iter()
+                    .map(|run| Source::Run(RunCursor::new(run.clone(), shared.clone()))),
+            );
+            self.merge = Some(MergeCursor::new(sources));
+        }
+        self.merge.as_mut().expect("the merge was just made")
+    }
+
     /// The next live partition in key order and its chain
     pub async fn next(&mut self) -> Result<Option<(u64, ChainEntry)>, ServerError> {
+        let merge = self.merge();
         // a removal shadows what an older run holds and is never handed out
         loop {
-            match self.merge.next().await? {
+            match merge.next().await? {
                 Some((key, Change::Set(chain))) => return Ok(Some((key, chain))),
                 Some((_, Change::Removed)) => continue,
                 None => return Ok(None),
@@ -241,8 +378,10 @@ pub struct PagedIndex {
     temp_path: PathBuf,
     /// The map's settings
     conf: ArchiveMapConf,
-    /// Every change since the last flush, newest per key
-    delta: RefCell<BTreeMap<u64, Change>>,
+    /// Every change since the last flush, newest per key, each behind an `Rc` a scan's copy
+    /// shares rather than clones on the loop
+    /// ([O154](../../../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop))
+    delta: RefCell<BTreeMap<u64, Rc<Change>>>,
     /// The runs, newest first; a lookup or a scan takes this handle and keeps it
     runs: RefCell<Rc<Vec<Rc<Run>>>>,
     /// The id the next run is written under
@@ -328,7 +467,7 @@ impl PagedIndex {
     pub fn probe(&self, key: u64) -> Probe {
         // the delta is the newest word on a key
         if let Some(change) = self.delta.borrow().get(&key) {
-            return match change {
+            return match &**change {
                 Change::Set(chain) => Probe::Found(chain.clone()),
                 Change::Removed => Probe::Absent,
             };
@@ -419,7 +558,7 @@ impl PagedIndex {
         {
             let delta = self.delta.borrow();
             for key in keys {
-                match delta.get(key) {
+                match delta.get(key).map(|change| &**change) {
                     Some(Change::Set(chain)) => {
                         found.insert(*key, chain.clone());
                     }
@@ -477,7 +616,8 @@ impl PagedIndex {
     /// * `key` - The partition key
     /// * `change` - Its chain, or that it was removed
     pub fn apply(&self, key: u64, change: Change) {
-        self.delta.borrow_mut().insert(key, change);
+        // behind an `Rc` of its own, which a scan's copy shares (O154)
+        self.delta.borrow_mut().insert(key, Rc::new(change));
     }
 
     /// What the delta holds for a key, if anything
@@ -487,7 +627,7 @@ impl PagedIndex {
     /// * `key` - The partition key
     #[must_use]
     pub fn in_delta(&self, key: u64) -> Option<Change> {
-        self.delta.borrow().get(&key).cloned()
+        self.delta.borrow().get(&key).map(|change| (**change).clone())
     }
 
     /// How many partitions the delta holds
@@ -518,43 +658,77 @@ impl PagedIndex {
     /// * `ranges` - The key ranges, each inclusive
     #[must_use]
     pub fn scan(&self, ranges: Vec<(u64, u64)>) -> Scan {
+        let began = Instant::now();
+        self.scan_from(began, ScanRanges::Many(normalize(ranges)))
+    }
+
+    /// The live chains of one key range in key order, as the index stands now
+    ///
+    /// A walk page's view of its range, taken on its shard's loop: the range is held inline and,
+    /// once its thread has a delta copy kept from an earlier scan with room, the start asks the
+    /// allocator for nothing
+    /// ([O154](../../../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop)).
+    ///
+    /// # Arguments
+    ///
+    /// * `low` - The range's first key
+    /// * `high` - Its last key, inclusive
+    #[must_use]
+    pub fn scan_one(&self, low: u64, high: u64) -> Scan {
+        let began = Instant::now();
+        // a range that holds no key is no range, as `normalize` has it
+        let ranges = if low <= high {
+            ScanRanges::One(low, high)
+        } else {
+            ScanRanges::Many(Vec::new())
+        };
+        self.scan_from(began, ranges)
+    }
+
+    /// A scan's start: the delta's entries in its ranges copied and the runs taken
+    ///
+    /// # Arguments
+    ///
+    /// * `began` - When the scan was asked for
+    /// * `ranges` - Its ranges, each inclusive, sorted and disjoint
+    fn scan_from(&self, began: Instant, ranges: ScanRanges) -> Scan {
         // each part of the scan's start timed by the wall, so a walk page's capture can say which
         // held its view (item 353): a read through the vDSO a part
-        let began = Instant::now();
-        let ranges = normalize(ranges);
-        // the delta's entries in the ranges, which the delta cap bounds
         let delta = self.delta.borrow();
-        // counted first, so the copy is allocated once at its size, never grown as it fills: a walk
-        // page's view takes it on its shard's loop, where every allocation is a draw on the
-        // allocator's slow paths ([item 353](../../../../../../../docs/src/appendix/resolved/capture-allocations.md))
-        let count: usize = ranges.iter().map(|(low, high)| delta.range(*low..=*high).count()).sum();
-        let mut entries: VecDeque<(u64, Change)> = VecDeque::with_capacity(count);
-        entries.extend(
-            ranges
+        let parts: &[(u64, u64)] = match &ranges {
+            ScanRanges::One(low, high) => &[(*low, *high)][..],
+            ScanRanges::Many(ranges) => ranges,
+        };
+        // counted first, so the copy has room for all of them before it fills: a walk page's view
+        // takes it on its shard's loop, where every allocation is a draw on the allocator's slow
+        // paths ([item 353](../../../../../../../docs/src/appendix/resolved/capture-allocations.md)),
+        // and since O154 a buffer its thread kept takes them without one
+        let count: usize = parts.iter().map(|(low, high)| delta.range(*low..=*high).count()).sum();
+        let mut copy = DeltaCopy::with_room(count);
+        copy.entries.extend(
+            parts
                 .iter()
                 .flat_map(|(low, high)| delta.range(*low..=*high))
                 .map(|(key, change)| (*key, change.clone())),
         );
         drop(delta);
-        let delta_entries = entries.len();
+        let delta_entries = copy.entries.len();
         let copied = Instant::now();
-        // then every run, newest first, each cursor over the one shared copy of the ranges, the
-        // sources allocated once at their number (item 353)
+        // then the runs as they stand, newest first, whose cursors its first read makes (O154)
         let runs = self.runs.borrow().clone();
-        let shared: Rc<[(u64, u64)]> = Rc::from(ranges);
-        let mut sources = Vec::with_capacity(1 + runs.len());
-        sources.push(Source::Delta(entries));
-        sources.extend(runs.iter().map(|run| Source::Run(RunCursor::new(run.clone(), shared.clone()))));
-        // what it took, which a walk page's capture counts its view by (item 353)
-        let runs = sources.len() - 1;
-        let merge = MergeCursor::new(sources);
-        let made = Instant::now();
+        let run_count = runs.len();
+        let taken = Instant::now();
         Scan {
-            merge,
+            start: Some(ScanStart {
+                delta: copy,
+                runs,
+                ranges,
+            }),
+            merge: None,
             delta_entries,
-            runs,
+            runs: run_count,
             delta_ns: nanos_between(began, copied),
-            runs_ns: nanos_between(copied, made),
+            runs_ns: nanos_between(copied, taken),
         }
     }
 
@@ -573,8 +747,8 @@ impl PagedIndex {
     /// ([F47](../../../../../../../docs/src/features/local-rehome.md)).
     #[instrument(name = "PagedIndex::stage", skip_all, err(Debug))]
     pub async fn stage(&self) -> Result<(), ServerError> {
-        // the delta as it is now, in key order
-        let changes: Vec<(u64, Change)> = self
+        // the delta as it is now, in key order, each change shared with the delta
+        let changes: Vec<(u64, Rc<Change>)> = self
             .delta
             .borrow()
             .iter()
@@ -588,10 +762,10 @@ impl PagedIndex {
         let (id, path) = self.next_run();
         let mut writer = RunWriter::create(path, id, changes.len(), self.conf.filter_bits).await?;
         for (key, change) in &changes {
-            if drop_removed && *change == Change::Removed {
+            if drop_removed && **change == Change::Removed {
                 continue;
             }
-            writer.push(*key, change.clone()).await?;
+            writer.push(*key, (**change).clone()).await?;
         }
         let run = writer.finish().await?;
         // installed and taken out of the delta together, with nothing awaited between: a reader
@@ -712,10 +886,14 @@ impl PagedIndex {
         // a delta entry is its key and change in a B-tree node, and its pieces and fragments on
         // the heap
         let delta = self.delta.borrow();
-        let per_entry = std::mem::size_of::<(u64, Change)>() + 16;
+        // and since O154 the change behind its `Rc`, with the `Rc`'s two counts
+        let per_entry = std::mem::size_of::<(u64, Rc<Change>)>()
+            + 16
+            + std::mem::size_of::<Change>()
+            + 2 * std::mem::size_of::<usize>();
         let fragments: usize = delta
             .values()
-            .filter_map(Change::chain)
+            .filter_map(|change| change.chain())
             .map(|chain| {
                 (chain.pieces.capacity() + chain.fragments.capacity())
                     * std::mem::size_of::<super::map::ArchiveEntry>()
@@ -817,9 +995,11 @@ mod tests {
         super::bloom::mix(at)
     }
 
-    /// A scan's start makes as many allocations whatever the runs it takes a cursor over and the delta
-    /// entries it copies, so a capture's view on its shard's loop draws on the allocator a fixed number
-    /// of times ([item 353](../../../../../../../docs/src/appendix/resolved/capture-allocations.md))
+    /// A scan's start asks the allocator for nothing once its thread has scanned before, whatever the
+    /// runs it takes and the delta entries it copies, chains of pieces and fragments among them, so a
+    /// capture's view on its shard's loop draws on it not at all
+    /// ([item 353](../../../../../../../docs/src/appendix/resolved/capture-allocations.md),
+    /// [O154](../../../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop))
     #[test]
     fn a_scans_start_allocates_alike_whatever_its_runs_and_entries() {
         LocalExecutor::default().run(async {
@@ -836,7 +1016,7 @@ mod tests {
                 small.apply(key(at), Change::Set(chain(key(at), archive, at)));
             }
             // and one of four runs, each a fifth of the one before so a ratio of two keeps them
-            // apart, and 200 delta entries
+            // apart, and 200 delta entries, each a chain of a piece and a fragment
             let large_dir = test_dir();
             let large = open(large_dir.path(), &conf).await;
             for (first, last) in [(0u64, 2_000u64), (2_000, 2_400), (2_400, 2_480), (2_480, 2_496)] {
@@ -846,26 +1026,69 @@ mod tests {
                 large.commit(MapState::default()).await.expect("a commit");
             }
             for at in 10_000..10_200 {
-                large.apply(key(at), Change::Set(chain(key(at), archive, at)));
+                let mut chained = chain(key(at), archive, at);
+                chained.pieces.push(ArchiveEntry { key: key(at), archive, offset: at + 1, size: 100 });
+                chained.fragments.push(ArchiveEntry { key: key(at), archive, offset: at + 2, size: 100 });
+                large.apply(key(at), Change::Set(chained));
             }
             assert_eq!((small.run_count(), large.run_count()), (1, 4));
-            // a scan of the whole key space of each, its ranges made before the count as a capture's
-            // caller makes its own
-            let (small_ranges, large_ranges) = (vec![(0, u64::MAX)], vec![(0, u64::MAX)]);
-            let (small_scan, small_made) = crate::server::alloc_count::allocations_of(|| small.scan(small_ranges));
-            let (large_scan, large_made) = crate::server::alloc_count::allocations_of(|| large.scan(large_ranges));
+            // a thread's first scans make the copies it then keeps, one for each scan it holds at
+            // once, which is two here as a shard holds a page or two of each class at once
+            let (first, first_made) = crate::server::alloc_count::allocations_of(|| large.scan_one(0, u64::MAX));
+            let (second, second_made) = crate::server::alloc_count::allocations_of(|| large.scan_one(0, u64::MAX));
+            assert!(first_made <= 1 && second_made <= 1, "a first scan's start made {first_made} allocations");
+            drop((first, second));
+            // a scan of the whole key space of each
+            let (small_scan, small_made) = crate::server::alloc_count::allocations_of(|| small.scan_one(0, u64::MAX));
+            let (large_scan, large_made) = crate::server::alloc_count::allocations_of(|| large.scan_one(0, u64::MAX));
             assert_eq!((small_scan.runs(), small_scan.delta_entries()), (1, 2));
             assert_eq!((large_scan.runs(), large_scan.delta_entries()), (4, 200));
             assert_eq!(
-                small_made, large_made,
-                "a scan of 1 run and 2 entries made {small_made} allocations, of 4 runs and 200 {large_made}"
+                (small_made, large_made),
+                (0, 0),
+                "a scan of 1 run and 2 entries made {small_made} allocations, of 4 runs and 200 chains {large_made}"
             );
-            // the delta's copy, the shared ranges, the sources and the merge's heads, one each
-            assert!(small_made <= 4, "a scan's start made {small_made} allocations");
+            // and what each hands out is what each holds, its cursors made at its first read
+            let mut large_scan = large_scan;
+            let mut handed = 0usize;
+            let mut chained = 0usize;
+            while let Some((_, chain)) = large_scan.next().await.expect("a read") {
+                handed += 1;
+                chained += usize::from(!chain.pieces.is_empty() && !chain.fragments.is_empty());
+            }
+            assert_eq!((handed, chained), (2_696, 200));
             drop((small_scan, large_scan));
             small.close().await.expect("a close");
             large.close().await.expect("a close");
         });
+    }
+
+    /// An ended scan's delta copy is kept by its thread, emptied, up to a few and only while it holds
+    /// room for no more than a kept copy does; a copy larger than that is made fresh and leaves the
+    /// kept ones (O154)
+    #[test]
+    fn an_ended_scans_delta_copy_is_kept_within_its_bounds() {
+        use super::{DeltaCopy, DELTA_POOL, DELTA_POOL_BUFFERS, DELTA_POOL_ENTRIES};
+        let kept = || DELTA_POOL.with(|pool| pool.borrow().len());
+        assert_eq!(kept(), 0, "a fresh thread keeps nothing");
+        // a copy of nothing takes no buffer and keeps none
+        drop(DeltaCopy::with_room(0));
+        assert_eq!(kept(), 0);
+        // a copy holding an entry when its scan ends is kept, emptied
+        let mut one = DeltaCopy::with_room(4);
+        one.entries.push_back((1, std::rc::Rc::new(Change::Removed)));
+        drop(one);
+        assert_eq!(kept(), 1);
+        assert!(DELTA_POOL.with(|pool| pool.borrow().iter().all(std::collections::VecDeque::is_empty)));
+        // one larger than a kept copy is made fresh and let go, the kept one left where it is
+        let large = DeltaCopy::with_room(DELTA_POOL_ENTRIES + 1);
+        assert_eq!(kept(), 1, "a large copy took a kept one");
+        drop(large);
+        assert_eq!(kept(), 1, "a copy past its bound was kept");
+        // and no more than a few are kept
+        let many: Vec<DeltaCopy> = (0..DELTA_POOL_BUFFERS + 2).map(|_| DeltaCopy::with_room(8)).collect();
+        drop(many);
+        assert_eq!(kept(), DELTA_POOL_BUFFERS);
     }
 
     /// A scan counts the delta's entries it copied in its ranges and the runs it took a cursor over,
@@ -904,7 +1127,9 @@ mod tests {
             let (whole_delta, whole_runs) = whole.took_ns();
             let (none_delta, _) = none.took_ns();
             assert!(whole_delta > none_delta, "{whole_delta} ns for 10,000 entries, {none_delta} for one");
-            assert!(whole_delta > 0 && whole_runs > 0, "{whole_delta} and {whole_runs} ns");
+            // the runs are taken by their `Rc` and their cursors made at the first read (O154), so
+            // only the copy is sure to take a measurable time
+            assert!(whole_delta > 0, "{whole_delta} and {whole_runs} ns");
             drop((empty, whole, none));
             index.close().await.expect("a close");
         });

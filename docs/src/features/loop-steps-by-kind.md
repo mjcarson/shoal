@@ -85,7 +85,7 @@ held by their own work, in the part of a capture past its keys. A capture's cloc
 | --- | --- |
 | `keys` | Its tablet's resident keys looked at, those in its range kept, its own selected and sorted |
 | `plan` | Each of its keys looked up and planned, or captured whole for a page asked to be captured |
-| `view` | Its archive's view taken: the archive map's delta entries in its range copied, a cursor made for each of the map's runs (`ArchiveMap::scan_range`) |
+| `view` | Its archive's view taken: the archive map's delta entries in its range copied, ~~a cursor made for each of the map's runs~~ the map's runs taken, whose cursors its first read makes since [F136](capture-allocates-nothing.md) (`ArchiveMap::scan_range`) |
 | `rest` | What its parts left of its step's wall: its table's dispatch, the page made, its clock's own reads, and a test's stretch of the step |
 
 | Figure | Counted |
@@ -94,7 +94,7 @@ held by their own work, in the part of a capture past its keys. A capture's cloc
 | `long` | The same for the captures past 100 µs on their own cpu |
 | `held_by` | Of those, how many each part took the most of: keys, plan, view, rest |
 | `longest`, `longest_cpu_ns` | The parts of the longest capture on its own cpu, whole, and its own cpu |
-| `view_held_by` | Since the purge test (2026-11-02), of the long captures their view held, how many each part of the view took the most of: its delta's copy, its run cursors and their merge, and the rest of it (`ViewPart`); a capture's `view_delta_ns` and `view_runs_ns` are timed by the map's own scan as it starts (`Scan::took_ns`) |
+| `view_held_by` | Since the purge test (2026-11-02), of the long captures their view held, how many each part of the view took the most of: its delta's copy, its run cursors and their merge (since [F136](capture-allocates-nothing.md) the runs taken, their cursors made at the view's first read), and the rest of it (`ViewPart`); a capture's `view_delta_ns` and `view_runs_ns` are timed by the map's own scan as it starts (`Scan::took_ns`) |
 
 A long step's DEBUG event carries its parts and the part that held it. Item 353's run on these
 figures found no part holds the long ones: each has one part of 100 to 300 µs, whichever part ran when

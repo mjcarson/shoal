@@ -692,6 +692,178 @@ impl ArchivedWalk {
     }
 }
 
+/// The most resident keys a thread's capture scratch keeps room for between captures
+///
+/// A walk page's capture gathers its tablet's resident keys on its shard's loop, and a scratch
+/// kept from an earlier capture takes them without asking the allocator
+/// ([O154](../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop)).
+/// A tablet of more keys than this allocates its scratch each capture, as every capture did.
+const CAPTURE_KEYS_KEPT: usize = 64 * 1024;
+
+/// How many emptied deques of captured partitions a thread keeps for the captures after them (O154)
+const RESIDENT_POOL_BUFFERS: usize = 4;
+
+/// The most captured partitions a kept deque holds room for; a larger one is let go
+const RESIDENT_POOL_ENTRIES: usize = 1024;
+
+std::thread_local! {
+    /// The resident keys of this thread's last capture, emptied and kept for the next (O154)
+    static CAPTURE_KEYS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The deques of this thread's ended pages' captures, emptied and kept for the next (O154)
+    static RESIDENT_POOL: std::cell::RefCell<Vec<VecDeque<(u64, Captured)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A capture's scratch of its tablet's resident keys, its thread's kept one, given back on drop
+struct KeyScratch {
+    /// The keys, in no order until the capture sorts them
+    keys: Vec<u64>,
+}
+
+impl KeyScratch {
+    /// The thread's kept scratch, emptied, with room for some keys
+    ///
+    /// # Arguments
+    ///
+    /// * `room` - The keys it is to hold
+    fn with_room(room: usize) -> Self {
+        // a tablet of more keys than a kept scratch holds has one made fresh, and the kept one is
+        // left for the captures it holds
+        if room > CAPTURE_KEYS_KEPT {
+            return KeyScratch {
+                keys: Vec::with_capacity(room),
+            };
+        }
+        // the last capture's, or none on a thread that has kept none yet
+        let mut keys = CAPTURE_KEYS
+            .try_with(|kept| std::mem::take(&mut *kept.borrow_mut()))
+            .unwrap_or_default();
+        keys.clear();
+        // a kept scratch with room already takes them without asking the allocator
+        keys.reserve(room);
+        KeyScratch { keys }
+    }
+}
+
+impl Drop for KeyScratch {
+    /// Empty the scratch and keep it for the thread's next capture, unless it grew past what a
+    /// kept scratch holds or the thread kept a larger one meanwhile
+    fn drop(&mut self) {
+        self.keys.clear();
+        if self.keys.capacity() > CAPTURE_KEYS_KEPT {
+            return;
+        }
+        let keys = std::mem::take(&mut self.keys);
+        // a thread being torn down keeps nothing
+        let _ = CAPTURE_KEYS.try_with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.capacity() < keys.capacity() {
+                *kept = keys;
+            }
+        });
+    }
+}
+
+/// A page's captured resident partitions in key order, in a deque its thread keeps between pages
+///
+/// A walk page's capture fills it on its shard's loop, and a deque kept from an ended page takes
+/// its partitions without asking the allocator; it is emptied and kept again when its page ends,
+/// off the loop ([O154](../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop)).
+/// It never leaves its thread, which its marker holds it to, so a deque is kept by the thread it
+/// was taken from.
+pub struct Resident {
+    /// The partitions, the merge's next at the front
+    entries: VecDeque<(u64, Captured)>,
+    /// What keeps a page's captures on the thread whose pool they came from
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Resident {
+    /// A deque with room for some partitions: one the thread kept if it has one, else a fresh one
+    ///
+    /// # Arguments
+    ///
+    /// * `room` - The partitions it is to hold
+    #[must_use]
+    pub fn with_room(room: usize) -> Self {
+        // a page of more partitions than a kept deque holds has one made fresh, and the kept ones
+        // are left for the pages they hold
+        if room > RESIDENT_POOL_ENTRIES {
+            return Resident::from(VecDeque::with_capacity(room));
+        }
+        // the last deque an ended page kept, which a thread's pages grow to what they capture
+        let kept = RESIDENT_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let mut entries = kept.unwrap_or_default();
+        // a kept deque with room already takes them without asking the allocator
+        entries.reserve(room);
+        Resident {
+            entries,
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl From<VecDeque<(u64, Captured)>> for Resident {
+    /// A page's partitions captured some other way, kept like any once its page ends
+    ///
+    /// # Arguments
+    ///
+    /// * `entries` - The partitions, in key order
+    fn from(entries: VecDeque<(u64, Captured)>) -> Self {
+        Resident {
+            entries,
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl std::ops::Deref for Resident {
+    type Target = VecDeque<(u64, Captured)>;
+
+    /// The partitions
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for Resident {
+    /// The partitions, to take from
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+impl std::fmt::Debug for Resident {
+    /// How many partitions it holds
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Resident").field("len", &self.entries.len()).finish()
+    }
+}
+
+impl Drop for Resident {
+    /// Empty the deque and keep it for the thread's next page, unless the thread keeps enough or
+    /// it grew past what a kept deque holds
+    fn drop(&mut self) {
+        // what its page never took goes first
+        self.entries.clear();
+        let room = self.entries.capacity();
+        if room == 0 || room > RESIDENT_POOL_ENTRIES {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        // a thread being torn down keeps nothing
+        let _ = RESIDENT_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < RESIDENT_POOL_BUFFERS {
+                pool.push(entries);
+            }
+        });
+    }
+}
+
 /// One page of a walk, captured on the loop and read off it
 #[derive(Debug)]
 pub struct PendingWalk {
@@ -699,8 +871,8 @@ pub struct PendingWalk {
     bounds: WalkBounds,
     /// The last key the page reads, which is the range's end unless the resident capture filled it
     end: u64,
-    /// The resident partitions of `[start, end]`, in key order
-    resident: VecDeque<(u64, Captured)>,
+    /// The resident partitions of `[start, end]`, in key order, in a deque its thread keeps (O154)
+    resident: Resident,
     /// The archived half of `[start, end]`
     archived: ArchivedWalk,
     /// The archived partitions looked ahead to, and a scan page's reads of them (M23)
@@ -1057,22 +1229,23 @@ impl PendingWalk {
         keys: impl Iterator<Item = u64>,
         clock: &mut CaptureClock,
         mut capture: C,
-    ) -> Result<(VecDeque<(u64, Captured)>, u64, u64), ServerError>
+    ) -> Result<(Resident, u64, u64), ServerError>
     where
         C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
     {
         // the resident keys of the range, in order, every key of the tablet looked at counted, kept
-        // in a vector allocated once for every key the tablet holds, never grown as it fills: a step
-        // on the loop draws on the allocator as few times as it can
-        // ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
+        // in a vector with room for every key the tablet holds, never grown as it fills: a step on
+        // the loop draws on the allocator as few times as it can
+        // ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md)), and since O154
+        // the thread's kept scratch has the room, so it draws none
         let mut looked_up = 0u64;
         let (_, most) = keys.size_hint();
-        let mut keys_kept: Vec<u64> = Vec::with_capacity(most.unwrap_or(0));
-        keys_kept.extend(
+        let mut scratch = KeyScratch::with_room(most.unwrap_or(0));
+        scratch.keys.extend(
             keys.inspect(|_| looked_up += 1)
                 .filter(|key| (bounds.start..=bounds.high).contains(key)),
         );
-        let mut keys = keys_kept;
+        let keys = &mut scratch.keys;
         // a planned page selects the smallest keys a page bounded by count could hold rather than
         // sorting every resident key of its tablet, and reads no further than the last of them
         let take = bounds.limit.max(1);
@@ -1085,12 +1258,13 @@ impl PendingWalk {
         let last = keys.last().copied();
         // its keys looked at, kept, selected and sorted: the first of its parts (item 353)
         clock.ended(CapturePart::Keys);
-        // its captures allocated once for as many keys as a page holds, which a planned page's never
-        // pass; only a captured page of more shadows than that grows it (item 353)
-        let mut captured = VecDeque::with_capacity(keys.len().min(take));
+        // its captures with room for as many keys as a page holds, which a planned page's never
+        // pass; only a captured page of more shadows than that grows it (item 353), and since O154
+        // in a deque the thread kept from an ended page
+        let mut captured = Resident::with_room(keys.len().min(take));
         let mut certain = 0usize;
         let mut bytes = 0u64;
-        for key in keys {
+        for key in keys.drain(..) {
             // a key the table no longer holds is not captured
             let Some(entry) = capture(key)? else {
                 continue;
@@ -1189,7 +1363,7 @@ impl PendingWalk {
     pub fn new(
         bounds: WalkBounds,
         end: u64,
-        resident: VecDeque<(u64, Captured)>,
+        resident: impl Into<Resident>,
         archived: ArchivedWalk,
         fold: WalkFold,
         pieces: WalkPieces,
@@ -1197,7 +1371,7 @@ impl PendingWalk {
         PendingWalk {
             bounds,
             end,
-            resident,
+            resident: resident.into(),
             archived,
             reads: PageReads::default(),
             fold,
@@ -1944,9 +2118,11 @@ mod capture_tests {
     use crate::server::step_clock::CaptureClock;
     use crate::server::ServerError;
 
-    /// A page's capture of its tablet's resident keys makes as many allocations whatever the keys its
-    /// tablet holds and it plans, so its step draws on the allocator a fixed number of times
-    /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
+    /// A page's capture of its tablet's resident keys asks the allocator for nothing once its thread
+    /// has captured before, whatever the keys its tablet holds and it plans, and past what its thread
+    /// keeps makes a fixed number of allocations
+    /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md),
+    /// [O154](../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop))
     #[test]
     fn a_capture_allocates_alike_whatever_its_keys() {
         // a page of a whole tablet, planned, at a limit of partitions
@@ -1967,7 +2143,8 @@ mod capture_tests {
                 estimate: 1_000,
             }))
         };
-        // the keys it planned and the allocations it made, its keys made before the count
+        // the keys it planned and the allocations it made, its keys made before the count and its
+        // page's partitions let go after it, as a page's end lets them go off the loop
         let count = |keys: Vec<u64>, limit: usize| {
             let mut clock = CaptureClock::start();
             let (captured, made) =
@@ -1975,21 +2152,62 @@ mod capture_tests {
             let (resident, _, _) = captured.expect("a capture");
             (resident.len(), made)
         };
+        // a first capture on the thread, which makes what the thread then keeps
+        let first = count((0..40).map(|at| at * 7).collect(), 1_000);
+        assert!(first.1 <= 2, "a first capture made {} allocations", first.1);
         // three keys and forty, every one planned, and forty selected down to a page's ten
         let few = count((0..3).map(|at| at * 7).collect(), 1_000);
         let many = count((0..40).map(|at| at * 7).collect(), 1_000);
         let selected = count((0..40).collect(), 10);
         assert_eq!((few.0, many.0, selected.0), (3, 40, 10));
         assert_eq!(
-            (many.1, selected.1),
-            (few.1, few.1),
+            (few.1, many.1, selected.1),
+            (0, 0, 0),
             "a capture of 3 keys made {} allocations, of 40 {}, of 40 selected to 10 {}",
             few.1,
             many.1,
             selected.1
         );
-        // its kept keys and its captures, one allocation each
-        assert!(few.1 <= 2, "a capture made {} allocations", few.1);
+        // a tablet of more keys than its thread keeps room for makes its scratch each time, once,
+        // and leaves the kept one for the captures it holds
+        let past = super::CAPTURE_KEYS_KEPT as u64 + 1;
+        let large = count((0..past).collect(), 10);
+        let again = count((0..past).collect(), 10);
+        assert_eq!((large.0, large.1, again.1), (10, 1, 1), "past what a thread keeps");
+        let after = count((0..40).map(|at| at * 7).collect(), 1_000);
+        assert_eq!(after.1, 0, "a capture after a large one made {} allocations", after.1);
+    }
+
+    /// An ended page's deque of captured partitions is kept by its thread, emptied, up to a few and
+    /// only while it holds room for no more than a page's partitions (O154)
+    #[test]
+    fn an_ended_pages_resident_deque_is_kept_within_its_bounds() {
+        use super::{Resident, RESIDENT_POOL, RESIDENT_POOL_BUFFERS, RESIDENT_POOL_ENTRIES};
+        let kept = || RESIDENT_POOL.with(|pool| pool.borrow().iter().map(std::collections::VecDeque::capacity).collect::<Vec<_>>());
+        assert!(kept().is_empty(), "a fresh thread keeps nothing");
+        // one deque, holding a partition when its page ends, is kept empty
+        let mut one = Resident::with_room(16);
+        one.push_back((
+            7,
+            Captured::Planned {
+                overlay: false,
+                live: true,
+                estimate: 1,
+            },
+        ));
+        drop(one);
+        assert_eq!(kept().len(), 1);
+        assert!(RESIDENT_POOL.with(|pool| pool.borrow().iter().all(std::collections::VecDeque::is_empty)));
+        // a deque past a page's partitions is let go, and a deque taken back is the kept one
+        drop(Resident::with_room(RESIDENT_POOL_ENTRIES + 1));
+        assert_eq!(kept().len(), 1, "a deque past its bound was kept");
+        let taken = Resident::with_room(4);
+        assert!(kept().is_empty() && taken.capacity() >= 16);
+        drop(taken);
+        // and no more than a few are kept
+        let many: Vec<Resident> = (0..RESIDENT_POOL_BUFFERS + 2).map(|_| Resident::with_room(8)).collect();
+        drop(many);
+        assert_eq!(kept().len(), RESIDENT_POOL_BUFFERS);
     }
 }
 

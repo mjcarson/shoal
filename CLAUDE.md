@@ -1399,6 +1399,9 @@ cargo test -p shoaladm --lib every_unit_runs_its_allocator_at_a_longer_purge_del
 # and a capture's step allocating as often whatever its keys, runs and delta entries, held by the unit tests' counting
 # allocator (`server/alloc_count.rs`, `allocations_of`), which no program links
 cargo test -p shoal-core --lib -- a_capture_allocates_alike_whatever_its_keys a_scans_start_allocates_alike
+# and since F136 a warmed capture asks the allocator for nothing: its pools' bounds, and a scan's cursors made at its first
+# read over the runs as they stood at its start, a run a commit merged away between them still read
+cargo test -p shoal-core --lib -- an_ended_pages_resident_deque an_ended_scans_delta_copy a_range_scan_is_the_map_as_it_stood
 # a scan's answer in partitions (F132), below M24's frames: the engine's partitions archive as shoal-proto's layouts
 # (`#[rkyv(as)]`), their bytes on disk pinned from the tree before the move; PARTITION_LAYOUT's golden bytes; the chunk
 # head and the client's reader, every check broken alone and every byte of a body flipped (which found item 368); the
@@ -2013,9 +2016,13 @@ go through `shoal`.**
     stop's read only past 100 µs by the wall**, and a node keeps its scan steps by shard beside each
     shard's pinned cpu (`pinned_cpu`, `NodeStats::scan_steps_by_shard`). Since item 353's fix a capture
     is timed by its parts, by the wall alone (`CaptureClock`): **its parts lie inside its step's clock**,
-    so its rest, the step's wall less its parts, is never below zero, and **a capture's step allocates a fixed
-    number of times whatever its tablet's keys, its map's runs and its delta's entries**: every collection it makes
-    is sized once, the delta's copy counted first and one copy of its ranges shared by every run's cursor.
+    so its rest, the step's wall less its parts, is never below zero, and ~~**a capture's step allocates a fixed
+    number of times whatever its tablet's keys, its map's runs and its delta's entries**~~ since
+    [F136](docs/src/features/capture-allocates-nothing.md) **a warmed capture's step allocates nothing within its
+    thread's pools' bounds, and past them at most once a collection**: its keys, its captured partitions and its
+    view's delta copy go into buffers its thread kept (`KeyScratch`, `Resident`, `DeltaCopy`), emptied and kept again
+    as its page ends, the delta's values are `Rc<Change>` a copy shares, and **a scan's start copies the delta and
+    takes the runs, its cursors made at its first read over the runs as they stood at its start**, never later.
     Since [F134](docs/src/features/walked-records-uncopied.md) every walk's archive read fills a buffer of the
     heap's (`read_run_shared`, `read_record_shared`) and a record whose every row is live is handed out where
     its read put it (`RecordBytes`): **a walk's record never leaves its executor as a glommio `ReadResult`**,
