@@ -1,0 +1,373 @@
+"""Side A against side B, from m23-lab.sh's A/B rounds of the scans plan's After M23 optional box
+
+Reads the slim captures `fetch` writes under a results directory, `m23-r<round>-<which>.json`, and each
+round's side, `m23-r<round>-side.txt`, and prints a table of every round's figures, then each figure's
+median and range for each side, the ratio of the medians, B over A, and whether the two sides' ranges are
+disjoint, which is all a difference is judged by.
+
+    python3 -I shoal-spike-scan/results/ab-report.py rewrite <out>/m23   # O150: REWRITE_ONLY rounds
+    python3 -I shoal-spike-scan/results/ab-report.py keyword <out>/m23   # O145, O152: KEYWORD_ONLY rounds
+    python3 -I shoal-spike-scan/results/ab-report.py big <out>/m23       # O154, O153: BIG_ONLY rounds
+    python3 -I shoal-spike-scan/results/ab-report.py pace <out>/m23...   # O155: BIG_ONLY rounds, a directory a setting
+
+What each reads:
+
+- `rewrite`: the cell overwriting archived rows (`rw50/b1/none`): its inserts a second and insert and read
+  p99 over the measured window, and over its whole run each Zen1 host's device reads an insert and its node's
+  cpu milliseconds an insert, the inserts counted over every second the device counters span.
+- `keyword`: the cell beside a full scan of `Keyword` (`rw50/b1/scan`): the scan's partitions a second and
+  the cell's read p99 during it, and from every member's own figures over the arm the scan's encode steps a
+  resident partition, their wall a resident partition and its steps past 100 us.
+- `pace`: a scan's pace on each Zen1 member's device, over the scan of Big alone and the cell beside the
+  scan of Big, a directory a setting of `scans.device_reads`: the scan's partitions a second, the device's
+  busy time a MiB the scans took and its reads' size, the reads that waited for a place and the takes that
+  waited their turn a second with their mean waits, the pages ended short, and the cost a byte learned.
+- `big`: Big's capture: the cell's inserts a second and read p99 during the scan (`rw50/b1/scan`), and over
+  the scan of Big alone (`scan/Big/none`) its partitions a second, every node's cpu milliseconds a thousand
+  partitions, and the Zen1 members' captures past 100 us on their own cpu a 10,000 and those its view held.
+"""
+
+import json
+import os
+import re
+import statistics
+import sys
+
+# the lab's Zen1 hosts, whose 970 EVOs and cores the figures are read on
+ZEN1 = ("titan", "hyperion")
+
+
+def median_range(values):
+    """A list's median and range, or None for an empty list
+
+    Arguments:
+        values: the values
+    """
+    values = [value for value in values if value is not None]
+    if not values:
+        return None
+    return statistics.median(values), min(values), max(values)
+
+
+def disjoint(one, other):
+    """Whether two ranges do not overlap
+
+    Arguments:
+        one: a (median, low, high)
+        other: another
+    """
+    return one[2] < other[1] or other[2] < one[1]
+
+
+def arm(capture, wanted):
+    """An arm's first run of a capture, or None
+
+    Arguments:
+        capture: the capture
+        wanted: the arm's id
+    """
+    for entry in capture.get("arms", []):
+        if entry.get("id") == wanted and entry.get("runs"):
+            return entry["runs"][0]
+    return None
+
+
+def kind_figure(window, kind, field):
+    """One figure of an op kind in a window
+
+    Arguments:
+        window: the window
+        kind: read or insert
+        field: per_sec, p99_ms
+    """
+    figures = (window or {}).get(kind) or {}
+    if field == "per_sec":
+        return figures.get("per_sec")
+    return (figures.get("latency") or figures).get(field)
+
+
+def inserts_of(run):
+    """Every insert a run's series counted, warmup and measure alike, which its device counters span
+
+    Arguments:
+        run: the run
+    """
+    return sum(((second.get("summary") or {}).get("insert") or {}).get("ok") or 0 for second in run.get("series") or [])
+
+
+def host_figures(run, host):
+    """A host's device reads and its node's cpu seconds over a run, or None
+
+    Arguments:
+        run: the run
+        host: the host
+    """
+    for entry in run.get("devices") or []:
+        if entry.get("host") == host:
+            reads = sum(device.get("reads", 0) for device in entry.get("devices") or [])
+            cpu = sum(process.get("cpu_secs", 0) for process in entry.get("processes") or [] if process.get("name") == "x16-node")
+            return reads, cpu
+    return None
+
+
+def all_cpu(run):
+    """Every host's node cpu seconds over a run
+
+    Arguments:
+        run: the run
+    """
+    total = 0.0
+    for entry in run.get("devices") or []:
+        total += sum(process.get("cpu_secs", 0) for process in entry.get("processes") or [] if process.get("name") == "x16-node")
+    return total
+
+
+def scan_delta(run, path):
+    """What every member's scan figures moved over a run, summed, at a path into a member's figures
+
+    Arguments:
+        run: the run
+        path: the keys into a member's `scans` figures, its last a number or a list
+    """
+    series = [sample for sample in run.get("server_series") or [] if sample.get("scans")]
+    if len(series) < 2:
+        return None, {}
+    def at(figures):
+        for key in path:
+            if isinstance(figures, list):
+                figures = figures[key] if key < len(figures) else 0
+            else:
+                figures = (figures or {}).get(key, 0)
+        return figures or 0
+    total, by_member = 0, {}
+    first, last = series[0]["scans"], series[-1]["scans"]
+    for member, figures in last.items():
+        moved = at(figures) - at(first.get(member) or {})
+        by_member[member] = moved
+        total += moved
+    return total, by_member
+
+
+def rounds(root, which):
+    """Every round of a kind under a results directory, its side and its capture, in round order
+
+    Arguments:
+        root: the directory
+        which: the capture's name past its round, `rewrite`, `keyword` or `big`
+    """
+    found = []
+    for name in os.listdir(root):
+        matched = re.fullmatch(rf"m23-r(\d+)-{which}\.json", name)
+        if not matched:
+            continue
+        round_ = int(matched.group(1))
+        side_path = os.path.join(root, f"m23-r{round_}-side.txt")
+        side = "?"
+        if os.path.exists(side_path):
+            with open(side_path, encoding="utf-8") as handle:
+                side = handle.read().split()[1].rstrip(":")
+        with open(os.path.join(root, name), encoding="utf-8") as handle:
+            found.append((round_, side, json.load(handle)))
+    return sorted(found)
+
+
+def rewrite_figures(capture):
+    """A rewrite round's figures
+
+    Arguments:
+        capture: its rewrite capture
+    """
+    run = arm(capture, "rw50/b1/none")
+    if run is None:
+        return {}
+    measured = run.get("measured") or {}
+    out = {
+        "inserts/s": kind_figure(measured, "insert", "per_sec"),
+        "insert p99 ms": kind_figure(measured, "insert", "p99_ms"),
+        "read p99 ms": kind_figure(measured, "read", "p99_ms"),
+    }
+    inserts = inserts_of(run)
+    for host in ZEN1:
+        figures = host_figures(run, host)
+        if figures and inserts:
+            out[f"{host} device reads an insert"] = figures[0] / inserts
+            out[f"{host} node cpu ms an insert"] = figures[1] * 1000 / inserts
+    return out
+
+
+def keyword_figures(capture):
+    """A Keyword round's figures
+
+    Arguments:
+        capture: its Keyword capture
+    """
+    run = arm(capture, "rw50/b1/scan")
+    if run is None:
+        return {}
+    during = (((run.get("event") or {}).get("windows") or {}).get("during")) or {}
+    out = {
+        "scan partitions/s": (during.get("scan") or {}).get("partitions_per_sec"),
+        "cell read p99 ms": kind_figure(during, "read", "p99_ms"),
+        "cell inserts/s": kind_figure(during, "insert", "per_sec"),
+    }
+    resident, _ = scan_delta(run, ("scan", "resident"))
+    steps, _ = scan_delta(run, ("scan", "encodes", "all", "steps"))
+    wall, _ = scan_delta(run, ("scan", "encodes", "all", "wall_ns"))
+    past, _ = scan_delta(run, ("scan", "steps_past", 0))
+    if resident:
+        out["encode steps a resident partition"] = steps / resident
+        out["encode wall us a resident partition"] = wall / resident / 1000
+    out["scan steps past 100 us"] = past
+    partitions = (during.get("scan") or {}).get("partitions")
+    if partitions:
+        out["node cpu ms a 1,000 partitions"] = all_cpu(run) * 1e6 / partitions
+    return out
+
+
+def big_figures(capture):
+    """A Big round's figures
+
+    Arguments:
+        capture: its Big capture
+    """
+    out = {}
+    beside = arm(capture, "rw50/b1/scan")
+    if beside is not None:
+        during = (((beside.get("event") or {}).get("windows") or {}).get("during")) or {}
+        out["cell inserts/s"] = kind_figure(during, "insert", "per_sec")
+        out["cell read p99 ms"] = kind_figure(during, "read", "p99_ms")
+    alone = arm(capture, "scan/Big/none")
+    if alone is not None:
+        measured = alone.get("measured") or {}
+        scan = measured.get("scan") or {}
+        out["Big alone partitions/s"] = scan.get("partitions_per_sec")
+        if scan.get("partitions"):
+            out["node cpu ms a 1,000 partitions, Big alone"] = all_cpu(alone) * 1e6 / scan["partitions"]
+        # the Zen1 members' captures past 100 us on their own cpu a 10,000, and those its view held
+        captures, by_member = scan_delta(alone, ("scan", "capture_parts", "all", "captures"))
+        long_, long_by = scan_delta(alone, ("scan", "capture_parts", "long", "captures"))
+        view, view_by = scan_delta(alone, ("scan", "capture_parts", "held_by", 2))
+        zen_captures = sum(by_member.get(host, 0) for host in ZEN1)
+        if zen_captures:
+            out["Zen1 long captures a 10,000"] = sum(long_by.get(host, 0) for host in ZEN1) * 10_000 / zen_captures
+            out["Zen1 view-held captures a 10,000"] = sum(view_by.get(host, 0) for host in ZEN1) * 10_000 / zen_captures
+    return out
+
+
+def pace_rows(label, capture):
+    """A Big round's pace figures, an arm and a Zen1 member a row
+
+    Arguments:
+        label: the round's setting and number
+        capture: its Big capture
+    """
+    rows = []
+    for arm_id in ("scan/Big/none", "rw50/b1/scan"):
+        run = arm(capture, arm_id)
+        if run is None:
+            continue
+        series = [sample for sample in run.get("server_series") or [] if sample.get("scans")]
+        if len(series) < 2:
+            continue
+        secs = max((series[-1]["at_ms"] - series[0]["at_ms"]) / 1000, 1e-9)
+        window = (run.get("measured") or {}) if arm_id.startswith("scan/") else ((((run.get("event") or {}).get("windows") or {}).get("during")) or {})
+        partitions = (window.get("scan") or {}).get("partitions_per_sec")
+        for host in ZEN1:
+            first, last = series[0]["scans"].get(host) or {}, series[-1]["scans"].get(host) or {}
+            moved = lambda *path: _at(last, path) - _at(first, path)
+            byte_count = moved("idle_bytes") + moved("trickled_bytes")
+            reads = moved("scan", "reads")
+            pages = moved("scan", "pages")
+            read_waits, take_waits = moved("read_waits"), moved("take_waits")
+            rows.append({
+                "round": label, "arm": arm_id, "member": host,
+                "partitions/s": partitions,
+                "busy ms a MiB": moved("busy_us") / 1000 / (byte_count / (1 << 20)) if byte_count else None,
+                "KiB a read": byte_count / 1024 / reads if reads else None,
+                "reads/s": reads / secs,
+                "read waits/s": read_waits / secs,
+                "mean read wait ms": moved("read_wait_us") / 1000 / read_waits if read_waits else None,
+                "take waits/s": take_waits / secs,
+                "mean take wait ms": moved("take_wait_us") / 1000 / take_waits if take_waits else None,
+                "pages ended short": moved("scan", "ended_short") / pages if pages else None,
+                "cost ps a byte": _at(last, ("cost_ps",)) or None,
+            })
+    return rows
+
+
+def _at(figures, path):
+    """A number at a path into a member's figures, zero where it is not
+
+    Arguments:
+        figures: the member's figures
+        path: the keys
+    """
+    for key in path:
+        figures = (figures or {}).get(key, 0)
+    return figures or 0
+
+
+def pace(dirs):
+    """Print each setting's Big rounds' pace, an arm and a Zen1 member a row
+
+    Arguments:
+        dirs: the results directories, a setting each
+    """
+    rows = []
+    for root in dirs:
+        setting = os.path.basename(os.path.dirname(os.path.normpath(root))) or root
+        for round_, _, capture in rounds(root, "big"):
+            rows.extend(pace_rows(f"{setting} r{round_}", capture))
+    if not rows:
+        sys.exit(f"no big rounds under {dirs}")
+    names = [name for name in rows[0] if name not in ("round", "arm", "member")]
+    print("| Round | Arm | Member | " + " | ".join(names) + " |")
+    print("| --- | --- | --- | " + " | ".join("---" for _ in names) + " |")
+    fmt = lambda value: "-" if value is None else f"{value:.4g}"
+    for row in rows:
+        print(f"| {row['round']} | {row['arm']} | {row['member']} | " + " | ".join(fmt(row[name]) for name in names) + " |")
+
+
+def main(kind, root):
+    """Print the rounds and the sides
+
+    Arguments:
+        kind: rewrite, keyword or big
+        root: the results directory
+    """
+    read = {"rewrite": rewrite_figures, "keyword": keyword_figures, "big": big_figures}[kind]
+    found = [(round_, side, read(capture)) for round_, side, capture in rounds(root, kind)]
+    if not found:
+        sys.exit(f"no {kind} rounds under {root}")
+    names = []
+    for _, _, figures in found:
+        for name in figures:
+            if name not in names:
+                names.append(name)
+    print(f"### Every {kind} round\n")
+    print("| Round | Side | " + " | ".join(names) + " |")
+    print("| --- | --- | " + " | ".join("---" for _ in names) + " |")
+    fmt = lambda value: "-" if value is None else f"{value:.4g}"
+    for round_, side, figures in found:
+        print(f"| {round_} | {side} | " + " | ".join(fmt(figures.get(name)) for name in names) + " |")
+    print("\n### Side A against side B\n")
+    print("| Figure | A, median [range] | B, median [range] | B/A | Disjoint |")
+    print("| --- | --- | --- | --- | --- |")
+    for name in names:
+        sides = {side: median_range([figures.get(name) for _, s, figures in found if s == side]) for side in ("A", "B")}
+        one, other = sides["A"], sides["B"]
+        if one is None or other is None:
+            continue
+        ratio = other[0] / one[0] if one[0] else None
+        apart = "yes" if disjoint(one, other) else "no"
+        print(f"| {name} | {one[0]:.4g} [{one[1]:.4g}, {one[2]:.4g}] | {other[0]:.4g} [{other[1]:.4g}, {other[2]:.4g}] | "
+              f"{'-' if ratio is None else f'{ratio:.3f}'} | {apart} |")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "pace":
+        pace(sys.argv[2:])
+    elif len(sys.argv) == 3 and sys.argv[1] in ("rewrite", "keyword", "big"):
+        main(sys.argv[1], sys.argv[2])
+    else:
+        sys.exit("ab-report.py rewrite|keyword|big <results>/m23 | pace <results>/m23...")

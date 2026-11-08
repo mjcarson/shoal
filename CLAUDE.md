@@ -1014,6 +1014,16 @@ BIG_ONLY=1 SCANS_ALT="device_time: 1ms" ALT_EVENT_TIMEOUT=225 ALT_ROUNDS="2 3 6"
 CELL_ONLY=1 AB_A=<wt> AB_B=<wt> LAB=target/lab/<x> OUT=shoal-spike-scan/results/<x> sh shoal-spike-scan/results/m23-lab.sh start
 python3 -I shoal-spike-scan/results/cell-ab-report.py shoal-spike-scan/results/<x>/cell
 python3 -I shoal-spike-scan/results/loop-profile-report.py target/lab/<x>/captures
+# the scans plan's After M23 optional box on the lab (2026-11-08): KEYWORD_ONLY's and BIG_ONLY's rounds side against side
+# (AB_SIDES=1, a round a side of AB_ORDER, its side in m23-r<n>-side.txt), O150's rounds of the cell overwriting rows
+# archived before a restart (`rewrite-data` once, then REWRITE_ONLY=1), and ab-report.py reading each kind side by side;
+# `pace` reads O155's settings, a LAB each. O151's flush probe runs on titan in a unit of its own, its node and governor
+# put back on every way out
+KEYWORD_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> LAB=target/lab/<x> OUT=shoal-spike-scan/results/<x> sh shoal-spike-scan/results/m23-lab.sh start
+sh shoal-spike-scan/results/m23-lab.sh rewrite-data && REWRITE_ONLY=1 AB_A=<wt> AB_B=<wt> LAB=target/lab/<x> OUT=<out> sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/ab-report.py rewrite|keyword|big <out>/m23
+python3 -I shoal-spike-scan/results/ab-report.py pace <out-n2>/m23 <out-n4>/m23 <out-n8>/m23 <out-n16>/m23
+sh shoal-spike/results/o151-lab.sh start && sh shoal-spike/results/o151-lab.sh status   # then fetch, report
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"

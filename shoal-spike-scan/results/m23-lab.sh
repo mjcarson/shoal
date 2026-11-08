@@ -20,6 +20,10 @@
 #   REPLAY_ONLY=1 sh shoal-spike-scan/results/m23-lab.sh start   # item 359's replay: the scan's reads by fio, the cell alone
 #   BIG_ONLY=1 SCANS_ALT="device_time: 1ms" ALT_EVENT_TIMEOUT=225 ALT_ROUNDS="2 3 6" sh shoal-spike-scan/results/m23-lab.sh start   # its twin
 #   CELL_ONLY=1 AB_A=<wt> AB_B=<wt> AB_B_ENV="KEY=value" sh shoal-spike-scan/results/m23-lab.sh start   # the cell alone, A against B
+#   KEYWORD_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> sh shoal-spike-scan/results/m23-lab.sh start   # Keyword rounds, A against B
+#   BIG_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> sh shoal-spike-scan/results/m23-lab.sh start       # Big rounds, A against B
+#   sh shoal-spike-scan/results/m23-lab.sh rewrite-data          # O150's cell of its first rows alone, once, after `data`
+#   REWRITE_ONLY=1 AB_A=<wt> AB_B=<wt> sh shoal-spike-scan/results/m23-lab.sh start   # O150's rounds: the cell overwriting archived rows
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -235,6 +239,21 @@ AB_B=${AB_B:-$BUILD}
 AB_A_ENV=${AB_A_ENV:-}
 AB_B_ENV=${AB_B_ENV:-}
 AB_ORDER=${AB_ORDER:-"A B B A A B B A"}
+# KEYWORD_ONLY's and BIG_ONLY's rounds one side against another (AB_SIDES=1, 2026-11-08, the scans plan's
+# After M23 optional box): round n is the nth side of AB_ORDER, its build AB_A's or AB_B's and its
+# environment AB_A_ENV's or AB_B_ENV's, as a cell side-round's are; the side is written beside the round's
+# captures (m23-r<n>-side.txt) and into a Big round's samples (side.txt), which m23-i359-report.py and
+# o155-report.py group rounds by. A run of both settings names each in a LAB of its own
+AB_SIDES=${AB_SIDES:-}
+# O150's rounds (REWRITE_ONLY=1): the cell overwriting rows archived before a restart, side against side
+# by AB_ORDER. A side-round bootstraps the cluster fresh, preloads REWRITE_DATASET's cell of the first
+# REWRITE_ROWS rows alone, restarts so every row starts from its archives, then runs rw50 on the cell with
+# its feed wrapping at once, so every insert overwrites a row archived, warmed 100 s past item 351's change
+# of flush and measured CELL_SECS, every member's own figures read each second. Its capture keeps each
+# host's device counters, which give the device reads an insert; the wrap guard is skipped for it alone
+REWRITE_DATASET=${REWRITE_DATASET:-$REPO/target/lab/o150/dataset}
+REWRITE_ROWS=${REWRITE_ROWS:-100000}
+REWRITE_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=$REWRITE_ROWS"
 CELL_ARMS=${CELL_ARMS:-rw50,read100}
 CELL_SECS=${CELL_SECS:-120}
 CELL_REST=${CELL_REST:-60}
@@ -402,7 +421,30 @@ cmd_check() {
         done
         echo "cell: $ck_rows rows; Big and Keyword X16's own"
     fi
-    [ -s "$CHURN_DATASET/Big.jsonl" ] && echo "churn: $CHURN_DATASET" || die "no churn dataset at $CHURN_DATASET: its README says how it was written"
+    # the churn's own dataset is needed by the churn alone
+    if [ -n "${CHURN_ONLY:-}" ]; then
+        [ -s "$CHURN_DATASET/Big.jsonl" ] && echo "churn: $CHURN_DATASET" || die "no churn dataset at $CHURN_DATASET: its README says how it was written"
+    fi
+    # and O150's rewrite folder by its rounds alone
+    if [ -n "${REWRITE_ONLY:-}" ]; then
+        [ -s "$REWRITE_DATASET/Cell.jsonl" ] && echo "rewrite: $REWRITE_DATASET" || die "no rewrite folder at $REWRITE_DATASET: \`rewrite-data\` writes it"
+    fi
+}
+
+# O150's folder: the rounds' cell of its first REWRITE_ROWS rows alone, beside the rounds' own Big and
+# Keyword linked in, so a rewrite round's feed wraps onto the rows it preloaded at once
+cmd_rewrite_data() {
+    [ -s "$DATASET/Cell.jsonl" ] || die "no cell at $DATASET: \`data\` writes it"
+    mkdir -p "$REWRITE_DATASET"
+    head -n "$REWRITE_ROWS" "$DATASET/Cell.jsonl" > "$REWRITE_DATASET/Cell.jsonl.tmp" || die "the rewrite cell was not written"
+    mv "$REWRITE_DATASET/Cell.jsonl.tmp" "$REWRITE_DATASET/Cell.jsonl"
+    for rd_table in Big Keyword; do
+        ln -f "$DATASET/$rd_table.jsonl" "$REWRITE_DATASET/$rd_table.jsonl" \
+            || die "$rd_table.jsonl could not be linked from $DATASET: put REWRITE_DATASET on its filesystem"
+    done
+    printf '`Cell.jsonl` is the first %s rows of `%s/Cell.jsonl`, and `Big.jsonl` and `Keyword.jsonl` its own, linked by m23-lab.sh for O150.\n' \
+        "$REWRITE_ROWS" "$DATASET" > "$REWRITE_DATASET/README.md"
+    wc -l "$REWRITE_DATASET/Cell.jsonl"
 }
 
 # the rounds' dataset: a cell of CELL_ROWS written by the exit's build, beside X16's own Big and
@@ -873,6 +915,56 @@ load_round() {
 # item 355's run: a scan round without its Big capture, its captures named as a round's are, so `fetch`
 # and every report read them as they read the rounds': the preload, a restart, and the cell beside a full
 # scan of Keyword, where a scan's tablet was given up (scan-pages-served-in-turn.md)
+# the side of an A/B run's round n (AB_SIDES=1, or a rewrite round), its build and environment set and
+# the side written beside its captures; nothing outside an A/B
+ab_side() {
+    [ -n "${AB_SIDES:-}${REWRITE_ONLY:-}" ] || return 0
+    as_side=$(echo "$AB_ORDER" | awk -v n="$1" '{ print $n }')
+    case $as_side in
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV ;;
+        *) die "AB_ORDER names no side A or B for round $1" ;;
+    esac
+    build_ok
+    mkdir -p "$LAB/captures"
+    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]" \
+        > "$LAB/captures/m23-r$1-side.txt"
+}
+
+# how many rounds an A/B run takes: one a side named in AB_ORDER
+ab_rounds() {
+    echo "$AB_ORDER" | wc -w
+}
+
+# a rewrite round (O150): its side's build, the cluster bootstrapped fresh, the rewrite cell preloaded
+# alone, a restart so every row starts from its archives, the cell overwriting them warmed past item
+# 351's change of flush with every member's own figures read each second, and the cluster destroyed
+rewrite_round() {
+    rr_prefix=m23-r$1
+    for rr_which in load rewrite mem; do
+        [ -z "${OVERWRITE:-}" ] && [ -e "$LAB/captures/$rr_prefix-$rr_which" ] \
+            && die "$LAB/captures/$rr_prefix-$rr_which is there already: another LAB, or OVERWRITE=1 to take it again"
+    done
+    rr_secs=$CELL_SECS; rr_warm=100
+    if [ -n "${QUICK:-}" ]; then rr_secs=15; rr_warm=5; fi
+    rr_dir=$LAB/captures/$rr_prefix-mem
+    mkdir -p "$rr_dir"
+    cp "$LAB/captures/$rr_prefix-side.txt" "$rr_dir/side.txt"
+    node_env_set
+    bootstrap
+    node_env_read "$rr_dir/env.txt"
+    capture "$rr_prefix-load" "$CELL_LOAD" "$REWRITE_PRELOAD" "$REWRITE_DATASET"
+    restart_settled
+    m23_cmd stats -i "$LAB/inventories/m23.yml" --json --watch 1 > "$rr_dir/stats.json" 2> "$rr_dir/stats.err" &
+    rr_stats=$!
+    capture "$rr_prefix-rewrite" "--preloaded --yes-events --workloads rw50 --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $rr_secs --warmup $rr_warm --runs 1" \
+        "$REWRITE_PRELOAD" "$REWRITE_DATASET"
+    kill_tree "$rr_stats"
+    gzip -f "$rr_dir/stats.json"
+    teardown
+    node_env_gone
+}
+
 keyword_round() {
     kr_prefix=m23-r$1
     for kr_which in load keyword; do
@@ -920,6 +1012,8 @@ big_round() {
     done
     br_dir=$LAB/captures/$br_prefix-samples
     mkdir -p "$br_dir"
+    # an A/B round's side, which the reports group its rounds by
+    if [ -n "${AB_SIDES:-}" ]; then cp "$LAB/captures/$br_prefix-side.txt" "$br_dir/side.txt"; fi
     # this round's scan settings, SCANS_ALT's in an alternate round, written into its inventory
     br_saved=${SCANS:-}
     br_common=$COMMON
@@ -1242,10 +1336,25 @@ cmd_run() {
             cell_round "$rn_round" "$rn_side"
             rn_round=$((rn_round + 1))
         done
+    elif [ -n "${REWRITE_ONLY:-}" ]; then
+        [ -s "$REWRITE_DATASET/Cell.jsonl" ] || die "no rewrite folder at $REWRITE_DATASET"
+        [ -n "${QUICK:-}" ] && AB_ORDER="A B"
+        rn_round=1
+        while [ "$rn_round" -le "$(ab_rounds)" ]; do
+            ab_side "$rn_round"
+            rewrite_round "$rn_round"
+            rn_round=$((rn_round + 1))
+        done
     elif [ -n "${KEYWORD_ONLY:-}" ]; then
         [ -n "${QUICK:-}" ] && KEYWORD_ROUNDS=1
+        # an A/B run takes a round a side of AB_ORDER
+        if [ -n "${AB_SIDES:-}" ]; then
+            [ -n "${QUICK:-}" ] && AB_ORDER="A B"
+            KEYWORD_ROUNDS=$(ab_rounds)
+        fi
         rn_round=1
         while [ "$rn_round" -le "$KEYWORD_ROUNDS" ]; do
+            ab_side "$rn_round"
             keyword_round "$rn_round"
             rn_round=$((rn_round + 1))
         done
@@ -1253,8 +1362,14 @@ cmd_run() {
         # an alternate round with nothing to alternate to would be the default round by another name
         [ -z "$ALT_ROUNDS" ] || [ -n "$SCANS_ALT" ] || die "ALT_ROUNDS names rounds but SCANS_ALT names no scan setting"
         [ -s "$SAMPLER" ] || die "no sampler at $SAMPLER"
+        # an A/B run takes a round a side of AB_ORDER
+        if [ -n "${AB_SIDES:-}" ]; then
+            [ -n "${QUICK:-}" ] && AB_ORDER="A B"
+            BIG_ROUNDS=$(ab_rounds)
+        fi
         rn_round=1
         while [ "$rn_round" -le "$BIG_ROUNDS" ]; do
+            ab_side "$rn_round"
             big_round "$rn_round"
             rn_round=$((rn_round + 1))
         done
@@ -1334,6 +1449,8 @@ cmd_start() {
         --setenv=NIC_ROUNDS="$NIC_ROUNDS" --setenv=NIC_CPU="$NIC_CPU" --setenv=NODE_ENV="$NODE_ENV" \
         --setenv=DRIVERS_ONLY="${DRIVERS_ONLY:-}" --setenv=DRIVERS_BEFORE="$DRIVERS_BEFORE" \
         --setenv=DRIVERS_AFTER="$DRIVERS_AFTER" --setenv=DRIVER_ROUNDS="$DRIVER_ROUNDS" --setenv=OBJECTS="$OBJECTS" \
+        --setenv=AB_SIDES="${AB_SIDES:-}" --setenv=REWRITE_ONLY="${REWRITE_ONLY:-}" \
+        --setenv=REWRITE_DATASET="$REWRITE_DATASET" --setenv=REWRITE_ROWS="$REWRITE_ROWS" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"
 }
@@ -1384,6 +1501,18 @@ cmd_fetch() {
         [ -f "$env" ] || continue
         mkdir -p "$OUT/env" && cp "$env" "$OUT/env/"
     done
+    # an A/B run's sides, a round each, beside the captures they group (AB_SIDES, REWRITE_ONLY)
+    for side in "$LAB"/captures/m23-r*-side.txt; do
+        [ -f "$side" ] || continue
+        mkdir -p "$OUT/m23" && cp "$side" "$OUT/m23/"
+    done
+    # a rewrite round's members' figures each second and its nodes' environment (O150)
+    for dir in "$LAB"/captures/m23-r*-mem/; do
+        [ -d "$dir" ] || continue
+        name=$(basename "$dir")
+        mkdir -p "$OUT/rewrite/$name"
+        cp "$dir/side.txt" "$dir/env.txt" "$dir/stats.json.gz" "$OUT/rewrite/$name/" 2>/dev/null
+    done
     for dir in "$LAB"/captures/m23-*/; do
         name=$(basename "$dir")
         # item 359's samples stay under $LAB, the report reading them there; what each round ran
@@ -1411,6 +1540,10 @@ cmd_fetch() {
             m23-r*-big | m23-r*-keyword)
                 m23_cmd bench slim "$dir" --keep-series rw50/b1/scan -o "$OUT/m23/$name.json" > /dev/null \
                     || die "$name did not slim" ;;
+            m23-r*-rewrite)
+                # O150's arm keeps its seconds, which its report reads beside the members' figures
+                m23_cmd bench slim "$dir" --keep-series rw50/b1/none -o "$OUT/m23/$name.json" > /dev/null \
+                    || die "$name did not slim" ;;
             m23-control-*-cell | m23-fall-a | m23-fall-b | m23-r*-replay)
                 # item 351's arms and item 359's replay arms keep their seconds too, which their reports read against the samples
                 m23_cmd bench slim "$dir" --keep-series rw50/b1/none -o "$OUT/m23/$name.json" > /dev/null \
@@ -1437,10 +1570,11 @@ case ${1:-} in
     build-drivers) cmd_build_drivers ;;
     check) cmd_check ;;
     data) cmd_data ;;
+    rewrite-data) cmd_rewrite_data ;;
     run) cmd_run ;;
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
     fetch) cmd_fetch ;;
-    *) die "snapshot | build | build-drivers | check | data | run | start | status | stop | fetch | verify" ;;
+    *) die "snapshot | build | build-drivers | check | data | rewrite-data | run | start | status | stop | fetch | verify" ;;
 esac
