@@ -5162,12 +5162,12 @@ mostly on captures.
 
 **The inventory** (2026-11-08) is on [the observability page](../operations/observability.md#always-on-figures-and-what-they-cost),
 each primitive timed by `shoal-spike figures` (`shoal-spike/results/o153/`). On europa a step's clock reads
-cost 456 and 345 ns, a wall read 16.5, a relaxed add 1.5. What a path pays is about 0.8 µs a short walk
-step and 1.3 µs one whose cpu is read, and about 0.1 µs a query, a replicated write or an object
-operation. Two figures were fixed with no evidence lost: `count_op` made two strings an object operation
-by its owned keys, 21.3 ns, and finds them by name since, 6.2; `served_on` took a system call, a lock and
-an insert every object store request for two tests, 3.8 ns, and is kept since only while
-`faults::track_served_on` asks for it, 0.2.
+cost 456 and 345 ns, a wall read 16.5, a relaxed add 1.5; on titan 631, 410, 26.0 and 8.4. What a path pays
+is about 0.8 µs a short walk step and 1.3 µs one whose cpu is read on europa, 1.1 and 1.7 on a Zen1 host,
+and about 0.1 µs a query, a replicated write or an object operation. Two figures were fixed with no evidence lost: `count_op` made two strings an object operation
+by its owned keys, 21.3 ns on europa and 49.4 on titan, and finds them by name since, 6.2 and 17.4;
+`served_on` took a system call, a lock and an insert every object store request for two tests, 3.8 and
+18.6 ns, and is kept since only while `faults::track_served_on` asks for it, 0.2 and 0.4.
 
 ### O154. A capture's view allocates nothing on the loop
 
