@@ -255,7 +255,9 @@ every member's report - and three faults done by the compactor that owns the arc
 syncs it, so the next direct read meets it; `FORGET <table> <key>` logs `MapIntent::Remove` and
 drops the entry, a missing partition with every checksum whole; `ERASE <table> <key>` rewrites
 the partition as one with no live row under a valid checksum, changed content only the digest
-can see. Each evicts the resident copy first. `REPAIR <json AdminKind>` asks as the process and
+can see. Each evicts the resident copy first, unless `kept` follows the key: then a write's apply
+reads nothing and only a merge whose fold needs the archived copy meets the fault, which item
+166's row needs since [O150](../appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole). `REPAIR <json AdminKind>` asks as the process and
 answers the operation, `REPAIR_STATUS <op>` reads the record; the builder gains
 `scrub_interval`, `repair_timeout` and `snapshot_timeout`; `GROUPS` carries `integrity` and
 `quarantined`, and `MEMBERS` every member's quarantined copies. These damage a record; since

@@ -13,9 +13,14 @@ WARN msg="A compaction failed before writing and will be tried again" table="Mov
 ## Cause
 
 A segment compaction merges a sealed WAL segment's frames into the archives, so it loads the
-archived copy of every partition its frames name (`load_partitions_for_intents`). A write that
+archived copy of every partition its frames name (`load_partitions_for_intents`). ~~A write that
 applied without reading its partition (an insert replaces the row whole) still needs the archived
-copy at the merge. A record that fails its checksum fails the load, and the job is retried as one
+copy at the merge.~~ A write that applied without reading its partition still needs the archived
+copy at the merge when its fold does: an update does. An insert or a delete that a merge folds
+first for an unsorted partition replaces it whole, and since
+[O150](../optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole)
+(2026-11-08) such a partition's copy is not read, so the insert this item was found with no longer
+meets the record. A record that fails its checksum fails the load, and the job is retried as one
 that failed before writing. That is true, and it leaks nothing, but it never succeeds:
 
 - the segment is never merged for the table, so the checkpoint of every group of the table on the
@@ -36,6 +41,12 @@ the leader, and compacts. With the new report taken out:
 ```text
 the merge's corrupt record never quarantined its copy
 ```
+
+Since O150 the row writes an update, not an insert, which a merge no longer reads under: run as it
+stood on O150's tree, it failed with the same message, since nothing read the record at all. The
+fault now keeps the follower's resident copy (`CORRUPT Note <key> kept`), so the update's apply
+reads nothing, and the follower's compactions are held (`HOLD_COMPACTION`) until it has applied the
+update, so its copy is shown unquarantined before the merge meets the record.
 
 The other half, skipping frames an install replaced, is **established by reading the source**. The
 test's writes are inserts, and merging an insert again is harmless, so the test passes with that
@@ -70,6 +81,11 @@ half taken out. It covers the path, not the defect.
   every job is built from a checkpoint the install already moved.
 - **A corrupt record met by a merge quarantines its copy `Unreadable`.** One met by an archive pass or
   a read quarantines it for its checksum.
+- **A merge reads the archived copy of every partition whose fold needs it**, and only those: a
+  kind's `IntentReadSupport::replaces_whole` names the intents whose fold leaves nothing of the copy,
+  an unsorted insert and delete and nothing of a sorted table's, never a conditional write
+  ([O150](../optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole)).
+  A partition not read still has its old chain looked up, which its write hands the map to retire.
 
 ## Still open
 
@@ -80,6 +96,7 @@ Nothing of this item.
 | Test | What breaks if this is reverted |
 | --- | --- |
 | `a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired` (`shoal/tests/cluster_fixture.rs`) | A merge onto a corrupt record fails forever without quarantining its copy. The skip of replaced frames is not caught, as above |
+| `a_plain_insert_over_a_corrupt_record_merges_without_reading_it` (`shoal/tests/cluster_fixture.rs`) | O150's half: with every partition's copy read again, the insert's merge meets the corrupt record and quarantines a copy nothing needed |
 
 ## Related
 

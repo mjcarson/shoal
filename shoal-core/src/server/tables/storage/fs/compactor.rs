@@ -684,12 +684,23 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         self.olds = self.map.chains_of(&keys).await?;
         // the partitions this job can write as fragments leave the merge first
         self.split_fragments();
-        // the chain of every partition still merged that the map names
-        let entries: Vec<ChainEntry> = self
-            .changes
-            .keys()
-            .filter_map(|partition| self.olds.get(partition).cloned())
-            .collect();
+        // the chain of every partition still merged that the map names, but one whose first
+        // intent replaces it whole: its fold holds the same partition whatever was read, so
+        // its record is not read, and its old chain stays in `olds`, which its write hands the
+        // map to retire ([O150](../../../../../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole))
+        let mut entries: Vec<ChainEntry> = Vec::with_capacity(self.changes.len());
+        for (partition, intents) in &self.changes {
+            // a partition the map does not name has nothing to read
+            let Some(chain) = self.olds.get(partition) else {
+                continue;
+            };
+            // a partition its first intent replaces whole is never read
+            if intents.first().is_some_and(T::replaces_whole) {
+                self.phases.skipped += 1;
+                continue;
+            }
+            entries.push(chain.clone());
+        }
         self.phases.loaded += entries.len() as u64;
         // read a few at a time: one direct read at a random offset after another, each waiting
         // its turn on a busy shard, held a Zen1 node's merges five to twenty seconds each, and
@@ -2612,6 +2623,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     frames = phases.frames,
                     read_ms = phases.read.as_millis() as u64,
                     loaded = phases.loaded,
+                    skipped = phases.skipped,
                     load_ms = phases.load.as_millis() as u64,
                     apply_ms = phases.apply.as_millis() as u64,
                     written = phases.written,
@@ -2702,6 +2714,9 @@ struct JobPhases {
     read: Duration,
     /// The partitions a merge read from the archives, or the records a pass copied
     loaded: u64,
+    /// The partitions a merge did not read since their first intent replaced them whole
+    /// ([O150](../../../../../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole))
+    skipped: u64,
     /// Reading and decoding them
     load: Duration,
     /// Applying the intents to the partitions

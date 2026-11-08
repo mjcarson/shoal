@@ -508,6 +508,22 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
         stats: &mut RecoveryStats,
     ) -> ShouldPrune;
 
+    /// Whether a fold that begins with this intent leaves nothing of the partition before it
+    ///
+    /// A merge reads the archived copy of every partition it folds unless the first intent
+    /// it folds for that partition replaces it whole: the fold's state after that intent is
+    /// the same whatever was loaded, so the read would be thrown away
+    /// ([O150](../../../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole)).
+    /// A kind whose intents add to their partition, or are judged against it, keeps the
+    /// default, and every partition it folds is read.
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - The first intent a merge folds for a partition
+    fn replaces_whole(_first: &Self::Intent) -> bool {
+        false
+    }
+
     /// A partition of this type with no live row, for the fixture's erase fault
     ///
     /// # Arguments

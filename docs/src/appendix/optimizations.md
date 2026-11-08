@@ -5076,13 +5076,29 @@ deeply. At sixteen a scan's busy time a MiB is more than twice that, so at 75 ms
 
 | | |
 | --- | --- |
-| **Rank** | **after M23**, optional. Found by reading the merge path while [item 351](resolved/the-cells-fall-is-the-drives.md) was planned (2026-11-01) |
+| **Rank** | ~~**after M23**, optional.~~ Found by reading the merge path while [item 351](resolved/the-cells-fall-is-the-drives.md) was planned (2026-11-01). **Built** (2026-11-08), to be measured on the lab: a merge reads an unsorted partition's archived record only when the first intent it folds for it is an update or a conditional write |
 | **Impact** | Argued, with a figure beside it. Before it folds a segment's intents, a merge reads the archived record of every partition the map names among them, 32 at a time ([O74](#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench)) (`load_partitions_for_intents`, `tables/storage/fs/compactor.rs`). A persistent unsorted table's plain insert replaces its partition whole: `apply_intents` (`tables/persistent/unsorted.rs`) sets the partition anew on `UnsortedIntents::Insert`. So for a partition whose first intent in the job is a plain insert, the record read is thrown away. M23's controls overwrite rows archived before a restart, and on the Zen1 hosts they read 1.5 to 1.9 device reads an insert. The arms beside them, which insert new rows, read 0.22 to 0.29. How much of that difference is the merge's read is not measured. On a 970 EVO those reads share the device with the WAL's flushes |
 | **Difficulty** | S |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | A partition is read only when an intent needs it: a conditional write, an update, or an update after a delete. Where a fold starts then depends on the kind of each partition's first intent, and every table kind's `apply_intents` would have to say which. A sorted table's insert adds a row to its partition and does not replace it |
 | **Benchmark** | M23's control round (the cell overwriting archived rows): its device reads an insert and its insert p99, before and after |
+
+**As built** (2026-11-08). `IntentReadSupport::replaces_whole` names the intents whose fold leaves
+nothing of a partition's archived copy: an unsorted table's plain insert and delete, and nothing of
+a sorted table's, whose insert adds a row. `load_partitions_for_intents`
+(`tables/storage/fs/compactor.rs`) still looks up every partition's old chain, which its write hands
+the map to retire and count, and reads only those whose first folded intent needs the copy; a long
+job's report counts the rest as `skipped`. A conditional write never replaces its partition whole,
+even one whose write is an insert, since it is judged against the row the fold holds. Every fold
+that begins with an insert or a delete, followed by up to three updates, deletes, inserts and
+conditional writes, ends with the same row, verdict and counts over the archived copy as over none
+(`an_unsorted_fold_from_an_insert_or_delete_needs_no_archive_copy`). Item 166's row, which reached a
+merge's read of a corrupt record with an insert, failed on this tree with *the merge's corrupt record
+never quarantined its copy*; it now reaches it with an update over a resident copy the fixture's
+fault keeps (`CORRUPT <table> <key> kept`), and
+`a_plain_insert_over_a_corrupt_record_merges_without_reading_it` holds the new half
+([Resolved #166](resolved/segment-compaction-corrupt-loop.md)).
 
 ### O151. A Zen1 node's WAL syncs are bound by its 970 EVO's flushes once the drive is loaded
 

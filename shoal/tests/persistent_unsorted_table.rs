@@ -928,6 +928,12 @@ async fn a_get_whose_archive_is_missing_does_not_end_its_shard() -> Result<(), T
 /// permissions come back, after which the rotated log is gone, both rows are read, and the exit
 /// is clean.
 ///
+/// The second write is an update of a partition read back first, so its apply reads nothing
+/// and its merge has to load the archived copy: since
+/// [O150](../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole)
+/// a merge whose first intent for a partition is a plain insert does not read it, and an
+/// insert here would meet the fault only at the archive the job creates.
+///
 /// Skipped when the archives cannot be made unreadable, which is the case under root.
 #[tokio::test]
 async fn a_compaction_that_meets_an_unreadable_archive_is_tried_again() -> Result<(), TestError> {
@@ -948,15 +954,25 @@ async fn a_compaction_that_meets_an_unreadable_archive_is_tried_again() -> Resul
     tokio::time::sleep(Duration::from_secs(1)).await;
     let (client, pool) =
         utils::start_with_conf::<TestDb>(utils::build_pressured_config(&temp_dir)).await?;
+    // read the archived partition back, so it is resident and an update of it reads nothing
+    let get = TestRecordGet::new(vec![first.partition_key.clone()]);
+    let response = client.send_one(get).await?;
+    let access = response.access::<TestRecord>()?.unwrap().first().unwrap();
+    assert_eq!(TestRecord::deserialize(access).unwrap(), first);
     // take the permissions off the archives, so a compaction that loads this partition fails
     let Some(hidden) = utils::UnreadableArchives::new(&temp_dir, "TestRecord") else {
         pool.exit()?;
         return Ok(());
     };
-    // write to the archived partition again and rotate the log behind it: the compaction of
-    // that log has to load the partition from the archive it cannot open
+    // update the archived partition and rotate the log behind it: the compaction of that log
+    // has to load the partition from the archive it cannot open, since an update's fold needs it
+    client
+        .send_one(TestRecordUpdate {
+            partition_key: first.partition_key.clone(),
+            data: Some("second".into()),
+        })
+        .await?;
     let second = TestRecord::new("partition_key", "second");
-    client.send_one(second.clone()).await?;
     for index in 0..64 {
         let filler = TestRecord::new(format!("later_{index}"), "x".repeat(256));
         client.send_one(filler).await?;
@@ -986,9 +1002,9 @@ async fn a_compaction_that_meets_an_unreadable_archive_is_tried_again() -> Resul
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // and the row reads as the retry merged it: an unsorted partition is one row, so the
-    // second write replaced the archived one, through a load of the archive that failed
-    // the first time. The sorted twin of this test is where two rows meet in one partition
+    // and the row reads as the retry merged it: the update folded over the archived row,
+    // through a load of the archive that failed the first time. The sorted twin of this test
+    // is where two rows meet in one partition
     let get = TestRecordGet::new(vec![first.partition_key.clone()]);
     let response = client.send_one(get).await?;
     let access = response.access::<TestRecord>()?.unwrap().first().unwrap();

@@ -2544,6 +2544,22 @@ where
         UnsortedPartition::tombstone(key)
     }
 
+    /// An insert or a delete replaces an unsorted partition's one row whole
+    ///
+    /// `apply_intents` sets the partition anew on an insert and drops it on a delete, so a
+    /// fold that begins with either holds the same partition, and the same `deleted_here`,
+    /// whatever was loaded, and every intent after it is folded over that. A conditional
+    /// write never qualifies, even one whose write is an insert: its condition is judged
+    /// against the row the fold holds, which is the archived one when it comes first
+    /// ([O150](../../../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole)).
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - The first intent a merge folds for a partition
+    fn replaces_whole(first: &Self::Intent) -> bool {
+        matches!(first, UnsortedIntents::Insert(_) | UnsortedIntents::Delete { .. })
+    }
+
     /// Validate and deserialize a partition archived whole
     ///
     /// # Arguments

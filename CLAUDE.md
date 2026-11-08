@@ -1298,6 +1298,12 @@ cargo test -p shoal-core --lib -- a_read_follows_a_partition_a_pass_moved_under_
 # merges written in key order (F121): `write_partition` sorts a job's whole records and fragments by key together, so a
 # tablet's records of a merge are one stretch of its block; the row reads a single shard's map back after a start's merge
 cargo test -p shoal --test paged_archive_map a_merge_writes_its_partitions_in_key_order
+# a merge reads an unsorted partition's archived copy only when the first intent it folds for it needs it (O150): every fold
+# that begins with an insert or a delete ends the same over the copy as over none, an insert over a corrupt record merges
+# without meeting it, and item 166's row reaches a merge's read with an update over a copy `CORRUPT <table> <key> kept` leaves
+# resident
+cargo test -p shoal-core --lib an_unsorted_fold_from_an_insert_or_delete_needs_no_archive_copy
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_plain_insert_over_a_corrupt_record a_segment_merge_onto_a_corrupt_record
 # M22 (F122): the scan oracle in shoal-model, P20 to P22 for each group alone and nothing across groups; the fixture's
 # `SCAN <table> tablets=<a>,<b>,... [limit=<n>] [pause=<ms>]` verb, one page at a time at each group's floor, a value
 # read after its marker; a scan beside writes held to the oracle; and the scans plan's tables in the book's check

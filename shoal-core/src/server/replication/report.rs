@@ -1075,8 +1075,8 @@ pub enum ReplicationVerb {
         /// The group
         group: GroupId,
     },
-    /// Inject a fault into one partition's archived copy, and evict its resident one
-    /// ([F44](../../../../docs/src/features/repair.md))
+    /// Inject a fault into one partition's archived copy, and evict its resident one unless
+    /// asked to keep it ([F44](../../../../docs/src/features/repair.md))
     Fault {
         /// The table
         table: TableId,
@@ -1084,6 +1084,10 @@ pub enum ReplicationVerb {
         fault: crate::storage::ArchiveFault,
         /// The partition
         key: u64,
+        /// Keep the resident copy, so a write's apply reads nothing and only a merge that needs
+        /// the archived copy meets the fault
+        /// ([O150](../../../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole))
+        keep_resident: bool,
     },
     /// Hand no sealed segment to the compactors until released, or release them
     ///

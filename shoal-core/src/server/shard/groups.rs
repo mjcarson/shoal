@@ -4628,16 +4628,24 @@ where
                 .detach();
                 return None;
             }
-            ReplicationVerb::Fault { table, fault, key } => {
+            ReplicationVerb::Fault {
+                table,
+                fault,
+                key,
+                keep_resident,
+            } => {
                 // the compactor owns the archives, so it does the fault and answers from there;
-                // the resident copy goes first, so the next read meets the archive
+                // the resident copy goes first, so the next read meets the archive, unless the
+                // test keeps it so only a merge that reads the archived copy meets the fault
                 let Some(name) = D::table_of_id(table) else {
                     return Some(Err(format!("no table has identity {table}")));
                 };
-                // truncation cannot happen: a tablet id is twelve bits
-                #[allow(clippy::cast_possible_truncation)]
-                let tablet = Ring::tablet_of(key) as u16;
-                self.tables.evict_tablets(name, &[tablet]);
+                if !keep_resident {
+                    // truncation cannot happen: a tablet id is twelve bits
+                    #[allow(clippy::cast_possible_truncation)]
+                    let tablet = Ring::tablet_of(key) as u16;
+                    self.tables.evict_tablets(name, &[tablet]);
+                }
                 let sink = self
                     .tables
                     .compaction_sinks()

@@ -3557,7 +3557,8 @@ where
             }
             None => Err("SCRUB needs a group id in hex".to_string()),
         },
-        // fault one partition's archived copy on this node: CORRUPT, FORGET or ERASE <table> <key-hex>
+        // fault one partition's archived copy on this node: CORRUPT, FORGET or ERASE <table>
+        // <key-hex> [kept], its resident copy evicted unless `kept` is named
         "CORRUPT" | "FORGET" | "ERASE" => {
             let fault = match verb {
                 "CORRUPT" => shoal::storage::ArchiveFault::Corrupt,
@@ -3572,10 +3573,12 @@ where
             ) {
                 (Some(table), Some(key)) => {
                     let table = shoal::shared::identity::TableId::of(table);
+                    let keep_resident = parts.next() == Some("kept");
                     pool.replication_verb(shoal::server::replication::ReplicationVerb::Fault {
                         table,
                         fault,
                         key,
+                        keep_resident,
                     })
                     .map_err(|error| format!("{error:?}"))
                     .and_then(|answers| {
@@ -24194,14 +24197,85 @@ async fn an_archive_compaction_leaves_a_corrupt_record_and_quarantines_it(
     Ok(())
 }
 
+/// A plain insert over a corrupt record merges without reading it
+/// ([O150](../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole))
+///
+/// An insert replaces an unsorted partition whole, so its apply reads nothing and, since O150, a
+/// merge whose first intent for the partition is that insert reads nothing either: the archived
+/// copy would be thrown away. With the record corrupt on a follower, its merge neither fails nor
+/// quarantines the copy, the follower serves the insert, and every copy's digest agrees. Before
+/// O150 the merge read the corrupt record and quarantined the copy, which item 166's row below
+/// reached this way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_insert_over_a_corrupt_record_merges_without_reading_it() -> Result<(), FixtureError> {
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .checkpoint_entries(8)
+        .retained_entries(64)
+        .write_timeout(Duration::from_secs(3))
+        .query_deadline(Duration::from_secs(3))
+        .start()
+        .await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let client = pinned(&addr0).await.map_err(ok)?;
+    let hashed = |key: u64| {
+        <Note as shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&key)
+    };
+    // every key written once and merged into every copy's archives
+    seed_checkpointed_notes(&mut cluster, &client, 35_100..35_160).await?;
+    let (group, leader) = group_of(&mut cluster, 0, "Note", 35_130)?;
+    let leader = leader.expect("the group has a leader");
+    let follower = (0..3).find(|node| *node != leader).expect("a follower");
+    let corrupted = keys_in_group(&mut cluster, "Note", &group, 35_100, 8)?
+        .into_iter()
+        .find(|key| *key < 35_160)
+        .expect("a live key of the group");
+    // the follower's archived record corrupted, and its resident copy evicted with it
+    let answer = cluster
+        .node_mut(follower)
+        .command(&format!("CORRUPT Note {:016x}", hashed(corrupted)))?;
+    assert_eq!(answer["ok"]["fault"], "corrupt", "{answer}");
+    // an insert over it through the leader: applied without a read, and merged without one
+    let addr_l = cluster.node(leader).endpoints.client.to_string();
+    write_note_eventually(&addr_l, corrupted, "inserted-over", Duration::from_secs(30)).await?;
+    // the follower merges the segment the insert is in, more than once
+    for _ in 0..6 {
+        compact_now(&mut cluster, follower, "Note")?;
+    }
+    wait_checkpointed(&mut cluster, follower, "Note", Duration::from_secs(60))?;
+    // no copy was quarantined and no node stopped, since nothing read the corrupt record
+    assert_eq!(
+        groups_of(&mut cluster, follower)?["quarantined"],
+        0,
+        "the insert's merge read the corrupt record it replaces"
+    );
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    // and the follower serves the insert, every copy alike
+    let addr_f = cluster.node(follower).endpoints.client.to_string();
+    wait_note_routed(&addr_f, corrupted, "inserted-over", Duration::from_secs(20)).await?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    Ok(())
+}
+
 /// A segment compaction that has to merge onto a corrupt record has its copy repaired (item 166)
 ///
-/// An insert applies without reading the partition it replaces, but merging it into the
-/// archives loads the archived copy. With that record corrupt on a follower, the follower's
-/// segment compaction failed and was retried every five seconds for as long as the record
-/// stayed corrupt, the checkpoint of every group of the table on the shard held where it was,
-/// and nothing quarantined the copy. Now the failed load quarantines the copy as unreadable,
-/// its leader repairs it, and the job, which skips the frames the install replaced, finishes.
+/// A merge loads the archived copy of a partition whose fold needs it, as an update's does.
+/// With that record corrupt on a follower, the follower's segment compaction failed and was
+/// retried every five seconds for as long as the record stayed corrupt, the checkpoint of every
+/// group of the table on the shard held where it was, and nothing quarantined the copy. Now the
+/// failed load quarantines the copy as unreadable, its leader repairs it, and the job, which
+/// skips the frames the install replaced, finishes.
+///
+/// The fault keeps the follower's resident copy (`CORRUPT ... kept`), so the update's apply
+/// reads nothing and only the merge meets the record; the follower's compactions are held until
+/// it has applied the update, so the copy is shown unquarantined before the merge runs. Before
+/// [O150](../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole)
+/// the row reached the merge's read with an insert, which a merge no longer reads under.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired() -> Result<(), FixtureError> {
     let mut cluster = Cluster::builder()
@@ -24229,13 +24303,52 @@ async fn a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired() -> Result
         .into_iter()
         .find(|key| *key < 35_060)
         .expect("a live key of the group");
+    // how far a node's copy of the group has applied
+    let applied = |cluster: &mut Cluster, node: usize| -> Result<u64, FixtureError> {
+        let view = groups_of(cluster, node)?;
+        Ok(view["shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|shard| shard["groups"].as_array().into_iter().flatten())
+            .find(|copy| format!("{:016x}", copy["group"].as_u64().unwrap_or_default()) == group)
+            .and_then(|copy| copy["applied"].as_u64())
+            .unwrap_or(0))
+    };
+    // nothing the follower holds is merged until it has applied the update
+    cluster.node_mut(follower).command("HOLD_COMPACTION")?;
+    // the follower's record corrupted, its resident copy kept, so an apply reads nothing
     let answer = cluster
         .node_mut(follower)
-        .command(&format!("CORRUPT Note {:016x}", hashed(corrupted)))?;
+        .command(&format!("CORRUPT Note {:016x} kept", hashed(corrupted)))?;
     assert_eq!(answer["ok"]["fault"], "corrupt", "{answer}");
-    // an insert over it: applied without a read, merged onto the corrupt record
+    // an update of it through the leader: its fold needs the archived copy, so its merge reads it
     let addr_l = cluster.node(leader).endpoints.client.to_string();
-    write_note_eventually(&addr_l, corrupted, "inserted-over", Duration::from_secs(30)).await?;
+    let client_l = pinned(&addr_l).await.map_err(ok)?;
+    client_l
+        .send_one(cluster::schema::NoteUpdate {
+            partition_key: corrupted,
+            text: Some("updated-over".to_string()),
+        })
+        .await
+        .map_err(ok)?;
+    // the follower applies it over the copy it kept, reading nothing and quarantining nothing
+    let target = applied(&mut cluster, leader)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while applied(&mut cluster, follower)? < target {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the follower never applied the update"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        groups_of(&mut cluster, follower)?["quarantined"],
+        0,
+        "the update's apply read the record the fault kept resident"
+    );
+    // let the merges go: the update's merge reads the corrupt record and quarantines the copy
+    cluster.node_mut(follower).command("RELEASE_COMPACTION")?;
     let quarantined = {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
@@ -24260,7 +24373,7 @@ async fn a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired() -> Result
     // repaired with nobody asking, after which the follower compacts again
     wait_member_quarantined(&mut cluster, follower, false, Duration::from_secs(120))?;
     let addr_f = cluster.node(follower).endpoints.client.to_string();
-    wait_note_routed(&addr_f, corrupted, "inserted-over", Duration::from_secs(20)).await?;
+    wait_note_routed(&addr_f, corrupted, "updated-over", Duration::from_secs(20)).await?;
     for key in 35_060..35_090u64 {
         write_note_eventually(
             &addr_l,

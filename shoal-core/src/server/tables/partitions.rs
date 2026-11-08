@@ -2829,6 +2829,106 @@ mod tests {
         assert_eq!(row.data, "updated");
     }
 
+    /// A fold that begins with an insert or a delete is the same over an archived copy as over
+    /// none, so a merge need not read the copy
+    /// ([O150](../../../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole))
+    ///
+    /// Every list of intents that begins with either, followed by up to three of an update, a
+    /// delete, an insert and conditional writes that hold or are refused against what the fold
+    /// holds, is applied once with the partition's archived copy loaded and once without, and
+    /// both end with the same row, the same verdict and the same counts. A conditional write
+    /// first is judged against the copy, and an update first lands on it, so neither replaces
+    /// the partition whole.
+    #[test]
+    fn an_unsorted_fold_from_an_insert_or_delete_needs_no_archive_copy() {
+        use crate::server::tables::storage::IntentReadSupport;
+        // an intent of partition zero, by a code: 0 insert, 1 delete, 2 update, 3 a conditional
+        // insert if absent, 4 a conditional update if the row holds "old", 5 one if it holds
+        // "new", 6 a conditional delete if it holds "new", 7 a conditional delete if absent
+        let intent = |code: u8| -> UnsortedIntents<TestRow> {
+            let conditional = |condition, write| {
+                UnsortedIntents::Conditional(UnsortedConditional { condition, write })
+            };
+            let update = |data: &str| {
+                UnsortedWrite::Update(UnsortedUpdate {
+                    partition_key: 0,
+                    update: data.to_owned(),
+                })
+            };
+            match code {
+                0 => UnsortedIntents::Insert(written("a", "new")),
+                1 => UnsortedIntents::Delete { partition_key: 0 },
+                2 => UnsortedIntents::Update(UnsortedUpdate {
+                    partition_key: 0,
+                    update: "updated".to_owned(),
+                }),
+                3 => conditional(
+                    WriteCondition::Absent,
+                    UnsortedWrite::Insert {
+                        key: 0,
+                        row: written("a", "absent"),
+                    },
+                ),
+                4 => conditional(WriteCondition::Matches("old".to_owned()), update("was old")),
+                5 => conditional(WriteCondition::Matches("new".to_owned()), update("was new")),
+                6 => conditional(
+                    WriteCondition::Matches("new".to_owned()),
+                    UnsortedWrite::Delete { partition_key: 0 },
+                ),
+                _ => conditional(
+                    WriteCondition::Absent,
+                    UnsortedWrite::Delete { partition_key: 0 },
+                ),
+            }
+        };
+        // what a fold left of partition zero: its row's payload, or nothing
+        let left = |loaded: &HashMap<u64, UnsortedPartition<TestRow>>| match loaded.get(&0) {
+            Some(partition) => match &partition.row {
+                MaybeRow::Row(row) => Some(row.data.clone()),
+                _ => Some("a tombstone".to_owned()),
+            },
+            None => None,
+        };
+        // the only intents that replace an unsorted partition whole are a plain insert and delete
+        for code in 0..8u8 {
+            let replaces = <UnsortedPartition<TestRow> as IntentReadSupport<TestRow>>::replaces_whole(&intent(code));
+            assert_eq!(replaces, code < 2, "intent {code} replaces its partition whole: {replaces}");
+        }
+        // every tail of up to three intents after each of the two that replace a partition whole
+        let mut tails: Vec<Vec<u8>> = vec![Vec::new()];
+        for length in 1..=3 {
+            let mut longer = Vec::new();
+            for tail in tails.iter().filter(|tail| tail.len() == length - 1) {
+                for code in 0..8u8 {
+                    let mut next = tail.clone();
+                    next.push(code);
+                    longer.push(next);
+                }
+            }
+            tails.extend(longer);
+        }
+        for first in 0..2u8 {
+            for tail in &tails {
+                let codes: Vec<u8> = std::iter::once(first).chain(tail.iter().copied()).collect();
+                let build = || codes.iter().map(|code| intent(*code)).collect::<Vec<_>>();
+                // the fold over the archived copy, as a merge that read it folds
+                let mut read = HashMap::new();
+                read.insert(0, UnsortedPartition::new(0, written("a", "old")));
+                let (read_prune, read_stats) = apply_unsorted(&mut read, build());
+                // and over nothing, as a merge that did not read it folds
+                let mut unread = HashMap::new();
+                let (unread_prune, unread_stats) = apply_unsorted(&mut unread, build());
+                assert_eq!(left(&read), left(&unread), "intents {codes:?} left another row");
+                assert_eq!(
+                    matches!(read_prune, ShouldPrune::Yes),
+                    matches!(unread_prune, ShouldPrune::Yes),
+                    "intents {codes:?} were judged prunable one way and not the other"
+                );
+                assert_eq!(read_stats, unread_stats, "intents {codes:?} counted otherwise");
+            }
+        }
+    }
+
     /// A row of the fold tests, with a payload that says which write put it there
     ///
     /// # Arguments
