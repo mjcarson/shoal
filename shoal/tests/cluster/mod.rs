@@ -208,6 +208,8 @@ pub struct ClusterBuilder {
     reclaim_ms: Option<(u64, u64)>,
     /// Whether every node serves strong reads inside its leaders' leases (F100)
     lease_reads: bool,
+    /// How every node's shards write their WALs, if a test named a mode (F138)
+    wal_mode: Option<shoal::server::wal::WalMode>,
     /// The congestion control every node's object lanes and its clients' object connections run
     /// under, if a test named one (F112)
     object_congestion: Option<String>,
@@ -693,6 +695,18 @@ impl ClusterBuilder {
     /// lease holds ([F100](../../../docs/src/features/lease-reads.md))
     pub fn lease_reads(mut self) -> Self {
         self.lease_reads = true;
+        self
+    }
+
+    /// Write every node's WALs in a mode, `direct` or `shared` into segments written ahead
+    /// ([F138](../../../docs/src/features/wal-segments-written-ahead.md)); a shared WAL is let run
+    /// on the repository's btrfs, which a node refuses it on otherwise
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - The mode
+    pub fn wal_mode(mut self, mode: shoal::server::wal::WalMode) -> Self {
+        self.wal_mode = Some(mode);
         self
     }
 
@@ -1442,6 +1456,7 @@ impl Cluster {
             object_cache: None,
             reclaim_ms: None,
             lease_reads: false,
+            wal_mode: None,
             object_congestion: None,
             auto_remove_after_ms: None,
             weights: Vec::new(),
@@ -2679,6 +2694,7 @@ fn build_membership_cluster(
             object_cache: builder.object_cache,
             reclaim_ms: builder.reclaim_ms,
             lease_reads: builder.lease_reads,
+            wal_mode: builder.wal_mode,
             object_congestion: builder.object_congestion.clone(),
             move_crash_at: None,
             auto_remove_after_ms: builder.auto_remove_after_ms,

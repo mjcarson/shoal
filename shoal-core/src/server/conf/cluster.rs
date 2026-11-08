@@ -757,6 +757,17 @@ pub struct Replication {
     /// spell is written straight away ([O61](../../../../docs/src/appendix/optimizations.md#o61-a-fast-device-syncs-the-wal-in-batches-too-small-to-fill-a-page)).
     #[serde(default = "default_wal_commit_delay")]
     pub wal_commit_delay: DurationSpec,
+    /// How every shard's WAL writes its segments and makes them durable
+    ///
+    /// `buffered`, the default, appends through the page cache and syncs each batch, and every
+    /// sync that grows a file commits the filesystem's journal with it; `direct` writes batches
+    /// into segments zero filled ahead, so a sync is the device's flush alone; `shared` does the
+    /// same and has every shard of the node on a device share one flush between them, refused on a
+    /// filesystem other than XFS or ext4
+    /// ([F138](../../../../docs/src/features/wal-segments-written-ahead.md),
+    /// [O151](../../../../docs/src/appendix/optimizations.md#o151-a-zen1-nodes-wal-syncs-are-bound-by-its-970-evos-flushes-once-the-drive-is-loaded)).
+    #[serde(default)]
+    pub wal_mode: crate::server::wal::WalMode,
     /// Whether a strong read on a group this node leads is served inside the leader's lease,
     /// without a heartbeat round of its own
     ///
@@ -800,6 +811,7 @@ impl Default for Replication {
             retained_bytes: default_retained_bytes(),
             hold_bytes: default_hold_bytes(),
             wal_commit_delay: default_wal_commit_delay(),
+            wal_mode: crate::server::wal::WalMode::default(),
             lease_reads: false,
             retry_window: default_retry_window(),
             append_reserve: default_append_reserve(),
@@ -2412,6 +2424,18 @@ mod tests {
         assert_eq!(defaults.wal_commit_delay.duration(), Duration::ZERO);
         // every strong read sends a round unless lease reads are asked for (F100)
         assert!(!defaults.lease_reads);
+        // every WAL buffered unless a mode is named, and each mode read by its name (F138)
+        assert_eq!(defaults.wal_mode, crate::server::wal::WalMode::Buffered);
+        for (name, mode) in [
+            ("buffered", crate::server::wal::WalMode::Buffered),
+            ("direct", crate::server::wal::WalMode::Direct),
+            ("shared", crate::server::wal::WalMode::Shared),
+        ] {
+            let named: super::Replication =
+                serde_yaml::from_str(&format!("wal_mode: {name}\n")).expect("a wal mode parses");
+            assert_eq!(named.wal_mode, mode);
+        }
+        assert!(serde_yaml::from_str::<super::Replication>("wal_mode: fast\n").is_err());
         let leased: super::Replication =
             serde_yaml::from_str("lease_reads: true\n").expect("lease reads parse");
         assert!(leased.lease_reads);

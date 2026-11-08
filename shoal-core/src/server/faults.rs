@@ -919,6 +919,29 @@ pub fn served_on_tracked() -> bool {
     SERVED_ON.load(Ordering::Relaxed)
 }
 
+/// Whether a WAL shares its device's flushes on a filesystem that may not overwrite in place, for
+/// a test on the repository's btrfs
+static SHARED_WAL_ANYWHERE: AtomicBool = AtomicBool::new(false);
+
+/// Let a WAL in `shared` mode share its device's flushes on any filesystem, or stop: the
+/// repository's test directories are on btrfs, where an overwrite is a new allocation that only
+/// its own file's sync commits, so a node refuses the mode there
+/// ([F138](../../../docs/src/features/wal-segments-written-ahead.md)). Process wide, and never set
+/// outside a test.
+///
+/// # Arguments
+///
+/// * `allowed` - Whether any filesystem is taken
+pub fn share_wal_flushes_anywhere(allowed: bool) {
+    SHARED_WAL_ANYWHERE.store(allowed, Ordering::Release);
+}
+
+/// Whether a test lets a WAL share its device's flushes on any filesystem
+#[must_use]
+pub fn wal_flushes_shared_anywhere() -> bool {
+    SHARED_WAL_ANYWHERE.load(Ordering::Acquire)
+}
+
 /// What a test says one row of every encode step costs, in nanoseconds, none at zero
 static ENCODE_ROW_NANOS: AtomicU64 = AtomicU64::new(0);
 

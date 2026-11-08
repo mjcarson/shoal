@@ -1589,6 +1589,14 @@ async fn cluster_server_child() {
             }
             // strong reads inside their leaders' leases ([F100](../../docs/src/features/lease-reads.md))
             replication.lease_reads = staged.lease_reads;
+            // the WALs' mode, a shared one let run on the repository's btrfs
+            // ([F138](../../docs/src/features/wal-segments-written-ahead.md))
+            if let Some(mode) = staged.wal_mode {
+                replication.wal_mode = mode;
+                if mode == shoal::server::wal::WalMode::Shared {
+                    shoal::server::faults::share_wal_flushes_anywhere(true);
+                }
+            }
             block = block.replication(replication);
             if let Some(bytes) = staged.bulk_queue_bytes {
                 block.transport.bulk_queue_bytes = bytes;
@@ -28426,6 +28434,77 @@ async fn lease_reads_send_no_round_and_see_every_acknowledged_write() -> Result<
     );
     for id in 0..3 {
         assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
+}
+
+/// Every acknowledged write survives a kill of every node on WALs written into segments written
+/// ahead, each batch synced on its own file and through a flush its node's shards share
+/// ([F138](../../docs/src/features/wal-segments-written-ahead.md))
+///
+/// Small segments, so every node's WAL rotates many times and seals each segment cut to its frames;
+/// then every node is killed with `SIGKILL` and started again, its active segment's prepared zeros
+/// cut at its open, and every note is read back at `Quorum` through every node.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_acknowledged_write_survives_a_kill_on_directly_written_wals() -> Result<(), FixtureError> {
+    use shoal::client::{ReadLevel, SendOptions};
+    use shoal::server::wal::WalMode;
+    for mode in [WalMode::Direct, WalMode::Shared] {
+        let mut cluster = Cluster::builder()
+            .cluster(3, CoreClaim::Count(1))
+            .replication_factor(3)
+            .segment_bytes(64 * 1024)
+            .wal_mode(mode)
+            .start()
+            .await?;
+        let addrs: Vec<String> = (0..3)
+            .map(|id| cluster.node(id).endpoints.client.to_string())
+            .collect();
+        // the first write once the groups are led, then the rest, every one acknowledged
+        const NOTES: u64 = 300;
+        write_note_eventually(&addrs[0], 0, "note-0", Duration::from_secs(30)).await?;
+        for key in 1..NOTES {
+            write_note_eventually(&addrs[0], key, &format!("note-{key}"), Duration::from_secs(30)).await?;
+        }
+        // every node killed and started again on its own directory
+        for id in 0..3 {
+            cluster.kill(id)?;
+        }
+        for id in 0..3 {
+            cluster.restart(id, NodeKind::Server)?;
+        }
+        cluster.wait_joined(&[0, 1, 2])?;
+        // a restarted node listens where its new staging says
+        let addrs: Vec<String> = (0..3)
+            .map(|id| cluster.node(id).endpoints.client.to_string())
+            .collect();
+        // every note read back through every node at Quorum, once its groups are led again
+        let quorum = SendOptions::new().read(ReadLevel::Quorum);
+        for (node, addr) in addrs.iter().enumerate() {
+            for key in 0..NOTES {
+                let expected = format!("note-{key}");
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    let read = read_note_with(addr, key, &quorum).await;
+                    if matches!(&read, Ok(Some(text)) if *text == expected) {
+                        break;
+                    }
+                    // a note read as another text is a write lost; none, or a refusal, is asked again
+                    // while its groups elect, and a write lost once the deadline passes
+                    if let Ok(Some(found)) = &read {
+                        panic!("{mode:?}: note {key} read through node {node} as {found:?}, not {expected}");
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{mode:?}: note {key} was never read through node {node}: {read:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        for id in 0..3 {
+            assert_eq!(cluster.node(id).failure(), None, "{mode:?}: node {id} died");
+        }
     }
     Ok(())
 }

@@ -587,7 +587,20 @@ pub struct ReplicationSpec {
     /// ([F100](../../../docs/src/features/lease-reads.md)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_reads: Option<bool>,
+    /// How every node's shards write their WALs and make them durable: `buffered`, `direct` or
+    /// `shared`; the engine's `buffered` if absent
+    ///
+    /// Rendered as `cluster.replication.wal_mode`. `direct` writes each batch into segments zero
+    /// filled ahead, so a sync is the device's flush alone, and `shared` has a node's shards on a
+    /// device share that flush, which a node refuses off XFS and ext4; a node built before it
+    /// refuses the key ([F138](../../../docs/src/features/wal-segments-written-ahead.md)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_mode: Option<String>,
 }
+
+/// The WAL modes a node reads `cluster.replication.wal_mode` as
+/// ([F138](../../../docs/src/features/wal-segments-written-ahead.md))
+pub const WAL_MODES: [&str; 3] = ["buffered", "direct", "shared"];
 
 /// A node of an inventory with everything the deployment needs resolved
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -896,6 +909,12 @@ impl Inventory {
             }
             if replication.retained_entries == Some(0) {
                 bail!("replication.retained_entries is 0; a group has to keep some log");
+            }
+            // a WAL mode the engine reads by name, judged here rather than at every node's start
+            if let Some(mode) = &replication.wal_mode {
+                if !WAL_MODES.contains(&mode.as_str()) {
+                    bail!("replication.wal_mode is {mode:?}; it is one of buffered, direct or shared");
+                }
             }
         }
         // the failover base the same way, and at least the 100ms the engine requires
@@ -1939,8 +1958,18 @@ mod tests {
             migration_timeout: Some("2h".into()),
             snapshot_timeout: Some("10m".into()),
             lease_reads: Some(true),
+            wal_mode: Some("shared".into()),
         });
         inventory.validate().expect("a shrunk retention");
+        // every mode the engine reads is taken, and a mode it does not refused by name (F138)
+        for mode in super::WAL_MODES {
+            let mut named = inventory.clone();
+            named.replication.as_mut().unwrap().wal_mode = Some(mode.into());
+            named.validate().expect("a wal mode the engine reads");
+        }
+        let mut bad = inventory.clone();
+        bad.replication.as_mut().unwrap().wal_mode = Some("fast".into());
+        assert!(bad.validate().unwrap_err().to_string().contains("wal_mode"));
         let mut bad = inventory.clone();
         bad.replication.as_mut().unwrap().fragment_min_bytes = Some("big".into());
         assert!(bad.validate().unwrap_err().to_string().contains("fragment_min_bytes"));

@@ -337,6 +337,9 @@ pub struct StagedCluster {
     /// Whether the node serves strong reads inside its leaders' leases, if the test said (F100)
     #[serde(default)]
     pub lease_reads: bool,
+    /// How the node's shards write their WALs, if the test named a mode (F138)
+    #[serde(default)]
+    pub wal_mode: Option<shoal::server::wal::WalMode>,
     /// The congestion control its object lanes and its clients' object connections run under, if
     /// the test named one (F112)
     #[serde(default)]

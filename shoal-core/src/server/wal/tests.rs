@@ -154,6 +154,62 @@ impl StoreBuilder<DataConfig, GroupStore, MemMachine, tempfile::TempDir> for Sha
     }
 }
 
+/// A directory on a real filesystem, since tmpfs turns direct writes off
+///
+/// Under `target/`, which is never a tmpfs on the development host, so a direct segment is written
+/// with `O_DIRECT` the way it is on a node.
+fn disk_dir() -> tempfile::TempDir {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-tests");
+    std::fs::create_dir_all(&root).expect("failed to make the test root");
+    tempfile::tempdir_in(root).expect("failed to build a temp dir")
+}
+
+/// What a test that runs a shared WAL on the repository's filesystem holds while it lets any
+/// filesystem share flushes, and what the refusal's test holds while it lets none: the switch is
+/// process wide
+static SHARED_ANYWHERE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A shared WAL let run on the repository's filesystem, until this is dropped
+struct SharedAnywhere {
+    /// The switch's lock, held until the switch is turned off again
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for SharedAnywhere {
+    /// Turn the switch off again before the lock is let go
+    fn drop(&mut self) {
+        crate::server::faults::share_wal_flushes_anywhere(false);
+    }
+}
+
+/// Let a shared WAL run on the repository's btrfs for as long as the guard is held
+fn shared_anywhere() -> SharedAnywhere {
+    let held = SHARED_ANYWHERE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::server::faults::share_wal_flushes_anywhere(true);
+    SharedAnywhere { _held: held }
+}
+
+/// Builds a fresh group store over a WAL whose segments are written directly, in one mode
+/// ([F138](../../../../docs/src/features/wal-segments-written-ahead.md))
+struct DirectBuilder(super::WalMode);
+
+impl StoreBuilder<DataConfig, GroupStore, MemMachine, tempfile::TempDir> for DirectBuilder {
+    /// A fresh store in the builder's mode, and the directory that has to outlive it
+    async fn build(
+        &self,
+    ) -> Result<(tempfile::TempDir, GroupStore, MemMachine), StorageError<DataConfig>> {
+        let dir = disk_dir();
+        let wal = ShardWal::open(&dir.path().join("wal"), 1 << 20, 1 << 20)
+            .await
+            .map_err(|error| StorageError::read(DataConfig::err_from_error(&error)))?;
+        wal.set_mode(self.0)
+            .map_err(|error| StorageError::read(DataConfig::err_from_error(&error)))?;
+        Ok((dir, wal.store(GroupId(7)), MemMachine::default()))
+    }
+}
+
 /// Builds a fresh volatile group store for each test of the suite
 struct VolatileBuilder;
 
@@ -184,6 +240,258 @@ fn data_store_passes_the_openraft_storage_suite() {
         openraft::testing::log::Suite::test_all(VolatileBuilder)
             .await
             .expect("the storage suite failed on the volatile log");
+    });
+}
+
+/// The whole suite passes on a WAL whose segments are written directly into blocks written ahead,
+/// each batch synced on its own file and through a flush its device's WALs share (F138)
+#[test]
+fn a_directly_written_wal_passes_the_openraft_storage_suite() {
+    // the repository's btrfs taken for the shared mode, for this test alone
+    let _anywhere = shared_anywhere();
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async {
+        openraft::testing::log::Suite::test_all(DirectBuilder(super::WalMode::Direct))
+            .await
+            .expect("the storage suite failed on the directly written wal");
+        openraft::testing::log::Suite::test_all(DirectBuilder(super::WalMode::Shared))
+            .await
+            .expect("the storage suite failed on the wal with shared flushes");
+    });
+}
+
+/// Append one entry and wait for it to be durable, through the callback openraft passes
+///
+/// # Arguments
+///
+/// * `store` - The group's store
+/// * `index` - The entry's index
+async fn append_one(store: &mut GroupStore, index: u64) {
+    let (tx, rx) = DataConfig::oneshot::<Result<(), io::Error>>();
+    let callback = openraft::storage::IOFlushed::<DataConfig>::signal(tx);
+    store
+        .append(vec![normal(index, 1500)], callback)
+        .await
+        .expect("failed to append");
+    rx.await.expect("dropped").expect("the flush failed");
+}
+
+/// A WAL written directly reads back whole after rotations and a reopen, and turning it on over a
+/// recovered segment moves appends to a new one (F138, F60's row)
+///
+/// Two shards' WALs on one device append across rotations with their syncs shared: every
+/// completion fires, the sealed segments are cut to their frames, and a reopen replays every entry,
+/// its prepared segments' zeros cut. Reopened with frames in its last segment, a WAL moves to a new
+/// generation before it writes directly, and the old segment is sealed as it stands.
+#[test]
+fn direct_segments_share_flushes_and_recover_whole() {
+    use openraft::storage::RaftLogReader as _;
+    // the repository's btrfs taken for the shared mode, for this test alone
+    let _anywhere = shared_anywhere();
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async {
+        let dir = disk_dir();
+        let paths = [dir.path().join("wal-0"), dir.path().join("wal-1")];
+        let group = GroupId(5);
+        {
+            // two shards' logs, small segments so they rotate
+            let mut wals = Vec::new();
+            for path in &paths {
+                let wal = ShardWal::open(path, 64 * 1024, 4096)
+                    .await
+                    .expect("failed to open");
+                wal.set_mode(super::WalMode::Shared).expect("the mode was refused");
+                wals.push(wal);
+            }
+            let mut stores: Vec<GroupStore> = wals.iter().map(|wal| wal.store(group)).collect();
+            let completed = Rc::new(RefCell::new(0usize));
+            for index in 1..=200u64 {
+                for store in &mut stores {
+                    let (tx, rx) = DataConfig::oneshot::<Result<(), io::Error>>();
+                    let callback = openraft::storage::IOFlushed::<DataConfig>::signal(tx);
+                    store
+                        .append(vec![normal(index, 1500)], callback)
+                        .await
+                        .expect("failed to append");
+                    let completed = completed.clone();
+                    glommio::spawn_local(async move {
+                        rx.await
+                            .expect("the completion was dropped")
+                            .expect("the flush failed");
+                        *completed.borrow_mut() += 1;
+                    })
+                    .detach();
+                }
+            }
+            for wal in &wals {
+                wal.flush().await.expect("failed to flush");
+            }
+            assert_eq!(*completed.borrow(), 400);
+            // the sealed segments hold their frames and nothing after them
+            for (wal, path) in wals.iter().zip(&paths) {
+                let segments = wal.segments();
+                let sealed: Vec<_> = segments.iter().filter(|segment| segment.sealed).collect();
+                assert!(sealed.len() >= 3, "{segments:?}");
+                for segment in sealed {
+                    let file = path.join(super::segment_name(segment.generation));
+                    let length = std::fs::metadata(&file).expect("a sealed segment").len();
+                    assert_eq!(length, segment.bytes, "{segment:?}");
+                }
+            }
+            for wal in wals {
+                wal.close().await.expect("failed to close");
+            }
+        }
+        // reopened, every entry reads back, and a directly written WAL rotates off its last segment
+        // before it appends
+        for path in &paths {
+            let wal = ShardWal::open(path, 64 * 1024, 4096)
+                .await
+                .expect("failed to reopen");
+            // the last segment on disk is the prepared one the writer never reached, empty
+            let before = wal.active_generation();
+            wal.set_mode(super::WalMode::Shared).expect("the mode was refused");
+            assert_eq!(wal.active_generation(), before);
+            let mut store = wal.store(group);
+            for index in 1..=200u64 {
+                let entries = store
+                    .try_get_log_entries(index..=index)
+                    .await
+                    .expect("failed to read");
+                assert_eq!(entries.len(), 1, "{index}");
+                match &entries[0].payload {
+                    EntryPayload::Normal(command) => {
+                        assert_eq!(command.payload, vec![index as u8; 1500]);
+                    }
+                    other => panic!("not a normal entry: {other:?}"),
+                }
+            }
+            // and appends after the reopen are durable and read back too
+            append_one(&mut store, 201).await;
+            let entries = store
+                .try_get_log_entries(201..=201)
+                .await
+                .expect("failed to read");
+            assert_eq!(entries.len(), 1);
+            wal.close().await.expect("failed to close");
+        }
+        // a WAL written buffered, reopened with frames in its last segment, moves to a new
+        // generation before it writes directly, and the old one is sealed as it stands
+        let path = dir.path().join("wal-buffered");
+        {
+            let wal = ShardWal::open(&path, 64 * 1024, 4096)
+                .await
+                .expect("failed to open");
+            let mut store = wal.store(group);
+            append_one(&mut store, 1).await;
+            wal.close().await.expect("failed to close");
+        }
+        let wal = ShardWal::open(&path, 64 * 1024, 4096)
+            .await
+            .expect("failed to reopen");
+        let before = wal.active_generation();
+        wal.set_mode(super::WalMode::Shared).expect("the mode was refused");
+        assert_eq!(wal.active_generation(), before + 1);
+        let mut store = wal.store(group);
+        append_one(&mut store, 2).await;
+        let entries = store
+            .try_get_log_entries(1..=2)
+            .await
+            .expect("failed to read");
+        assert_eq!(entries.len(), 2);
+        let segments = wal.segments();
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment.generation == before && segment.sealed),
+            "{segments:?}"
+        );
+        wal.close().await.expect("failed to close");
+    });
+}
+
+/// A directly written WAL left without its close keeps every entry it made durable: its active
+/// segment's zeros past the last frame are cut at the next open as a prepared segment's unused
+/// blocks, and appends go on in a new generation (F138)
+#[test]
+fn a_direct_wal_left_unclosed_recovers_every_durable_entry() {
+    use openraft::storage::RaftLogReader as _;
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async {
+        let dir = disk_dir();
+        let path = dir.path().join("wal");
+        let group = GroupId(9);
+        {
+            // a segment large enough that nothing rotates, written directly, never closed
+            let wal = ShardWal::open(&path, 1 << 20, 4096).await.expect("failed to open");
+            wal.set_mode(super::WalMode::Direct).expect("the mode was refused");
+            let mut store = wal.store(group);
+            for index in 1..=40u64 {
+                append_one(&mut store, index).await;
+            }
+            // the active segment holds its prepared zeros past the frames
+            let active = path.join(super::segment_name(wal.active_generation()));
+            let length = std::fs::metadata(&active).expect("the active segment").len();
+            assert!(length >= (1 << 20) + super::direct::SEGMENT_SLACK, "{length}");
+            // dropped as a crash drops it: the writer let go with no close
+            drop(store);
+            drop(wal);
+        }
+        let wal = ShardWal::open(&path, 1 << 20, 4096).await.expect("failed to reopen");
+        // every segment cut to its frames: the written one's zeros, and the next generation the
+        // writer prepared ahead and never reached, empty
+        let segments = wal.segments();
+        for segment in &segments {
+            let file = path.join(super::segment_name(segment.generation));
+            assert_eq!(std::fs::metadata(&file).expect("a segment").len(), segment.bytes, "{segments:?}");
+        }
+        assert!(segments.iter().any(|segment| segment.bytes > 0), "{segments:?}");
+        // the last is the prepared one, so a direct mode appends to it with no rotation
+        let generation = wal.active_generation();
+        assert!(segments.iter().any(|segment| segment.generation == generation && segment.bytes == 0));
+        wal.set_mode(super::WalMode::Direct).expect("the mode was refused");
+        assert_eq!(wal.active_generation(), generation);
+        let mut store = wal.store(group);
+        let entries = store.try_get_log_entries(1..=40).await.expect("failed to read");
+        assert_eq!(entries.len(), 40);
+        append_one(&mut store, 41).await;
+        assert_eq!(store.try_get_log_entries(41..=41).await.expect("failed to read").len(), 1);
+        wal.close().await.expect("failed to close");
+    });
+}
+
+/// A shared WAL is refused on a filesystem that may not overwrite a written block in place, by
+/// name, and its mode is left as it was; direct and buffered are taken there (F138)
+///
+/// tmpfs stands in for btrfs and ZFS: on any of them another file's flush would not commit where a
+/// write went, so a write it covered could be lost.
+#[test]
+fn a_shared_wal_is_refused_where_blocks_are_not_overwritten_in_place() {
+    // the switch held off while this test reads the refusal
+    let _off = SHARED_ANYWHERE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::server::faults::share_wal_flushes_anywhere(false);
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async {
+        let dir = tempfile::tempdir_in("/dev/shm").expect("a tmpfs dir");
+        let wal = ShardWal::open(&dir.path().join("wal"), 1 << 20, 4096)
+            .await
+            .expect("failed to open");
+        let refused = wal
+            .set_mode(super::WalMode::Shared)
+            .expect_err("a shared wal was taken on tmpfs");
+        assert!(refused.to_string().contains("XFS or ext4"), "{refused}");
+        assert_eq!(wal.mode(), super::WalMode::Buffered);
+        // the modes that sync their own file are taken anywhere
+        wal.set_mode(super::WalMode::Direct).expect("direct was refused");
+        assert_eq!(wal.mode(), super::WalMode::Direct);
+        wal.set_mode(super::WalMode::Buffered).expect("buffered was refused");
+        // and the test switch takes it
+        crate::server::faults::share_wal_flushes_anywhere(true);
+        wal.set_mode(super::WalMode::Shared).expect("the switch did not take it");
+        crate::server::faults::share_wal_flushes_anywhere(false);
+        wal.close().await.expect("failed to close");
     });
 }
 

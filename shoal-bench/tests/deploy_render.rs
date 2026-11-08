@@ -394,6 +394,8 @@ fn a_group_split_renders_the_roots_the_engine_claims() {
     // and the deployment serves its strong reads inside their leaders' leases, beside the
     // retention its replication block already names (F100)
     inventory.replication.get_or_insert_with(Default::default).lease_reads = Some(true);
+    // and writes its WALs into segments written ahead, every shard on a device sharing a flush (F138)
+    inventory.replication.get_or_insert_with(Default::default).wal_mode = Some("shared".to_string());
     inventory.nodes[0].group = Some("split".to_string());
     inventory.validate().expect("a valid inventory");
     let a = inventory.node("a").expect("node a");
@@ -425,6 +427,8 @@ fn a_group_split_renders_the_roots_the_engine_claims() {
     assert_eq!(cluster.lead_weight, Some(2));
     // and the deployment's lease reads (F100)
     assert!(cluster.replication.lease_reads);
+    // and its WAL mode, read by the engine's own name for it (F138)
+    assert_eq!(cluster.replication.wal_mode, shoal::server::wal::WalMode::Shared);
     // and its host, rack and zone, which the engine validated with the rest of the block (F81,
     // F83)
     assert_eq!(

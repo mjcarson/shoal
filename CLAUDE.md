@@ -423,6 +423,13 @@ cargo test -p shoal-core --lib a_local_read_counts_in_its_queue_from_its_choice
 # batch took to write and sync, `wal_commit_delay` the most; a test stands a slow device in with
 # `ShardWal::set_sync_hold`
 cargo test -p shoal-core --lib -- a_commit_delay_waits_no_longer_than_the_batch_took a_commit_delay_groups_appends_into_fewer_syncs
+# a WAL written into segments zero filled ahead, a batch's sync the device's flush alone, and in `shared` one flush a device for
+# a node's shards, begun after the writes it covers completed (F138, `cluster.replication.wal_mode`, buffered unless named):
+# openraft's suite in both modes, recovery across rotations and without a close, the refusal off XFS and ext4, and a cluster
+# killed and started again in each; `faults::share_wal_flushes_anywhere` lets a test share flushes on the repository's btrfs
+cargo test -p shoal-core --lib -- wal::flush wal::tests::a_directly_written wal::tests::direct_segments wal::tests::a_direct_wal \
+    wal::tests::a_shared_wal
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 every_acknowledged_write_survives_a_kill_on_directly_written_wals
 # a margin before a read of copies on disks leaves its local disk (F101): F97's choice by queue once
 # a remote holder's queue carries `storage.object_timings.disk_read_margin`, four by default, and the
 # local copy first where it is null (the fixture's `.local_disk_reads()`). The order alone, the
@@ -2288,7 +2295,13 @@ go through `shoal`.**
   Never await a group's `apply` on the shard loop - `Raft::new` re-applies the checkpoint on the
   caller's task, so groups start on spawned tasks and the loop only receives; only the placement
   primary initializes a fresh group; and a sealed WAL segment is handed to a compactor only once
-  every group applied past it and deleted only once every group purged past it. **A checkpoint write's
+  every group applied past it and deleted only once every group purged past it. Since
+  [F138](docs/src/features/wal-segments-written-ahead.md) a node may write its WALs `direct` or `shared`
+  (`cluster.replication.wal_mode`, `wal/direct.rs`, `wal/flush.rs`): **a direct segment is zero filled and
+  synced with its directory before its first batch and never reused, a recovered segment with frames is
+  never written directly, a write is durable only through a flush begun after it completed, a failed
+  shared flush poisons its device's group for good, and `shared` is refused off XFS and ext4**, where an
+  overwrite is not in place. **A checkpoint write's
   capture and its sidecar's encoding are its task's, a group a step** (O159): a group's checkpoint and
   entries are read in one borrow, and the capture whole is what a group started from reads
   (`KeptCheckpoint`); taken whole on the loop they held a Zen1 shard 16 ms at every compacted segment. **The shard loop

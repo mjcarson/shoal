@@ -820,6 +820,7 @@ cluster:
     hold_bytes: "1GiB"            # sealed WAL past retained_bytes a shard keeps while members take snapshots of its groups, so none is purged under an install (#188); 0 holds nothing
     retry_window: "5m"            # how long after a write's identity was minted a retry is still answered its first result (F45); no shorter than write_timeout
     wal_commit_delay: "0ms"       # the most the WAL writer waits after a sync before taking the next batch, and never longer than that batch took to write and sync (F98), so a device syncs fewer, larger batches (O61); at most 10ms, per node
+    wal_mode: buffered            # how every shard's WAL writes and syncs (F138): buffered, the default, appends through the page cache; direct writes each batch into segments zero filled ahead, so a sync is the device's flush alone; shared does that with one flush for every shard of the node on a device, refused off XFS and ext4
     lease_reads: false            # serve a strong read on a group this node leads inside the leader's lease, with no round, while a quorum acknowledged it within half the lease (F100); rests on every member's clock running at the leader's rate and never stopping
     append_reserve: "512MiB"      # free bytes on the WAL's root below which this node leads nothing and takes no entries into a durable log, serving reads until there is space again (#156); 0 is off
   repair:                         # scrubs and repairs (F44), node-local

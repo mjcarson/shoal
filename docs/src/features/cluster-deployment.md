@@ -107,6 +107,8 @@ An inventory is YAML, one per cluster (`shoaladm/src/deploy/inventory.rs`). It n
   rendered as `cluster.rebalance.moves_per_node` and `cluster.migration.timeout`, which is how the
   lab rebuilt a node six steps at a time. Since [F100](lease-reads.md) `lease_reads: true`, rendered as
   `cluster.replication.lease_reads`, serves every node's strong reads inside their leaders' leases;
+  and since [F138](wal-segments-written-ahead.md) `wal_mode: buffered | direct | shared`, checked by
+  name and rendered as `cluster.replication.wal_mode`, chooses how every node's shards write their WALs;
 - since [F103](plaintext-peer-lanes.md), `plaintext_lanes: true`, which runs every node's peer lanes
   without TLS: no `cluster.tls` rendered, no leaf issued, no `tls` module loaded. Off unless named,
   and fixed at bootstrap. The wizard keeps it when it edits an inventory, and has no field for it;

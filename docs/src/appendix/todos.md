@@ -3690,6 +3690,13 @@ volume ([F61](../features/fragmented-partitions.md)) and the loads did not move,
 syncs nor the archive bytes have been shown to pace them. Nothing here is worth building until
 something names what does.
 
+**Item 351 named it, and the cheaper half is back as an opt-in** (2026-11-08,
+[F138](../features/wal-segments-written-ahead.md)): under M23's cell alone the 970 EVO's flushes bound
+the WAL once the drive was loaded ([O151](optimizations.md#o151-a-zen1-nodes-wal-syncs-are-bound-by-its-970-evos-flushes-once-the-drive-is-loaded)),
+and a probe there found direct writes into blocks written ahead committing 2.2 times what buffered
+appends did, a shared flush the same at 2.4 times fewer flushes. `cluster.replication.wal_mode: direct
+| shared`, buffered unless named. A writer shared by a device's shards, the dearer half, is not built.
+
 [X10](../object-storage/stripe-row-costs.md#1-rows-a-second-a-group) saw the same from the object
 store's side, without a merge in the way: thirty-two writers spread over every group of a table
 committed 3,430 small rows a second and wrote 6.3 to 7.3 KB of device bytes a row, where thirty-two

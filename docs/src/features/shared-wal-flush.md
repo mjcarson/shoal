@@ -5,6 +5,10 @@ mixed bench's write tail worse, because under load the lab's devices were not bo
 syncs. The page is kept because the measurements that led to it, and away from it, correct what
 round 13 believed about a sync. The code is in `f03f938` and was removed in the change after it.
 
+**Brought back as an opt-in in 2026-11, [F138](wal-segments-written-ahead.md).** Item 351 found a load
+the WAL does bind, M23's cell in the 970 EVO's loaded state, and O151's probe there met the rule the
+user set for building it again. `buffered` stays the default.
+
 ## Context
 
 [O64](../appendix/optimizations.md#o64-a-shorter-failover-base-halves-write-throughput-on-the-lab)
@@ -83,7 +87,7 @@ Three things the probe did not see:
 
 ## Limitations
 
-None: the feature is not in the tree.
+~~None: the feature is not in the tree.~~ Its code is in the tree again as [F138](wal-segments-written-ahead.md), off unless a node names a mode.
 
 ## Invariants to uphold
 

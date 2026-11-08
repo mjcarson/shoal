@@ -202,6 +202,7 @@
   - [F135. A scan budget of at least the largest row](features/scan-budget-floor.md)
   - [F136. A capture that allocates nothing](features/capture-allocates-nothing.md)
   - [F137. Small partitions together in an encode step](features/encode-steps-together.md)
+  - [F138. WAL segments written ahead, and one flush a device, as an opt-in](features/wal-segments-written-ahead.md)
 
 # Direction
 

@@ -762,6 +762,10 @@ where
         .map_err(ServerError::IO)?;
         // the group commit delay this node is configured with, none by default
         wal.set_commit_delay(cluster.replication.wal_commit_delay.duration());
+        // how its segments are written and synced, buffered unless named; a shared flush refused
+        // by name on a filesystem that may not overwrite in place (F138)
+        wal.set_mode(cluster.replication.wal_mode)
+            .map_err(ServerError::IO)?;
         // a sealed segment is the loop's to judge, so the writer tells it
         let sealed_tx = self.shard_local_tx.clone_sync();
         wal.on_sealed(Rc::new(move |generation| {

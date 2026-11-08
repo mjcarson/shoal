@@ -283,6 +283,10 @@ pub struct ReplicationConf {
     /// ([F100](../../../docs/src/features/lease-reads.md))
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_reads: Option<bool>,
+    /// How the node's shards write their WALs and make them durable
+    /// ([F138](../../../docs/src/features/wal-segments-written-ahead.md))
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wal_mode: Option<String>,
 }
 
 impl ReplicationConf {
@@ -303,6 +307,7 @@ impl ReplicationConf {
             segment_bytes: spec.segment_bytes,
             snapshot_timeout: spec.snapshot_timeout,
             lease_reads: spec.lease_reads,
+            wal_mode: spec.wal_mode,
         };
         // a block with nothing in it is not written at all
         let empty = conf.wal_commit_delay.is_none()
@@ -311,7 +316,8 @@ impl ReplicationConf {
             && conf.hold_bytes.is_none()
             && conf.segment_bytes.is_none()
             && conf.snapshot_timeout.is_none()
-            && conf.lease_reads.is_none();
+            && conf.lease_reads.is_none()
+            && conf.wal_mode.is_none();
         (!empty).then_some(conf)
     }
 }
@@ -698,11 +704,15 @@ mod tests {
             migration_timeout: Some("1h".into()),
             snapshot_timeout: Some("10m".into()),
             lease_reads: Some(true),
+            wal_mode: Some("shared".into()),
         });
         let shrunk = render(&kept, &a, &Entry::Bootstrap, &Passwords::admin_only("x")).expect("a file");
         // lease reads land in the replication block, and nowhere unless named (F100)
         assert!(shrunk.contains("lease_reads: true"), "{shrunk}");
         assert!(!first.contains("lease_reads"), "{first}");
+        // and the WAL's mode beside them, nowhere unless named (F138)
+        assert!(shrunk.contains("wal_mode: shared"), "{shrunk}");
+        assert!(!first.contains("wal_mode"), "{first}");
         // the chain setting lands beside the archives' path, and the unnamed one nowhere
         assert!(shrunk.contains("fragment_max_chain: 0"), "{shrunk}");
         assert!(!shrunk.contains("fragment_min_bytes"), "{shrunk}");
