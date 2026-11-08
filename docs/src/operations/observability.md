@@ -563,6 +563,49 @@ task's polls between messages are counted as `loop:yield`, so a task that holds 
 and not under the message that spawned it, except its first poll, which glommio's `spawn_local` runs
 before it returns.
 
+## Always-on figures and what they cost
+
+A node keeps many figures always on, in every build. Each was judged alone when it was added and found
+small. [O153](../appendix/optimizations.md#o153-always-on-measuring-logic-behind-a-feature-flag-measured)
+asked whether their sum is worth compiling out of a product build behind one feature, as `hotpath`,
+`stage-profile` and `loop-profile` are. This is its inventory (2026-11-08). The primitives are timed by
+`shoal-spike figures`: two million calls a round, five rounds, one pinned core, a znver1 release build.
+The costs are the median; every round fell within 1% of it.
+
+| Primitive | ns a call, europa | What reads it |
+| --- | --- | --- |
+| `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, a system call | 456 | a walk step's own cpu ([F130](../features/loop-steps-by-kind.md)) |
+| `getrusage(RUSAGE_THREAD)`, a system call | 345 | a walk step's faults and switches (item 353) |
+| `Instant::now`, the vDSO | 16.5 | every wall time below, a query meter's `Stamp::now` among them |
+| a relaxed `fetch_add` | 1.5 | every counter below |
+| an `Arc` cloned, its gauge bumped and dropped | 6.3 | an object lane's request in flight ([F108](../features/object-work-in-flight.md)) |
+| `count_op` by owned keys, before O153 | 21.3 | an object operation, by bucket and kind (F93) |
+| `count_op` by borrowed keys, since O153 | 6.2 | the same |
+| `sched_getcpu`, a lock and an insert, before O153 | 3.8 | an object store request's cpu, which only a test reads |
+| a relaxed load of a switch, since O153 | 0.2 | the same, while no test asks |
+
+What each path pays, from where each figure is kept in the source:
+
+| Path | Figures, and where | What they cost the path |
+| --- | --- | --- |
+| A walk step | its clock: a counter read and a cpu read at the start, and at the stop a cpu read only past 100 µs, sampled or teaching since [O152](../appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound), and a counter read only past 100 µs (`server/step_clock.rs`); a capture's four parts, seven wall reads (`CaptureClock`, `fs/index`); `count_step`'s adds | about 0.8 µs a short step, 1.3 µs one that reads its cpu, of steps sized to 50 µs |
+| A query | the meter: a wall stamp at its arrival and at its answer, a hash map's entry a bundle and a bucket bumped (`shard/meter.rs`); a strong read's barrier and apply waits, two wall reads each (`shard/reads.rs`) | about 0.1 µs, against a get's tens of microseconds |
+| A replicated write | an append's wall time sent and answered, the empty ones timed (F99's rounds, `replication/network.rs`, `shard/groups.rs`); an answered proposal's apply wait (item 291) | under 0.1 µs, against a WAL sync's milliseconds |
+| An object operation | the running guard, a wall time and `count_op` (`shard/objects/mod.rs`); each lane request's gauges (`objects/inflight.rs`); the codec's timing a call (`objects/codec.rs`); `served_on` (`objects/executor.rs`) | under 0.1 µs since O153, against an operation's milliseconds |
+
+Some things that look like measurements are not candidates, since the engine decides by them: the encode
+step's own cpu, from which its table's cost a row is learned (item 350); a slice's foreground, chosen,
+applying and recovery counts, which a background request and a read's choice of holder wait on and read;
+the scan pace's foreground slots and busy time; a page's progress count, which its waiter's deadline
+reads; and a query's deadline stamp.
+
+O153 fixed what could be fixed without losing evidence. `count_op` looked its bucket and kind up by owned
+keys, two strings an operation whether or not they were there; it now finds them by name and makes
+strings only for a bucket's or a kind's first operation. `served_on` took a system call, a lock and an
+insert every object store request, read only by two tests of S13's rule; it is now kept only while
+`faults::track_served_on` asks for it. The rest is A/B'd as a whole, a build with every figure stubbed
+against one with them, before any of it goes behind a feature.
+
 ## What is missing
 
 For running Shoal anywhere real, the gaps are:

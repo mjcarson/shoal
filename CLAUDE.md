@@ -561,6 +561,9 @@ cd ../glommio/glommio && cargo test --lib -- --test-threads 4 read_into a_hook_f
 cargo test -p shoal-core --lib -- --test-threads 6 objects::
 cargo test -p shoal --test device_store --test devices --test objects
 SHOAL_TEST_ROTATIONAL=1 cargo test -p shoal --test device_store --test objects
+# what each always-on figure costs a call, on one pinned core (O153): a step's clock reads, a wall read, a counter, the
+# object figures it fixed as they were and as they are; `served_on` is kept only while `faults::track_served_on` asks
+cargo run -p shoal-spike --release -- figures --core 8 --out <json>
 # no walk of a chunk's records nests a call for each (item 313): nine hundred records over one chunk, read at
 # its top and applied, where a call nested for each overflowed the executor's stack and ended the process
 cargo test -p shoal-core --lib a_long_chain_of_records_applies_in_order

@@ -898,6 +898,27 @@ pub fn encode_steps_declined() -> u64 {
     ENCODE_STEPS_DECLINED.load(Ordering::Acquire)
 }
 
+/// Whether every object store request records the cpu it ran on, for a test of S13's rule
+static SERVED_ON: AtomicBool = AtomicBool::new(false);
+
+/// Have every object store request record the cpu it ran on, which a test of S13's rule reads, or
+/// stop: a system call, a lock and an insert a request, which nothing but such a test reads
+/// ([O153](../../../docs/src/appendix/optimizations.md#o153-always-on-measuring-logic-behind-a-feature-flag-measured)).
+/// Process wide.
+///
+/// # Arguments
+///
+/// * `tracked` - Whether requests record their cpu
+pub fn track_served_on(tracked: bool) {
+    SERVED_ON.store(tracked, Ordering::Release);
+}
+
+/// Whether object store requests record the cpu they ran on: one load while nothing asks
+#[must_use]
+pub fn served_on_tracked() -> bool {
+    SERVED_ON.load(Ordering::Relaxed)
+}
+
 /// What a test says one row of every encode step costs, in nanoseconds, none at zero
 static ENCODE_ROW_NANOS: AtomicU64 = AtomicU64::new(0);
 

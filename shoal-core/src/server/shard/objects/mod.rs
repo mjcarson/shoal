@@ -309,18 +309,25 @@ impl MetaClient {
     /// * `refused` - Whether it was refused or failed rather than done
     /// * `took_us` - How long it took, in microseconds
     pub fn count_op(&self, bucket: &str, kind: &str, bytes_in: u64, bytes_out: u64, refused: bool, took_us: u64) {
+        // what one operation adds to its bucket's and kind's figures
+        let add = |figures: &mut crate::shared::protocol::stats::BucketOpFigures| {
+            figures.count += 1;
+            figures.refused += u64::from(refused);
+            figures.bytes_in += bytes_in;
+            figures.bytes_out += bytes_out;
+            figures.total_us += took_us;
+            figures.max_us = figures.max_us.max(took_us);
+        };
         let mut ops = self.bucket_ops.borrow_mut();
-        let figures = ops
-            .entry(bucket.to_string())
-            .or_default()
-            .entry(kind.to_string())
-            .or_default();
-        figures.count += 1;
-        figures.refused += u64::from(refused);
-        figures.bytes_in += bytes_in;
-        figures.bytes_out += bytes_out;
-        figures.total_us += took_us;
-        figures.max_us = figures.max_us.max(took_us);
+        // a bucket and a kind already counted are found by their names, borrowed, in two lookups: an
+        // entry by an owned key made two strings an operation whether or not they were there
+        // ([O153](../../../../../docs/src/appendix/optimizations.md#o153-always-on-measuring-logic-behind-a-feature-flag-measured))
+        if let Some(figures) = ops.get_mut(bucket).and_then(|kinds| kinds.get_mut(kind)) {
+            add(figures);
+            return;
+        }
+        // a bucket's or a kind's first operation names it
+        add(ops.entry(bucket.to_string()).or_default().entry(kind.to_string()).or_default());
     }
 
     /// Set what the reclamation's last pass found live in each bucket, replacing the pass before

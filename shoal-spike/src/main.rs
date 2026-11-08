@@ -96,6 +96,7 @@ use shoal::shared::protocol::peer::StatusReport;
 
 mod device;
 mod driver;
+mod figures;
 mod placement;
 mod store;
 mod stream;
@@ -1284,6 +1285,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("driver") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         driver::main(&args);
+        return;
+    }
+    // O153's figures, each always-on figure's primitive timed on one pinned core
+    if std::env::args().nth(1).as_deref() == Some("figures") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        figures::main(&args);
         return;
     }
     // so does X2's placement simulation, which is pure

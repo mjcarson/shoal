@@ -848,15 +848,19 @@ async fn serve(
                     // in flight on its slice, which a background request waits out; an apply is
                     // counted by the slice as it runs
                     let _foreground = (!applying).then(|| slice.state().foreground());
-                    // the cpu it ran on, which is its owner's by construction
-                    // SAFETY: sched_getcpu takes nothing and reads the calling thread's cpu
-                    if let Ok(cpu) = usize::try_from(unsafe { libc::sched_getcpu() }) {
-                        slice
-                            .state()
-                            .served_on
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(cpu);
+                    // the cpu it ran on, which is its owner's by construction, recorded only while a test
+                    // asks for it: a system call, a lock and an insert every request otherwise
+                    // ([O153](../../../../docs/src/appendix/optimizations.md#o153-always-on-measuring-logic-behind-a-feature-flag-measured))
+                    if crate::server::faults::served_on_tracked() {
+                        // SAFETY: sched_getcpu takes nothing and reads the calling thread's cpu
+                        if let Ok(cpu) = usize::try_from(unsafe { libc::sched_getcpu() }) {
+                            slice
+                                .state()
+                                .served_on
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(cpu);
+                        }
                     }
                     run(&slice, op).await
                 }
@@ -1540,7 +1544,7 @@ impl ObjectStore {
         self.inner.owners.clone()
     }
 
-    /// Every cpu an operation on each slice ran on
+    /// Every cpu an operation on each slice ran on while `faults::track_served_on` asked for it
     #[must_use]
     pub fn served_on(&self) -> BTreeMap<SliceId, BTreeSet<usize>> {
         self.inner

@@ -51,7 +51,8 @@ pub struct SliceState {
     pub staged_bytes: AtomicU64,
     /// The bytes its reads have answered, for a test that a range read reads only its range
     pub read_bytes: AtomicU64,
-    /// Every cpu an operation on it has run on: its owner's alone, by S13's rule
+    /// Every cpu an operation on it has run on while a test asked for it (`faults::track_served_on`):
+    /// its owner's alone, by S13's rule
     pub served_on: Mutex<std::collections::BTreeSet<usize>>,
     /// The foreground requests in flight on it: a background one waits for none (F88)
     pub foreground: AtomicU64,

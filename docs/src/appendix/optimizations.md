@@ -5152,13 +5152,22 @@ mostly on captures.
 
 | | |
 | --- | --- |
-| **Rank** | **after M23**, optional. Filed at the user's request while [item 353](resolved/capture-allocations.md)'s counts were planned (2026-11-01) |
+| **Rank** | ~~**after M23**, optional.~~ Filed at the user's request while [item 353](resolved/capture-allocations.md)'s counts were planned (2026-11-01). **Inventoried, its costs measured and its two cheap fixes built** (2026-11-08); the A/B of a build with every candidate figure stubbed against one with them follows on the lab, and a feature is built only if it shows a difference and the user decides for it |
 | **Impact** | Not measured. Every figure a node keeps always on adds a small cost to a hot path, each judged alone and found small: [F130](../features/loop-steps-by-kind.md)'s thread cpu clock, two system calls a step, 1.25 µs a step on a Zen1 host; item 353's `getrusage(RUSAGE_THREAD)`, one more a step, 0.40 µs; and the counters a query, a write or an object operation bumps on its way, among them [F99](../features/strong-read-rounds.md)'s rounds, [F104](../features/memory-in-a-capture.md)'s evictions, [F108](../features/object-work-in-flight.md)'s object work in flight and item 291's apply waits. Many costs of about a microsecond could add up to something a node's foreground or a scan's cost shows. The question is whether their sum is worth compiling out of a product build behind one feature, as `hotpath` and `stage-profile` are, kept in the lab's and the fixture's builds |
 | **Difficulty** | Moderate: first an inventory of every always-on measurement on a query's, a step's and an object operation's path, each with its cost an operation measured on europa and a Zen1 host; then, if the sum is worth it, one feature that compiles them to nothing; then an A/B |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | A product node's figures and captures lose what is compiled out, so a defect met in production carries no evidence and its first lab run has to be on another build; two builds to test, the fixture rows that read the figures run only under the feature; and the lab's evidence comes from a build that is not the one shipped. Cheaper first: read a figure only where it is judged ([O152](#o152-a-steps-own-cpu-read-only-past-its-bound)'s kind), or sample it |
 | **Benchmark** | The cell's p99 and inserts a second, and W12's cost a partition beside a scan, on a node built with the figures in and out, ABBA on M23's side cluster; and the inventory's own costs an operation, each read pinned to a core |
+
+**The inventory** (2026-11-08) is on [the observability page](../operations/observability.md#always-on-figures-and-what-they-cost),
+each primitive timed by `shoal-spike figures` (`shoal-spike/results/o153/`). On europa a step's clock reads
+cost 456 and 345 ns, a wall read 16.5, a relaxed add 1.5. What a path pays is about 0.8 µs a short walk
+step and 1.3 µs one whose cpu is read, and about 0.1 µs a query, a replicated write or an object
+operation. Two figures were fixed with no evidence lost: `count_op` made two strings an object operation
+by its owned keys, 21.3 ns, and finds them by name since, 6.2; `served_on` took a system call, a lock and
+an insert every object store request for two tests, 3.8 ns, and is kept since only while
+`faults::track_served_on` asks for it, 0.2.
 
 ### O154. A capture's view allocates nothing on the loop
 

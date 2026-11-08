@@ -398,6 +398,8 @@ fn whole(object: u128, made: Label, chunk_bytes: u64) -> StageWhole {
 /// Every read, stage and apply of a slice runs on the executor recorded as its owner (S13)
 #[test]
 fn a_slice_is_served_by_one_executor() {
+    // every request records the cpu it ran on, which nothing but this rule reads (O153)
+    faults::track_served_on(true);
     let _facts = utils::device_facts(&[]);
     let dir = utils::test_dir();
     let first = utils::test_dir();
@@ -1059,6 +1061,8 @@ fn rotational_applies_are_batched_and_bounded() {
 /// start whose object cpus cannot keep them apart, by name (X7, F91)
 #[test]
 fn rotational_slice_never_shares_an_ssd_executor() {
+    // every request records the cpu it ran on, which nothing but this rule reads (O153)
+    faults::track_served_on(true);
     if utils::rotational_run() {
         println!("a rotational run: every device is a disk, so no solid state slice is beside one");
         return;
