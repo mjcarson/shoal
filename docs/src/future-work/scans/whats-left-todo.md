@@ -406,6 +406,8 @@ flowchart LR
         O166["O166 A snapshot cut folds a<br>partition in pieces (optional)"]:::optional
         O167["O167 A merge rewrites every<br>piece (optional)"]:::optional
         I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
+        O168["O168 A fold over fragments holds<br>every record (optional)"]:::optional
+        O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
     end
 ```
 
@@ -572,10 +574,20 @@ optional, any time, and none is before M24.
 (2026-11-07): since F133 a dead archived partition's bytes counted toward no bound of its page, so a page over
 dead partitions read past every one of them to its range's end, ended only by its budget. It is fixed in F134's
 change, and its box is green.
+[O168](../../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
+was found by F134's lab run (2026-11-08): a partition a merge left with a fragment over its base is folded into
+pieces of the page's own, holding every record until the last piece, so it still costs its page twice its bytes,
+and one of 17 MiB was refused on a four-shard node. It is optional, and M24's split bounds what a page of a
+sorted partition holds.
+[O169](../../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight)
+was found by the same run: a paced walk that hands every row out is 2% slower on F134. Its reads spend longer in
+flight, and the device-time pace charges that time. Fresh heap pages faulted in for each read are the first
+suspect. It is optional, and is to be attributed first.
 [Item 375](../../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page)
 was found by F133's timing: a page of a 64 MiB partition in bounded records still delays a get on its shard past
 a millisecond about once a page, at most 2.7 ms, unchanged by a smaller bound. It is to be attributed first; M24's
-split and O162 each cut the fresh memory a page holds, the first suspect. It waits on no gate.
+split ~~and O162 each cut~~ cuts the fresh memory a page holds, the first suspect. O162, built as F134, halved that
+memory, and the tail stayed as it was (2026-11-08). It waits on no gate.
 [Item 364](../../appendix/resolved/dropped-client-connects-quietly.md)
 was found in O156's runs on titan (2026-11-05): a client dropped while its pool was opening a connection
 logged an ERROR at the hand-off to its stopped proxy, in every bench run. It is fixed (2026-11-06): the
@@ -778,6 +790,8 @@ flowchart TB
         O166["O166 A snapshot cut folds a<br>partition in pieces (optional)"]:::optional
         O167["O167 A merge rewrites every<br>piece (optional)"]:::optional
         I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
+        O168["O168 A fold over fragments holds<br>every record (optional)"]:::optional
+        O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR

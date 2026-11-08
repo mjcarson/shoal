@@ -5435,6 +5435,25 @@ a wave draws its partitions' copies with their reads, so a page that copies noth
 that keeps nothing drew 8.1 MiB at a 4 MiB work bound, and at 16 MiB its pages outgrew the budget and waited for
 room, a page's p99 80 ms before that fix and 299 ms on it. With no copy a wave draws its reads alone.
 
+**Measured** (2026-11-08, [F134's page](../features/walked-records-uncopied.md#performance)) by X19's E2 and E4
+in process on europa, on the tree before F134 and on F134, four rounds in alternating order, each figure a median
+of four with its range:
+
+- **The draw.** An archived 15 MiB partition of kibibyte rows drew **15.1 MiB** where it drew 30.1, and 64 MiB drew
+  64.3 where it drew 128. Under the default budget, one of 17 MiB was served in 169 ms where it was refused. E4's
+  filter that keeps nothing drew 4.10 MiB at a 4 MiB work bound where it drew 8.09. At 16 MiB its pages no longer
+  waited for room, which took their unpaced p99 from 300 ms to 78 and their walk from 2.81 s to 2.50.
+- **The loop.** The longest step a page took on its shard fell from 0.13 to 0.04 ms for E2's 15 MiB partition,
+  and from 0.72–0.88 ms to 0.02 in E4. Beside 8 MiB pages, a get's p99 on the scanned shard rose 4% where it rose
+  17%. Both are disjoint.
+- **What is unchanged.** A page's time, which its device's pace sets, is the same. So is an overlaid or resident
+  partition, whose fold makes the bytes it hands out.
+- **What it cost.** A paced walk that hands every row out is 2% slower, disjoint: its reads spend longer in
+  flight. That is filed as
+  [O169](#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight). A partition with fragments
+  still costs twice its bytes, filed as
+  [O168](#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made).
+
 ### O163. A partition the scan budget cannot hold is read, or encoded, before it is refused
 
 | | |
@@ -5494,3 +5513,27 @@ room, a page's p99 80 ms before that fix and 299 ms on it. With no copy a wave d
 | **Blocks** | nothing |
 | **Tradeoff** | A chain of pieces some of which were rewritten and some kept spreads a partition over more archives, which a pass then moves record by record |
 | **Benchmark** | F61's keyword load on the lab, the keyword table's archive writes, before and after, with partitions past the bound |
+
+### O168. A fold over fragments holds every record of its partition until its last piece is made
+
+| | |
+| --- | --- |
+| **Rank** | **any time**, optional, and **moot for a sorted partition once M24 splits it across pages**, a page holding no more than its work bound. Found by [F134](../features/walked-records-uncopied.md)'s lab run (2026-11-08) |
+| **Impact** | Measured, by X19's E2 on F134 in process on europa. In the run's quick round, a merge left an archived sorted partition of 17 MiB of kibibyte rows with a fragment over its base. It was refused `ResponseTooLarge` at once, needing 35,791,616 bytes of a four-shard node's 32 MiB scan budget. In each of the four rounds, one of the same size with no fragment was served drawing 17.1 MiB, and one of 32-byte rows drawing 17.9. An overlay is folded over its archive the same way, and X19's overlaid 15 MiB partition drew 30.1 MiB before F134 and after it. A chain with fragments is folded into pieces of the page's own (`walk_pieces`), which validates and holds every record of it, base, pieces and fragments, until the fold's last piece is made, so its page draws its read and the pieces together, about twice its bytes. Whether a partition has a fragment depends on where its writes' segments sealed |
+| **Difficulty** | M. The fold reads its base and pieces in sort order (`DiskRows`), so a base record could be let go, and its room given to the pieces, once the fold has read past its last row; only the fragments, which lie over every record, must be held to the end. The wave would then draw the read and one record's room ahead rather than the whole copy, and a page's draws would be given back a record at a time |
+| **Depends on** | nothing |
+| **Blocks** | nothing |
+| **Tradeoff** | A fold that lets its records go as it passes them holds them in a type of its own rather than a slice of validated archives, and the draws given back mid-fold need the same care item 374 took with the ones drawn ahead |
+| **Benchmark** | X19's E2 with its partitions written so every one has a fragment over its base: the most a page draws against its bytes, before and after |
+
+### O169. A paced walk's reads into fresh heap buffers take longer in flight
+
+| | |
+| --- | --- |
+| **Rank** | **any time**, optional, **to attribute first**. Found by [F134](../features/walked-records-uncopied.md)'s lab run (2026-11-08) |
+| **Impact** | Measured, not attributed. X19's E4 ran in process on europa: a scan of a million archived kibibyte partitions, paced at its device's share, handing out every row. On F134 its pages waited **28.4 to 28.7 ms** for their pace at the median, against 27.7 to 27.9 before F134. Its page p50 was 31.1 to 31.4 ms against 30.5 to 30.8, and its whole walk 16.54 to 16.85 s against 16.28 to 16.45. Every range is disjoint, and both sides made as many reads (8,190 to 8,257 a walk) of the same device bytes. A walk of the same partitions that hands nothing out (`drop_work_1m`) paced alike on both sides, 27.6 ms. E2's control, 15 MiB in kibibyte partitions beside the cell, read 1,152 to 1,163 pages in its arm against 1,173 to 1,185. Unpaced, the same walk was no slower. The device-time pace learns a byte's cost from the time its scans' reads are in flight ([F128](../features/device-time-pace.md)), so the reads of a walk that hands its records out took longer. **The first suspect:** since F134 a walk reads into a heap buffer allocated for the read (`OwnedDmaBuffer`). A buffer handed out is freed on whichever thread drops its page, so the shard's allocator may take fresh pages for its next reads, which the kernel faults in as it pins them for the device. A walk that drops its rows frees its buffers on the shard, which takes them again. Before F134 a walk read into glommio's buffers, and the loop copied every record it handed out. The loop's longest step, which X19 found in a run's record verify, was 0.72 to 0.88 ms then and is 0.02 now |
+| **Difficulty** | S to M. Attribute first. A long step's own faults are counted since item 353, but a read's are not: the shard thread's minor faults around a wave's reads would tell. So would the run again with the in-process driver's allocator at a longer purge delay, as a deployed node's unit sets it (100 ms, item 353's fix). If the faults are the cause, a shard could keep a pool of read buffers that a dropped page's answer hands back, bounded by the scan budget that already counts them |
+| **Depends on** | nothing |
+| **Blocks** | nothing |
+| **Tradeoff** | A pool holds memory between scans unless it is let go when idle, and a buffer freed on another thread needs a way back to its shard. 2% of a paced walk is a small cost beside a draw halved and a loop's longest step cut forty-fold |
+| **Benchmark** | X19's E4 paced `product` arm and E2's control: a page's pace wait, pages in an arm, and the shard thread's minor faults, before and after |

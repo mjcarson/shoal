@@ -145,11 +145,22 @@ their entries.
 - **A record handed out holds its run's whole buffer**: the other partitions' records of the run, the
   bytes between them, and the blocks at either end, until the page's answer is dropped. A run its
   records fill half of or more is held whole.
+- **A partition with fragments over it still costs a page about twice its bytes.** Its fold makes pieces of
+  the page's own and holds every record it read until the last of them, so its wave draws the read and the
+  pieces together. In the lab run's quick round, a merge left an archived 17 MiB partition of kibibyte rows
+  with a fragment, and the partition was refused on a four-shard node: it needed 35.8 MB of the node's
+  32 MiB. In each of the four rounds, one of the same size with no fragment was served drawing 17.1 MiB
+  ([O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)).
+  An overlay is folded over its archive the same way, and X19's overlaid partition drew twice its bytes on
+  both sides.
 - **A resident partition still costs a page about twice its bytes**: a partition shared as its archive
   is copied, and a loaded one's encode steps' parts sit beside the pieces its fold makes. X19's resident
   row is unchanged by this, and a resident partition past half the budget is still refused by name.
-- **Walk reads use no registered buffers** and share no overlapping read, unlike a get's. Each read pins
-  its pages for the I/O instead. The lab's figures below are the measure.
+- **Walk reads use no registered buffers** and share no overlapping read, unlike a get's. Each read fills a
+  buffer the heap gave it, and a buffer handed out is freed wherever its page is dropped. On the lab, a paced
+  walk that handed every row out was 2% slower, disjoint, because its reads spent longer in flight. Fresh
+  pages faulted in for each read are the first suspect, not yet attributed
+  ([O169](../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight)).
 - **A read that followed a moved partition onto fragments its view did not name draws its fold's pieces
   at the merge**, and may wait for that room while it holds its read: a pass moving a partition under a
   page and writing fragments over it between.
@@ -192,8 +203,115 @@ their entries.
 - Two pages of 1.42 MiB partitions read at once under a budget of 4 MiB, where the second was shed until
   the first let go (`two_pages_of_partitions_the_budget_holds_once_each_read_at_once`).
 
-**On the lab**: [X19](../future-work/scans/the-edges.md)'s E2 and E4, in process on europa, before and
-after, follow.
+**On the lab** (2026-11-08), [X19](../future-work/scans/the-edges.md)'s E2 and E4 ran in process on europa
+(Ryzen 9 7945HX, the governor at `performance` for each run, four shards in the driver's process, the Optane).
+The sides were the tree before F134 (`915a10ad`) and F134 (`237873d1`). Each carried X19's spike commits by
+hand, on a branch never merged. Each run was one round of both legs, in the order before, after, after,
+before, before, after, after, before. A figure is the median of the four rounds, with its range in brackets,
+and a result is a pair of disjoint ranges. Every host matched its snapshot afterwards. The records are under
+`target/lab/o162/` and are not committed.
+
+*Drawn* is the most a page held of the scan budget. *Longest step* is the most thread cpu that one of the
+spike's timed steps took on the shard's loop; those steps are a record's verify and a fold.
+
+E2, one archived sorted partition scanned alone:
+
+| Partition | Budget | Drawn, MiB: before | After | Page, ms: before | After | Longest step, ms: before | After |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 15 MiB of kibibyte rows | 256 MiB | 30.1 | **15.1** | 149 [149, 149] | 149 [148, 150] | 0.13 [0.12, 0.13] | **0.04** [0.03, 0.04] |
+| 64 MiB of kibibyte rows | 256 MiB | 128 | **64.3** | 641 [640, 642] | 641 [641, 641] | 0.30 [0.30, 0.35] | **0.06** [0.06, 0.07] |
+| 15 MiB of 32-byte rows | 256 MiB | 31.6 | **15.8** | 156 [156, 157] | 156 [156, 156] | 0.25 [0.13, 0.32] | **0.10** [0.10, 0.11] |
+| 17 MiB of kibibyte rows | the default, 32 MiB | refused | **17.1** | refused | 169 [169, 170] | - | 0.04 [0.03, 0.04] |
+| 17 MiB of 32-byte rows | the default | refused | **17.9** | refused | 178 [177, 178] | - | 0.11 [0.10, 0.12] |
+| 32 or 64 MiB of kibibyte rows | the default | refused at once | refused at once | - | - | - | - |
+
+- **A page holds an archived partition once.** Its draw is its bytes plus a few blocks, where before it was
+  twice them. A partition past half the budget is served: 17 MiB under a four-shard node's 32 MiB, refused
+  before, now takes 169 ms. One past the whole budget is still refused at once, in 50 µs.
+- **The page takes as long as it did.** It reads at its device's ceiling of 100 MiB a second, and the copy
+  never set that pace.
+- **A page's longest step fell** to between a fifth and two fifths of what it was. Both sides time the same
+  steps, a record's verify and a fold, except that the fold no longer copies. The run did not record which
+  step was the longest.
+- **An overlaid or resident partition is unchanged.** 15 MiB of kibibyte rows overlaid drew 30.1 MiB on both
+  sides, and resident 60.3, because their folds and encodes make the bytes they hand out (Limitations).
+
+E2's second table puts the same pages beside the foreground. It reads the cell's gets on the scanned shard
+alone, then beside back-to-back pages, as a ratio of their p99s:
+
+| Partition | Budget | Get p99 ratio: before | After | Longest step, ms: before | After | Pages in the arm: before | After |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 8 MiB, archived | 256 MiB | 1.17 [1.12, 1.25] | **1.04** [1.03, 1.06] | 0.47 [0.43, 0.50] | **0.09** [0.08, 0.09] | 251 | 251 |
+| 15 MiB, archived | 256 MiB | 1.28 [1.26, 1.37] | **1.13** [1.12, 1.20] | 0.30 [0.19, 0.38] | **0.09** [0.08, 0.10] | 134 [133, 134] | 134 [133, 134] |
+| 8 MiB, archived | the default | 1.16 [1.13, 1.24] | **1.04** [1.02, 1.06] | 0.46 [0.41, 0.48] | **0.09** [0.09, 0.10] | 251 | 251 |
+| 15 MiB, archived | the default | 1.23 [1.15, 1.36] | 1.17 [1.10, 1.32] | 0.37 [0.14, 0.46] | **0.09** [0.06, 0.09] | 134 [133, 134] | 134 [133, 134] |
+| The control: 15 MiB in kibibyte partitions | 256 MiB | 3.40 [3.20, 3.59] | 3.15 [3.08, 3.34] | 0.26 [0.19, 0.37] | **0.03** [0.03, 0.04] | 1,179 [1,173, 1,185] | 1,157 [1,152, 1,163] |
+
+- **A get beside an archived partition's pages waits less.** Beside 8 MiB pages its p99 rose 4% where it rose
+  17%, disjoint under either budget. Beside 15 MiB it rose 13% where it rose 28% under 256 MiB, also disjoint;
+  under the default budget the ranges overlap. Inserts beside the pages were unchanged, at 1.6 to 1.7 times
+  their p99 alone on both sides.
+- **The control read 2% fewer pages in its arm, disjoint.** This is
+  [O169](../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight),
+  below.
+
+E4, a filter that keeps nothing over the dense table, a million archived kibibyte partitions. Its pages end at a
+bound on work (`drop_work_1m`, `_4m`, `_16m`), or hand out every row (`product`).
+
+What a page held:
+
+| Arm | Most drawn, MiB: before | After | Longest step, ms, paced: before | After | Unpaced: before | After |
+| --- | --- | --- | --- | --- | --- | --- |
+| Work bound 1 MiB | 2.02 | **1.03** | 0.72 [0.71, 0.73] | **0.02** [0.02, 0.11] | 0.51 [0.45, 0.64] | **0.04** [0.03, 0.06] |
+| Work bound 4 MiB | 8.09 | **4.10** | 0.83 [0.74, 0.85] | **0.02** [0.02, 0.11] | 0.61 [0.53, 0.71] | **0.03** [0.02, 0.03] |
+| Work bound 16 MiB | 18.7 | **16.4** | 0.82 [0.78, 0.88] | **0.02** [0.02, 0.12] | 0.68 [0.63, 0.73] | **0.03** [0.03, 0.03] |
+| Every row handed out | 2.02 | **1.04** | 0.75 [0.72, 0.84] | **0.02** [0.02, 0.11] | 0.53 [0.51, 0.57] | **0.03** [0.03, 0.03] |
+
+What it took:
+
+| Arm | Pace | Page p50, ms: before | After | Page p99, ms: before | After | Whole walk, s: before | After |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Work bound 1 MiB | paced | 30.3 [30.3, 30.5] | 30.2 [30.1, 30.3] | 34.5 [33.6, 35.7] | 34.2 [33.8, 34.9] | 16.30 [16.22, 16.42] | 16.25 [16.19, 16.34] |
+| Work bound 4 MiB | paced | 113 [113, 113] | 113 [113, 114] | 121 [120, 121] | 122 [121, 124] | 15.09 [15.08, 15.10] | 15.11 [15.09, 15.18] |
+| Work bound 16 MiB | paced | 454 [453, 455] | 453 [453, 453] | 498 [497, 557] | **473** [469, 480] | 15.24 [15.12, 15.34] | 15.19 [15.08, 15.29] |
+| Every row handed out | paced | 30.5 [30.5, 30.8] | *31.2* [31.1, 31.4] | 34.4 [34.2, 34.6] | 35.4 [34.4, 35.5] | 16.39 [16.28, 16.45] | *16.69* [16.54, 16.85] |
+| Work bound 1 MiB | unpaced | 4.83 [4.82, 4.88] | 4.83 [4.81, 4.85] | 5.41 [5.38, 5.49] | **5.29** [5.25, 5.34] | 2.60 [2.60, 2.63] | **2.58** [2.57, 2.59] |
+| Work bound 4 MiB | unpaced | 19.3 [19.2, 19.4] | 19.0 [18.9, 19.3] | 20.0 [20.0, 20.1] | 19.9 [19.6, 20.1] | 2.57 [2.56, 2.58] | 2.54 [2.52, 2.57] |
+| Work bound 16 MiB | unpaced | 76.5 [76.2, 76.7] | **74.6** [73.9, 75.3] | 300 [299, 343] | **78.2** [77.2, 81.1] | 2.81 [2.80, 2.85] | **2.50** [2.49, 2.53] |
+| Every row handed out | unpaced | 5.01 [4.94, 5.21] | 4.89 [4.87, 5.07] | 5.76 [5.64, 5.93] | **5.49** [5.37, 5.59] | 2.71 [2.68, 2.79] | 2.63 [2.61, 2.72] |
+
+- **A page draws its reads alone**, half what it drew at the small work bounds: 4.10 MiB at a 4 MiB bound,
+  where it drew 8.09.
+- **No draw waits for room.** At a 16 MiB bound a page drew 16.4 MiB. Before F134, a draw in every run waited
+  the budget's 250 ms and was shed (`budget_shed`), so the unpaced pages' p99 was 300 ms against 78 ms now. That
+  arm's unpaced walk is 11% shorter.
+- **The loop's longest step fell from 0.5–0.9 ms to 0.02–0.12 ms** in every arm. X19 found its longest step in
+  a run's record verify, made in glommio's buffer. The same check made in the heap's buffer now takes at most
+  0.12 ms. Why it took longer in glommio's buffer is not attributed.
+- **A paced page that hands every row out is 2% slower, disjoint**
+  ([O169](../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight)).
+  Its pages waited longer for their pace, 28.4 to 28.7 ms at the median against 27.7 to 27.9, though both sides
+  made as many reads, 8,190 to 8,257 a walk, of the same device bytes. So their reads spent longer in flight, and
+  the pace learns a byte's cost from that time. A page that drops its rows paced alike on both sides, and the
+  same arm unpaced was no slower.
+- **The resident table is unchanged** on both sides (the warm rows of X19's table).
+
+**F133's timing again** ran `the_longest_hold_a_scan_page_makes_on_its_shard` on europa, one shard in
+release, the governor at powersave, with `F133_SIZES=15,64`. It ran twice a side, in the order before,
+after, after, before. The first run shared the host with a book build for about a minute, and its
+bounded-record rows match the fourth's. A get waits for whatever its shard's thread is holding, so a
+hold shows as a slow get:
+
+| Partition, kibibyte rows | Records | Gets past 1 ms in 8 s: before | After | Longest get, ms: before | After |
+| --- | --- | --- | --- | --- | --- |
+| 15 MiB, records of at most 1 MiB | 20 | 3, 3 | 3, 4 | 1.5, 1.5 | 1.5, 1.6 |
+| 15 MiB, records of at most 256 KiB | 79 | 3, 2 | 2, 3 | 2.8, 1.2 | 1.1, 3.2 |
+| 64 MiB, records of at most 1 MiB | 85 | 9, 12 | 7, 11 | 1.9, 2.0 | 2.0, 2.0 |
+| 64 MiB, records of at most 256 KiB | 128 | 15, 15 | 15, 10 | 3.4, 1.2 | 2.1, 2.0 |
+
+No get waited 5 ms beside bounded records on either side.
+[Item 375](../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page)'s
+tail is unchanged, though a page's fresh memory was halved, so the copies were not its cause.
 
 ## Tests
 

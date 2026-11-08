@@ -778,10 +778,19 @@ shard thread's page faults and its kernel time around a page (`RUSAGE_THREAD`, a
 and the cell's slow gets beside them.
 
 **Fix direction:** first attribute it. M24 splits a partition across pages, each holding at most its work
-bound of 4 MiB, which would cut a page's fresh memory sixteenfold, and
+bound of 4 MiB, which would cut a page's fresh memory sixteenfold~~, and
 [O162](optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it) ends
-the copy, which halves it; if it is the memory, both end it. O162 is built
-([F134](../features/walked-records-uncopied.md), 2026-11-07), and F133's timing run again on it is on F134's page.
+the copy, which halves it; if it is the memory, both end it~~. ~~O162 is built
+([F134](../features/walked-records-uncopied.md), 2026-11-07), and F133's timing run again on it is on F134's page.~~
+O162, built as [F134](../features/walked-records-uncopied.md#performance), ended the copy and halved a page's
+fresh memory, and the tail stayed as it was. So the copies were not the cause, and the memory as a whole is a
+weaker suspect than it was.
+
+**Again on F134** (2026-11-08): the same timing ran twice on the tree before F134 and twice on F134, alternating.
+For 64 MiB in records of at most 1 MiB, the tree before made 9 and 12 gets past 1 ms, the longest 1.9 and 2.0 ms;
+F134 made 7 and 11, the longest 2.0 and 2.0 ms. For records of at most 256 KiB, the tree before made 15 and 15,
+and F134 made 15 and 10. No get passed 5 ms beside bounded records on either side. A page's reads still fill
+fresh buffers, about 64 MiB a page, so they remain suspects, and so do the reads themselves.
 
 ### 221. A strong exists takes no read barrier, and is never refused as stale or steered off an installing copy
 

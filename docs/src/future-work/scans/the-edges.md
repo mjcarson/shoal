@@ -271,7 +271,9 @@ page's p99 rose from 80 [77, 82] to 299 [298, 299] ms, and the walk from 2.49 to
 nothing, so it draws no copies.
 [O162](../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
 required before M24, hands a record out from its read with no copy, and so draws its read alone again. It is
-built as [F134](../../features/walked-records-uncopied.md) (2026-11-07), whose page has E2 and E4 run again on it.
+built as [F134](../../features/walked-records-uncopied.md) (2026-11-07), whose page has E2 and E4 run again on it
+(2026-11-08). A page that keeps nothing drew 1.03, 4.10 and 16.4 MiB, and no page waited for room, so the unpaced
+16 MiB pages' p99 was 78 ms. An archived 15 MiB partition drew 15.1 MiB.
 
 ### E3, a listing of inline objects
 
