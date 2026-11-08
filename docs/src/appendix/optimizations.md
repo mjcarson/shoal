@@ -5086,7 +5086,7 @@ deeply. At sixteen a scan's busy time a MiB is more than twice that, so at 75 ms
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Found by reading the merge path while [item 351](resolved/the-cells-fall-is-the-drives.md) was planned (2026-11-01). **Built** (2026-11-08), to be measured on the lab: a merge reads an unsorted partition's archived record only when the first intent it folds for it is an update or a conditional write |
+| **Rank** | ~~**after M23**, optional.~~ Found by reading the merge path while [item 351](resolved/the-cells-fall-is-the-drives.md) was planned (2026-11-01). ~~**Built** (2026-11-08), to be measured on the lab~~ **Applied** (2026-11-08, measured on the lab below): a merge reads an unsorted partition's archived record only when the first intent it folds for it is an update or a conditional write. The cell overwriting archived rows read 0.97 device reads an insert on the Zen1 hosts before and 0.028 to 0.036 after, disjoint |
 | **Impact** | Argued, with a figure beside it. Before it folds a segment's intents, a merge reads the archived record of every partition the map names among them, 32 at a time ([O74](#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench)) (`load_partitions_for_intents`, `tables/storage/fs/compactor.rs`). A persistent unsorted table's plain insert replaces its partition whole: `apply_intents` (`tables/persistent/unsorted.rs`) sets the partition anew on `UnsortedIntents::Insert`. So for a partition whose first intent in the job is a plain insert, the record read is thrown away. M23's controls overwrite rows archived before a restart, and on the Zen1 hosts they read 1.5 to 1.9 device reads an insert. The arms beside them, which insert new rows, read 0.22 to 0.29. How much of that difference is the merge's read is not measured. On a 970 EVO those reads share the device with the WAL's flushes |
 | **Difficulty** | S |
 | **Depends on** | nothing |
@@ -5109,6 +5109,30 @@ never quarantined its copy*; it now reaches it with an update over a resident co
 fault keeps (`CORRUPT <table> <key> kept`), and
 `a_plain_insert_over_a_corrupt_record_merges_without_reading_it` holds the new half
 ([Resolved #166](resolved/segment-compaction-corrupt-loop.md)).
+
+**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`34dd54e1`) against after
+(`b0fe6516`), four rounds a side in the order A B B A A B B A, each on a cluster bootstrapped fresh, the
+Zen1 hosts at the `performance` governor (`REWRITE_ONLY=1` in `m23-lab.sh`, `ab-report.py rewrite`,
+`shoal-spike-scan/results/o150/`). A round preloads the first 100,000 rows of the rounds' cell, restarts
+so every row starts from its archives, then runs rw50 on the cell, whose feed inserts the same 100,000
+keys again, so every insert overwrites a row archived; warmed 100 s past the 970 EVO's change of flush
+and measured 120 s. Medians and ranges:
+
+| Figure | Before | After | After / before | Disjoint |
+| --- | --- | --- | --- | --- |
+| titan's device reads an insert | 0.966 [0.964, 0.974] | 0.0278 [0.0274, 0.0282] | 0.029 | yes |
+| hyperion's device reads an insert | 0.975 [0.972, 0.982] | 0.0358 [0.0355, 0.0361] | 0.037 | yes |
+| titan's node cpu ms an insert | 0.534 [0.529, 0.565] | 0.510 [0.506, 0.527] | 0.956 | yes |
+| hyperion's node cpu ms an insert | 0.542 [0.524, 0.563] | 0.523 [0.519, 0.646] | 0.965 | no |
+| inserts a second | 1,695 [1,681, 1,710] | 1,706 [1,698, 1,712] | 1.006 | no |
+| insert p99 ms | 33.6 [33.4, 34.5] | 33.6 [33.2, 34.1] | 0.999 | no |
+| read p99 ms | 0.823 [0.749, 0.829] | 0.775 [0.747, 0.898] | 0.942 | no |
+
+So nearly every device read an overwrite cost was its merge's read of the record it replaced, and the
+merge now skips it: a Zen1 drive reads about one record a thousand inserts where it read one an insert.
+The cell's rate and tails did not move, since its writes are bound by the WAL's flushes on these drives
+([O151](#o151-a-zen1-nodes-wal-syncs-are-bound-by-its-970-evos-flushes-once-the-drive-is-loaded)), not by
+its reads; what the reads saved is the drive's time beside them and a little cpu.
 
 ### O151. A Zen1 node's WAL syncs are bound by its 970 EVO's flushes once the drive is loaded
 

@@ -217,7 +217,8 @@ resident memory was 0.65 of a node's ([the record](../../future-work/scans/m23-e
   - [item 352](core-probes-off-the-loop.md),
     a shard probing every group's core after every batch it applies;
   - [O150](../optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole),
-    a merge reading the archived row an insert replaces whole;
+    a merge reading the archived row an insert replaces whole, applied on 2026-11-08: 0.97 device reads
+    an overwrite before and 0.03 after on the Zen1 hosts;
   - O151.
 
 ## Tests
