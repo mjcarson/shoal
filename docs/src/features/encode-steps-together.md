@@ -132,9 +132,15 @@ it. Every partition's key and row are counted once, and the page hands out what 
 does. In a debug build the copy's 25 µs deadline holds a step to about six whole captures; a release
 build takes several times that.
 
-On the lab the benchmark is O145's own: X17's `Keyword` scan beside the cell, its encode steps a
-partition and its cpu a partition, and the drivers' rebuild and move beside the cell, on M23's side
-cluster, side against side.
+**On the lab** (2026-11-08, O145's A/B, four rounds a side, `shoal-spike-scan/results/o145/`), a full scan of
+`Keyword` beside the cell on M23's side cluster took 0.72 encode steps a resident partition, 0.66 to 0.87,
+where F136's build took 1.33, 1.20 to 1.39, the ranges disjoint: a step took 1.6 to 1.8 partitions and 21 to
+27 rows. A `Keyword` partition is 11 to 18 rows on average, so a step reaches its rows allowance after one
+or two, long before 64 keys or 64 KiB. Its encode wall a resident partition fell from 24.0 µs to 16.3, the
+ranges overlapping, and the scan's rate, the node's cpu a partition and the cell's inserts and read tail
+did not move past their noise. The drivers' rounds beside a device failed, a deep scrub and a drain
+(`shoal-spike-scan/results/o145-drivers/`) were no worse. The tables are on
+[O145](../appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each).
 
 ## Tests
 

@@ -327,7 +327,7 @@ flowchart LR
     O147["O147 A shard's io_uring<br>workers off its cpu"]
     Host["Polled NVMe queues,<br>the WAL apart"]
     O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
-    O145["O145 Partitions together<br>in a step (optional)"]:::optional
+    O145["✅ O145 Partitions together<br>in a step (optional)"]:::done
     O150["✅ O150 No merge read of a row<br>an insert replaces (optional)"]:::done
     O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
     O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
@@ -456,7 +456,10 @@ and start. W12's rate is read again at the segments O149 sets, since a cheaper m
 share more bytes than more device time would. O144 and O145 are optimizations of the rebuilt walk that
 the exit did not take up: optional, after it. O144 is moot since
 [F134](../../features/walked-records-uncopied.md) (2026-11-07): a page holds its bytes once because what it
-hands out is its reads' own buffers, so no copy is left to let them go for, and its box is green. O150 and O151 were found by item 351's run (2026-11-01),
+hands out is its reads' own buffers, so no copy is left to let them go for, and its box is green. O145 is
+applied (2026-11-08) and its box is green: a planned page's small partitions are encoded several to a step
+([F137](../../features/encode-steps-together.md)), and a scan of `Keyword` beside the cell took 0.72
+encode steps a resident partition against 1.33, its rate, its cpu and the drivers' figures unmoved. O150 and O151 were found by item 351's run (2026-11-01),
 in the cell's own write path: a merge reads the archived row an insert replaces whole, and a node's
 WAL syncs are bound by its 970 EVO's flushes once the drive is loaded. Both are optional, after M23,
 which reads the cell as it is. O150 is applied (2026-11-08) and its box is green: a merge reads a
@@ -731,7 +734,7 @@ flowchart TB
     subgraph after23opt["After M23, optional"]
         direction LR
         O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
-        O145["O145 Partitions together<br>in a step (optional)"]:::optional
+        O145["✅ O145 Partitions together<br>in a step (optional)"]:::done
         O150["✅ O150 No merge read of a row<br>an insert replaces (optional)"]:::done
         O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
         O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional

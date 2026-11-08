@@ -5011,7 +5011,7 @@ judged by M23's exit, beside the device-time share that came with it.
 
 | | |
 | --- | --- |
-| **Rank** | ~~**to measure at M23's exit**, beside the drivers' own figures and a resident table's scan cost~~ ~~**optional, after M23**~~: the exit's drivers' figures were no worse (2026-10-31), so it is not M23's; to price beside a resident table's scan cost. **Built** (2026-11-08) as [F137](../features/encode-steps-together.md), to be measured on the lab |
+| **Rank** | ~~**to measure at M23's exit**, beside the drivers' own figures and a resident table's scan cost~~ ~~**optional, after M23**~~: the exit's drivers' figures were no worse (2026-10-31), so it is not M23's; to price beside a resident table's scan cost. ~~**Built** (2026-11-08) as [F137](../features/encode-steps-together.md), to be measured on the lab~~ **Applied** (2026-11-08) as [F137](../features/encode-steps-together.md), measured on the lab below: a `Keyword` scan beside the cell took 0.72 encode steps a resident partition against 1.33, disjoint, and nothing the cell, the scan or the drivers read moved past its noise |
 | **Impact** | Found building [F129](../features/drivers-on-the-rebuilt-walk.md) (2026-10-31). Argued from the source. A planned page encodes each resident partition in a step of its own (`ServerMsg::EncodeStep`): a message on its loop's channel, a dispatch, a fresh lookup and a oneshot answer. A page of a thousand small resident partitions makes a thousand round trips through its loop, where a capture made one step. A scan's step also waits for the second inbox's idle time. A driver's is taken in order with the loop's messages, so under load each waits behind whatever the loop has queued, and a driver's page over a placement group of many resident stripe rows waits that many times. Batching consecutive small partitions into one step keeps every bound [F126](../features/encodes-in-steps.md) holds, a fresh lookup each and at most 64 KiB together, and divides the round trips by the partitions a step holds |
 | **Difficulty** | Moderate: an encode ask names several keys, each looked up fresh in one step, its answers in order; a partition taken in pieces keeps its cursor of one key's rows |
 | **Depends on** | nothing |
@@ -5028,6 +5028,57 @@ taken in pieces, is met by asking a continued partition alone. The tradeoff it n
 several partitions holds its loop up to 64 KiB of them, as one large partition's step does. Item 372's
 rule needed one change, that a step its rows allowance ended teaches however few rows it took. In
 process, 200 one-row partitions take 7 steps where they took 200.
+
+**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`382f2c19`) against after
+(`d80b434b`), four rounds a side in the order A B B A A B B A, each a round's preload and its `Keyword`
+capture, the cell beside a full scan of `Keyword` written into by X16's paced stream, on a cluster
+bootstrapped fresh, the hosts at the `performance` governor (`KEYWORD_ONLY=1 AB_SIDES=1` in `m23-lab.sh`,
+`ab-report.py keyword`, `shoal-spike-scan/results/o145/`). Medians and ranges of the four, every member's
+figures over the arm:
+
+| Figure | Before | After | After / before | Disjoint |
+| --- | --- | --- | --- | --- |
+| encode steps a resident partition | 1.33 [1.20, 1.39] | 0.72 [0.66, 0.87] | 0.54 | yes |
+| encode wall µs a resident partition | 24.0 [19.3, 26.7] | 16.3 [14.2, 21.8] | 0.68 | no |
+| `Keyword`'s partitions a second | 398 [329, 458] | 401 [322, 411] | 1.01 | no |
+| node cpu ms a 1,000 partitions, the cell's beside it | 18,660 [17,330, 20,120] | 18,420 [18,160, 20,470] | 0.99 | no |
+| scan steps past 100 µs | 5.5 [3, 8] | 7 [6, 11] | 1.27 | no |
+| the cell's inserts a second over the scan | 1,617 [1,593, 1,634] | 1,596 [1,565, 1,609] | 0.99 | no |
+| the cell's read p99 ms over the scan | 4.68 [4.26, 4.98] | 5.05 [4.87, 5.18] | 1.08 | no |
+
+Before, every step took one partition; after, 1.6 to 1.8 and 21 to 27 rows, where a step took 11 to 18 rows
+before. A `Keyword` partition is a keyword's movies, 11 to 18 rows on average, so a step reaches its rows
+allowance, 50 µs at what its table's steps have shown a row costs ([item 347](resolved/encode-steps-by-rows.md)),
+after one or two partitions, long before 64 keys or 64 KiB: the cut is about half, not the in-process
+test's 28 times. The cell's read p99 over the scan was 1.08 times before's, the ranges overlapping. It is
+the clusters' and not the scan's: before the scan was asked, where no encode step runs, the medians were
+5.08 and 5.53 ms, 1.09 times, and after it ended 4.16 and 5.12, 1.23 times.
+
+The drivers, before against after on the bench's copy of `tmdb_cluster.yaml`, two rounds a side in the order
+A B B A, each an object arm of rw50 at 1 MiB beside no event, a device failed, a deep scrub and a device
+drained (`DRIVERS_ONLY=1`, `m23-report.py`, `shoal-spike-scan/results/o145-drivers/`). Every driver reads its
+stripe rows on the rebuilt walk, so every window holds their encode steps:
+
+| Event | Figure | Before | After | Disjoint |
+| --- | --- | --- | --- | --- |
+| none | get p99 ms | 29.0 [29.0, 29.0] | 28.8 [27.6, 29.9] | no |
+| none | put p99 ms | 104 [103, 105] | 101 [100, 102] | yes, lower |
+| a device failed | settled after, s | 18.5 [16, 21] | 163 [20, 306] | no |
+| a device failed | get p99 ms during | 58.2 [55.2, 61.2] | 42.4 [33.5, 51.3] | yes, lower |
+| a device failed | put p99 ms during | 187 [178, 196] | 152 [128, 176] | yes, lower |
+| a deep scrub | get p99 ms during | 27.2 [25.8, 28.7] | 27.0 [26.3, 27.8] | no |
+| a deep scrub | put p99 ms before it | 87.7 [87.4, 88.1] | 90.5 [90.0, 90.9] | yes, higher |
+| a deep scrub | put p99 ms during | 159 [157, 160] | 155 [152, 157] | no |
+| a device drained | settled after, s | 394 [391, 397] | 390 [389, 392] | no |
+| a device drained | get p99 ms during | 31.6 [31.3, 31.9] | 31.7 [30.9, 32.4] | no |
+| a device drained | put p99 ms during | 160 [159, 162] | 159 [156, 163] | no |
+
+The round of 306 s is a failure settling with three stale positions left at its event's end, as three of
+M23's exit's four drivers' rounds did on both sides of it (26 or 306 s before M23, 305 and 306 after). The
+one figure disjoint the wrong way, the puts' p99 before a deep scrub was asked, 1.03 times, is two rounds a
+side, and the same figure of the arm with no event was disjoint the other way (104 to 101 ms), so it is read
+as the rounds' noise. By the rule the change is applied: the figure the entry names fell with disjoint
+ranges, and nothing else moved past its noise.
 
 ### O146. Four scan reads a device held a scan alone to two thirds of its rate
 
