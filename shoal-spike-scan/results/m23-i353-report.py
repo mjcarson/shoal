@@ -139,6 +139,12 @@ def shard_counts(entry):
         counts = entry.get(kind) or {}
         for name in COUNTS:
             out[f"{kind}.{name}"] = counts.get(name, 0)
+        # since O152 a short step's own cpu goes unread but one in eight, so every step's own cpu is
+        # the sampled steps' share of their wall over every step's wall; a shard's counts from before
+        # it read every step's
+        if counts.get("sampled_steps") and counts.get("sampled_wall_ns"):
+            share = counts["sampled_cpu_ns"] / counts["sampled_wall_ns"]
+            out[f"{kind}.cpu_ns"] = share * counts.get("wall_ns", 0)
     return out
 
 

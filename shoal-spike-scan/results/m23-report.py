@@ -240,10 +240,14 @@ def kind_counts(scan, kind):
         return None
     every = figures.get("all") or {}
     long = figures.get("long") or {}
+    sampled = figures.get("sampled") or {}
+    # and since O152 the steps whose own cpu was read and the steps sampled one in eight, from which
+    # every step's mean own cpu is read; zero in a capture from before it, which read every step's
     return (tuple(every.get(name, 0) for name in KIND_FIGURES)
             + tuple(long.get(name, 0) for name in KIND_FIGURES)
             + ((figures.get("past") or [0])[0], (figures.get("past_cpu") or [0])[0])
-            + (figures.get("past_cpu_faulted", 0), figures.get("past_switched", 0)))
+            + (figures.get("past_cpu_faulted", 0), figures.get("past_switched", 0))
+            + (every.get("cpu_steps", 0), sampled.get("steps", 0), sampled.get("wall_ns", 0), sampled.get("cpu_ns", 0)))
 
 
 def carries_kernel_events(capture):
@@ -377,7 +381,16 @@ def mean_step(counts, offset):
     steps, wall, cpu, keys, rows, bytes_ = counts[offset:offset + 6]
     if not steps:
         return "-"
-    return f"{wall / steps / 1000:.0f}/{cpu / steps / 1000:.0f} us, {keys / steps:.0f} keys, {rows / steps:.0f} rows, {bytes_ / steps / 1024:.1f} KiB"
+    # every long step's own cpu is read; every step's mean own cpu is the sampled steps' share of
+    # their wall since O152, which reads a short step's only one in eight, and every step's before it
+    mean_cpu = cpu / steps
+    if offset == 0 and len(counts) > 19:
+        cpu_steps, sampled_steps, sampled_wall, sampled_cpu = counts[16:20]
+        if sampled_steps and sampled_wall:
+            mean_cpu = sampled_cpu / sampled_wall * wall / steps
+        elif cpu_steps:
+            mean_cpu = cpu / cpu_steps
+    return f"{wall / steps / 1000:.0f}/{mean_cpu / 1000:.0f} us, {keys / steps:.0f} keys, {rows / steps:.0f} rows, {bytes_ / steps / 1024:.1f} KiB"
 
 
 def steps_by_arm(capture):

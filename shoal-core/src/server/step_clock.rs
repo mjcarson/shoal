@@ -18,9 +18,18 @@
 //! are synchronous on their loop.
 //!
 //! **A step's own cpu is never more than its wall**: the cpu is read after the wall at the start
-//! and before it at the stop, so its interval lies inside the wall's, and it is clamped besides. A
-//! clock that cannot read the thread's cpu counts a step's cpu as its wall, so no step is ever
-//! taken for one its thread was preempted in without the evidence of it.
+//! and, where a step's cpu is asked for, before it at the stop, so its interval lies inside the
+//! wall's; a step read only because it passed its bound has its cpu read after the wall, and it is
+//! clamped besides. A clock that cannot read the thread's cpu counts a step's cpu as its wall, so no
+//! step is ever taken for one its thread was preempted in without the evidence of it.
+//!
+//! **A step's own cpu is read at its stop only where it is judged, sampled or teaches**
+//! ([O152](../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound)):
+//! every step past 100 µs by the wall, which every bound judges; one step in eight of each kind,
+//! whatever its length, from which a kind's mean own cpu is read; and every encode step whose rows
+//! teach its table's cost, which item 350 has learned from a step's own cpu. Every other step's
+//! goes unread, never counted as its wall, which saves a Zen1 host 0.62 µs of its 1.64 µs of
+//! system calls a step. The start's read cannot be saved: a step's length is known only at its stop.
 //!
 //! **A long step says what the kernel did to its thread inside it**
 //! ([item 353](../../../docs/src/appendix/resolved/capture-allocations.md)):
@@ -118,14 +127,28 @@ pub struct StepClock {
     kernel: Option<KernelEvents>,
 }
 
+/// Whose own cpu a step's stop reads ([O152](../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuRead {
+    /// Only a step past the first of [`STEP_BOUNDS_US`] by the wall, which every bound judges
+    PastBound,
+    /// Every step, one of the sampled ones its kind's mean own cpu is read from
+    Sampled,
+    /// Every step, since its own cpu is what it teaches
+    Always,
+}
+
 /// How long a step held its loop, by the wall and on its thread's own cpu, and what the kernel did
 /// to its thread inside it if it was long
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepTime {
     /// How long it held the loop by the wall
     pub wall: Duration,
-    /// How much of that its thread spent on its own cpu, in nanoseconds, never more than its wall
-    pub cpu_ns: u64,
+    /// How much of that its thread spent on its own cpu, in nanoseconds, never more than its wall;
+    /// none for a step whose own cpu went unread (O152)
+    pub cpu_ns: Option<u64>,
+    /// Whether it was one of its kind's sampled steps
+    pub sampled: bool,
     /// The faults its thread took and the times it was switched off its cpu inside it: read only
     /// for a step past the first of [`STEP_BOUNDS_US`] by the wall, and zero for every other or
     /// when the kernel would not say
@@ -152,19 +175,31 @@ impl StepClock {
         self.wall
     }
 
-    /// Stop a step's clock: the thread's cpu first, then the wall, then, for a step past the first
-    /// bound by the wall alone, the thread's counters outside it
+    /// Stop a step's clock: the thread's cpu first where it is asked for, then the wall, then the
+    /// thread's cpu after it for a step past the first bound that did not ask, and for a step past
+    /// the first bound by the wall alone the thread's counters outside it
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - Whose own cpu is read: every step's, or only one past the first bound
     #[must_use]
-    pub fn stop(self) -> StepTime {
-        // the cpu first, so its interval ends inside the wall's
-        let cpu = thread_cpu_ns();
+    pub fn stop(self, read: CpuRead) -> StepTime {
+        // the cpu first where it is asked for, so its interval ends inside the wall's
+        let asked = read != CpuRead::PastBound;
+        let first = if asked { Some(thread_cpu_ns()) } else { None };
         let wall = self.wall.elapsed();
         let wall_ns = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX);
+        // a step that did not ask is read only past the first bound, after the wall and clamped to it
+        let ended = match first {
+            Some(ended) => Some(ended),
+            None if wall_ns / 1_000 > STEP_BOUNDS_US[0] => Some(thread_cpu_ns()),
+            None => None,
+        };
         // the thread's own share of it, never past the wall; the wall itself if either read failed
-        let cpu_ns = match (self.cpu, cpu) {
+        let cpu_ns = ended.map(|ended| match (self.cpu, ended) {
             (Some(began), Some(ended)) => ended.saturating_sub(began).min(wall_ns),
             _ => wall_ns,
-        };
+        });
         // what the kernel did inside it, read only for a long step, as every bound is judged
         let kernel = if wall_ns / 1_000 > STEP_BOUNDS_US[0] {
             match (self.kernel, thread_kernel_events()) {
@@ -174,7 +209,12 @@ impl StepClock {
         } else {
             KernelEvents::default()
         };
-        StepTime { wall, cpu_ns, kernel }
+        StepTime {
+            wall,
+            cpu_ns,
+            sampled: read == CpuRead::Sampled,
+            kernel,
+        }
     }
 }
 
@@ -206,11 +246,13 @@ impl StepTime {
     pub fn sample(&self, keys: u64, rows: u64, bytes: u64) -> StepSample {
         StepSample {
             wall_ns: u64::try_from(self.wall.as_nanos()).unwrap_or(u64::MAX),
-            cpu_ns: self.cpu_ns,
+            cpu_ns: self.cpu_ns.unwrap_or(0),
             keys,
             rows,
             bytes,
             kernel: self.kernel,
+            cpu_unread: self.cpu_ns.is_none(),
+            sampled: self.sampled,
         }
     }
 }
@@ -284,7 +326,7 @@ impl CaptureClock {
 
 #[cfg(test)]
 mod tests {
-    use super::{pinned_cpu, thread_cpu_ns, CaptureClock, StepClock};
+    use super::{pinned_cpu, thread_cpu_ns, CaptureClock, CpuRead, StepClock};
     use crate::shared::protocol::stats::CapturePart;
     use crate::shared::protocol::stats::KernelEvents;
     use std::time::{Duration, Instant};
@@ -330,7 +372,7 @@ mod tests {
             // SAFETY: the offset is inside the mapping, which is writable and lives until unmapped
             unsafe { std::ptr::write_volatile(map.cast::<u8>().add(offset), 1) };
         }
-        let touched = clock.stop();
+        let touched = clock.stop(CpuRead::PastBound);
         // SAFETY: the mapping made above, unmapped once, with nothing pointing into it after
         unsafe { libc::munmap(map, BYTES) };
         assert!(touched.wall > Duration::from_micros(100), "2,048 faults held only {:?}", touched.wall);
@@ -343,14 +385,14 @@ mod tests {
         assert_eq!(touched.sample(0, 0, 0).kernel, touched.kernel);
         // a step under the bound reads no events: tried until one held its loop under it
         let short = (0..100)
-            .map(|_| StepClock::start().stop())
+            .map(|_| StepClock::start().stop(CpuRead::PastBound))
             .find(|time| time.wall <= Duration::from_micros(100))
             .expect("a step that does nothing held its loop under 100 µs");
         assert_eq!(short.kernel, KernelEvents::default());
         // a step whose thread sleeps gives its cpu up at least once, and faults on nothing it touched
         let clock = StepClock::start();
         std::thread::sleep(Duration::from_millis(1));
-        let slept = clock.stop();
+        let slept = clock.stop(CpuRead::PastBound);
         assert!(slept.kernel.voluntary_switches >= 1, "a sleep counted {:?}", slept.kernel);
     }
 
@@ -389,21 +431,54 @@ mod tests {
         while thread_cpu_ns().expect("the thread's cpu clock reads") < began + 3_000_000 {
             std::hint::spin_loop();
         }
-        let spun = clock.stop();
+        // past its bound, so its cpu is read though it did not ask, after the wall and clamped to it
+        let spun = clock.stop(CpuRead::PastBound);
         assert!(began >= first);
         let wall_ns = u64::try_from(spun.wall.as_nanos()).expect("a short wall");
-        assert!(spun.cpu_ns >= 3_000_000, "a spin of 3 ms counted {} ns on its cpu", spun.cpu_ns);
-        assert!(spun.cpu_ns <= wall_ns, "{} ns on its cpu past a wall of {wall_ns}", spun.cpu_ns);
+        let spun_cpu = spun.cpu_ns.expect("a step past its bound has its own cpu read");
+        assert!(spun_cpu >= 3_000_000, "a spin of 3 ms counted {spun_cpu} ns on its cpu");
+        assert!(spun_cpu <= wall_ns, "{spun_cpu} ns on its cpu past a wall of {wall_ns}");
         // a step whose thread sleeps 20 ms holds its loop by the wall, and nearly none on its cpu
         let clock = StepClock::start();
         std::thread::sleep(Duration::from_millis(20));
-        let slept = clock.stop();
+        let slept = clock.stop(CpuRead::Always);
+        let slept_cpu = slept.cpu_ns.expect("a step that asks has its own cpu read");
         assert!(slept.wall >= Duration::from_millis(20), "a sleep of 20 ms held {:?}", slept.wall);
-        assert!(slept.cpu_ns < 2_000_000, "a sleep of 20 ms counted {} ns on its cpu", slept.cpu_ns);
+        assert!(slept_cpu < 2_000_000, "a sleep of 20 ms counted {slept_cpu} ns on its cpu");
         // and a sample carries both, with what the step held
         let sample = slept.sample(1, 40, 60_000);
-        assert_eq!((sample.cpu_ns, sample.keys, sample.rows, sample.bytes), (slept.cpu_ns, 1, 40, 60_000));
+        assert_eq!((sample.cpu_ns, sample.keys, sample.rows, sample.bytes), (slept_cpu, 1, 40, 60_000));
+        assert!(!sample.cpu_unread && !sample.sampled);
         assert_eq!(u128::from(sample.wall_ns), slept.wall.as_nanos());
+    }
+
+    /// A step's own cpu is read at its stop only where it is judged, past its bound, or asked for, as
+    /// a sampled or a teaching step asks; a short step that did not ask reads none and says so, never
+    /// counting its wall as its cpu
+    /// ([O152](../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound))
+    #[test]
+    fn a_steps_own_cpu_is_read_only_where_it_is_judged_sampled_or_taught() {
+        // a short step of each read, tried until one held its loop under the bound
+        let short = |read: CpuRead| {
+            (0..100)
+                .map(|_| StepClock::start().stop(read))
+                .find(|time| time.wall <= Duration::from_micros(100))
+                .expect("a step that does nothing held its loop under 100 µs")
+        };
+        // one that did not ask reads none, and its sample says it went unread
+        let unread = short(CpuRead::PastBound);
+        assert_eq!(unread.cpu_ns, None);
+        let sample = unread.sample(1, 0, 0);
+        assert!(sample.cpu_unread && !sample.sampled && sample.cpu_ns == 0);
+        // a teaching one and a sampled one read theirs, within their walls, the sampled one said so
+        for read in [CpuRead::Always, CpuRead::Sampled] {
+            let time = short(read);
+            let cpu = time.cpu_ns.expect("a step that asks has its own cpu read");
+            assert!(u128::from(cpu) <= time.wall.as_nanos(), "{cpu} ns past a wall of {:?}", time.wall);
+            let sample = time.sample(1, 0, 0);
+            assert!(!sample.cpu_unread);
+            assert_eq!(sample.sampled, read == CpuRead::Sampled);
+        }
     }
 
     /// A capture's parts are each timed from where the last one ended, so the time a part spends is

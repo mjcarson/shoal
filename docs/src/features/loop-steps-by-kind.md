@@ -121,7 +121,13 @@ A standalone node's shard answers `ReadVerb::Walks` with its figures, for a test
   page's merge and F127's folds, shares the executor but is judged by the cell's p99 (below).
 - **The thread's cpu clock, read twice a step.** It is the only source that tells a step's own work
   from its thread being off its cpu, to the nanosecond, as the step ends. Two reads cost a Zen1 host
-  1.25 µs a step (Performance).
+  1.25 µs a step (Performance). ~~Read at every stop~~ Since
+  [O152](../appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound) (2026-11-08) the
+  stop's read is taken only for a step past 100 µs by the wall, which every bound judges, one step in
+  eight of each kind whatever its length (`StepFigures::sampled`, from which a kind's mean own cpu is
+  read), and an encode step that teaches its table's cost, which item 350 learns from its own cpu.
+  Every other step's own cpu goes unread (`StepSample::cpu_unread`) and counts nowhere, never as its
+  wall; `StepTotals::cpu_steps` counts the steps whose cpu was read.
 - **What a step held, beside its time.** Item 350's candidates differ in what a long step holds. A
   capture's keys grow with its tablet's resident partitions. An encode step's rows and bytes show a
   piece that outran its learned rows bound, or one whose rows cost more than its table's. So the long
@@ -240,6 +246,11 @@ A standalone node's shard answers `ReadVerb::Walks` with its figures, for a test
   thread's cpu clock is its own, and a step that awaited would count its wait as its wall.
 - **A step's own cpu is never more than its wall**, read inside it and clamped, so
   `past_by_wall_alone` never underflows and `past_cpu` never passes `past`.
+- **A step's own cpu is read at its stop wherever it is judged, sampled or teaches** (O152): every step
+  past 100 µs by the wall, so `past_cpu`, `long` and the faulted counts are every step's as before;
+  one in eight of each kind, the first among them, whatever its length; and every encode step whose
+  rows teach its table's cost. **An unread step's cpu is never its wall**: it counts in `all.steps` and
+  `all.wall_ns` and nowhere its cpu would.
 - **Every step is counted once, among every step and among its kind's, from one sample**, so the
   figures before F130 keep their meaning and equal the kinds' sums.
 - **No existing field changes its type**, and every new one is `#[serde(default)]`: a build on either
@@ -272,7 +283,8 @@ build for znver1:
 | hyperion (Zen1) | 0.62 µs | 30 ns | not run |
 
 Two reads a step: 0.9 µs on europa and 1.25 µs on a Zen1 host. That is about 1% of W7's 100 µs a
-step, and 2.5% of the 50 µs an encode step is sized to. At the exit's rates, 5,300 to 12,000 steps a
+step, and 2.5% of the 50 µs an encode step is sized to. Since O152 a short step that is neither sampled
+nor teaching makes one: 0.62 µs on a Zen1 host. At the exit's rates, 5,300 to 12,000 steps a
 capture of minutes on a member, it is a fraction of a millisecond of a core a second. An encode step
 is taken for a resident partition's piece and a capture for a page, so a scan of archived partitions,
 which W12's cost is judged on, pays it once a page. Nothing is added to a query's path. The plan

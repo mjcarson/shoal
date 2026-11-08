@@ -5126,13 +5126,27 @@ fault keeps (`CORRUPT <table> <key> kept`), and
 
 | | |
 | --- | --- |
-| **Rank** | **after M23**, optional. Found while [F130](../features/loop-steps-by-kind.md) was built (2026-11-01) |
+| **Rank** | ~~**after M23**, optional.~~ Found while [F130](../features/loop-steps-by-kind.md) was built (2026-11-01). **Built** (2026-11-08), to be measured on the lab: the stop's read only past the bound, for one step in eight, or for an encode step that teaches |
 | **Impact** | Measured on the lab. F130 reads a thread's cpu clock (`CLOCK_THREAD_CPUTIME_ID`) at the start and the stop of every step a walk page holds its loop for, a system call each: 0.62 µs a read on titan and hyperion, 0.45 on europa, so 1.25 µs a step on a Zen1 host, 2.5% of the 50 µs an encode step is sized to. Only a step past 100 µs by the wall needs its own cpu to be judged: reading the stop's cpu only then would halve it, to 0.62 µs a step |
 | **Difficulty** | S: `StepClock::stop` takes the bound, and reads the cpu only past it |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | Every shorter step's own cpu goes unread, so `all.cpu_ns` would count a short step's wall as its cpu, or be dropped, and the mean step's own cpu that item 350's attribution reads against the long steps' would be gone. ~~Not taken while that attribution needs it.~~ Item 350's attribution is done ([Resolved #350](resolved/encode-copy-deadline.md), 2026-11-01), and it read exactly that: its long steps' rows and cpu a row against every step's. Not taken while [item 353](resolved/capture-allocations.md)'s attribution may need it. The start's read cannot be saved: a step's length is known only at its stop. Item 353's counters of a long step's page faults and switches (2026-11-01) are read this way already, at every start and at the stop only past the bound, since no figure reads a short step's |
 | **Benchmark** | The scan class's steps past 100 µs and W12's cost a partition on M23's rounds again, a node's clock read both ways; and the read's own cost (`clock_gettime` against `Instant::now`, two million reads pinned to a core) |
+
+**As built** (2026-11-08). The tradeoff this entry named, every shorter step's own cpu gone and with it
+the mean step's that item 350's attribution read, is met by a sample: one step in eight of each kind has
+its own cpu read whatever its length (`StepFigures::sampled`), the first among them, so a kind's mean
+own cpu is `sampled.cpu_ns / sampled.wall_ns` of `all.wall_ns`, unbiased by length. Item 350's learning
+needs every teaching encode step's own cpu, which `EncodeCosts::teaches` names before the clock stops,
+so those are read too (`CpuRead::Always`). A step neither long, sampled nor teaching has its cpu unread
+(`StepSample::cpu_unread`) and counts nowhere its cpu would, never as its wall; `StepTotals::cpu_steps`
+counts the read ones, zero in a figure from before it. A step that did not ask has its cpu read after the
+wall when it passes the bound, clamped to it. `m23-report.py` reads the mean from the sample and
+`m23-i353-report.py` its exposure. The saving is 0.62 µs of a step's 1.64 µs of system calls on a Zen1
+host, on seven in eight of the short steps that do not teach: since
+[F137](../features/encode-steps-together.md) most encode steps of small partitions teach, so it falls
+mostly on captures.
 
 ### O153. Always-on measuring logic behind a feature flag, measured
 
