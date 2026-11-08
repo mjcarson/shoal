@@ -88,7 +88,12 @@ step:
 The byte ceiling and the trickle are F119's, unchanged, and the share never lifts either. The
 ceiling bounds the scans whatever a byte is learned to cost, and the trickle bounds them while a
 foreground read is in flight. A node's scan figures carry its scans' busy time on their devices
-(`ScanFigures::busy_us`), so a capture can show the share a scan took. An inventory's `scans:` passes
+(`ScanFigures::busy_us`), so a capture can show the share a scan took. Since
+[O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)'s figures
+(2026-11-08) it says beside it what a byte costs its dearest device (`cost_ps`), and how many scan reads
+waited for a place among their device's reads in flight and how many pages' takes waited for it, each
+with how long (`read_waits`, `read_wait_us`, `take_waits`, `take_wait_us`), so a capture can read where a
+scan's pace held it. An inventory's `scans:` passes
 both new settings through to every node's file as written
 ([the shoaladm page](../operations/shoaladm.md#scan-settings)).
 

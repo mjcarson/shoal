@@ -171,6 +171,16 @@ pub struct TablePace {
     /// The scan reads waiting for a place among its reads in flight, in the order they came
     /// (item 355)
     places: Turns,
+    /// The scan reads that waited for a place among its reads in flight, and how long they waited
+    /// together, in nanoseconds
+    /// ([O155](../../../docs/src/appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold))
+    read_waits: AtomicU64,
+    /// How long the reads that waited for a place waited, in nanoseconds (O155)
+    read_wait_ns: AtomicU64,
+    /// The pages' takes that waited for it, behind another page's take or for its buckets (O155)
+    take_waits: AtomicU64,
+    /// How long the takes that waited for it waited, in nanoseconds (O155)
+    take_wait_ns: AtomicU64,
 }
 
 /// The scans' reads in flight on one device, and what they have shown it costs since it was
@@ -260,6 +270,10 @@ impl TablePace {
             asks: AtomicU64::new(0),
             takes: Turns::default(),
             places: Turns::default(),
+            read_waits: AtomicU64::new(0),
+            read_wait_ns: AtomicU64::new(0),
+            take_waits: AtomicU64::new(0),
+            take_wait_ns: AtomicU64::new(0),
         }
     }
 
@@ -462,17 +476,29 @@ impl TablePace {
         // the head of the queue looks for room, so none is passed by a read that ended and began
         // another without yielding (item 355)
         let turn = self.places.enter();
-        loop {
+        // when it began to wait, if it had to, which the device's figures count (O155)
+        let mut waiting: Option<Instant> = None;
+        let placed = loop {
             // a page nobody waits for any more reads nothing more (item 355)
             if watch.is_some_and(PageWatch::is_abandoned) {
-                return None;
+                break false;
             }
             if turn.is_mine() && self.start_read(Instant::now()) {
-                break;
+                break true;
             }
+            waiting.get_or_insert_with(Instant::now);
             glommio::timer::sleep(SLOT_POLL).await;
-        }
+        };
         drop(turn);
+        // a read that waited for its place says how long, placed or given up
+        if let Some(began) = waiting {
+            self.read_waits.fetch_add(1, Ordering::Relaxed);
+            self.read_wait_ns
+                .fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        if !placed {
+            return None;
+        }
         Some(ScanRead {
             pace: self.clone(),
             bytes,
@@ -543,6 +569,26 @@ impl TablePace {
                 .fetch_add(u64::try_from(passed.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
         }
         busy.since = now;
+    }
+
+    /// The scan reads that waited for a place among the device's reads in flight, and how long they
+    /// waited together
+    /// ([O155](../../../docs/src/appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold))
+    #[must_use]
+    pub fn read_waits(&self) -> (u64, Duration) {
+        (
+            self.read_waits.load(Ordering::Relaxed),
+            Duration::from_nanos(self.read_wait_ns.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// The pages' takes that waited for the device, and how long they waited together (O155)
+    #[must_use]
+    pub fn take_waits(&self) -> (u64, Duration) {
+        (
+            self.take_waits.load(Ordering::Relaxed),
+            Duration::from_nanos(self.take_wait_ns.load(Ordering::Relaxed)),
+        )
     }
 
     /// The scans' busy time on the device so far, every read in flight counted once (F128)
@@ -734,9 +780,15 @@ impl PagePace {
             }
         }
         drop(turn);
-        // only a page that waited for its device says it was paced
+        // only a page that waited for its device says it was paced, and its device counts the wait
+        // (O155)
         if slept {
-            self.waited += started.elapsed();
+            let waited = started.elapsed();
+            self.waited += waited;
+            self.pace.take_waits.fetch_add(1, Ordering::Relaxed);
+            self.pace
+                .take_wait_ns
+                .fetch_add(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
         }
         left == 0
     }
@@ -1135,6 +1187,45 @@ mod tests {
                     took < Duration::from_millis(400),
                     "a whole burst waited {took:?} behind pages taking a credit at a time"
                 );
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// A device counts the scan reads that waited for a place among its reads in flight and the pages'
+    /// takes that waited for it, each with how long, and nothing for a read or a take that did not
+    /// wait ([O155](../../../docs/src/appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold))
+    #[test]
+    fn a_device_counts_the_reads_and_takes_that_waited_for_it() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                // two reads in flight at most, and a ceiling of 160 credits a second holding sixteen
+                let pace = Arc::new(TablePace::new(7, 1, 160 * CREDIT, 160 * CREDIT, Duration::from_secs(1), 2));
+                // two reads that find their places wait for nothing
+                let first = pace.read(4096, None).await.expect("a place");
+                let second = pace.read(4096, None).await.expect("a place");
+                assert_eq!(pace.read_waits(), (0, Duration::ZERO));
+                // a third waits until the first ends, 20 ms on
+                let waiter = {
+                    let pace = pace.clone();
+                    glommio::spawn_local(async move { pace.read(4096, None).await.expect("a place") })
+                };
+                glommio::timer::sleep(Duration::from_millis(20)).await;
+                drop(first);
+                let third = waiter.await;
+                let (waits, waited) = pace.read_waits();
+                assert_eq!(waits, 1);
+                assert!(waited >= Duration::from_millis(15), "a read that waited 20 ms counted {waited:?}");
+                drop((second, third));
+                // a take its buckets hold waits for nothing, and one past them waits for their rate
+                let mut page = PagePace::new(pace.clone());
+                assert!(page.take(CREDIT).await);
+                assert_eq!(pace.take_waits(), (0, Duration::ZERO));
+                assert!(page.take(16 * CREDIT).await);
+                let (waits, waited) = pace.take_waits();
+                assert_eq!(waits, 1);
+                assert!(waited > Duration::ZERO);
             })
             .expect("an executor")
             .join()

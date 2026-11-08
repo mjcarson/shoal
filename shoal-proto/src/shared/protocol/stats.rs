@@ -1832,6 +1832,18 @@ pub struct ScanFigures {
     /// The scans' busy time on their devices in microseconds, a device busy while any scan read is
     /// in flight on it, every device's summed ([F128](../../../../docs/src/features/device-time-pace.md))
     pub busy_us: u64,
+    /// What a byte costs the device whose scans' reads have shown the most, in picoseconds of its
+    /// busy time, zero until they have shown it
+    /// ([O155](../../../../docs/src/appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold))
+    pub cost_ps: u64,
+    /// The scan reads that waited for a place among their device's reads in flight, every device's
+    pub read_waits: u64,
+    /// How long they waited, in microseconds, every device's summed
+    pub read_wait_us: u64,
+    /// The scan pages' takes that waited for their device, behind another's take or for its buckets
+    pub take_waits: u64,
+    /// How long they waited, in microseconds, every device's summed
+    pub take_wait_us: u64,
 }
 
 impl ScanFigures {
@@ -1851,6 +1863,12 @@ impl ScanFigures {
         self.idle_bytes = self.idle_bytes.max(other.idle_bytes);
         self.trickled_bytes = self.trickled_bytes.max(other.trickled_bytes);
         self.busy_us = self.busy_us.max(other.busy_us);
+        // and its devices' costs and waits, which every shard reads alike (O155)
+        self.cost_ps = self.cost_ps.max(other.cost_ps);
+        self.read_waits = self.read_waits.max(other.read_waits);
+        self.read_wait_us = self.read_wait_us.max(other.read_wait_us);
+        self.take_waits = self.take_waits.max(other.take_waits);
+        self.take_wait_us = self.take_wait_us.max(other.take_wait_us);
     }
 
     /// Whether the node walked nothing and its scans read nothing
@@ -3239,11 +3257,17 @@ mod tests {
         two.scan.pages = 2;
         two.budget_peak = 5 << 20;
         two.idle_bytes = 150;
+        // and its devices' cost a byte and waits, read later and so larger (O155)
+        (two.cost_ps, two.read_waits, two.read_wait_us, two.take_waits, two.take_wait_us) = (900, 4, 70, 3, 50);
         let mut node = one;
         node.absorb(&two);
         assert_eq!((node.scan.pages, node.driver.pages, node.scan.steps), (5, 1, 4));
         assert_eq!((node.scan.steps_past, node.scan.longest_step_us), ([3, 1, 1], 12_000));
         assert_eq!((node.budget_peak, node.idle_bytes), (5 << 20, 150));
+        assert_eq!(
+            (node.cost_ps, node.read_waits, node.read_wait_us, node.take_waits, node.take_wait_us),
+            (900, 4, 70, 3, 50)
+        );
         // a node's figures without them, as a build before M23 sends them, read as none
         let mut old = serde_json::to_value(NodeStats::empty(crate::shared::identity::NodeId(uuid::Uuid::nil())))
             .expect("figures as json");

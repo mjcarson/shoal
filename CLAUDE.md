@@ -1368,6 +1368,9 @@ cargo test -p shoal-core --lib -- scans::tests a_page_its_device_holds_back a_wa
 # waiter gave up (no progress for 11 s) stops where it waits, counted as given up (`WalkClassFigures::abandoned`); a test's
 # hold of a page's reads lets a given-up page go too
 cargo test -p shoal-core --lib -- a_large_take_is_never_starved_by_smaller_ones a_read_waits_its_turn_for_a_slot
+# and a device counts the scan reads that waited for a place and the pages' takes that waited for it, with how long,
+# which a node's scan figures carry beside its dearest device's cost a byte (O155)
+cargo test -p shoal-core --lib a_device_counts_the_reads_and_takes_that_waited_for_it
 cargo test -p shoal --test scan_admission an_abandoned_page_reads_nothing_and_frees_its_slot
 cargo test -p shoal --test scan_admission -- a_scan_reads_only_in_idle_time_or_its_trickle a_scans_buffers_are_drawn
 cargo test -p shoal --test scan_encodes a_scan_never_causes_a_resident_eviction

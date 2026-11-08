@@ -887,6 +887,13 @@ impl Walks {
                 figures.idle_bytes += pace.idle_bytes();
                 figures.trickled_bytes += pace.trickled_bytes();
                 figures.busy_us += u64::try_from(pace.busy_time().as_micros()).unwrap_or(u64::MAX);
+                // what a byte costs the dearest device, and every device's waits (O155)
+                figures.cost_ps = figures.cost_ps.max(pace.cost());
+                let ((read_waits, read_waited), (take_waits, take_waited)) = (pace.read_waits(), pace.take_waits());
+                figures.read_waits += read_waits;
+                figures.read_wait_us += u64::try_from(read_waited.as_micros()).unwrap_or(u64::MAX);
+                figures.take_waits += take_waits;
+                figures.take_wait_us += u64::try_from(take_waited.as_micros()).unwrap_or(u64::MAX);
             }
         }
         figures

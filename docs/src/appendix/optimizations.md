@@ -5195,13 +5195,25 @@ delta was not built: every compactor commit would have paid for it on the loop's
 
 | | |
 | --- | --- |
-| **Rank** | **after M23**, optional. Found by [item 359](resolved/the-cells-own-climb.md)'s run (2026-11-04) |
+| **Rank** | ~~**after M23**, optional.~~ Found by [item 359](resolved/the-cells-own-climb.md)'s run (2026-11-04). **To attribute on the lab** (2026-11-08), the figures it needs built: a node's dearest device's cost a byte, and the scan reads and the pages' takes that waited for their device, each with how long |
 | **Impact** | Measured once: beside the cell, a whole scan of `Big` at `scans.device_reads: 2` read 1,476 partitions a second against 12,876 at the default sixteen, and did not finish inside its event's 1,200 s (`shoal-spike-scan/results/m23-i359/`). [O146](#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate) measured four reads a device at two thirds of sixteen's rate before items 346 and 355 changed how a device's pages take their reads. So the rate falls far faster than the depth below four, and an operator lowering it to spare a device would stop a scan nearly dead. The shards' cores rose with the scan about as much at two reads as at sixteen, so at two a partition cost about ten times the cpu |
 | **Difficulty** | Unknown until attributed: whether a wave's group of reads (item 346), the turn queues for a device's places (item 355), or the share learned from fewer reads in flight holds a page back |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | None known; sixteen stays the default, and two is a setting nobody runs |
 | **Benchmark** | The Big capture alone at two, four, eight and sixteen scan reads a device (`BIG_ONLY=1` with `SCANS_ALT`), the scan's partitions a second and its shards' cpu a partition |
+
+**The figures for its attribution** (2026-11-08). Item 359's capture kept a device's idle and trickled
+bytes and its busy time, from which the cost a byte and the read sizes can be worked out, but not the
+learned cost itself nor how long a page's reads and takes waited. A node's scan figures now carry its
+dearest device's learned cost a byte (`ScanFigures::cost_ps`) and every device's scan reads that waited
+for a place among its reads in flight and pages' takes that waited for it, with how long
+(`read_waits`, `read_wait_us`, `take_waits`, `take_wait_us`), each in a capture's per-second series.
+Read from item 359's two rounds by their busy time, idle bytes and reads, before these figures: at two
+reads a device titan's 970 EVO took 162 ms of busy time a MiB against 14.5 at sixteen, 900 µs a read
+against 148, its reads 5.7 KiB against 10.4, and 749 of 1,524 pages ended short against 22 of 1,659.
+That reads as the share counting each read's whole latency once few overlap, a wave thinned by the higher
+cost, and polls for a place and a turn spending cpu; the attribution run says which.
 
 ### O156. An integer sort key priced beside a padded string
 
