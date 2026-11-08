@@ -260,7 +260,9 @@ AB_SIDES=${AB_SIDES:-}
 # host's device counters, which give the device reads an insert; the wrap guard is skipped for it alone
 REWRITE_DATASET=${REWRITE_DATASET:-$REPO/target/lab/o150/dataset}
 REWRITE_ROWS=${REWRITE_ROWS:-100000}
-REWRITE_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=$REWRITE_ROWS"
+# one row fewer than the folder holds is preloaded: the bench refuses an inserting arm with no row left after its
+# preload, wrapping or not, so the feed inserts that one and wraps onto the rows archived at once
+REWRITE_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=$((REWRITE_ROWS - 1))"
 CELL_ARMS=${CELL_ARMS:-rw50,read100}
 CELL_SECS=${CELL_SECS:-120}
 CELL_REST=${CELL_REST:-60}
