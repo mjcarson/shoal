@@ -5114,13 +5114,37 @@ fault keeps (`CORRUPT <table> <key> kept`), and
 
 | | |
 | --- | --- |
-| **Rank** | **after M23**, optional. Found by [item 351](resolved/the-cells-fall-is-the-drives.md)'s run (2026-11-01) |
+| **Rank** | ~~**after M23**, optional.~~ Found by [item 351](resolved/the-cells-fall-is-the-drives.md)'s run (2026-11-01). **Probed** (2026-11-08): on titan's loaded 970 EVO one flush covering five writers' direct writes committed 2.3 times what their own buffered syncs did, disjoint, so the user's rule builds F60's `direct` and `shared` modes as an opt-in `cluster.replication.wal_mode`, buffered unless set |
 | **Impact** | Measured on the lab. Under M23's cell alone (about 2,470 inserts a second through three nodes at factor 3), each Zen1 node's five shards synced their WALs about 592 times a second, one device flush each, at 0.82 ms a flush: 0.49 s of every second. About 75 s into the cell's synced writes the 970 EVO's flush went to 2.83 ms ([X6](../object-storage/device-store-ssd.md#two-things-about-the-labs-970-evos)'s loaded state), and the drive then gave 324 a second, 0.92 s of every second. A WAL batch's write and sync went from 6.1 to 13.2 ms, its appends from 3.96 to 4.35, and the cell's inserts from 2,471 to 1,454 a second. Each shard's writer flushes for itself, so the drive completes five flushes where one covers the same writes |
 | **Difficulty** | M |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | [F60](../features/shared-wal-flush.md) built one flush a device for every shard whose WAL was on it, and withdrew it in round 14: under the mixed bench then, the lab's devices were not bound by the WAL's syncs, and a shared flush made the write tail worse. Under the cell, in the drive's loaded state, they are. A shared flush makes every shard's commit wait for the slowest batch beside it, and a segment it covers must hold no unwritten extent, as F60's `direct` mode made sure |
 | **Benchmark** | M23's cell alone for 200 s with every host sampled (`FALL_ONLY=1 sh shoal-spike-scan/results/m23-lab.sh start`, `m23-fall-report.py`): inserts a second, flushes a second and ms a flush after the step, before and after |
+
+**Probed** (2026-11-08, decided with the user: the shared mode is built only if it beats each shard's own sync
+with disjoint intervals in the drive's loaded state). `shoal-spike/results/o151-flushprobe.py`, run on titan by
+`o151-lab.sh` with its node stopped and its governor at `performance`, both put back: five writer processes
+pinned to the shards' cpus, each writing 8 KiB at a time and making each write durable as fast as it can, three
+ways, each warmed 100 s past the drive's change of flush and measured 60 s, the whole NVMe's flushes counted
+around the measured window, four rounds, the order rotating (`shoal-spike/results/o151/`). *Buffered* is today's
+WAL: appends to a growing file through the page cache and the writer's own `fdatasync`. *Direct* is F60's:
+`O_DIRECT` overwrites of the whole blocks a batch touches in a file written and synced before the run, and the
+writer's own `fdatasync`. *Shared* is the same writes made durable by one flusher's `fdatasync` begun after the
+write completed, one flush in flight at a time.
+
+| Way | Commits a second, median [range] | Flushes a second | p50 ms | p99 ms, median [range] |
+| --- | --- | --- | --- | --- |
+| Buffered, own sync | 374 [371, 386] | 374 | 13.8 | 20.1 [19.8, 20.4] |
+| Direct, own sync | 819 [805, 851] | 819 | 4.3 | 14.4 [12.4, 14.6] |
+| Direct, one flush shared | 850 [788, 905] | 342 | 6.1 | 11.0 [9.8, 12.1] |
+
+Both direct ways beat the buffered one with disjoint intervals, so the rule is met. Most of the gain is the
+writes, not the sharing: an overwrite inside written extents changes no metadata, so its sync is a flush and
+nothing else, where an append's grows the file. Sharing the flush gave the device 2.4 times fewer flushes for the
+same commits, the same commits a second as each writer's own (the ranges overlap), and a p99 below every round of
+direct's own (9.8 to 12.1 ms against 12.4 to 14.6). The cell and the mixed bench decide whether either becomes the
+default, which stays buffered unless both win.
 
 ### O152. A step's own cpu read only past its bound
 
