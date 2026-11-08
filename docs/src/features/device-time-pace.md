@@ -38,7 +38,9 @@ read, the byte ceiling alone paces.
 **A bound on a device's scan reads in flight.** Every scan read holds a place among its device's
 (`scans.device_reads`, ~~four~~ sixteen unless set since [O146](../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate)) from before it is issued until its last byte is read
 (`TablePace::read`, the `ScanRead` guard). That covers the reader's runs and chains, the merge's
-reads alone, and a fold's archive read. A read with no room looks again every quarter of a
+reads alone, and a fold's archive read. Since [O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold) the bound is never under four
+(`SCAN_DEVICE_READS_FLOOR`): a number named under it is raised to four at the node's start, and the
+node says so once (`Scans::settle_device_reads`). A read with no room looks again every quarter of a
 millisecond. ~~A run's place covers its archive's open and release too.~~ Since
 [item 346](../appendix/resolved/paced-reads-alone.md) a run's place covers its read alone.
 
@@ -185,6 +187,17 @@ both new settings through to every node's file as written
   checksums and the wait for its task to be run again too. It is a little high on a busy node.
 - **The cost is of the scan's own reads**, at their run sizes: a scan of scattered records costs more
   a byte than one of runs, and its share buys it fewer bytes.
+- **A scan's rate falls about as its reads in flight do** ([O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)). The device is busy for its
+  scans while any one of their reads is in flight, so with few in flight the share charges each read
+  nearly its whole latency. On the Zen1 hosts' 970 EVOs, a scan of `Big` alone took 17.5 ms of busy
+  time a MiB at two reads and 5.1 at sixteen, and read a third as many partitions a second. Beside the
+  cell it took 152 to 289 ms a MiB at two and 13.2 to 13.7 at sixteen, and read a fifth. Sixteen is the
+  default, and four the floor.
+- **A wave is a second of its device's pace, so a cost a byte high enough thins its runs.** At two
+  reads beside the cell, a cost a byte ten to twenty times sixteen's left a wave a few hundred KiB of
+  a device ten pages share. The scan's reads fell from 10.5 KiB to 3.8 to 5.7, and half to two thirds of its
+  pages ended short. That was seen only under the floor. A larger wave was not taken: a page ends short
+  only between waves, so a page held back would hold a larger wave's reads for longer.
 - **A read waiting for room looks again every quarter of a millisecond**, ~~whichever read looks first
   taking a place that frees~~ in turn among the reads that wait since [Resolved #355](../appendix/resolved/scan-pages-served-in-turn.md), the head of the queue
   alone looking.
@@ -218,6 +231,9 @@ both new settings through to every node's file as written
 - **Only a window of a mebibyte or more moves the cost, and one window raises it at most 1.75 times.**
 - **At most `scans.device_reads` scan reads are in flight on a device**, and the device is busy for
   the scans while any one is.
+- **A node's scans are never held to fewer than four reads in flight a device**
+  (`SCAN_DEVICE_READS_FLOOR`, [O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)): a number named under it is raised before any shard
+  starts, never served, and said once at the node's start.
 - **A paced read is never issued alone while the reads after it fit the same take and its device
   holds them in flight** ([item 346](../appendix/resolved/paced-reads-alone.md)).
 - **A wave holds at least one partition, and at most a second of its device once it holds one.**
@@ -246,6 +262,20 @@ EVO, its share binding at 3.81 ms a MiB, 3.47 after an hour's churn and 1.95 at 
 europa's Optane read 19 MiB a second at 0.82 ms, its share not binding; beside the cell, 5.2 MiB a
 second of a 970 EVO at 11.1 ms a MiB, the device's own writes stretching every read the share counts.
 
+[O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)'s attribution (2026-11-08, `shoal-spike-scan/results/o155/report.md`) ran `Big`'s
+capture at two, four, eight and sixteen reads a device, two rounds each. The partitions a second, the
+cluster's, of the scan alone and beside the cell:
+
+| Reads a device | 2 | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- |
+| `Big` alone, partitions a second | 8,774 to 8,907 | 14,040 to 22,350 | 29,350 to 33,030 | 26,280 to 27,990 |
+| A 970 EVO's busy ms a MiB, alone | 17.2 to 17.6 | 10.8 to 10.9 | 6.95 to 7.04 | 5.08 to 5.18 |
+| Beside the cell, partitions a second | 2,103 to 2,571 | 4,452 to 5,140 | 6,995 to 7,519 | 12,770 to 12,990 |
+| A 970 EVO's busy ms a MiB, beside the cell | 152 to 289 | 49.5 to 55.6 | 22.4 to 28.5 | 13.2 to 13.7 |
+| The scan's KiB a read, beside the cell | 3.79 to 5.73 | 10.5 to 10.6 | 10.5 | 10.5 |
+| Its pages ended short, beside the cell | 49% to 70% | 0.5% to 1.9% | 0.8% to 1.4% | 0.9% to 1.4% |
+| The cell's read p99 ms during the scan | 3.66 to 3.92 | 3.48 to 3.61 | 3.35 to 3.45 | 3.64 to 3.73 |
+
 ## Tests
 
 | Test | Proves |
@@ -263,6 +293,7 @@ second of a 970 EVO at 11.1 ms a MiB, the device's own writes stretching every r
 | `a_paced_read_asks_its_device_once_a_wait` (same) | O143's waits cut: a read its buckets hold asks once, and a waiting one asks again only once it is due |
 | `a_page_waits_for_its_trickle_while_a_read_is_in_flight`, `a_devices_pace_is_shared_by_its_shards` (same) | F119's rows on the chunked take: the trickle bounds a busy device's reads, and a read past its burst is taken a chunk at a time |
 | `a_scans_share_of_a_device_is_read_as_a_time_and_refused_where_it_reads_nothing` (`shoal-core/src/server/conf.rs`) | The defaults, and a share read as a duration. A share of nothing, a share of more than a second a second, and no read in flight are each refused by name |
+| `a_scans_reads_on_a_device_are_raised_to_their_floor` (same, O155) | One to three reads in flight a device settle at four, four and more as named, none is still refused by the check, and a node that answers no scan keeps what it names. Without the floor, two stays two |
 | `a_scan_reads_only_in_idle_time_or_its_trickle` (`shoal/tests/scan_admission.rs`) | F119's row: beside a foreground read held in flight, a whole scan reads on its trickle alone, no faster than it |
 | `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` (same) | F118's row, kept |
 | `a_scan_never_causes_a_resident_eviction` (`shoal/tests/scan_encodes.rs`) | W7's row: with the node's memory set 24 MiB above the process, a full scan of a 48 MiB archived table begins no eviction pass by the process's memory. With the memory set below the process, it counts them |

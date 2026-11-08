@@ -5195,13 +5195,13 @@ delta was not built: every compactor commit would have paid for it on the loop's
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Found by [item 359](resolved/the-cells-own-climb.md)'s run (2026-11-04). **To attribute on the lab** (2026-11-08), the figures it needs built: a node's dearest device's cost a byte, and the scan reads and the pages' takes that waited for their device, each with how long |
+| **Rank** | ~~**after M23**, optional.~~ Found by [item 359](resolved/the-cells-own-climb.md)'s run (2026-11-04). ~~**To attribute on the lab** (2026-11-08), the figures it needs built: a node's dearest device's cost a byte, and the scan reads and the pages' takes that waited for their device, each with how long~~ **Attributed and applied** (2026-11-08): the share charges each of few reads its whole latency, so `scans.device_reads` is never under four (`SCAN_DEVICE_READS_FLOOR`), a number named under it raised at a node's start with one warning |
 | **Impact** | Measured once: beside the cell, a whole scan of `Big` at `scans.device_reads: 2` read 1,476 partitions a second against 12,876 at the default sixteen, and did not finish inside its event's 1,200 s (`shoal-spike-scan/results/m23-i359/`). [O146](#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate) measured four reads a device at two thirds of sixteen's rate before items 346 and 355 changed how a device's pages take their reads. So the rate falls far faster than the depth below four, and an operator lowering it to spare a device would stop a scan nearly dead. The shards' cores rose with the scan about as much at two reads as at sixteen, so at two a partition cost about ten times the cpu |
 | **Difficulty** | Unknown until attributed: whether a wave's group of reads (item 346), the turn queues for a device's places (item 355), or the share learned from fewer reads in flight holds a page back |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
-| **Tradeoff** | None known; sixteen stays the default, and two is a setting nobody runs |
-| **Benchmark** | The Big capture alone at two, four, eight and sixteen scan reads a device (`BIG_ONLY=1` with `SCANS_ALT`), the scan's partitions a second and its shards' cpu a partition |
+| **Tradeoff** | None known; sixteen stays the default, and two is a setting nobody runs. ~~None known~~ Since the floor (2026-11-08) an operator cannot hold a device's scans to one to three reads in flight; on the lab doing so bought the cell's tail nothing |
+| **Benchmark** | The Big capture alone at two, four, eight and sixteen scan reads a device (`BIG_ONLY=1` with `SCANS_ALT`), the scan's partitions a second and its shards' cpu a partition; the floor's, the same capture at two reads before and after it |
 
 **The figures for its attribution** (2026-11-08). Item 359's capture kept a device's idle and trickled
 bytes and its busy time, from which the cost a byte and the read sizes can be worked out, but not the
@@ -5214,6 +5214,30 @@ reads a device titan's 970 EVO took 162 ms of busy time a MiB against 14.5 at si
 against 148, its reads 5.7 KiB against 10.4, and 749 of 1,524 pages ended short against 22 of 1,659.
 That reads as the share counting each read's whole latency once few overlap, a wave thinned by the higher
 cost, and polls for a place and a turn spending cpu; the attribution run says which.
+
+**Attributed** (2026-11-08, `shoal-spike-scan/results/o155/report.md`, its predictions written first beside it):
+`Big`'s capture at two, four, eight and sixteen reads a device, two rounds each on A6's build, every scan event
+cut at 420 s. Of the three readings, the first holds at every depth: a 970 EVO's busy time a MiB rose 3.4 times
+from sixteen reads to two with the scan alone (5.1 to 17.5 ms) and 11 to 22 times beside the cell, and the
+scan's rate fell with it, to a third alone (8,774 to 8,907 partitions a second against 26,280 to 27,990) and a
+fifth beside the cell (2,103 to 2,571 against 12,770 to 12,990). The second holds beside the cell at two alone:
+the scan's reads fell from 10.5 KiB to 3.8 to 5.7 and half to two thirds of its pages ended short, against 2% at
+most at every other depth. The third does not: reads waiting for a place were under one a second at two, the
+takes that waited were the pace's own waits for its share, about as many waiting seconds a second at every
+depth, and the shards' 0.62 to 0.81 cores a Zen1 host over the scan alone held whatever its rate, so a
+partition's higher cpu at two is the node's background spread over fewer partitions. The cell gained nothing at
+two: its read p99 over the scan was 3.66 to 3.92 ms against 3.64 to 3.73 at sixteen, and its inserts a second a
+little fewer (1,539 to 1,569 against 1,604 to 1,614); at eight its tail was below sixteen's (3.35 to 3.45).
+
+**Applied** (2026-11-08), the third of the fixes the user allowed: a floor of four reads a device
+(`SCAN_DEVICE_READS_FLOOR`, `Scans::settle_device_reads`, run after `Scans::check` at a node's start), the fewest
+at which the scan's runs held their size and its pages ended short no more than at sixteen. A setting at or past
+it still trades a scan's rate for the cell's tail, as eight's did. Not applied: waking a waiting read or take
+when a read ends or a turn moves (neither held a scan back nor spent the cpu), and a wave sized from a floor the
+cost cannot thin (its runs thinned only under the new floor, and a larger wave would hold a page its device holds
+back for longer, where F128 sized it so such a page hands out what it has soon). Held by
+`a_scans_reads_on_a_device_are_raised_to_their_floor`; [F128](../features/device-time-pace.md)'s page carries the
+table and the limitation.
 
 ### O156. An integer sort key priced beside a padded string
 

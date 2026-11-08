@@ -1017,8 +1017,9 @@ python3 -I shoal-spike-scan/results/loop-profile-report.py target/lab/<x>/captur
 # the scans plan's After M23 optional box on the lab (2026-11-08): KEYWORD_ONLY's and BIG_ONLY's rounds side against side
 # (AB_SIDES=1, a round a side of AB_ORDER, its side in m23-r<n>-side.txt), O150's rounds of the cell overwriting rows
 # archived before a restart (`rewrite-data` once, then REWRITE_ONLY=1), and ab-report.py reading each kind side by side;
-# `pace` reads O155's settings, a LAB each. O151's flush probe runs on titan in a unit of its own, its node and governor
-# put back on every way out
+# `pace` reads O155's settings, a LAB each, every scan event cut at EVENT_TIMEOUT (1,200 s unless set) so a slow scan never
+# outlasts the cell's feed. O151's flush probe runs on titan in a unit of its own, its node and governor put back on every
+# way out
 KEYWORD_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> LAB=target/lab/<x> OUT=shoal-spike-scan/results/<x> sh shoal-spike-scan/results/m23-lab.sh start
 sh shoal-spike-scan/results/m23-lab.sh rewrite-data && REWRITE_ONLY=1 AB_A=<wt> AB_B=<wt> LAB=target/lab/<x> OUT=<out> sh shoal-spike-scan/results/m23-lab.sh start
 python3 -I shoal-spike-scan/results/ab-report.py rewrite|keyword|big <out>/m23
@@ -1381,6 +1382,9 @@ cargo test -p shoal-core --lib -- a_large_take_is_never_starved_by_smaller_ones 
 # and a device counts the scan reads that waited for a place and the pages' takes that waited for it, with how long,
 # which a node's scan figures carry beside its dearest device's cost a byte (O155)
 cargo test -p shoal-core --lib a_device_counts_the_reads_and_takes_that_waited_for_it
+# and never fewer than four scan reads in flight a device: a number named under it is raised at a node's start with one
+# warning, since at two a 970 EVO's share charged each read its whole latency and bought the foreground nothing (O155)
+cargo test -p shoal-core --lib a_scans_reads_on_a_device_are_raised_to_their_floor
 cargo test -p shoal --test scan_admission an_abandoned_page_reads_nothing_and_frees_its_slot
 cargo test -p shoal --test scan_admission -- a_scan_reads_only_in_idle_time_or_its_trickle a_scans_buffers_are_drawn
 cargo test -p shoal --test scan_encodes a_scan_never_causes_a_resident_eviction
@@ -2658,7 +2662,7 @@ scans:                         # F116: a scan's walk pages, admitted apart from 
   ceiling: 100MiB              # F119: a second, every shard's scans of one device together
   trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
   device_time: 75ms            # F128: a device's busy time a second its scans take, at what their reads show a byte costs
-  device_reads: 16             # F128: scan reads in flight on a device at once (O146)
+  device_reads: 16             # F128: scan reads in flight on a device at once (O146); never under 4 (O155)
 ```
 
 ## Usage Pattern

@@ -274,6 +274,8 @@ where
         conf.scans
             .check()
             .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?;
+        // and never fewer scan reads in flight a device than its floor, raised and said once (O155)
+        conf.scans.settle_device_reads();
         // the cache of read units an eighth of the node's memory unless named, where a slice can
         // hold units, settled before the rows' budgets and the object plan read it (F107)
         let claims_devices = !conf.storage.devices.is_empty();

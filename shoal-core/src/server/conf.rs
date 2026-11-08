@@ -2180,6 +2180,14 @@ pub const DEFAULT_SCAN_DEVICE_TIME: std::time::Duration = std::time::Duration::f
 /// ([O146](../../../docs/src/appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate))
 pub const DEFAULT_SCAN_DEVICE_READS: u32 = 16;
 
+/// The fewest reads every shard's scans keep in flight on one device together, a setting named
+/// below it raised to it with a warning: at two a 970 EVO's share charged each read's latency
+/// nearly whole, so beside the cell a scan of `Big` read a fifth of sixteen's partitions a second,
+/// its runs thinned and half its pages ended short, and the cell's read tail was no better than at
+/// sixteen, where at four and eight it was below it
+/// ([O155](../../../docs/src/appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold))
+pub const SCAN_DEVICE_READS_FLOOR: u32 = 4;
+
 /// What a node does for a scan of a table, beside its own drivers' walks
 /// ([F116](../../../docs/src/features/scan-admission.md))
 ///
@@ -2206,7 +2214,7 @@ pub struct Scans {
     /// its bound ([F128](../../../docs/src/features/device-time-pace.md))
     pub device_time: DurationSpec,
     /// The reads every shard's scans keep in flight on one device together; ~~4~~ 16 unless set
-    /// (F128, O146)
+    /// (F128, O146), and never fewer than [`SCAN_DEVICE_READS_FLOOR`] once a node settles it (O155)
     pub device_reads: u32,
 }
 
@@ -2341,6 +2349,28 @@ impl Scans {
             ));
         }
         Ok(())
+    }
+
+    /// Settle the reads a node's scans keep in flight on a device: a number named under
+    /// [`SCAN_DEVICE_READS_FLOOR`] is raised to it and said once, since a device's share charged
+    /// each of so few reads its whole latency and bought the foreground nothing for it (O155)
+    ///
+    /// Run after [`Self::check`], which refuses none in flight by name; a node that answers no scan
+    /// keeps what it names, since nothing reads by it.
+    pub fn settle_device_reads(&mut self) {
+        // a node that answers no scan reads by none of it, and none in flight is check's to refuse
+        if !self.enabled || self.device_reads == 0 || self.device_reads >= SCAN_DEVICE_READS_FLOOR {
+            return;
+        }
+        // named under the floor: raised to it, and the operator told why
+        tracing::event!(
+            tracing::Level::WARN,
+            named = self.device_reads,
+            floor = SCAN_DEVICE_READS_FLOOR,
+            msg = "scans.device_reads is raised to its floor: a device's share of its time charges so few scan reads \
+                   each its whole latency, which slows a scan far more than it spares the device's other reads"
+        );
+        self.device_reads = SCAN_DEVICE_READS_FLOOR;
     }
 }
 
@@ -2716,6 +2746,29 @@ mod tests {
             let refused = scans.check().expect_err("a share that reads nothing was taken");
             assert!(refused.contains("scans.device_time") && !refused.contains("  "), "{refused}");
         }
+    }
+
+    /// A node's scans keep at least four reads in flight on a device once settled: a number named
+    /// under it raised to it, one at or past it kept, and a node that answers no scan left as named
+    /// ([O155](../../../docs/src/appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold))
+    #[test]
+    fn a_scans_reads_on_a_device_are_raised_to_their_floor() {
+        // the floor is four, under the default
+        assert_eq!(super::SCAN_DEVICE_READS_FLOOR, 4);
+        assert!(super::SCAN_DEVICE_READS_FLOOR <= super::DEFAULT_SCAN_DEVICE_READS);
+        // under it, raised; at it, past it and the default, kept
+        for (named, settled) in [(1, 4), (2, 4), (3, 4), (4, 4), (8, 8), (16, 16), (64, 64)] {
+            let mut scans = super::Scans::default().device_reads(named);
+            scans.check().expect("a number of reads in flight is served by");
+            scans.settle_device_reads();
+            assert_eq!(scans.device_reads, settled, "{named} reads in flight a device settled wrongly");
+        }
+        // none in flight is still refused by check before it is settled
+        assert!(super::Scans::default().device_reads(0).check().is_err());
+        // and a node that answers no scan keeps what it names
+        let mut off = super::Scans::default().enabled(false).device_reads(2);
+        off.settle_device_reads();
+        assert_eq!(off.device_reads, 2);
     }
 
     /// A node's resources name no cache of read units unless set, until its start settles one

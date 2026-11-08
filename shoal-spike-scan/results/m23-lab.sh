@@ -153,8 +153,11 @@ PRELOAD="--attach --yes-write --preload 100% --preload-file Cell=100000 --preloa
 LOAD="--workloads read100 --bundles 1 --tables Cell:1 --duration 5 --warmup 1 --runs 1"
 # every capture's spec: rw50 on the cell alone at a bundle of one, Keyword written into beside it,
 # the scan event a third of the way in, the clock waiting for it twenty minutes at most
+# EVENT_TIMEOUT cuts every round's scan event sooner (O155's run, 2026-11-08): at two scan reads a device a
+# whole scan of Big outlasted 1,200 s beside the cell, whose feed then wrapped at a million inserts
+EVENT_TIMEOUT=${EVENT_TIMEOUT:-1200}
 COMMON="--preloaded --yes-events --workloads rw50 --bundles 1 --tables Cell:1 --on-exhaust wrap \
---paced Keyword --paced-workload insert100 --paced-rate 200 --event-at 30 --event-timeout 1200 --runs 1"
+--paced Keyword --paced-workload insert100 --paced-rate 200 --event-at 30 --event-timeout $EVENT_TIMEOUT --runs 1"
 # every cell arm warmed 100 s before it measures: about 75 s into a cell's steady synced writes the
 # lab's 970 EVOs change from a flush of 0.9 ms to one of 3 ms, and the cell's inserts fall to three
 # fifths of their rate there and stay (item 351, the-cells-fall-is-the-drives.md), so an arm measured
@@ -1449,7 +1452,7 @@ cmd_start() {
         --setenv=NIC_ROUNDS="$NIC_ROUNDS" --setenv=NIC_CPU="$NIC_CPU" --setenv=NODE_ENV="$NODE_ENV" \
         --setenv=DRIVERS_ONLY="${DRIVERS_ONLY:-}" --setenv=DRIVERS_BEFORE="$DRIVERS_BEFORE" \
         --setenv=DRIVERS_AFTER="$DRIVERS_AFTER" --setenv=DRIVER_ROUNDS="$DRIVER_ROUNDS" --setenv=OBJECTS="$OBJECTS" \
-        --setenv=AB_SIDES="${AB_SIDES:-}" --setenv=REWRITE_ONLY="${REWRITE_ONLY:-}" \
+        --setenv=AB_SIDES="${AB_SIDES:-}" --setenv=REWRITE_ONLY="${REWRITE_ONLY:-}" --setenv=EVENT_TIMEOUT="$EVENT_TIMEOUT" \
         --setenv=REWRITE_DATASET="$REWRITE_DATASET" --setenv=REWRITE_ROWS="$REWRITE_ROWS" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"

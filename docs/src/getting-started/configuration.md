@@ -977,7 +977,7 @@ waits on.
 | `ceiling` | `100MiB` | The bytes a second every shard's scans read of one device together, its idle time or not ([F119](../features/scan-pacing.md)); ~~provisional until X18 measures it~~ the bound under `device_time` since [F128](../features/device-time-pace.md) |
 | `trickle` | `2MiB` | The bytes a second they read of it while any shard has a foreground read in flight on it, so a device that is never idle never starves a scan; ~~provisional until X18~~ kept by F128. Either at `0`, or a trickle past the ceiling, refuses the node's start while scans are answered |
 | `device_time` | `75ms` | The busy time a second every shard's scans take of one device together, at what their own reads have shown a byte of it costs ([F128](../features/device-time-pace.md)): about 32 MiB a second of a 970 EVO, the ceiling on an Optane, under one of a disk. `0`, or more than a second, refuses the node's start while scans are answered |
-| `device_reads` | ~~`4`~~ `16` | The most scan reads in flight on one device at once, every shard's together; `0` refuses the node's start while scans are answered |
+| `device_reads` | ~~`4`~~ `16` | The most scan reads in flight on one device at once, every shard's together; `0` refuses the node's start while scans are answered, and a number under `4` is raised to it with one warning at the start, since so few reads in flight slow a scan far more than they spare the device ([O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)) |
 
 A scan's archived reads are paced by the device their table's archives are on: as fast as the
 ceiling ~~allows~~ and the device's share of time allow while no get or write is reading the device,
