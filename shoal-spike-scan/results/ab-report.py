@@ -25,6 +25,10 @@ What each reads:
 - `big`: Big's capture: the cell's inserts a second and read p99 during the scan (`rw50/b1/scan`), and over
   the scan of Big alone (`scan/Big/none`) its partitions a second, every node's cpu milliseconds a thousand
   partitions, and the Zen1 members' captures past 100 us on their own cpu a 10,000 and those its view held.
+  Since O149 also the cell's insert p99 during the scan, the cell alone after the restart (`rw50/b1/none`),
+  the scan of Big alone's MiB a second and the Zen1 hosts' partitions a device read over its run, and how
+  long the round's restart before the capture took, from the `restart.txt` beside its samples
+  (`<results>/samples/m23-r<round>-samples/`) where the round timed it.
 """
 
 import json
@@ -236,11 +240,28 @@ def big_figures(capture):
         during = (((beside.get("event") or {}).get("windows") or {}).get("during")) or {}
         out["cell inserts/s"] = kind_figure(during, "insert", "per_sec")
         out["cell read p99 ms"] = kind_figure(during, "read", "p99_ms")
+        out["cell insert p99 ms"] = kind_figure(during, "insert", "p99_ms")
+    # the cell alone after the restart, every row of Big on disk beside it (O149)
+    cell = arm(capture, "rw50/b1/none")
+    if cell is not None:
+        measured = cell.get("measured") or {}
+        out["cell alone inserts/s"] = kind_figure(measured, "insert", "per_sec")
+        out["cell alone read p99 ms"] = kind_figure(measured, "read", "p99_ms")
+        out["cell alone insert p99 ms"] = kind_figure(measured, "insert", "p99_ms")
     alone = arm(capture, "scan/Big/none")
     if alone is not None:
         measured = alone.get("measured") or {}
         scan = measured.get("scan") or {}
         out["Big alone partitions/s"] = scan.get("partitions_per_sec")
+        out["Big alone MiB/s"] = (scan.get("bytes_per_sec") or 0) / (1 << 20) or None
+        # the Zen1 members' partitions, warmup and measure, over their hosts' device reads, which the
+        # counters span the same way (M23's exit's figure, m23-report.py's `scan_alone`)
+        warm = (alone.get("warmup") or {}).get("scan") or {}
+        read = sum(((scan.get("members") or {}).get(host) or {}).get("partitions", 0)
+                   + ((warm.get("members") or {}).get(host) or {}).get("partitions", 0) for host in ZEN1)
+        reads = sum((host_figures(alone, host) or (0, 0))[0] for host in ZEN1)
+        if read and reads:
+            out["Zen1 partitions a device read, Big alone"] = read / reads
         if scan.get("partitions"):
             out["node cpu ms a 1,000 partitions, Big alone"] = all_cpu(alone) * 1e6 / scan["partitions"]
         # the Zen1 members' captures past 100 us on their own cpu a 10,000, and those its view held
@@ -328,6 +349,30 @@ def pace(dirs):
         print(f"| {row['round']} | {row['arm']} | {row['member']} | " + " | ".join(fmt(row[name]) for name in names) + " |")
 
 
+def restart_figures(root, round_):
+    """How long a round's restart before its capture took, in seconds, where the round timed it
+
+    Arguments:
+        root: the results directory of the round's captures, `<results>/m23`
+        round_: the round
+    """
+    path = os.path.join(os.path.dirname(os.path.normpath(root)), "samples", f"m23-r{round_}-samples", "restart.txt")
+    if not os.path.exists(path):
+        return {}
+    marks = {}
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            fields = line.split()
+            if len(fields) == 2:
+                marks[fields[0]] = float(fields[1])
+    out = {}
+    if "asked" in marks and "returned" in marks:
+        out["restart returned s"] = marks["returned"] - marks["asked"]
+    if "asked" in marks and "up" in marks:
+        out["restart to every member up s"] = marks["up"] - marks["asked"]
+    return out
+
+
 def main(kind, root):
     """Print the rounds and the sides
 
@@ -337,6 +382,10 @@ def main(kind, root):
     """
     read = {"rewrite": rewrite_figures, "keyword": keyword_figures, "big": big_figures}[kind]
     found = [(round_, side, read(capture)) for round_, side, capture in rounds(root, kind)]
+    # a Big round's restart before its capture, where the round timed it (O149)
+    if kind == "big":
+        for round_, _, figures in found:
+            figures.update(restart_figures(root, round_))
     if not found:
         sys.exit(f"no {kind} rounds under {root}")
     names = []

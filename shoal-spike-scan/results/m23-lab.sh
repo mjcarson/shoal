@@ -25,6 +25,9 @@
 #   sh shoal-spike-scan/results/m23-lab.sh rewrite-data          # O150's cell of its first rows alone, once, after `data`
 #   REWRITE_ONLY=1 AB_A=<wt> AB_B=<wt> sh shoal-spike-scan/results/m23-lab.sh start   # O150's rounds: the cell overwriting archived rows
 #   MIXED_ONLY=1 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_WAL=shared sh shoal-spike-scan/results/m23-lab.sh start   # O151's mixed bench
+#   CELL_ONLY=1 CELL_ARMS=rw50,insert100 CELL_EVENTS=none,kill AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's cell
+#   MIXED_ONLY=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's mixed bench
+#   BIG_ONLY=1 AB_SIDES=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's Big rounds
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -247,6 +250,11 @@ AB_ORDER=${AB_ORDER:-"A B B A A B B A"}
 AB_A_WAL=${AB_A_WAL:-}
 AB_B_WAL=${AB_B_WAL:-}
 WAL_MODE=${WAL_MODE:-}
+# the WAL's segment size each side's inventory names (O149's A/B, 2026-11-09), the engine's default where a
+# side names none; a cell, mixed or A/B round bootstraps its cluster at it, the churn at each of SEGMENTS
+AB_A_SEGMENT=${AB_A_SEGMENT:-}
+AB_B_SEGMENT=${AB_B_SEGMENT:-}
+SEGMENT=${SEGMENT:-}
 # KEYWORD_ONLY's and BIG_ONLY's rounds one side against another (AB_SIDES=1, 2026-11-08, the scans plan's
 # After M23 optional box): round n is the nth side of AB_ORDER, its build AB_A's or AB_B's and its
 # environment AB_A_ENV's or AB_B_ENV's, as a cell side-round's are; the side is written beside the round's
@@ -276,6 +284,11 @@ MIXED_LIMIT=${MIXED_LIMIT:-}
 CELL_ARMS=${CELL_ARMS:-rw50,read100}
 CELL_SECS=${CELL_SECS:-120}
 CELL_REST=${CELL_REST:-60}
+# the events a cell side-round's arms run beside (O149): none unless named. `kill` kills hyperion's node a
+# third of the way into an arm's measured window and starts it again two thirds in, the bench keeping when
+# its groups caught up; the victim is named, since the bench's own default is the node whose id sorts last,
+# which every bootstrap draws again
+CELL_EVENTS=${CELL_EVENTS:-}
 # the cell's first rows alone, and a few seconds of reads once they are in
 CELL_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=100000"
 CELL_LOAD="--workloads read100 --bundles 1 --tables Cell:1 --duration 5 --warmup 1 --runs 1"
@@ -594,16 +607,25 @@ for arm in capture["arms"]:
 }
 
 # every node restarted, so every row starts from its archives, and waited for: every member up with
-# the control group's three voters, then a settle for its leaders to move
+# the control group's three voters, then a settle for its leaders to move. Given a file, the restart is
+# timed into it (O149): when it was asked, when `restart` returned, when a poll a second first found
+# every member up, and when the settle ended, each in unix seconds
 restart_settled() {
+    rs_out=${1:-}
     echo "== $(date -u +%FT%TZ) restarting the cluster"
+    rs_asked=$(date +%s.%N)
     m23_cmd restart -i "$LAB/inventories/m23.yml" || die "the cluster did not restart"
+    rs_returned=$(date +%s.%N)
     rs_tries=0
     until m23_cmd status -i "$LAB/inventories/m23.yml" 2>/dev/null | grep -Eq 'voters 3 +learners [0-9]+ +up 3 '; do
-        rs_tries=$((rs_tries + 1)); [ $rs_tries -lt 60 ] || die "the cluster was not up five minutes after its restart"
-        sleep 5
+        rs_tries=$((rs_tries + 1)); [ $rs_tries -lt 300 ] || die "the cluster was not up five minutes after its restart"
+        sleep 1
     done
+    rs_up=$(date +%s.%N)
     sleep $SETTLE
+    if [ -n "$rs_out" ]; then
+        printf 'asked %s\nreturned %s\nup %s\nsettled %s\n' "$rs_asked" "$rs_returned" "$rs_up" "$(date +%s.%N)" > "$rs_out"
+    fi
 }
 
 # a node process's cpu so far on a host, in clock ticks, beside the ticks a second and the time
@@ -643,7 +665,7 @@ teardown() {
 
 # the cluster bootstrapped fresh from an inventory
 bootstrap() {
-    bs_segment=${1:-}
+    bs_segment=${1:-${SEGMENT:-}}
     inventory "$bs_segment" "$LAB/inventories/m23.yml"
     roots_ok
     no_bench_cluster
@@ -751,8 +773,8 @@ cell_round() {
             && die "$LAB/captures/$ce_prefix-$ce_which is there already: another LAB, or OVERWRITE=1 to take it again"
     done
     case $ce_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT ;;
         *) die "AB_ORDER names $ce_side, not A or B" ;;
     esac
     build_ok
@@ -760,19 +782,22 @@ cell_round() {
     if [ -n "${QUICK:-}" ]; then ce_secs=15; ce_warm=5; ce_rest=5; fi
     ce_dir=$LAB/captures/$ce_prefix-mem
     mkdir -p "$ce_dir"
-    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]" > "$ce_dir/side.txt"
+    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]" > "$ce_dir/side.txt"
     node_env_set
     bootstrap
     node_env_read "$ce_dir/env.txt"
     node_rss "$ce_dir/rss.txt" ready
     capture "$ce_prefix-load" "$CELL_LOAD" "$CELL_PRELOAD"
-    m23_cmd stats -i "$LAB/inventories/m23.yml" --json --watch 1 > "$ce_dir/stats.json" 2> "$ce_dir/stats.err" &
+    # a watch whose poll fails exits, as one may while a kill arm's victim is down (O149), so it is started
+    # again; the reports read the views one after another however many watches printed them
+    ( while :; do m23_cmd stats -i "$LAB/inventories/m23.yml" --json --watch 1; sleep 1; done ) \
+        > "$ce_dir/stats.json" 2> "$ce_dir/stats.err" &
     ce_stats=$!
     # a WAL mode's A/B reads every host's whole NVMe each second, which alone counts its flushes (F138)
     if [ -n "$AB_A_WAL$AB_B_WAL" ]; then
         samplers_start "$ce_dir" $(($(date +%s) + 1800)) "$SAMPLER_CPU"
     fi
-    capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1" "$CELL_PRELOAD"
+    capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1${CELL_EVENTS:+ --events $CELL_EVENTS --victim hyperion --event-at 33 --restart-at 66}" "$CELL_PRELOAD"
     kill_tree "$ce_stats"
     if [ -n "$AB_A_WAL$AB_B_WAL" ]; then
         samplers_stop
@@ -958,13 +983,13 @@ ab_side() {
     [ -n "${AB_SIDES:-}${REWRITE_ONLY:-}" ] || return 0
     as_side=$(echo "$AB_ORDER" | awk -v n="$1" '{ print $n }')
     case $as_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT ;;
         *) die "AB_ORDER names no side A or B for round $1" ;;
     esac
     build_ok
     mkdir -p "$LAB/captures"
-    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]" \
+    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]" \
         > "$LAB/captures/m23-r$1-side.txt"
 }
 
@@ -1072,7 +1097,7 @@ big_round() {
     SCANS=$br_saved
     cp "$LAB/inventories/m23.yml" "$br_dir/inventory.yml"
     capture "$br_prefix-load" "$LOAD" "$PRELOAD"
-    restart_settled
+    restart_settled "$br_dir/restart.txt"
     node_env_read "$LAB/captures/$br_prefix-env.txt"
     root_disks "$br_dir/disks.txt"
     # every host each second and every member's figures, an hour at most, from here to the capture's end
@@ -1299,12 +1324,17 @@ fall_clean() {
 mixed_inventory() {
     mi_path=$1
     mkdir -p "$(dirname "$mi_path")"
+    # the replication block: its side's WAL mode (F138) and its segments' size (O149), each where a side names one
+    mi_replication=""
     if [ -n "${WAL_MODE:-}" ]; then
-        mi_replication="replication:
+        mi_replication="$mi_replication
   wal_mode: $WAL_MODE"
-    else
-        mi_replication=""
     fi
+    if [ -n "${SEGMENT:-}" ]; then
+        mi_replication="$mi_replication
+  segment_bytes: $SEGMENT"
+    fi
+    [ -z "$mi_replication" ] || mi_replication="replication:$mi_replication"
     cat > "$mi_path" <<YAML
 # O151's mixed bench on the lab, written by m23-lab.sh: the TMDB schema on tmdb_cluster.yaml's hosts and cores,
 # its roots and one pool device a host on the SSDs, round 14's load and mixed bench
@@ -1414,16 +1444,16 @@ mixed_round() {
     mx_dir=$LAB/captures/mixed-r$mx_round-$mx_side
     [ -z "${OVERWRITE:-}" ] && [ -e "$mx_dir" ] && die "$mx_dir is there already: another LAB, or OVERWRITE=1 to take it again"
     case $mx_side in
-        A) BUILD=$AB_A; WAL_MODE=$AB_A_WAL ;;
-        B) BUILD=$AB_B; WAL_MODE=$AB_B_WAL ;;
+        A) BUILD=$AB_A; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT ;;
+        B) BUILD=$AB_B; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT ;;
         *) die "AB_ORDER names $mx_side, not A or B" ;;
     esac
     mkdir -p "$mx_dir"
-    echo "side $mx_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/tmdb-dataset-node" | cut -c1-16); wal [${WAL_MODE:-buffered}]" > "$mx_dir/side.txt"
+    echo "side $mx_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/tmdb-dataset-node" | cut -c1-16); wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]" > "$mx_dir/side.txt"
     mixed_inventory "$LAB/inventories/o151mix.yml"
     roots_ok
     no_bench_cluster
-    echo "== $(date -u +%FT%TZ) mixed-r$mx_round-$mx_side: bootstrapping the TMDB side cluster, its WALs ${WAL_MODE:-buffered}"
+    echo "== $(date -u +%FT%TZ) mixed-r$mx_round-$mx_side: bootstrapping the TMDB side cluster, its WALs ${WAL_MODE:-buffered}${SEGMENT:+, its segments $SEGMENT}"
     CURRENT=o151mix
     mixed_cmd bootstrap -i "$LAB/inventories/o151mix.yml" || die "the TMDB side cluster did not bootstrap"
     samplers_start "$mx_dir" $(($(date +%s) + 3600)) "$SAMPLER_CPU"
@@ -1639,6 +1669,8 @@ cmd_start() {
         --setenv=CELL_ONLY="${CELL_ONLY:-}" --setenv=AB_A="$AB_A" --setenv=AB_B="$AB_B" \
         --setenv=AB_A_ENV="$AB_A_ENV" --setenv=AB_B_ENV="$AB_B_ENV" --setenv=AB_ORDER="$AB_ORDER" \
         --setenv=AB_A_WAL="$AB_A_WAL" --setenv=AB_B_WAL="$AB_B_WAL" --setenv=WAL_MODE="$WAL_MODE" \
+        --setenv=AB_A_SEGMENT="$AB_A_SEGMENT" --setenv=AB_B_SEGMENT="$AB_B_SEGMENT" --setenv=SEGMENT="$SEGMENT" \
+        --setenv=CELL_EVENTS="$CELL_EVENTS" \
         --setenv=CELL_ARMS="$CELL_ARMS" --setenv=CELL_SECS="$CELL_SECS" --setenv=CELL_REST="$CELL_REST" \
         --setenv=LOAD_ONLY="${LOAD_ONLY:-}" --setenv=LOAD_ROUNDS="$LOAD_ROUNDS" \
         --setenv=KEYWORD_ONLY="${KEYWORD_ONLY:-}" --setenv=KEYWORD_ROUNDS="$KEYWORD_ROUNDS" \
@@ -1736,8 +1768,8 @@ cmd_fetch() {
         if [ -f "$dir/scans.txt" ]; then
             mkdir -p "$OUT/samples/$name"
             cp "$dir/scans.txt" "$dir/disks.txt" "$OUT/samples/$name/" 2>/dev/null
-            # and a replay round's side, its replay's settings and each fio's times and figures
-            for fe_file in "$dir/side.txt" "$dir/replay.txt" "$dir"/replay-*.txt "$dir"/fio-*.json; do
+            # and a round's side, its restart's times (O149), a replay round's settings and each fio's times and figures
+            for fe_file in "$dir/side.txt" "$dir/restart.txt" "$dir/replay.txt" "$dir"/replay-*.txt "$dir"/fio-*.json; do
                 if [ -f "$fe_file" ]; then cp "$fe_file" "$OUT/samples/$name/"; fi
             done
             continue

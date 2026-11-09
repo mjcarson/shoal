@@ -5,6 +5,13 @@ Reads every `cell-r<round>-<side>-cell.json` slim capture under a results direct
 prints each figure's median and range for each side, the ratio of the medians, B over A, and
 whether the ranges are disjoint, which is all a difference is judged by.
 
+An arm beside no event is named by its workload, as before; one beside an event by its workload and
+the event (`rw50/kill`), with the event's windows and, for a node killed or stopped and started
+again, how long its groups took to catch up from its restart and from its kill (O149). Every
+member's evictions by what began them and its floor checks are summed over each arm from the
+capture's own seconds, and each node's WAL segments and those handed to its compactors read from
+the members' figures (`stats.json`) over the whole capture.
+
     python3 -I shoal-spike-scan/results/cell-ab-report.py shoal-spike-scan/results/found-<item>/cell
 """
 
@@ -88,6 +95,112 @@ def peak_resident(capture):
                     if value:
                         peaks[host] = max(peaks.get(host, 0), value / (1 << 20))
     return peaks
+
+
+def counted(capture, field):
+    """Each member's count of a memory figure over each arm, summed over the arm's seconds
+
+    The figure is a member's count since its process started, so a member killed and started again
+    in an arm counts from zero once it is back: every rise between two seconds is summed, and a
+    second below the one before it counts as a rise from zero.
+
+    Arguments:
+        capture: the slim capture
+        field: the member's memory figure, as `evicted_by_budget`
+    """
+    totals = {}
+    for arm in capture.get("arms", []):
+        name = arm_name(arm)
+        for run in arm.get("runs", []):
+            last = {}
+            for second in run.get("server_series") or []:
+                for host, memory in (second.get("memory") or {}).items():
+                    value = (memory or {}).get(field) or 0
+                    before = last.get(host)
+                    if before is not None:
+                        rise = value - before if value >= before else value
+                        totals[(name, host)] = totals.get((name, host), 0) + rise
+                    else:
+                        totals.setdefault((name, host), 0)
+                    last[host] = value
+    return totals
+
+
+def arm_name(arm):
+    """An arm's name in the report: its workload beside no event, its workload and event beside one
+
+    Arguments:
+        arm: the arm
+    """
+    workload = arm.get("workload") or arm["id"].split("/")[0]
+    parts = arm.get("id", "").split("/")
+    event = parts[2] if len(parts) > 2 else "none"
+    return workload if event == "none" else "%s/%s" % (workload, event)
+
+
+def event_figures(run):
+    """A run's event's figures: its windows' p99s and rates, and a returning node's catch up
+
+    The catch up is read from the bench's own marks: from the node's restart, and from its kill or
+    stop, to when its groups caught up. None of each where the event had none.
+
+    Arguments:
+        run: the run
+    """
+    event = run.get("event") or {}
+    out = {}
+    for window, figures in (event.get("windows") or {}).items():
+        for kind in ("read", "insert"):
+            for field in ("per_sec", "p99_ms"):
+                value = latency(figures, kind, field)
+                if value is not None:
+                    out["%s %s %s" % (window, kind, field)] = value
+    marks = {mark.get("kind"): mark.get("at_ms") for mark in event.get("marks") or []}
+    converged = ((event.get("catchup") or {}).get("converged_ms"))
+    if converged is not None:
+        if marks.get("restart") is not None:
+            out["caught up s after restart"] = (converged - marks["restart"]) / 1000
+        down = marks.get("kill", marks.get("stop"))
+        if down is not None:
+            out["caught up s after kill"] = (converged - down) / 1000
+    elif event:
+        out["never caught up"] = 1
+    return out
+
+
+def segments(mem_dir):
+    """Each member's WAL segments and those handed to its compactors, each second, from `stats.json`
+
+    Arguments:
+        mem_dir: the side-round's memory directory
+    """
+    found = {}
+    for name in ("stats.json", "stats.json.gz"):
+        path = os.path.join(mem_dir, name)
+        if not os.path.exists(path):
+            continue
+        opener = gzip.open if name.endswith(".gz") else open
+        with opener(path, "rt") as handle:
+            text = handle.read()
+        decoder = json.JSONDecoder()
+        index = 0
+        while True:
+            # each view one object, printed one after another, by as many watches as ran
+            index = text.find("{", index)
+            if index < 0:
+                break
+            try:
+                view, index = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                index += 1
+                continue
+            for member in view.get("members") or []:
+                stats = member.get("stats") or {}
+                host, at = stats.get("hostname"), stats.get("at_ms")
+                if host and at:
+                    found.setdefault(host, {})[int(at / 1000)] = (stats.get("wal_segments"), stats.get("compacting_segments"))
+        break
+    return found
 
 
 def written_rates(run):
@@ -176,8 +289,10 @@ def main(root):
             sides.setdefault(side, open(side_file).read().strip())
         figures = rows.setdefault(side, {})
         for arm in capture.get("arms", []):
-            workload = arm.get("workload") or arm["id"].split("/")[0]
+            workload = arm_name(arm)
             for run in arm.get("runs", []):
+                for name, value in event_figures(run).items():
+                    figures.setdefault("%s %s" % (workload, name), []).append(value)
                 measured = run.get("measured") or {}
                 for kind in ("read", "insert"):
                     for field in ("per_sec", "p50_ms", "p99_ms", "p999_ms"):
@@ -194,8 +309,19 @@ def main(root):
                         figures.setdefault("%s NVMe flushes/s %s" % (workload, host), []).append(flushes)
         for host, peak in peak_resident(capture).items():
             figures.setdefault("peak resident MiB %s" % host, []).append(peak)
+        # what began each member's evictions over each arm, and its checks past its floor (O149)
+        for field in ("evicted_by_budget", "evicted_by_resident", "evicted_at_floor", "floor_checks"):
+            for (name, host), total in counted(capture, field).items():
+                figures.setdefault("%s %s %s" % (name, field, host), []).append(total)
+        # each member's WAL segments and those handed to its compactors, the most and the mean (O149)
+        for host, seconds in segments(mem_dir).items():
+            for index, label in ((0, "wal segments"), (1, "compacting segments")):
+                values = [value[index] for value in seconds.values() if value[index] is not None]
+                if values:
+                    figures.setdefault("%s most %s" % (label, host), []).append(max(values))
+                    figures.setdefault("%s mean %s" % (label, host), []).append(statistics.mean(values))
         for (when, host), values in resident(mem_dir).items():
-            for key in ("VmRSS", "RssAnon", "AnonHugePages"):
+            for key in ("VmRSS", "RssAnon", "RssFile", "AnonHugePages"):
                 if key in values:
                     figures.setdefault("%s %s MiB %s" % (key, when, host), []).append(values[key])
     if not rows:
