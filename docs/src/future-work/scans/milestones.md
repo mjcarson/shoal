@@ -343,8 +343,9 @@ continuation, on the layout X22 chose ([W9](bucket-listing.md#the-ordered-listin
 None of these is needed by a gate, and each could be added later without changing anything built.
 **Since 2026-10-31 every one is planned**, decided with the user once the spikes before M23 had
 reported, each where it costs least or can first be measured, which
-[the work beside the gates](whats-left-todo.md#the-work-beside-the-gates) draws. O144 and O145, added
-after M23's exit, are optional and not planned.
+[the work beside the gates](whats-left-todo.md#the-work-beside-the-gates) draws. ~~O144 and O145, added
+after M23's exit, are optional and not planned.~~ O144 and O145, added after M23's exit, are optional, and
+were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, optional* box.
 
 **After M23**, on the rebuilt walk:
 
@@ -371,7 +372,9 @@ after M23's exit, are optional and not planned.
   ([O144](../../appendix/optimizations.md#o144-a-scan-page-holds-its-reads-beside-the-partitions-folded-from-them),
   [O145](../../appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each)):
   each was to be weighed at M23's exit. The exit reported no scan budget peak, and the drivers'
-  figures were no worse, so neither is M23's.
+  figures were no worse, so neither is M23's. O144 is moot since
+  [F134](../../features/walked-records-uncopied.md), a page handing out its reads' own buffers, and O145
+  is applied (2026-11-08) as [F137](../../features/encode-steps-together.md).
 - **Always-on measuring logic behind a feature flag, measured**, optional
   ([O153](../../appendix/optimizations.md#o153-always-on-measuring-logic-behind-a-feature-flag-measured)),
   filed at the user's request on 2026-11-01. F130's clock, item 353's fault counts and the counters a

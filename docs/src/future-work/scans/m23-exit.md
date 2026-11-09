@@ -743,7 +743,9 @@ item 353's confirmation (six rounds at `345e17dd`) on the same arms:
 `Keyword` alone's 437 are europa's 250, 25 to 39 a round, and the Zen1 hosts' 187. Those are steps
 of `Keyword`'s large resident partitions, which Resolved #350 left on europa at about 1.6 times the
 Zen1 hosts' rate. `Big` alone's captures are the ones O154's view, which allocates nothing on the
-loop, would take. Beside the cell, no member passed more than six a round of either kind.
+loop, would take. It is applied since (2026-11-08) as [F136](../../features/capture-allocates-nothing.md),
+and the Zen1 hosts' long `Big` captures fell from 21 in 36,428 to 1 in 35,992 over six rounds a side.
+Beside the cell, no member passed more than six a round of either kind.
 
 ### What the rounds again say
 
@@ -776,7 +778,8 @@ The rounds again leave two clauses, and with them whether M23 closes:
    `Big` adds nothing it can show.
 2. **The step clause** misses on remainders the user has already placed after M23:
    - europa's `Keyword` encode steps, Resolved #350's Still open;
-   - `Big`'s long captures, O154, optional, after M23;
+   - `Big`'s long captures, O154, optional, after M23, applied since (2026-11-08) as
+     [F136](../../features/capture-allocates-nothing.md);
    - a step past 100 µs by the wall alone, O147's.
 
    Either the clause is read as met, those remainders apart, or one of them is M23's.

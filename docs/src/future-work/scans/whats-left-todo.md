@@ -448,6 +448,21 @@ second half, which became O159 and is green too. Items 363 and 364 and O159 to O
 and are drawn here by rule 10: 364 is fixed, O159 applied, O161 measured and not taken, and item 363 and
 O160 wait as their own work, neither blocking a gate.
 
+**After M23, optional, worked through** (2026-11-08 and 09). The user asked for every open box of *After
+M23, optional* to be worked: O145, O150, O151, O152, O153, O154 and O155, O144 being moot already. Each was
+built, then measured on the lab, A B B A, against its parent (O153 against a build with every candidate
+figure stubbed out, O151's modes against buffered), a result only where the two sides' ranges are
+disjoint, and kept by what the measurement said. Each box is green. O150 is applied: a merge reads no
+archived copy an insert replaces whole. O145 is applied as [F137](../../features/encode-steps-together.md),
+small planned partitions several to an encode step. O154 is applied as
+[F136](../../features/capture-allocates-nothing.md): a warmed capture allocates nothing, kept as work removed,
+since its long captures' fall was not disjoint round by round. O155 is applied as a floor of four scan reads
+a device. O151 is built as the opt-in [F138](../../features/wal-segments-written-ahead.md), WAL
+segments written ahead and one flush a device: a shared flush doubled the cell's inserts, and it and the
+`direct` mode both lost the mixed bench's write tail, so `buffered` stays the default. O152 and O153 were
+measured and not taken: O152's change is reverted, and O153's two cheap fixes stand. Nothing new was found
+on the way.
+
 O149 and O147 follow M23, as the user decided on 2026-10-31. A larger segment is the larger merge block
 this diagram drew until then. M23's exit found that consolidation is not needed after an hour's churn
 ([Q62](contract.md#questions-to-answer)). It also found that 40 MiB segments keep four times a tablet's
@@ -742,7 +757,7 @@ flowchart TB
         Host["Polled NVMe queues,<br>the WAL apart"]
         O149 --> Rate
     end
-    subgraph after23opt["After M23, optional"]
+    subgraph after23opt["✅ After M23, optional"]
         direction LR
         O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
         O145["✅ O145 Partitions together<br>in a step (optional)"]:::done
