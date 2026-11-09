@@ -98,8 +98,11 @@ The mode is a node's, in its `shoal.yml` (`cluster.replication.wal_mode`), or an
 - **The flush counts are not in a node's figures.** A flush shared or issued is counted in the group
   (`FlushGroup::counts`) and read by its tests alone; the lab reads the whole NVMe's flushes from
   `/proc/diskstats`.
-- **Not yet judged on the lab as a node.** The A/B, the cell alone and the mixed bench in each mode
-  against buffered, is recorded below once run.
+- ~~**Not yet judged on the lab as a node.** The A/B, the cell alone and the mixed bench in each mode
+  against buffered, is recorded below once run.~~ **Judged on the cell alone so far** (2026-11-09,
+  Performance); the mixed bench is next.
+- **A shared node's reads run at twice the rate in the cell's closed loop**, at 1.65 times the read p99.
+  That is not a read made slower at the same load, and no read was compared at the same rate.
 
 ## Invariants to uphold
 
@@ -117,8 +120,25 @@ The mode is a node's, in its `shoal.yml` (`cluster.replication.wal_mode`), or an
 
 ## Performance
 
-The probe above, on titan's loaded 970 EVO. The lab's A/B of the cell alone and the mixed bench in each
-mode is recorded here once run.
+The probe above, on titan's loaded 970 EVO, then the lab's A/B of the cell alone in each mode against
+buffered. The mixed bench's is recorded here once run.
+
+**The cell alone** (2026-11-09, `shoal-spike-scan/results/o151-ab/`): this build on both sides, buffered
+against shared, four side-rounds each in the order A B B A A B B A. Each arm was warmed 100 s past the 970 EVO's
+change of flush and measured 120 s, on a cell of 2,100,000 rows so shared's inserts never wrapped its feed.
+[O151](../appendix/optimizations.md#o151-a-zen1-nodes-wal-syncs-are-bound-by-its-970-evos-flushes-once-the-drive-is-loaded)
+carries the run and what each figure means. Medians and ranges:
+
+| Figure | Buffered | Shared | Shared / buffered | Disjoint |
+| --- | --- | --- | --- | --- |
+| rw50, inserts a second | 3,523 [3,476, 3,547] | 6,837 [6,783, 6,915] | 1.94 | yes |
+| rw50, insert p99 ms | 17.2 [17.1, 17.3] | 10.2 [10.1, 10.6] | 0.59 | yes |
+| rw50, reads a second | 3,522 [3,475, 3,546] | 6,842 [6,787, 6,917] | 1.94 | yes |
+| rw50, read p50 ms | 0.215 [0.214, 0.216] | 0.223 [0.221, 0.229] | 1.04 | yes |
+| rw50, read p99 ms | 0.956 [0.921, 0.983] | 1.58 [1.47, 1.63] | 1.65 | yes |
+| insert100, inserts a second | 3,567 [3,532, 3,589] | 6,873 [6,061, 6,959] | 1.93 | yes |
+| insert100, insert p99 ms | 17.6 [17.5, 17.7] | 11.1 [10.8, 14.2] | 0.63 | yes |
+| titan's MiB written a second, rw50 | 13.8 [13.7, 14.0] | 32.1 [32.0, 32.2] | 2.32 | yes |
 
 ## Tests
 

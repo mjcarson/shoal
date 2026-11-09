@@ -5189,7 +5189,7 @@ its reads; what the reads saved is the drive's time beside them and a little cpu
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Found by [item 351](resolved/the-cells-fall-is-the-drives.md)'s run (2026-11-01). **Probed** (2026-11-08): on titan's loaded 970 EVO one flush covering five writers' direct writes committed 2.3 times what their own buffered syncs did, disjoint, so the user's rule builds F60's `direct` and `shared` modes as an opt-in `cluster.replication.wal_mode`, buffered unless set. **Built** (2026-11-08) as [F138](../features/wal-segments-written-ahead.md), to be A/B'd on the lab against buffered on the cell alone and the mixed bench |
+| **Rank** | ~~**after M23**, optional.~~ Found by [item 351](resolved/the-cells-fall-is-the-drives.md)'s run (2026-11-01). **Probed** (2026-11-08): on titan's loaded 970 EVO one flush covering five writers' direct writes committed 2.3 times what their own buffered syncs did, disjoint, so the user's rule builds F60's `direct` and `shared` modes as an opt-in `cluster.replication.wal_mode`, buffered unless set. **Built** (2026-11-08) as [F138](../features/wal-segments-written-ahead.md), ~~to be A/B'd on the lab against buffered on the cell alone and the mixed bench~~ A/B'd on the lab against buffered. **On the cell alone** (2026-11-09) shared inserted 1.94 times as many rows a second at 0.59 times the insert p99, disjoint; its reads, at twice the rate in the cell's closed loop, had 1.65 times the read p99. The mixed bench decides with it |
 | **Impact** | Measured on the lab. Under M23's cell alone (about 2,470 inserts a second through three nodes at factor 3), each Zen1 node's five shards synced their WALs about 592 times a second, one device flush each, at 0.82 ms a flush: 0.49 s of every second. About 75 s into the cell's synced writes the 970 EVO's flush went to 2.83 ms ([X6](../object-storage/device-store-ssd.md#two-things-about-the-labs-970-evos)'s loaded state), and the drive then gave 324 a second, 0.92 s of every second. A WAL batch's write and sync went from 6.1 to 13.2 ms, its appends from 3.96 to 4.35, and the cell's inserts from 2,471 to 1,454 a second. Each shard's writer flushes for itself, so the drive completes five flushes where one covers the same writes |
 | **Difficulty** | M |
 | **Depends on** | nothing |
@@ -5220,6 +5220,35 @@ nothing else, where an append's grows the file. Sharing the flush gave the devic
 same commits, the same commits a second as each writer's own (the ranges overlap), and a p99 below every round of
 direct's own (9.8 to 12.1 ms against 12.4 to 14.6). The cell and the mixed bench decide whether either becomes the
 default, which stays buffered unless both win.
+
+**The cell alone** (2026-11-09). F138's build (`3f87e3ff`) on both sides, side A's WALs buffered and side B's
+shared, eight side-rounds in the order A B B A A B B A. Each was a cluster bootstrapped fresh, the cell's first
+100,000 rows preloaded, then rw50 and insert100, each warmed 100 s past the drive's change of flush and measured
+120 s, every member's figures read each second (`CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_A_WAL=buffered
+AB_B_WAL=shared` in `m23-lab.sh`, `cell-ab-report.py`, `shoal-spike-scan/results/o151-ab/`). The first try was
+stopped in its second round by the cell's wrap guard: shared inserted about 6,900 rows a second, which runs past
+M23's cell of 1,100,000 rows inside an arm. So the rounds were run again on a cell of 2,100,000 rows (its first
+1,100,000 M23's) in a dataset folder of its own. Medians and ranges:
+
+| Figure | Buffered | Shared | Shared / buffered | Disjoint |
+| --- | --- | --- | --- | --- |
+| rw50, inserts a second | 3,523 [3,476, 3,547] | 6,837 [6,783, 6,915] | 1.94 | yes |
+| rw50, insert p99 ms | 17.2 [17.1, 17.3] | 10.2 [10.1, 10.6] | 0.59 | yes |
+| rw50, reads a second | 3,522 [3,475, 3,546] | 6,842 [6,787, 6,917] | 1.94 | yes |
+| rw50, read p50 ms | 0.215 [0.214, 0.216] | 0.223 [0.221, 0.229] | 1.04 | yes |
+| rw50, read p99 ms | 0.956 [0.921, 0.983] | 1.58 [1.47, 1.63] | 1.65 | yes |
+| insert100, inserts a second | 3,567 [3,532, 3,589] | 6,873 [6,061, 6,959] | 1.93 | yes |
+| insert100, insert p99 ms | 17.6 [17.5, 17.7] | 11.1 [10.8, 14.2] | 0.63 | yes |
+| titan's MiB written a second, rw50 | 13.8 [13.7, 14.0] | 32.1 [32.0, 32.2] | 2.32 | yes |
+
+Shared doubled the cell's writes and cut their tail by two fifths. The cell is a closed loop at a bundle of one, so
+its reads ran at twice the rate too. Their p99 rose 1.65 times, but that is not a read made slower at the same load:
+a node served twice the work on the same cores. The Zen1 hosts wrote 1.15 to 1.20 times the bytes an insert (4.1 to
+4.3 KB buffered, 4.9 shared), since a direct mode writes a batch's partial block again (F138's Limitations).
+europa's Optane wrote 0.93 to 0.94 times. Every node held about 1.55 times the memory at the end, because the cell
+keeps every row it inserts and shared inserted twice as many. The NVMe's flushes were not counted: the run went
+from a copy of the lab script without its sampler beside it, so no round's sampler started. The bytes written are
+each capture's device counters. On the cell, shared wins on writes, and the mixed bench decides with it.
 
 ### O152. A step's own cpu read only past its bound
 
