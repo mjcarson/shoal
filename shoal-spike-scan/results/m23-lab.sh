@@ -1072,6 +1072,12 @@ ab_side() {
         > "$LAB/captures/m23-r$1-side.txt"
 }
 
+# a quick pass's order: one side-round a side AB_ORDER names, in the order it first names them, so a third
+# side is proved as the first two are (O147)
+quick_order() {
+    echo "$AB_ORDER" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' '
+}
+
 # how many rounds an A/B run takes: one a side named in AB_ORDER
 ab_rounds() {
     echo "$AB_ORDER" | wc -w
@@ -1642,7 +1648,7 @@ cmd_run() {
         fall_round
     elif [ -n "${MIXED_ONLY:-}" ]; then
         mixed_ok
-        if [ -n "${QUICK:-}" ]; then AB_ORDER="A B"; MIXED_SECS=20; MIXED_LIMIT=${MIXED_LIMIT:-20000}; fi
+        if [ -n "${QUICK:-}" ]; then AB_ORDER=$(quick_order); MIXED_SECS=20; MIXED_LIMIT=${MIXED_LIMIT:-20000}; fi
         mixed_setup
         rn_round=1
         for rn_side in $AB_ORDER; do
@@ -1651,7 +1657,7 @@ cmd_run() {
         done
         mixed_clean
     elif [ -n "${CELL_ONLY:-}" ]; then
-        [ -n "${QUICK:-}" ] && AB_ORDER="A B"
+        [ -n "${QUICK:-}" ] && AB_ORDER=$(quick_order)
         rn_round=1
         for rn_side in $AB_ORDER; do
             cell_round "$rn_round" "$rn_side"
@@ -1659,7 +1665,7 @@ cmd_run() {
         done
     elif [ -n "${REWRITE_ONLY:-}" ]; then
         [ -s "$REWRITE_DATASET/Cell.jsonl" ] || die "no rewrite folder at $REWRITE_DATASET"
-        [ -n "${QUICK:-}" ] && AB_ORDER="A B"
+        [ -n "${QUICK:-}" ] && AB_ORDER=$(quick_order)
         rn_round=1
         while [ "$rn_round" -le "$(ab_rounds)" ]; do
             ab_side "$rn_round"
@@ -1670,7 +1676,7 @@ cmd_run() {
         [ -n "${QUICK:-}" ] && KEYWORD_ROUNDS=1
         # an A/B run takes a round a side of AB_ORDER
         if [ -n "${AB_SIDES:-}" ]; then
-            [ -n "${QUICK:-}" ] && AB_ORDER="A B"
+            [ -n "${QUICK:-}" ] && AB_ORDER=$(quick_order)
             KEYWORD_ROUNDS=$(ab_rounds)
         fi
         rn_round=1
@@ -1685,7 +1691,7 @@ cmd_run() {
         [ -s "$SAMPLER" ] || die "no sampler at $SAMPLER"
         # an A/B run takes a round a side of AB_ORDER
         if [ -n "${AB_SIDES:-}" ]; then
-            [ -n "${QUICK:-}" ] && AB_ORDER="A B"
+            [ -n "${QUICK:-}" ] && AB_ORDER=$(quick_order)
             BIG_ROUNDS=$(ab_rounds)
         fi
         rn_round=1
