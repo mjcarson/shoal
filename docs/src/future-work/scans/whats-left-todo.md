@@ -329,7 +329,7 @@ flowchart LR
     O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
     O145["✅ O145 Partitions together<br>in a step (optional)"]:::done
     O150["✅ O150 No merge read of a row<br>an insert replaces (optional)"]:::done
-    O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
+    O151["✅ O151 WAL syncs bound by a<br>loaded 970 EVO, opt-in (optional)"]:::done
     O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
     O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
     O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
@@ -464,7 +464,10 @@ in the cell's own write path: a merge reads the archived row an insert replaces 
 WAL syncs are bound by its 970 EVO's flushes once the drive is loaded. Both are optional, after M23,
 which reads the cell as it is. O150 is applied (2026-11-08) and its box is green: a merge reads a
 partition's archived copy only when its first intent needs it, and the cell overwriting archived rows
-read 0.97 device reads an insert on the Zen1 hosts before and 0.03 after, its rate and tails unmoved. O152 was found while F130 was built (2026-11-01): a step's own cpu
+read 0.97 device reads an insert on the Zen1 hosts before and 0.03 after, its rate and tails unmoved. O151 was built as the opt-in
+[F138](../../features/wal-segments-written-ahead.md) once a probe met the user's rule (2026-11-08), and
+measured (2026-11-09), and its box is green: a shared flush doubled the cell's inserts, and it and the
+`direct` mode both lost the mixed bench's write tail, so `buffered` stays the default. O152 was found while F130 was built (2026-11-01): a step's own cpu
 read only past its bound halves what the count costs a step, and leaves every shorter step's own
 cpu unread, which item 350's attribution read. Optional, after M23.
 [O153](../../appendix/optimizations.md#o153-always-on-measuring-logic-behind-a-feature-flag-measured)
@@ -741,7 +744,7 @@ flowchart TB
         O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
         O145["✅ O145 Partitions together<br>in a step (optional)"]:::done
         O150["✅ O150 No merge read of a row<br>an insert replaces (optional)"]:::done
-        O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
+        O151["✅ O151 WAL syncs bound by a<br>loaded 970 EVO, opt-in (optional)"]:::done
         O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
         O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
         O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done

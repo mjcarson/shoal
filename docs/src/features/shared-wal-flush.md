@@ -7,7 +7,9 @@ round 13 believed about a sync. The code is in `f03f938` and was removed in the 
 
 **Brought back as an opt-in in 2026-11, [F138](wal-segments-written-ahead.md).** Item 351 found a load
 the WAL does bind, M23's cell in the 970 EVO's loaded state, and O151's probe there met the rule the
-user set for building it again. `buffered` stays the default.
+user set for building it again. `buffered` stays the default. On the lab (2026-11-09) shared doubled the
+cell's inserts and lost round 14's mixed bench again, its write p99 2.15 times buffered's, and `direct`
+lost it too, so both stay opt-ins.
 
 ## Context
 

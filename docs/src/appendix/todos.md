@@ -3695,7 +3695,8 @@ something names what does.
 the WAL once the drive was loaded ([O151](optimizations.md#o151-a-zen1-nodes-wal-syncs-are-bound-by-its-970-evos-flushes-once-the-drive-is-loaded)),
 and a probe there found direct writes into blocks written ahead committing 2.2 times what buffered
 appends did, a shared flush the same at 2.4 times fewer flushes. `cluster.replication.wal_mode: direct
-| shared`, buffered unless named. A writer shared by a device's shards, the dearer half, is not built.
+| shared`, buffered unless named. On the lab (2026-11-09) shared doubled the cell's inserts, and both modes
+lost the mixed bench's write tail, so buffered stays the default. A writer shared by a device's shards, the dearer half, is not built.
 
 [X10](../object-storage/stripe-row-costs.md#1-rows-a-second-a-group) saw the same from the object
 store's side, without a merge in the way: thirty-two writers spread over every group of a table

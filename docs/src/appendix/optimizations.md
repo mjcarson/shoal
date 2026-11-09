@@ -5189,7 +5189,7 @@ its reads; what the reads saved is the drive's time beside them and a little cpu
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Found by [item 351](resolved/the-cells-fall-is-the-drives.md)'s run (2026-11-01). **Probed** (2026-11-08): on titan's loaded 970 EVO one flush covering five writers' direct writes committed 2.3 times what their own buffered syncs did, disjoint, so the user's rule builds F60's `direct` and `shared` modes as an opt-in `cluster.replication.wal_mode`, buffered unless set. **Built** (2026-11-08) as [F138](../features/wal-segments-written-ahead.md), ~~to be A/B'd on the lab against buffered on the cell alone and the mixed bench~~ A/B'd on the lab against buffered. **On the cell alone** (2026-11-09) shared inserted 1.94 times as many rows a second at 0.59 times the insert p99, disjoint; its reads, at twice the rate in the cell's closed loop, had 1.65 times the read p99. The mixed bench decides with it |
+| **Rank** | ~~**after M23**, optional.~~ Found by [item 351](resolved/the-cells-fall-is-the-drives.md)'s run (2026-11-01). **Probed** (2026-11-08): on titan's loaded 970 EVO one flush covering five writers' direct writes committed 2.3 times what their own buffered syncs did, disjoint, so the user's rule builds F60's `direct` and `shared` modes as an opt-in `cluster.replication.wal_mode`, buffered unless set. **Built** (2026-11-08) as [F138](../features/wal-segments-written-ahead.md), ~~to be A/B'd on the lab against buffered on the cell alone and the mixed bench~~ A/B'd on the lab against buffered. **On the cell alone** (2026-11-09) shared inserted 1.94 times as many rows a second at 0.59 times the insert p99, disjoint; its reads, at twice the rate in the cell's closed loop, had 1.65 times the read p99. ~~The mixed bench decides with it~~ **On the mixed bench** (2026-11-09) shared ran 0.67 times the operations a second at 2.15 times the write p99, and `direct` 0.86 times at 2.26, each tail disjoint. Neither wins it, so O151 is **measured, not taken as the default**: `buffered` stays the default and F138 an opt-in, as the user's rule has it |
 | **Impact** | Measured on the lab. Under M23's cell alone (about 2,470 inserts a second through three nodes at factor 3), each Zen1 node's five shards synced their WALs about 592 times a second, one device flush each, at 0.82 ms a flush: 0.49 s of every second. About 75 s into the cell's synced writes the 970 EVO's flush went to 2.83 ms ([X6](../object-storage/device-store-ssd.md#two-things-about-the-labs-970-evos)'s loaded state), and the drive then gave 324 a second, 0.92 s of every second. A WAL batch's write and sync went from 6.1 to 13.2 ms, its appends from 3.96 to 4.35, and the cell's inserts from 2,471 to 1,454 a second. Each shard's writer flushes for itself, so the drive completes five flushes where one covers the same writes |
 | **Difficulty** | M |
 | **Depends on** | nothing |
@@ -5249,6 +5249,53 @@ europa's Optane wrote 0.93 to 0.94 times. Every node held about 1.55 times the m
 keeps every row it inserts and shared inserted twice as many. The NVMe's flushes were not counted: the run went
 from a copy of the lab script without its sampler beside it, so no round's sampler started. The bytes written are
 each capture's device counters. On the cell, shared wins on writes, and the mixed bench decides with it.
+
+**The mixed bench** (2026-11-09). F138's build (`3f87e3ff`) on both sides, eight side-rounds in the order A B B A A B B A. Each was a
+TMDB side cluster on `tmdb_cluster.yaml`'s hosts, cores and commit delays, bootstrapped fresh in its side's
+mode, then the whole csv loaded (1,188,548 movies, about 55 s) and 120 s of the loader's `drive` at its
+default mix (gets 70, keywords 15, updates 10, inserts 5; eight workers, 128 queries each in flight), every
+host's whole NVMe sampled each second (`MIXED_ONLY=1` in `m23-lab.sh`, `mixed-ab-report.py`). This is round
+14's bench, which [F60](../features/shared-wal-flush.md) lost on. The bench begins about 55 s into the load's
+synced writes and so crosses the 970 EVO's change of flush early in its 120 s. Shared against buffered first
+(`shoal-spike-scan/results/o151-mixed/`), medians and ranges:
+
+| Figure | Buffered | Shared | Shared / buffered | Disjoint |
+| --- | --- | --- | --- | --- |
+| the bench's operations a second | 66,930 [59,893, 73,046] | 44,522 [42,439, 57,941] | 0.67 | yes |
+| gets a second | 46,853 [41,928, 51,130] | 31,161 [29,703, 40,565] | 0.67 | yes |
+| get p99 ms | 47.7 [44.3, 54.0] | 40.6 [38.0, 49.0] | 0.85 | no |
+| keyword p99 ms | 59.1 [57.4, 65.6] | 53.5 [51.0, 62.5] | 0.91 | no |
+| update p99 ms | 1,270 [1,176, 1,378] | 2,738 [1,879, 2,933] | 2.16 | yes |
+| insert p99 ms | 1,270 [1,180, 1,377] | 2,733 [1,882, 2,949] | 2.15 | yes |
+| the load's seconds | 53.5 [50, 54] | 55.5 [53, 60] | 1.04 | no |
+| hyperion's flushes a second, the bench | 526 [519, 532] | 790 [697, 825] | 1.50 | yes |
+| titan's flushes a second, the bench | 429 [342, 533] | 523 [355, 708] | 1.22 | no |
+
+Shared lost the bench. It ran two thirds of buffered's operations a second, and its writes' p99 was more than
+twice buffered's, both disjoint. Its writes' p50 was lower (5.9 to 7.1 ms against 14.8 to 18.5). Two of its
+rounds shed writes from a group's full log queue, and one of those gave some up at their deadline; no buffered
+round did either. Its reads' tails were lower only because there were fewer of them. The probe had put most of
+O151's gain in the direct writes rather than the sharing, so `direct` against buffered was run the same way
+next (`shoal-spike-scan/results/o151-mixed-direct/`):
+
+| Figure | Buffered | Direct | Direct / buffered | Disjoint |
+| --- | --- | --- | --- | --- |
+| the bench's operations a second | 76,770 [67,731, 84,250] | 66,102 [56,548, 71,356] | 0.86 | no |
+| get p99 ms | 48.0 [46.6, 51.0] | 39.2 [37.6, 41.7] | 0.82 | yes |
+| keyword p99 ms | 55.4 [52.0, 59.6] | 51.2 [46.6, 52.9] | 0.92 | no |
+| update p99 ms | 823 [671, 1,106] | 1,846 [1,652, 3,070] | 2.24 | yes |
+| insert p99 ms | 818 [666, 1,107] | 1,847 [1,645, 3,023] | 2.26 | yes |
+| the load's seconds | 55 [54, 58] | 56.5 [51, 61] | 1.03 | no |
+| titan's flushes a second, the bench | 292 [284, 316] | 513 [466, 559] | 1.75 | yes |
+| hyperion's flushes a second, the bench | 292 [287, 492] | 503 [472, 807] | 1.73 | no |
+
+Direct lost the bench's write tail too, at 2.26 times buffered's, disjoint, though its operations a second
+overlap buffered's. One of its rounds shed writes as shared's did. Under the bench's thousand writes in flight, each direct mode reached the Zen1 hosts'
+NVMe as more flushes a second than buffered's syncs did; why is not measured here. Buffered's own figures
+moved between the two runs (66,930 and 76,770 operations a second), which is why each mode is read only
+against the buffered rounds beside it. Neither mode wins the mixed bench, so by the user's rule `buffered`
+stays the default. [F138](../features/wal-segments-written-ahead.md) stays an opt-in for a node whose writes
+are few at a time, as the cell's are.
 
 ### O152. A step's own cpu read only past its bound
 

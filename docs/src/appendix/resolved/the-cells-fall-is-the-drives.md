@@ -205,9 +205,11 @@ resident memory was 0.65 of a node's ([the record](../../future-work/scans/m23-e
   arm's inserts fell inside its measured window. The earliest fall the warmup has met is 67 s into an
   arm, and fio's latest was 110 s, after a drive's partial rest. A round whose fall shows inside a
   measured window says so in its report.
-- **Whether a node should flush once a device in the loaded state**:
+- ~~**Whether a node should flush once a device in the loaded state**:
   [O151](../optimizations.md#o151-a-zen1-nodes-wal-syncs-are-bound-by-its-970-evos-flushes-once-the-drive-is-loaded),
-  optional, after M23.
+  optional, after M23.~~ Measured (2026-11-09): built as the opt-in
+  [F138](../../features/wal-segments-written-ahead.md), a shared flush doubled the cell's inserts in the
+  loaded state and lost the mixed bench's write tail, so a node flushes for each shard unless it opts in.
 - **What the scans' decisions rested on.** Q34's reading was that "the insert tail is the scan's
   reads beside the WAL's flushes on one device", and it came from X16's 1.60. That reading is now
   about a tenth of the scan's own cost, and the rest is the drive's change of state. X18's SSD
@@ -219,7 +221,10 @@ resident memory was 0.65 of a node's ([the record](../../future-work/scans/m23-e
   - [O150](../optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole),
     a merge reading the archived row an insert replaces whole, applied on 2026-11-08: 0.97 device reads
     an overwrite before and 0.03 after on the Zen1 hosts;
-  - O151.
+  - [O151](../optimizations.md#o151-a-zen1-nodes-wal-syncs-are-bound-by-its-970-evos-flushes-once-the-drive-is-loaded),
+    a node's WAL syncs bound by its 970 EVO's flushes, built as the opt-in
+    [F138](../../features/wal-segments-written-ahead.md) (2026-11-08) and measured, not taken as the default
+    (2026-11-09).
 
 ## Tests
 

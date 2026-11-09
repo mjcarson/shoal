@@ -99,8 +99,12 @@ The mode is a node's, in its `shoal.yml` (`cluster.replication.wal_mode`), or an
   (`FlushGroup::counts`) and read by its tests alone; the lab reads the whole NVMe's flushes from
   `/proc/diskstats`.
 - ~~**Not yet judged on the lab as a node.** The A/B, the cell alone and the mixed bench in each mode
-  against buffered, is recorded below once run.~~ **Judged on the cell alone so far** (2026-11-09,
-  Performance); the mixed bench is next.
+  against buffered, is recorded below once run.~~ **Judged on the lab** (2026-11-09, Performance):
+  shared wins the cell's writes and loses the mixed bench, so `buffered` stays the default.
+- **Neither mode wins a deep write load.** Under round 14's mixed bench, a thousand writes in flight,
+  shared ran 0.67 times buffered's operations a second at 2.15 times its write p99, and `direct` 0.86
+  times at 2.26, each tail disjoint. Both reached the device as more flushes a second than buffered's
+  syncs did. A node opts in only where its writes are few at a time, as the cell's are.
 - **A shared node's reads run at twice the rate in the cell's closed loop**, at 1.65 times the read p99.
   That is not a read made slower at the same load, and no read was compared at the same rate.
 
@@ -120,8 +124,8 @@ The mode is a node's, in its `shoal.yml` (`cluster.replication.wal_mode`), or an
 
 ## Performance
 
-The probe above, on titan's loaded 970 EVO, then the lab's A/B of the cell alone in each mode against
-buffered. The mixed bench's is recorded here once run.
+The probe above, on titan's loaded 970 EVO, then the lab's A/Bs: the cell alone, shared against buffered,
+and round 14's mixed bench, shared and then `direct` against buffered.
 
 **The cell alone** (2026-11-09, `shoal-spike-scan/results/o151-ab/`): this build on both sides, buffered
 against shared, four side-rounds each in the order A B B A A B B A. Each arm was warmed 100 s past the 970 EVO's
@@ -139,6 +143,37 @@ carries the run and what each figure means. Medians and ranges:
 | insert100, inserts a second | 3,567 [3,532, 3,589] | 6,873 [6,061, 6,959] | 1.93 | yes |
 | insert100, insert p99 ms | 17.6 [17.5, 17.7] | 11.1 [10.8, 14.2] | 0.63 | yes |
 | titan's MiB written a second, rw50 | 13.8 [13.7, 14.0] | 32.1 [32.0, 32.2] | 2.32 | yes |
+
+**The mixed bench** (2026-11-09, `shoal-spike-scan/results/o151-mixed/` and `o151-mixed-direct/`): this build
+on both sides, eight side-rounds ABBA each, every round a TMDB side cluster in its mode, the whole csv
+loaded and 120 s of the loader's `drive`, eight workers of 128 queries in flight. Shared against buffered:
+
+| Figure | Buffered | Shared | Shared / buffered | Disjoint |
+| --- | --- | --- | --- | --- |
+| the bench's operations a second | 66,930 [59,893, 73,046] | 44,522 [42,439, 57,941] | 0.67 | yes |
+| gets a second | 46,853 [41,928, 51,130] | 31,161 [29,703, 40,565] | 0.67 | yes |
+| get p99 ms | 47.7 [44.3, 54.0] | 40.6 [38.0, 49.0] | 0.85 | no |
+| keyword p99 ms | 59.1 [57.4, 65.6] | 53.5 [51.0, 62.5] | 0.91 | no |
+| update p99 ms | 1,270 [1,176, 1,378] | 2,738 [1,879, 2,933] | 2.16 | yes |
+| insert p99 ms | 1,270 [1,180, 1,377] | 2,733 [1,882, 2,949] | 2.15 | yes |
+| the load's seconds | 53.5 [50, 54] | 55.5 [53, 60] | 1.04 | no |
+| hyperion's flushes a second, the bench | 526 [519, 532] | 790 [697, 825] | 1.50 | yes |
+| titan's flushes a second, the bench | 429 [342, 533] | 523 [355, 708] | 1.22 | no |
+
+`direct` against buffered, another run:
+
+| Figure | Buffered | Direct | Direct / buffered | Disjoint |
+| --- | --- | --- | --- | --- |
+| the bench's operations a second | 76,770 [67,731, 84,250] | 66,102 [56,548, 71,356] | 0.86 | no |
+| get p99 ms | 48.0 [46.6, 51.0] | 39.2 [37.6, 41.7] | 0.82 | yes |
+| keyword p99 ms | 55.4 [52.0, 59.6] | 51.2 [46.6, 52.9] | 0.92 | no |
+| update p99 ms | 823 [671, 1,106] | 1,846 [1,652, 3,070] | 2.24 | yes |
+| insert p99 ms | 818 [666, 1,107] | 1,847 [1,645, 3,023] | 2.26 | yes |
+| the load's seconds | 55 [54, 58] | 56.5 [51, 61] | 1.03 | no |
+| titan's flushes a second, the bench | 292 [284, 316] | 513 [466, 559] | 1.75 | yes |
+| hyperion's flushes a second, the bench | 292 [287, 492] | 503 [472, 807] | 1.73 | no |
+
+Neither mode wins it, so `buffered` stays the default.
 
 ## Tests
 
