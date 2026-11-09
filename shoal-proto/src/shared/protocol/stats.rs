@@ -1205,14 +1205,6 @@ pub struct StepSample {
     /// [`STEP_BOUNDS_US`] by the wall and zero for every other
     /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
     pub kernel: KernelEvents,
-    /// Whether its own cpu went unread, `cpu_ns` zero: a step under the first of
-    /// [`STEP_BOUNDS_US`] by the wall that was neither sampled nor taught its table's cost, whose own
-    /// cpu nothing judges ([O152](../../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound));
-    /// false in a figure from before O152, which read every step's
-    pub cpu_unread: bool,
-    /// Whether it was one of the steps its shard reads the own cpu of one in eight, whatever their
-    /// length, so its kind's mean own cpu is read from them unbiased (O152)
-    pub sampled: bool,
 }
 
 impl StepSample {
@@ -1238,13 +1230,8 @@ pub struct StepTotals {
     pub steps: u64,
     /// Their wall time, in nanoseconds
     pub wall_ns: u64,
-    /// Their own cpu, in nanoseconds, of the steps whose own cpu was read
+    /// Their own cpu, in nanoseconds
     pub cpu_ns: u64,
-    /// The steps whose own cpu was read: since
-    /// [O152](../../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound)
-    /// the long, the sampled and the teaching ones; zero in a figure from before it, which read
-    /// every step's, `steps` of them
-    pub cpu_steps: u64,
     /// The resident keys they looked at
     pub keys: u64,
     /// The rows they copied off the loop
@@ -1263,11 +1250,7 @@ impl StepTotals {
         // every figure saturates rather than wrap: they only grow
         self.steps = self.steps.saturating_add(1);
         self.wall_ns = self.wall_ns.saturating_add(sample.wall_ns);
-        // its own cpu only where it was read (O152)
-        if !sample.cpu_unread {
-            self.cpu_ns = self.cpu_ns.saturating_add(sample.cpu_ns);
-            self.cpu_steps = self.cpu_steps.saturating_add(1);
-        }
+        self.cpu_ns = self.cpu_ns.saturating_add(sample.cpu_ns);
         self.keys = self.keys.saturating_add(sample.keys);
         self.rows = self.rows.saturating_add(sample.rows);
         self.bytes = self.bytes.saturating_add(sample.bytes);
@@ -1283,7 +1266,6 @@ impl StepTotals {
         self.steps = self.steps.saturating_add(other.steps);
         self.wall_ns = self.wall_ns.saturating_add(other.wall_ns);
         self.cpu_ns = self.cpu_ns.saturating_add(other.cpu_ns);
-        self.cpu_steps = self.cpu_steps.saturating_add(other.cpu_steps);
         self.keys = self.keys.saturating_add(other.keys);
         self.rows = self.rows.saturating_add(other.rows);
         self.bytes = self.bytes.saturating_add(other.bytes);
@@ -1319,10 +1301,6 @@ pub struct StepFigures {
     /// The steps past the first of [`STEP_BOUNDS_US`] by the wall whose thread was switched off its
     /// cpu inside them, given up or taken
     pub past_switched: u64,
-    /// The steps sampled one in eight whatever their length, every one's own cpu read, from which
-    /// a kind's mean own cpu is read unbiased: `sampled.cpu_ns / sampled.wall_ns` of `all.wall_ns`
-    /// ([O152](../../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound))
-    pub sampled: StepTotals,
 }
 
 impl StepFigures {
@@ -1332,12 +1310,8 @@ impl StepFigures {
     ///
     /// * `sample` - The step, as its clock read it
     pub fn count(&mut self, sample: &StepSample) {
-        // the step among every step, among the sampled ones if it was, and among the long ones if it
-        // passed the first bound
+        // the step among every step, and among the long ones if it passed the first bound
         self.all.add(sample);
-        if sample.sampled {
-            self.sampled.add(sample);
-        }
         let (wall_us, cpu_us) = (sample.wall_us(), sample.cpu_us());
         if wall_us > STEP_BOUNDS_US[0] {
             self.long.add(sample);
@@ -1375,7 +1349,6 @@ impl StepFigures {
         // the totals and the bounds summed
         self.all.absorb(&other.all);
         self.long.absorb(&other.long);
-        self.sampled.absorb(&other.sampled);
         for (past, more) in self.past.iter_mut().zip(other.past) {
             *past = past.saturating_add(more);
         }
@@ -1889,16 +1862,8 @@ pub struct StepCounts {
     pub steps: u64,
     /// Their wall time, in nanoseconds
     pub wall_ns: u64,
-    /// Their own cpu, in nanoseconds, of the steps whose own cpu was read
+    /// Their own cpu, in nanoseconds
     pub cpu_ns: u64,
-    /// The steps whose own cpu was read, zero in a figure from before O152, which read every one's
-    pub cpu_steps: u64,
-    /// The steps sampled one in eight, and their wall and own cpu, in nanoseconds (O152)
-    pub sampled_steps: u64,
-    /// The sampled steps' wall time, in nanoseconds
-    pub sampled_wall_ns: u64,
-    /// The sampled steps' own cpu, in nanoseconds
-    pub sampled_cpu_ns: u64,
     /// The steps past the first of [`STEP_BOUNDS_US`] by the wall
     pub past: u64,
     /// The steps past the first of [`STEP_BOUNDS_US`] by their own cpu
@@ -1923,10 +1888,6 @@ impl StepCounts {
             steps: figures.all.steps,
             wall_ns: figures.all.wall_ns,
             cpu_ns: figures.all.cpu_ns,
-            cpu_steps: figures.all.cpu_steps,
-            sampled_steps: figures.sampled.steps,
-            sampled_wall_ns: figures.sampled.wall_ns,
-            sampled_cpu_ns: figures.sampled.cpu_ns,
             past: figures.past[0],
             past_cpu: figures.past_cpu[0],
             past_cpu_faulted: figures.past_cpu_faulted,
@@ -3034,45 +2995,6 @@ mod tests {
         assert_eq!((read.steps, read.captures, read.encodes), (4, StepFigures::default(), StepFigures::default()));
     }
 
-    /// A step whose own cpu went unread counts its wall and none of its cpu, among the steps whose cpu
-    /// was read none of it, and a sampled step counts among its kind's sampled steps too, which a
-    /// kind's unbiased mean own cpu is read from; a figure from before O152 reads with none sampled
-    /// ([O152](../../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound))
-    #[test]
-    fn a_steps_unread_cpu_counts_nowhere_and_a_sampled_step_among_its_samples() {
-        let mut figures = StepFigures::default();
-        // a short step read because it was sampled, one read because it taught, and two unread
-        figures.count(&StepSample { wall_ns: 40_000, cpu_ns: 36_000, sampled: true, ..StepSample::default() });
-        figures.count(&StepSample { wall_ns: 50_000, cpu_ns: 48_000, ..StepSample::default() });
-        figures.count(&StepSample { wall_ns: 30_000, cpu_unread: true, ..StepSample::default() });
-        figures.count(&StepSample { wall_ns: 20_000, cpu_unread: true, ..StepSample::default() });
-        // every step's wall, the read steps' cpu alone
-        assert_eq!((figures.all.steps, figures.all.wall_ns), (4, 140_000));
-        assert_eq!((figures.all.cpu_steps, figures.all.cpu_ns), (2, 84_000));
-        // the sampled one among its kind's samples, the rest not
-        assert_eq!((figures.sampled.steps, figures.sampled.wall_ns, figures.sampled.cpu_ns), (1, 40_000, 36_000));
-        assert_eq!(figures.past_cpu, [0, 0, 0]);
-        // a second shard's add up, and a shard's counts carry them
-        let mut node = figures;
-        node.absorb(&figures);
-        assert_eq!((node.all.cpu_steps, node.sampled.steps, node.sampled.cpu_ns), (4, 2, 72_000));
-        let counts = StepCounts::of(&node);
-        assert_eq!(
-            (counts.cpu_steps, counts.sampled_steps, counts.sampled_wall_ns, counts.sampled_cpu_ns),
-            (4, 2, 80_000, 72_000)
-        );
-        // a figure from before O152 reads with no step's cpu said to be read and none sampled, which a
-        // reader takes as every step's read, as it was
-        let mut old = serde_json::to_value(figures).expect("figures as json");
-        let fields = old.as_object_mut().expect("an object");
-        fields.remove("sampled");
-        fields["all"].as_object_mut().expect("totals").remove("cpu_steps");
-        let read: StepFigures = serde_json::from_value(old).expect("read without them");
-        assert_eq!((read.all.cpu_steps, read.sampled), (0, StepTotals::default()));
-        let sample: StepSample = serde_json::from_str(r#"{"wall_ns":5,"cpu_ns":4}"#).expect("a sample from before");
-        assert!(!sample.cpu_unread && !sample.sampled);
-    }
-
     /// What the kernel did inside a step past 100 µs is summed among its kind's long steps: those
     /// past the bound on their own cpu that faulted, those whose thread was switched off its cpu,
     /// and every fault and switch; a short step's events count nowhere, shards' add up, the longest
@@ -3125,13 +3047,11 @@ mod tests {
                 steps: 4,
                 wall_ns: 800_000,
                 cpu_ns: 570_000,
-                cpu_steps: 4,
                 past: 3,
                 past_cpu: 2,
                 past_cpu_faulted: 1,
                 past_switched: 1,
                 past_faults: 41,
-                ..StepCounts::default()
             }
         );
         assert!(!kept.is_idle());

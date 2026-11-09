@@ -232,6 +232,8 @@ notes of #253's and F94's runs name only some of their failures.
 | ws15 | the workspace with [F134](../features/walked-records-uncopied.md) and [item 376](resolved/dead-archived-bytes-counted.md)'s fix on `915a10ad`, as ws1, before their commit | 2026-11-08 | 1 of 3,100: `a_routed_clients_strong_reads_follow_a_lead_moved_back`, Fixture, the row's own premise ([single failures](#single-failures)); passing again at three threads and alone |
 | O154u | `cargo test -p shoal-core --lib -- index:: walk:: storage::fs::` at the default 32 threads, nine runs while [F136](../features/capture-allocates-nothing.md) was verified, not as ws1 | 2026-11-08 | failures in six of the nine, 1 to 39 tests each: every one *Cannot allocate memory (os error 12)* at `LocalExecutor::default()`, before the test's own code, the user's 8 MiB of locked memory that io_uring charges each of the 132 tests' rings at once; none in three runs at six threads, which every documented run takes |
 | ws17 | the workspace with the scans plan's *After M23, optional* box (O150, F136, F137, O152, O153's fixes, O155's figures) on `03953a02`, as ws1 | 2026-11-08 | 0 of 3,121 |
+| ws18 | the workspace with O155's floor and [F138](../features/wal-segments-written-ahead.md) on `cf9aaafc`, as ws1 | 2026-11-08 | 0 of 3,130 |
+| ws19 | the workspace with [O152](optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound) reverted on `bf783364`, as ws1, before the revert's commit | 2026-11-09 | 0 of 3,128 |
 
 ## Left the page
 

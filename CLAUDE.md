@@ -1417,10 +1417,6 @@ cargo tree -p shoal-loadgen | grep -c glommio     # 0
 # and `ReadVerb::Walks` reads a standalone shard's figures
 cargo test -p shoal-proto --lib a_step_is_counted_by_its_kind_wall_and_own_cpu
 cargo test -p shoal-core --lib a_threads_own_cpu_leaves_out_its_sleep
-# and since O152 a step's own cpu read at its stop only where it is judged, sampled one in eight, or teaches, an unread
-# step's counting nowhere its cpu would
-cargo test -p shoal-core --lib a_steps_own_cpu_is_read_only_where_it_is_judged_sampled_or_taught
-cargo test -p shoal-proto --lib a_steps_unread_cpu_counts_nowhere_and_a_sampled_step_among_its_samples
 cargo test -p shoal --test scan_encodes a_step_is_counted_by_its_kind_with_its_own_cpu
 # and since item 353 a long step's own page faults and switches (`getrusage(RUSAGE_THREAD)` before a step and, past 100 us
 # by the wall, after it: `past_kernel`, `past_cpu_faulted`, `past_switched`), and a node's scan steps by shard beside each
@@ -2056,11 +2052,9 @@ go through `shoal`.**
     [F130](docs/src/features/loop-steps-by-kind.md) every step a page holds its loop for is counted by
     its kind, its thread's own cpu beside its wall (`server/step_clock.rs`): **a step's clock is
     started and stopped on its loop's thread with nothing awaited between**, and `steps`,
-    `steps_past` and `longest_step_us` keep counting every step by the wall. Since
-    [O152](docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound) **a step's own cpu is
-    read at its stop only past 100 µs by the wall, for one step in eight of each kind (`StepFigures::sampled`), or for
-    an encode step that teaches its table's cost** (`CpuRead`, `EncodeCosts::teaches`), and **an unread step's cpu is
-    never counted as its wall** (`StepSample::cpu_unread`, `StepTotals::cpu_steps`). Since item 353 a long
+    `steps_past` and `longest_step_us` keep counting every step by the wall. **Every step's own cpu is read at its
+    stop**: [O152](docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound)'s read only past
+    100 µs, sampled or teaching, was measured on the lab and not taken. Since item 353 a long
     step's page faults and switches are read from its thread's counters outside its clock, **the
     stop's read only past 100 µs by the wall**, and a node keeps its scan steps by shard beside each
     shard's pinned cpu (`pinned_cpu`, `NodeStats::scan_steps_by_shard`). Since item 353's fix a capture

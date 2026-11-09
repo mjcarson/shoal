@@ -61,7 +61,7 @@ use crate::server::budget::{Permit, Shed, DRAW_WAIT};
 use crate::server::conf::Scans;
 use crate::server::faults;
 use crate::server::scans::{PagePace, PageWatch};
-use crate::server::step_clock::{CpuRead, StepClock};
+use crate::server::step_clock::StepClock;
 use crate::server::steps::{Steps, STEP};
 use crate::shared::protocol::admin::{
     AdminError, AdminKind, AdminOutcome, AdminRequest, AdminResponse, WalkAnswer, WalkClass, WalkedStripe,
@@ -105,11 +105,6 @@ pub const ENCODE_ROWS_WHOLE: usize = 2 * ENCODE_ROWS_FIRST;
 /// The fewest rows a step must have encoded for its time to say what a row costs, so the step's
 /// lookup of its key is no large part of what it shows
 const ENCODE_ROWS_LEARNED: u32 = 8;
-
-/// One step in this many of each kind has its own cpu read whatever its length, from which its
-/// kind's mean own cpu is read unbiased; every other step under 100 µs by the wall goes unread
-/// unless it teaches ([O152](../../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound))
-pub const CPU_SAMPLE_EVERY: u64 = 8;
 
 /// The most planned partitions one encode step takes: the one its page's merge reached and the small
 /// ones after it, each looked up fresh and taken whole
@@ -606,26 +601,6 @@ pub(super) struct EncodeCosts {
 }
 
 impl EncodeCosts {
-    /// Whether a step of a table that encoded some rows teaches what a row costs, so its own cpu has
-    /// to be read at its stop ([O152](../../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound))
-    ///
-    /// Too few rows say more about the step's lookup than about a row, unless they were every row
-    /// the table's cost let the step take: then the cost is what held them few, and only such a step
-    /// can show it was wrong, or one slow first step would hold the table's steps at a row or two for
-    /// the shard's life ([item 372](../../../../docs/src/appendix/resolved/encode-cost-relearned.md)); a
-    /// step of several partitions its rows allowance ended is such a step, however few it took, and a
-    /// step of no rows never teaches.
-    ///
-    /// # Arguments
-    ///
-    /// * `table` - The table
-    /// * `rows` - How many rows the step encoded
-    /// * `held_by_rows` - Whether the rows its table's cost allowed are what ended it
-    fn teaches(&self, table: TableId, rows: u32, held_by_rows: bool) -> bool {
-        let allowed = u32::try_from(self.rows_of(table)).unwrap_or(u32::MAX);
-        rows > 0 && (rows >= ENCODE_ROWS_LEARNED || rows >= allowed || held_by_rows)
-    }
-
     /// The most rows a step of a table's partition takes: as many as [`ENCODE_TIME`] holds at
     /// what a row of the table has shown it costs, at least one, or [`ENCODE_ROWS_FIRST`] before
     /// its steps have shown it
@@ -665,7 +640,13 @@ impl EncodeCosts {
     /// * `rows` - How many rows it encoded
     /// * `held_by_rows` - Whether the rows its table's cost allowed are what ended the step
     fn learn(&mut self, table: TableId, held: Duration, rows: u32, held_by_rows: bool) {
-        if !self.teaches(table, rows, held_by_rows) {
+        // too few rows say more about the step's lookup than about a row, unless they were every row
+        // the table's cost let the step take: then the cost is what held them few, and only such a
+        // step can show it was wrong, or one slow first step would hold the table's steps at a row
+        // or two for the shard's life ([item 372](../../../../docs/src/appendix/resolved/encode-cost-relearned.md));
+        // a step of several partitions its rows allowance ended is such a step, however few it took
+        let allowed = u32::try_from(self.rows_of(table)).unwrap_or(u32::MAX);
+        if rows == 0 || (rows < ENCODE_ROWS_LEARNED && rows < allowed && !held_by_rows) {
             return;
         }
         let shown = (u64::try_from(held.as_nanos()).unwrap_or(u64::MAX) / u64::from(rows)).max(1);
@@ -702,29 +683,9 @@ pub(super) struct Walks {
     /// report carries, so a long step can be read beside that cpu's interrupts
     /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
     cpu: Option<u32>,
-    /// The steps of each kind begun, a capture's and an encode step's, which pick the one in
-    /// [`CPU_SAMPLE_EVERY`] whose own cpu is read whatever its length (O152)
-    begun: [u64; 2],
 }
 
 impl Walks {
-    /// Whether the next step of a kind is one of its sampled steps, its own cpu read whatever its
-    /// length: the first, and one in [`CPU_SAMPLE_EVERY`] after it
-    /// ([O152](../../../../docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound))
-    ///
-    /// # Arguments
-    ///
-    /// * `kind` - The step's kind
-    fn sampled(&mut self, kind: StepKind) -> bool {
-        let begun = &mut self.begun[match kind {
-            StepKind::Capture => 0,
-            StepKind::Encode => 1,
-        }];
-        let sampled = *begun % CPU_SAMPLE_EVERY == 0;
-        *begun = begun.wrapping_add(1);
-        sampled
-    }
-
     /// No page being read yet, under this node's settings for scans
     ///
     /// # Arguments
@@ -742,7 +703,6 @@ impl Walks {
             encodes: EncodeCosts::default(),
             shard,
             cpu,
-            begun: [0; 2],
         }
     }
 
@@ -1422,21 +1382,7 @@ where
         }
         // a test may lengthen the step inside its clock, on its cpu or off it
         faults::stretch_step(StepKind::Encode);
-        // its own cpu read where it is sampled or teaches its table's cost, else only past its bound
-        // (O152); whether it teaches is known before its clock stops
-        let teaches = took.is_some_and(|took| {
-            self.walks
-                .encodes
-                .teaches(ask.table, took.encoded_rows, took.held_by_rows)
-        });
-        let read = if self.walks.sampled(StepKind::Encode) {
-            CpuRead::Sampled
-        } else if teaches {
-            CpuRead::Always
-        } else {
-            CpuRead::PastBound
-        };
-        let time = clock.stop(read);
+        let time = clock.stop();
         // an encode step of its page's class: every key it looked up again, and what it copied off
         // the loop
         let (rows, bytes) = answers
@@ -1448,10 +1394,10 @@ where
         self.walks.class_figures(ask.class).resident_bytes += bytes;
         // what its rows cost the loop on its own cpu, which sizes the table's next steps (items
         // 347, 350 and 372)
-        if let (Some(took), Some(cpu_ns)) = (took, time.cpu_ns) {
+        if let Some(took) = took {
             self.walks
                 .encodes
-                .learn(ask.table, Duration::from_nanos(cpu_ns), took.encoded_rows, took.held_by_rows);
+                .learn(ask.table, Duration::from_nanos(time.cpu_ns), took.encoded_rows, took.held_by_rows);
         }
         // the page waits for it on its own task, which a dropped reply fails
         let _ = ask.reply.send(answers);
@@ -1550,13 +1496,7 @@ where
         let captured = self.tables.walk_tablet(table, &bounds);
         // a test may lengthen the step inside its clock, on its cpu or off it
         faults::stretch_step(StepKind::Capture);
-        // its own cpu read where it is sampled, else only past its bound (O152)
-        let read = if self.walks.sampled(StepKind::Capture) {
-            CpuRead::Sampled
-        } else {
-            CpuRead::PastBound
-        };
-        let time = clock.stop(read);
+        let time = clock.stop();
         let held = time.wall;
         // a capture that failed held the loop all the same, so it is a step its class held it for
         let mut pending = match captured {

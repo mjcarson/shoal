@@ -5301,7 +5301,7 @@ are few at a time, as the cell's are.
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Found while [F130](../features/loop-steps-by-kind.md) was built (2026-11-01). **Built** (2026-11-08), to be measured on the lab: the stop's read only past the bound, for one step in eight, or for an encode step that teaches |
+| **Rank** | ~~**after M23**, optional.~~ Found while [F130](../features/loop-steps-by-kind.md) was built (2026-11-01). ~~**Built** (2026-11-08), to be measured on the lab: the stop's read only past the bound, for one step in eight, or for an encode step that teaches~~ **Measured, not taken** (2026-11-08), and reverted: on the lab it left the stop's read out of 0.13 steps a partition of a `Keyword` scan, about 32 µs of the cluster's cpu a second, and nothing the scan, the cell or the nodes' cpu read moved past its noise. It would have made every short step's own cpu an estimate from one in eight, so every stop reads its cpu again, as F130 built it |
 | **Impact** | Measured on the lab. F130 reads a thread's cpu clock (`CLOCK_THREAD_CPUTIME_ID`) at the start and the stop of every step a walk page holds its loop for, a system call each: 0.62 µs a read on titan and hyperion, 0.45 on europa, so 1.25 µs a step on a Zen1 host, 2.5% of the 50 µs an encode step is sized to. Only a step past 100 µs by the wall needs its own cpu to be judged: reading the stop's cpu only then would halve it, to 0.62 µs a step |
 | **Difficulty** | S: `StepClock::stop` takes the bound, and reads the cpu only past it |
 | **Depends on** | nothing |
@@ -5309,7 +5309,7 @@ are few at a time, as the cell's are.
 | **Tradeoff** | Every shorter step's own cpu goes unread, so `all.cpu_ns` would count a short step's wall as its cpu, or be dropped, and the mean step's own cpu that item 350's attribution reads against the long steps' would be gone. ~~Not taken while that attribution needs it.~~ Item 350's attribution is done ([Resolved #350](resolved/encode-copy-deadline.md), 2026-11-01), and it read exactly that: its long steps' rows and cpu a row against every step's. Not taken while [item 353](resolved/capture-allocations.md)'s attribution may need it. The start's read cannot be saved: a step's length is known only at its stop. Item 353's counters of a long step's page faults and switches (2026-11-01) are read this way already, at every start and at the stop only past the bound, since no figure reads a short step's |
 | **Benchmark** | The scan class's steps past 100 µs and W12's cost a partition on M23's rounds again, a node's clock read both ways; and the read's own cost (`clock_gettime` against `Instant::now`, two million reads pinned to a core) |
 
-**As built** (2026-11-08). The tradeoff this entry named, every shorter step's own cpu gone and with it
+**As built** (2026-11-08), and reverted once measured (below). The tradeoff this entry named, every shorter step's own cpu gone and with it
 the mean step's that item 350's attribution read, is met by a sample: one step in eight of each kind has
 its own cpu read whatever its length (`StepFigures::sampled`), the first among them, so a kind's mean
 own cpu is `sampled.cpu_ns / sampled.wall_ns` of `all.wall_ns`, unbiased by length. Item 350's learning
@@ -5322,6 +5322,41 @@ wall when it passes the bound, clamped to it. `m23-report.py` reads the mean fro
 host, on seven in eight of the short steps that do not teach: since
 [F137](../features/encode-steps-together.md) most encode steps of small partitions teach, so it falls
 mostly on captures.
+
+**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`d80b434b`) against after
+(`44f7821a`), four rounds a side in the order A B B A A B B A, each a round's preload and its `Keyword`
+capture, the cell beside a full scan of `Keyword` written into by X16's paced stream, on a cluster
+bootstrapped fresh, the hosts at the `performance` governor (`KEYWORD_ONLY=1 AB_SIDES=1` in `m23-lab.sh`,
+`ab-report.py keyword`, `shoal-spike-scan/results/o152/`). Medians and ranges of the four, every member's
+figures over the arm:
+
+| Figure | Before | After | After / before | Disjoint |
+| --- | --- | --- | --- | --- |
+| `Keyword`'s partitions a second | 396 [305, 408] | 334 [266, 458] | 0.84 | no |
+| node cpu ms a 1,000 partitions, the cell's beside it | 18,650 [17,910, 21,390] | 20,190 [17,740, 22,290] | 1.08 | no |
+| scan steps past 100 µs | 8 [6, 9] | 7 [5, 14] | 0.88 | no |
+| encode steps a resident partition | 0.77 [0.61, 0.84] | 0.76 [0.64, 0.91] | 0.98 | no |
+| encode wall µs a resident partition | 17.7 [11.9, 20.3] | 17.6 [12.9, 22.7] | 1.00 | no |
+| the cell's inserts a second over the scan | 1,581 [1,562, 1,606] | 1,554 [1,542, 1,602] | 0.98 | no |
+| the cell's read p99 ms over the scan | 5.02 [4.89, 5.28] | 5.34 [4.81, 5.44] | 1.07 | no |
+
+After, a scan arm read the stop's cpu for 12.5% of its captures, the sampled eighth, and for 39 to 57% of
+its encode steps, the sampled, the long and those that taught their table's cost: since F137 a step's rows
+allowance ends most `Keyword` steps, and such a step teaches. That left out 0.066 reads a partition at
+captures and 0.061 at encode steps, about 0.08 µs of cpu a partition at titan's 0.63 µs a read, or 32 µs of
+the cluster's cpu a second at the scan's 400 partitions a second, against 18.7 ms of the nodes' cpu a
+partition. No figure the lab reads could show that, and none moved past its noise: after's medians of the
+scan's rate and the nodes' cpu were 0.84 and 1.08 times before's, the ranges overlapping, and round 6, an
+after round, had the best rate of all eight.
+
+By the rule, a change no figure separates is kept only if it removes work and loses no figure. This one
+removed a little, but it made every short step's own cpu, `all.cpu_ns`, an estimate from one step in eight,
+and it added a lookup of a table's cost to every encode step before its stop. The lab met that loss at
+once. The fetch slimmed the after rounds' captures with before's build, which knows neither `sampled` nor
+`cpu_steps`, so those copies read the unread steps' cpu as nothing. The counts above are from the raw
+captures, and the after rounds were slimmed again by their own build. So it is not taken. `StepClock::stop`
+reads the thread's cpu at every stop again, as F130 built it, and `m23-report.py` and `m23-i353-report.py`
+still read the sample in a capture from a build that kept one.
 
 ### O153. Always-on measuring logic behind a feature flag, measured
 
@@ -5338,7 +5373,8 @@ mostly on captures.
 **The inventory** (2026-11-08) is on [the observability page](../operations/observability.md#always-on-figures-and-what-they-cost),
 each primitive timed by `shoal-spike figures` (`shoal-spike/results/o153/`). On europa a step's clock reads
 cost 456 and 345 ns, a wall read 16.5, a relaxed add 1.5; on titan 631, 410, 26.0 and 8.4. What a path pays
-is about 0.8 µs a short walk step and 1.3 µs one whose cpu is read on europa, 1.1 and 1.7 on a Zen1 host,
+is about 1.3 µs a walk step on europa and 1.7 on a Zen1 host (0.8 and 1.1 a short step whose cpu went unread under
+O152, measured and not taken),
 and about 0.1 µs a query, a replicated write or an object operation. Two figures were fixed with no evidence lost: `count_op` made two strings an object operation
 by its owned keys, 21.3 ns on europa and 49.4 on titan, and finds them by name since, 6.2 and 17.4;
 `served_on` took a system call, a lock and an insert every object store request for two tests, 3.8 and
