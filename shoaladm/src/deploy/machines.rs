@@ -12,7 +12,7 @@
 use color_eyre::eyre::bail;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::inventory::{Inventory, Resources};
+use super::inventory::{Inventory, IoWorkerCpus, IoWorkerPolicy, Resources};
 use crate::cpu::{CpuFacts, CpuPlace};
 
 /// The cpus one node takes on its machine
@@ -24,6 +24,8 @@ pub struct Taken {
     pub shards: BTreeSet<usize>,
     /// The cpus its object executors run on
     pub objects: BTreeSet<usize>,
+    /// The cpus it names for its shards' io_uring workers and blocking threads (F139)
+    pub io_workers: BTreeSet<usize>,
 }
 
 impl Taken {
@@ -46,10 +48,16 @@ impl Taken {
         let own = self.own();
         let theirs = other.own();
         // a shard or object cpu of one on anything of the other's; control on control is shared
-        own.intersection(&other.all())
+        let mut clashes: BTreeSet<usize> = own
+            .intersection(&other.all())
             .chain(theirs.intersection(&self.all()))
             .copied()
-            .collect()
+            .collect();
+        // and io_uring workers named onto the other's shards or object executors, which would
+        // preempt them as they preempted their own shards (F139)
+        clashes.extend(self.io_workers.intersection(&theirs));
+        clashes.extend(other.io_workers.intersection(&own));
+        clashes
     }
 
     /// Every cpu it takes, whatever for
@@ -155,6 +163,10 @@ pub fn taken(resources: &Resources, topology: &[CpuPlace]) -> Taken {
         control,
         shards: shard_cpus(resources, topology).into_iter().collect(),
         objects: resources.object_cpus.iter().copied().collect(),
+        io_workers: match &resources.io_worker_cpus {
+            Some(IoWorkerCpus::Cpus(cpus)) => cpus.iter().copied().collect(),
+            _ => BTreeSet::new(),
+        },
     }
 }
 
@@ -200,6 +212,18 @@ pub fn check(inventory: &Inventory, probed: &BTreeMap<String, CpuFacts>) -> colo
     for (target, specs) in &machines {
         if specs.len() < 2 {
             continue;
+        }
+        // `spare` is judged by the node alone at its start, so it would take the other nodes' cpus
+        for spec in specs {
+            let (resources, _) = inventory.resolve_resources(spec);
+            if resources.io_worker_cpus == Some(IoWorkerCpus::Policy(IoWorkerPolicy::Spare)) {
+                bail!(
+                    "the node {:?} shares the machine reached as {target} and names io_worker_cpus: \
+                     spare, which counts only its own executors and would take the other nodes' \
+                     cpus; name its cpus, or control",
+                    spec.name
+                );
+            }
         }
         // a machine that did not answer was judged by the file alone
         let Some(facts) = probed.get(target) else {
@@ -318,6 +342,66 @@ mod tests {
         ]);
         let error = check(&split, &probed).expect_err("one machine through two targets").to_string();
         assert!(error.contains("europa (") && error.contains("localhost ("), "{error}");
+    }
+
+    /// On a shared machine a node's named io_uring worker cpus keep off every other node's shards
+    /// and object executors, and `spare`, which counts only its own node's executors, is refused
+    /// (F139)
+    #[test]
+    fn io_workers_on_a_shared_machine_keep_off_the_other_nodes() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("inventories/loopback.yml");
+        let inventory = Inventory::read(&path).expect("the loopback inventory");
+        let facts = CpuFacts {
+            arch: "x86_64".to_string(),
+            machine: "europa-id".to_string(),
+            topology: europa(),
+            ..CpuFacts::default()
+        };
+        let probed = BTreeMap::from([("europa".to_string(), facts)]);
+        // the second node's first shard cpu, which the first node then names for its workers
+        let (second, _) = inventory.resolve_resources(&inventory.nodes[1]);
+        let theirs = *taken(&second, &europa())
+            .shards
+            .iter()
+            .next()
+            .expect("a shard");
+        let mut onto = inventory.clone();
+        let first = onto.nodes[0].name.clone();
+        onto.nodes[0]
+            .resources
+            .as_mut()
+            .expect("a node's own resources")
+            .io_worker_cpus = Some(IoWorkerCpus::Cpus(vec![theirs]));
+        let error = check(&onto, &probed)
+            .expect_err("workers on another node's shard")
+            .to_string();
+        assert!(
+            error.contains(&format!("{first:?}")) && error.contains(&theirs.to_string()),
+            "{error}"
+        );
+        // the control core, which the nodes may share, is no clash
+        let mut control = inventory.clone();
+        control.nodes[0]
+            .resources
+            .as_mut()
+            .expect("a node's own resources")
+            .io_worker_cpus = Some(IoWorkerCpus::Policy(IoWorkerPolicy::Control));
+        check(&control, &probed).expect("the control core is the node's own");
+        // and spare is refused on a shared machine by name
+        let mut spare = inventory;
+        spare.nodes[0]
+            .resources
+            .as_mut()
+            .expect("a node's own resources")
+            .io_worker_cpus = Some(IoWorkerCpus::Policy(IoWorkerPolicy::Spare));
+        let error = check(&spare, &probed)
+            .expect_err("spare on a shared machine")
+            .to_string();
+        assert!(
+            error.contains("io_worker_cpus") && error.contains("spare"),
+            "{error}"
+        );
     }
 
     /// Two nodes on one machine may share a control core, each keeping its shards off it, as X3's

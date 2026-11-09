@@ -108,6 +108,88 @@ pub struct Resources {
     /// or none before a start or with scans off (F135); kept so a refusal can say what set it
     #[serde(skip)]
     pub scan_floor: usize,
+    /// Where each shard's io_uring workers and its blocking thread run: on its own cpu, the
+    /// control core's, the cpus no executor of the node takes, or a list of cpus
+    /// ([F139](../../../docs/src/features/io-workers-off-the-shards.md))
+    ///
+    /// A ring's io-wq worker runs what the kernel cannot complete inline, every WAL batch's
+    /// `fdatasync` among it, and takes its executor's cpu unless told otherwise, so it preempts the
+    /// shard's loop for as long as it runs
+    /// ([O147](../../../docs/src/appendix/optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)).
+    #[serde(default, skip_serializing_if = "IoWorkerCpus::is_own")]
+    pub io_worker_cpus: IoWorkerCpus,
+}
+
+/// Where a node's shards' io_uring workers and blocking threads run
+/// ([F139](../../../docs/src/features/io-workers-off-the-shards.md))
+///
+/// Written as `own`, `control`, `spare` or a list of cpus. A set is resolved once, at the node's
+/// start, against the cpus its executors took (`server::io_workers::resolve`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum IoWorkerCpus {
+    /// On each shard's own cpu, as glommio leaves them
+    #[default]
+    Own,
+    /// On the cpus the node keeps from its shards: the control core's, or cpu 0's on a standalone
+    /// node
+    Control,
+    /// On the cpus no executor of the node runs on, or the control core's where none are left
+    Spare,
+    /// On the cpus named
+    Cpus(Vec<usize>),
+}
+
+impl IoWorkerCpus {
+    /// Whether this leaves every shard's workers on its own cpu
+    #[must_use]
+    pub fn is_own(&self) -> bool {
+        matches!(self, IoWorkerCpus::Own)
+    }
+}
+
+/// What a value of `resources.io_worker_cpus` must be, said in every refusal of one
+const IO_WORKER_CPUS_FORMS: &str =
+    "resources.io_worker_cpus is own, control, spare or a list of cpus";
+
+impl Serialize for IoWorkerCpus {
+    /// A word for a policy and a list for named cpus, as the setting is written
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            IoWorkerCpus::Own => serializer.serialize_str("own"),
+            IoWorkerCpus::Control => serializer.serialize_str("control"),
+            IoWorkerCpus::Spare => serializer.serialize_str("spare"),
+            IoWorkerCpus::Cpus(cpus) => cpus.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IoWorkerCpus {
+    /// A word or a list of cpus, anything else refused by name
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The two shapes the setting may take
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            /// A policy's word
+            Word(String),
+            /// The cpus named
+            Cpus(Vec<usize>),
+        }
+        // anything neither a word nor a list of cpus says what the setting takes
+        let raw = Raw::deserialize(deserializer)
+            .map_err(|_| serde::de::Error::custom(IO_WORKER_CPUS_FORMS))?;
+        match raw {
+            Raw::Word(word) => match word.as_str() {
+                "own" => Ok(IoWorkerCpus::Own),
+                "control" => Ok(IoWorkerCpus::Control),
+                "spare" => Ok(IoWorkerCpus::Spare),
+                other => Err(serde::de::Error::custom(format!(
+                    "{IO_WORKER_CPUS_FORMS}, not {other}"
+                ))),
+            },
+            Raw::Cpus(cpus) => Ok(IoWorkerCpus::Cpus(cpus)),
+        }
+    }
 }
 
 /// The memory object work holds when a node names none: 256 MiB
@@ -190,6 +272,17 @@ impl Resources {
     #[must_use]
     pub fn object_cpus(mut self, cpus: Vec<usize>) -> Self {
         self.object_cpus = cpus;
+        self
+    }
+
+    /// Set where each shard's io_uring workers and blocking thread run (F139)
+    ///
+    /// # Arguments
+    ///
+    /// * `cpus` - Their own cpus, the control core's, the spare cpus or a list
+    #[must_use]
+    pub fn io_worker_cpus(mut self, cpus: IoWorkerCpus) -> Self {
+        self.io_worker_cpus = cpus;
         self
     }
 

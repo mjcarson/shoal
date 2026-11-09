@@ -3303,6 +3303,23 @@ want a memory-backed engine underneath them. They run against a real filesystem 
 because glommio silently disables O_DIRECT on tmpfs, and running them on `NoStorage` would hide
 exactly the alignment and `fdatasync` behaviour they exist to check.
 
+### What F139 left undone
+
+[F139](../features/io-workers-off-the-shards.md) moves the table shards' io_uring workers and blocking
+threads where `resources.io_worker_cpus` says. Two pieces were left out on purpose:
+
+- **The object executors' workers stay on their own cpus.** An object executor syncs too: an apply's
+  shared flush and its journal's records. Its workers preempt its loop the same way a shard's did.
+  But its cpu may be in the set itself (the lab's tmdb nodes run one on the control core's sibling),
+  and nothing measured what moving them costs or buys an object read's tail. The builder option is
+  there (`LocalExecutorBuilder::io_worker_cpus`, `server/objects/executor.rs`); a measurement of the
+  bench's object arms would decide it.
+- **Each shard's blocking thread on its own cpu under `own`.** Under `own` every shard's blocking
+  thread stays on one shard's cpu
+  ([O170](optimizations.md#o170-every-shards-blocking-thread-runs-on-the-first-shards-cpu)), since
+  the glommio fork's pool builder places every executor's blocking threads alike. Placing each by its
+  executor would need the fork to take a placement for each.
+
 ### Overriding a nested configuration key from the environment
 
 `Conf::from_file` overlays `config::Environment::with_prefix("shoal")` with no separator, so

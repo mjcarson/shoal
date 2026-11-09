@@ -8,11 +8,12 @@
 //! started from exactly those files and initialized through the admin credential they carry -
 //! everything `bootstrap` does on a host, without the ssh.
 
+use shoal::server::conf::IoWorkerCpus;
 use shoal::shared::identity::NodeId;
 use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest};
 use shoal::Conf;
 use shoal_bench::workloads::schema::{Bench, BenchClient};
-use shoaladm::deploy::inventory::Inventory;
+use shoaladm::deploy::inventory::{Inventory, IoWorkerCpus as InventoryIoWorkers, IoWorkerPolicy};
 use shoaladm::deploy::pki::Authority;
 use shoaladm::deploy::render::{self, Entry, Layout};
 use std::sync::Arc;
@@ -290,6 +291,51 @@ fn a_rendered_scans_section_reaches_the_engine() {
     let refused = Conf::from_file(conf_path.to_str().expect("a utf-8 path"))
         .expect_err("a misspelt scan setting was accepted");
     assert!(format!("{refused:?}").contains("cieling"), "{refused:?}");
+}
+
+/// A deployment's io_uring worker cpus reach the engine as the inventory named them, a policy's
+/// word and a list alike, and the engine's own default where none is named (F139)
+#[test]
+fn a_rendered_io_worker_setting_reaches_the_engine() {
+    // a directory under target/, beside the other rows' roots
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a temp dir");
+    for (name, setting, engine) in [
+        ("none", None, IoWorkerCpus::default()),
+        (
+            "control",
+            Some(InventoryIoWorkers::Policy(IoWorkerPolicy::Control)),
+            IoWorkerCpus::Control,
+        ),
+        (
+            "spare",
+            Some(InventoryIoWorkers::Policy(IoWorkerPolicy::Spare)),
+            IoWorkerCpus::Spare,
+        ),
+        (
+            "named",
+            Some(InventoryIoWorkers::Cpus(vec![1, 7])),
+            IoWorkerCpus::Cpus(vec![1, 7]),
+        ),
+    ] {
+        // the plaintext lanes need no certificate, which this row has no use for
+        let mut inventory = inventory_at(
+            &root.path().join(name),
+            CLIENT_PORT,
+            "plaintext_lanes: true\n",
+        );
+        inventory.resources.io_worker_cpus = setting;
+        let layout = Layout {
+            dir: inventory.remote_dir(),
+        };
+        std::fs::create_dir_all(&layout.dir).expect("the node's dir");
+        let a = inventory.node("a").expect("node a");
+        let conf_path = std::path::PathBuf::from(layout.conf());
+        let file = render::render(&inventory, &a, &Entry::Bootstrap, &passwords()).expect("a file");
+        std::fs::write(&conf_path, file).expect("the file");
+        // the engine's loader reads what the inventory named
+        let conf = load(&conf_path);
+        assert_eq!(conf.resources.io_worker_cpus, engine, "{name}");
+    }
 }
 
 /// Connect as the rendered admin, wait for the node, initialize it and wait for writes

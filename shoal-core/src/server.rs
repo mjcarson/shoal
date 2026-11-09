@@ -30,6 +30,7 @@ pub mod export;
 pub mod faults;
 pub mod hosting;
 pub mod installing;
+pub mod io_workers;
 pub mod map;
 pub mod memory;
 pub mod messages;
@@ -303,6 +304,13 @@ where
         let node_rows = Arc::new(memory::NodeRows::new(cpus.len()));
         // the cpus object work runs on, none of them a shard's (F85)
         let object_cpus = objects::cpus::resolve(&conf, placement.as_ref(), &cpus)?;
+        // where every shard's io_uring workers and blocking thread run, judged against every cpu
+        // the node's executors took and proved on a probe ring before any of them starts (F139)
+        let io_workers = io_workers::resolve(&conf, placement.as_ref(), &cpus, &object_cpus)?;
+        let io_worker_set = match io_workers.cpus() {
+            Some(set) => Some(CpuSet::online()?.filter(|location| set.contains(&location.cpu))),
+            None => None,
+        };
         // hold every storage root and claim them, exactly as `claim` would on its own
         let (locks, identity) = claim_root(&conf, cpus.len())?;
         let root = conf
@@ -465,6 +473,7 @@ where
         let (shard_handles, should_shutdown, events, senders) = shard::start::<S>(
             conf,
             cpus,
+            io_worker_set,
             hosting.clone(),
             peer_setup,
             control.as_ref().map(ControlHandle::requests),

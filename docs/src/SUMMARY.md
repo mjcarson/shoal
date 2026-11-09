@@ -203,6 +203,7 @@
   - [F136. A capture that allocates nothing](features/capture-allocates-nothing.md)
   - [F137. Small partitions together in an encode step](features/encode-steps-together.md)
   - [F138. WAL segments written ahead, and one flush a device, as an opt-in](features/wal-segments-written-ahead.md)
+  - [F139. A shard's io_uring workers off its cpu](features/io-workers-off-the-shards.md)
 
 # Direction
 

@@ -8076,6 +8076,8 @@ impl<S: ShoalDatabase> ShardSenders<S> {
 ///
 /// * `conf` - The node's config
 /// * `cpus` - The cpus its shards run on, one each
+/// * `io_workers` - The cpus every shard's io_uring workers and blocking thread run on, or each
+///   shard's own cpu when none ([F139](../../../docs/src/features/io-workers-off-the-shards.md))
 /// * `hosting` - Which executor hosts each slot and tablet ([F47](../../../docs/src/features/local-rehome.md))
 /// * `peer_setup` - What a shard needs to dial and judge peers, on a cluster node
 /// * `control_requests` - The control thread's request channel, on a cluster node
@@ -8089,6 +8091,7 @@ impl<S: ShoalDatabase> ShardSenders<S> {
 pub fn start<S: ShoalDatabase>(
     conf: Conf,
     cpus: CpuSet,
+    io_workers: Option<CpuSet>,
     hosting: Arc<Hosting>,
     peer_setup: Option<PeerSetup>,
     control_requests: Option<kanal::Sender<crate::server::control::ControlRequest>>,
@@ -8126,8 +8129,15 @@ where
     // the channel every shard reports its readiness or death on
     let (events, event_rx) = std::sync::mpsc::channel();
     // setup our executor
-    let executor_builder =
+    let mut executor_builder =
         LocalExecutorPoolBuilder::new(PoolPlacement::MaxSpread(shard_count, Some(cpus)));
+    // every shard's io_uring workers, which run each WAL batch's sync, and its blocking thread, which
+    // runs its renames and removes, off the shards' cpus where the node names where (O147, O170)
+    if let Some(set) = io_workers {
+        executor_builder = executor_builder
+            .io_worker_cpus(set.clone())
+            .blocking_thread_pool_placement(PoolPlacement::Custom(vec![set]));
+    }
     // a standalone node's pool map, which every shard's map carries (F85)
     let pool_map = Arc::new(pool_map);
     // build and spawn our shards on all of remaining available cores

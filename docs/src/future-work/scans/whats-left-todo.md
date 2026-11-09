@@ -325,6 +325,7 @@ flowchart LR
     O149["✅ O149 Larger WAL segments:<br>40 MiB the default"]:::done
     Rate["✅ W12's rate read again<br>at O149's segments"]:::done
     O147["O147 A shard's io_uring<br>workers off its cpu"]
+    O170["O170 Every shard's blocking<br>thread on one shard's cpu"]
     Host["Polled NVMe queues,<br>the WAL apart"]
     O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
     O145["✅ O145 Partitions together<br>in a step (optional)"]:::done
@@ -345,7 +346,7 @@ flowchart LR
     Apart["A listing's fields kept<br>apart from inline bytes"]
     M23 --> M24 --> M25 --> M26
     M23 --> O149 --> Rate
-    M23 --> O147
+    M23 --> O147 --> O170
     M23 --> Host
     M23 -.-> O144
     M23 -.-> O145
@@ -479,7 +480,11 @@ read again in those rounds, is 26.7 MiB a second of a Zen1 host's 970 EVO agains
 [W12](performance.md)). Its run found
 [item 379](../../appendix/known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up),
 drawn under *Found on the way*: a bench's kill event times its node's catch-up on a member that stayed
-up, so O149 timed its restarts on the node itself. O144 and O145 are optimizations of the rebuilt walk that
+up, so O149 timed its restarts on the node itself. **O147 is built** (2026-11-09) as
+[F139](../../features/io-workers-off-the-shards.md), `resources.io_worker_cpus`, and is measured on the lab
+`own` against `control` and `spare` before its default is chosen. Planning it found
+[O170](../../appendix/optimizations.md#o170-every-shards-blocking-thread-runs-on-the-first-shards-cpu),
+every shard's blocking thread on the first shard's cpu, built with it and drawn after it. O144 and O145 are optimizations of the rebuilt walk that
 the exit did not take up: optional, after it. O144 is moot since
 [F134](../../features/walked-records-uncopied.md) (2026-11-07): a page holds its bytes once because what it
 hands out is its reads' own buffers, so no copy is left to let them go for, and its box is green. O145 is
@@ -765,8 +770,10 @@ flowchart TB
         O149["✅ O149 Larger WAL segments:<br>40 MiB the default"]:::done
         Rate["✅ W12's rate read again<br>at O149's segments"]:::done
         O147["O147 A shard's io_uring<br>workers off its cpu"]
+        O170["O170 Every shard's blocking<br>thread on one shard's cpu"]
         Host["Polled NVMe queues,<br>the WAL apart"]
         O149 --> Rate
+        O147 --> O170
     end
     subgraph after23opt["✅ After M23, optional"]
         direction LR

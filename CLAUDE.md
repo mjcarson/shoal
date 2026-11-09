@@ -433,6 +433,15 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 every_acknowledge
 # a WAL segment 40 MiB unless named (O149), or half of retained_bytes in whole MiB where that cannot hold two, so a budget set
 # for the old 10 MiB segments still starts; every path that opens a WAL reads `Replication::segment_bytes()`
 cargo test -p shoal-core --lib -- an_unnamed_segment_fits_its_retention_budget the_replication_block_parses_with_its_defaults
+# every shard's io_uring workers and its blocking thread where `resources.io_worker_cpus` names (F139, O147, O170): own, control,
+# spare or a list, a shard's cpu refused by name since Linux 7.0 leaves a worker on its executor's cpu when the set holds it,
+# proved on a probe ring at the start and registered by the glommio fork as each shard's main ring is made. The fork's rows
+# sync a file and read its worker's affinity from /proc; the binary's rows read every shard's threads, one test at a time
+cd ../glommio/glommio && cargo test --lib -- --test-threads 4 io_worker
+cargo test -p shoal-core --lib io_workers
+cargo test -p shoal --test io_workers
+cargo test -p shoaladm --lib -- io_workers_on_a_shared_machine a_draft_round_trips_an_inventory
+cargo test -p shoal-bench --test deploy_render a_rendered_io_worker_setting_reaches_the_engine
 # a margin before a read of copies on disks leaves its local disk (F101): F97's choice by queue once
 # a remote holder's queue carries `storage.object_timings.disk_read_margin`, four by default, and the
 # local copy first where it is null (the fixture's `.local_disk_reads()`). The order alone, the
@@ -2233,6 +2242,13 @@ go through `shoal`.**
 
 - One shard per CPU core (cpu 0 reserved for coordination; a cluster node also reserves the
   control core's whole physical core for its control thread unless `cluster.control_core_shared`)
+- Since [F139](docs/src/features/io-workers-off-the-shards.md) `resources.io_worker_cpus` places every shard's io_uring
+  workers, which run what its rings cannot complete inline (each WAL batch's `fdatasync`), and its glommio blocking thread:
+  `own` (each on its shard's cpu, as before), `control`, `spare` or a list, resolved at the start (`server/io_workers.rs`) and
+  registered by the glommio fork as each shard's main ring is created (`LocalExecutorPoolBuilder::io_worker_cpus`). **The set
+  never holds a shard's cpu**, since Linux 7.0 leaves a worker on its executor's cpu when the set holds it; **the registration
+  comes before an executor's first request**, since a worker started before it keeps its cpu; and **every cpu is judged online
+  here**, since the kernel takes an offline one without a word
 - Since [F47](docs/src/features/local-rehome.md) a shard is two things: an *executor*, one per
   core, that owns the `Shard-N` files, and a *slot*, the shard a peer names. A cluster node's
   slots (`cluster.slots`, one per core by default) are claimed once into the marker's `shards`

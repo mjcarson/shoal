@@ -13,7 +13,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use crate::deploy::inventory::{
-    is_executable, GroupSpec, Inventory, NodeSpec, Ports, ReplicationSpec, Resources, StorageSpec,
+    is_executable, GroupSpec, Inventory, IoWorkerCpus, NodeSpec, Ports, ReplicationSpec, Resources,
+    StorageSpec,
 };
 use shoal::shared::devices::DeviceSpec;
 use shoal::shared::pools::{BindingSpec, PolicyError, PoolSpec, PoolsConf};
@@ -545,6 +546,8 @@ pub struct ResourcesDraft {
     pub object_cache: Option<String>,
     /// The control core an inventory being edited named, kept as it was (F86)
     pub control_core: Option<usize>,
+    /// Where an inventory being edited put its shards' io_uring workers, kept as it was (F139)
+    pub io_worker_cpus: Option<IoWorkerCpus>,
 }
 
 impl ResourcesDraft {
@@ -559,6 +562,7 @@ impl ResourcesDraft {
             && self.object_memory.is_none()
             && self.object_cache.is_none()
             && self.control_core.is_none()
+            && self.io_worker_cpus.is_none()
     }
 
     /// Fill the draft from resources
@@ -589,6 +593,7 @@ impl ResourcesDraft {
             object_memory: resources.object_memory.clone(),
             object_cache: resources.object_cache.clone(),
             control_core: resources.control_core,
+            io_worker_cpus: resources.io_worker_cpus.clone(),
         }
     }
 
@@ -650,6 +655,7 @@ impl ResourcesDraft {
         resources.object_memory.clone_from(&self.object_memory);
         resources.object_cache.clone_from(&self.object_cache);
         resources.control_core = self.control_core;
+        resources.io_worker_cpus.clone_from(&self.io_worker_cpus);
         resources
     }
 }
@@ -2349,8 +2355,8 @@ mod tests {
         let groups = parse(
             "name: lab\nreplication_factor: 2\nfailover: 2s\nwal_commit_delay: 1ms\nstorage: {latency: /srv/shoal/logs}\n\
              scans: {ceiling: 64MiB, pages_in_flight: 3}\nobject_timings: {reclaim_grace: 30s, reclaim_poll: 10s}\n\
-             groups:\n  small: {resources: {cores: 4, exclude_cores: [3]}, storage: {latency: /mnt/nvme/shoal, throughput: /mnt/bulk/shoal}, wal_commit_delay: 3ms, failure_domains: {host: shelf, rack: r1, zone: hall}}\n  big: {storage: {throughput: /mnt/raid/shoal}}\n\
-             bootstrap: [c, a]\nnodes:\n  - {name: a, address: 10.0.0.1, group: small}\n  - {name: b, ssh: ops@b, group: big, storage: {latency: /mnt/b/shoal}, failure_domains: {host: blade-b, rack: r2}}\n  - {name: c, address: 10.0.0.3, resources: {cores: 2, memory: 1Gi, control_core_shared: true}}\n",
+             groups:\n  small: {resources: {cores: 4, exclude_cores: [3], io_worker_cpus: control}, storage: {latency: /mnt/nvme/shoal, throughput: /mnt/bulk/shoal}, wal_commit_delay: 3ms, failure_domains: {host: shelf, rack: r1, zone: hall}}\n  big: {storage: {throughput: /mnt/raid/shoal}}\n\
+             bootstrap: [c, a]\nnodes:\n  - {name: a, address: 10.0.0.1, group: small}\n  - {name: b, ssh: ops@b, group: big, storage: {latency: /mnt/b/shoal}, failure_domains: {host: blade-b, rack: r2}}\n  - {name: c, address: 10.0.0.3, resources: {cores: 2, memory: 1Gi, control_core_shared: true, io_worker_cpus: [1, 7]}}\n",
         );
         for inventory in [lab, groups] {
             // loaded, built and judged, it is the same inventory with nothing wrong

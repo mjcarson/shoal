@@ -13,7 +13,7 @@ use shoal::shared::grants::Grants;
 use shoal::shared::pools::{BindingSpec, PoolSpec};
 use std::collections::BTreeMap;
 
-use super::inventory::{Inventory, Node, ReplicationSpec};
+use super::inventory::{Inventory, IoWorkerCpus, Node, ReplicationSpec};
 
 /// The file a node's configuration is written to under its remote directory
 pub const CONF_FILE: &str = "shoal.yml";
@@ -71,6 +71,9 @@ pub struct ResourcesConf {
     /// The memory the units object reads verified may be held in (F102)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_cache: Option<String>,
+    /// Where each shard's io_uring workers and blocking thread run (F139)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_worker_cpus: Option<IoWorkerCpus>,
 }
 
 /// The `networking:` section
@@ -493,6 +496,7 @@ pub fn node_conf(
             object_cpus: node.resources.object_cpus.clone(),
             object_memory: node.resources.object_memory.clone(),
             object_cache: node.resources.object_cache.clone(),
+            io_worker_cpus: node.resources.io_worker_cpus.clone(),
         },
         networking: NetworkingConf {
             // every interface for a node alone on its machine; a node sharing one binds its own
@@ -632,7 +636,7 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deploy::inventory::Resources;
+    use crate::deploy::inventory::{IoWorkerPolicy, Resources};
 
     /// A bootstrap file mints and a join file seeds, and neither holds the password
     #[test]
@@ -747,6 +751,36 @@ mod tests {
         };
         let fourth = render(&inventory, &cached, &Entry::Bootstrap, &Passwords::admin_only("x")).unwrap();
         assert!(fourth.contains("object_cache: 2GiB"), "{fourth}");
+        // and where its shards' io_uring workers run, as named and left out unnamed (F139)
+        assert!(!fourth.contains("io_worker_cpus"), "{fourth}");
+        for (setting, written) in [
+            (
+                IoWorkerCpus::Policy(IoWorkerPolicy::Control),
+                "io_worker_cpus: control",
+            ),
+            (
+                IoWorkerCpus::Policy(IoWorkerPolicy::Spare),
+                "io_worker_cpus: spare",
+            ),
+            (
+                IoWorkerCpus::Cpus(vec![1, 7]),
+                "io_worker_cpus:\n  - 1\n  - 7",
+            ),
+        ] {
+            let mut placed = b.clone();
+            placed.resources = Resources {
+                io_worker_cpus: Some(setting),
+                ..Resources::default()
+            };
+            let rendered = render(
+                &inventory,
+                &placed,
+                &Entry::Bootstrap,
+                &Passwords::admin_only("x"),
+            )
+            .unwrap();
+            assert!(rendered.contains(written), "{rendered}");
+        }
         // the move settings are left to the engine unless the inventory names them
         assert!(!first.contains("migration"));
         // and so is the failover base

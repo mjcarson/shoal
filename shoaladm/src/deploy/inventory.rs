@@ -117,6 +117,37 @@ pub struct Resources {
     /// ([F102](../../../docs/src/features/read-unit-cache.md))
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_cache: Option<String>,
+    /// Where each shard's io_uring workers and blocking thread run: `own`, `control`, `spare` or a
+    /// list of cpus, the engine's default unless named
+    /// ([F139](../../../docs/src/features/io-workers-off-the-shards.md))
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_worker_cpus: Option<IoWorkerCpus>,
+}
+
+/// Where a node's shards' io_uring workers and blocking threads run, as `shoal.yml` takes it
+/// ([F139](../../../docs/src/features/io-workers-off-the-shards.md))
+///
+/// A mirror of the engine's setting, which this crate cannot name since it links no engine. The
+/// engine judges the cpus against the machine at the node's start.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum IoWorkerCpus {
+    /// A policy: `own`, `control` or `spare`
+    Policy(IoWorkerPolicy),
+    /// The cpus named
+    Cpus(Vec<usize>),
+}
+
+/// The policies `resources.io_worker_cpus` names by a word
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IoWorkerPolicy {
+    /// On each shard's own cpu
+    Own,
+    /// On the control core's cpus
+    Control,
+    /// On the cpus no executor of the node takes, which cannot see another node on its machine
+    Spare,
 }
 
 impl Default for Resources {
@@ -131,6 +162,7 @@ impl Default for Resources {
             object_cpus: Vec::new(),
             object_memory: None,
             object_cache: None,
+            io_worker_cpus: None,
         }
     }
 }

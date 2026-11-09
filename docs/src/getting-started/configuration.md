@@ -41,6 +41,7 @@ resources:
   object_memory: 256MiB              # default; what object buffers may hold, carved out of node_memory before the rows'
   # object_cache: 2GiB               # an eighth of node_memory unless set, on a node with devices (F107), 0 for none; the units object reads verified, held to answer a read again without its device (F102)
   # scan_memory: 64MiB               # eight mebibytes a shard unless set (F125), none with scans off (F118); every scan page's buffers drawn from it; never under the largest row admitted and 64 KiB (F135)
+  io_worker_cpus: own                # default; where every shard's io_uring workers and blocking thread run: own, control, spare or a list of cpus (F139)
 
 networking:
   interface: "127.0.0.1"             # default
@@ -177,6 +178,27 @@ thread's affinity. A cluster node may name its control core's other thread, whic
 thread's whole-core reservation leaves idle, as the lab names cpu 1. A `cores` the cpus left cannot
 meet is refused, and so is a node with `storage.devices` and no object cpu; a node with neither
 runs no object executor.
+
+`io_worker_cpus` names where every shard's io_uring workers run, and its glommio blocking thread
+with them ([F139](../features/io-workers-off-the-shards.md)). A ring hands what the kernel cannot
+complete inline, every WAL batch's `fdatasync` among it, to an io-wq worker. That worker takes its
+shard's cpu unless told otherwise, and preempts the shard's loop for as long as it runs
+([O147](../appendix/optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)). It
+takes one of four forms:
+
+- `own`, the default, leaves each on its shard's cpu, with every blocking thread on one shard's.
+- `control` is the cpus the node keeps from its shards. On a cluster node that is the control
+  core's threads, or the control cpu alone under `control_core_shared`. On a standalone node it is
+  cpu 0 and its sibling where no shard took it.
+- `spare` is every online cpu no executor of the node runs on, off cpu 0 and the excluded cores, or
+  `control` where none is left.
+- A list names the cpus.
+
+A cpu named twice, not online or a shard's is refused by name (`IoWorkerCpuRefused`). A shard's is
+refused because Linux 7.0 leaves a worker on its own executor's cpu when the set holds it. The set
+is judged as object cpus are, by whether it is online, and proved on a probe ring before any
+executor starts, so a kernel before 5.14 or a cpu the node's cgroup forbids refuses the start by name
+(`IoWorkerCpusUnplaced`).
 
 `object_memory`, 256 MiB unless set, is what object buffers may hold, split over the object
 executors, and each executor's 16 MiB of registered I/O memory is counted beside it. On a node

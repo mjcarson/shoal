@@ -480,6 +480,17 @@ pub enum ShoalError {
     /// holds ([X9](../../../docs/src/object-storage/table-latency.md#recommendation),
     /// [F85](../../../docs/src/features/devices-and-pools.md)).
     ObjectCpuRefused { cpu: usize, why: String },
+    /// A cpu `resources.io_worker_cpus` names that a shard's io_uring workers may not run on, and why
+    ///
+    /// A shard's cpu above all: Linux leaves a worker on its executor's own cpu when the set includes
+    /// it, so naming one would leave that shard's workers where they were without a word
+    /// ([F139](../../../docs/src/features/io-workers-off-the-shards.md)).
+    IoWorkerCpuRefused { cpu: usize, why: String },
+    /// The kernel refused to place a shard's io_uring workers on the cpus resolved for them
+    ///
+    /// Found by a probe ring before any executor starts, so a kernel before 5.14 or a cpu outside
+    /// the node's cgroup refuses the start by name ([F139](../../../docs/src/features/io-workers-off-the-shards.md)).
+    IoWorkerCpusUnplaced { cpus: Vec<usize>, error: String },
     /// A device this node may not claim or serve, and why
     ///
     /// A path that is not a directory, files with no marker, a device another node or cluster
@@ -785,6 +796,16 @@ impl std::fmt::Display for ShoalError {
             ShoalError::ObjectCpuRefused { cpu, why } => write!(
                 f,
                 "resources.object_cpus names cpu {cpu}, and {why}"
+            ),
+            ShoalError::IoWorkerCpuRefused { cpu, why } => write!(
+                f,
+                "resources.io_worker_cpus names cpu {cpu}, and {why}"
+            ),
+            ShoalError::IoWorkerCpusUnplaced { cpus, error } => write!(
+                f,
+                "the kernel would not run a shard's io_uring workers on cpus {cpus:?} ({error}): it \
+                 needs Linux 5.14 and cpus the node's cgroup allows, and resources.io_worker_cpus: own \
+                 leaves them on each shard's cpu"
             ),
             ShoalError::DeviceRefused { path, why } => {
                 write!(f, "storage device {}: {why}", path.display())
