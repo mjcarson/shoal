@@ -5243,7 +5243,8 @@ stops the node with SIGTERM, starts it, and waits until the node itself has ever
 writes, lags its leaders by nothing and installs no snapshot (shoaladm's rule since
 [Resolved #137](resolved/upgrade-waits-for-groups.md)). The bench's `kill` event was not used, for two
 reasons. The bench never takes a node of an attached cluster down. And its catch-up reads the lag a member
-that stayed up reports, where a node whose groups are still starting reads as none. A clean stop seals and
+that stayed up reports, where a node whose groups are still starting reads as none
+([item 379](known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up)). A clean stop seals and
 merges nothing, so the restarted node replays what a killed one would.
 
 **As built** (2026-11-09). `DEFAULT_SEGMENT_BYTES` is 40 MiB (`server/conf/cluster.rs`), and every path

@@ -838,6 +838,30 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
+### 379. A bench's kill or stop event times its node's catch-up on a member that stayed up
+
+`shoaladm/src/bench/events.rs`, `catch_up` and `down_and_back`; `shoaladm/src/cluster/model.rs`, `ClusterModel::lag_max`
+
+**Low**, a measurement's, not the engine's. `shoaladm bench`'s `kill` and `stop` events start the victim again and keep
+`catchup.converged_ms`, when its groups caught up, which an event arm's capture reports. `catch_up` says it samples "the
+cluster's largest replication lag", but it polls the event's admin client, a member that stayed up, and
+`ClusterModel::lag_max` is that member's own lag: the widest gap behind a leader among the groups *it* hosts, the line
+`status` prints as "this node". So it reads the survivor's lag from the moment the control plane calls the victim up,
+which is zero or near it whatever the victim is doing. A node whose groups are still starting reports no lag either,
+which shoaladm's upgrade learned
+([Resolved #137](resolved/upgrade-waits-for-groups.md)) and waits out by polling the node itself. So `converged_ms`
+says when every member saw the victim up, plus a second or two, not when it caught up.
+
+**Established by reading the source**, while
+[O149](optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer) planned to time a
+restarted node by it (2026-11-09). O149 timed its restart by `reconfigure --force` on the node itself instead. Not
+reproduced.
+
+**Fix direction:** sample the returning node's own figures, as `upgrade::caught_up` does: every shard reported with
+every group, none starting, writes admitted, no lag and nothing installing. A connection to it, opened once it answers,
+and judged by the same function, so the two cannot drift. The failover arm's `cluster.fault` windows are cut by the
+client's failures and recovery, not by this, and are not touched.
+
 ### 221. A strong exists takes no read barrier, and is never refused as stale or steered off an installing copy
 
 `shoal-core/src/server/shard/reads.rs`, `await_read_barrier`; `shoal-core/src/server/shard/migrate.rs`,

@@ -410,6 +410,7 @@ flowchart LR
         O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
         I377["Item 377: a resident row past half<br>the scan budget refused"]
         I378["Item 378: a row past its node's<br>body bound refusable"]
+        I379["Item 379: a bench's restart<br>timed on a survivor"]
     end
 ```
 
@@ -475,7 +476,10 @@ user's rule named was disjointly worse, nothing was evicted at either size, and 
 in five seconds at both. A scan of `Big` read 37.5 partitions a device read against 9.8, and W12's rate,
 read again in those rounds, is 26.7 MiB a second of a Zen1 host's 970 EVO against 13.9 at the share's
 75 ms ([the record](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer),
-[W12](performance.md)). O144 and O145 are optimizations of the rebuilt walk that
+[W12](performance.md)). Its run found
+[item 379](../../appendix/known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up),
+drawn under *Found on the way*: a bench's kill event times its node's catch-up on a member that stayed
+up, so O149 timed its restarts on the node itself. O144 and O145 are optimizations of the rebuilt walk that
 the exit did not take up: optional, after it. O144 is moot since
 [F134](../../features/walked-records-uncopied.md) (2026-11-07): a page holds its bytes once because what it
 hands out is its reads' own buffers, so no copy is left to let them go for, and its box is green. O145 is
@@ -849,6 +853,7 @@ flowchart TB
         O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
         I377["Item 377: a resident row past half<br>the scan budget refused"]
         I378["Item 378: a row past its node's<br>body bound refusable"]
+        I379["Item 379: a bench's restart<br>timed on a survivor"]
     end
     subgraph anytime["Optional, any time"]
         direction LR
