@@ -1036,6 +1036,11 @@ sh shoal-spike/results/o151-lab.sh start && sh shoal-spike/results/o151-lab.sh s
 # `replication.wal_mode`), every host's whole NVMe sampled each second for its flushes, which cell-ab-report.py reads
 CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_WAL=shared LAB=target/lab/<x> OUT=<out> \
     sh shoal-spike-scan/results/m23-lab.sh start
+# and round 14's mixed bench, which F60 lost on (MIXED_ONLY, O151): a side-round a TMDB side cluster `o151mix` bootstrapped
+# fresh in its side's WAL mode, the whole csv loaded and timed and 120 s of the loader's `drive`, each side's tmdb programs
+# built in its worktree, a pool device a host made for the run and removed after it; mixed-ab-report.py reads the sides
+MIXED_ONLY=1 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_WAL=shared LAB=target/lab/<x> OUT=<out> sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/mixed-ab-report.py <out>/mixed
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"

@@ -24,6 +24,7 @@
 #   BIG_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> sh shoal-spike-scan/results/m23-lab.sh start       # Big rounds, A against B
 #   sh shoal-spike-scan/results/m23-lab.sh rewrite-data          # O150's cell of its first rows alone, once, after `data`
 #   REWRITE_ONLY=1 AB_A=<wt> AB_B=<wt> sh shoal-spike-scan/results/m23-lab.sh start   # O150's rounds: the cell overwriting archived rows
+#   MIXED_ONLY=1 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_WAL=shared sh shoal-spike-scan/results/m23-lab.sh start   # O151's mixed bench
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -263,6 +264,15 @@ AB_SIDES=${AB_SIDES:-}
 REWRITE_DATASET=${REWRITE_DATASET:-$REPO/target/lab/o150/dataset}
 REWRITE_ROWS=${REWRITE_ROWS:-100000}
 REWRITE_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=$REWRITE_ROWS"
+# O151's mixed bench (MIXED_ONLY=1, 2026-11-09), round 14's, which F60 lost on: a side-round a TMDB side cluster,
+# `o151mix`, bootstrapped fresh with its side's WAL mode (AB_A_WAL, AB_B_WAL) from its side's worktree, its tmdb
+# programs built there; the whole csv loaded and timed, then MIXED_SECS of the loader's `drive` at its default mix
+# (get 70, keyword 15, update 10, insert 5; eight workers of 128 in flight), every host's whole NVMe sampled each
+# second for its flushes; MIXED_LIMIT loads the csv's first rows alone, for a quick pass. Its pool's device a host is
+# a directory made under the SSD's mount for the run and removed after it, recorded in the host changes
+MIXED_CSV=${MIXED_CSV:-$HOME/datasets/TMDB_movie_dataset_v11.csv}
+MIXED_SECS=${MIXED_SECS:-120}
+MIXED_LIMIT=${MIXED_LIMIT:-}
 CELL_ARMS=${CELL_ARMS:-rw50,read100}
 CELL_SECS=${CELL_SECS:-120}
 CELL_REST=${CELL_REST:-60}
@@ -393,7 +403,7 @@ roots_ok() {
 # no side cluster, and no cluster the bench made, is left running on any host
 no_bench_cluster() {
     for nb_host in $HOSTS; do
-        nb_units=$(on "$nb_host" "systemctl list-units --all --plain --no-legend 'shoal-*-bench*' 'shoal-x16*' 'shoal-x17*' 'shoal-x18*' 'shoal-m23*' | awk '{print \$1}' | tr '\n' ' '")
+        nb_units=$(on "$nb_host" "systemctl list-units --all --plain --no-legend 'shoal-*-bench*' 'shoal-x16*' 'shoal-x17*' 'shoal-x18*' 'shoal-m23*' 'shoal-o151mix*' | awk '{print \$1}' | tr '\n' ' '")
         [ -z "$nb_units" ] || die "$nb_host runs ${nb_units}of a side cluster or the bench's: m23's \`destroy -i <its inventory> --yes\`, with SHOAL_DEPLOY_HOME=$LAB/state, takes it down"
     done
 }
@@ -624,7 +634,10 @@ idle_sample() {
 teardown() {
     [ -n "${CURRENT:-}" ] || return 0
     echo "== $(date -u +%FT%TZ) destroying the cluster"
-    m23_cmd destroy -i "$LAB/inventories/m23.yml" --yes
+    case $CURRENT in
+        o151mix) mixed_cmd destroy -i "$LAB/inventories/o151mix.yml" --yes ;;
+        *) m23_cmd destroy -i "$LAB/inventories/m23.yml" --yes ;;
+    esac
     CURRENT=
 }
 
@@ -1280,6 +1293,160 @@ fall_clean() {
 }
 
 # a side's worktree, by its name
+# O151's mixed bench: the TMDB side cluster's inventory, tmdb_cluster.yaml's hosts, cores, memory and commit delays
+# with every root on the SSDs as m23's are, one pool device a host beside them that the Posters bucket is bound to,
+# and the side's WAL mode
+mixed_inventory() {
+    mi_path=$1
+    mkdir -p "$(dirname "$mi_path")"
+    if [ -n "${WAL_MODE:-}" ]; then
+        mi_replication="replication:
+  wal_mode: $WAL_MODE"
+    else
+        mi_replication=""
+    fi
+    cat > "$mi_path" <<YAML
+# O151's mixed bench on the lab, written by m23-lab.sh: the TMDB schema on tmdb_cluster.yaml's hosts and cores,
+# its roots and one pool device a host on the SSDs, round 14's load and mixed bench
+name: o151mix
+server: $BUILD/target/deploy/release/tmdb-dataset-node
+ports:
+  client: 12700
+  peer: 12701
+  control: 12702
+replication_factor: 3
+control_voters: 3
+$mi_replication
+groups:
+  bd795i:
+    storage:
+      latency: /optane/shoal-o151mix
+    resources:
+      cores: 6
+      memory: 8Gi
+      control_core_shared: false
+      object_cpus: [16]
+    devices:
+      - {path: /optane/shoal-o151mix-pool, class: ssd}
+    wal_commit_delay: 3ms
+    lead_weight: 2
+  v1000:
+    storage:
+      latency: /xfs/shoal-o151mix
+    resources:
+      cores: 5
+      memory: 8Gi
+      control_core_shared: false
+      object_cpus: [1]
+    devices:
+      - {path: /xfs/shoal-o151mix-pool, class: ssd}
+    wal_commit_delay: 2ms
+tracing: Warn
+user: shoal
+admin: admin
+pools:
+  fast:
+    class: ssd
+    redundancy: {replicas: 3}
+    failure_domain: host
+buckets:
+  Posters: {pool: fast}
+nodes:
+- name: europa
+  address: 172.16.2.10
+  group: bd795i
+- name: titan
+  group: v1000
+- name: hyperion
+  group: v1000
+YAML
+}
+
+# one of the tmdb loader's commands, from its side's worktree's project, its deployments under $LAB alone
+mixed_cmd() {
+    # shellcheck disable=SC2068
+    (cd "$BUILD/examples/tmdb_dataset" && SHOAL_BIN_DIR="$LAB/state-mixed/bin" SHOAL_DEPLOY_HOME="$LAB/state-mixed" \
+        taskset -c $DRIVER_CPUS "$BUILD/target/deploy/release/tmdb-dataset-loader" "$@")
+}
+
+# each side's tmdb programs built and its worktree clean, and the csv there
+mixed_ok() {
+    for mo_tree in "$AB_A" "$AB_B"; do
+        [ -x "$mo_tree/target/deploy/release/tmdb-dataset-node" ] && [ -x "$mo_tree/target/deploy/release/tmdb-dataset-loader" ] \
+            || die "build the tmdb programs in $mo_tree first (znver1, target/deploy, as \`build-drivers\` does)"
+        [ -z "$(git -C "$mo_tree" status --porcelain --untracked-files=no)" ] || die "$mo_tree has uncommitted changes"
+    done
+    [ -s "$MIXED_CSV" ] || die "no csv at $MIXED_CSV"
+}
+
+# the pool's device directory on every host, made for the run, owned by the node's user; one there already is refused
+mixed_pool() {
+    case $1 in europa) echo /optane/shoal-o151mix-pool ;; *) echo /xfs/shoal-o151mix-pool ;; esac
+}
+MIXED_MADE=""
+mixed_setup() {
+    for ms_host in $HOSTS; do
+        ms_pool=$(mixed_pool "$ms_host")
+        on "$ms_host" "[ ! -e $ms_pool ]" || die "$ms_host has $ms_pool already"
+        on "$ms_host" "sudo install -d -o shoal -g shoal -m 0750 $ms_pool" || die "$ms_pool could not be made on $ms_host"
+        MIXED_MADE="$MIXED_MADE $ms_host"
+        changed "$ms_host: $ms_pool made for O151's mixed bench, owned by shoal"
+    done
+}
+
+# and removed once the run is done, on every way out: destroy emptied it, so only an empty directory goes
+mixed_clean() {
+    for mc_host in $MIXED_MADE; do
+        mc_pool=$(mixed_pool "$mc_host")
+        if on "$mc_host" "sudo rmdir $mc_pool"; then
+            changed "$mc_host: $mc_pool removed"
+        else
+            changed "$mc_host: $mc_pool left, not empty"
+        fi
+    done
+    MIXED_MADE=""
+}
+
+# one side-round of the mixed bench: the cluster bootstrapped fresh in its side's WAL mode, the csv loaded and timed,
+# MIXED_SECS of the mixed bench, every host's whole NVMe sampled throughout, the cluster destroyed
+mixed_round() {
+    mx_round=$1; mx_side=$2
+    mx_dir=$LAB/captures/mixed-r$mx_round-$mx_side
+    [ -z "${OVERWRITE:-}" ] && [ -e "$mx_dir" ] && die "$mx_dir is there already: another LAB, or OVERWRITE=1 to take it again"
+    case $mx_side in
+        A) BUILD=$AB_A; WAL_MODE=$AB_A_WAL ;;
+        B) BUILD=$AB_B; WAL_MODE=$AB_B_WAL ;;
+        *) die "AB_ORDER names $mx_side, not A or B" ;;
+    esac
+    mkdir -p "$mx_dir"
+    echo "side $mx_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/tmdb-dataset-node" | cut -c1-16); wal [${WAL_MODE:-buffered}]" > "$mx_dir/side.txt"
+    mixed_inventory "$LAB/inventories/o151mix.yml"
+    roots_ok
+    no_bench_cluster
+    echo "== $(date -u +%FT%TZ) mixed-r$mx_round-$mx_side: bootstrapping the TMDB side cluster, its WALs ${WAL_MODE:-buffered}"
+    CURRENT=o151mix
+    mixed_cmd bootstrap -i "$LAB/inventories/o151mix.yml" || die "the TMDB side cluster did not bootstrap"
+    samplers_start "$mx_dir" $(($(date +%s) + 3600)) "$SAMPLER_CPU"
+    mx_load_start=$(date +%s)
+    echo "== $(date -u +%FT%TZ) loading ${MIXED_LIMIT:-every} row of $MIXED_CSV"
+    # shellcheck disable=SC2086
+    mixed_cmd load -i "$LAB/inventories/o151mix.yml" --dataset "$MIXED_CSV" ${MIXED_LIMIT:+--limit $MIXED_LIMIT} \
+        > "$mx_dir/load.log" 2>&1 || die "the load failed: $mx_dir/load.log"
+    mx_load_end=$(date +%s)
+    echo "== $(date -u +%FT%TZ) the mixed bench, $MIXED_SECS s"
+    # its ids and keywords chosen from the rows loaded, so a quick pass's gets find what they ask for
+    # shellcheck disable=SC2086
+    mixed_cmd drive -i "$LAB/inventories/o151mix.yml" --dataset "$MIXED_CSV" --duration "$MIXED_SECS" \
+        ${MIXED_LIMIT:+--sample $MIXED_LIMIT} --out "$mx_dir/drive.json" > "$mx_dir/drive.log" 2>&1 \
+        || die "the mixed bench failed: $mx_dir/drive.log"
+    mx_drive_end=$(date +%s)
+    samplers_stop
+    gzip -f "$mx_dir"/samples-*.log
+    printf 'load_start %s\nload_end %s\ndrive_end %s\n' "$mx_load_start" "$mx_load_end" "$mx_drive_end" > "$mx_dir/times.txt"
+    tail -n 3 "$mx_dir/drive.log"
+    teardown
+}
+
 drivers_tree() {
     case $1 in before) echo "$DRIVERS_BEFORE" ;; after) echo "$DRIVERS_AFTER" ;; esac
 }
@@ -1335,7 +1502,7 @@ cmd_run() {
     CURRENT=
     FALL_MADE=""
     SAMPLERS=""
-    trap 'samplers_stop; fall_clean; teardown; node_env_gone; nic_restore; restore' EXIT
+    trap 'samplers_stop; fall_clean; teardown; mixed_clean; node_env_gone; nic_restore; restore' EXIT
     trap 'exit 143' INT TERM
     if [ -n "${DRIVERS_ONLY:-}" ]; then
         drivers_ok
@@ -1353,6 +1520,16 @@ cmd_run() {
         for rn_segment in $SEGMENTS; do churn_round "$rn_segment"; done
     elif [ -n "${FALL_ONLY:-}" ]; then
         fall_round
+    elif [ -n "${MIXED_ONLY:-}" ]; then
+        mixed_ok
+        if [ -n "${QUICK:-}" ]; then AB_ORDER="A B"; MIXED_SECS=20; MIXED_LIMIT=${MIXED_LIMIT:-20000}; fi
+        mixed_setup
+        rn_round=1
+        for rn_side in $AB_ORDER; do
+            mixed_round "$rn_round" "$rn_side"
+            rn_round=$((rn_round + 1))
+        done
+        mixed_clean
     elif [ -n "${CELL_ONLY:-}" ]; then
         [ -n "${QUICK:-}" ] && AB_ORDER="A B"
         rn_round=1
@@ -1476,6 +1653,8 @@ cmd_start() {
         --setenv=DRIVERS_AFTER="$DRIVERS_AFTER" --setenv=DRIVER_ROUNDS="$DRIVER_ROUNDS" --setenv=OBJECTS="$OBJECTS" \
         --setenv=AB_SIDES="${AB_SIDES:-}" --setenv=REWRITE_ONLY="${REWRITE_ONLY:-}" --setenv=EVENT_TIMEOUT="$EVENT_TIMEOUT" \
         --setenv=REWRITE_DATASET="$REWRITE_DATASET" --setenv=REWRITE_ROWS="$REWRITE_ROWS" \
+        --setenv=MIXED_ONLY="${MIXED_ONLY:-}" --setenv=MIXED_CSV="$MIXED_CSV" --setenv=MIXED_SECS="$MIXED_SECS" \
+        --setenv=MIXED_LIMIT="$MIXED_LIMIT" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"
 }
@@ -1522,6 +1701,16 @@ cmd_fetch() {
                 mkdir -p "$OUT/cell"
                 m23_cmd bench slim "$dir" --keep-series rw50/b1/none -o "$OUT/cell/$name.json" > /dev/null || die "$name did not slim" ;;
         esac
+    done
+    # O151's mixed bench: each side-round's side, times, load and bench output, and every host's samples
+    for dir in "$LAB"/captures/mixed-r*/; do
+        [ -d "$dir" ] || continue
+        name=$(basename "$dir")
+        mkdir -p "$OUT/mixed/$name"
+        cp "$dir/side.txt" "$dir/times.txt" "$dir/drive.json" "$OUT/mixed/$name/" || die "$name has no bench output"
+        gzip -c "$dir/load.log" > "$OUT/mixed/$name/load.log.gz"
+        gzip -c "$dir/drive.log" > "$OUT/mixed/$name/drive.log.gz"
+        cp "$dir"/samples-*.log.gz "$OUT/mixed/$name/" 2>/dev/null
     done
     # what each round's nodes read from NODE_ENV, apart from the captures the report reads
     for env in "$LAB"/captures/m23-*-env.txt; do
