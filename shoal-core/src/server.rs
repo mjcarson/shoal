@@ -276,6 +276,11 @@ where
             .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?;
         // and never fewer scan reads in flight a device than its floor, raised and said once (O155)
         conf.scans.settle_device_reads();
+        // a cluster node's WAL segments cut to a retention budget too small for the default's, said
+        // once, since every path that opens a WAL reads the size the same way (O149)
+        if let Some(cluster) = conf.cluster.as_ref() {
+            cluster.replication.note_segment_bytes();
+        }
         // the cache of read units an eighth of the node's memory unless named, where a slice can
         // hold units, settled before the rows' budgets and the object plan read it (F107)
         let claims_devices = !conf.storage.devices.is_empty();

@@ -107,9 +107,11 @@ pub fn force_recover(conf: &Conf, survivors: &[NodeId]) -> Result<RecoveryReport
             "a recovery keeps the node it runs on and nothing else: this is {me} and the survivors named are {survivors:?}"
         ))));
     }
-    let segment_bytes = conf.cluster.as_ref().map_or(10 * 1024 * 1024, |cluster| {
-        cluster.replication.segment_bytes
-    });
+    // the segment size the node's WALs are opened with, the one default every path reads (O149)
+    let segment_bytes = conf.cluster.as_ref().map_or(
+        crate::server::conf::cluster::DEFAULT_SEGMENT_BYTES,
+        |cluster| cluster.replication.segment_bytes(),
+    );
     let executors = marker.physical.unwrap_or(marker.shards);
     let executor = LocalExecutorBuilder::new(Placement::Unbound)
         .name("shoal-recover")

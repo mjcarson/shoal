@@ -405,10 +405,15 @@ The same day, on this record's evidence:
    where the idle node came to under half a microsecond a partition, so the two readings agreed
    when it was set. At a paced rate the gross figure is mostly the idle node's quarter core spread
    over the partitions the pace lets through. **O149 follows M23**, its costs measured on their own.
+   Done since 2026-11-09 ([O149](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)): 40 MiB is the default, its costs measured side against
+   side on the lab and none of them a disjoint loss by the user's rule.
 4. **The share stays at 75 ms, and W12's rate for M23 is what it buys**: about 20 MiB a second of a
    970 EVO alone, 50,600 of `Big`'s partitions a second for the cluster. Once O149 is done the rate is
    read again at its segments, where the same share bought 35 MiB a second, rather than taken from
-   more of the device's time.
+   more of the device's time. Read again on 2026-11-09 ([O149](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)): beside its
+   paced stream after a restart, the share bought a Zen1 host's 970 EVO 26.7 MiB a second at 40 MiB
+   against 13.9 at 10 MiB in the same rounds, 69,600 of `Big`'s partitions a second for the cluster
+   against 29,500.
 
 So the cost and rate clauses hold as read, and M23 closes once item 350 is fixed and the rounds run
 again hold the insert and step clauses. Item 350 is fixed since 2026-11-01

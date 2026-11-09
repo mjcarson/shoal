@@ -140,7 +140,13 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   Decided with the user the same day: the share stays at 75 ms and M23's rate is what it buys. The
   rate is read again at the segments
   [O149](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)
-  sets once it is done after M23, where the same share bought 35 MiB a second.
+  sets once it is done after M23, where the same share bought 35 MiB a second. **Read again**
+  (2026-11-09, [O149](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)): 40 MiB is the
+  default, and in its rounds a scan of `Big` after a restart, beside the rounds' paced stream of 200
+  inserts a second into `Keyword`, read 69,600 partitions a second for the cluster and 26.7 MiB a second
+  of a Zen1 host's 970 EVO at the share's 75 ms, against 29,500 and 13.9 at 10 MiB in the same rounds.
+  The exit's 50,600 and 19.8 were a scan of `Big` with nothing beside it, so the two pairs are not one
+  series. **W12's rate is the share's at 40 MiB segments.**
 - **A scan's cost**, alone at its rate: at least ten partitions a device read, and at most a fifth of
   X16's cpu a partition on the Zen1 hosts, about 15 µs, where X16 measured 0.99 reads and up to 73 µs.
   Set by [X17](spikes.md#x17-a-page-rebuilt) and [X37](spikes.md#x37-a-tablets-records-together-priced);
@@ -151,7 +157,9 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   ([X37's record](tablet-records-together.md#after-churn)). Judged at M23's exit (2026-10-31): 10.5 partitions a device
   read on the Zen1 hosts loaded once and 10.6 after an hour's churn, both lines held; 22.6 µs of a
   Zen1 host's cpu a partition gross at its pace, past the 15, and 10.1 above its idle node; 12.2 gross
-  at 40 MiB segments ([the record](m23-exit.md), O149). Decided with the user the same day: **the budget
+  at 40 MiB segments ([the record](m23-exit.md), O149); 37.5 partitions a device read on the Zen1 hosts at
+  40 MiB, the default since 2026-11-09, and 28.2 µs gross beside the paced stream against 56.2 at 10 MiB,
+  no idle sampled there ([O149](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)). Decided with the user the same day: **the budget
   is a scan's own cpu, above its idle node**, so held at 10.1 µs. X17's figures, which set it, were
   gross at an unpaced rate, where the idle node came to under half a microsecond a partition; at a
   paced rate the gross figure is mostly the idle node's quarter core spread over the partitions the

@@ -755,7 +755,7 @@ where
             .join(&self.info.name);
         let wal = ShardWal::open(
             &dir,
-            cluster.replication.segment_bytes,
+            cluster.replication.segment_bytes(),
             cluster.replication.log_cache_bytes,
         )
         .await

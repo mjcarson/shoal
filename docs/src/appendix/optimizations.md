@@ -3766,7 +3766,8 @@ chapter while measuring F60, whose shared flush made no difference under load. A
 partition the segment's frames touch, applies them, and writes each partition as one new record.
 A keyword partition is a sorted list of every title carrying the keyword, so a popular one is
 rewritten whole each time a segment holds one more title for it. A segment is sealed every
-`segment_bytes` of a shard's WAL, about every 2.5 s per shard under a load at the default 10 MiB.
+`segment_bytes` of a shard's WAL, about every 2.5 s per shard under a load at the default 10 MiB
+(40 MiB since [O149](#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)).
 
 The inventory can now set `segment_bytes` (`replication.segment_bytes`), and round 14 measured it
 on buffered WALs, each arm a fresh cluster:
@@ -3777,7 +3778,9 @@ on buffered WALs, each arm a fresh cluster:
 | 20 MiB | 51,796, 44,513 | 99, 94 MB/s | 42,679, 42,193 | 123, 131 ms |
 | 40 MiB | 52,328, 54,486 | 50, 60 MB/s | 43,165, 43,407 | 138, 144 ms |
 
-**Not applied as a default.** It trades the write tail for throughput, and a deployment that loads
+~~**Not applied as a default.**~~ Applied as the default since 2026-11-09 by
+[O149](#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer), on a scan's
+reads, with the mixed bench's update p99 1.18 times at its median and not disjoint. Round 14's reading: it trades the write tail for throughput, and a deployment that loads
 in bulk can set it. The fix that removes the amplification instead of spreading it out is a
 partition written as fragments, filed in [todos](todos.md#a-large-sorted-partition-written-as-fragments).
 
@@ -5125,13 +5128,136 @@ deeply. At sixteen a scan's busy time a MiB is more than twice that, so at 75 ms
 
 | | |
 | --- | --- |
-| **Rank** | **to decide after M23**, as the user decided on 2026-10-31 ([the decisions](../future-work/scans/m23-exit.md#decided-with-the-user-2026-10-31)): whether `replication.segment_bytes` defaults to 40 MiB, once what a larger segment costs a node's foreground, its memory and its start is measured; W12's rate is read again at the segment it sets |
+| **Rank** | ~~**to decide after M23**, as the user decided on 2026-10-31 ([the decisions](../future-work/scans/m23-exit.md#decided-with-the-user-2026-10-31)): whether `replication.segment_bytes` defaults to 40 MiB, once what a larger segment costs a node's foreground, its memory and its start is measured; W12's rate is read again at the segment it sets~~ **Applied** (2026-11-09, measured on the lab below): `replication.segment_bytes` defaults to 40 MiB, or to half of `retained_bytes` where that cannot hold two. By the user's rule, no foreground figure was disjointly worse, nothing was evicted on either side, and a restarted node caught up as fast. W12's rate is read again at it ([the scans plan](../future-work/scans/performance.md)) |
 | **Impact** | Found by [M23's exit](../future-work/scans/m23-exit.md) (2026-10-31). A merge writes the partitions of one WAL segment into one block of its archive, in key order since [F121](../features/merges-in-key-order.md), so a tablet's records lie in one stretch a block, as long as a segment holds of them. `Big` loaded once and scanned with nothing beside it: at today's 10 MiB segments a Zen1 host read 10.5 partitions a device read, its 970 EVO 19.8 MiB a second at 3.81 ms of busy time a MiB, and 22.6 µs of its node's cpu a partition, 10.1 above its idle; at 40 MiB, 40 partitions a device read, 35 MiB a second at 1.95 ms, and 12.2 µs a partition, 5.2 above idle, the cluster 99,300 partitions a second against 50,600. W12's cost budget is met gross at 40 MiB and missed at 10. After an hour of X17's churn the stretches shorten where they were long and stay where they were short: at 10 MiB 10.6 partitions a device read and 22.0 µs, at 40 MiB 23.6 and 16.8 µs, 60,600 partitions a second, every figure above idle under 6 µs at 40 MiB. |
 | **Difficulty** | A default, once its costs are known |
 | **Depends on** | nothing |
 | **Blocks** | nothing; ~~W12's cost budget at the default segment is a decision M23's exit leaves to the user~~ W12's cost is read above the idle node since 2026-10-31, held at 10 MiB segments, and W12's rate is read again at the segment this sets |
-| **Tradeoff** | A segment is the unit of a merge, of a replay and of the log's memory: a larger one holds four times the log in memory and in its index before it is merged, makes each merge four times larger, and takes longer to replay after a crash. None of it was measured at the exit |
+| **Tradeoff** | ~~A segment is the unit of a merge, of a replay and of the log's memory: a larger one holds four times the log in memory and in its index before it is merged, makes each merge four times larger, and takes longer to replay after a crash. None of it was measured at the exit~~ A segment is the unit of a merge and of a replay, not of the log's memory, which its cache and its index bound whatever the segment (below). A larger one makes each merge's working set four times larger and keeps up to four times the rows unevictable between merges. Measured: a node's peak resident set 12 to 22% higher under the cell and 3 to 4% higher at the preload's peak, which came within 4% of a 6 GiB node's memory, with no eviction either side; the mixed bench's update p99 1.18 times at its median, not disjoint; the cell's insert p999 under inserts alone 1.05 times, disjoint, its p99 lower |
 | **Benchmark** | M23's churn round at each size, `scan/Big/none` alone; and, not run at the exit, the cell beside a scan, a node's memory and its start at 40 MiB |
+
+**What a segment's size governs** (read from the code on 2026-11-09, before the measurement). The Tradeoff
+row above has one part wrong: the log's memory does not grow with the segment. A shard's cache of its
+entries is `log_cache_bytes` (16 MiB) whatever the segment, and its WAL index is sized by
+`retained_entries` and the purge point. What does grow, about four times at 40 MiB:
+
+- **A merge's working set.** A merge is one table's frames of one sealed segment
+  (`tables/storage/fs/compactor.rs`, `compact_segment`). It reads them as one span of up to a segment
+  ([O74](#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench)), decodes every intent,
+  and loads every partition they touch before it folds and writes them. Only the reads in flight are bounded
+  (32), not what they hold. None of it is drawn from a budget, so it shows in the resident set, which the
+  node's memory check evicts rows against every 250 ms. Each table on each shard merges the same segment.
+- **Rows no eviction can free.** A row written since its segment was last merged is in no eviction list
+  ([item 338](resolved/resident-floor-reserve.md)), so a shard keeps about a segment or two of rows resident
+  that nothing can evict while its compactors keep up.
+- **A start's replay.** A node opens every segment on disk before ready, bounded by retention rather than by
+  segment size. Each group then applies from its checkpoint, which moves once its segment and every one before it is merged
+  ([Resolved #260](resolved/checkpoint-in-segment-order.md)), so a node replays its active segment and every
+  segment not yet merged. Nothing seals a segment on a timer, and a clean stop seals none, so a shard
+  written lightly holds a partly filled segment's rows unevictable until writes fill it, and replays them at
+  its next start.
+- **Each step of the shard loop's segment work.** Handing a sealed segment to its compactors gathers and
+  sorts a table's frames on the loop in one step (`shard/groups.rs`, `sweep_segments`). Marking the merged
+  partitions evictable is stepped 256 at a time (O159), so it stays bounded.
+- **The granularity of checkpoints, purges and retention.** These move about once a merged segment, a
+  quarter as often at 40 MiB and each step four times larger. A 1 GiB `retained_bytes` holds about 25
+  sealed segments where it held about 100. Validation needs `retained_bytes` of at least two segments.
+- **A direct WAL's prepared segment** ([F138](../features/wal-segments-written-ahead.md)): one ahead at
+  `segment_bytes` plus 1 MiB, 82 MiB a shard on disk at 40 MiB against 22.
+
+A standalone node's merge size is `intent_log_size`, a setting of its own, which this does not touch.
+
+**Decided with the user** (2026-11-09), before the measurement. 40 MiB would become the default only if
+three things held:
+
+- **No foreground figure disjointly worse**: the cell's insert and read p99 and its rate alone, the cell
+  beside a scan, and the mixed bench's operations a second and its update, insert, get and keyword p99.
+- **Memory under `node_memory`**, with no more eviction passes of any cause, and no more floor checks, than
+  at 10 MiB.
+- **A restarted node's catch-up**: its median at 40 MiB at most twice its median at 10 MiB, and every run
+  under 60 s.
+
+If 40 MiB lost, the cause would be named and filed and the user asked before any fix.
+
+**Measured** (2026-11-09) on the lab, the scans plan's rule for an A/B. The sides were 10 MiB (A) against
+40 MiB (B), named in each side's inventory, on one build: `f2f10ae0`, whose engine is `64e75e32`'s, built
+for znver1. Each leg ran four side-rounds a side in the order A B B A A B B A, each on a cluster bootstrapped
+fresh. The nodes had 6 GiB each, buffered WALs, and every host at the `performance` governor with its tmdb
+node stopped, put back after; every host matched its snapshot afterwards. The legs were
+`CELL_ONLY=1 CELL_ARMS=rw50,insert100 CELL_RESTART=1`, `MIXED_ONLY=1` and `BIG_ONLY=1 AB_SIDES=1` of
+`m23-lab.sh` with `AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB`. The captures are in
+`shoal-spike-scan/results/o149/`, beside each leg's report (`cell-report.md`, `mixed-report.md`,
+`big-report.md`). Medians and ranges; a difference only where the ranges are disjoint:
+
+| Leg | Figure | 10 MiB | 40 MiB | 40 / 10 | Disjoint |
+| --- | --- | --- | --- | --- | --- |
+| The cell alone, rw50 | inserts a second | 1,758 [1,743, 1,767] | 1,790 [1,780, 1,809] | 1.018 | yes |
+| | insert p99 ms | 32.1 [32.0, 32.5] | 31.6 [31.4, 31.7] | 0.983 | yes |
+| | read p99 ms | 0.758 [0.723, 0.805] | 0.754 [0.741, 0.845] | 0.994 | no |
+| The cell alone, insert100 | inserts a second | 1,766 [1,763, 1,770] | 1,797 [1,790, 1,800] | 1.017 | yes |
+| | insert p99 ms | 32.3 [32.1, 32.5] | 31.8 [31.8, 31.9] | 0.984 | yes |
+| | insert p999 ms | 39.6 [39.2, 39.8] | 41.4 [40.4, 42.6] | 1.047 | yes |
+| The cell, hyperion restarted under it | restart to caught up, s | 4.99 [3.98, 6.88] | 4.96 [4.28, 5.28] | 0.995 | no |
+| | insert p99 ms | 41.9 [41.3, 42.3] | 34.5 [33.4, 36.0] | 0.824 | yes |
+| | read p99 ms | 3.61 [3.52, 3.72] | 3.59 [3.52, 3.83] | 0.995 | no |
+| | inserts refused | 61 [43, 73] | 54 [50, 58] | 0.877 | no |
+| Memory | evictions of any cause, floor checks | none | none | - | - |
+| | peak resident MiB in the cell's arms, titan | 1,522 [1,500, 1,539] | 1,718 [1,696, 1,745] | 1.129 | yes |
+| | the same, europa | 1,564 [1,542, 1,577] | 1,915 [1,834, 1,971] | 1.224 | yes |
+| | peak resident MiB in Big's preload, titan | 5,558 [5,555, 5,575] | 5,745 [5,709, 5,786] | 1.034 | yes |
+| | the same, europa, of 6,144 | 5,643 [5,608, 5,654] | 5,868 [5,851, 5,883] | 1.040 | yes |
+| | WAL segments a node holds, mean | 120 [119, 121] | 33 [33, 33] | 0.27 | yes |
+| The mixed bench | operations a second | 90,670 [84,463, 97,267] | 97,539 [85,922, 113,774] | 1.08 | no |
+| | get p99 ms | 46.4 [41.9, 51.1] | 39.2 [34.5, 40.5] | 0.844 | yes |
+| | keyword p99 ms | 53.9 [51.5, 58.9] | 48.1 [41.0, 50.3] | 0.892 | yes |
+| | update p99 ms | 486 [286, 645] | 575 [395, 744] | 1.18 | no |
+| | insert p99 ms | 487 [288, 639] | 576 [392, 746] | 1.18 | no |
+| | the load's seconds | 52 [51, 59] | 53 [51, 56] | 1.02 | no |
+| The cell beside a scan of `Big` | inserts a second | 1,657 [1,651, 1,663] | 1,703 [1,685, 1,705] | 1.028 | yes |
+| | read p99 ms | 3.39 [3.35, 3.42] | 3.25 [3.23, 3.30] | 0.958 | yes |
+| | insert p99 ms | 34.1 [34.0, 34.4] | 32.7 [32.5, 33.9] | 0.959 | yes |
+| The cell after a restart, `Big` on disk | read p99 ms | 4.01 [3.70, 4.26] | 3.61 [3.60, 3.68] | 0.900 | yes |
+| `Big` scanned alone | the cluster's partitions a second | 29,500 [25,800, 40,400] | 69,600 [65,800, 83,700] | 2.36 | yes |
+| | MiB a second a Zen1 host's 970 EVO | 13.9 [13.0, 14.5] | 26.7 [25.8, 26.9] | 1.92 | yes |
+| | partitions a device read, Zen1 hosts | 9.83 [9.82, 9.84] | 37.5 [37.4, 37.7] | 3.81 | yes |
+| | a Zen1 host's node cpu µs a partition, gross | 56.2 [55.1, 59.0] | 28.2 [27.8, 28.7] | 0.503 | yes |
+| A loaded cluster restarted | to every member up, s | 12.0 [11.3, 13.7] | 13.0 [9.0, 15.7] | 1.08 | no |
+
+**What it says.** Every clause holds:
+
+- **No figure the rule names was disjointly worse.** Several were disjointly better: the cell's inserts
+  alone, the cell beside a scan, the cell's reads after a restart, the mixed bench's get and keyword p99,
+  and the inserts' p99 through a node's restart. The one disjoint loss is the cell's insert p999 under
+  inserts alone, 1.8 ms on 39.6, with its p99 lower. The mixed bench's update and insert p99 rose 1.18 times
+  at their medians, the direction round 14 saw, with the ranges overlapping by most of their width.
+- **Nothing was evicted and no check found a node past its floor**, at either size, in any leg. A node
+  held more: 12 to 22% more at its peak under the cell, and 3 to 4% more at the preload's peak, which at
+  40 MiB came within 4% of the nodes' 6 GiB.
+- **A node restarted under the cell was caught up in five seconds at either size.**
+
+A scan reads four times as many partitions a device read and twice the bytes a second of its share, at half
+the cpu a partition, which is what O149 was filed for.
+
+**How a restart was timed.** By `reconfigure --force` on hyperion inside the cell's measured window, which
+stops the node with SIGTERM, starts it, and waits until the node itself has every shard and group up, admits
+writes, lags its leaders by nothing and installs no snapshot (shoaladm's rule since
+[Resolved #137](resolved/upgrade-waits-for-groups.md)). The bench's `kill` event was not used, for two
+reasons. The bench never takes a node of an attached cluster down. And its catch-up reads the lag a member
+that stayed up reports, where a node whose groups are still starting reads as none. A clean stop seals and
+merges nothing, so the restarted node replays what a killed one would.
+
+**As built** (2026-11-09). `DEFAULT_SEGMENT_BYTES` is 40 MiB (`server/conf/cluster.rs`), and every path
+that opens a WAL reads the size through `Replication::segment_bytes()`: the shard, the rehome and a
+survivor's recovery. `segment_bytes` is now an `Option`.
+
+- **A node that names none** keeps 40 MiB where `retained_bytes` holds two of them. Otherwise it keeps half
+  of `retained_bytes` in whole mebibytes, never under one, and says so once at its start. A node that set
+  its budget for the old default's segments, as the deploy render's own test does at 32 MiB, would otherwise
+  be refused at its next start.
+- **A segment a node names** is kept and refused past half its budget, as before.
+
+`an_unnamed_segment_fits_its_retention_budget` holds both. A node with segments of the old size on disk
+replays them as they are and grows new ones at the new size: nothing on disk records a segment's size.
 
 ### O150. A merge reads the archived record of every partition an insert replaces whole
 

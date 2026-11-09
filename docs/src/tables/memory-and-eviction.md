@@ -27,7 +27,12 @@ four times a second, while its foreground read them back from disk. Since
 partition it names summed (`EvictionList`, `server/memory.rs`), every shard publishes that and its
 rows (`NodeRows`), and a check that finds the process past `node_memory` judges the node first
 (`memory::judge`) by what eviction could free, never by every row: a row past its last archive is
-in no eviction list and stays whatever is evicted, so it is floor too. Past `node_memory` by no more
+in no eviction list and stays whatever is evicted, so it is floor too. On a cluster node that is
+every row written since its WAL segment was last merged, about a segment or two of rows a shard
+while its compactors keep up, and a segment's merge holds its partitions resident too; a segment
+is 40 MiB unless named since
+[O149](../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer),
+four times what it was. Past `node_memory` by no more
 than the node's evictable rows hold, a pass runs as #149 has it. Past it by more, the node is **past
 its floor**: the check is counted (`floor_checks`) and warned of every ten seconds at most, and each
 shard holds its evictable rows to a **reserve** of an eighth of its budget, a pass above it

@@ -539,11 +539,14 @@ pub struct ReplicationSpec {
     /// ([cluster testing](../../../docs/src/cluster-testing/correctness.md#15-round-14)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_bytes_per_sec: Option<String>,
-    /// How large a WAL segment grows before it is sealed and merged into the archives (`10MiB`)
+    /// How large a WAL segment grows before it is sealed and merged into the archives (`40MiB`,
+    /// `10MiB` before O149, and half of `retained_bytes` where that cannot hold two)
     ///
-    /// Rendered as `cluster.replication.segment_bytes`. A merge rewrites every partition a
-    /// segment touches whole, so a larger segment rewrites a busy partition less often
-    /// ([cluster testing](../../../docs/src/cluster-testing/performance.md#o64-in-round-14-the-journal-not-the-flush)).
+    /// Rendered as `cluster.replication.segment_bytes`, and left out unless named. A merge writes a
+    /// segment's partitions into one block of its archive in key order, so a larger segment keeps a
+    /// tablet's records together longer and rewrites a busy partition less often
+    /// ([cluster testing](../../../docs/src/cluster-testing/performance.md#o64-in-round-14-the-journal-not-the-flush),
+    /// [O149](../../../docs/src/appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_bytes: Option<String>,
     /// The smallest base record a merge writes fragments over rather than rewriting (`16KiB`)

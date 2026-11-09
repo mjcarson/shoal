@@ -94,7 +94,9 @@ An inventory is YAML, one per cluster (`shoaladm/src/deploy/inventory.rs`). It n
   deployment whose sets are large sets these so that a move's step outlasts neither
   ([round 13](../cluster-testing/correctness.md#14-round-13)). `validate` refuses a byte size the
   engine's parser would not read, a deadline without a unit, and zero entries. The engine also
-  refuses a `retained_bytes` under two WAL segments (20 MiB by default), at the claim. The wizard
+  refuses a `retained_bytes` under two WAL segments ~~(20 MiB by default)~~, at the claim: two
+  named segments, or, where none is named, two of a mebibyte, since an unnamed segment is 40 MiB or half
+  of `retained_bytes`, whichever is less ([O149](../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)). The wizard
   keeps the block when it edits an inventory, and has no fields for it. Round 14 added
   `hold_bytes` ([#188](../appendix/resolved/forced-purge-outruns-snapshot.md)) and
   `segment_bytes` ([O79](../appendix/optimizations.md#o79-a-merge-rewrites-every-partition-it-touches-whole)),

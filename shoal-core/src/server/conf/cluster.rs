@@ -565,10 +565,18 @@ fn default_pending_bytes() -> usize {
     64 * 1024 * 1024
 }
 
-/// The default WAL segment size
-fn default_segment_bytes() -> u64 {
-    10 * 1024 * 1024
-}
+/// The WAL segment size a node keeps when it names none and its retention budget holds two
+///
+/// A merge writes one segment's partitions into one block of its archive in key order, so a
+/// tablet's records lie together as long as a segment holds of them. On the lab ~~10 MiB~~ since
+/// [O149](../../../../docs/src/appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)
+/// 40 MiB: a scan of `Big` after a restart read 37.5 partitions a device read against 9.8 and 2.4
+/// times the partitions a second at half the cpu a partition, with no foreground figure disjointly
+/// worse, no eviction on either side and a restarted node caught up as fast.
+pub const DEFAULT_SEGMENT_BYTES: u64 = 40 * 1024 * 1024;
+
+/// The smallest segment a node takes from its retention budget when it names none
+const MIN_UNNAMED_SEGMENT_BYTES: u64 = 1024 * 1024;
 
 /// The default number of entries between snapshots
 fn default_checkpoint_entries() -> u64 {
@@ -668,12 +676,18 @@ pub struct Replication {
         deserialize_with = "utils::deserialize_byte_size"
     )]
     pub pending_bytes: usize,
-    /// How large a WAL segment grows before the next append opens a new one
+    /// How large a WAL segment grows before the next append opens a new one, if this node names it
+    ///
+    /// Read through [`Replication::segment_bytes`]: one named is kept as it is, and none is
+    /// [`DEFAULT_SEGMENT_BYTES`] unless that is past half of `retained_bytes`, when it is half of
+    /// the budget, so a node whose budget held two of the old default's segments still starts
+    /// ([O149](../../../../docs/src/appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)).
     #[serde(
-        default = "default_segment_bytes",
-        deserialize_with = "utils::deserialize_byte_size_u64"
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "utils::deserialize_optional_byte_size_u64"
     )]
-    pub segment_bytes: u64,
+    pub segment_bytes: Option<u64>,
     /// How many entries a group commits between snapshots at its checkpoint
     #[serde(default = "default_checkpoint_entries")]
     pub checkpoint_entries: u64,
@@ -799,7 +813,7 @@ impl Default for Replication {
         Replication {
             write_timeout: default_write_timeout(),
             pending_bytes: default_pending_bytes(),
-            segment_bytes: default_segment_bytes(),
+            segment_bytes: None,
             checkpoint_entries: default_checkpoint_entries(),
             retained_entries: default_retained_entries(),
             append_batch_bytes: default_append_batch_bytes(),
@@ -816,6 +830,51 @@ impl Default for Replication {
             retry_window: default_retry_window(),
             append_reserve: default_append_reserve(),
         }
+    }
+}
+
+impl Replication {
+    /// How large a WAL segment grows before the next append opens a new one
+    ///
+    /// A segment this node names is kept as it is, and validation refuses one past half of
+    /// `retained_bytes`. One it does not name is [`DEFAULT_SEGMENT_BYTES`], or half of
+    /// `retained_bytes` in whole mebibytes, never under one, where the budget cannot hold two of
+    /// the default's: a node that set its budget for the old default's 10 MiB segments and named no
+    /// segment would otherwise be refused at its next start
+    /// ([O149](../../../../docs/src/appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)).
+    #[must_use]
+    pub fn segment_bytes(&self) -> u64 {
+        // a named segment is the node's own choice, judged by validation alone
+        if let Some(named) = self.segment_bytes {
+            return named;
+        }
+        // the default where the budget holds two of them
+        if self.retained_bytes >= 2 * DEFAULT_SEGMENT_BYTES {
+            return DEFAULT_SEGMENT_BYTES;
+        }
+        // otherwise half the budget, cut to whole mebibytes and never under one
+        let half = (self.retained_bytes / 2) / MIN_UNNAMED_SEGMENT_BYTES * MIN_UNNAMED_SEGMENT_BYTES;
+        half.max(MIN_UNNAMED_SEGMENT_BYTES)
+    }
+
+    /// Say once, at a node's start, that a segment it names none of was cut to its retention budget
+    ///
+    /// Nothing changes here: [`Replication::segment_bytes`] resolves the size wherever it is read.
+    /// This only tells the operator a smaller segment than the default is in use, and why.
+    pub fn note_segment_bytes(&self) {
+        // a named segment, or the default itself, is nothing to say
+        let resolved = self.segment_bytes();
+        if self.segment_bytes.is_some() || resolved == DEFAULT_SEGMENT_BYTES {
+            return;
+        }
+        tracing::event!(
+            tracing::Level::INFO,
+            segment_bytes = resolved,
+            retained_bytes = self.retained_bytes,
+            default = DEFAULT_SEGMENT_BYTES,
+            msg = "cluster.replication.segment_bytes is unnamed and retained_bytes cannot hold two of the default's \
+                   segments, so each shard's WAL segments are half of retained_bytes; name segment_bytes to choose"
+        );
     }
 }
 
@@ -1780,8 +1839,9 @@ impl Cluster {
             )));
         }
         // the retention budget has to hold the active segment and one sealed one, or every
-        // sweep forces a snapshot
-        if self.replication.retained_bytes < 2 * self.replication.segment_bytes {
+        // sweep forces a snapshot; a segment the node names none of is cut to fit it (O149), so
+        // only a named one, or a budget under two of the smallest, is refused here
+        if self.replication.retained_bytes < 2 * self.replication.segment_bytes() {
             return Err(ServerError::Shoal(ShoalError::InvalidConfig(
                 "cluster.replication.retained_bytes is under twice segment_bytes; the budget cannot hold two segments".to_string(),
             )));
@@ -2115,7 +2175,8 @@ mod tests {
             .expect_err("a snapshot timeout under the write timeout was accepted");
         assert!(format!("{error}").contains("snapshot_timeout"), "{error}");
         let mut tight_budget = Cluster::default().bootstrap(true);
-        tight_budget.replication.retained_bytes = tight_budget.replication.segment_bytes;
+        tight_budget.replication.segment_bytes = Some(super::DEFAULT_SEGMENT_BYTES);
+        tight_budget.replication.retained_bytes = super::DEFAULT_SEGMENT_BYTES;
         let error = tight_budget
             .validate(
                 "127.0.0.1",
@@ -2407,7 +2468,9 @@ mod tests {
         let defaults = super::Replication::default();
         assert_eq!(defaults.write_timeout.duration(), Duration::from_secs(5));
         assert_eq!(defaults.pending_bytes, 64 * 1024 * 1024);
-        assert_eq!(defaults.segment_bytes, 10 * 1024 * 1024);
+        // no segment named, and 40 MiB read from it since O149 (10 MiB before)
+        assert_eq!(defaults.segment_bytes, None);
+        assert_eq!(defaults.segment_bytes(), 40 * 1024 * 1024);
         assert_eq!(defaults.checkpoint_entries, 1024);
         assert_eq!(defaults.retained_entries, 100_000);
         assert_eq!(defaults.log_cache_bytes, 16 * 1024 * 1024);
@@ -2451,7 +2514,8 @@ mod tests {
         assert_eq!(parsed.retained_bytes, 4 * 1024 * 1024);
         assert_eq!(parsed.write_timeout.duration(), Duration::from_secs(2));
         assert_eq!(parsed.pending_bytes, 8 * 1024 * 1024);
-        assert_eq!(parsed.segment_bytes, 1024 * 1024);
+        assert_eq!(parsed.segment_bytes, Some(1024 * 1024));
+        assert_eq!(parsed.segment_bytes(), 1024 * 1024);
         assert_eq!(parsed.checkpoint_entries, 64);
         assert_eq!(parsed.retained_entries, 128);
         assert_eq!(parsed.volatile_log_bytes, 4 * 1024 * 1024);
@@ -2459,6 +2523,36 @@ mod tests {
         let empty: super::Replication = serde_yaml::from_str("{}").expect("an empty block parses");
         assert_eq!(empty, defaults);
         assert!(serde_yaml::from_str::<super::Replication>("fsync_every: 3\n").is_err());
+    }
+
+    /// A node that names no segment keeps 40 MiB where its retention budget holds two of them and half
+    /// its budget where it does not, so a budget set for the old default's 10 MiB segments still
+    /// starts; a segment it names is kept and judged against the budget as before (O149)
+    #[test]
+    fn an_unnamed_segment_fits_its_retention_budget() {
+        const MIB: u64 = 1024 * 1024;
+        // the resolved size and whether a node with it validates
+        let judge = |yaml: &str| {
+            let mut cluster = Cluster::default().bootstrap(true);
+            cluster.replication = serde_yaml::from_str(yaml).expect("the block parses");
+            let valid = cluster
+                .validate("127.0.0.1", crate::shared::protocol::DEFAULT_MAX_FRAME_BYTES)
+                .is_ok();
+            (cluster.replication.segment_bytes(), valid)
+        };
+        // the default budget holds two of the default's segments
+        assert_eq!(judge("{}"), (40 * MIB, true));
+        assert_eq!(judge("retained_bytes: 80MiB\n"), (40 * MIB, true));
+        // a budget set for 10 MiB segments takes half of itself, in whole mebibytes
+        assert_eq!(judge("retained_bytes: 32MiB\n"), (16 * MIB, true));
+        assert_eq!(judge("retained_bytes: 79MiB\n"), (39 * MIB, true));
+        assert_eq!(judge("retained_bytes: 3MiB\n"), (MIB, true));
+        // never under a mebibyte, so a budget under two of those is refused as it always was
+        assert_eq!(judge("retained_bytes: 1MiB\n"), (MIB, false));
+        // a named segment is kept whatever the budget, and refused past half of it
+        assert_eq!(judge("segment_bytes: 10MiB\nretained_bytes: 32MiB\n"), (10 * MIB, true));
+        assert_eq!(judge("segment_bytes: 40MiB\nretained_bytes: 32MiB\n"), (40 * MIB, false));
+        assert_eq!(judge("segment_bytes: 64MiB\n"), (64 * MIB, true));
     }
 
     /// The backup block's defaults are the documented ones, every field parses, and the

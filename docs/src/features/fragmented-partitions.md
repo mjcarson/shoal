@@ -17,8 +17,11 @@ carrying the keyword, so a popular one holds thousands of rows. A merge rewrote 
 a segment held one more title for it.
 
 Larger segments spread the rewrites out: 40 MiB halved the archive writes and made loads 24% faster.
-They also made the update p99 about 20% worse, so `segment_bytes` stayed an inventory key and not a
-default.
+They also made the update p99 about 20% worse, so `segment_bytes` stayed an inventory key and ~~not a
+default~~ became one only with
+[O149](../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)
+(2026-11-09), which measured the update p99 again beside these fragments: 1.18 times at its median, not
+disjoint.
 The [todo](../appendix/todos.md#a-large-sorted-partition-written-as-fragments) that filed this
 design said every consumer of a map entry would have to learn the chain. That was right. It also
 called this the storage format's largest change since checksummed records, which is why it waited

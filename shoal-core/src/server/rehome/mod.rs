@@ -806,10 +806,10 @@ async fn log_step(
         return Ok((0, 0));
     }
     // both WALs recovered, with a small cache: nothing is served from them here
-    let src_wal = ShardWal::open(&src_dir, cluster.replication.segment_bytes, 1 << 20)
+    let src_wal = ShardWal::open(&src_dir, cluster.replication.segment_bytes(), 1 << 20)
         .await
         .map_err(ServerError::IO)?;
-    let dst_wal = ShardWal::open(&dst_dir, cluster.replication.segment_bytes, 1 << 20)
+    let dst_wal = ShardWal::open(&dst_dir, cluster.replication.segment_bytes(), 1 << 20)
         .await
         .map_err(ServerError::IO)?;
     let src_checkpoint = Checkpoint::read(&src_dir).await.map_err(ServerError::IO)?;
@@ -1051,7 +1051,7 @@ async fn reclaim_step(
         let wal_dir = root.join(WAL_DIR).join(&name);
         if wal_dir.exists() {
             let cluster = conf.cluster.clone().unwrap_or_default();
-            let wal = ShardWal::open(&wal_dir, cluster.replication.segment_bytes, 1 << 20)
+            let wal = ShardWal::open(&wal_dir, cluster.replication.segment_bytes(), 1 << 20)
                 .await
                 .map_err(ServerError::IO)?;
             let mut checkpoint = Checkpoint::read(&wal_dir).await.map_err(ServerError::IO)?;

@@ -322,8 +322,8 @@ flowchart LR
     I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
     O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
     Floor["✅ A scan budget of at least<br>the largest row"]:::done
-    O149["O149 Larger WAL segments:<br>what 40 MiB costs a node"]
-    Rate["W12's rate read again<br>at O149's segments"]
+    O149["✅ O149 Larger WAL segments:<br>40 MiB the default"]:::done
+    Rate["✅ W12's rate read again<br>at O149's segments"]:::done
     O147["O147 A shard's io_uring<br>workers off its cpu"]
     Host["Polled NVMe queues,<br>the WAL apart"]
     O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
@@ -468,7 +468,14 @@ this diagram drew until then. M23's exit found that consolidation is not needed 
 ([Q62](contract.md#questions-to-answer)). It also found that 40 MiB segments keep four times a tablet's
 records together a read, so what remains is what a larger segment costs a node's foreground, memory
 and start. W12's rate is read again at the segments O149 sets, since a cheaper mebibyte buys the same
-share more bytes than more device time would. O144 and O145 are optimizations of the rebuilt walk that
+share more bytes than more device time would. **O149 is applied** (2026-11-09), both its boxes green:
+`replication.segment_bytes` defaults to 40 MiB, measured on the lab side against side on the cell alone and
+with a node restarted under it, round 14's mixed bench, and the cell beside a scan of `Big`. No figure the
+user's rule named was disjointly worse, nothing was evicted at either size, and a restarted node caught up
+in five seconds at both. A scan of `Big` read 37.5 partitions a device read against 9.8, and W12's rate,
+read again in those rounds, is 26.7 MiB a second of a Zen1 host's 970 EVO against 13.9 at the share's
+75 ms ([the record](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer),
+[W12](performance.md)). O144 and O145 are optimizations of the rebuilt walk that
 the exit did not take up: optional, after it. O144 is moot since
 [F134](../../features/walked-records-uncopied.md) (2026-11-07): a page holds its bytes once because what it
 hands out is its reads' own buffers, so no copy is left to let them go for, and its box is green. O145 is
@@ -751,8 +758,8 @@ flowchart TB
     M23["✅ M23 The walk rebuilt<br>for load"]:::done
     subgraph after23["After M23"]
         direction LR
-        O149["O149 Larger WAL segments:<br>what 40 MiB costs a node"]
-        Rate["W12's rate read again<br>at O149's segments"]
+        O149["✅ O149 Larger WAL segments:<br>40 MiB the default"]:::done
+        Rate["✅ W12's rate read again<br>at O149's segments"]:::done
         O147["O147 A shard's io_uring<br>workers off its cpu"]
         Host["Polled NVMe queues,<br>the WAL apart"]
         O149 --> Rate

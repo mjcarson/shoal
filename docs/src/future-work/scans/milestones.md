@@ -361,7 +361,10 @@ were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, 
   also found four times a tablet's records together a read at 40 MiB, and left the default to what a
   larger segment costs a node's foreground, its memory and its start, measured on their own. Once
   that is done, **W12's rate is read again at the segments it sets**, where the same share of
-  75 ms bought a 970 EVO 35 MiB a second.
+  75 ms bought a 970 EVO 35 MiB a second. ✅ **Done** (2026-11-09): measured side against side on the
+  lab, 40 MiB is the default, no figure the user's rule named disjointly worse, and W12's rate read again
+  in the same rounds, 26.7 MiB a second of a Zen1 host's 970 EVO against 13.9 at 10 MiB
+  ([the record](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)).
 - **A shard's io_uring workers off its cpu**
   ([O147](../../appendix/optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)),
   after M23 as the user decided on 2026-10-31. Every ring's io-wq workers have their executor's

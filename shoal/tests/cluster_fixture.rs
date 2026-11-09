@@ -1572,7 +1572,7 @@ async fn cluster_server_child() {
                 replication.retained_entries = entries;
             }
             if let Some(bytes) = staged.segment_bytes {
-                replication.segment_bytes = bytes;
+                replication.segment_bytes = Some(bytes);
             }
             if let Some(bytes) = staged.retained_bytes {
                 replication.retained_bytes = bytes;

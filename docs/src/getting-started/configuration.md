@@ -807,7 +807,7 @@ cluster:
   replication:                    # the tablet groups (F40); every bound is in bytes, node-local
     write_timeout: "5s"           # after this a proposal is answered OutcomeUnknown; no longer than forward_timeout
     pending_bytes: "64MiB"        # proposed and unanswered bytes one shard holds per group; a write past it is shed
-    segment_bytes: "10MiB"        # a WAL segment is sealed once it grows past this
+    segment_bytes: null           # a WAL segment is sealed once it grows past this, and merged into one block of each table's archive; null is 40 MiB (10 MiB before O149), or half of retained_bytes in whole MiB where that cannot hold two, said once at the node's start
     checkpoint_entries: 1024      # entries a group commits between snapshots at its checkpoint
     retained_entries: 100000      # entries kept behind the snapshot for a slow member to catch up from (O67)
     append_batch_bytes: "8MiB"    # the most bytes of entries one append to a member carries, always at least one entry (#202); under max_frame_bytes and replication_queue_bytes
@@ -816,7 +816,7 @@ cluster:
     snapshot_chunk_bytes: "1MiB"  # one chunk of a snapshot stream on the bulk lane (F43); under max_frame_bytes and bulk_queue_bytes
     snapshot_timeout: "5m"        # after this a snapshot transfer is given up and tried again; no shorter than write_timeout
     install_bytes: "2GiB"         # partial snapshots a shard holds on disk before it refuses a new stream
-    retained_bytes: "1GiB"        # sealed WAL a shard keeps for slow members before it forces a snapshot and a purge; at least two segments
+    retained_bytes: "1GiB"        # sealed WAL a shard keeps for slow members before it forces a snapshot and a purge; at least two named segments
     hold_bytes: "1GiB"            # sealed WAL past retained_bytes a shard keeps while members take snapshots of its groups, so none is purged under an install (#188); 0 holds nothing
     retry_window: "5m"            # how long after a write's identity was minted a retry is still answered its first result (F45); no shorter than write_timeout
     wal_commit_delay: "0ms"       # the most the WAL writer waits after a sync before taking the next batch, and never longer than that batch took to write and sync (F98), so a device syncs fewer, larger batches (O61); at most 10ms, per node

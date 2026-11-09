@@ -493,7 +493,10 @@ every segment is written twice, once as zeros. That is why it lost under load, a
 
 **Verdict.** A write-only load on these hosts is paced by the merges' write amplification, not by
 the WAL. `segment_bytes` is now an inventory key, and a deployment that loads in bulk can trade the
-write tail for it. It is not the default. The fix that removes the amplification, a partition
+write tail for it. ~~It is not the default.~~ It is the default at 40 MiB since 2026-11-09
+([O149](../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer)),
+which measured the mixed bench again after fragments: its update p99 1.18 times at its median, not
+disjoint, and a scan's reads four times as many partitions a device read. The fix that removes the amplification, a partition
 written as fragments, is filed in [todos](../appendix/todos.md#a-large-sorted-partition-written-as-fragments).
 What differs between one bootstrap and the next is still not named: the spread persisted in every
 mode and at every segment size.

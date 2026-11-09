@@ -46,6 +46,20 @@ where
         .transpose()
 }
 
+/// Deserialize an optional human byte size, like `"40MiB"`, into bytes as a u64
+///
+/// # Arguments
+///
+/// * `deserializer` - Where the size is read from
+pub fn deserialize_optional_byte_size_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::de::Deserializer<'de>,
+{
+    // an absent or null size is none, anything else is read the way a required one is
+    let byte_size: Option<Byte> = serde::de::Deserialize::deserialize(deserializer)?;
+    Ok(byte_size.map(|size| size.as_u64()))
+}
+
 /// A trait for types that can be converted to a byte size (usize)
 ///
 /// This allows builder methods to accept strings like "4Gi", "100MB",

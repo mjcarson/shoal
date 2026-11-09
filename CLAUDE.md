@@ -430,6 +430,9 @@ cargo test -p shoal-core --lib -- a_commit_delay_waits_no_longer_than_the_batch_
 cargo test -p shoal-core --lib -- wal::flush wal::tests::a_directly_written wal::tests::direct_segments wal::tests::a_direct_wal \
     wal::tests::a_shared_wal
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 every_acknowledged_write_survives_a_kill_on_directly_written_wals
+# a WAL segment 40 MiB unless named (O149), or half of retained_bytes in whole MiB where that cannot hold two, so a budget set
+# for the old 10 MiB segments still starts; every path that opens a WAL reads `Replication::segment_bytes()`
+cargo test -p shoal-core --lib -- an_unnamed_segment_fits_its_retention_budget the_replication_block_parses_with_its_defaults
 # a margin before a read of copies on disks leaves its local disk (F101): F97's choice by queue once
 # a remote holder's queue carries `storage.object_timings.disk_read_margin`, four by default, and the
 # local copy first where it is null (the fixture's `.local_disk_reads()`). The order alone, the
@@ -1041,6 +1044,12 @@ CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_
 # built in its worktree, a pool device a host made for the run and removed after it; mixed-ab-report.py reads the sides
 MIXED_ONLY=1 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_WAL=shared LAB=target/lab/<x> OUT=<out> sh shoal-spike-scan/results/m23-lab.sh start
 python3 -I shoal-spike-scan/results/mixed-ab-report.py <out>/mixed
+# and O149's (2026-11-09): every one of those modes with each side's WAL segment named (AB_A_SEGMENT, AB_B_SEGMENT, rendered as
+# its inventory's `replication.segment_bytes`), the cell's side-rounds with a third capture of rw50 that restarts hyperion by
+# `reconfigure --force` inside its measured window, timed to the node itself caught up (CELL_RESTART=1, restart.txt), and a Big
+# round's restart before its capture timed (restart.txt beside its samples); cell-ab-report.py and ab-report.py big read both
+CELL_ONLY=1 CELL_ARMS=rw50,insert100 CELL_RESTART=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB LAB=target/lab/<x> OUT=<out> \
+    sh shoal-spike-scan/results/m23-lab.sh start
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"
