@@ -204,7 +204,8 @@ the scan arm, its scan paced to a seventy-fifth of the share, rose as far, 1.11 
 
 Found by item 359's first run and filed after M23:
 [O155](../../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold),
-two scan reads a device collapsing a scan's rate ninefold.
+two scan reads a device collapsing a scan's rate ninefold, applied since (2026-11-08) as a floor of four
+reads a device.
 
 *Not at this gate*: anything a client can call. Isolation is proven before any client can scan, for the
 reason X9 ran before the object store's first device: what a design costs a table's tail decides the

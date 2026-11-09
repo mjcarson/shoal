@@ -192,7 +192,8 @@ both new settings through to every node's file as written
   nearly its whole latency. On the Zen1 hosts' 970 EVOs, a scan of `Big` alone took 17.5 ms of busy
   time a MiB at two reads and 5.1 at sixteen, and read a third as many partitions a second. Beside the
   cell it took 152 to 289 ms a MiB at two and 13.2 to 13.7 at sixteen, and read a fifth. Sixteen is the
-  default, and four the floor.
+  default, and four the floor: two named and raised to four read 1.45 times as fast alone and 1.91 times
+  beside the cell (Performance).
 - **A wave is a second of its device's pace, so a cost a byte high enough thins its runs.** At two
   reads beside the cell, a cost a byte ten to twenty times sixteen's left a wave a few hundred KiB of
   a device ten pages share. The scan's reads fell from 10.5 KiB to 3.8 to 5.7, and half to two thirds of its
@@ -275,6 +276,13 @@ cluster's, of the scan alone and beside the cell:
 | The scan's KiB a read, beside the cell | 3.79 to 5.73 | 10.5 to 10.6 | 10.5 | 10.5 |
 | Its pages ended short, beside the cell | 49% to 70% | 0.5% to 1.9% | 0.8% to 1.4% | 0.9% to 1.4% |
 | The cell's read p99 ms during the scan | 3.66 to 3.92 | 3.48 to 3.61 | 3.35 to 3.45 | 3.64 to 3.73 |
+
+The floor's A/B (2026-11-09, `shoal-spike-scan/results/o155/ab/`) named two reads a device on every node, A6's
+build against A8's, which raises two to four, two rounds a side. `Big` alone read 8,979 to 8,988 partitions a
+second before and 12,160 to 13,860 after, at 0.67 times the nodes' cpu a partition. Beside the cell it read
+2,084 to 2,371 before and 4,207 to 4,318 after, its reads 3.9 to 5.0 KiB before and 10.5 to 10.6 after. Each of
+those is disjoint. The cell's inserts a second and read p99 beside the scan moved 1.01 and 0.99 times, inside
+their noise.
 
 ## Tests
 

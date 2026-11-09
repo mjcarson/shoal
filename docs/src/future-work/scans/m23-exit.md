@@ -801,7 +801,8 @@ On the rounds again and item 359's three runs:
    its rate as the share's, decided on 2026-10-31; the drivers' figures no worse. Found on the way and
    filed after M23:
    - [O155](../../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold),
-     two scan reads a device collapsing a scan's rate ninefold.
+     two scan reads a device collapsing a scan's rate ninefold, applied since (2026-11-08) as a floor of
+     four reads a device.
 
 ## Limitations
 

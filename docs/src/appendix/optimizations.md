@@ -5341,7 +5341,7 @@ taking its runs, its cursors' cost being the page's first read's.
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Found by [item 359](resolved/the-cells-own-climb.md)'s run (2026-11-04). ~~**To attribute on the lab** (2026-11-08), the figures it needs built: a node's dearest device's cost a byte, and the scan reads and the pages' takes that waited for their device, each with how long~~ **Attributed and applied** (2026-11-08): the share charges each of few reads its whole latency, so `scans.device_reads` is never under four (`SCAN_DEVICE_READS_FLOOR`), a number named under it raised at a node's start with one warning |
+| **Rank** | ~~**after M23**, optional.~~ Found by [item 359](resolved/the-cells-own-climb.md)'s run (2026-11-04). ~~**To attribute on the lab** (2026-11-08), the figures it needs built: a node's dearest device's cost a byte, and the scan reads and the pages' takes that waited for their device, each with how long~~ **Attributed and applied** (2026-11-08): the share charges each of few reads its whole latency, so `scans.device_reads` is never under four (`SCAN_DEVICE_READS_FLOOR`), a number named under it raised at a node's start with one warning. **Measured with the floor** (2026-11-09): at two reads named, raised to four, a scan of `Big` read 1.45 times as many partitions a second alone and 1.91 times beside the cell, the cell unmoved |
 | **Impact** | Measured once: beside the cell, a whole scan of `Big` at `scans.device_reads: 2` read 1,476 partitions a second against 12,876 at the default sixteen, and did not finish inside its event's 1,200 s (`shoal-spike-scan/results/m23-i359/`). [O146](#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate) measured four reads a device at two thirds of sixteen's rate before items 346 and 355 changed how a device's pages take their reads. So the rate falls far faster than the depth below four, and an operator lowering it to spare a device would stop a scan nearly dead. The shards' cores rose with the scan about as much at two reads as at sixteen, so at two a partition cost about ten times the cpu |
 | **Difficulty** | Unknown until attributed: whether a wave's group of reads (item 346), the turn queues for a device's places (item 355), or the share learned from fewer reads in flight holds a page back |
 | **Depends on** | nothing |
@@ -5384,6 +5384,28 @@ cost cannot thin (its runs thinned only under the new floor, and a larger wave w
 back for longer, where F128 sized it so such a page hands out what it has soon). Held by
 `a_scans_reads_on_a_device_are_raised_to_their_floor`; [F128](../features/device-time-pace.md)'s page carries the
 table and the limitation.
+
+**Measured with the floor** (2026-11-09) on the lab, the scans plan's rule for the box: A6's build (`aafc050f`)
+against A8's (`80587667`), which differ in the floor alone, every node's file naming `scans.device_reads: 2`. At
+four and more the two builds read alike, so two is the only setting the floor changes. Two rounds a side in the
+order A B B A, as the plan set this A/B, each a round's preload and its `Big` capture on a cluster bootstrapped
+fresh, every scan event cut at 420 s, the hosts at the `performance` governor (`BIG_ONLY=1 AB_SIDES=1
+SCANS="device_reads: 2"` in `m23-lab.sh`, `ab-report.py big` and `pace`, `shoal-spike-scan/results/o155/ab/`).
+Every node of the after side logged the floor's warning at both of a round's starts, and no node of the before
+side did. Medians and ranges:
+
+| Figure | Before, two reads | After, raised to four | After / before | Disjoint |
+| --- | --- | --- | --- | --- |
+| `Big` alone, partitions a second | 8,983 [8,979, 8,988] | 13,010 [12,160, 13,860] | 1.45 | yes |
+| node cpu ms a 1,000 partitions, `Big` alone | 546.6 [542.6, 550.5] | 367.3 [341.1, 393.5] | 0.67 | yes |
+| the scan beside the cell, partitions a second | 2,228 [2,084, 2,371] | 4,263 [4,207, 4,318] | 1.91 | yes |
+| the cell's inserts a second beside the scan | 1,532 [1,521, 1,543] | 1,542 [1,534, 1,549] | 1.01 | no |
+| the cell's read p99 ms beside the scan | 4.13 [4.08, 4.19] | 4.08 [3.98, 4.17] | 0.99 | no |
+
+Beside the cell, the scan's reads of a 970 EVO were 3.9 to 5.0 KiB before and 10.5 to 10.6 after, and its pages
+ended short 59% to 69% of the time before and 1.0% to 1.4% after. The after side read as the attribution's four
+reads did (4,452 to 5,140 partitions a second beside the cell, 14,040 to 22,350 alone). The cell neither gained
+from two reads nor lost to four. The three scan figures' ranges are far apart, and the cell's overlap.
 
 ### O156. An integer sort key priced beside a padded string
 

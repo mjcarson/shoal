@@ -333,7 +333,7 @@ flowchart LR
     O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
     O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
     O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
-    O155["O155 Two scan reads a device<br>collapse a scan (optional)"]:::optional
+    O155["✅ O155 Two scan reads a device<br>collapse a scan, a floor (optional)"]:::done
     Cursor["The next cursor sent<br>ahead of a page's rows"]
     Handoff["A scan connection<br>handed to its slot"]
     Saved["Saved positions<br>between pages"]
@@ -519,7 +519,10 @@ cell's own climb at that point of the capture. Item 359 is resolved as not the s
 [O155](../../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)
 was found by its first run: two scan reads a device collapse a scan's rate ninefold, where O146
 measured four at two thirds of sixteen's. It is optional, after M23, since sixteen is the default and
-nobody runs two.
+nobody runs two. It was attributed and applied (2026-11-08), and its box is green: a device's share charges
+each of few reads its whole latency, so a device's scan reads are never fewer than four. On the lab
+(2026-11-09) a scan at two reads named, raised to four, read 1.45 times as fast alone and 1.91 times beside
+the cell, the cell unmoved.
 [O156](../../appendix/optimizations.md#o156-an-integer-sort-key-priced-beside-a-padded-string) was
 found by W1's optional row of sort keys of any `Ord` type, built on 2026-11-05 as
 [Resolved #42, #207](../../appendix/resolved/sort-keys-of-any-type.md) and
@@ -742,7 +745,7 @@ flowchart TB
         O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
         O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
         O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
-        O155["O155 Two scan reads a device<br>collapse a scan (optional)"]:::optional
+        O155["✅ O155 Two scan reads a device<br>collapse a scan, a floor (optional)"]:::done
     end
     Q35["✅ Q35 What a scan's<br>answer carries"]:::done
     Q36["✅ Q36 The cursor<br>and the frames"]:::done
