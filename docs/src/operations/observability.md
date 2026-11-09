@@ -603,8 +603,11 @@ O153 fixed what could be fixed without losing evidence. `count_op` looked its bu
 keys, two strings an operation whether or not they were there; it now finds them by name and makes
 strings only for a bucket's or a kind's first operation. `served_on` took a system call, a lock and an
 insert every object store request, read only by two tests of S13's rule; it is now kept only while
-`faults::track_served_on` asks for it. The rest is A/B'd as a whole, a build with every figure stubbed
-against one with them, before any of it goes behind a feature.
+`faults::track_served_on` asks for it. ~~The rest is A/B'd as a whole, a build with every figure stubbed
+against one with them, before any of it goes behind a feature.~~ The rest was A/B'd as a whole on the lab
+(2026-11-09), a build with every candidate figure stubbed out against one with them, four rounds a side
+beside a scan of `Big`. Nothing moved past its noise: with the figures stubbed the cell's inserts a second
+were 0.99 times and a scan's rate 0.97 times, so none goes behind a feature (O153's **Measured**).
 
 ## What is missing
 

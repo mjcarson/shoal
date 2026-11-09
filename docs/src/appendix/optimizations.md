@@ -5251,7 +5251,7 @@ mostly on captures.
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Filed at the user's request while [item 353](resolved/capture-allocations.md)'s counts were planned (2026-11-01). **Inventoried, its costs measured and its two cheap fixes built** (2026-11-08); the A/B of a build with every candidate figure stubbed against one with them follows on the lab, and a feature is built only if it shows a difference and the user decides for it |
+| **Rank** | ~~**after M23**, optional.~~ Filed at the user's request while [item 353](resolved/capture-allocations.md)'s counts were planned (2026-11-01). **Inventoried, its costs measured and its two cheap fixes built** (2026-11-08); ~~the A/B of a build with every candidate figure stubbed against one with them follows on the lab, and a feature is built only if it shows a difference and the user decides for it~~ the feature **measured, not taken** (2026-11-09): a build with every candidate figure stubbed out moved nothing the cell, a scan or the nodes' cpu read past its noise, so no figure is compiled out and the two fixes stand |
 | **Impact** | Not measured. Every figure a node keeps always on adds a small cost to a hot path, each judged alone and found small: [F130](../features/loop-steps-by-kind.md)'s thread cpu clock, two system calls a step, 1.25 µs a step on a Zen1 host; item 353's `getrusage(RUSAGE_THREAD)`, one more a step, 0.40 µs; and the counters a query, a write or an object operation bumps on its way, among them [F99](../features/strong-read-rounds.md)'s rounds, [F104](../features/memory-in-a-capture.md)'s evictions, [F108](../features/object-work-in-flight.md)'s object work in flight and item 291's apply waits. Many costs of about a microsecond could add up to something a node's foreground or a scan's cost shows. The question is whether their sum is worth compiling out of a product build behind one feature, as `hotpath` and `stage-profile` are, kept in the lab's and the fixture's builds |
 | **Difficulty** | Moderate: first an inventory of every always-on measurement on a query's, a step's and an object operation's path, each with its cost an operation measured on europa and a Zen1 host; then, if the sum is worth it, one feature that compiles them to nothing; then an A/B |
 | **Depends on** | nothing |
@@ -5267,6 +5267,31 @@ and about 0.1 µs a query, a replicated write or an object operation. Two figure
 by its owned keys, 21.3 ns on europa and 49.4 on titan, and finds them by name since, 6.2 and 17.4;
 `served_on` took a system call, a lock and an insert every object store request for two tests, 3.8 and
 18.6 ns, and is kept since only while `faults::track_served_on` asks for it, 0.2 and 0.4.
+
+**Measured** (2026-11-09) on the lab, the scans plan's rule for the box: A5's build (`728b53de`) against a
+spike of it with every candidate figure stubbed out (branch `o153-stubbed`, `79825501`, never merged). The
+spike compiles to nothing a step's kernel counters (`getrusage` at a step's start and at a long one's stop),
+a capture's part clock, the query meter's arrival, answer and bytes, F99's round timings, item 291's apply
+waits and F41's strong read waits. A step's own cpu reads stay in both sides, since an encode step's cost a
+row is learned from them. Four rounds a side in the order A B B A A B B A, each a round's preload and its
+`Big` capture on a cluster bootstrapped fresh, the hosts at the `performance` governor (`BIG_ONLY=1
+AB_SIDES=1` in `m23-lab.sh`, `ab-report.py big`, `shoal-spike-scan/results/o153/`). Medians and ranges of
+the four:
+
+| Figure | With the figures | Stubbed | Stubbed / with | Disjoint |
+| --- | --- | --- | --- | --- |
+| the cell's inserts a second beside the scan | 1,558 [1,527, 1,579] | 1,541 [1,530, 1,558] | 0.99 | no |
+| the cell's read p99 ms beside the scan | 4.29 [3.98, 4.58] | 4.37 [4.11, 4.50] | 1.02 | no |
+| `Big` alone, partitions a second | 29,320 [28,600, 29,670] | 28,550 [26,590, 38,630] | 0.97 | no |
+| node cpu ms a 1,000 partitions, `Big` alone | 166.1 [162.9, 167.3] | 170.2 [126.9, 179.7] | 1.02 | no |
+
+Nothing moved past its noise, and where the medians moved at all the stubbed side's were the worse. What
+the inventory priced, about 0.1 µs a query or a replicated write and 0.4 µs a step's kernel counters on a
+Zen1 host, is far below what the lab can read beside a scan whose partition costs the nodes 166 µs of cpu.
+One stubbed round read 38,630 partitions a second, the best of the eight, and another 26,590, the worst. By
+the user's rule a feature that compiles figures out is built only if this A/B shows a disjoint, material
+difference, so none is: every figure stays in every build, the lab's evidence stays the shipped build's,
+and the two fixes above are kept as work removed with no figure lost.
 
 ### O154. A capture's view allocates nothing on the loop
 

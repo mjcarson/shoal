@@ -376,7 +376,8 @@ after M23's exit, are optional and not planned.
   filed at the user's request on 2026-11-01. F130's clock, item 353's fault counts and the counters a
   query or an object operation bumps each cost about a microsecond or less; whether their sum is worth
   a feature that compiles them out of a product build is measured on the rebuilt walk first, beside
-  the cheaper ways of reading a figure only where it is judged.
+  the cheaper ways of reading a figure only where it is judged. Measured on the lab (2026-11-09) and
+  not taken: a build with every candidate figure stubbed out moved nothing past its noise.
 - **Polled NVMe queues on a host, and the WAL on a device of its own** ([W42](scan-speed.md#the-levers-in-the-order-they-land)):
   a host's settings and a deployment's choice, the two roots already allowing the second, priced on
   the rebuilt walk, where runs cut the ring's share of a node's samples from about a quarter to under

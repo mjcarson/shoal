@@ -305,8 +305,11 @@ of its three timed parts ends, and since its view is taken apart three more, in 
 446 ns, five million reads pinned to one cpu. That is about 0.2 µs a capture on a Zen1 host, under 2%
 of a mean `Big` capture, and nothing an encode step or a query pays; a scan of the map for a merge or a
 backup reads the wall three times at its start. Each class carries 38 more integers.
-Whether every always-on figure together is worth a feature that compiles them out is
-[O153](../appendix/optimizations.md#o153-always-on-measuring-logic-behind-a-feature-flag-measured).
+Whether every always-on figure together is worth a feature that compiles them out was
+[O153](../appendix/optimizations.md#o153-always-on-measuring-logic-behind-a-feature-flag-measured)'s
+question, measured on the lab (2026-11-09) and not taken: a build with every candidate figure stubbed out,
+this page's kernel counters and capture parts among them, moved nothing the cell or a scan read past its
+noise.
 
 ## Tests
 

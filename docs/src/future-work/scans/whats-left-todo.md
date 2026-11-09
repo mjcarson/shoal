@@ -331,7 +331,7 @@ flowchart LR
     O150["✅ O150 No merge read of a row<br>an insert replaces (optional)"]:::done
     O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
     O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
-    O153["O153 Measuring logic behind<br>a feature, measured (optional)"]:::optional
+    O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
     O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
     O155["O155 Two scan reads a device<br>collapse a scan (optional)"]:::optional
     Cursor["The next cursor sent<br>ahead of a page's rows"]
@@ -471,7 +471,9 @@ cpu unread, which item 350's attribution read. Optional, after M23.
 was filed at the user's request while item 353's counts were planned (2026-11-01): whether every
 figure a node keeps always on, F130's clock and item 353's fault counts among them, each about a
 microsecond an operation, is worth compiling out of a product build behind one feature, measured
-first. Optional, after M23.
+first. Optional, after M23. It was measured on the lab (2026-11-09) and not taken, and its box is green:
+a build with every candidate figure stubbed out moved nothing the cell or a scan of `Big` read past its
+noise, so every figure stays in every build, two of them made cheaper on the way.
 [O154](../../appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop) was filed
 when item 353's fix closed (2026-11-02): the view a capture takes still allocates a few times on its
 shard's loop, its delta's copy, its run cursors and their merge, and the allocator's events inside
@@ -738,7 +740,7 @@ flowchart TB
         O150["✅ O150 No merge read of a row<br>an insert replaces (optional)"]:::done
         O151["O151 WAL syncs bound by a<br>loaded 970 EVO (optional)"]:::optional
         O152["O152 A step's own cpu read<br>only past its bound (optional)"]:::optional
-        O153["O153 Measuring logic behind<br>a feature, measured (optional)"]:::optional
+        O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
         O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
         O155["O155 Two scan reads a device<br>collapse a scan (optional)"]:::optional
     end
