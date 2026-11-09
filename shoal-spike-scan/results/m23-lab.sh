@@ -28,6 +28,8 @@
 #   CELL_ONLY=1 CELL_ARMS=rw50,insert100 CELL_RESTART=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's cell
 #   MIXED_ONLY=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's mixed bench
 #   BIG_ONLY=1 AB_SIDES=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's Big rounds
+#   CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_ORDER="A B C C B A A B C C B A" AB_A_IOWQ=own AB_B_IOWQ=control AB_C_IOWQ=spare \
+#       sh shoal-spike-scan/results/m23-lab.sh start   # O147's cell, three sides
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -255,6 +257,19 @@ WAL_MODE=${WAL_MODE:-}
 AB_A_SEGMENT=${AB_A_SEGMENT:-}
 AB_B_SEGMENT=${AB_B_SEGMENT:-}
 SEGMENT=${SEGMENT:-}
+# a third side, C, which AB_ORDER may name beside A and B (O147's A/B, 2026-11-09): its worktree AB_A's
+# unless named, and its environment, WAL mode and segment its own
+AB_C=${AB_C:-$AB_A}
+AB_C_ENV=${AB_C_ENV:-}
+AB_C_WAL=${AB_C_WAL:-}
+AB_C_SEGMENT=${AB_C_SEGMENT:-}
+# where each side's shards' io_uring workers and blocking threads run (O147's A/B, F139): own, control, spare
+# or a list, rendered into every group's resources as `io_worker_cpus`, the engine's default where a side
+# names none
+AB_A_IOWQ=${AB_A_IOWQ:-}
+AB_B_IOWQ=${AB_B_IOWQ:-}
+AB_C_IOWQ=${AB_C_IOWQ:-}
+IOWQ=${IOWQ:-}
 # KEYWORD_ONLY's and BIG_ONLY's rounds one side against another (AB_SIDES=1, 2026-11-08, the scans plan's
 # After M23 optional box): round n is the nth side of AB_ORDER, its build AB_A's or AB_B's and its
 # environment AB_A_ENV's or AB_B_ENV's, as a cell side-round's are; the side is written beside the round's
@@ -520,6 +535,11 @@ inventory() {
   wal_mode: $WAL_MODE"
     fi
     [ -z "$in_replication" ] || in_replication="replication:$in_replication"
+    # where every shard's io_uring workers run, where a side names it (F139, O147's A/B)
+    in_iowq=""
+    if [ -n "${IOWQ:-}" ]; then
+        in_iowq="      io_worker_cpus: $IOWQ"
+    fi
     # a scan setting moved from the product's default for a trial run, as SCANS="device_reads: 16"
     if [ -n "${SCANS:-}" ]; then
         in_scans="scans:
@@ -548,6 +568,7 @@ groups:
       cores: 6
       memory: $NODE_MEMORY
       control_core_shared: false
+$in_iowq
     wal_commit_delay: 3ms
     lead_weight: 2
   v1000:
@@ -557,6 +578,7 @@ groups:
       cores: 5
       memory: $NODE_MEMORY
       control_core_shared: false
+$in_iowq
     wal_commit_delay: 2ms
 tracing: Warn
 user: shoal
@@ -587,8 +609,11 @@ capture() {
     roots_ok
     echo "== $(date -u +%FT%TZ) $cp_label ($(git -C "$BUILD" rev-parse --short HEAD))"
     # shellcheck disable=SC2086
+    # every node's threads at the start and the end, so a shard's time off its cpu is read over the capture (O147)
+    node_threads "$LAB/captures/$cp_label-threads.txt" start
     m23_cmd bench run -i "$LAB/inventories/m23.yml" --dataset "$cp_dataset" $cp_preload $cp_flags \
         --basic --label "$cp_label" --out "$cp_out" ${OVERWRITE:+--overwrite} || die "the capture $cp_label failed"
+    node_threads "$LAB/captures/$cp_label-threads.txt" end
     # the cell's workload is its own only while every insert is a row its arm has not written; X16's
     # own cell, which the first exit's rounds ran, wraps by design
     if [ "$cp_dataset" = "$DATASET" ] && [ "$DATASET" != "$X16_DATASET" ]; then
@@ -782,6 +807,27 @@ node_rss() {
     done >> "$nr_out"
 }
 
+# every thread of every host's side node, a line each appended to a file under a label: its id, name and cpus, its
+# run and run-queue wait in ns and its time slices (`schedstat`), and its voluntary and involuntary switches, the
+# time read first on each host. Read at a capture's start and end, so each shard's time runnable off its cpu, and
+# where its io_uring workers ran, are read over the capture (O147's A/B, F139)
+node_threads() {
+    nt_out=$1; nt_when=$2; nt_node=${3:-x16-node}
+    nt_first=$(echo "$nt_node" | cut -c1); nt_rest=$(echo "$nt_node" | cut -c2-)
+    for nt_host in $HOSTS; do
+        # the node by its program serving, never a shell or a bench whose command line names it
+        on "$nt_host" 'pid=$(pgrep -f "['"$nt_first"']'"$nt_rest"' serve" | head -1); [ -n "$pid" ] || exit 0
+            now=$(date +%s.%N)
+            for task in /proc/$pid/task/*; do
+                read -r run wait slices < "$task/schedstat" 2>/dev/null || continue
+                comm=$(tr " " "_" < "$task/comm" 2>/dev/null) || continue
+                awk -v pre="'"$nt_when $nt_host"' $now ${task##*/} $comm" -v run="$run" -v wait="$wait" -v slices="$slices" \
+                    "/^Cpus_allowed_list/ {cpus=\$2} /^voluntary_ctxt_switches/ {vol=\$2} /^nonvoluntary_ctxt_switches/ {inv=\$2}
+                     END {print pre, cpus, run, wait, slices, vol, inv}" "$task/status" 2>/dev/null
+            done'
+    done >> "$nt_out"
+}
+
 # a side-round of the cell alone: its side's build and environment, the cluster bootstrapped fresh,
 # the cell's rows preloaded, its arms run with every member sampled each second, its nodes' memory
 # read at ready, loaded and at rest, and the cluster destroyed
@@ -793,16 +839,17 @@ cell_round() {
             && die "$LAB/captures/$ce_prefix-$ce_which is there already: another LAB, or OVERWRITE=1 to take it again"
     done
     case $ce_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT ;;
-        *) die "AB_ORDER names $ce_side, not A or B" ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ ;;
+        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ ;;
+        *) die "AB_ORDER names $ce_side, not A, B or C" ;;
     esac
     build_ok
     ce_secs=$CELL_SECS; ce_warm=100; ce_rest=$CELL_REST
     if [ -n "${QUICK:-}" ]; then ce_secs=15; ce_warm=5; ce_rest=5; fi
     ce_dir=$LAB/captures/$ce_prefix-mem
     mkdir -p "$ce_dir"
-    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]" > "$ce_dir/side.txt"
+    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]" > "$ce_dir/side.txt"
     node_env_set
     bootstrap
     node_env_read "$ce_dir/env.txt"
@@ -1014,13 +1061,14 @@ ab_side() {
     [ -n "${AB_SIDES:-}${REWRITE_ONLY:-}" ] || return 0
     as_side=$(echo "$AB_ORDER" | awk -v n="$1" '{ print $n }')
     case $as_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT ;;
-        *) die "AB_ORDER names no side A or B for round $1" ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ ;;
+        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ ;;
+        *) die "AB_ORDER names no side A, B or C for round $1" ;;
     esac
     build_ok
     mkdir -p "$LAB/captures"
-    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]" \
+    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]" \
         > "$LAB/captures/m23-r$1-side.txt"
 }
 
@@ -1366,6 +1414,11 @@ mixed_inventory() {
   segment_bytes: $SEGMENT"
     fi
     [ -z "$mi_replication" ] || mi_replication="replication:$mi_replication"
+    # where every shard's io_uring workers run, where a side names it (F139, O147's A/B)
+    mi_iowq=""
+    if [ -n "${IOWQ:-}" ]; then
+        mi_iowq="      io_worker_cpus: $IOWQ"
+    fi
     cat > "$mi_path" <<YAML
 # O151's mixed bench on the lab, written by m23-lab.sh: the TMDB schema on tmdb_cluster.yaml's hosts and cores,
 # its roots and one pool device a host on the SSDs, round 14's load and mixed bench
@@ -1387,6 +1440,7 @@ groups:
       memory: 8Gi
       control_core_shared: false
       object_cpus: [16]
+$mi_iowq
     devices:
       - {path: /optane/shoal-o151mix-pool, class: ssd}
     wal_commit_delay: 3ms
@@ -1399,6 +1453,7 @@ groups:
       memory: 8Gi
       control_core_shared: false
       object_cpus: [1]
+$mi_iowq
     devices:
       - {path: /xfs/shoal-o151mix-pool, class: ssd}
     wal_commit_delay: 2ms
@@ -1432,7 +1487,7 @@ mixed_cmd() {
 
 # each side's tmdb programs built and its worktree clean, and the csv there
 mixed_ok() {
-    for mo_tree in "$AB_A" "$AB_B"; do
+    for mo_tree in "$AB_A" "$AB_B" "$AB_C"; do
         [ -x "$mo_tree/target/deploy/release/tmdb-dataset-node" ] && [ -x "$mo_tree/target/deploy/release/tmdb-dataset-loader" ] \
             || die "build the tmdb programs in $mo_tree first (znver1, target/deploy, as \`build-drivers\` does)"
         [ -z "$(git -C "$mo_tree" status --porcelain --untracked-files=no)" ] || die "$mo_tree has uncommitted changes"
@@ -1475,16 +1530,17 @@ mixed_round() {
     mx_dir=$LAB/captures/mixed-r$mx_round-$mx_side
     [ -z "${OVERWRITE:-}" ] && [ -e "$mx_dir" ] && die "$mx_dir is there already: another LAB, or OVERWRITE=1 to take it again"
     case $mx_side in
-        A) BUILD=$AB_A; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT ;;
-        B) BUILD=$AB_B; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT ;;
-        *) die "AB_ORDER names $mx_side, not A or B" ;;
+        A) BUILD=$AB_A; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ ;;
+        B) BUILD=$AB_B; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ ;;
+        C) BUILD=$AB_C; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ ;;
+        *) die "AB_ORDER names $mx_side, not A, B or C" ;;
     esac
     mkdir -p "$mx_dir"
-    echo "side $mx_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/tmdb-dataset-node" | cut -c1-16); wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]" > "$mx_dir/side.txt"
+    echo "side $mx_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/tmdb-dataset-node" | cut -c1-16); wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]" > "$mx_dir/side.txt"
     mixed_inventory "$LAB/inventories/o151mix.yml"
     roots_ok
     no_bench_cluster
-    echo "== $(date -u +%FT%TZ) mixed-r$mx_round-$mx_side: bootstrapping the TMDB side cluster, its WALs ${WAL_MODE:-buffered}${SEGMENT:+, its segments $SEGMENT}"
+    echo "== $(date -u +%FT%TZ) mixed-r$mx_round-$mx_side: bootstrapping the TMDB side cluster, its WALs ${WAL_MODE:-buffered}${SEGMENT:+, its segments $SEGMENT}${IOWQ:+, its io workers $IOWQ}"
     CURRENT=o151mix
     mixed_cmd bootstrap -i "$LAB/inventories/o151mix.yml" || die "the TMDB side cluster did not bootstrap"
     samplers_start "$mx_dir" $(($(date +%s) + 3600)) "$SAMPLER_CPU"
@@ -1495,12 +1551,15 @@ mixed_round() {
         > "$mx_dir/load.log" 2>&1 || die "the load failed: $mx_dir/load.log"
     mx_load_end=$(date +%s)
     echo "== $(date -u +%FT%TZ) the mixed bench, $MIXED_SECS s"
+    # every node's threads at the bench's start and end (O147)
+    node_threads "$mx_dir/threads.txt" start tmdb-dataset-node
     # its ids and keywords chosen from the rows loaded, so a quick pass's gets find what they ask for
     # shellcheck disable=SC2086
     mixed_cmd drive -i "$LAB/inventories/o151mix.yml" --dataset "$MIXED_CSV" --duration "$MIXED_SECS" \
         ${MIXED_LIMIT:+--sample $MIXED_LIMIT} --out "$mx_dir/drive.json" > "$mx_dir/drive.log" 2>&1 \
         || die "the mixed bench failed: $mx_dir/drive.log"
     mx_drive_end=$(date +%s)
+    node_threads "$mx_dir/threads.txt" end tmdb-dataset-node
     samplers_stop
     gzip -f "$mx_dir"/samples-*.log
     printf 'load_start %s\nload_end %s\ndrive_end %s\n' "$mx_load_start" "$mx_load_end" "$mx_drive_end" > "$mx_dir/times.txt"
@@ -1718,6 +1777,8 @@ cmd_start() {
         --setenv=REWRITE_DATASET="$REWRITE_DATASET" --setenv=REWRITE_ROWS="$REWRITE_ROWS" \
         --setenv=MIXED_ONLY="${MIXED_ONLY:-}" --setenv=MIXED_CSV="$MIXED_CSV" --setenv=MIXED_SECS="$MIXED_SECS" \
         --setenv=MIXED_LIMIT="$MIXED_LIMIT" \
+        --setenv=AB_C="$AB_C" --setenv=AB_C_ENV="$AB_C_ENV" --setenv=AB_C_WAL="$AB_C_WAL" --setenv=AB_C_SEGMENT="$AB_C_SEGMENT" \
+        --setenv=AB_A_IOWQ="$AB_A_IOWQ" --setenv=AB_B_IOWQ="$AB_B_IOWQ" --setenv=AB_C_IOWQ="$AB_C_IOWQ" --setenv=IOWQ="$IOWQ" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"
 }
@@ -1774,6 +1835,13 @@ cmd_fetch() {
         gzip -c "$dir/load.log" > "$OUT/mixed/$name/load.log.gz"
         gzip -c "$dir/drive.log" > "$OUT/mixed/$name/drive.log.gz"
         cp "$dir"/samples-*.log.gz "$OUT/mixed/$name/" 2>/dev/null
+        # and every node's threads at the bench's start and end (O147)
+        if [ -f "$dir/threads.txt" ]; then gzip -c "$dir/threads.txt" > "$OUT/mixed/$name/threads.txt.gz"; fi
+    done
+    # every capture's nodes' threads at its start and end (O147)
+    for threads in "$LAB"/captures/*-threads.txt; do
+        [ -f "$threads" ] || continue
+        mkdir -p "$OUT/threads" && gzip -c "$threads" > "$OUT/threads/$(basename "$threads").gz"
     done
     # what each round's nodes read from NODE_ENV, apart from the captures the report reads
     for env in "$LAB"/captures/m23-*-env.txt; do

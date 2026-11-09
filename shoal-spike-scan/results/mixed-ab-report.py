@@ -7,6 +7,9 @@ figure's sides as a median and the range of its rounds, their ratio and whether 
 A/B is judged by.
 
     python3 -I shoal-spike-scan/results/mixed-ab-report.py shoal-spike-scan/results/o151-mixed/mixed
+    python3 -I shoal-spike-scan/results/mixed-ab-report.py <out>/mixed --pair A,C   # a third side (O147)
+
+Since O147's A/B a run may name three sides; `--pair X,Y` compares side Y with side X, A against B unless named.
 """
 
 import gzip
@@ -125,11 +128,13 @@ def number(value):
     return f"{value:.3g}"
 
 
-def main(root):
+def main(root, first="A", second="B"):
     """Print the report for one results directory's side-rounds
 
     Arguments:
         root: the directory holding mixed-r<n>-<side>/
+        first: the side the other is compared with
+        second: the side compared with it
     """
     rounds = []
     for name in sorted(os.listdir(root), key=lambda name: int(re.search(r"-r(\d+)-", name).group(1))):
@@ -147,14 +152,14 @@ def main(root):
         print(f"| {name} | {side} | {wal} | " + " | ".join(number(figures[key]) for key in names) + " |")
     # the sides against each other
     walls = {side: wal for _, side, wal, _ in rounds}
-    print(f"\n### Side A ({walls.get('A')}) against side B ({walls.get('B')})\n")
-    print("| Figure | A, median [range] | B, median [range] | B/A | Disjoint |")
+    print(f"\n### Side {first} ({walls.get(first)}) against side {second} ({walls.get(second)})\n")
+    print(f"| Figure | {first}, median [range] | {second}, median [range] | {second}/{first} | Disjoint |")
     print("| --- | --- | --- | --- | --- |")
     for key in names:
         sides = {}
-        for side in ("A", "B"):
+        for side in (first, second):
             sides[side] = median_range([figures[key] for _, s, _, figures in rounds if s == side])
-        a, b = sides["A"], sides["B"]
+        a, b = sides[first], sides[second]
         if a is None or b is None:
             print(f"| {key} | - | - | - | - |")
             continue
@@ -164,6 +169,13 @@ def main(root):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: mixed-ab-report.py <out>/mixed")
-    main(sys.argv[1])
+    args = sys.argv[1:]
+    # the pair of sides compared, A against B unless named
+    pair = ("A", "B")
+    if "--pair" in args:
+        at = args.index("--pair")
+        pair = tuple(args[at + 1].split(","))
+        del args[at:at + 2]
+    if len(args) != 1:
+        sys.exit("usage: mixed-ab-report.py <out>/mixed [--pair X,Y]")
+    main(args[0], *pair)

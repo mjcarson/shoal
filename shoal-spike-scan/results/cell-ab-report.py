@@ -16,6 +16,9 @@ summed over each arm from the capture's own seconds, and each node's WAL segment
 to its compactors read from the members' figures (`stats.json`) over the whole side-round.
 
     python3 -I shoal-spike-scan/results/cell-ab-report.py shoal-spike-scan/results/found-<item>/cell
+    python3 -I shoal-spike-scan/results/cell-ab-report.py <out>/cell --pair A,C   # a third side (O147)
+
+Since O147's A/B a run may name three sides; `--pair X,Y` compares side Y with side X, A against B unless named.
 """
 
 import datetime
@@ -301,16 +304,18 @@ def measured_window(run):
     return start + warm, start + warm + secs
 
 
-def main(root):
+def main(root, first="A", second="B"):
     """Print the report for one results directory
 
     Arguments:
         root: where the slim captures and memory directories are
+        first: the side the other is compared with
+        second: the side compared with it
     """
     rows = {}
     sides = {}
     for name in sorted(os.listdir(root)):
-        found = re.match(r"cell-r(\d+)-([AB])-cell\.json$", name)
+        found = re.match(r"cell-r(\d+)-([A-Z])-cell\.json$", name)
         if not found:
             continue
         round_, side = int(found.group(1)), found.group(2)
@@ -383,12 +388,12 @@ def main(root):
     for side in sorted(sides):
         print("side %s" % sides[side])
     print()
-    print("| figure | A median [range] | B median [range] | B/A | disjoint |")
+    print("| figure | %s median [range] | %s median [range] | %s/%s | disjoint |" % (first, second, second, first))
     print("| --- | --- | --- | --- | --- |")
-    names = sorted(set(rows.get("A", {})) | set(rows.get("B", {})))
+    names = sorted(set(rows.get(first, {})) | set(rows.get(second, {})))
     for name in names:
-        a = median_range(rows.get("A", {}).get(name, []))
-        b = median_range(rows.get("B", {}).get(name, []))
+        a = median_range(rows.get(first, {}).get(name, []))
+        b = median_range(rows.get(second, {}).get(name, []))
         cell = lambda figure: "-" if figure is None else "%.3f [%.3f, %.3f]" % figure
         ratio = "-" if not a or not b or not a[0] else "%.3f" % (b[0] / a[0])
         apart = "-" if not a or not b else ("yes" if disjoint(a, b) else "no")
@@ -396,4 +401,11 @@ def main(root):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "shoal-spike-scan/results/cell")
+    args = sys.argv[1:]
+    # the pair of sides compared, A against B unless named
+    pair = ("A", "B")
+    if "--pair" in args:
+        at = args.index("--pair")
+        pair = tuple(args[at + 1].split(","))
+        del args[at:at + 2]
+    main(args[0] if args else "shoal-spike-scan/results/cell", *pair)

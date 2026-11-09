@@ -9,6 +9,9 @@ disjoint, which is all a difference is judged by.
     python3 -I shoal-spike-scan/results/ab-report.py keyword <out>/m23   # O145, O152: KEYWORD_ONLY rounds
     python3 -I shoal-spike-scan/results/ab-report.py big <out>/m23       # O154, O153: BIG_ONLY rounds
     python3 -I shoal-spike-scan/results/ab-report.py pace <out>/m23...   # O155: BIG_ONLY rounds, a directory a setting
+    python3 -I shoal-spike-scan/results/ab-report.py big <out>/m23 --pair A,C   # O147: a third side
+
+Since O147's A/B a run may name three sides; `--pair X,Y` compares side Y with side X, A against B unless named.
 
 What each reads:
 
@@ -272,7 +275,42 @@ def big_figures(capture):
         if zen_captures:
             out["Zen1 long captures a 10,000"] = sum(long_by.get(host, 0) for host in ZEN1) * 10_000 / zen_captures
             out["Zen1 view-held captures a 10,000"] = sum(view_by.get(host, 0) for host in ZEN1) * 10_000 / zen_captures
+    # the scan steps past 100 us by the wall alone, a step's thread off its cpu inside it, which is O147's figure
+    # (F130): over the scan of Big alone and over the cell beside it, the Zen1 members' a 10,000 steps and every
+    # member's together
+    for label, arm_id in (("Big alone", "scan/Big/none"), ("cell beside Big", "rw50/b1/scan")):
+        run = arm(capture, arm_id)
+        if run is None:
+            continue
+        alone, steps = wall_alone(run)
+        zen_steps = sum(steps.get(host, 0) for host in ZEN1)
+        if zen_steps:
+            out[f"Zen1 steps past 100 us by the wall alone a 10,000, {label}"] = (
+                sum(alone.get(host, 0) for host in ZEN1) * 10_000 / zen_steps)
+        if steps:
+            out[f"steps past 100 us by the wall alone, {label}"] = sum(alone.values())
     return out
+
+
+def wall_alone(run):
+    """Every member's scan steps past 100 us by the wall alone over a run, and every step it took, by member
+
+    A step's clock reads its own cpu inside its wall, so a step past the bound by the wall but not on its own cpu
+    was off its cpu inside it (F130, item 353), the steps O147's io_uring workers were named for.
+
+    Arguments:
+        run: the run
+    """
+    alone, steps = {}, {}
+    for kind in ("captures", "encodes"):
+        _, past = scan_delta(run, ("scan", kind, "past", 0))
+        _, own = scan_delta(run, ("scan", kind, "past_cpu", 0))
+        _, taken = scan_delta(run, ("scan", kind, "all", "steps"))
+        for member, value in past.items():
+            alone[member] = alone.get(member, 0) + value - own.get(member, 0)
+        for member, value in taken.items():
+            steps[member] = steps.get(member, 0) + value
+    return alone, steps
 
 
 def pace_rows(label, capture):
@@ -373,12 +411,14 @@ def restart_figures(root, round_):
     return out
 
 
-def main(kind, root):
+def main(kind, root, first="A", second="B"):
     """Print the rounds and the sides
 
     Arguments:
         kind: rewrite, keyword or big
         root: the results directory
+        first: the side the other is compared with
+        second: the side compared with it
     """
     read = {"rewrite": rewrite_figures, "keyword": keyword_figures, "big": big_figures}[kind]
     found = [(round_, side, read(capture)) for round_, side, capture in rounds(root, kind)]
@@ -399,12 +439,12 @@ def main(kind, root):
     fmt = lambda value: "-" if value is None else f"{value:.4g}"
     for round_, side, figures in found:
         print(f"| {round_} | {side} | " + " | ".join(fmt(figures.get(name)) for name in names) + " |")
-    print("\n### Side A against side B\n")
-    print("| Figure | A, median [range] | B, median [range] | B/A | Disjoint |")
+    print(f"\n### Side {first} against side {second}\n")
+    print(f"| Figure | {first}, median [range] | {second}, median [range] | {second}/{first} | Disjoint |")
     print("| --- | --- | --- | --- | --- |")
     for name in names:
-        sides = {side: median_range([figures.get(name) for _, s, figures in found if s == side]) for side in ("A", "B")}
-        one, other = sides["A"], sides["B"]
+        sides = {side: median_range([figures.get(name) for _, s, figures in found if s == side]) for side in (first, second)}
+        one, other = sides[first], sides[second]
         if one is None or other is None:
             continue
         ratio = other[0] / one[0] if one[0] else None
@@ -414,9 +454,16 @@ def main(kind, root):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "pace":
-        pace(sys.argv[2:])
-    elif len(sys.argv) == 3 and sys.argv[1] in ("rewrite", "keyword", "big"):
-        main(sys.argv[1], sys.argv[2])
+    args = sys.argv[1:]
+    # the pair of sides compared, A against B unless named
+    pair = ("A", "B")
+    if "--pair" in args:
+        at = args.index("--pair")
+        pair = tuple(args[at + 1].split(","))
+        del args[at:at + 2]
+    if len(args) >= 2 and args[0] == "pace":
+        pace(args[1:])
+    elif len(args) == 2 and args[0] in ("rewrite", "keyword", "big"):
+        main(args[0], args[1], *pair)
     else:
-        sys.exit("ab-report.py rewrite|keyword|big <results>/m23 | pace <results>/m23...")
+        sys.exit("ab-report.py rewrite|keyword|big <results>/m23 [--pair X,Y] | pace <results>/m23...")

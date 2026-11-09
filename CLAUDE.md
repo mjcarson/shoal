@@ -1059,6 +1059,15 @@ python3 -I shoal-spike-scan/results/mixed-ab-report.py <out>/mixed
 # round's restart before its capture timed (restart.txt beside its samples); cell-ab-report.py and ab-report.py big read both
 CELL_ONLY=1 CELL_ARMS=rw50,insert100 CELL_RESTART=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB LAB=target/lab/<x> OUT=<out> \
     sh shoal-spike-scan/results/m23-lab.sh start
+# and O147's (2026-11-09): a third side, C, beside A and B (AB_C, its worktree AB_A's unless named, and AB_C_ENV, AB_C_WAL,
+# AB_C_SEGMENT), AB_ORDER of three letters, and each side's `resources.io_worker_cpus` (AB_A_IOWQ, AB_B_IOWQ, AB_C_IOWQ)
+# rendered into every group of both inventories. Every capture and every mixed bench reads each node's threads at its start
+# and end (`node_threads`: name, cpus, schedstat and switches), which o147-threads-report.py reads by side, and the three A/B
+# reports compare any two sides with `--pair X,Y`
+CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_ORDER="A B C C B A A B C C B A" AB_A_IOWQ=own AB_B_IOWQ=control AB_C_IOWQ=spare \
+    LAB=target/lab/<x> OUT=<out> sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/o147-threads-report.py <out>
+python3 -I shoal-spike-scan/results/cell-ab-report.py <out>/cell --pair A,C
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"
