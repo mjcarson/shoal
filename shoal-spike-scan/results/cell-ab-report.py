@@ -7,10 +7,13 @@ whether the ranges are disjoint, which is all a difference is judged by.
 
 An arm beside no event is named by its workload, as before; one beside an event by its workload and
 the event (`rw50/kill`), with the event's windows and, for a node killed or stopped and started
-again, how long its groups took to catch up from its restart and from its kill (O149). Every
-member's evictions by what began them and its floor checks are summed over each arm from the
-capture's own seconds, and each node's WAL segments and those handed to its compactors read from
-the members' figures (`stats.json`) over the whole capture.
+again, how long its groups took to catch up from its restart and from its kill. Since O149 a
+side-round's restart capture (`cell-r<round>-<side>-restart.json`, CELL_RESTART=1) is read as
+`restart rw50`, its measured window holding hyperion's restart under the cell, beside the restart's
+own times (`restart.txt`): from `reconfigure` restarting the unit to every member seeing it up and
+to the node itself caught up. Every member's evictions by what began them and its floor checks are
+summed over each arm from the capture's own seconds, and each node's WAL segments and those handed
+to its compactors read from the members' figures (`stats.json`) over the whole side-round.
 
     python3 -I shoal-spike-scan/results/cell-ab-report.py shoal-spike-scan/results/found-<item>/cell
 """
@@ -168,6 +171,35 @@ def event_figures(run):
     return out
 
 
+def restart_times(mem_dir):
+    """How long a side-round's restart under the cell took, in seconds, from its `restart.txt`
+
+    `reconfigure --force` prints `restarting` as it restarts the unit, `waiting for it to catch up`
+    once every member sees the node up, and `back and caught up` once the node itself is; each line is
+    kept with the unix second it came at.
+
+    Arguments:
+        mem_dir: the side-round's memory directory
+    """
+    path = os.path.join(mem_dir, "restart.txt")
+    if not os.path.exists(path):
+        return {}
+    marks = {}
+    for line in open(path):
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0] == "line":
+            at, text = float(fields[1]), fields[2]
+            for mark, said in (("restarting", "] restarting "), ("members", "waiting for it to catch up"), ("caught", "back and caught up")):
+                if said in text and mark not in marks:
+                    marks[mark] = at
+    out = {}
+    if "restarting" in marks and "members" in marks:
+        out["restart to every member seeing it up s"] = marks["members"] - marks["restarting"]
+    if "restarting" in marks and "caught" in marks:
+        out["restart to caught up s"] = marks["caught"] - marks["restarting"]
+    return out
+
+
 def segments(mem_dir):
     """Each member's WAL segments and those handed to its compactors, each second, from `stats.json`
 
@@ -307,6 +339,28 @@ def main(root):
                     flushes = nvme_flushes(mem_dir, host, *window) if window else None
                     if flushes is not None:
                         figures.setdefault("%s NVMe flushes/s %s" % (workload, host), []).append(flushes)
+        # the restart capture: the cell's measured window with hyperion restarted inside it (O149)
+        restart_path = os.path.join(root, "cell-r%d-%s-restart.json" % (round_, side))
+        if os.path.exists(restart_path):
+            restart = json.load(open(restart_path))
+            for arm in restart.get("arms", []):
+                for run in arm.get("runs", []):
+                    measured = run.get("measured") or {}
+                    for kind in ("read", "insert"):
+                        for field in ("per_sec", "p50_ms", "p99_ms", "p999_ms"):
+                            value = latency(measured, kind, field)
+                            if value is not None:
+                                figures.setdefault("restart %s %s %s" % (arm_name(arm), kind, field), []).append(value)
+                        # what the restart cost the cell beside the latencies: answers refused, and retried
+                        summary = measured.get(kind) or {}
+                        if summary:
+                            errors = sum((summary.get("errors") or {}).values())
+                            figures.setdefault("restart %s %s errors" % (arm_name(arm), kind), []).append(errors)
+                            figures.setdefault("restart %s %s retried" % (arm_name(arm), kind), []).append(summary.get("retried") or 0)
+            for host, peak in peak_resident(restart).items():
+                figures.setdefault("restart peak resident MiB %s" % host, []).append(peak)
+        for name, value in restart_times(mem_dir).items():
+            figures.setdefault(name, []).append(value)
         for host, peak in peak_resident(capture).items():
             figures.setdefault("peak resident MiB %s" % host, []).append(peak)
         # what began each member's evictions over each arm, and its checks past its floor (O149)

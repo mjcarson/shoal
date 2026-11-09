@@ -25,7 +25,7 @@
 #   sh shoal-spike-scan/results/m23-lab.sh rewrite-data          # O150's cell of its first rows alone, once, after `data`
 #   REWRITE_ONLY=1 AB_A=<wt> AB_B=<wt> sh shoal-spike-scan/results/m23-lab.sh start   # O150's rounds: the cell overwriting archived rows
 #   MIXED_ONLY=1 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_WAL=shared sh shoal-spike-scan/results/m23-lab.sh start   # O151's mixed bench
-#   CELL_ONLY=1 CELL_ARMS=rw50,insert100 CELL_EVENTS=none,kill AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's cell
+#   CELL_ONLY=1 CELL_ARMS=rw50,insert100 CELL_RESTART=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's cell
 #   MIXED_ONLY=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's mixed bench
 #   BIG_ONLY=1 AB_SIDES=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's Big rounds
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
@@ -284,11 +284,15 @@ MIXED_LIMIT=${MIXED_LIMIT:-}
 CELL_ARMS=${CELL_ARMS:-rw50,read100}
 CELL_SECS=${CELL_SECS:-120}
 CELL_REST=${CELL_REST:-60}
-# the events a cell side-round's arms run beside (O149): none unless named. `kill` kills hyperion's node a
-# third of the way into an arm's measured window and starts it again two thirds in, the bench keeping when
-# its groups caught up; the victim is named, since the bench's own default is the node whose id sorts last,
-# which every bootstrap draws again
-CELL_EVENTS=${CELL_EVENTS:-}
+# a cell side-round's node restarted under the cell (O149): set, a third capture runs rw50 for RESTART_SECS
+# and hyperion is restarted RESTART_AT seconds into its measured window by `reconfigure --force`, which
+# waits until the node itself is caught up. Not the bench's kill event: the bench never takes a node of an
+# attached cluster down, and its catch up reads the lag of a member that stayed up, where a restarted node's
+# groups still starting read as none (Resolved #137). A clean stop seals and merges nothing, so the node
+# replays what a killed one would
+CELL_RESTART=${CELL_RESTART:-}
+RESTART_SECS=${RESTART_SECS:-240}
+RESTART_AT=${RESTART_AT:-40}
 # the cell's first rows alone, and a few seconds of reads once they are in
 CELL_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=100000"
 CELL_LOAD="--workloads read100 --bundles 1 --tables Cell:1 --duration 5 --warmup 1 --runs 1"
@@ -652,6 +656,22 @@ idle_sample() {
     cat "$is_out"
 }
 
+# one node restarted under load and timed to caught up by shoaladm's own rule (O149): `reconfigure --force`
+# restarts its unit and waits until the node itself has every shard and group up, admits writes, lags its
+# leaders by nothing and installs no snapshot. Every line it prints is kept with the unix second it came at,
+# then its exit status
+restart_one() {
+    ro_node=$1; ro_out=$2
+    echo "asked $(date +%s.%N)" > "$ro_out"
+    { m23_cmd reconfigure -i "$LAB/inventories/m23.yml" --force "$ro_node" 2>&1; echo "exit $?"; } | while IFS= read -r ro_line; do
+        case $ro_line in
+            "exit "*) echo "$ro_line" ;;
+            *) echo "line $(date +%s.%N) $ro_line" ;;
+        esac
+    done >> "$ro_out"
+    echo "done $(date +%s.%N)" >> "$ro_out"
+}
+
 # the side cluster taken down, whichever way a round ends
 teardown() {
     [ -n "${CURRENT:-}" ] || return 0
@@ -768,7 +788,7 @@ node_rss() {
 cell_round() {
     ce_round=$1; ce_side=$2
     ce_prefix=cell-r$ce_round-$ce_side
-    for ce_which in load cell mem; do
+    for ce_which in load cell restart mem; do
         [ -z "${OVERWRITE:-}" ] && [ -e "$LAB/captures/$ce_prefix-$ce_which" ] \
             && die "$LAB/captures/$ce_prefix-$ce_which is there already: another LAB, or OVERWRITE=1 to take it again"
     done
@@ -797,7 +817,18 @@ cell_round() {
     if [ -n "$AB_A_WAL$AB_B_WAL" ]; then
         samplers_start "$ce_dir" $(($(date +%s) + 1800)) "$SAMPLER_CPU"
     fi
-    capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1${CELL_EVENTS:+ --events $CELL_EVENTS --victim hyperion --event-at 33 --restart-at 66}" "$CELL_PRELOAD"
+    capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1" "$CELL_PRELOAD"
+    # and hyperion restarted under the cell, timed to caught up (O149)
+    if [ -n "$CELL_RESTART" ]; then
+        ce_rsecs=$RESTART_SECS; ce_at=$RESTART_AT
+        if [ -n "${QUICK:-}" ]; then ce_rsecs=40; ce_at=10; fi
+        # the restart a while after the capture starts: its preload's checks and connections, then its warm-up
+        ( sleep $((ce_warm + ce_at + 10)); restart_one hyperion "$ce_dir/restart.txt" ) &
+        ce_restarter=$!
+        capture "$ce_prefix-restart" "--preloaded --yes-events --workloads rw50 --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_rsecs --warmup $ce_warm --runs 1" "$CELL_PRELOAD"
+        wait "$ce_restarter"
+        grep -q '^exit 0$' "$ce_dir/restart.txt" || die "hyperion's restart under the cell did not catch up: $ce_dir/restart.txt"
+    fi
     kill_tree "$ce_stats"
     if [ -n "$AB_A_WAL$AB_B_WAL" ]; then
         samplers_stop
@@ -1670,7 +1701,7 @@ cmd_start() {
         --setenv=AB_A_ENV="$AB_A_ENV" --setenv=AB_B_ENV="$AB_B_ENV" --setenv=AB_ORDER="$AB_ORDER" \
         --setenv=AB_A_WAL="$AB_A_WAL" --setenv=AB_B_WAL="$AB_B_WAL" --setenv=WAL_MODE="$WAL_MODE" \
         --setenv=AB_A_SEGMENT="$AB_A_SEGMENT" --setenv=AB_B_SEGMENT="$AB_B_SEGMENT" --setenv=SEGMENT="$SEGMENT" \
-        --setenv=CELL_EVENTS="$CELL_EVENTS" \
+        --setenv=CELL_RESTART="$CELL_RESTART" --setenv=RESTART_SECS="$RESTART_SECS" --setenv=RESTART_AT="$RESTART_AT" \
         --setenv=CELL_ARMS="$CELL_ARMS" --setenv=CELL_SECS="$CELL_SECS" --setenv=CELL_REST="$CELL_REST" \
         --setenv=LOAD_ONLY="${LOAD_ONLY:-}" --setenv=LOAD_ROUNDS="$LOAD_ROUNDS" \
         --setenv=KEYWORD_ONLY="${KEYWORD_ONLY:-}" --setenv=KEYWORD_ROUNDS="$KEYWORD_ROUNDS" \
@@ -1725,11 +1756,11 @@ cmd_fetch() {
         case $name in
             *-mem)
                 mkdir -p "$OUT/cell/$name"
-                cp "$dir/side.txt" "$dir/env.txt" "$dir/rss.txt" "$OUT/cell/$name/" 2>/dev/null
+                cp "$dir/side.txt" "$dir/env.txt" "$dir/rss.txt" "$dir/restart.txt" "$OUT/cell/$name/" 2>/dev/null
                 # and every host's samples where a WAL mode's A/B took them (F138)
                 cp "$dir"/samples-*.log.gz "$OUT/cell/$name/" 2>/dev/null
                 gzip -c "$dir/stats.json" > "$OUT/cell/$name/stats.json.gz" ;;
-            *-cell)
+            *-cell | *-restart)
                 mkdir -p "$OUT/cell"
                 m23_cmd bench slim "$dir" --keep-series rw50/b1/none -o "$OUT/cell/$name.json" > /dev/null || die "$name did not slim" ;;
         esac
