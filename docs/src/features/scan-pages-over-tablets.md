@@ -136,8 +136,9 @@ reads. Giving the excess back after each tablet keeps one budget honest instead 
 
 ## Limitations
 
-- **A sorted partition larger than a page is handed out whole**, past the page's answer bytes, until
-  M24's next step splits it across pages.
+- ~~**A sorted partition larger than a page is handed out whole**, past the page's answer bytes, until
+  M24's next step splits it across pages.~~ Split since [F142](split-partitions.md), which also ends a
+  page before a partition that does not fit what it has left.
 - **Rows are a soft bound.** A page ends once it has handed out its rows, having passed them by its
   last partition's.
 - **The deadline is judged between tablets.** A tablet's page under way is finished first, and a

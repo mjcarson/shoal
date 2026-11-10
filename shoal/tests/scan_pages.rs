@@ -22,6 +22,9 @@ use shoal::shared::protocol::scan::{
     ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, TabletSet, SCAN_MAX_ANSWER_BYTES,
 };
 use shoal::shared::traits::PartitionKeySupport;
+use shoal::server::conf::Conf;
+use shoal::shared::partitions::PARTITION_LAYOUT;
+use shoal::shared::protocol::scan::{PageExpect, PartitionPage};
 use shoal::storage::FileSystem;
 use shoal::tables::walk::{walked_rows, walked_unsorted};
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
@@ -299,7 +302,9 @@ fn held(paged: &Paged) -> Vec<u64> {
         assert!(asked.tablets.contains(tablet), "a key of a tablet the page did not ask");
         assert!(!read.refusals.iter().any(|refusal| refusal.tablet == tablet));
         if let Some(cursor) = asked.cursor_of(tablet) {
-            assert!(*key > cursor.key, "a key at or before its tablet's cursor");
+            // a cursor with a position is inside its partition, which the page goes on with
+            let inside = !cursor.position.is_empty() && *key == cursor.key;
+            assert!(*key > cursor.key || inside, "a key at or before its tablet's cursor");
         }
         assert!(read.reached.is_some_and(|reached| *key <= reached), "a key past reached");
     }
@@ -676,6 +681,329 @@ async fn a_page_keeps_no_draw_past_what_it_holds() -> Result<(), TestError> {
     let body = { read }.partition_body().expect("a body");
     drop(body);
     assert!(pool.scan_page(ScanAsk::of(TableId::of("Item"), TabletSet::all()))?.is_ok());
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// The group every split test cuts: one sorted partition far past a page
+const BIG: u64 = 4242;
+
+/// How many rows the big group holds as a split test writes it
+const BIG_ROWS: u64 = 600;
+
+/// A row of the big group, about a kibibyte
+///
+/// # Arguments
+///
+/// * `seq` - The row's place in it
+fn wide(seq: u64) -> Entry {
+    Entry {
+        group: BIG,
+        seq,
+        body: format!("{seq:08} {}", "w".repeat(1000)),
+    }
+}
+
+/// One executor, every row archived at a start and evicted, and records of at most 64 KiB, the
+/// least a merge cuts by, so the big group is archived as some ten records
+///
+/// # Arguments
+///
+/// * `temp_dir` - The server's storage directory
+fn split_conf(temp_dir: &tempfile::TempDir) -> Conf {
+    let mut conf = utils::build_single_shard_config(temp_dir);
+    conf.resources.memory = 1;
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(64 << 10);
+    conf
+}
+
+/// Write the big group and twenty small ones around it
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn write_groups(client: &Shoal<PageDbClient>) -> Result<Vec<Entry>, TestError> {
+    let mut entries: Vec<Entry> = (0..20).flat_map(|group| (0..5).map(move |seq| entry(group, seq))).collect();
+    entries.extend((0..BIG_ROWS).map(wide));
+    insert_entries(client, &entries).await?;
+    Ok(entries)
+}
+
+/// Delete rows of the big group
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `seqs` - The rows
+async fn delete_wide(client: &Shoal<PageDbClient>, seqs: &[u64]) -> Result<(), TestError> {
+    for chunk in seqs.chunks(500) {
+        let mut bundle = client.query();
+        for seq in chunk {
+            bundle = bundle.add(EntryDelete::new(BIG, *seq));
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a delete failed");
+        }
+    }
+    Ok(())
+}
+
+/// The rows a page handed out, by group, in the order it handed them out, and whether it stopped
+/// inside a partition
+///
+/// # Arguments
+///
+/// * `paged` - The page
+/// * `rows` - Every row the scan has handed out so far, by group
+fn take_rows(paged: &Paged, rows: &mut BTreeMap<u64, Vec<u64>>) -> bool {
+    for partition in &paged.read.partitions {
+        let read = walked_rows::<Entry>(partition).expect("a group reads back");
+        assert_eq!(read.len(), partition.rows as usize, "a partition's count is not its rows");
+        let group = read[0].group;
+        rows.entry(group).or_default().extend(read.iter().map(|row| row.seq));
+    }
+    !paged.read.position.is_empty()
+}
+
+/// Scan the sorted table to its end in pages of 64 KiB, every page held, from wherever the scan
+/// stands, and return what it handed out by group and how many pages stopped inside a partition
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `scan` - The scan
+/// * `rows` - Every row the scan has handed out so far, by group
+/// * `pages` - How many pages to ask at most
+fn scan_some(pool: &ShoalPool<PageDb>, scan: &mut Scan, rows: &mut BTreeMap<u64, Vec<u64>>, pages: usize) -> Vec<Paged> {
+    let mut asked = Vec::new();
+    while !scan.done() && asked.len() < pages {
+        let paged = scan.page(pool);
+        held(&paged);
+        take_rows(&paged, rows);
+        asked.push(paged);
+    }
+    asked
+}
+
+/// A scan of the sorted table in pages of 64 KiB
+fn small_pages() -> Scan {
+    let mut scan = Scan::of("Entry");
+    scan.answer_bytes = 64 << 10;
+    scan
+}
+
+/// Hold what a scan handed out of the sorted table to its rows: every small group whole, and the
+/// big group's rows each once, in sort order
+///
+/// # Arguments
+///
+/// * `rows` - Every row the scan handed out, by group
+/// * `big` - The rows the big group is expected to have handed out
+fn check_groups(rows: &BTreeMap<u64, Vec<u64>>, big: &[u64]) {
+    for group in 0..20 {
+        assert_eq!(rows.get(&group), Some(&vec![0, 1, 2, 3, 4]), "group {group}");
+    }
+    let handed = rows.get(&BIG).cloned().unwrap_or_default();
+    assert!(handed.windows(2).all(|pair| pair[0] < pair[1]), "the big group's rows repeat or step back");
+    assert_eq!(handed, big, "the big group's rows");
+}
+
+/// A sorted partition too large for a page is handed out across pages while it is resident: each
+/// of its rows once, in sort order, a page never past its bytes by more than a piece
+#[tokio::test]
+async fn a_resident_partition_past_a_page_is_split_across_pages() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    write_groups(&client).await?;
+    let mut rows = BTreeMap::new();
+    let mut scan = small_pages();
+    let pages = scan_some(&pool, &mut scan, &mut rows, usize::MAX);
+    check_groups(&rows, &(0..BIG_ROWS).collect::<Vec<u64>>());
+    // it took several pages, each stopping inside it but the last, and none far past its bytes
+    let cut = pages.iter().filter(|paged| !paged.read.position.is_empty()).count();
+    assert!(cut >= 5, "600 KiB in pages of 64 KiB was cut {cut} times");
+    for paged in &pages {
+        assert!(paged.read.bytes <= (64 << 10) + (80 << 10), "a page of {} bytes", paged.read.bytes);
+        if !paged.read.position.is_empty() {
+            assert_eq!(paged.read.ended, ScanEnded::AnswerBytes);
+            assert_eq!(paged.read.partitions.last().map(|partition| partition.key), paged.read.reached);
+        }
+    }
+    // a page of the default megabyte hands the same partition out in one go: it fits
+    let (_, whole) = scan_whole(&pool, Scan::of("Entry"));
+    assert!(whole.iter().all(|paged| paged.read.position.is_empty()));
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A sorted partition too large for a page is handed out across pages from its archive a record
+/// at a time: each row once, each record read once, and a page that goes on inside it reads
+/// nothing before where the last one stopped
+#[tokio::test]
+async fn an_archived_partition_past_a_page_is_read_a_record_at_a_time() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = split_conf(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    write_groups(&client).await?;
+    // a start compacts every log, and the loop evicts what it archived
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    until_archived(&pool, "Entry");
+    // what the whole table's archive holds, read once by a scan of whole pages
+    let (_, whole) = scan_whole(&pool, Scan::of("Entry"));
+    let archived: u64 = whole.iter().map(|paged| paged.read.from_archives).sum();
+    assert!(archived > 500 << 10);
+    // pages of 128 KiB, two records or three each
+    let mut rows = BTreeMap::new();
+    let mut scan = Scan::of("Entry");
+    scan.answer_bytes = 128 << 10;
+    let pages = scan_some(&pool, &mut scan, &mut rows, usize::MAX);
+    check_groups(&rows, &(0..BIG_ROWS).collect::<Vec<u64>>());
+    let cut = pages.iter().filter(|paged| !paged.read.position.is_empty()).count();
+    assert!(cut >= 3, "600 KiB in pages of 128 KiB was cut {cut} times");
+    // every record read once: a scan in small pages reads what a scan in whole pages reads, where
+    // reading the partition again for every page would read it some ten times
+    let read: u64 = pages.iter().map(|paged| paged.read.from_archives).sum();
+    assert!(read <= archived + (64 << 10), "{read} bytes read of an archive of {archived}");
+    assert_eq!(pages.iter().map(|paged| paged.read.from_memory).sum::<u64>(), 0);
+    // a record is 64 KiB at most, so no page passes its bytes by more than one, and every piece a
+    // page hands out of the big group is a record as it lies
+    for paged in &pages {
+        assert!(paged.read.bytes <= (128 << 10) + (66 << 10), "a page of {} bytes", paged.read.bytes);
+        for partition in paged.read.partitions.iter().filter(|partition| partition.rows > 5) {
+            assert!(partition.pieces().all(|piece| piece.len() <= 66 << 10));
+        }
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A scan inside a partition holds through what is written to it between its pages, and through
+/// a restart that rewrites its archive: every row live when the scan began and still live when
+/// the scan reaches it is handed out once, a row deleted ahead of the scan is not, and a row
+/// written ahead of it is handed out once
+#[tokio::test]
+async fn a_split_partition_holds_through_writes_and_a_restart() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = split_conf(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    write_groups(&client).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    until_archived(&pool, "Entry");
+    // pages until the scan stands inside the big group, then two more
+    let mut rows = BTreeMap::new();
+    let mut scan = small_pages();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while scan.cursors.values().all(|cursor| cursor.position.is_empty()) {
+        assert!(Instant::now() < deadline && !scan.done(), "the scan never stopped inside the big group");
+        scan_some(&pool, &mut scan, &mut rows, 1);
+    }
+    scan_some(&pool, &mut scan, &mut rows, 2);
+    let reached = *rows[&BIG].last().expect("the scan handed out rows of the big group");
+    assert!(reached > 50 && reached < BIG_ROWS - 100, "the scan stands at row {reached}");
+    // written while it stands there: rows deleted behind it and ahead of it, and rows added ahead
+    delete_wide(&client, &[0, 1, reached, 580, 581, 582]).await?;
+    insert_entries(&client, &(1000..1010).map(wide).collect::<Vec<Entry>>()).await?;
+    // the scan goes on over its archive with those changes resident over it
+    scan_some(&pool, &mut scan, &mut rows, 2);
+    // and through a restart, which merges them into an archive written anew
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    scan_some(&pool, &mut scan, &mut rows, usize::MAX);
+    assert!(scan.done());
+    // every row but those deleted ahead of the scan, then those added ahead of it
+    let expected: Vec<u64> = (0..BIG_ROWS)
+        .filter(|seq| ![580, 581, 582].contains(seq))
+        .chain(1000..1010)
+        .collect();
+    check_groups(&rows, &expected);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A partition deleted while a scan stands inside it hands out nothing more, and the scan ends
+#[tokio::test]
+async fn a_partition_deleted_under_its_scan_hands_out_nothing_more() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    write_groups(&client).await?;
+    let mut rows = BTreeMap::new();
+    let mut scan = small_pages();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while scan.cursors.values().all(|cursor| cursor.position.is_empty()) {
+        assert!(Instant::now() < deadline && !scan.done(), "the scan never stopped inside the big group");
+        scan_some(&pool, &mut scan, &mut rows, 1);
+    }
+    let handed = rows[&BIG].clone();
+    // every row of it deleted, the handed out ones too
+    delete_wide(&client, &(0..BIG_ROWS).collect::<Vec<u64>>()).await?;
+    scan_some(&pool, &mut scan, &mut rows, usize::MAX);
+    assert!(scan.done());
+    check_groups(&rows, &handed);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A page that stopped inside a partition is written as a body whose last piece has more after
+/// it, which a client reads only when the answer says the page stopped there, and the pages'
+/// bodies together hold every row once
+#[tokio::test]
+async fn a_cut_partitions_body_says_more_of_it_is_to_come() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    write_groups(&client).await?;
+    let mut scan = small_pages();
+    let mut handed: Vec<u64> = Vec::new();
+    let mut cut_pages = 0;
+    while !scan.done() {
+        let Paged { asked, mut read } = scan.page(&pool);
+        let reached = read.reached;
+        let cut = !read.position.is_empty();
+        let rows = u32::try_from(read.rows).expect("a page's rows");
+        let partitions = u32::try_from(read.partitions.len()).expect("a page's partitions");
+        let body = read.partition_body().expect("a body");
+        let expect = PageExpect {
+            layout: PARTITION_LAYOUT,
+            body_len: body.len(),
+            chunks: body.chunks(),
+            partitions,
+            rows,
+            reached,
+            max_body: body.len(),
+            cut,
+        };
+        let page = PartitionPage::<Entry>::read(body.to_aligned(), &expect).expect("a body a client reads");
+        if cut {
+            cut_pages += 1;
+            // a client told the page ended at a partition's end refuses a body that ends inside one
+            let whole = PageExpect { cut: false, ..expect };
+            assert!(PartitionPage::<Entry>::read(body.to_aligned(), &whole).is_err());
+        }
+        let read_rows = page.into_rows().expect("rows");
+        handed.extend(read_rows.iter().filter(|row| row.group == BIG).map(|row| row.seq));
+        drop(asked);
+    }
+    assert!(cut_pages >= 5);
+    assert_eq!(handed, (0..BIG_ROWS).collect::<Vec<u64>>());
     pool.exit()?;
     drop(client);
     Ok(())

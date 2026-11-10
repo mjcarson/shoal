@@ -306,6 +306,12 @@ pub struct WalkPage {
     pub from_memory: u64,
     /// The bytes of the archived records it read (F141)
     pub from_archives: u64,
+    /// How far into the partition at `next` the page got, when it handed that partition out part
+    /// way; empty for every other page ([F142](../../../../docs/src/features/split-partitions.md))
+    pub position: Vec<u8>,
+    /// Whether the page ended because the next partition did not fit what it had left, or was
+    /// cut at it (F142)
+    pub full: bool,
 }
 
 impl WalkPage {
@@ -517,8 +523,12 @@ pub struct WalkCall {
     pub progress: Option<Arc<PageWatch>>,
     /// Whether this page is one tablet of a scan's page over several, admitted with it: it is
     /// counted in its page's place among its class, never beside it
-    /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md))
+    /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md)). Such a page may hand a
+    /// sorted partition out part way ([F142](../../../../docs/src/features/split-partitions.md))
     pub paged: bool,
+    /// Where the page goes on inside the partition at its cursor, which an earlier page handed
+    /// out part way: the position that page answered with, none for every other page (F142)
+    pub resume: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for WalkCall {
@@ -575,6 +585,8 @@ pub struct QueuedCapture {
     progress: Option<Arc<PageWatch>>,
     /// Whether it is one tablet of a scan's page over several, counted in that page's place (F141)
     paged: bool,
+    /// Where it goes on inside the partition at its cursor (F142)
+    resume: Option<Vec<u8>>,
 }
 
 /// A refusal of a scan's page that found no room in its node's scan budget
@@ -984,6 +996,7 @@ pub async fn walk_page<D: ShoalDatabase>(
         permit: None,
         progress: None,
         paged: false,
+        resume: None,
     };
     if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
         return Err(WalkRefusal::new(ErrorCode::Unavailable, LOOP_GONE));
@@ -1196,9 +1209,10 @@ where
             permit,
             progress,
             paged,
+            resume,
         } = call;
         let class = ask.class;
-        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged) {
+        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -1217,6 +1231,8 @@ where
     /// * `permit` - A scan's page's bytes, if drawn before it reached a loop (F118)
     /// * `progress` - Where a scan's page counts what it has done, if anything waits on it (F128)
     /// * `paged` - Whether it is one tablet of a scan's page over several, admitted with it (F141)
+    /// * `resume` - Where it goes on inside the partition at its cursor (F142)
+    #[allow(clippy::too_many_arguments)]
     fn start_walk(
         &mut self,
         ask: WalkAsk,
@@ -1225,6 +1241,7 @@ where
         permit: Option<Permit>,
         progress: Option<Arc<PageWatch>>,
         paged: bool,
+        resume: Option<Vec<u8>>,
     ) -> Result<(), WalkRefusal> {
         // a node that answers no scan says so, never as a refusal a scan asks again (F116)
         self.answers_scans(&ask)?;
@@ -1236,7 +1253,7 @@ where
             )
         })?;
         // the range has to be the tablet's, and the bounds the ones a page may ask
-        let bounds = Self::walk_bounds(&ask)?;
+        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref())?;
         // the executor hosting the tablet on this node
         let host = self.walk_host(ask.tablet)?;
         if host != self.shard_id {
@@ -1259,6 +1276,7 @@ where
                 permit,
                 progress,
                 paged,
+                resume,
             };
             let mut comms = self.comms.clone();
             let reply = reply.clone();
@@ -1309,6 +1327,8 @@ where
                 held_bytes: 0,
                 from_memory: 0,
                 from_archives: 0,
+                position: Vec::new(),
+                full: false,
             }));
             return Ok(());
         };
@@ -1347,6 +1367,7 @@ where
                 permit,
                 progress,
                 paged,
+                resume,
             })));
             return Ok(());
         }
@@ -1391,6 +1412,7 @@ where
             permit,
             progress,
             paged,
+            resume,
         } = queued;
         let class = ask.class;
         // a page its waiter gave up while it waited for its capture is let go uncaptured, its bytes
@@ -1399,7 +1421,7 @@ where
             self.walks.class_figures(class).abandoned += 1;
             return;
         }
-        if let Err(refusal) = self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged) {
+        if let Err(refusal) = self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -1505,6 +1527,7 @@ where
         permit: Permit,
         progress: Option<Arc<PageWatch>>,
         paged: bool,
+        resume: Option<Vec<u8>>,
     ) -> Result<(), WalkRefusal> {
         // the table and the bounds, as admission found them
         let table = D::table_of_id(ask.table).ok_or_else(|| {
@@ -1513,7 +1536,7 @@ where
                 format!("this schema has no table with the identity {}", ask.table),
             )
         })?;
-        let bounds = Self::walk_bounds(&ask)?;
+        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref())?;
         // still hosted here: a rehome or a move cannot have taken it while the page waited
         if self.walk_host(ask.tablet)? != self.shard_id {
             return Err(WalkRefusal::new(
@@ -1703,7 +1726,10 @@ where
     /// # Arguments
     ///
     /// * `ask` - What the page asks for
-    fn walk_bounds(ask: &WalkAsk) -> Result<Option<WalkBounds>, WalkRefusal> {
+    /// * `paged` - Whether it is one tablet of a scan's page over several, which may cut a
+    ///   partition (F142)
+    /// * `resume` - Where it goes on inside the partition at its cursor, if an earlier page cut it
+    fn walk_bounds(ask: &WalkAsk, paged: bool, resume: Option<&[u8]>) -> Result<Option<WalkBounds>, WalkRefusal> {
         // a tablet id is twelve bits
         if usize::from(ask.tablet) >= TABLET_COUNT {
             return Err(WalkRefusal::new(
@@ -1735,8 +1761,22 @@ where
                 format!("a page holds 1 to {WALK_MAX_BYTES} bytes, not {}", ask.max_bytes),
             ));
         }
-        // the page starts past its cursor; a cursor at the last key leaves nothing to walk
+        // a position is one this node wrote, inside a partition a cursor names, on a page that cuts
+        if let Some(position) = resume {
+            if let Err(why) = crate::server::tables::walk::Position::decode(position) {
+                return Err(WalkRefusal::new(ErrorCode::InvalidRequest, why));
+            }
+            if !paged || ask.after.is_none_or(|after| after < ask.low || after > ask.high) {
+                return Err(WalkRefusal::new(
+                    ErrorCode::InvalidRequest,
+                    "a page goes on inside a partition its cursor does not name",
+                ));
+            }
+        }
+        // the page starts past its cursor, or at it when it goes on inside the partition there; a
+        // cursor at the last key leaves nothing to walk
         let start = match ask.after {
+            Some(after) if resume.is_some() => after,
             Some(after) if after >= ask.high => return Ok(None),
             Some(after) => (after + 1).max(ask.low),
             None => ask.low,
@@ -1750,6 +1790,9 @@ where
             // a scan's page is planned on the loop, its partitions encoded in steps, and since
             // M23's seventh step a driver's too, unless it asked to be captured whole
             plan: ask.class == WalkClass::Scan || ask.plan,
+            // only a scan's page over several tablets cuts a partition, and it is planned (F142)
+            cut: paged && ask.class == WalkClass::Scan,
+            resume: resume.map(<[u8]>::to_vec),
         }))
     }
 
@@ -2016,6 +2059,8 @@ where
             held_bytes: rows.held,
             from_memory: rows.from_memory,
             from_archives: rows.from_archives,
+            position: rows.position.unwrap_or_default(),
+            full: rows.full,
         }
     }
 
@@ -2094,6 +2139,7 @@ where
                 permit: None,
                 progress: None,
                 paged: false,
+                resume: None,
             }),
             // a scan's page on a node answering none is refused by name before it draws (F116);
             // otherwise it draws its bytes first off the loop, waiting its turn for room until its
@@ -2116,6 +2162,7 @@ where
                                     permit: Some(permit),
                                     progress: Some(progress),
                                     paged: false,
+                                    resume: None,
                                 };
                                 if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
                                     let _ = reply.try_send(Err(WalkRefusal::new(

@@ -317,6 +317,7 @@ where
                 rows: body.rows(),
                 reached: page.next.or(body.keys().last()),
                 max_body: body.len(),
+                cut: false,
             };
             let read = PartitionPage::<R>::read(body.to_aligned(), &expect)
                 .unwrap_or_else(|error| panic!("a body of {table} was refused: {error}"));
@@ -632,6 +633,7 @@ fn the_readers_cost_a_row() {
             rows,
             reached: Some(partitions),
             max_body: body.len() as u64,
+            cut: false,
         };
         // the best of seven passes of a way of reading it, after one to warm
         let best = |read: &dyn Fn(AlignedVec) -> usize| {

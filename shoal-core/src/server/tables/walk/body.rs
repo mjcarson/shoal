@@ -60,6 +60,26 @@ impl PartitionBody {
     /// Fails, writing nothing, if a partition's keys are out of order, a piece is empty or holds
     /// no row, its pieces' counts do not fit its rows, or a count passes what a head can name.
     pub fn of(partitions: Vec<WalkedPartition>, drawn: Vec<Permit>) -> Result<Self, ServerError> {
+        Self::of_cut(partitions, drawn, false)
+    }
+
+    /// Write a page's partitions as an answer's body, the last of them handed out part way
+    ///
+    /// A partition a page cut is written as pieces every one of which has more after it, its last
+    /// too: the rest of it is the next page's, and the answer's position says where it goes on
+    /// ([F142](../../../../../docs/src/features/split-partitions.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `partitions` - The page's partitions, in ascending key order
+    /// * `drawn` - The page's draw, which the body holds until it is dropped
+    /// * `cut` - Whether the page stopped inside its last partition
+    ///
+    /// # Errors
+    ///
+    /// Fails, writing nothing, if a partition's keys are out of order, a piece is empty or holds
+    /// no row, its pieces' counts do not fit its rows, or a count passes what a head can name.
+    pub fn of_cut(partitions: Vec<WalkedPartition>, drawn: Vec<Permit>, cut: bool) -> Result<Self, ServerError> {
         // a body that cannot be written is named by its partition
         let refused = |key: u64, why: &str| {
             ServerError::GlommioGeneric(format!(
@@ -74,8 +94,11 @@ impl PartitionBody {
         let mut len: u64 = 0;
         let mut rows: u32 = 0;
         let mut previous: Option<u64> = None;
-        for partition in &partitions {
+        let last = partitions.len().saturating_sub(1);
+        for (at, partition) in partitions.iter().enumerate() {
             let key = partition.key;
+            // the page's last partition, when the page stopped inside it
+            let open = cut && at == last;
             // keys rise across a page, as the reader holds them to
             if previous.is_some_and(|previous| key <= previous) {
                 return Err(refused(key, "its key is not above the partition before it"));
@@ -98,10 +121,10 @@ impl PartitionBody {
                 let length = u32::try_from(piece.len())
                     .map_err(|_| refused(key, "a piece of it is past what a chunk can hold"))?;
                 // whole when its fold made one piece, and otherwise a piece, the last ending it
-                let head = if pieces == 1 {
+                let head = if pieces == 1 && !open {
                     ChunkHead::partition(length, count, key)
                 } else {
-                    ChunkHead::piece(length, count, key, index + 1 == pieces)
+                    ChunkHead::piece(length, count, key, index + 1 == pieces && !open)
                 };
                 len = len
                     .checked_add(CHUNK_HEAD_LEN as u64 + head.padded())
@@ -286,6 +309,7 @@ mod tests {
             rows: body.rows(),
             reached: body.keys().last(),
             max_body: body.len(),
+            cut: false,
         }
     }
 

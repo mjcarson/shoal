@@ -289,6 +289,10 @@ pub struct PageExpect {
     pub reached: Option<u64>,
     /// The most a body may hold, set by the client from the page it asked for
     pub max_body: u64,
+    /// Whether the answer carries a position: its page stopped inside the partition at
+    /// `reached`, whose last piece in this body, if it has one, has more after it
+    /// ([F142](../../../../docs/src/features/split-partitions.md))
+    pub cut: bool,
 }
 
 /// Why a body in partitions was refused, none of its rows handed out
@@ -646,8 +650,11 @@ impl<R: PartitionedRow> PartitionPage<R> {
             chunk += 1;
         }
         // and the body as a whole, against its answer
-        if open.is_some() {
-            return malformed(chunk, offset, "the body ends inside a partition's pieces");
+        // only a page that stopped inside a partition, at the key it reached, ends inside one
+        if let Some(open) = &open {
+            if !expect.cut || expect.reached != Some(open.key) {
+                return malformed(chunk, offset, "the body ends inside a partition's pieces");
+            }
         }
         if chunk != expect.chunks {
             return malformed(
@@ -856,6 +863,7 @@ mod tests {
             // a page whose cursor covered every key; a test of `reached` lowers it
             reached: Some(u64::MAX),
             max_body: body.len() as u64,
+            cut: false,
         };
         (body, expect)
     }

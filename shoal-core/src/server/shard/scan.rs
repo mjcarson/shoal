@@ -232,9 +232,13 @@ impl ScanRead {
     ///
     /// Fails if a partition's pieces are not ones a body can hold.
     pub fn partition_body(&mut self) -> Result<PartitionBody, ServerError> {
-        PartitionBody::of(
+        // a page that stopped inside its last partition hands it out with more of it to come (F142)
+        let cut = !self.position.is_empty()
+            && self.partitions.last().map(|partition| partition.key) == self.reached;
+        PartitionBody::of_cut(
             std::mem::take(&mut self.partitions),
             std::mem::take(&mut self.drawn),
+            cut,
         )
     }
 
@@ -330,6 +334,8 @@ struct PageTask<D: ShoalDatabase> {
     progress: Option<Arc<PageWatch>>,
     /// When the page was admitted
     admitted: Instant,
+    /// Whether the last tablet read ended for want of room for its next partition (F142)
+    full: bool,
 }
 
 /// Why a page stopped reading its tablets
@@ -381,7 +387,14 @@ impl<D: ShoalDatabase> PageTask<D> {
                 // left part way: the page ends where its tablet's page did
                 Ok(Some(key)) => {
                     page.reached = Some(key);
-                    stopped = Some(Stop::Ended(self.bound_met(&page, deadline).unwrap_or(ScanEnded::Deadline)));
+                    // by the bound it met, by its bytes when its next partition did not fit them,
+                    // or short, its device having held it back
+                    let ended = match self.bound_met(&page, deadline) {
+                        Some(ended) => ended,
+                        None if self.full => page.ended,
+                        None => ScanEnded::Deadline,
+                    };
+                    stopped = Some(Stop::Ended(ended));
                     break;
                 }
                 Err(stop) => {
@@ -459,12 +472,18 @@ impl<D: ShoalDatabase> PageTask<D> {
             .min(self.ask.work.saturating_sub(page.work))
             .clamp(1, SCAN_MAX_BYTES);
         let (low, high) = tablet_range(tablet);
+        // the tablet's cursor, and where the scan stands inside the partition at it, if a page
+        // before this one handed that partition out part way (F142)
+        let cursor = self.ask.cursor_of(tablet);
+        let resume = cursor
+            .filter(|cursor| !cursor.position.is_empty())
+            .map(|cursor| cursor.position.clone());
         let ask = WalkAsk {
             table: self.ask.table,
             tablet,
             low,
             high,
-            after: self.ask.cursor_of(tablet).map(|cursor| cursor.key),
+            after: cursor.map(|cursor| cursor.key),
             // truncation cannot happen: the rows left are held to a page's most
             #[allow(clippy::cast_possible_truncation)]
             limit: rows_left.min(u64::from(WALK_MAX_LIMIT)) as u32,
@@ -510,6 +529,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             permit: Some(permit),
             progress: self.progress.clone(),
             paged: true,
+            resume,
         };
         if self.loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
             return Err(stop(
@@ -529,7 +549,21 @@ impl<D: ShoalDatabase> PageTask<D> {
             }
         };
         match read {
-            Ok(read) => Ok(Self::take(page, read)),
+            Ok(read) => {
+                // a tablet left because the page had no room for its next partition, or inside
+                // one it cut, ended the page at its bytes whichever of them were the fewer (F142)
+                if read.full {
+                    let answer_left = self.ask.answer_bytes.saturating_sub(page.bytes);
+                    let work_left = self.ask.work.saturating_sub(page.work);
+                    page.ended = if work_left < answer_left {
+                        ScanEnded::Work
+                    } else {
+                        ScanEnded::AnswerBytes
+                    };
+                    self.full = true;
+                }
+                Ok(Self::take(page, read))
+            }
             // a tablet whose copy cannot be read now is refused alone, and the page goes on
             Err(refusal)
                 if matches!(
@@ -576,6 +610,8 @@ impl<D: ShoalDatabase> PageTask<D> {
         read.drawn.retain(|permit| permit.bytes() > 0);
         page.drawn.append(&mut read.drawn);
         page.partitions.append(&mut read.partitions);
+        // where the tablet's page stopped inside a partition is where the page did
+        page.position = std::mem::take(&mut read.position);
         read.next
     }
 }
@@ -678,6 +714,7 @@ where
             permit: call.permit,
             progress: call.progress.clone(),
             admitted: Instant::now(),
+            full: false,
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();

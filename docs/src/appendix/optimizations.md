@@ -6143,3 +6143,15 @@ of four with its range:
 | **Blocks** | O147's move as a default: until a node's syncs keep their queues off the shards' cpus, `own` stays |
 | **Tradeoff** | A remedy that keeps each shard's syncs on a queue of its own keeps its workers off its cpu only where the machine has a spare cpu a shard |
 | **Benchmark** | `o147-lab.sh`'s probe for a layout's syncs on one host, then O147's three legs |
+
+### O172. A partition handed out part way under an overlay or fragments reads more than its page
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, any time. Found building [F142](../features/split-partitions.md) (2026-11-10); nothing is built for it |
+| **Impact** | A sorted partition too large for a page is handed out a window of records a page, and a page going on inside it reads nothing before where the last stopped. Two cases still read more than their page. **A resident overlay over a large archived partition**: rows written to it since its last merge lie in memory over its archive, and each page's fold of them reads every record of the archive, so a partition of `n` records being appended to while it is scanned costs `n` records a page until a merge folds the overlay in. **Fragments**: every fragment over the partition is read for every page of it, since a fragment's rows may fall anywhere in its sort order. Neither loses or repeats a row |
+| **Difficulty** | Moderate. An overlay's steps already carry the sort keys they span (`WalkPart::after`, `last`), so the archive under one could be read as the same window of records a split of the archive alone reads, the position's hint choosing its first; what is missing is cutting the steps' pieces and the window at one key. Fragments need a first and last sort key kept beside each, in the chain or in the fragment's own head, so a page reads only those that overlap its window |
+| **Depends on** | F142 |
+| **Blocks** | Nothing |
+| **Tradeoff** | A fragment's bounds are sixteen bytes or more a fragment in an index slot that has none to spare, or a read of each fragment's head |
+| **Benchmark** | X19's huge partition leg (`x19-lab.sh`, `LEGS=huge`) with a paced stream of inserts into the partition while it is scanned, reading each page's archive bytes against the page's own |

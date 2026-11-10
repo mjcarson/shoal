@@ -359,6 +359,7 @@ fn a_client_reads_its_tables_partitions_without_an_engine() {
             rows,
             reached: Some(key),
             max_body: body.len() as u64,
+            cut: false,
         };
         (body, expect)
     }

@@ -33,7 +33,7 @@ use crate::server::step_clock::CaptureClock;
 use crate::server::steps::Steps;
 use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded,
-    PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
+    Edge, Past, PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -2947,6 +2947,7 @@ where
             Self::walk_fold,
             Self::walk_pieces,
         )
+        .with_edge(Self::walk_edge)
         .with_looked_up(looked_up)
         .with_parts(parts))
     }
@@ -3266,6 +3267,49 @@ where
             }
             // the last piece, and every piece made
             folded.finish()
+        })
+    }
+
+    /// Say where a record of a partition ends and where its rows lie beside a position, which a
+    /// page that hands a partition out part way cuts and resumes by
+    /// ([F142](../../../../docs/src/features/split-partitions.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition key, for an error
+    /// * `record` - One record of the partition
+    /// * `after` - The archived sort key of a position, none to ask only where the record ends
+    fn walk_edge(key: u64, record: &[u8], after: Option<&[u8]>) -> Result<Edge, ServerError> {
+        // a record or a position that does not validate is named by its key
+        let named = |error: rkyv::rancor::Error| {
+            ServerError::GlommioGeneric(format!(
+                "walked partition {key:016x}'s record or position does not validate: {error}"
+            ))
+        };
+        let access = <SortedPartition<R> as RkyvSupport>::access(record).map_err(named)?;
+        let after = match after {
+            Some(bytes) => Some(<R::Sort as RkyvSupport>::access(bytes).map_err(named)?),
+            None => None,
+        };
+        // its first and last sort keys, tombstones' included, since a position counts rows covered
+        let mut rows = access.rows.iter();
+        let Some((first, _)) = rows.next() else {
+            return Ok(Edge {
+                last: None,
+                past: Past::None,
+            });
+        };
+        let last = rows.last().map_or(first, |(last, _)| last);
+        let past = match after {
+            None => Past::All,
+            Some(after) if last <= after => Past::None,
+            Some(after) if first > after => Past::All,
+            Some(_) => Past::Some,
+        };
+        let last = <R::Sort as RkyvSupport>::deserialize(last).map_err(named)?;
+        Ok(Edge {
+            last: Some(RkyvSupport::serialize(&last)?),
+            past,
         })
     }
 

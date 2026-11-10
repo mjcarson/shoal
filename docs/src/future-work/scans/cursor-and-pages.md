@@ -325,7 +325,11 @@ ends its scan by name; whether M24 splits it instead is X19's to decide.~~ **Sin
 or go missing from a scan. A large sorted partition is written as records of bounded size, a page reads and
 hands it out a record at a time and ends at its bounds, and its cursor's position says how far in it got. A
 row that cannot be split is handed out from its read buffer, never copied, under a scan budget of at least
-the largest row the node admits, so it fits alone and waits its turn for room. Both are built:
+the largest row the node admits, so it fits alone and waits its turn for room. **The split is built**
+(2026-11-10, [F142](../../features/split-partitions.md)): a page that may cut ends before a partition that
+does not fit what it has left, so its answer bytes are passed by a record at most, and a sorted partition
+that fits no page is cut after a record of its archive or a piece of it in memory. Rows stay a bound that
+is met, never cut to. Both of what it stands on are built:
 [F134](../../features/walked-records-uncopied.md) hands a record out uncopied, and
 [F135](../../features/scan-budget-floor.md) keeps the budget at least the node's request body bound and a row's
 slack, its waiting draws served in turn.
@@ -351,8 +355,11 @@ find that M24 needs it, decided with the user on 2026-11-06; it would also resta
 [P20](contract.md#the-contract) for a partition handed out in pieces at more than one boundary. ~~Until a
 build reads positions, one is a frame that cannot be right.~~ **X19 found M24 needs it** (2026-11-07, with the
 user, [the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)): M24 fills the
-position and P20 is restated, each of a split partition's live rows once. Until a build reads positions, one is
-a frame that cannot be right.
+position and P20 is restated, each of a split partition's live rows once. ~~Until a build reads positions, one is
+a frame that cannot be right.~~ Since [F142](../../features/split-partitions.md) a node reads them: a position
+is the last sort key handed out, in its table's archived form, behind sixteen bytes the node keeps for itself (a
+version, a hint of the record after that key, and a stamp of the archive the hint was taken from). It is the
+node's to read and a client's only to carry; one a node did not write is refused `InvalidRequest`.
 
 **A group's floor is the highest boundary any page of the scan was read at in that group**:
 a page asked of any copy of the group says `at_least` that index, and a copy behind it refuses by

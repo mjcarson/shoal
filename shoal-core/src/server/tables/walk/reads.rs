@@ -510,6 +510,26 @@ impl PendingWalk {
             }
             let seq = self.reads.front + at as u64;
             let ahead = &mut self.reads.ahead[at];
+            // a page that may cut a partition reads none ahead that it will not hand out whole: the
+            // one it goes on inside, one too large for any page, and one that does not fit what it
+            // has left, which its merge judges when it reaches it
+            // ([F142](../../../../../docs/src/features/split-partitions.md))
+            if self.bounds.cut && !shadowed && matches!(ahead.state, ReadState::Unplanned) {
+                let partition_bytes = chain_bytes(&ahead.chain);
+                let resumed = self.bounds.resume.is_some() && key == self.bounds.start;
+                let oversize = self.edge.is_some()
+                    && !ahead.chain.is_single()
+                    && partition_bytes > self.bounds.max_bytes;
+                let unfit = (count > 0 || bytes > 0)
+                    && bytes.saturating_add(partition_bytes) > self.bounds.max_bytes;
+                if resumed || oversize || unfit {
+                    // the merge's next is its own to read, and anything further waits for it
+                    if at == 0 {
+                        ahead.state = ReadState::Alone;
+                    }
+                    break;
+                }
+            }
             if !shadowed && matches!(ahead.state, ReadState::Unplanned) {
                 // a whole record goes into a run, and a chain is read alone
                 let partition_bytes = chain_bytes(&ahead.chain);
@@ -998,6 +1018,8 @@ mod tests {
             limit: 1000,
             max_bytes: 1 << 20,
             plan: scan,
+            cut: false,
+            resume: None,
         };
         let archived = ArchivedWalk::new(map.clone(), map.scan_range(low, high));
         PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))

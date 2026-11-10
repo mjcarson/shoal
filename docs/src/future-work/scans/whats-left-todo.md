@@ -335,12 +335,20 @@ of its tablets, a tablet another executor hosts refused `HostedElsewhere`, a tab
 skipped on the loop, and its progress one key. It is a task over M23's walk of one tablet, admitted
 once.
 
+**The split is built** the same day ([F142](../../features/split-partitions.md)), its box green: a page
+judges each partition before it reads it, ends before one that does not fit what it has left, and hands
+a sorted partition that fits no page out part way, cut after a record of its archive or a piece of it
+in memory. Its answer's position is the last sort key handed out, and the next page goes on from that
+row, each record read once. [O172](../../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page),
+found building it, is drawn under *Found on the way, any time*: a partition under a resident overlay,
+or fragments, still reads more than its page. It is optional and before no gate.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
     S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
     S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
-    S2b["F142 A sorted partition<br>split across pages"]
+    S2b["✅ F142 A sorted partition<br>split across pages"]:::done
     S3["F143 The answer in rows,<br>a scan struct a table"]
     S4["F144 The page on the wire:<br>refusals, cancel, the draw"]
     S5["F145 The client's driver:<br>streams, tokens, split"]
@@ -463,6 +471,7 @@ flowchart LR
         I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
         O168["O168 A fold over fragments holds<br>every record (optional)"]:::optional
         O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
+        O172["O172 A split partition under an overlay<br>reads more than its page (optional)"]:::optional
         I377["Item 377: a resident row past half<br>the scan budget refused"]
         I378["Item 378: a row past its node's<br>body bound refusable"]
         I379["Item 379: a bench's restart<br>timed on a survivor"]
@@ -858,7 +867,7 @@ flowchart TB
     subgraph m24steps["M24's steps and its exit"]
         S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
         S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
-    S2b["F142 A sorted partition<br>split across pages"]
+    S2b["✅ F142 A sorted partition<br>split across pages"]:::done
         S3["F143 The answer in rows,<br>a scan struct a table"]
         S4["F144 The page on the wire:<br>refusals, cancel, the draw"]
         S5["F145 The client's driver:<br>streams, tokens, split"]
@@ -931,6 +940,7 @@ flowchart TB
         I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
         O168["O168 A fold over fragments holds<br>every record (optional)"]:::optional
         O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
+        O172["O172 A split partition under an overlay<br>reads more than its page (optional)"]:::optional
         I377["Item 377: a resident row past half<br>the scan budget refused"]
         I378["Item 378: a row past its node's<br>body bound refusable"]
         I379["Item 379: a bench's restart<br>timed on a survivor"]
