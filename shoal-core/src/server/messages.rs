@@ -323,6 +323,14 @@ pub enum ReplyKind {
         /// Every answer of the bundle at an attempt below this is cancelled
         before: u64,
     },
+    /// The answer to a page of a scan, under the page's id
+    ///
+    /// The bytes are the answer's head and sections after its id, which a client relay frames as
+    /// a `ScanAnswer`; its body rides beside them as its parts ([`Reply::range`]), each root where
+    /// its page left it and holding the page's draw, which the relay writes as the data frames
+    /// that follow. Never queued to a peer relay
+    /// ([F144](../../../docs/src/features/scan-pages-on-the-wire.md)).
+    Scan,
     /// The answer to an object operation, under the operation's id
     ///
     /// The bytes are the answer's body after its id, its head and its tail, which a client relay
@@ -574,6 +582,21 @@ where
         /// The read level and deadline the query is served under
         options: Option<crate::shared::protocol::read::ReadOptions>,
     },
+    /// One page of a scan a client's connection read
+    ///
+    /// Handed to the shard coordinating the connection, which judges it, draws for it and asks
+    /// the executor hosting its lowest tablet to read it
+    /// ([F144](../../../docs/src/features/scan-pages-on-the-wire.md)).
+    ScanFrame {
+        /// The connection
+        client: Uuid,
+        /// The page's span
+        span: Span,
+        /// The page
+        page: Box<crate::shared::protocol::scan::ScanPage>,
+    },
+    /// A page of a scan this shard coordinated was answered or given up, posted by its task (F144)
+    ScanServed(Box<crate::server::shard::scan::Served>),
     /// An object operation a client's connection read, with a put's bytes once they are all in
     ///
     /// Handed to the shard coordinating the connection, which checks the bucket and its grant and
@@ -1205,6 +1228,8 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::Client { .. } => "message:Client",
             ServerMsg::Internal { .. } => "message:Internal",
             ServerMsg::Object { .. } => "message:Object",
+            ServerMsg::ScanFrame { .. } => "message:ScanFrame",
+            ServerMsg::ScanServed(_) => "message:ScanServed",
             ServerMsg::Query { .. } => "message:Query",
             ServerMsg::Released { .. } => "message:Released",
             ServerMsg::Gathered { .. } => "message:Gathered",
@@ -1283,6 +1308,9 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             }
             ServerMsg::Object { .. } => {
                 return Err("An object operation is for the shard coordinating its connection")
+            }
+            ServerMsg::ScanFrame { .. } | ServerMsg::ScanServed(_) => {
+                return Err("A page of a scan is for the shard coordinating its connection")
             }
             // a forward is handed to the shard that accepted it and is never broadcast
             ServerMsg::Forward { .. } => {

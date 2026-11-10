@@ -422,13 +422,26 @@ impl ObjectGate {
 /// # Arguments
 ///
 /// * `asked` - The capability byte the client's hello carried
-const fn granted_caps(asked: u8) -> u8 {
-    let caps = asked & stream::CLIENT_CAPS;
+///
+/// Scans are granted only by a node that answers them, a standalone one until a cluster activates
+/// its scans' wire version, and only beside streams, since an answer's body is one, and cancels,
+/// so a page its client dropped stops at its next step
+/// ([F144](../../../docs/src/features/scan-pages-on-the-wire.md)).
+///
+/// # Arguments
+///
+/// * `asked` - The capability byte the client's hello carried
+/// * `scans` - Whether this node answers a scan's pages
+const fn granted_caps(asked: u8, scans: bool) -> u8 {
+    let mut caps = asked & (stream::CLIENT_CAPS | crate::shared::protocol::scan::CLIENT_CAP_SCANS);
     if caps & stream::CLIENT_CAP_STREAMS == 0 {
-        caps & !object::CLIENT_CAP_OBJECTS
-    } else {
-        caps
+        caps &= !object::CLIENT_CAP_OBJECTS;
     }
+    let needs = stream::CLIENT_CAP_STREAMS | cancel::CLIENT_CAP_CANCEL;
+    if !scans || caps & needs != needs {
+        caps &= !crate::shared::protocol::scan::CLIENT_CAP_SCANS;
+    }
+    caps
 }
 
 /// What a connection's write relay needs to stream answers to a client that asked for them
@@ -475,6 +488,8 @@ struct StreamSettings {
     budget: Rc<AssemblyBudget>,
     /// What a connection granted objects judges a put by (F80)
     objects: ObjectGate,
+    /// Whether this node answers a scan's pages: a standalone one (F144)
+    scans: bool,
 }
 
 /// A future that resolves once a client connection owes fewer answers than its bound
@@ -538,6 +553,7 @@ impl Future for ReplyRoom<'_> {
 /// * `lane` - What reading streams needs, if this connection was granted them
 /// * `cancel` - Whether this connection was granted cancels
 /// * `objects` - What judging a put needs, if this connection was granted objects
+/// * `scans` - Whether this connection was granted scans (F144)
 /// * `rto` - The floor this connection holds until it carries an object operation, if it holds one
 /// * `congestion` - The congestion control it takes once it carries one, if one is named (F112)
 #[allow(clippy::too_many_arguments)]
@@ -554,6 +570,7 @@ async fn client_rx_relay<S: ShoalDatabase>(
     lane: Option<StreamLane>,
     cancel: bool,
     objects: Option<ObjectGate>,
+    scans: bool,
     mut rto: Option<ClientRto>,
     mut congestion: Option<ObjectCongestion>,
 ) {
@@ -675,6 +692,34 @@ async fn client_rx_relay<S: ShoalDatabase>(
                 Ok(false) => break,
                 Err(error) => {
                     event!(Level::ERROR, msg = "refused an object frame", %peer, %error);
+                    break;
+                }
+            }
+            continue;
+        }
+        // a page of a scan, on a connection granted scans; anything else ends the connection as
+        // an unknown frame always did (F144)
+        if header.kind == MessageType::ScanPage {
+            // a scan's answer is bulk, as an object's is: the kernel's minimum back and the
+            // node's congestion control for bulk, once
+            if let Some(held) = rto.take() {
+                held.give_back();
+            }
+            if let Some(congestion) = congestion.take() {
+                congestion.set();
+            }
+            if !scans {
+                event!(Level::ERROR, msg = "a scan's page on a connection not granted scans", %peer);
+                break;
+            }
+            match read_scan_frame::<S>(&mut tcp_rx, &header, peer).await {
+                Ok(msg) => {
+                    if kanal_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    event!(Level::ERROR, msg = "refused a scan frame", %peer, %error);
                     break;
                 }
             }
@@ -1089,6 +1134,40 @@ async fn drain(tcp_rx: &mut ReadHalf<TcpStream>, len: usize) -> Result<(), Serve
         left -= take;
     }
     Ok(())
+}
+
+/// Read one page of a scan, judged as a frame before anything is allocated for it
+/// ([F144](../../../docs/src/features/scan-pages-on-the-wire.md))
+///
+/// # Arguments
+///
+/// * `tcp_rx` - The connection, positioned after the frame's header
+/// * `header` - The frame's header
+/// * `peer` - The client
+///
+/// # Errors
+///
+/// A frame that cannot be right, or a read that failed: either ends the connection.
+async fn read_scan_frame<S: ShoalDatabase>(
+    tcp_rx: &mut ReadHalf<TcpStream>,
+    header: &Header,
+    peer: Uuid,
+) -> Result<ServerMsg<S>, ServerError> {
+    // a body no page can be is refused before anything is allocated for it
+    let body_len = header.body_len();
+    if body_len > crate::shared::protocol::scan::MAX_SCAN_PAGE_FRAME {
+        return Err(ProtocolError::MalformedScan("a page is longer than any can be").into());
+    }
+    let mut body = vec![0u8; body_len];
+    tcp_rx.read_exact(&mut body).await?;
+    let page = crate::shared::protocol::scan::ScanPage::decode(header, &body)?;
+    // the page's span, which its reads hang off
+    let span = info_span!("Scan::page", id = %page.page, scan = %page.scan, %peer);
+    Ok(ServerMsg::ScanFrame {
+        client: peer,
+        span,
+        page: Box::new(page),
+    })
 }
 
 /// The longest body an object operation's frame can have: its head, the longest path a frame can
@@ -1679,7 +1758,7 @@ async fn write_replies<S: ShoalDatabase>(
             // while nothing is cancelled (F75)
             if matches!(
                 reply.kind,
-                ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object
+                ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object | ReplyKind::Scan
             ) && cancels.covers(client, reply.id, reply.attempt)
             {
                 let size = reply.size();
@@ -1696,6 +1775,14 @@ async fn write_replies<S: ShoalDatabase>(
                     let range = reply.range.len();
                     let stream = OutStream::new(reply, id, range, out.frame);
                     outbox.push_stream(stream);
+                }
+                // a scan's answer with a body is the same, its data frames no longer than a
+                // scan's may be, so the writer turns to another answer between them (F144)
+                (Some(out), ReplyKind::Scan) if !reply.range.is_empty() => {
+                    let id = reply.id;
+                    let range = reply.range.len();
+                    let frame = out.frame.min(crate::shared::protocol::scan::SCAN_DATA_FRAME_BYTES);
+                    outbox.push_stream(OutStream::new(reply, id, range, frame));
                 }
                 (Some(out), ReplyKind::Whole) if len > out.frame as u64 && len <= out.client_body => {
                     let id = reply.id;
@@ -1773,7 +1860,7 @@ async fn write_replies<S: ShoalDatabase>(
 fn cancelled_answer(reply: &Reply, before: u64) -> bool {
     matches!(
         reply.kind,
-        ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object
+        ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object | ReplyKind::Scan
     ) && reply.attempt > 0
         && reply.attempt < before
 }
@@ -1814,6 +1901,8 @@ fn reply_message(kind: &ReplyKind) -> Option<(MessageType, bool)> {
         ReplyKind::Admin => Some((MessageType::AdminResponse, false)),
         // an object's answer is its own kind, and has no query's journey to profile (F80)
         ReplyKind::Object => Some((MessageType::ObjectAnswer, false)),
+        // a scan's answer is its own kind too, and no query's (F144)
+        ReplyKind::Scan => Some((MessageType::ScanAnswer, false)),
         // a refusal is an error frame, a stale refusal is a peer's frame and never a client's,
         // and a cancel is an instruction to the relay rather than a frame of its own (F75)
         ReplyKind::Refused { .. }
@@ -1975,7 +2064,7 @@ async fn write_whole<S: ShoalDatabase>(
     };
     // an object answer with a range is a stream, and a connection that takes none was never
     // granted objects: say so rather than write a frame its client would misread (F80)
-    if let ReplyKind::Object = reply.kind {
+    if let ReplyKind::Object | ReplyKind::Scan = reply.kind {
         if !reply.range.is_empty() {
             return if write_error_frame(
                 tcp_tx,
@@ -2102,10 +2191,15 @@ async fn write_stream_frame<S: ShoalDatabase>(
     let span = stream.item.span.clone();
     let _guard = span.enter();
     // an object's answer is its own opener, and its range follows it as data frames (F80)
-    let object = matches!(stream.item.kind, ReplyKind::Object);
+    let object = matches!(stream.item.kind, ReplyKind::Object | ReplyKind::Scan);
     if object && !stream.opened {
+        // a scan's answer opens its body's stream as an object's answer opens its range's (F144)
+        let message = match stream.item.kind {
+            ReplyKind::Scan => MessageType::ScanAnswer,
+            _ => MessageType::ObjectAnswer,
+        };
         let preamble = match protocol::server_preamble(
-            MessageType::ObjectAnswer,
+            message,
             Flags::STREAMED,
             &query_id,
             stream.item.archived.len(),
@@ -2370,6 +2464,7 @@ async fn server_handshake<S: ShoalDatabase>(
     max_frame_bytes: u32,
     max_body: u64,
     store: &CredentialStore,
+    scans: bool,
 ) -> Result<(handshake::Hello, Option<AuthMechanism>), ServerError> {
     // the fingerprint of the schema this server was built from
     let ours = <S::ClientType as QuerySupport>::SCHEMA_FINGERPRINT;
@@ -2477,7 +2572,7 @@ async fn server_handshake<S: ShoalDatabase>(
     // ([F41](../../../docs/src/features/read-consistency.md))
     let accept = handshake::HelloAck {
         mechanism,
-        caps: granted_caps(hello.caps),
+        caps: granted_caps(hello.caps, scans),
         // the longest bundle this server assembles, said to a client that asked for streams
         // ([F73](../../../docs/src/features/bodies-across-frames.md))
         max_body_log2: if hello.caps & stream::CLIENT_CAP_STREAMS != 0 {
@@ -2786,6 +2881,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                     max_frame_bytes,
                     streams.bound,
                     &store,
+                    streams.scans,
                 )
                 .await
                 {
@@ -2835,7 +2931,7 @@ async fn client_acceptor<S: ShoalDatabase>(
             // it assembles, and may stream bundles up to what this server does; the read relay
             // queues its refusals of a stream on the same channel the shards answer on
             // ([F73](../../../docs/src/features/bodies-across-frames.md))
-            let caps = granted_caps(hello.caps);
+            let caps = granted_caps(hello.caps, streams.scans);
             let granted = caps & stream::CLIENT_CAP_STREAMS != 0;
             let stream_out = granted.then(|| StreamOut {
                 frame: stream::data_body(streams.frame, hello.max_frame_bytes),
@@ -2899,6 +2995,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                 caps & cancel::CLIENT_CAP_CANCEL != 0,
                 // a connection granted objects judges a put by this shard's map (F80)
                 (caps & object::CLIENT_CAP_OBJECTS != 0).then(|| streams.objects.clone()),
+                caps & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
                 rto,
                 congestion,
             )
@@ -4093,6 +4190,8 @@ where
                         window_frames: self.conf.storage.object_timings.put_window_frames,
                         feed_stall: self.conf.networking.query_deadline.duration(),
                     },
+                    // a cluster answers no scan until its scans' wire version, which is M25's
+                    scans: self.local.is_none(),
                 },
             ),
             self.high_priority,
@@ -5066,6 +5165,11 @@ where
         // a client's cancel is bounded by every attempt this shard has minted so far
         let from_peer = before.is_some();
         let before = before.unwrap_or(self.next_attempt);
+        // a page of a scan the bundle names stops at its next step rather than being read to its
+        // end, and is answered as any cancelled bundle is (F144)
+        if !from_peer {
+            self.walks.cancel_served(client, bundle);
+        }
         // an entry outlives every bundle's deadline, and work a shard that checks no deadline
         // still has queued past one
         let lifetime = self
@@ -7511,6 +7615,8 @@ where
                     self.subscribed.remove(&client);
                     // and the gathers it was waiting on, which nobody will read now
                     self.gathering.forget_client(client);
+                    // and the pages of a scan it had in flight, which stop at their next step (F144)
+                    self.walks.forget_served(client);
                     // and the cancels it sent, which can stop nothing more (F75)
                     self.comms.cancels().forget_client(client);
                 }
@@ -7559,6 +7665,11 @@ where
                     body,
                     options,
                 } => self.handle_internal(client, span, body, options).await?,
+                // answer a page of a scan a connection read, and forget one answered (F144)
+                ServerMsg::ScanFrame { client, span, page } => {
+                    self.handle_scan_frame(client, span, *page).await;
+                }
+                ServerMsg::ScanServed(served) => self.handle_scan_served(&served),
                 // start an object operation a connection read (F80)
                 ServerMsg::Object {
                     client,

@@ -684,7 +684,8 @@ async fn peer_tx_relay(
             | ReplyKind::Refused { .. }
             | ReplyKind::Fail { .. }
             | ReplyKind::Cancel { .. }
-            | ReplyKind::Object => {
+            | ReplyKind::Object
+            | ReplyKind::Scan => {
                 event!(Level::ERROR, msg = "a control reply was queued to a peer relay", %id);
                 drop(guard);
                 continue;

@@ -513,6 +513,30 @@ summary, 4,096 bytes, the XOR of their 4 KiB blocks where they lie. A piece's
 held bytes, zero where not recorded. Wire 12, `ERASURE_WIRE_VERSION`: until a cluster activates it,
 an erasure coded pool takes no write.
 
+### Scan frames
+
+A scan of a table is read a page at a time ([F140](../features/scan-frames.md),
+[F144](../features/scan-pages-on-the-wire.md)), on a connection granted `CLIENT_CAP_SCANS` (bit 5),
+which a standalone node grants only beside streams and cancels and a cluster node does not grant yet.
+
+- **`ScanPage`** (type 32), client to server: `[8-byte header][96-byte head][512-byte tablet bitmap]`
+  `[16 bytes a cursor][16 bytes a floor][the cursors' positions, padded to 16][the scan's archived spec]`.
+  The head is little-endian fields at fixed offsets, never an archive: the page's id and the scan's, the
+  table's id and fingerprint, the partition layout the client reads, the body it asks for, and its bounds
+  on rows, answer bytes, work and time.
+- **`ScanAnswer`** (type 33), server to client: `[8-byte header][16-byte page id][80-byte head][groups]`
+  `[refusals][map][position]`, with `Flags::STREAMED` exactly when a body follows. The head says why the
+  page ended, the last key it covered, and what its body holds.
+- **The body** follows in `Data` frames under the page's id, each at most 256 KiB: a run of chunks, each
+  a 32-byte head and an rkyv root padded to 16, rows (`GetRows<P>`) or the table's partitions.
+
+A page the node will not serve is answered by one `Error` frame under the page's id, by name
+(`Unauthorized`, `WrongFingerprint` 59, `UnknownLayout` 75, `InvalidRequest`, `Shedding`, and the rest),
+and its connection goes on. A frame that cannot be right ends the connection. A tablet another executor
+of the node hosts is refused inside the answer, `HostedElsewhere` (58). `Cancel` names a page's id and
+is answered by one `Cancelled`. The byte layouts are on
+[W4](../future-work/scans/cursor-and-pages.md#the-request-scanpage).
+
 ## Ordering and completion
 
 Responses arrive in whatever order shards finish. Two fields make reassembly possible:

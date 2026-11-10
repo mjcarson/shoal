@@ -47,7 +47,65 @@ pub struct PartitionBody {
     drawn: Vec<Permit>,
 }
 
+/// One root of an answer's body as its connection's writer holds it: the root where it lies, and
+/// the page's draw, which goes back only once every root of the body is written or dropped
+/// ([F144](../../../../../docs/src/features/scan-pages-on-the-wire.md))
+pub(crate) struct HeldRoot<B> {
+    /// The root's bytes
+    pub(crate) bytes: B,
+    /// What the page drew from its node's scan budget
+    pub(crate) _drawn: std::sync::Arc<Vec<Permit>>,
+}
+
+impl<B: std::ops::Deref<Target = [u8]>> AsRef<[u8]> for HeldRoot<B> {
+    /// The root's bytes
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// A body's chunks as the range a connection's writer streams: each head, each root where it
+/// lies, and each root's padding as a run of zeros, nothing of a root copied
+///
+/// # Arguments
+///
+/// * `chunks` - Each chunk's encoded head and its root, in order
+/// * `drawn` - What the page drew, held by every root until the last is written or dropped
+pub(crate) fn range_of<B>(
+    chunks: impl Iterator<Item = ([u8; CHUNK_HEAD_LEN], B)>,
+    drawn: Vec<Permit>,
+) -> crate::server::objects::RangeParts
+where
+    B: std::ops::Deref<Target = [u8]> + Send + 'static,
+{
+    use crate::shared::protocol::peer::chunk::ChunkBytes;
+    let drawn = std::sync::Arc::new(drawn);
+    let mut range = crate::server::objects::RangeParts::new();
+    for (head, root) in chunks {
+        let padding = padding_of(root.len()) as u64;
+        range.push_bytes(ChunkBytes::Owned(head.to_vec()));
+        range.push_bytes(ChunkBytes::Shared(bytes::Bytes::from_owner(HeldRoot {
+            bytes: root,
+            _drawn: drawn.clone(),
+        })));
+        range.push_zeros(padding);
+    }
+    range
+}
+
 impl PartitionBody {
+    /// The body as the range a connection's writer streams, holding the page's draw until its
+    /// last frame is written or it is dropped (F144)
+    #[must_use]
+    pub fn into_range(self) -> crate::server::objects::RangeParts {
+        // every piece of every partition in order, each behind its head
+        let roots = self
+            .partitions
+            .into_iter()
+            .flat_map(|partition| std::iter::once(partition.bytes).chain(partition.more));
+        range_of(self.heads.into_iter().zip(roots), self.drawn)
+    }
+
     /// Write a page's partitions as an answer's body
     ///
     /// # Arguments

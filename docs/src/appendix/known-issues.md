@@ -838,6 +838,29 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
+### 380. A client that never reads its scans' answers holds their draws on the scan budget
+
+`shoal-core/src/server/shard/scan.rs`, `handle_scan_frame`, `SCAN_PAGES_A_CONNECTION`; `shoal-core/src/server/shard.rs`, `client_rx_relay`, `write_replies`
+
+**Medium**, availability of scans, never of the foreground. A page's answer holds its draw from the scan budget until
+its last frame is written ([F144](../features/scan-pages-on-the-wire.md)), which is what keeps a slow client from
+growing a node's memory. So a client that asks pages and reads none holds up to eight pages' draws a connection, each of
+at most 4 MiB of answer, 32 MiB, for as long as its connection lives; a few such connections hold a node's whole scan
+budget, about 64 MiB at the defaults, and every other scan's page is shed `Shedding` until they go. Nothing bounds how
+long an answer may wait unwritten. A connection whose write relay has ended, told a frame of its could not be right,
+is the same for a while: its read relay ends only when the client sends another frame or its keepalive finds it gone,
+and an answer queued to it meanwhile keeps its draw. No get and no write is delayed: the scan budget is the scans' own.
+
+**Established by reading the source and by a test** written for F144 (2026-11-10): `scan_frames.rs`'s
+`a_scan_frame_that_cannot_be_right_ends_its_connection` first failed at *a page whose connection ended kept its draw*,
+with the client's socket left open after its node had ended the connection, and passes once the client lets go.
+`a_pages_answer_holds_its_draw_until_written` shows the held draw itself.
+
+**Fix direction:** a count of scans a principal ([W7](../future-work/scans/isolation.md), after M24), so one tenant's
+connections cannot take every page; a bound on how long a scan's answer may wait unwritten, after which its connection
+is ended as a stalled lane is ([item 238](resolved-issues.md)); and the read relay ended with the write relay, so a
+connection its node ended holds nothing.
+
 ### 379. A bench's kill or stop event times its node's catch-up on a member that stayed up
 
 `shoaladm/src/bench/events.rs`, `catch_up` and `down_and_back`; `shoaladm/src/cluster/model.rs`, `ClusterModel::lag_max`

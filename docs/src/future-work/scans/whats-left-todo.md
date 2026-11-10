@@ -348,6 +348,14 @@ page's rows held to the scan's filter and built as its projection on the shard, 
 answer, and `MovieScan` generated beside each get. A page's bytes are then its rows' and its work what
 it read, so a filter that keeps little ends its page at its work.
 
+**The page on the wire is built** ([F144](../../features/scan-pages-on-the-wire.md)), its box green: a
+standalone node grants scans beside streams and cancels, judges a page and refuses by name what it will
+not serve, streams its answer from the buffers the page was read into with the page's draw held until
+its last frame is written, and stops a cancelled page at its next step.
+[Item 380](../../appendix/known-issues.md), found building it, is drawn under *Found on the way, any
+time*: an answer queued to a client that never reads holds its draw until that client's connection ends.
+It blocks no gate; a count of scans a principal, after M24, is the larger half of its cure.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -355,7 +363,7 @@ flowchart LR
     S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
     S2b["✅ F142 A sorted partition<br>split across pages"]:::done
     S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
-    S4["F144 The page on the wire:<br>refusals, cancel, the draw"]
+    S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
     S5["F145 The client's driver:<br>streams, tokens, split"]
     S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
     Run24["The workspace run, the counts,<br>a security review"]
@@ -480,6 +488,7 @@ flowchart LR
         I377["Item 377: a resident row past half<br>the scan budget refused"]
         I378["Item 378: a row past its node's<br>body bound refusable"]
         I379["Item 379: a bench's restart<br>timed on a survivor"]
+        I380["Item 380: a client that never reads<br>holds its scans' draws"]
     end
 ```
 
@@ -874,7 +883,7 @@ flowchart TB
         S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
     S2b["✅ F142 A sorted partition<br>split across pages"]:::done
         S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
-        S4["F144 The page on the wire:<br>refusals, cancel, the draw"]
+        S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
         S5["F145 The client's driver:<br>streams, tokens, split"]
         S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
         Run24["The workspace run, the counts,<br>a security review"]
@@ -949,6 +958,7 @@ flowchart TB
         I377["Item 377: a resident row past half<br>the scan budget refused"]
         I378["Item 378: a row past its node's<br>body bound refusable"]
         I379["Item 379: a bench's restart<br>timed on a survivor"]
+        I380["Item 380: a client that never reads<br>holds its scans' draws"]
     end
     subgraph anytime["Optional, any time"]
         direction LR

@@ -40,10 +40,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kanal::AsyncSender;
-use tracing::instrument;
+use rkyv::util::AlignedVec;
+use shoal_channel::KeptReceiver;
+use tracing::{instrument, Span};
+use uuid::Uuid;
 
 use super::walk::{WalkAsk, WalkCall, WalkPage, WalkRefusal};
-use super::{Shard, ShardContact};
+use super::{objects, Shard, ShardContact};
+use crate::server::messages::{Reply, ReplyKind};
+use crate::shared::grants::Privileges;
+use crate::shared::placement::TABLET_BITS;
+use crate::shared::protocol::scan::ScanTarget;
+use crate::shared::traits::{QuerySupport, TableNameSupport};
+use crate::server::stage_profile::{StageStamps, Stamp};
 use crate::server::budget::{Budget, Permit, DRAW_WAIT};
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
@@ -898,5 +907,349 @@ where
             self.walks.count_refusal(WalkClass::Scan, refusal);
         }
         let _ = scanned.reply.try_send(scanned.outcome);
+    }
+}
+
+/// How many pages one connection may have in flight on the shard coordinating it
+///
+/// A driver runs a stream or two an executor; past this a page is shed by name, so one
+/// connection cannot queue pages without bound ahead of the scan class's own count.
+pub const SCAN_PAGES_A_CONNECTION: usize = 8;
+
+/// A page of a scan a shard coordinated, answered or given up, as its task tells the shard
+#[derive(Debug)]
+pub struct Served {
+    /// The connection
+    pub client: Uuid,
+    /// The page's id
+    pub page: Uuid,
+    /// Why it ended, if it was read
+    pub ended: Option<ScanEnded>,
+    /// Whether it was answered in rows
+    pub in_rows: bool,
+    /// The rows it handed out
+    pub rows: u64,
+    /// The bytes of its body
+    pub bytes: u64,
+    /// The tablets it refused
+    pub tablets_refused: u64,
+    /// The code it was refused with, if it was
+    pub refused: Option<ErrorCode>,
+}
+
+/// The reply a page that was read is answered with: its head and sections, and its body as the
+/// parts its connection's writer streams, holding the page's draw until the last is written
+///
+/// # Arguments
+///
+/// * `asked` - The frame the page was asked by
+/// * `read` - What the node read
+/// * `attempt` - The shard's attempt at the page, which a cancel of it is bounded by
+/// * `span` - The page's span
+fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span) -> Reply {
+    // the body first, since the answer's head says what it holds
+    let (answer, range) = match read.rows_body.take() {
+        Some(rows) => {
+            read.rows_body = Some(rows);
+            let (chunks, len) = read
+                .rows_body
+                .as_ref()
+                .map_or((0, 0), |rows| (rows.chunks(), rows.len()));
+            let answer = read.answer(asked, chunks, len);
+            (answer, read.rows_body.take().map(RowsBody::into_range).unwrap_or_default())
+        }
+        None => {
+            // the partitions handed out, counted before the body takes them
+            let out = u32::try_from(read.partitions.len()).unwrap_or(u32::MAX);
+            let body = match read.partition_body() {
+                Ok(body) => body,
+                Err(error) => {
+                    let why = format!("the page's partitions could not be written: {error:?}");
+                    return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+                }
+            };
+            let mut answer = read.answer(asked, body.chunks(), body.len());
+            answer.partitions_out = out;
+            answer.partitions_read = out;
+            (answer, body.into_range())
+        }
+    };
+    let body = match answer.encode_body() {
+        Ok(body) => body,
+        Err(error) => {
+            let why = format!("the page's answer did not encode: {error}");
+            return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+        }
+    };
+    let mut archived = AlignedVec::with_capacity(body.len());
+    archived.extend_from_slice(&body);
+    Reply {
+        id: asked.page,
+        index: 0,
+        end: true,
+        kind: ReplyKind::Scan,
+        span: span.clone(),
+        stamps: StageStamps::new(Stamp::now()),
+        archived,
+        range,
+        attempt,
+        slot: 0,
+        token: None,
+        leader: None,
+        op: None,
+    }
+}
+
+impl<D: ShoalDatabase> Shard<D>
+where
+    [<<<D as ShoalDatabase>::ClientType as crate::shared::traits::QuerySupport>::QueryKinds as rkyv::Archive>::Archived]:
+        rkyv::DeserializeUnsized<
+            [<<D as ShoalDatabase>::ClientType as crate::shared::traits::QuerySupport>::QueryKinds],
+            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
+        >,
+{
+    /// Whether this node answers a page a connection sent, and by what name if not
+    ///
+    /// In the order a page is refused in: a listing and tablets cut otherwise, which name no
+    /// table; a table this schema does not have; a bucket's generated table, before anything says
+    /// who asks; a table not committed; a principal without `scan` on it; a fingerprint that is
+    /// not the table's; and then what the page asks of any node.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `page` - The page
+    fn judge_scan(&self, client: Uuid, page: &ScanPage) -> Result<(), (ErrorCode, String)> {
+        // a cluster answers no scan before its scans' wire version, and grants no connection one
+        if self.local.is_some() {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "this node is a cluster's, which answers no scan yet".to_owned(),
+            ));
+        }
+        // what names no table of this node's is refused as the page says it
+        if page.kind != ScanTarget::Table || u32::from(page.tablet_bits) != TABLET_BITS {
+            if let Some((code, why)) = page.refusal() {
+                return Err((code, why.to_owned()));
+            }
+        }
+        let table_id = TableId(page.target);
+        let Some(table) = D::table_of_id(table_id) else {
+            return Err((
+                ErrorCode::UnknownOperation,
+                format!("this schema has no table with the identity {table_id}"),
+            ));
+        };
+        let position = table.position();
+        let name = <D::ClientType as QuerySupport>::table_names()
+            .get(position)
+            .copied()
+            .unwrap_or("?");
+        // a bucket's generated table is reached only through its listing, whoever asks (F79)
+        if let Some(bucket) = table.bucket() {
+            return Err((
+                ErrorCode::GeneratedTable,
+                format!("{name} is generated for bucket {bucket}, and no client scans it"),
+            ));
+        }
+        if self.uncommitted.get(position).copied().unwrap_or(false) {
+            return Err((
+                ErrorCode::UncommittedTable,
+                format!("{name} is not in the cluster's committed schema yet"),
+            ));
+        }
+        // a scan reads a table whole, which reading its rows by key never grants
+        if let Some(access) = self.restricted_access(client) {
+            let held = access.on(position);
+            if !held.contains(Privileges::SCAN) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                return Err((
+                    ErrorCode::Unauthorized,
+                    format!("{principal} may not scan {name}: it holds {held} on it"),
+                ));
+            }
+        }
+        // the client's build of the table is the node's
+        if <D::ClientType as QuerySupport>::table_fingerprint_of(table_id) != Some(page.fingerprint) {
+            return Err((
+                ErrorCode::WrongFingerprint,
+                format!("the scan's fingerprint of {name} is not this node's"),
+            ));
+        }
+        match page.refusal() {
+            Some((code, why)) => Err((code, why.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    /// Answer a page of a scan a connection sent: judge it, draw for it in its turn, have the
+    /// executor hosting its lowest tablet read it, and hand its answer to the connection's writer
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `span` - The page's span
+    /// * `page` - The page
+    #[instrument(name = "Shard::handle_scan_frame", skip_all, fields(%client, page = %page.page))]
+    pub(super) async fn handle_scan_frame(&mut self, client: Uuid, span: Span, page: ScanPage) {
+        // a connection that has gone has nobody to answer
+        let Some(reply_tx) = self.client_map.get(&client).cloned() else {
+            return;
+        };
+        // this attempt at the page, which a cancel of it is bounded by (F75)
+        let attempt = self.next_attempt;
+        self.next_attempt += 1;
+        let id = page.page;
+        // what is refused here is answered here, once, by name
+        if let Err((code, why)) = self.judge_scan(client, &page) {
+            self.walks.client.refused += 1;
+            if code == ErrorCode::Unauthorized {
+                self.walks.client.unauthorized += 1;
+            }
+            let _ = reply_tx.send(objects::failure_reply(id, code, &why, attempt, &span)).await;
+            return;
+        }
+        // where the page is told its client cancelled it or left, and where its waiter watches it
+        let watch = Arc::new(PageWatch::default());
+        match self.walks.serve(client, id, watch.clone()) {
+            // a page under an id its connection has in flight is a frame that cannot be right
+            None => {
+                let mut archived = AlignedVec::new();
+                archived.extend_from_slice(b"a scan's page was sent under an id already in flight");
+                let reply = Reply {
+                    id: Uuid::nil(),
+                    index: 0,
+                    end: true,
+                    kind: ReplyKind::Fail {
+                        code: ErrorCode::InvalidRequest,
+                    },
+                    span: span.clone(),
+                    stamps: StageStamps::new(Stamp::now()),
+                    archived,
+                    range: crate::server::objects::RangeParts::default(),
+                    attempt,
+                    slot: 0,
+                    token: None,
+                    leader: None,
+                    op: None,
+                };
+                let _ = reply_tx.send(reply).await;
+                return;
+            }
+            // one connection's pages are bounded, and the next is shed
+            Some(serving) if serving > SCAN_PAGES_A_CONNECTION => {
+                self.walks.unserve(client, id);
+                self.walks.client.refused += 1;
+                self.walks.client.shed += 1;
+                let why = format!("this connection has {SCAN_PAGES_A_CONNECTION} pages of scans in flight already");
+                let _ = reply_tx
+                    .send(objects::failure_reply(id, ErrorCode::Shedding, &why, attempt, &span))
+                    .await;
+                return;
+            }
+            Some(_) => {}
+        }
+        let ask = ScanAsk::of_page(&page);
+        let in_rows = ask.body == ScanBody::Rows;
+        let budget = self.scans.budget.clone();
+        let loop_tx = self.shard_local_tx.clone();
+        // a page that makes no progress for a whole query deadline is given up
+        let patience = self.conf.networking.query_deadline.duration();
+        glommio::spawn_local(async move {
+            // its first tablet's draw, in its turn, before it takes a place in the scan class (F118)
+            let first = ask.answer_bytes.min(ask.work).clamp(1, SCAN_MAX_BYTES);
+            let drawn = {
+                let watch = watch.clone();
+                budget.draw_until(first, DRAW_WAIT, move || watch.is_abandoned()).await
+            };
+            // none: its client cancelled it or left, and nobody is answered
+            let outcome = match drawn {
+                Err(shed) => Some(Err(super::walk::scan_refusal(shed, None))),
+                Ok(permit) => {
+                    let (reply, answer) = kanal::bounded(1);
+                    let call = ScanCall {
+                        ask,
+                        routed: false,
+                        reply,
+                        permit: Some(permit),
+                        progress: Some(watch.clone()),
+                    };
+                    if loop_tx.send(ServerMsg::Scan(Box::new(call))).await.is_err() {
+                        Some(Err(WalkRefusal::new(ErrorCode::Unavailable, "the shard's loop is gone")))
+                    } else {
+                        // the receive is kept, never raced bare (Resolved #152)
+                        let mut answer = KeptReceiver::new(answer.to_async());
+                        match super::walk::answered_while_moving(&mut answer, &watch, patience).await {
+                            Some(Ok(outcome)) => Some(outcome),
+                            // dropped unanswered: the page was given up
+                            Some(Err(_)) => None,
+                            None => Some(Err(WalkRefusal::new(
+                                ErrorCode::Timeout,
+                                "the page made no progress within the deadline",
+                            ))),
+                        }
+                    }
+                }
+            };
+            let mut served = Served {
+                client,
+                page: id,
+                ended: None,
+                in_rows,
+                rows: 0,
+                bytes: 0,
+                tablets_refused: 0,
+                refused: None,
+            };
+            let reply = match outcome {
+                Some(Ok(read)) => {
+                    served.ended = Some(read.ended);
+                    served.rows = read.rows;
+                    served.bytes = read.bytes;
+                    served.tablets_refused = read.refusals.len() as u64;
+                    Some(scan_reply(&page, read, attempt, &span))
+                }
+                Some(Err(refusal)) => {
+                    served.refused = Some(refusal.code);
+                    Some(objects::failure_reply(id, refusal.code, &refusal.msg, attempt, &span))
+                }
+                None => None,
+            };
+            // a page its client cancelled is answered by the cancel alone; its answer, and the
+            // draw it holds, are dropped here
+            if let Some(reply) = reply.filter(|_| !watch.is_abandoned()) {
+                let _ = reply_tx.send(reply).await;
+            }
+            let _ = loop_tx.send(ServerMsg::ScanServed(Box::new(served))).await;
+        })
+        .detach();
+    }
+
+    /// Forget a page this shard coordinated, and count what it came to
+    ///
+    /// # Arguments
+    ///
+    /// * `served` - The page, as its task left it
+    pub(super) fn handle_scan_served(&mut self, served: &Served) {
+        self.walks.unserve(served.client, served.page);
+        let figures = &mut self.walks.client;
+        if let Some(ended) = served.ended {
+            figures.answered += 1;
+            figures.ended[ended as usize - 1] += 1;
+            if served.in_rows {
+                figures.in_rows += 1;
+            } else {
+                figures.in_partitions += 1;
+            }
+            figures.rows += served.rows;
+            figures.bytes += served.bytes;
+            figures.tablets_refused += served.tablets_refused;
+        }
+        if let Some(code) = served.refused {
+            figures.refused += 1;
+            if code == ErrorCode::Shedding {
+                figures.shed += 1;
+            }
+        }
     }
 }

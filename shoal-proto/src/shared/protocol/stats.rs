@@ -1797,6 +1797,9 @@ pub struct ScanFigures {
     pub budget_peak: u64,
     /// The draws on it that were shed
     pub budget_shed: u64,
+    /// The bytes drawn from it now, pages being read and answers not yet written among them
+    /// ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
+    pub budget_used: u64,
     /// The bytes scans read in their devices' idle time, every device of the node's
     /// ([F119](../../../../docs/src/features/scan-pacing.md))
     pub idle_bytes: u64,
@@ -1817,6 +1820,62 @@ pub struct ScanFigures {
     pub take_waits: u64,
     /// How long they waited, in microseconds, every device's summed
     pub take_wait_us: u64,
+    /// What clients' scan pages came to
+    /// ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
+    pub client: ScanPageFigures,
+}
+
+/// The pages of clients' scans a node answered, which its figures carry beside its walk classes
+/// ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanPageFigures {
+    /// The pages answered
+    pub answered: u64,
+    /// Of them, how many ended at their rows, their answer bytes, their work, the end of their
+    /// tablets, their deadline and the scan budget, in that order
+    pub ended: [u64; 6],
+    /// The pages answered in rows
+    pub in_rows: u64,
+    /// The pages answered in partitions
+    pub in_partitions: u64,
+    /// The rows they handed out
+    pub rows: u64,
+    /// The bytes of their bodies
+    pub bytes: u64,
+    /// The tablets they refused, another executor's among them
+    pub tablets_refused: u64,
+    /// The pages refused by name, for any reason
+    pub refused: u64,
+    /// Of them, the pages refused for want of the `scan` privilege
+    pub unauthorized: u64,
+    /// Of them, the pages shed: the scan class full, or no room in the scan budget
+    pub shed: u64,
+    /// The pages their clients cancelled while they were in flight
+    pub cancelled: u64,
+}
+
+impl ScanPageFigures {
+    /// Add another shard's pages to these
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other shard's figures
+    pub fn absorb(&mut self, other: &ScanPageFigures) {
+        self.answered += other.answered;
+        for (ended, more) in self.ended.iter_mut().zip(other.ended) {
+            *ended += more;
+        }
+        self.in_rows += other.in_rows;
+        self.in_partitions += other.in_partitions;
+        self.rows += other.rows;
+        self.bytes += other.bytes;
+        self.tablets_refused += other.tablets_refused;
+        self.refused += other.refused;
+        self.unauthorized += other.unauthorized;
+        self.shed += other.shed;
+        self.cancelled += other.cancelled;
+    }
 }
 
 impl ScanFigures {
@@ -1833,6 +1892,7 @@ impl ScanFigures {
         // the node's own figures only ever grow, so the later read is the larger
         self.budget_peak = self.budget_peak.max(other.budget_peak);
         self.budget_shed = self.budget_shed.max(other.budget_shed);
+        self.budget_used = self.budget_used.max(other.budget_used);
         self.idle_bytes = self.idle_bytes.max(other.idle_bytes);
         self.trickled_bytes = self.trickled_bytes.max(other.trickled_bytes);
         self.busy_us = self.busy_us.max(other.busy_us);
@@ -1842,6 +1902,8 @@ impl ScanFigures {
         self.read_wait_us = self.read_wait_us.max(other.read_wait_us);
         self.take_waits = self.take_waits.max(other.take_waits);
         self.take_wait_us = self.take_wait_us.max(other.take_wait_us);
+        // and what each shard's connections' pages came to
+        self.client.absorb(&other.client);
     }
 
     /// Whether the node walked nothing and its scans read nothing

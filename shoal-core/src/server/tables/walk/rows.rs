@@ -125,6 +125,14 @@ impl RowsBody {
         })
     }
 
+    /// The body as the range a connection's writer streams, holding what its chunks drew until
+    /// its last frame is written or it is dropped
+    /// ([F144](../../../../../docs/src/features/scan-pages-on-the-wire.md))
+    #[must_use]
+    pub fn into_range(self) -> crate::server::objects::RangeParts {
+        super::body::range_of(self.heads.into_iter().zip(self.roots), self.drawn)
+    }
+
     /// The body copied into one buffer aligned as a client's is, for a reader in this process
     #[must_use]
     pub fn to_aligned(&self) -> AlignedVec {

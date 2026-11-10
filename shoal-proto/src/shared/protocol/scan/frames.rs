@@ -1117,26 +1117,43 @@ impl ScanAnswer {
     /// An answer that cannot be right, which no server of this build may send, or a frame longer
     /// than the client accepts.
     pub fn encode(&self, max_frame_bytes: u32) -> Result<Vec<u8>, ProtocolError> {
-        self.judge()?;
-        // the map is padded to eight bytes
-        let map_len = self.map.as_ref().map_or(0, Vec::len);
-        let body_len = QUERY_ID_LEN
-            + SCAN_ANSWER_HEAD_LEN
-            + self.groups.len() * SCAN_FLOOR_BYTES
-            + self.refusals.len() * SCAN_REFUSAL_BYTES
-            + map_len
-            + pad8(map_len)
-            + self.position.len();
+        let rest = self.encode_body()?;
         // an answer with a body opens its stream
         let flags = if self.streams() {
             Flags::STREAMED
         } else {
             Flags::NONE
         };
-        let header = Header::new(MessageType::ScanAnswer, flags, body_len, max_frame_bytes)?;
-        let mut bytes = Vec::with_capacity(HEADER_LEN + body_len);
+        let header = Header::new(
+            MessageType::ScanAnswer,
+            flags,
+            QUERY_ID_LEN + rest.len(),
+            max_frame_bytes,
+        )?;
+        let mut bytes = Vec::with_capacity(HEADER_LEN + QUERY_ID_LEN + rest.len());
         bytes.extend_from_slice(&header.encode());
         bytes.extend_from_slice(self.page.as_bytes());
+        bytes.extend_from_slice(&rest);
+        Ok(bytes)
+    }
+
+    /// The bytes of this answer after the page's id: its head and its sections, which a
+    /// connection's writer puts behind the frame's header and the id
+    ///
+    /// # Errors
+    ///
+    /// An answer that cannot be right, which no server of this build may send.
+    pub fn encode_body(&self) -> Result<Vec<u8>, ProtocolError> {
+        self.judge()?;
+        // the map is padded to eight bytes
+        let map_len = self.map.as_ref().map_or(0, Vec::len);
+        let body_len = SCAN_ANSWER_HEAD_LEN
+            + self.groups.len() * SCAN_FLOOR_BYTES
+            + self.refusals.len() * SCAN_REFUSAL_BYTES
+            + map_len
+            + pad8(map_len)
+            + self.position.len();
+        let mut bytes = Vec::with_capacity(body_len);
         // the fixed head
         bytes.push(self.ended as u8);
         bytes.push(self.body as u8);

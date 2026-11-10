@@ -706,6 +706,12 @@ pub(super) struct Walks {
     /// of its class however many of its tablets' pages it is reading
     /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md))
     pub(super) pages: usize,
+    /// The pages of a scan this shard is answering for its connections, by connection and page,
+    /// each with where its client's cancel or its leaving is said
+    /// ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
+    served: HashMap<(Uuid, Uuid), Arc<PageWatch>>,
+    /// What this shard's connections' pages came to, which its report carries beside its classes
+    pub(super) client: crate::shared::protocol::stats::ScanPageFigures,
     /// What this shard's pages did since it started, a class each, which its report carries to
     /// the node's figures ([M23](../../../../docs/src/future-work/scans/milestones.md#m23-the-walk-rebuilt-for-load))
     figures: ScanFigures,
@@ -734,6 +740,8 @@ impl Walks {
             scans: scans.clone(),
             queued: 0,
             pages: 0,
+            served: HashMap::new(),
+            client: crate::shared::protocol::stats::ScanPageFigures::default(),
             figures: ScanFigures::default(),
             encodes: EncodeCosts::default(),
             shard,
@@ -875,8 +883,10 @@ impl Walks {
     pub(super) fn figures(&self, resources: &crate::server::scans::ScanResources) -> ScanFigures {
         // the shard's own counts, and the node's budget and paces, every device's summed
         let mut figures = self.figures;
+        figures.client = self.client;
         figures.budget_peak = resources.budget.peak();
         figures.budget_shed = resources.budget.shed();
+        figures.budget_used = resources.budget.used();
         if let Some(paces) = resources.paces.as_ref() {
             for pace in paces.all() {
                 figures.idle_bytes += pace.idle_bytes();
@@ -925,6 +935,73 @@ impl Walks {
                 .values()
                 .filter(|flight| flight.ask.class == class && !flight.paged)
                 .count()
+    }
+
+    /// Begin answering a page for a connection, unless the connection has one of its id in
+    /// flight already; returns how many it then has in flight
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `page` - The page's id
+    /// * `watch` - Where the page is told it was given up
+    pub(super) fn serve(&mut self, client: Uuid, page: Uuid, watch: Arc<PageWatch>) -> Option<usize> {
+        if self.served.contains_key(&(client, page)) {
+            return None;
+        }
+        self.served.insert((client, page), watch);
+        Some(self.serving(client))
+    }
+
+    /// How many pages a connection has in flight on this shard
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    pub(super) fn serving(&self, client: Uuid) -> usize {
+        // a connection has a handful at most
+        self.served.keys().filter(|(owner, _)| *owner == client).count()
+    }
+
+    /// Forget a page that was answered or given up
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `page` - The page's id
+    pub(super) fn unserve(&mut self, client: Uuid, page: Uuid) {
+        self.served.remove(&(client, page));
+    }
+
+    /// Give up a page its client cancelled, so it stops at its next step; whether it was in flight
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `page` - The id the cancel named
+    pub(super) fn cancel_served(&mut self, client: Uuid, page: Uuid) -> bool {
+        match self.served.get(&(client, page)) {
+            Some(watch) => {
+                watch.abandon();
+                self.client.cancelled += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Give up every page of a connection that has gone
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    pub(super) fn forget_served(&mut self, client: Uuid) {
+        self.served.retain(|(owner, _), watch| {
+            if *owner == client {
+                watch.abandon();
+            }
+            *owner != client
+        });
     }
 
     /// Whether this node answers a scan's pages at all (F116)
@@ -2227,7 +2304,7 @@ where
 /// * `answer` - Where the page's answer comes
 /// * `watch` - What the page has done so far, and where it is told it was given up
 /// * `deadline` - How long a page may go without progress
-async fn answered_while_moving<T: Send + 'static>(
+pub(super) async fn answered_while_moving<T: Send + 'static>(
     answer: &mut KeptReceiver<T>,
     watch: &PageWatch,
     deadline: Duration,

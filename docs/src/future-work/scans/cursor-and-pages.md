@@ -224,6 +224,13 @@ to another stream's frame between a page's ([W7](isolation.md#network)).
 
 #### Refusals and malformed frames
 
+As built ([F144](../../features/scan-pages-on-the-wire.md)), in this order: a listing or other tablet
+bits (`InvalidRequest`), a table the schema does not have (`UnknownOperation`), a bucket's generated
+table (`GeneratedTable`), then those below, a spec that is not its table's (`InvalidRequest`, by name
+and not by ending the connection), and one more page than a connection may have in flight, eight
+(`Shedding`). A page under an id its connection has in flight is told `InvalidRequest` and its
+connection ended.
+
 A request the shard refuses whole is answered by one `Error` frame under the page id, as an object
 operation is, its code by name: a scan not granted (`Unauthorized`), a table not committed
 (`UncommittedTable`), a fingerprint that is not the table's (`WrongFingerprint`, 59), a layout the node

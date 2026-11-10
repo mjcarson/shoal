@@ -1615,7 +1615,8 @@ pub const fn decode_client_request(
             | MessageType::Admin
             | MessageType::Data
             | MessageType::Cancel
-            | MessageType::ObjectOp => Ok(header),
+            | MessageType::ObjectOp
+            | MessageType::ScanPage => Ok(header),
             _ => header.expect(MessageType::Queries),
         },
         Err(error) => Err(error),
