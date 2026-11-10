@@ -586,7 +586,9 @@ tablet's resident keys looked at and its own planned, or an *encode step*, one p
 looked up again and a piece of it taken. W7 fails a scan with a step past 100 µs. Since
 [F130](../features/loop-steps-by-kind.md) a node counts each kind apart, with the thread's *own cpu*
 beside the wall: a step past 100 µs *by the wall alone* had its thread off its cpu for part of it,
-preempted ([O147](optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)).
+preempted ([O147](optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)), most often by
+its shard's io_uring workers, which `resources.io_worker_cpus` can move off its cpu
+([F139](../features/io-workers-off-the-shards.md)).
 Not the scan queue's steps of 64 KiB, which yield between them (see **Scan class**).
 
 **Service time** (`per_query`) — A benchmark sample covering one query and nothing else, taken by

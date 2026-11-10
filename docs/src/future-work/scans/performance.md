@@ -120,7 +120,8 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   ([item 353](../../appendix/resolved/capture-allocations.md)). The rounds again ran on 2026-11-03
   ([their record](m23-exit.md#the-rounds-again)). The step clause missed on the remainders already
   placed after M23: europa's `Keyword` encode steps, `Big`'s long captures (O154) and steps past
-  100 µs by the wall alone (O147). The read clause beside `Big` missed at 1.14 times
+  100 µs by the wall alone (O147, measured since 2026-11-10: moving the workers took those steps off and
+  cost the cell a quarter of its inserts, so `own` was kept). The read clause beside `Big` missed at 1.14 times
   ([item 359](../../appendix/resolved/the-cells-own-climb.md)). ~~Both are the user's to decide.~~ The user decided on 2026-11-04
   ([the decisions](m23-exit.md#decided-with-the-user-2026-11-04)): the step clause met, its remainders apart, each after M23, and the read clause
   held against a twin of its arm, whose scan read almost nothing and whose cell rose as far. M23 closed.

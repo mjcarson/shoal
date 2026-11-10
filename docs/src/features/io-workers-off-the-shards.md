@@ -7,7 +7,10 @@ cpu, as before), `control` (the control core's cpus), `spare` (the cpus no execu
 takes), or a list of cpus. Each shard's glommio blocking thread goes with them
 ([O170](../appendix/optimizations.md#o170-every-shards-blocking-thread-runs-on-the-first-shards-cpu)).
 The glommio fork registers the set with each shard's rings (`IORING_REGISTER_IOWQ_AFF`) as the
-shard's executor is made.
+shard's executor is made. **`own` stays the default, by the user's rule**: measured on the lab
+(2026-11-10), the move took each shard's preemptions down tenfold, and cost the cell a quarter of its
+inserts. Five shards' syncs sent from two cpus went through two of the 970 EVO's per-cpu queues where
+they had five ([O171](../appendix/optimizations.md#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues)).
 
 ## Context
 
@@ -32,8 +35,8 @@ shard's, by glommio's default placement for a pool.
 ## What it does
 
 - **The setting**, `resources.io_worker_cpus`, in one of four forms:
-  - **`own`**, each shard's workers on its own cpu: today's behaviour, and the default until the lab
-    decides.
+  - **`own`**, each shard's workers on its own cpu: today's behaviour, and the default, which the
+    lab's A/B kept (below).
   - **`control`**, the cpus the node keeps from its shards. On a cluster node that is the control cpu
     and its siblings, or the control cpu alone under `control_core_shared`. On a standalone node it
     is cpu 0 and any sibling of it no shard took.
@@ -99,10 +102,17 @@ shard's, by glommio's default placement for a pool.
 - **Placing each shard's blocking thread on its own cpu.** That would take O170's cost off the first
   shard without moving it off the shards. It needs the fork to place a pool's blocking threads by
   executor.
+- **`control` or `spare` as the default.** Each passed the rule's first half and lost its second: the
+  cell's inserts, insert tail and, beside a scan, read tail were disjointly worse (Performance).
 
 ## Limitations
 
-- **The default is `own`** until the lab's A/B says otherwise (below).
+- **The default is `own`**, as the lab's A/B decided (below). A node that names another set takes the
+  cost measured there, where its drive keeps a queue a cpu and a cache to flush.
+- **A sync goes through the queue of the cpu that sends it.** Every shard's workers on a few cpus send
+  every shard's syncs through those cpus' queues, and on the lab's 970 EVOs a sync then took 4.5 ms
+  longer ([O171](../appendix/optimizations.md#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues)).
+  A drive that writes through, as europa's Optane does, loses nothing.
 - **The object executors' workers stay on their own cpus** (todos.md).
 - **`spare` sees only its own node.** On a machine of several nodes it would take the other nodes'
   cpus; shoaladm refuses it there, but a node started by hand is not judged.
@@ -125,19 +135,36 @@ shard's, by glommio's default placement for a pool.
 - **A set the kernel refuses refuses the start, by name and before any shard starts**, never as a
   shard that dies before it reports ready.
 - **Nothing on a shared machine takes another node's cpus**: shoaladm's machine check.
+- **Never default it off `own` without a node's syncs measured where they are sent from.** A sync goes
+  through the hardware queue of the cpu that sends it, and five shards' syncs from two cpus lost the
+  cell a quarter of its inserts on the lab's 970 EVOs (O171).
 
 ## Performance
 
 No query path changes: one registration a shard at its start, and a probe of a few milliseconds.
 
-**To be measured on the lab** (decided with the user on 2026-11-09). Three sides on one build,
-`own` (A), `control` (B) and `spare` (C), four side-rounds a side in the order A B C C B A A B C C B A.
-The legs are the cell alone, the cell beside a scan of `Big`, and the mixed TMDB bench. A side becomes
-the default **only if it helps**:
+**Measured on the lab** (2026-11-09 and 10, decided with the user on 2026-11-09;
+[the record](../appendix/optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)).
+Three sides ran on one build, `own` (A), `control` (B) and `spare` (C), four side-rounds a side in the
+order A B C C B A A B C C B A. The legs were the cell alone, the cell beside a scan of `Big`, and the
+mixed TMDB bench. A side would become the default **only if it helps**: O147's figure disjointly lower
+and no foreground figure disjointly worse. Medians, a Zen1 host's or the cell's:
 
-- O147's figure is disjointly lower: each shard's time runnable off its cpu, or its scan steps past
-  100 µs by the wall alone;
-- no foreground figure is disjointly worse.
+| Figure | A, `own` | B, `control` | C, `spare` |
+| --- | --- | --- | --- |
+| a shard's run-queue wait under the cell, ms a second (titan) | 11.5 | 1.36 | 1.37 |
+| a shard's involuntary switches under the cell, a second (titan) | 266 | 28 | 22 |
+| scan steps past 100 µs by the wall alone beside the cell, a 10,000 | 3.51 | 0.88 | 0.48 |
+| the cell's inserts a second, alone | 1,794 | 1,345 | 1,325 |
+| the cell's insert p99, alone | 31.6 ms | 47.2 | 48.0 |
+| the cell's read p99 beside a scan of `Big` | 3.25 ms | 6.26 | 6.09 |
+| a WAL batch written and synced (titan) | 11.9 ms | 16.5 | 16.6 |
+| the mixed bench's operations a second | 92,947 | 93,825 | 101,538 |
+
+Every figure but the last is disjoint from A's on both sides; the mixed bench moved nothing disjointly.
+So **neither side is the default**. The preemptions went as far as they could, and the cell paid for it
+in its syncs. O147's probe reproduced that on titan's drive alone: five writers' syncs from five cpus
+committed 399 a second, and from two, 282.
 
 ## Tests
 
@@ -166,3 +193,5 @@ the default **only if it helps**:
   [item 353](../appendix/resolved/capture-allocations.md), which counted its switches.
 - [F85](devices-and-pools.md), the object cpus, whose resolution this follows.
 - [F138](wal-segments-written-ahead.md), the WAL's syncs these workers run.
+- [O171](../appendix/optimizations.md#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues),
+  what moving them costs a drive with a queue a cpu.

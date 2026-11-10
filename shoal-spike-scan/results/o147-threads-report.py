@@ -11,7 +11,8 @@ workers (`iou-wrk-<tid>`); a shard's blocking thread shares its name and starts 
 
 - each shard's run-queue wait and its involuntary switches a second, the median of the host's shards and its
   worst: a shard runnable but off its cpu, O147's figure;
-- the cpu its shards' io-wq workers ran, a second, summed;
+- the cpu its shards' io-wq workers ran, a second, summed: only the workers alive at both ends, so a floor,
+  since io-wq ends a worker idle 5 s and starts another as it is needed;
 - the cpus every shard's workers and blocking thread may run on, which is where a side put them.
 
 Then the placements by side and host, every capture's figures, and each pair of sides as a median and range a

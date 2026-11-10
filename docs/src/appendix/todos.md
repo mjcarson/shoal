@@ -3319,6 +3319,10 @@ threads where `resources.io_worker_cpus` says. Two pieces were left out on purpo
   ([O170](optimizations.md#o170-every-shards-blocking-thread-runs-on-the-first-shards-cpu)), since
   the glommio fork's pool builder places every executor's blocking threads alike. Placing each by its
   executor would need the fork to take a placement for each.
+- **A remedy for O171**, the user's to choose: off the shards' cpus every shard's syncs went through
+  fewer of the drive's queues, which lost the cell a quarter of its inserts, so `own` is the default
+  ([O171](optimizations.md#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues)
+  lists the candidates).
 
 ### Overriding a nested configuration key from the environment
 

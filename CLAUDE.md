@@ -2262,6 +2262,9 @@ go through `shoal`.**
   never holds a shard's cpu**, since Linux 7.0 leaves a worker on its executor's cpu when the set holds it; **the registration
   comes before an executor's first request**, since a worker started before it keeps its cpu; and **every cpu is judged online
   here**, since the kernel takes an offline one without a word
+  **`own` is the default, and is never moved off without a node's syncs measured where they are sent from**: a sync
+  goes through the hardware queue of the cpu that sends it, and on the lab (O147's A/B, 2026-11-10) five shards' syncs
+  sent from two cpus went through two of a 970 EVO's per-cpu queues, and the cell lost a quarter of its inserts (O171)
 - Since [F47](docs/src/features/local-rehome.md) a shard is two things: an *executor*, one per
   core, that owns the `Shard-N` files, and a *slot*, the shard a peer names. A cluster node's
   slots (`cluster.slots`, one per core by default) are claimed once into the marker's `shards`

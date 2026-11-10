@@ -5104,13 +5104,93 @@ deeply. At sixteen a scan's busy time a MiB is more than twice that, so at 75 ms
 
 | | |
 | --- | --- |
-| **Rank** | **to measure after M23**, decided with the user on 2026-10-31 ([the decisions](../future-work/scans/m23-exit.md#decided-with-the-user-2026-10-31)): what a shard's loop and a foreground read's tail lose to its ring's workers, then whether to move them. M23's step clause is read on a step's own work meanwhile, a step past 100 µs by the wall alone named as this one's. Since [F130](../features/loop-steps-by-kind.md) (2026-11-01) a node counts those steps itself, each kind's `past[0] - past_cpu[0]` (`StepFigures::past_by_wall_alone`), so a run names this one's share without sampling `schedstat`. **Built** as [F139](../features/io-workers-off-the-shards.md) (2026-11-09): `resources.io_worker_cpus` moves every shard's workers to the control core's cpus, the spare cpus or a list, `own` by default until the lab's A/B decides |
+| **Rank** | **Measured, not taken as the default** (2026-11-10): [F139](../features/io-workers-off-the-shards.md) moves the workers where a node names, and `own`, today's place, stays the default by the user's rule. Off the shard's cpu each shard's run-queue wait fell tenfold, but the cell's inserts fell to 0.75 times, its syncs sent through fewer of the 970 EVO's hardware queues ([O171](#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues), below). ~~**to measure after M23**, decided with the user on 2026-10-31 ([the decisions](../future-work/scans/m23-exit.md#decided-with-the-user-2026-10-31)): what a shard's loop and a foreground read's tail lose to its ring's workers, then whether to move them. M23's step clause is read on a step's own work meanwhile, a step past 100 µs by the wall alone named as this one's. Since [F130](../features/loop-steps-by-kind.md) (2026-11-01) a node counts those steps itself, each kind's `past[0] - past_cpu[0]` (`StepFigures::past_by_wall_alone`), so a run names this one's share without sampling `schedstat`.~~ **Built** as [F139](../features/io-workers-off-the-shards.md) (2026-11-09): `resources.io_worker_cpus` moves every shard's workers to the control core's cpus, the spare cpus or a list |
 | **Impact** | Found by M23's quick lab passes (2026-10-31). Every io_uring worker a glommio executor's ring starts (`iou-wrk-<tid>`, io-wq) has its executor's one-cpu affinity, read on titan with `taskset -cp`. So the fdatasync of every WAL batch, and anything else a ring punts to a worker, runs in a kernel thread on its shard's own cpu, preempting the shard's loop for as long as it runs. A scan's loop steps that copied little held their loop 220 to 590 µs, past W12's 100. ~~There were 8 of them beside the paced stream's 200 inserts a second and 33 beside the cell's 2,400, so they grew with the syncs.~~ There were 8 of them beside the paced stream's 200 inserts a second and 33 beside the cell's 2,400, in a quick pass each. M23's rounds did not bear the rise out: 8 to 15 a capture of `Big` alone beside the paced stream, and 3 to 16 beside the cell. Most of the rounds' steps past 100 µs were large resident partitions' instead, at the shards preempted least ([item 350](resolved/encode-copy-deadline.md)). A foreground step is held the same way. Each shard's `/proc/<tid>/schedstat` and its involuntary switches over 30 s of M23's full rounds (2026-10-31) say how much: beside the cell and a scan of `Big`, every one of titan's shards was preempted about 430 times a second, 42 to 54 µs each on average, and spent 18 to 24 ms of every second runnable but off its cpu, about 4% of its time on it; beside a scan of `Keyword` and the paced stream alone, 142 to 257 times a second at 29 to 38 µs on titan, and 108 to 181 at 10 to 13 µs on europa. A step of 50 µs that meets a preemption from that distribution's tail passes 100 |
 | **Difficulty** | Moderate: the glommio fork registers each ring's io-wq affinity (`IORING_REGISTER_IOWQ_AFF`, Linux 5.14) when its executor starts, to a set the caller names. Which set is the question: the control core and its sibling, or a shard's sibling thread |
 | **Depends on** | nothing |
 | **Blocks** | nothing; W12's step clause is judged at M23's exit with the workers where they are, their share of its long steps named. ~~At the exit that share was the light steps', 3 to 16 a capture beside the cell, and item 350's the rest.~~ At the exit the light steps, 3 to 16 a capture beside the cell, were put down to it, and item 350's were the rest. Item 350's run on F130's build (2026-11-01) found most light steps past 100 µs on their own cpu, not by the wall alone, so not this one's as it stands; the lab's kernels charge a cpu's interrupts to the thread they interrupt, which may be what they are ([item 353](resolved/capture-allocations.md)). Item 353's six rounds (2026-11-02) counted each long step's switches: as many long steps were switched off their cpu as passed 100 µs by the wall alone, titan's `Big` encode steps 38 and 38 and hyperion's 29 and 28, so a step past the bound by the wall alone is a preempted one, as this entry has it ([item 353](resolved/capture-allocations.md)) |
-| **Tradeoff** | The workers' cpu moves to another core, which a node's other threads then share; a sync's completion still wakes its shard |
-| **Benchmark** | M23's exit: the scan class's steps past 100 µs and the cell's p99, a node's rings' workers on their executors' cpus against another set |
+| **Tradeoff** | ~~The workers' cpu moves to another core, which a node's other threads then share; a sync's completion still wakes its shard~~ Measured (below): the workers' cpu was nothing a capture could see, but **where a sync is sent from decides which of a drive's hardware queues it goes through**. Five shards' workers on two cpus sent every WAL sync through two of a 970 EVO's eight queues, and each batch took 16.5 ms to write and sync where it took 12.0 |
+| **Benchmark** | ~~M23's exit: the scan class's steps past 100 µs and the cell's p99, a node's rings' workers on their executors' cpus against another set~~ `m23-lab.sh`'s cell alone, mixed bench and cell beside a scan of `Big`, three sides by `AB_<side>_IOWQ`, each capture's threads read at its start and end (`o147-threads-report.py`) |
+
+**Decided with the user** (2026-11-09), before the measurement. Three sides on one build: `own` (A, as
+before), `control` (B, the control core) and `spare` (C, the cpus no executor takes). A side would become
+the default **only if it helps**: O147's figure disjointly lower, each shard's run-queue wait or its scan
+steps past 100 µs by the wall alone, and **no** foreground figure disjointly worse. The foreground
+figures are the cell's insert and read p99 and its rates alone, the cell beside a scan of `Big`, and the
+mixed bench's operations a second and its update, insert, get and keyword p99. If both passed, the lower
+O147 figure would win, and `control` if they were not disjoint. If neither passed, `own` would stay and
+the cause of the loss be named, filed and brought to the user before any fix.
+
+**Measured** (2026-11-09 and 10) on the lab, the scans plan's rule for an A/B. All sides ran on one build,
+`35b4eb4d`, built for znver1. Each shard's io-wq workers and blocking thread were placed so:
+
+| Side | Setting | Zen1 hosts, m23 | europa, m23 | Zen1 hosts, mixed | europa, mixed |
+| --- | --- | --- | --- | --- | --- |
+| A | `own` | each shard's cpu, 2 to 6 | each shard's, 1 to 6 | each shard's | each shard's |
+| B | `control` | 0-1 | 0,16 | 0-1 | 0,16 |
+| C | `spare` | 1,7 | 7-31 | 7 | 7-15,17-31 |
+
+The run had four side-rounds a side in the order A B C C B A A B C C B A, each on a cluster bootstrapped
+fresh. The nodes had 6 GiB each and buffered WALs, under the `performance` governor with the tmdb nodes
+stopped. Every host matched its snapshot afterwards. The legs were `CELL_ONLY=1 CELL_ARMS=rw50,insert100`,
+`MIXED_ONLY=1` and `BIG_ONLY=1 AB_SIDES=1` of `m23-lab.sh`, 5 h 42 min in all. Every capture read every
+node's threads at its start and end, so each side's placement above is what the nodes ran. The captures
+and reports are in `shoal-spike-scan/results/o147/` (`threads-report.md`, `cell-report-*.md`,
+`mixed-report-*.md`, `big-report-*.md`). Medians and ranges; a difference only where the ranges are
+disjoint:
+
+| Leg | Figure | A, `own` | B, `control` | C, `spare` | Disjoint from A |
+| --- | --- | --- | --- | --- | --- |
+| The cell alone | a Zen1 shard's run-queue wait, ms a second | 11.5 [11.1, 12.0] (titan) | 1.36 [1.26, 1.42] | 1.37 [1.30, 1.45] | both |
+| | the same, europa | 10.4 [10.2, 10.6] | 0.21 [0.16, 0.25] | 0.18 [0.17, 0.20] | both |
+| | a Zen1 shard's involuntary switches a second | 266 [254, 278] (titan) | 28 [20, 37] | 22 [16, 33] | both |
+| | rw50 inserts a second | 1,794 [1,786, 1,813] | 1,345 [1,324, 1,353] | 1,325 [1,306, 1,343] | both, 0.75 and 0.74 |
+| | rw50 insert p99 ms | 31.6 [30.9, 31.9] | 47.2 [46.5, 47.8] | 48.0 [47.0, 48.8] | both, 1.49 and 1.52 |
+| | rw50 read p99 ms | 0.734 [0.684, 0.764] | 0.715 [0.684, 0.773] | 0.686 [0.659, 0.713] | neither |
+| | insert100 inserts a second | 1,788 [1,781, 1,817] | 1,367 [1,353, 1,374] | 1,343 [1,339, 1,362] | both |
+| | a WAL batch written and synced, ms, titan | 11.9 [11.9, 12.0] | 16.5 [16.4, 16.5] | 16.6 [16.4, 16.9] | both |
+| | the same, europa | 0.139 [0.133, 0.142] | 0.115 [0.113, 0.117] | 0.125 [0.123, 0.127] | both, lower |
+| | WAL appends a sync, titan | 4.99 [4.98, 5.01] | 5.06 [5.03, 5.07] | 5.03 [4.99, 5.05] | B only |
+| The cell beside a scan of `Big` | cell inserts a second during the scan | 1,698 [1,692, 1,732] | 1,357 [1,321, 1,384] | 1,381 [1,335, 1,400] | both |
+| | cell read p99 ms during the scan | 3.25 [3.15, 3.33] | 6.26 [6.09, 6.65] | 6.09 [6.02, 6.32] | both, 1.93 and 1.88 |
+| | cell insert p99 ms during the scan | 32.7 [32.2, 33.1] | 45.6 [44.9, 47.8] | 45.1 [44.1, 46.9] | both |
+| | Zen1 scan steps past 100 µs by the wall alone beside the cell, a 10,000 | 3.51 [2.23, 3.70] | 0.88 [0, 1.79] | 0.48 [0, 0.96] | both |
+| | `Big` alone partitions a second | 65,900 [63,000, 76,100] | 66,900 [65,400, 71,700] | 80,700 [66,900, 86,900] | neither |
+| | a Zen1 shard's run-queue wait, ms a second | 9.39 [9.23, 9.70] (titan) | 1.47 [1.42, 1.53] | 1.46 [1.45, 1.48] | both |
+| The mixed bench | operations a second | 92,947 [84,314, 99,622] | 93,825 [90,278, 101,127] | 101,538 [96,548, 121,104] | neither |
+| | get, keyword, update, insert p99 | 41, 46, 634, 637 ms | 41, 46, 589, 590 | 38, 45, 413, 414 | none |
+| | europa shard run-queue wait, ms a second | 39.8 [38.6, 43.4] | 0.30 [0.26, 0.33] | 0.19 [0.16, 0.20] | both |
+| | titan's NVMe flushes a second over the bench | 318 [289, 349] | 247 [242, 297] | 198 [195, 249] | C only |
+
+**By the rule neither side is the default.** Both moved O147's figure as far as it could go: a Zen1 shard
+was runnable but off its cpu about a tenth as long. Both cost the cell a quarter of its inserts and half
+again on its insert tail, and doubled its read tail beside a scan of `Big`. The mixed bench, whose writes
+queue behind its reads, moved nothing disjointly. `control` and `spare` differed from each other only on
+europa, where `spare` left its shards' waits lower (0.83 and 0.64 times) and its syncs 0.01 ms slower. **`own` stays the default**, F139 stays an opt-in, and the cause
+is filed as O171.
+
+**Why the cell lost.** Each shard's batch was the same, five appends a sync, but it took 4.5 ms longer to
+write and sync on the Zen1 hosts, and 0.02 ms less on europa. Europa's Optane writes through, so its
+flushes do nothing, and there moving the workers only took them off the shards. Titan's and hyperion's
+970 EVOs keep a write-back cache and a hardware queue a cpu (`/sys/block/nvme0n1/mq/*/cpu_list`). A
+request goes through the queue of the cpu that sends it, so with the workers off the shards five shards'
+syncs went through the queues of two cpus. O147's probe (`shoal-spike/results/o147-lab.sh`,
+`shoal-spike-scan/results/o147/probe/`) asked titan's drive alone, with no Shoal and no io_uring. Five
+writers made their own 8 KiB appends durable with `fdatasync`, warmed past the drive's change of flush, in
+four rounds rotating the order:
+
+| Writers sync from | Commits a second | Flushes a commit | p50 ms | p99 ms |
+| --- | --- | --- | --- | --- |
+| a cpu each, 2 to 6 | 399 [397, 406] | 1.00 | 12.1 | 19.7 |
+| cpus 0 and 1 | 282 [278, 284] | 0.92 | 16.9 | 31.8 |
+| cpus 1 and 7 | 284 [282, 391] | 0.92 | 16.9 | 31.0 |
+
+The probe reproduces the cell's 12 against 16.5 ms. So the loss is where the syncs are sent from, not the
+workers' scheduling: the drive completed concurrent syncs faster when they arrived on more of its queues.
+blk-mq keeps one flush in flight a hardware queue and merges those waiting behind it, which fits the
+eight percent fewer flushes a commit. It does not explain all of the 29%, and the rest, in the kernel or
+in the drive, was not pinned down.
+
 
 ### O148. A scan driver asked a shed page again every 2 ms beside pages paced for tens
 
@@ -6044,10 +6124,22 @@ of four with its range:
 
 | | |
 | --- | --- |
-| **Rank** | **built with [F139](../features/io-workers-off-the-shards.md)** (2026-11-09), where a node names where its shards' io_uring workers run: each shard's blocking thread goes with them. Measured in [O147](#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)'s A/B, too small to measure apart. Found while planning O147 (2026-11-09) |
+| **Rank** | **built with [F139](../features/io-workers-off-the-shards.md)** (2026-11-09), where a node names where its shards' io_uring workers run: each shard's blocking thread goes with them. Measured in [O147](#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)'s A/B (2026-11-10), too small to measure apart, and **an opt-in with it**: the A/B kept `own`, under which every blocking thread stays on the first shard's cpu. Found while planning O147 (2026-11-09) |
 | **Impact** | Read on titan's tmdb node (2026-11-09) from `/proc/<pid>/task/*/status`. Every one of the five shards' glommio blocking threads had `Cpus_allowed_list` 2, the first shard's cpu. Each shard's rename, remove, mkdir, truncate, `copy_file_range` and `spawn_blocking` runs there, so the shard on cpu 2 is preempted by all five shards' file work. `LocalExecutorPoolBuilder::new` defaults the blocking placement to `placement.shrink_to(1)`, one cpu of the pool's set for every executor, and Shoal's shard pool set none (`shoal-core/src/server/shard.rs`, `start`). The threads had run 2.6 to 3.3 ms of cpu each over the node's hours: a WAL segment's removal, an archive's rename and the sweep's unlinks are rare, so the cost is small and lands on one shard |
 | **Difficulty** | Small: `.blocking_thread_pool_placement(PoolPlacement::Custom(vec![set]))` on the shard pool, with the set F139 resolves. Placing each shard's blocking thread on its own cpu instead would need the glommio fork to place a pool's blocking threads by executor, which its builder cannot say |
 | **Depends on** | F139's set: under `resources.io_worker_cpus: own` the blocking threads stay where glommio puts them |
 | **Blocks** | nothing |
 | **Tradeoff** | A blocking thread's work moves to the set's cpus beside the io-wq workers; a shard waits as long for a rename, which it awaits through its ring's eventfd either way |
 | **Benchmark** | O147's A/B, beside the workers it moves with |
+
+### O171. A node's syncs sent from fewer cpus go through fewer of its drive's queues
+
+| | |
+| --- | --- |
+| **Rank** | **to decide with the user**, optional, any time. Found by [O147](#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)'s A/B (2026-11-10) and reproduced by its probe; nothing is built for it |
+| **Impact** | An NVMe drive keeps a hardware queue a cpu, as the lab's 970 EVOs do (eight on a Zen1 host), and a request goes through the queue of the cpu that sends it. A shard's io_uring workers send its WAL's writes and syncs, so moving five shards' workers onto two cpus ([F139](../features/io-workers-off-the-shards.md)'s `control` or `spare`) sent every sync through two queues. A Zen1 node's WAL batch then took 16.5 ms to write and sync where it took 12.0, the same five appends a sync, and the cell's inserts fell to 0.75 times. On titan alone five writers syncing their own appends committed 399 a second from five cpus and 282 from two, with no Shoal and no io_uring. blk-mq keeps one flush in flight a hardware queue, merging those behind it, and the flushes a commit fell to 0.92, which explains part of it. The rest, in the kernel or in the drive, is not pinned down. A drive that writes through, as europa's Optane does, flushes nothing and lost nothing: its syncs got faster |
+| **Difficulty** | Unknown until a remedy is chosen. The candidates: a set of io-wq cpus a shard, each shard's workers on a cpu no shard holds and no other shard's workers share, which a Zen1 node's three spare threads cannot give five shards; a sync sent from the shard's own cpu while its other punted work goes elsewhere, which io-wq cannot place by opcode; or F138's `shared` WAL mode, one flush a device for the node, whose flusher's cpu then chooses one queue for every shard by design |
+| **Depends on** | F139's setting, to place the workers |
+| **Blocks** | O147's move as a default: until a node's syncs keep their queues off the shards' cpus, `own` stays |
+| **Tradeoff** | A remedy that keeps each shard's syncs on a queue of its own keeps its workers off its cpu only where the machine has a spare cpu a shard |
+| **Benchmark** | `o147-lab.sh`'s probe for a layout's syncs on one host, then O147's three legs |

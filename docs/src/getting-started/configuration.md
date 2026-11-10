@@ -200,6 +200,14 @@ is judged as object cpus are, by whether it is online, and proved on a probe rin
 executor starts, so a kernel before 5.14 or a cpu the node's cgroup forbids refuses the start by name
 (`IoWorkerCpusUnplaced`).
 
+**`own` is the default because moving them was measured and lost** (2026-11-10). On the lab's Zen1
+hosts `control` and `spare` cut a shard's time runnable off its cpu tenfold. They also cut the cell's
+inserts to 0.75 times and raised its insert p99 1.5 times. A sync goes through the hardware queue of
+the cpu that sends it, and five shards' syncs sent from two cpus went through two of the 970 EVO's
+eight queues
+([O171](../appendix/optimizations.md#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues)).
+A drive that writes through, as europa's Optane does, lost nothing.
+
 `object_memory`, 256 MiB unless set, is what object buffers may hold, split over the object
 executors, and each executor's 16 MiB of registered I/O memory is counted beside it. On a node
 with object cpus, both are carved out of `node_memory` before the shards' share of it is, so a

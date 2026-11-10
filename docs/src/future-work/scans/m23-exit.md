@@ -399,7 +399,9 @@ The same day, on this record's evidence:
 2. **Item 350 is M23's**: its steps counted by kind, its cause found and fixed before those rounds, and
    the step clause read on them. **O147 follows M23**, so the step clause is read on a step's own
    work: the rounds count each step's own cpu beside its wall time, and a step past 100 µs by the
-   wall alone is named as O147's.
+   wall alone is named as O147's. Done since 2026-11-10: O147 is measured and `own` kept, since moving
+   the workers cost the cell a quarter of its inserts
+   ([the record](../../appendix/optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)).
 3. **W12's cost is a scan's own cpu, above its idle node**: 10.1 µs a partition on a Zen1 host at
    today's segments, within the 15. The budget was set from X17's figures, gross at an unpaced rate,
    where the idle node came to under half a microsecond a partition, so the two readings agreed

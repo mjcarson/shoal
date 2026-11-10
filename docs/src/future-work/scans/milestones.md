@@ -370,7 +370,12 @@ were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, 
   after M23 as the user decided on 2026-10-31. Every ring's io-wq workers have their executor's
   one-cpu affinity, so a WAL batch's sync preempts its shard's loop, a foreground step's as much as
   a scan's. Moving them changes every sync's path, so it is measured on its own, beside the cell's
-  p99.
+  p99. ✅ **Done** (2026-11-10): built as [F139](../../features/io-workers-off-the-shards.md), an opt-in,
+  and measured on the lab. Off their cpus the Zen1 shards waited a tenth as long, and the cell lost a
+  quarter of its inserts to syncs sent through fewer of the drive's queues
+  ([O171](../../appendix/optimizations.md#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues)),
+  so `own` stays the default
+  ([the record](../../appendix/optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu)).
 - **A page's reads let go as they fold, and partitions together in an encode step**, optional
   ([O144](../../appendix/optimizations.md#o144-a-scan-page-holds-its-reads-beside-the-partitions-folded-from-them),
   [O145](../../appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each)):

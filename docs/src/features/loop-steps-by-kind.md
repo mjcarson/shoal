@@ -223,7 +223,9 @@ A standalone node's shard answers `ReadVerb::Walks` with its figures, for a test
   and reported nowhere.
 - **A step's own cpu is the loop thread's alone**: work the step hands to another thread, the
   kernel's included, is not in it, and the cpu its io_uring workers take on the same cpu is what the
-  wall alone shows. **But the interrupts its cpu takes are in it on the lab's kernels**, none of which
+  wall alone shows, unless `resources.io_worker_cpus` names other cpus for them
+  ([F139](io-workers-off-the-shards.md)): on the lab that took a Zen1 shard's steps past 100 µs by the
+  wall alone beside the cell from 3.5 a 10,000 to under one. **But the interrupts its cpu takes are in it on the lab's kernels**, none of which
   sets `CONFIG_IRQ_TIME_ACCOUNTING`: a hard interrupt's or a softirq's time is charged to the thread it
   interrupted. On titan each shard's cpu takes about 1,300 NVMe interrupts a second and one takes every
   NIC receive softirq, so a light step past 100 µs on its own cpu may be the host's work, not the
