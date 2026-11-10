@@ -231,6 +231,23 @@ which subset of each row this get wants back and defaults to the whole row
 `*Exists` still takes a single partition key on unsorted tables
 ([Known Issues #40](../appendix/known-issues.md#40-unsortedexists-still-names-a-single-partition)).
 
+### Scan
+
+Beside each get the derive names a scan of its table, `MovieScan`: a get without keys, carrying the
+same filter, limit and projection ([F143](../features/scan-rows.md)).
+
+```rust
+let scan = MovieScan::new()
+    .filters(MovieFilter { year: Some(vec![1982]), ..Default::default() })
+    .limit(100)
+    .projection::<MovieTitle>();
+```
+
+It is a type alias, `TableScan<Movie, P>`, with `P` the row itself until `.projection::<P>()` names
+one, so a scan is typed by what its rows come back as. `.partitions()` asks for the table's partitions
+as they lie, which only a scan with no filter and no projection may. It adds no variant to the schema's
+query enum and moves no fingerprint. Starting one is the client's, which M24's later steps build.
+
 ### Projections
 
 A projection is a struct naming a subset of a table's fields, declared with its own derive and the

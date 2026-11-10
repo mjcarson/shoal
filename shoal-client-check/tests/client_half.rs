@@ -404,3 +404,129 @@ fn a_client_reads_its_tables_partitions_without_an_engine() {
     let page = PartitionPage::<MovieByKeyword>::read(body, &expect).expect("a client reads a sorted partition");
     assert_eq!(page.into_rows().unwrap(), rows);
 }
+
+/// A table's scan is a get without keys: it carries the get's filter, limit and projection, is
+/// typed by what its rows come back as, and archives as a spec its table reads back
+///
+/// The derive generates `MovieScan` beside `MovieGet`
+/// ([F143](../../docs/src/features/scan-rows.md)), in a build with no engine.
+#[test]
+fn a_scan_struct_carries_a_gets_filter_and_projection() {
+    use shoal::shared::identity::TableId;
+    use shoal::shared::queries::ScanSpec;
+    use shoal::shared::traits::ShoalProjection;
+    use shoal_client_check::{MovieByKeywordScan, MovieFilter, MovieProjection, MovieScan, MovieTitle};
+    // a scan of every row, whole: the only kind answered in partitions
+    let plain = MovieScan::new();
+    assert!(plain.spec().is_plain());
+    assert_eq!(plain.limit, None);
+    assert!(!plain.partitions && plain.clone().partitions().partitions);
+    // a get's filter, built as a get's is, a limit, and one of the table's projections
+    let filter = MovieFilter {
+        title: Some(vec!["Alien".to_owned(), "Aliens".to_owned()]),
+        ..Default::default()
+    };
+    let scan = MovieScan::new().filters(filter).limit(10).projection::<MovieTitle>();
+    assert_eq!(scan.limit, Some(10));
+    let spec = scan.spec();
+    assert_eq!(spec.projection, MovieProjection::MovieTitle);
+    assert_eq!(spec.projection, <MovieTitle as ShoalProjection>::PROJECTION);
+    assert!(!spec.is_plain());
+    // a filter alone, or a projection alone, is not plain either
+    assert!(!MovieScan::new().projection::<MovieTitle>().spec().is_plain());
+    let only_filter = MovieScan::new().filters(MovieFilter {
+        watched: Some(vec![true]),
+        ..Default::default()
+    });
+    assert!(!only_filter.spec().is_plain());
+    // the spec archives, and its table reads it back as it was written
+    let bytes = RkyvSupport::serialize(&spec).expect("a spec archives");
+    let read = ScanSpec::<Movie>::read(&bytes).expect("a spec its table reads");
+    assert_eq!(read.projection, MovieProjection::MovieTitle);
+    let titles = read.filters.expect("a filter").title.expect("titles");
+    assert_eq!(titles, vec!["Alien".to_owned(), "Aliens".to_owned()]);
+    // bytes that are no spec of the table are refused by name, never read
+    assert!(ScanSpec::<Movie>::read(&[]).is_err());
+    assert!(ScanSpec::<Movie>::read(&[0xff; 40]).is_err());
+    assert!(ScanSpec::<Movie>::read(&bytes[..bytes.len() - 1]).is_err());
+    // the scan names its table, and a sorted table has one too
+    assert_eq!(MovieScan::<Movie>::table(), TableId::of("Movie"));
+    assert_eq!(MovieScan::<MovieTitle>::table_name(), "Movie");
+    assert_eq!(MovieByKeywordScan::new().limit(3).limit, Some(3));
+}
+
+/// A client reads a scan's answer in rows, the rows a get's answer carries, with no engine linked
+///
+/// The reader is `shoal-proto`'s alone ([F143](../../docs/src/features/scan-rows.md)): chunks of
+/// whole rows and of a projection, read into the rows and into each row's partition.
+#[test]
+fn a_client_reads_a_scans_rows_without_an_engine() {
+    use shoal::rkyv::util::AlignedVec;
+    use shoal::shared::protocol::scan::{padding_of, ChunkHead, PageExpect, RowsPage};
+    use shoal::shared::responses::{GetRows, RowGroup};
+    use shoal_client_check::MovieTitle;
+    // one chunk of some rows, as a shard writes it
+    fn chunk_of(root: &AlignedVec, rows: u32, through: u64) -> AlignedVec {
+        let head = ChunkHead::rows(u32::try_from(root.len()).unwrap(), rows, Some(through));
+        let mut body = AlignedVec::new();
+        body.extend_from_slice(&head.encode());
+        body.extend_from_slice(root);
+        body.resize(body.len() + padding_of(root.len()), 0);
+        body
+    }
+    let expect_of = |body: &AlignedVec, partitions: u32, rows: u32, reached: u64| PageExpect {
+        layout: 0,
+        body_len: body.len() as u64,
+        chunks: 1,
+        partitions,
+        rows,
+        reached: Some(reached),
+        max_body: body.len() as u64,
+        cut: false,
+    };
+    // whole rows of two partitions
+    let movies = vec![
+        Movie {
+            id: 1,
+            title: "Alien".to_owned(),
+            watched: true,
+            data: "x".repeat(40),
+        },
+        Movie {
+            id: 2,
+            title: "Brazil".to_owned(),
+            watched: false,
+            data: String::new(),
+        },
+    ];
+    let got = GetRows {
+        rows: movies.clone(),
+        groups: vec![RowGroup { partition: 5, len: 1 }, RowGroup { partition: 9, len: 1 }],
+    };
+    let root = shoal::rkyv::to_bytes::<shoal::rkyv::rancor::Error>(&got).unwrap();
+    let body = chunk_of(&root, 2, 9);
+    let expect = expect_of(&body, 2, 2, 9);
+    let page = RowsPage::<Movie>::read(body, &expect).expect("a client reads whole rows");
+    let keys: Vec<u64> = page.keyed_rows().map(|(key, _)| key).collect();
+    assert_eq!(keys, vec![5, 9]);
+    assert_eq!(page.into_rows().unwrap(), movies);
+    // and a projection's
+    let titles = vec![MovieTitle {
+        id: 1,
+        title: "Alien".to_owned(),
+    }];
+    let got = GetRows {
+        rows: titles.clone(),
+        groups: vec![RowGroup { partition: 5, len: 1 }],
+    };
+    let root = shoal::rkyv::to_bytes::<shoal::rkyv::rancor::Error>(&got).unwrap();
+    let body = chunk_of(&root, 1, 5);
+    let expect = expect_of(&body, 1, 1, 5);
+    let page = RowsPage::<MovieTitle>::read(body, &expect).expect("a client reads a projection");
+    assert_eq!(page.into_rows().unwrap(), titles);
+    // a body that says it is partitions, or holds another count, hands out nothing
+    let body = chunk_of(&root, 1, 5);
+    let mut wrong = expect_of(&body, 1, 1, 5);
+    wrong.rows = 2;
+    assert!(RowsPage::<MovieTitle>::read(body, &wrong).is_err());
+}

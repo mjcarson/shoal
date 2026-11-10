@@ -19,6 +19,13 @@ pub fn add_unsorted(
     let get_name = format_ident!("{}Get", name);
     let filter_name = format_ident!("{}Filter", name);
     let projection_enum = format_ident!("{}Projection", name);
+    // a scan beside the get: a get without keys
+    let scan_name = format_ident!("{}Scan", name);
+    stream.extend(quote! {
+        /// A scan of every row of this table, a page at a time: a get without keys, with the
+        /// same filter, limit and projection (F143)
+        pub type #scan_name<P = #name> = ::shoal::shared::queries::TableScan<#name, P>;
+    });
     // also add the exists struct
     add_unsorted_exists(stream, name, partition_fields);
     // build the partition key type
@@ -134,6 +141,13 @@ pub fn add_sorted(
     let get_name = format_ident!("{}Get", name);
     let filter_name = format_ident!("{}Filter", name);
     let projection_enum = format_ident!("{}Projection", name);
+    // a scan beside the get: a get without keys
+    let scan_name = format_ident!("{}Scan", name);
+    stream.extend(quote! {
+        /// A scan of every row of this table, a page at a time: a get without keys, with the
+        /// same filter, limit and projection (F143)
+        pub type #scan_name<P = #name> = ::shoal::shared::queries::TableScan<#name, P>;
+    });
     // also add the exists struct
     add_sorted_exists(stream, name, partition_fields, sort_fields);
     // Build the partition key type

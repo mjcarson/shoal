@@ -219,10 +219,11 @@ impl Scan {
             scan: self.id,
             target: self.table.0,
             fingerprint: 0,
-            layout: 0,
+            // these pages are read as the partitions the walk hands out
+            layout: PARTITION_LAYOUT,
             kind: ScanTarget::Table,
             level: None,
-            body: ScanBody::Rows,
+            body: ScanBody::Partitions,
             tablet_bits: 12,
             groups: false,
             rows: self.rows,

@@ -450,6 +450,61 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#variant_ident => self.#field_ident.walk(bounds),
         }
     });
+    // build our scan arms: whether a spec of each table is plain, and its rows written by its
+    // projection; a bucket's generated tables are reached only through its listing
+    let scan_plain_arms = schema.tables.iter().map(|table| {
+        let variant_ident = &table.row;
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => Err("a generated table is never scanned"),
+            };
+        }
+        quote! {
+            #table_names_ident::#variant_ident => {
+                ::shoal::shared::queries::ScanSpec::<#variant_ident>::read(spec).map(|spec| spec.is_plain())
+            }
+        }
+    });
+    let scan_rows_arms = schema.tables.iter().map(|table| {
+        let variant_ident = &table.row;
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => Box::pin(async move {
+                    Err(::shoal::server::ServerError::GlommioGeneric(
+                        "a generated table is never scanned".into(),
+                    ))
+                }),
+            };
+        }
+        let projection_ident = format_ident!("{}Projection", variant_ident);
+        // one arm a projection, each naming the row type its chunks are written as
+        let projection_arms = table.projections.iter().map(|projection| {
+            quote! {
+                #projection_ident::#projection => {
+                    ::shoal::server::tables::walk::rows::encode::<#variant_ident, #projection>(
+                        &spec, partitions, open, body, budget, steps, given_up,
+                    )
+                    .await
+                }
+            }
+        });
+        quote! {
+            #table_names_ident::#variant_ident => Box::pin(async move {
+                let spec = ::shoal::shared::queries::ScanSpec::<#variant_ident>::read(spec)
+                    .map_err(|why| ::shoal::server::ServerError::GlommioGeneric(why.into()))?;
+                match spec.projection {
+                    #(#projection_arms)*
+                    // a scan that named no projection is answered with whole rows
+                    _ => {
+                        ::shoal::server::tables::walk::rows::encode::<#variant_ident, #variant_ident>(
+                            &spec, partitions, open, body, budget, steps, given_up,
+                        )
+                        .await
+                    }
+                }
+            }),
+        }
+    });
     // build our tablet holds arms, whether each table holds anything of a tablet
     let tablet_holds_arms = schema.tables.iter().map(|table| {
         let field_ident = &table.access;
@@ -836,6 +891,30 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             fn walk_tablet(&self, table: Self::TableNames, bounds: &::shoal::server::tables::walk::WalkBounds) -> Result<::shoal::server::tables::walk::PendingWalk, ::shoal::server::ServerError> {
                 match table {
                     #(#walk_tablet_arms)*
+                }
+            }
+
+            /// Whether a scan's spec of a table keeps every row and every field (F143)
+            fn scan_plain(table: Self::TableNames, spec: &[u8]) -> Result<bool, &'static str> {
+                match table {
+                    #(#scan_plain_arms)*
+                }
+            }
+
+            /// Write some of a scan page's partitions of a table into its answer in rows (F143)
+            #[allow(clippy::too_many_arguments)]
+            fn scan_rows<'a>(
+                table: Self::TableNames,
+                spec: &'a [u8],
+                partitions: &'a [::shoal::server::tables::walk::WalkedPartition],
+                open: bool,
+                body: &'a mut ::shoal::server::tables::walk::rows::RowsBody,
+                budget: &'a ::std::sync::Arc<::shoal::server::budget::Budget>,
+                steps: &'a mut ::shoal::server::steps::Steps,
+                given_up: &'a dyn Fn() -> bool,
+            ) -> ::shoal::server::tables::walk::rows::Encoding<'a> {
+                match table {
+                    #(#scan_rows_arms)*
                 }
             }
 

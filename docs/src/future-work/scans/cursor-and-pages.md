@@ -205,7 +205,7 @@ where it lies, never copied first.
 
 | Bytes | Field | Holds |
 | --- | --- | --- |
-| 0..4 | Length | The root's bytes, its padding apart: ~~at most 64 KiB unless the chunk holds one row~~ in an answer in rows at most 64 KiB unless the chunk holds one row; in one in partitions bounded by its body alone, since the walk hands an archived partition out whole and cuts a piece at a step's 64 KiB in memory and a row past it ([F132](../../features/whole-partitions-in-answers.md#design-choices)) |
+| 0..4 | Length | The root's bytes, its padding apart: ~~at most 64 KiB unless the chunk holds one row~~ in an answer in rows ~~at most 64 KiB unless the chunk holds one row~~ about 64 KiB, filled by what its rows hold where they lie, since a chunk's size is known only once it is made ([F143](../../features/scan-rows.md)), and held by a client to its body alone; in one in partitions bounded by its body alone, since the walk hands an archived partition out whole and cuts a piece at a step's 64 KiB in memory and a row past it ([F132](../../features/whole-partitions-in-answers.md#design-choices)) |
 | 4..8 | Rows | The rows in it |
 | 8 | Kind | 1 rows (`GetRows<P>`), 2 a whole partition, 3 a piece of a sorted partition; rows only in an answer in rows, the others only in one in partitions |
 | 9 | Flags | Bit 0 `THROUGH`: a partition's last row is in this chunk; bit 1 `MORE`: a piece with more of its partition after it. Every other bit zero |

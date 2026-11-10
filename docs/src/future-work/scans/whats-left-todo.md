@@ -343,13 +343,18 @@ row, each record read once. [O172](../../appendix/optimizations.md#o172-a-partit
 found building it, is drawn under *Found on the way, any time*: a partition under a resident overlay,
 or fragments, still reads more than its page. It is optional and before no gate.
 
+**The answer in rows is built** the same day ([F143](../../features/scan-rows.md)), its box green: a
+page's rows held to the scan's filter and built as its projection on the shard, in chunks of a get's
+answer, and `MovieScan` generated beside each get. A page's bytes are then its rows' and its work what
+it read, so a filter that keeps little ends its page at its work.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
     S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
     S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
     S2b["✅ F142 A sorted partition<br>split across pages"]:::done
-    S3["F143 The answer in rows,<br>a scan struct a table"]
+    S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
     S4["F144 The page on the wire:<br>refusals, cancel, the draw"]
     S5["F145 The client's driver:<br>streams, tokens, split"]
     S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
@@ -868,7 +873,7 @@ flowchart TB
         S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
         S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
     S2b["✅ F142 A sorted partition<br>split across pages"]:::done
-        S3["F143 The answer in rows,<br>a scan struct a table"]
+        S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
         S4["F144 The page on the wire:<br>refusals, cancel, the draw"]
         S5["F145 The client's driver:<br>streams, tokens, split"]
         S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]

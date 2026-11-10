@@ -48,6 +48,8 @@ use crate::server::budget::{Budget, Permit, DRAW_WAIT};
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
 use crate::server::scans::PageWatch;
+use crate::server::steps::Steps;
+use crate::server::tables::walk::rows::RowsBody;
 use crate::server::tables::walk::{PartitionBody, WalkedPartition};
 use crate::server::ServerError;
 use crate::shared::identity::TableId;
@@ -55,7 +57,7 @@ use crate::shared::placement::tablet_range;
 use crate::shared::protocol::admin::{WalkClass, SCAN_MAX_BYTES, WALK_MAX_LIMIT};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::scan::{
-    ScanAnswer, ScanCursor, ScanEnded, ScanPage, ScanRefusal, TabletSet, SCAN_DEFAULT_ANSWER_BYTES,
+    ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanRefusal, TabletSet, SCAN_DEFAULT_ANSWER_BYTES,
     SCAN_DEFAULT_ROWS, SCAN_DEFAULT_WORK_BYTES, SCAN_MAP_REFUSED, SCAN_MAX_ANSWER_BYTES,
     SCAN_MAX_ROWS, SCAN_MAX_WORK_BYTES,
 };
@@ -83,6 +85,11 @@ pub struct ScanAsk {
     pub work: u64,
     /// How long the page may take on its shard
     pub deadline: Duration,
+    /// What the answer carries its rows as
+    pub body: ScanBody,
+    /// The scan's spec, its table's archived filter and projection, as a page carried it; none
+    /// for a page asked in process for its partitions
+    pub spec: Vec<u8>,
 }
 
 impl ScanAsk {
@@ -102,7 +109,22 @@ impl ScanAsk {
             answer_bytes: u64::from(SCAN_DEFAULT_ANSWER_BYTES),
             work: u64::from(SCAN_DEFAULT_WORK_BYTES),
             deadline: SCAN_PAGE_TIME,
+            body: ScanBody::Partitions,
+            spec: Vec::new(),
         }
+    }
+
+    /// The same page answered in rows, each held to a spec's filter and built as its projection
+    /// ([F143](../../../../docs/src/features/scan-rows.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - The table's archived filter and projection
+    #[must_use]
+    pub fn in_rows(mut self, spec: Vec<u8>) -> Self {
+        self.body = ScanBody::Rows;
+        self.spec = spec;
+        self
     }
 
     /// The page a scan's frame asks for, its bounds the frame's or their defaults
@@ -126,6 +148,8 @@ impl ScanAsk {
             answer_bytes: u64::from(page.answer_bound()),
             work: u64::from(page.work_bound()),
             deadline,
+            body: page.body,
+            spec: page.spec.clone(),
         }
     }
 
@@ -189,11 +213,15 @@ impl ScanAsk {
 pub struct ScanRead {
     /// The table
     pub table: TableId,
-    /// The partitions it hands out, in ascending key order across its tablets
+    /// The partitions it hands out, in ascending key order across its tablets; none for a page
+    /// answered in rows
     pub partitions: Vec<WalkedPartition>,
-    /// Their bytes
+    /// Its answer in rows, for a page that asked for one
+    /// ([F143](../../../../docs/src/features/scan-rows.md))
+    pub rows_body: Option<RowsBody>,
+    /// The bytes of what it hands out: its partitions', or its rows' chunks'
     pub bytes: u64,
-    /// Their live rows
+    /// The rows it hands out
     pub rows: u64,
     /// Why the page ended
     pub ended: ScanEnded,
@@ -263,10 +291,21 @@ impl ScanRead {
         answer.layout = asked.layout;
         answer.body_len = body_len;
         // the counts fit their fields, which a page's bounds hold them far below
-        answer.partitions_out = u32::try_from(self.partitions.len()).unwrap_or(u32::MAX);
         answer.rows_out = u32::try_from(self.rows).unwrap_or(u32::MAX);
-        answer.partitions_read = answer.partitions_out;
-        answer.rows_read = answer.rows_out;
+        match &self.rows_body {
+            // in rows: what was handed out, and what was read before the filter
+            Some(rows) => {
+                answer.partitions_out = rows.partitions();
+                answer.partitions_read = rows.partitions_read();
+                answer.rows_read = u32::try_from(rows.rows_read()).unwrap_or(u32::MAX);
+            }
+            // in partitions nothing is filtered: what was read is what is handed out
+            None => {
+                answer.partitions_out = u32::try_from(self.partitions.len()).unwrap_or(u32::MAX);
+                answer.partitions_read = answer.partitions_out;
+                answer.rows_read = answer.rows_out;
+            }
+        }
         answer.from_memory = self.from_memory;
         answer.from_archives = self.from_archives;
         answer.on_shard_us = u32::try_from(self.on_shard.as_micros()).unwrap_or(u32::MAX);
@@ -336,6 +375,10 @@ struct PageTask<D: ShoalDatabase> {
     admitted: Instant,
     /// Whether the last tablet read ended for want of room for its next partition (F142)
     full: bool,
+    /// The table, as its schema names it, which a page answered in rows is written through
+    table: D::TableNames,
+    /// The steps a page answered in rows takes as its chunks are written
+    steps: Steps,
 }
 
 /// Why a page stopped reading its tablets
@@ -353,6 +396,7 @@ impl<D: ShoalDatabase> PageTask<D> {
         let mut page = ScanRead {
             table: self.ask.table,
             partitions: Vec::new(),
+            rows_body: (self.ask.body == ScanBody::Rows).then(RowsBody::default),
             bytes: 0,
             rows: 0,
             ended: ScanEnded::Tablets,
@@ -562,7 +606,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                     };
                     self.full = true;
                 }
-                Ok(Self::take(page, read))
+                self.take(page, read).await
             }
             // a tablet whose copy cannot be read now is refused alone, and the page goes on
             Err(refusal)
@@ -584,7 +628,8 @@ impl<D: ShoalDatabase> PageTask<D> {
         }
     }
 
-    /// Take a tablet's page into the page: its partitions, what it read and what it drew
+    /// Take a tablet's page into the page: its partitions, or their rows written into the page's
+    /// answer, what it read and what it drew
     ///
     /// Returns the key the tablet was left at, or none once it was read to its end.
     ///
@@ -592,15 +637,54 @@ impl<D: ShoalDatabase> PageTask<D> {
     ///
     /// * `page` - The page so far
     /// * `read` - The tablet's page
-    fn take(page: &mut ScanRead, mut read: WalkPage) -> Option<u64> {
+    ///
+    /// # Errors
+    ///
+    /// A page answered in rows whose rows could not be written is refused: none of it was handed
+    /// out, so its scan asks it again from where it stood.
+    async fn take(&mut self, page: &mut ScanRead, mut read: WalkPage) -> Result<Option<u64>, Stop> {
         page.tablets_read += 1;
-        page.bytes = page.bytes.saturating_add(read.bytes);
         page.work = page.work.saturating_add(read.bytes).saturating_add(read.passed);
+        page.from_memory = page.from_memory.saturating_add(read.from_memory);
+        page.from_archives = page.from_archives.saturating_add(read.from_archives);
+        // where the tablet's page stopped inside a partition is where the page did
+        page.position = std::mem::take(&mut read.position);
+        if let Some(body) = page.rows_body.as_mut() {
+            // answered in rows: each row held to the scan's filter and built as its projection,
+            // in the scan queue a chunk a step, and the partitions they came from let go (F143)
+            let watch = self.progress.clone();
+            let given_up = move || watch.as_deref().is_some_and(PageWatch::is_abandoned);
+            let open = !page.position.is_empty();
+            let wrote = D::scan_rows(
+                self.table,
+                &self.ask.spec,
+                &read.partitions,
+                open,
+                body,
+                &self.budget,
+                &mut self.steps,
+                &given_up,
+            )
+            .await;
+            match wrote {
+                Ok(Ok(())) => {}
+                Ok(Err(shed)) => return Err(Stop::Refused(super::walk::scan_refusal(shed, None))),
+                Err(error) => {
+                    return Err(Stop::Refused(WalkRefusal::new(
+                        ErrorCode::Internal,
+                        format!("the page's rows could not be written: {error:?}"),
+                    )))
+                }
+            }
+            page.bytes = body.len();
+            page.rows = body.rows();
+            // the partitions and what they drew go with the tablet's page, here
+            return Ok(read.next);
+        }
+        page.bytes = page.bytes.saturating_add(read.bytes);
         page.rows = page
             .rows
             .saturating_add(read.partitions.iter().map(|partition| u64::from(partition.rows)).sum());
-        page.from_memory = page.from_memory.saturating_add(read.from_memory);
-        page.from_archives = page.from_archives.saturating_add(read.from_archives);
         // what the tablet's page drew past what it came to hold goes back before the next draws
         let mut keep = read.held_bytes.max(read.bytes);
         for permit in &mut read.drawn {
@@ -610,9 +694,7 @@ impl<D: ShoalDatabase> PageTask<D> {
         read.drawn.retain(|permit| permit.bytes() > 0);
         page.drawn.append(&mut read.drawn);
         page.partitions.append(&mut read.partitions);
-        // where the tablet's page stopped inside a partition is where the page did
-        page.position = std::mem::take(&mut read.position);
-        read.next
+        Ok(read.next)
     }
 }
 
@@ -663,6 +745,30 @@ where
         })?;
         if let Some(why) = call.ask.refusal() {
             return Err(WalkRefusal::new(ErrorCode::InvalidRequest, why));
+        }
+        // the spec is its table's filter and projection, and only a scan that keeps every row and
+        // every field is answered in partitions (F143)
+        let plain = match call.ask.spec.is_empty() {
+            true => None,
+            false => Some(
+                D::scan_plain(table, &call.ask.spec)
+                    .map_err(|why| WalkRefusal::new(ErrorCode::InvalidRequest, why))?,
+            ),
+        };
+        match (call.ask.body, plain) {
+            (ScanBody::Rows, None) => {
+                return Err(WalkRefusal::new(
+                    ErrorCode::InvalidRequest,
+                    "a scan answered in rows names no filter and projection",
+                ));
+            }
+            (ScanBody::Partitions, Some(false)) => {
+                return Err(WalkRefusal::new(
+                    ErrorCode::InvalidRequest,
+                    "a scan with a filter or a projection cannot be answered in partitions",
+                ));
+            }
+            _ => {}
         }
         // each tablet's host on this node: this executor's are read, the rest refused by name
         // the page belongs to the executor hosting the lowest of its tablets this node holds
@@ -715,6 +821,8 @@ where
             progress: call.progress.clone(),
             admitted: Instant::now(),
             full: false,
+            table,
+            steps: Steps::yielding(),
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();

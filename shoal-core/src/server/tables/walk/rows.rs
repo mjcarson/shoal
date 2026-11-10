@@ -1,0 +1,357 @@
+//! A scan page's answer in rows, as its shard writes it
+//! ([F143](../../../../../docs/src/features/scan-rows.md))
+//!
+//! A scan is answered in rows unless it asks for partitions: the page's partitions are read as
+//! the walk handed them out, each row held to the scan's filter and built as its projection, and
+//! the rows that pass written as a get's answer, [`GetRows`], in chunks of about a step's bytes,
+//! each a root of its own behind a [`ChunkHead`]. A whole row whose archive the page already
+//! holds is written from where it lies ([`RowRef`]), field by field, never materialized; a
+//! projection is built from its row's archive, only the fields it names read.
+//!
+//! # Invariants
+//!
+//! **A chunk is drawn from the scan budget before it is made**, by what its rows hold in the
+//! partitions they came from, and what it drew past what it came to is given back.
+//!
+//! **The page's steps are taken after every chunk**, so a page's rows never hold its shard's
+//! loop for more than a step's bytes of them.
+//!
+//! **A row a filter drops is read and never handed out, and counted as read.** A partition whose
+//! every row was dropped is in no chunk.
+
+use std::sync::Arc;
+
+use rkyv::rancor::Strategy;
+use rkyv::util::AlignedVec;
+use rkyv::Archive;
+
+use super::WalkedPartition;
+use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
+use crate::server::steps::{Steps, STEP};
+use crate::server::ServerError;
+use crate::shared::partitions::{ArchivedPartition, PartitionedRow};
+use crate::shared::protocol::scan::{padding_of, ChunkHead, CHUNK_HEAD_LEN};
+use crate::shared::queries::ScanSpec;
+use crate::shared::responses::{GetRows, RowGroup};
+use crate::shared::row_ref::RowRef;
+use crate::shared::traits::{ShoalProjection, ShoalTableSupport};
+
+/// A page's rows being written into its answer: what the scan budget shed, if a chunk found no
+/// room in it, or why a partition could not be written
+pub type Encoding<'a> = futures::future::LocalBoxFuture<'a, Result<Result<(), Shed>, ServerError>>;
+
+/// The zero bytes a chunk's root is padded with, as many as any root needs
+static PADDING: [u8; 16] = [0u8; 16];
+
+/// A page's answer in rows: each chunk's head and root, and what the chunks drew
+#[derive(Debug, Default)]
+pub struct RowsBody {
+    /// Each chunk's head, encoded
+    heads: Vec<[u8; CHUNK_HEAD_LEN]>,
+    /// Each chunk's root, a get's answer of some rows
+    roots: Vec<AlignedVec>,
+    /// The body's bytes, heads and padding included
+    len: u64,
+    /// The rows it hands out
+    rows: u64,
+    /// The distinct partitions its rows came from
+    partitions: u32,
+    /// The last partition a row of it came from
+    last: Option<u64>,
+    /// The rows read to make it, before the filter
+    rows_read: u64,
+    /// The partitions read to make it, those the filter left nothing of among them
+    partitions_read: u32,
+    /// The last partition read
+    last_read: Option<u64>,
+    /// What its chunks drew from the scan budget, given back when it is dropped
+    drawn: Vec<Permit>,
+}
+
+impl RowsBody {
+    /// The body's bytes, heads and padding included: the length an answer declares
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the body holds no chunk
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.heads.is_empty()
+    }
+
+    /// How many chunks the body holds
+    #[must_use]
+    pub fn chunks(&self) -> u32 {
+        // a page's chunks are held far below what a count can name
+        u32::try_from(self.heads.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The rows it hands out
+    #[must_use]
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// The distinct partitions its rows came from
+    #[must_use]
+    pub fn partitions(&self) -> u32 {
+        self.partitions
+    }
+
+    /// The rows read to make it, before the filter
+    #[must_use]
+    pub fn rows_read(&self) -> u64 {
+        self.rows_read
+    }
+
+    /// The partitions read to make it, those the filter left nothing of among them
+    #[must_use]
+    pub fn partitions_read(&self) -> u32 {
+        self.partitions_read
+    }
+
+    /// What the body's chunks drew from the scan budget
+    #[must_use]
+    pub fn drawn(&self) -> u64 {
+        self.drawn.iter().map(Permit::bytes).sum()
+    }
+
+    /// The body's bytes in order, each chunk its head, its root and its padding, nothing copied
+    pub fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        self.heads.iter().zip(&self.roots).flat_map(|(head, root)| {
+            [head.as_slice(), root.as_slice(), &PADDING[..padding_of(root.len())]]
+        })
+    }
+
+    /// The body copied into one buffer aligned as a client's is, for a reader in this process
+    #[must_use]
+    pub fn to_aligned(&self) -> AlignedVec {
+        let mut body = AlignedVec::with_capacity(usize::try_from(self.len).unwrap_or(0));
+        for part in self.parts() {
+            body.extend_from_slice(part);
+        }
+        body
+    }
+}
+
+/// A row a chunk will hand out: where it lies in its partition's archive, or built from it
+enum Found<'a, P: Archive> {
+    /// The whole row, written from where it lies
+    Archived(&'a <P as Archive>::Archived),
+    /// A projection built from its row, at its place in the chunk's scratch
+    Built(usize),
+}
+
+/// The chunk being gathered: its rows, the partitions they came from, and what they hold
+struct Gathering<'a, P: Archive> {
+    /// The rows, in order
+    found: Vec<Found<'a, P>>,
+    /// The projections built for it
+    scratch: Vec<P>,
+    /// The partitions its rows came from, in order
+    groups: Vec<RowGroup>,
+    /// About the bytes its rows hold where they lie
+    bytes: u64,
+}
+
+impl<P: Archive> Gathering<'_, P> {
+    /// A chunk of no rows yet
+    fn new() -> Self {
+        Gathering {
+            found: Vec::new(),
+            scratch: Vec::new(),
+            groups: Vec::new(),
+            bytes: 0,
+        }
+    }
+}
+
+/// Write some of a page's partitions into its answer in rows: every live row held to the scan's
+/// filter, built as its projection, and gathered into chunks of about a step's bytes
+///
+/// Returns what the scan budget shed, if a chunk found no room in it.
+///
+/// # Arguments
+///
+/// * `spec` - What the scan asks of each row
+/// * `partitions` - The partitions, as the walk handed them out, in key order
+/// * `open` - Whether the page stopped inside the last of them, which then ends no chunk
+/// * `body` - The page's answer so far
+/// * `budget` - The node's scan budget
+/// * `steps` - The page's steps, taken after every chunk
+/// * `given_up` - Whether the page's waiter gave it up, so a draw waiting for room stops
+///
+/// # Errors
+///
+/// Fails if a partition does not validate, or a chunk cannot be serialized.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn encode<R, P>(
+    spec: &ScanSpec<R>,
+    partitions: &[WalkedPartition],
+    open: bool,
+    body: &mut RowsBody,
+    budget: &Arc<Budget>,
+    steps: &mut Steps,
+    given_up: &dyn Fn() -> bool,
+) -> Result<Result<(), Shed>, ServerError>
+where
+    R: ShoalTableSupport + PartitionedRow,
+    P: ShoalProjection<Row = R>,
+    for<'r, 'a> GetRows<RowRef<'r, P>>: rkyv::Serialize<
+        Strategy<
+            rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'a>, rkyv::ser::sharing::Share>,
+            rkyv::rancor::Error,
+        >,
+    >,
+{
+    // a partition that does not validate is named by its key
+    let named = |key: u64, error: rkyv::rancor::Error| {
+        ServerError::GlommioGeneric(format!("walked partition {key:016x} does not validate as rows: {error}"))
+    };
+    let filter = spec.filters.as_ref();
+    let mut chunk = Gathering::<P>::new();
+    let last_partition = partitions.len().saturating_sub(1);
+    for (at, partition) in partitions.iter().enumerate() {
+        let key = partition.key;
+        if body.last_read != Some(key) {
+            body.partitions_read += 1;
+            body.last_read = Some(key);
+        }
+        let pieces = 1 + partition.more.len();
+        for (index, piece) in partition.pieces().enumerate() {
+            // the piece as its table's archived partition, validated where it lies
+            let archived = rkyv::access::<R::Partition, rkyv::rancor::Error>(piece).map_err(|error| named(key, error))?;
+            // about what one of its rows holds, which a chunk is filled by
+            let live = archived.live_values().count().max(1) as u64;
+            let each = (piece.len() as u64 / live).max(1);
+            for row in archived.live_values() {
+                body.rows_read += 1;
+                // a row the filter drops is read and never handed out
+                if filter.is_some_and(|filter| !R::is_filtered_archived(filter, row)) {
+                    continue;
+                }
+                // the whole row from where it lies, or its projection built from it
+                match P::ARCHIVED_IDENTITY {
+                    Some(identity) => chunk.found.push(Found::Archived(identity(row))),
+                    None => {
+                        chunk.scratch.push(P::from_archived(row));
+                        chunk.found.push(Found::Built(chunk.scratch.len() - 1));
+                    }
+                }
+                match chunk.groups.last_mut() {
+                    Some(group) if group.partition == key => group.len += 1,
+                    _ => chunk.groups.push(RowGroup { partition: key, len: 1 }),
+                }
+                chunk.bytes += each;
+                // a step's bytes of rows are a chunk, which ends inside this partition
+                if chunk.bytes >= STEP as u64 {
+                    let full = std::mem::replace(&mut chunk, Gathering::new());
+                    if let Err(shed) = flush(full, None, body, budget, steps, given_up).await? {
+                        return Ok(Err(shed));
+                    }
+                }
+            }
+            // a chunk that reached a step's bytes at a partition's end ends that partition, unless
+            // the page stopped inside it
+            let ended = index + 1 == pieces && !(open && at == last_partition);
+            if ended && chunk.bytes >= STEP as u64 {
+                let full = std::mem::replace(&mut chunk, Gathering::new());
+                if let Err(shed) = flush(full, Some(key), body, budget, steps, given_up).await? {
+                    return Ok(Err(shed));
+                }
+            }
+        }
+    }
+    // what is left is the last chunk, which ends its last partition unless the page stopped inside it
+    let through = chunk.groups.last().map(|group| group.partition).filter(|_| !open);
+    Ok(flush(chunk, through, body, budget, steps, given_up).await?)
+}
+
+/// Write a gathered chunk into the page's answer: drawn, serialized, its head made, a step taken
+///
+/// # Arguments
+///
+/// * `chunk` - The chunk's rows
+/// * `through` - The key the chunk ends, if it ends one
+/// * `body` - The page's answer so far
+/// * `budget` - The node's scan budget
+/// * `steps` - The page's steps
+/// * `given_up` - Whether the page's waiter gave it up
+async fn flush<P>(
+    chunk: Gathering<'_, P>,
+    through: Option<u64>,
+    body: &mut RowsBody,
+    budget: &Arc<Budget>,
+    steps: &mut Steps,
+    given_up: &dyn Fn() -> bool,
+) -> Result<Result<(), Shed>, ServerError>
+where
+    P: ShoalProjection,
+    for<'r, 'a> GetRows<RowRef<'r, P>>: rkyv::Serialize<
+        Strategy<
+            rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'a>, rkyv::ser::sharing::Share>,
+            rkyv::rancor::Error,
+        >,
+    >,
+{
+    // a chunk of no rows is no chunk
+    if chunk.found.is_empty() {
+        return Ok(Ok(()));
+    }
+    // drawn before it is made, by what its rows hold where they lie and room for its own shape
+    let room = chunk.bytes + chunk.bytes / 4 + 4096;
+    let mut permit = match budget.draw_until(room, DRAW_WAIT, given_up).await {
+        Ok(permit) => permit,
+        Err(shed) => return Ok(Err(shed)),
+    };
+    // a get's answer of rows that are still where their partitions hold them
+    let rows: Vec<RowRef<'_, P>> = chunk
+        .found
+        .iter()
+        .map(|found| match found {
+            Found::Archived(archived) => RowRef::archived(*archived),
+            Found::Built(at) => RowRef::new(&chunk.scratch[*at]),
+        })
+        .collect();
+    let count = rows.len();
+    let got = GetRows {
+        rows,
+        groups: chunk.groups.clone(),
+    };
+    let root = rkyv::to_bytes::<rkyv::rancor::Error>(&got)
+        .map_err(|error| ServerError::GlommioGeneric(format!("a scan's rows could not be serialized: {error}")))?;
+    drop(got);
+    // what it drew past what it came to goes back, and what it came to past its draw is drawn
+    let held = root.len() as u64 + CHUNK_HEAD_LEN as u64 + 16;
+    let mut more = None;
+    if held > permit.bytes() {
+        match budget.draw_until(held - permit.bytes(), DRAW_WAIT, given_up).await {
+            Ok(extra) => more = Some(extra),
+            Err(shed) => return Ok(Err(shed)),
+        }
+    } else {
+        permit.shrink_to(held);
+    }
+    let length = u32::try_from(root.len())
+        .map_err(|_| ServerError::GlommioGeneric("a scan's chunk of rows is past what a chunk can hold".into()))?;
+    let head = ChunkHead::rows(length, u32::try_from(count).unwrap_or(u32::MAX), through);
+    // the partitions it hands rows of, one that goes on from the chunk before counted once
+    for group in &chunk.groups {
+        if body.last != Some(group.partition) {
+            body.partitions += 1;
+            body.last = Some(group.partition);
+        }
+    }
+    body.len += CHUNK_HEAD_LEN as u64 + head.padded();
+    body.rows += count as u64;
+    body.heads.push(head.encode());
+    body.drawn.push(permit);
+    body.drawn.extend(more);
+    let made = root.len();
+    body.roots.push(root);
+    // the chunk's work counted into a step, which a scan's page yields at
+    steps.take(made).await;
+    Ok(Ok(()))
+}

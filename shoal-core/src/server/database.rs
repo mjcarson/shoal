@@ -440,6 +440,44 @@ where
         bounds: &crate::server::tables::walk::WalkBounds,
     ) -> Result<crate::server::tables::walk::PendingWalk, ServerError>;
 
+    /// Whether a scan's spec of a table keeps every row and every field, the only scan answered
+    /// in partitions ([F143](../../../docs/src/features/scan-rows.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `spec` - The scan's spec, as a page carried it
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are not the table's filter and projection, by name, or a table no scan reads.
+    fn scan_plain(table: Self::TableNames, spec: &[u8]) -> Result<bool, &'static str>;
+
+    /// Write some of a scan page's partitions of a table into its answer in rows, each row held
+    /// to the spec's filter and built as its projection (F143)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `spec` - The scan's spec, as a page carried it
+    /// * `partitions` - The partitions, as the walk handed them out, in key order
+    /// * `open` - Whether the page stopped inside the last of them
+    /// * `body` - The page's answer so far
+    /// * `budget` - The node's scan budget, which each chunk is drawn from before it is made
+    /// * `steps` - The page's steps, taken after every chunk
+    /// * `given_up` - Whether the page's waiter gave it up
+    #[allow(clippy::too_many_arguments)]
+    fn scan_rows<'a>(
+        table: Self::TableNames,
+        spec: &'a [u8],
+        partitions: &'a [crate::server::tables::walk::WalkedPartition],
+        open: bool,
+        body: &'a mut crate::server::tables::walk::rows::RowsBody,
+        budget: &'a std::sync::Arc<crate::server::budget::Budget>,
+        steps: &'a mut crate::server::steps::Steps,
+        given_up: &'a dyn Fn() -> bool,
+    ) -> crate::server::tables::walk::rows::Encoding<'a>;
+
     /// Whether a table holds any partition of a tablet, resident or archived, from counts it
     /// keeps and never from a read
     ///

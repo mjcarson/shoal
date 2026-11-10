@@ -207,6 +207,7 @@
   - [F140. The scan frames, the resume token and the scan privilege's name](features/scan-frames.md)
   - [F141. A scan's page over a shard's tablets, and its bounds](features/scan-pages-over-tablets.md)
   - [F142. A sorted partition too large for a page, split across pages](features/split-partitions.md)
+  - [F143. A scan answered in rows, and a scan struct beside each get](features/scan-rows.md)
 
 # Direction
 

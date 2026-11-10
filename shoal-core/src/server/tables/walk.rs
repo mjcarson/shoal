@@ -42,6 +42,7 @@ use tracing::instrument;
 
 pub mod body;
 mod reads;
+pub mod rows;
 
 pub use reads::{READS_IN_FLIGHT, RUN_GAP, RUN_SPAN};
 pub use body::PartitionBody;

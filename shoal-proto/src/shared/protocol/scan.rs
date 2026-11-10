@@ -27,6 +27,7 @@
 //! is refused by name and none of it is read.
 
 pub mod frames;
+pub mod rows;
 pub mod token;
 
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub use frames::{
     SCAN_MAX_POSITION_BYTES, SCAN_MAX_ROWS, SCAN_MAX_SPEC_BYTES, SCAN_MAX_WORK_BYTES,
     SCAN_PAGE_HEAD_LEN,
 };
+pub use rows::RowsPage;
 pub use token::{ScanIdentity, ScanToken, TokenError};
 
 use std::marker::PhantomData;
@@ -173,6 +175,26 @@ impl ChunkHead {
             kind: ChunkKind::Piece,
             flags,
             through,
+        }
+    }
+
+    /// The head of a chunk of rows of an answer in rows
+    /// ([F143](../../../../docs/src/features/scan-rows.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `length` - Its root's bytes
+    /// * `rows` - The rows in it
+    /// * `through` - The last key whose rows end in this chunk, none when it ends inside the
+    ///   only partition it holds rows of
+    pub fn rows(length: u32, rows: u32, through: Option<u64>) -> Self {
+        // a chunk that ends a partition says which, and one that ends inside its only one says none
+        ChunkHead {
+            length,
+            rows,
+            kind: ChunkKind::Rows,
+            flags: if through.is_some() { CHUNK_THROUGH } else { 0 },
+            through: through.unwrap_or(0),
         }
     }
 

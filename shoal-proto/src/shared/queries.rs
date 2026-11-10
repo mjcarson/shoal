@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 mod condition;
 pub mod parser;
+pub mod scan;
 mod sorted;
 mod unsorted;
 
@@ -14,6 +15,7 @@ use crate::client::ShqlParseError;
 use super::traits::{QuerySupport, RkyvSupport};
 
 pub use condition::*;
+pub use scan::{ScanSpec, TableScan};
 pub use sorted::*;
 pub use unsorted::*;
 
