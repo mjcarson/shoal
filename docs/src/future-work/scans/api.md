@@ -144,9 +144,13 @@ privilege.
 Privileges are written as names, and a node that reads a name it does not know refuses it
 (`shoal-proto/src/shared/grants.rs:207-214`, `:263-281`). A committed grant naming `scan` would fail to
 read on a member built before it, so **`scan` is grantable only once the scans' wire version is
-activated** ([W4](cursor-and-pages.md#capability-and-activation)). Whether `all` comes to include it is
+activated** ([W4](cursor-and-pages.md#capability-and-activation)). ~~Whether `all` comes to include it is
 [Q39](contract.md#questions-to-answer)'s, decided at that gate: including it widens every grant of
-`all` made before scans existed, and leaving it out makes `all` mean less than everything.
+`all` made before scans existed, and leaving it out makes `all` mean less than everything.~~
+**`all` includes `scan`**, [Q39](contract.md#questions-to-answer), settled with the user on 2026-11-10
+ahead of M24's grant: `all` is read, write and scan, so a grant of `all` made before scans existed
+reaches a scan of its table, and an operator who wants an application to get rows by key and never
+read everything writes `[read, write]`.
 
 ### Node counters
 

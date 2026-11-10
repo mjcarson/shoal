@@ -52,7 +52,8 @@ scan's: a twin of the arm with its scan paced to almost nothing rose as far
 ([Resolved #359](../../appendix/resolved/the-cells-own-climb.md)). **M23 closed on 2026-11-04**, decided with the user
 ([the decisions](m23-exit.md#decided-with-the-user-2026-11-04)): the read clause held against that
 twin, and the step clause met with its remainders apart, each after M23. Every box of
-[Finishing M23](#finishing-m23) is green. M24 is next. Since 2026-11-06 Q35 is settled with the user
+[Finishing M23](#finishing-m23) is green. M24 is next, under way since 2026-11-10 and drawn down to its
+steps under [Finishing M24](#finishing-m24). Since 2026-11-06 Q35 is settled with the user
 ([its record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)): rows encoded on the shard by
 default, and partitions for an unfiltered, unprojected scan that asks, which the box *Whole partitions in
 answers* ~~builds with M24~~ built ahead of it the same day, and its box is green
@@ -140,7 +141,7 @@ flowchart TB
     X17b["✅ X17 A page rebuilt: plan,<br>encodes, positions"]:::done
     X18["✅ X18 Table reads paced<br>by idle time"]:::done
     X19["✅ X19 The edges"]:::done
-    Q39["Q39 decided<br>with the user"]
+    Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
     X21["X21 Declared order,<br>priced"]
     X22["X22 The ordered listing,<br>two ways"]
     M23["✅ M23 The walk rebuilt<br>for load"]:::done
@@ -158,6 +159,7 @@ flowchart TB
     X18 --> M23
     X19 --> M24
     X19 --> M26
+    Q39 --> M24
     Q39 --> M25
     M25 --> M26
     M25 --> X21 --> M27
@@ -300,6 +302,42 @@ M23. Items 348 and 349, also found by the
 exit's rounds, are not M23's: each was the same before M23. Item 349 is drawn below, ~~and~~ fixed since 2026-11-05
 ([Resolved #349](../../appendix/resolved/shed-pages-logged-quietly.md)), and item 348,
 the object store's, on [its plan's diagram](../../object-storage/whats-left-todo.md#the-gates).
+
+## Finishing M24
+
+M24's plan was agreed with the user on 2026-11-10. Three things were decided with it:
+
+- **The lab exit is part of the gate**: M24 is built, its exit run on the lab, and only then marked
+  delivered, as M23 was.
+- **`all` includes `scan`**, which settles [Q39](contract.md#questions-to-answer) ahead of M25, since
+  M24 reads the `scan` privilege from a standalone node's file and has to say what `all` means there.
+- **M24 is built in steps, a feature page and a commit each**, drawn here in the order they are built.
+
+Each step lands with its acceptance rows passing. The frames come first, since every later step speaks
+them; the page over a shard's tablets, with its bounds and the split of a sorted partition across pages,
+is the engine's half and is proven in process before anything is on a wire; the answer in rows follows
+it, then the page served to a connection, the client's driver, and what a caller sees: SHQL's `SCAN`,
+`shoalctl`'s paging, the bench's client scan and the example. The exit is a workspace run and its
+counts, a security review of the gate's changes, the reference cell before and after on a Zen1 host,
+and the budget beside a client's scan over the wire to a standalone node on the lab
+([the milestones page](milestones.md#m24-scans-on-one-node) has its evidence).
+
+```mermaid
+flowchart LR
+    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
+    S1["F140 The scan frames,<br>the token, the grant's name"]
+    S2["F141 A page over a shard's<br>tablets, its bounds, the split"]
+    S3["F142 The answer in rows,<br>a scan struct a table"]
+    S4["F143 The page on the wire:<br>refusals, cancel, the draw"]
+    S5["F144 The client's driver:<br>streams, tokens, split"]
+    S6["F145 SHQL's SCAN, shoalctl,<br>the bench, the example"]
+    Run24["The workspace run, the counts,<br>a security review"]
+    AB24["The reference cell before<br>and after, on a Zen1 host"]
+    Exit24["The exit's rounds<br>on the lab"]
+    M24["M24 Scans on<br>one node"]
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    S6 --> Run24 --> AB24 --> Exit24 --> M24
+```
 
 ## The work beside the gates
 
@@ -714,7 +752,7 @@ filed before W1 was written and fixed the same day: one bucket a node. The rest 
 
 Every piece of work above in one diagram, from the contract to the ordered listing: W1's rows,
 including the optional ones its own page lists, every spike, every question a gate is closed by, each
-gate, M23's steps and its exit, [W42](scan-speed.md#the-order)'s levers, the work beside the gates,
+gate, M23's steps and its exit, M24's steps and its exit, [W42](scan-speed.md#the-order)'s levers, the work beside the gates,
 and everything found on the way. W1's optional counters of walks are F123, M23's first step, and its
 optional sort keys of any `Ord` type are Resolved #42, #207 and F131 (2026-11-05). It reads
 top to bottom. A column with a title is a set of boxes with no order among them, and an arrow to its
@@ -803,6 +841,17 @@ flowchart TB
     I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
     O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
     Floor["✅ A scan budget of at least<br>the largest row"]:::done
+    subgraph m24steps["M24's steps and its exit"]
+        S1["F140 The scan frames,<br>the token, the grant's name"]
+        S2["F141 A page over a shard's<br>tablets, its bounds, the split"]
+        S3["F142 The answer in rows,<br>a scan struct a table"]
+        S4["F143 The page on the wire:<br>refusals, cancel, the draw"]
+        S5["F144 The client's driver:<br>streams, tokens, split"]
+        S6["F145 SHQL's SCAN, shoalctl,<br>the bench, the example"]
+        Run24["The workspace run, the counts,<br>a security review"]
+        AB24["The reference cell before<br>and after, on a Zen1 host"]
+        Exit24["The exit's rounds<br>on the lab"]
+    end
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]
         direction LR
@@ -813,7 +862,7 @@ flowchart TB
         Principal["A count of scans<br>a principal"]
     end
     Q38["Q38 Which copies a scan<br>reads, and its levels"]
-    Q39["Q39 decided<br>with the user"]
+    Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
     M25["M25 Scans across<br>a cluster"]
     subgraph after25["After M25"]
         direction LR
@@ -909,14 +958,18 @@ flowchart TB
     I241 -.-> M23
     M23 --> after23
     M23 -.-> after23opt
-    M23 --> M24 --> M25 --> M26 --> M28
-    Q35 --> M24
-    Q36 --> M24
-    Whole --> M24
-    X19 --> M24
-    X19 --> Bounded --> I373 --> M24
-    X19 --> O162 --> M24
-    X19 --> Floor --> M24
+    M23 --> m24steps
+    M24 --> M25 --> M26 --> M28
+    Q35 --> m24steps
+    Q36 --> m24steps
+    Q39 --> m24steps
+    Whole --> m24steps
+    X19 --> m24steps
+    X19 --> Bounded --> I373 --> m24steps
+    X19 --> O162 --> m24steps
+    X19 --> Floor --> m24steps
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    S6 --> Run24 --> AB24 --> Exit24 --> M24
     M24 --> after24
     Q38 --> M25
     Q39 --> M25

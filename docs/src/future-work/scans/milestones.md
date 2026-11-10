@@ -36,7 +36,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M22 | ✅ The harness and the facts: the bench's scan, the fixture's oracle, the baseline, delivered 2026-10-30 (F122) | — | The bench's scan kind and `scan` event |
 | M23 | ✅ The walk rebuilt for load, the drivers moved onto it, judged by the budget and, since W42, by a scan's own rate and cost, delivered 2026-11-04 (F123 to F130) | Q33, Q34, Q37's default, Q62 | The scan class, the budget, device pacing, an admission class; one operation a record read, merges written in key order |
 | M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
-| M25 | Scans across a cluster: copies, floors, refusals, activation | Q38, Q39 | — |
+| M25 | Scans across a cluster: copies, floors, refusals, activation | Q38, ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | A listing's fields kept apart from inline bytes (X19's decision) |
 | M27 | Ordered scans by declared order | Q40 | — |
 | M28 | The ordered listing | Q41 | — |
@@ -276,7 +276,8 @@ reported.
 
 ### M25. Scans across a cluster
 
-**Closed before it.** Q38, copies and levels; Q39, whether `all` includes `scan`, with the user.
+**Closed before it.** Q38, copies and levels; Q39, whether `all` includes `scan`, with the user: ✅ settled
+2026-11-10, ahead of M24's grant, `all` includes `scan` ([the questions](contract.md#questions-to-answer)).
 
 **Delivers.**
 - The driver over a cluster: voters only, followers first and spread, floors a group, one barrier a

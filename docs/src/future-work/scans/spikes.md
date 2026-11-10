@@ -184,7 +184,7 @@ timeout. Recorded on W13 as [evidence for Q33, Q34 and Q37](contract.md#x20-run-
 | --- | --- |
 | M23 | Q33, Q34, ~~and~~ Q37's default and Q62, by X16, X17, X18 and X37 |
 | M24 | ~~Q35 and Q36, by X17, X19 and design~~ Q35 settled 2026-11-06 by X17 and design, with the user ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)), and Q36 the same day by design, with the user's leave to settle it before X19 ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)); ~~X19's bounds, and whether a sorted partition is split across pages~~ X19's bounds and the split, decided 2026-11-07 with the user ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
-| M25 | Q38 by design, and Q39 with the user |
+| M25 | Q38 by design, and ~~Q39 with the user~~ Q39 settled with the user on 2026-11-10, ahead of M24's grant: `all` includes `scan` |
 | M26 | ~~What a listing reads, by X19~~ Decided 2026-11-07 by X19 and the user: a listing's fields kept apart from inline bytes, required before M26 ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
 | M27 | Q40, by X21 |
 | M28 | Q41, by X22 |
