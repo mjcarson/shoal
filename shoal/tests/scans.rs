@@ -1,0 +1,830 @@
+//! Integration tests for the client's scan driver (F145)
+//!
+//! `client.scan(FilmScan::new())` reads a table whole from a standalone node, a page at a time
+//! ([F145](../../docs/src/features/scan-driver.md)). These drive the client itself: what a short
+//! or empty page does, what a resume token resumes and refuses, what a page cut off or damaged on
+//! its way does, how a node's executors are learned, a scan cut in parts, a scan beside writes
+//! held to the scan oracle, its grant, and its frames under kernel TLS.
+//!
+//! Several of them count a node's executors' pages or ride a forwarder, so every test takes a turn.
+
+use deepsize2::DeepSizeOf;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::client::{Errors, Shoal};
+use shoal::server::conf::Auth;
+use shoal::shared::auth::Credentials;
+use shoal::shared::grants::Privileges;
+use shoal::shared::placement::tablet_of;
+use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::scan::{ScanToken, TabletSet, TokenError, SCAN_DATA_FRAME_BYTES};
+use shoal::shared::protocol::stats::ScanFigures;
+use shoal::shared::protocol::{self, handshake, MessageType};
+use shoal::shared::traits::PartitionKeySupport;
+use shoal::storage::FileSystem;
+use shoal::tables::PersistentUnsortedTable;
+use shoal::ShoalPool;
+use shoal_derive::{db, ShoalProjection, ShoalUnsortedTable};
+use shoal_model::scan::{check, ScanHistory, ScanPage as ModelPage, ScanWrite};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+mod utils;
+
+use utils::TestError;
+
+/// A row with a field a scan can filter on
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "DriveDb")]
+pub struct Film {
+    /// The partition key
+    #[shoal(partition)]
+    pub id: u64,
+    /// The year it came out, which a scan can filter on
+    #[shoal(filter)]
+    pub year: u32,
+    /// Its title
+    pub title: String,
+    /// Some bytes, so a row has a size
+    pub body: String,
+}
+
+/// A film's title alone
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, Eq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "Film")]
+pub struct FilmTitle {
+    /// The film
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its title
+    pub title: String,
+}
+
+/// A row of another table, which no token of a scan of films resumes
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "DriveDb")]
+pub struct Actor {
+    /// The partition key
+    #[shoal(partition)]
+    pub id: u64,
+    /// Their name
+    pub name: String,
+}
+
+/// A schema of two tables
+#[db]
+pub struct DriveDb {
+    /// The table the scans read
+    #[shoal(projections(FilmTitle))]
+    pub films: PersistentUnsortedTable<Film, FileSystem>,
+    /// Another table
+    pub actors: PersistentUnsortedTable<Actor, FileSystem>,
+}
+
+/// The lock every test takes a turn by
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Take a turn
+fn turn() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A film whose body is some bytes long
+///
+/// # Arguments
+///
+/// * `id` - The film
+/// * `body` - How long its body is
+fn film(id: u64, body: usize) -> Film {
+    Film {
+        id,
+        year: 1980 + (id % 40) as u32,
+        title: format!("film {id}"),
+        body: "b".repeat(body),
+    }
+}
+
+/// Write some films
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `rows` - The films
+async fn load(client: &Shoal<DriveDbClient>, rows: &[Film]) -> Result<(), TestError> {
+    for chunk in rows.chunks(200) {
+        let mut bundle = client.query();
+        for row in chunk {
+            bundle = bundle.add(row.clone());
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write failed");
+        }
+    }
+    Ok(())
+}
+
+/// Start a node of two executors and write some films to it
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage directory
+/// * `films` - How many films
+/// * `body` - How long each one's body is
+async fn start(
+    temp_dir: &tempfile::TempDir,
+    films: u64,
+    body: usize,
+) -> Result<(Shoal<DriveDbClient>, ShoalPool<DriveDb>, String, Vec<Film>), TestError> {
+    let conf = utils::build_config(temp_dir);
+    let (client, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
+    let rows: Vec<Film> = (0..films).map(|id| film(id, body)).collect();
+    load(&client, &rows).await?;
+    let addr = pool.bound_addr().to_string();
+    Ok((client, pool, addr, rows))
+}
+
+/// The ids of some films, which must each be there once
+///
+/// # Arguments
+///
+/// * `rows` - The films a scan handed out
+fn ids_once(rows: &[Film]) -> BTreeSet<u64> {
+    let ids: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids.len(), rows.len(), "a scan handed a film out twice");
+    ids
+}
+
+/// What a forwarder does to the first data frame a server sends through it
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meddle {
+    /// Write half of it and end the connection
+    Cut,
+    /// Change the length its first chunk's head declares
+    Damage,
+}
+
+/// A forwarder between a client and a node that meddles once with a page's body
+struct Meddler {
+    /// The address a client dials
+    addr: String,
+    /// Whether it has meddled
+    done: Arc<AtomicBool>,
+    /// The loop accepting connections
+    acceptor: JoinHandle<()>,
+}
+
+impl Meddler {
+    /// Start a forwarder to a node
+    ///
+    /// # Arguments
+    ///
+    /// * `server` - The node every connection is joined to
+    /// * `meddle` - What it does to the first data frame the node sends
+    async fn start(server: &str, meddle: Meddle) -> Result<Self, TestError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let done = Arc::new(AtomicBool::new(false));
+        let (server, done_by) = (server.to_owned(), done.clone());
+        let acceptor = tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                let (server, done) = (server.clone(), done_by.clone());
+                tokio::spawn(async move {
+                    let Ok(outbound) = TcpStream::connect(&server).await else {
+                        return;
+                    };
+                    let (mut from_client, mut to_client) = inbound.into_split();
+                    let (mut from_server, mut to_server) = outbound.into_split();
+                    // what the client sends goes on as it is
+                    let up = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                    });
+                    // what the node sends is read a frame at a time
+                    let _ = relay(&mut from_server, &mut to_client, meddle, &done).await;
+                    // either end ending ends both
+                    up.abort();
+                });
+            }
+        });
+        Ok(Meddler { addr, done, acceptor })
+    }
+
+    /// Whether it has meddled with a frame
+    fn meddled(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Meddler {
+    /// Stop accepting
+    fn drop(&mut self) {
+        self.acceptor.abort();
+    }
+}
+
+/// Pass a node's frames to a client, meddling with the first data frame once
+///
+/// # Arguments
+///
+/// * `from` - The node's half
+/// * `to` - The client's half
+/// * `meddle` - What to do to the first data frame
+/// * `done` - Whether a frame was meddled with already, on any connection
+async fn relay(
+    from: &mut tokio::net::tcp::OwnedReadHalf,
+    to: &mut tokio::net::tcp::OwnedWriteHalf,
+    meddle: Meddle,
+    done: &AtomicBool,
+) -> Result<(), TestError> {
+    // the handshake's answer has no id
+    let mut hello = [0u8; handshake::HANDSHAKE_FRAME_LEN];
+    from.read_exact(&mut hello).await?;
+    to.write_all(&hello).await?;
+    loop {
+        let mut preamble = [0u8; protocol::RESPONSE_PREAMBLE_LEN];
+        from.read_exact(&mut preamble).await?;
+        let frame = protocol::decode_server_frame(&preamble, protocol::DEFAULT_MAX_FRAME_BYTES)?;
+        let mut rest = vec![0u8; frame.rest_len];
+        from.read_exact(&mut rest).await?;
+        // the first data frame any connection carries, once
+        if frame.header.kind == MessageType::Data && !done.swap(true, Ordering::SeqCst) {
+            match meddle {
+                Meddle::Cut => {
+                    // half of the frame, then nothing: both sockets close as this returns
+                    to.write_all(&preamble).await?;
+                    to.write_all(&rest[..rest.len() / 2]).await?;
+                    to.flush().await?;
+                    return Ok(());
+                }
+                // past the frame's offset, its first chunk's head begins with its length
+                Meddle::Damage => rest[8] ^= 0x10,
+            }
+        }
+        to.write_all(&preamble).await?;
+        to.write_all(&rest).await?;
+    }
+}
+
+/// A short or empty page never ends a scan
+///
+/// A filter that keeps ten films of four hundred, read in pages bounded to a few rows and little
+/// work, so most pages hand out nothing. The scan ends only once every tablet is finished, and
+/// hands out every film the filter keeps (ScyllaDB's bug 8203 is the cautionary tale).
+#[tokio::test]
+async fn a_short_or_empty_page_never_ends_a_scan() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 400, 2_000).await?;
+    let filter = FilmFilter {
+        year: Some(vec![1985]),
+        ..Default::default()
+    };
+    let mut scan = client
+        .scan(FilmScan::new().filters(filter))
+        .page(3, 64 << 10, 64 << 10)
+        .start()
+        .await?;
+    let (mut got, mut pages, mut empty, mut after_empty) = (Vec::new(), 0, 0, 0);
+    while let Some(page) = scan.next_page().await {
+        let page = page?;
+        pages += 1;
+        // a page that came after an empty one is the scan going on past it
+        after_empty += usize::from(empty > 0 && !page.is_empty());
+        empty += usize::from(page.is_empty());
+        got.extend(page);
+    }
+    let expected: BTreeSet<u64> = rows.iter().filter(|row| row.year == 1985).map(|row| row.id).collect();
+    assert_eq!(ids_once(&got), expected);
+    assert!(empty > 0, "no page of {pages} was empty, so the test proved nothing");
+    assert!(after_empty > 0, "no page with rows came after an empty one");
+    assert!(scan.is_done());
+    // a scan of a table that holds nothing ends too, having handed out nothing
+    let mut none = client.scan(ActorScan::new()).start().await?;
+    assert!(none.next().await.is_none());
+    assert!(none.stats().pages >= 1);
+    drop(pool);
+    Ok(())
+}
+
+/// A resume token resumes its scan on another client, and is refused for another table, another
+/// filter and when damaged, each by name before any page is sent
+#[tokio::test]
+async fn a_resume_token_resumes_and_is_refused_for_another_table() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, rows) = start(&temp_dir, 600, 2_000).await?;
+    // part of a scan, by whole pages
+    let mut scan = client.scan(FilmScan::new()).page(50, 0, 0).start().await?;
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        got.extend(scan.next_page().await.expect("the scan has pages left")?);
+    }
+    // and some rows of the next page, which the checkpoint does not cover
+    let covered = scan.checkpoint();
+    let stray = scan.next().await.expect("the scan has rows left")?;
+    assert_eq!(scan.rows_past_checkpoint(), 1);
+    assert_eq!(scan.checkpoint(), covered, "a page handed out in part moved the checkpoint");
+    drop(scan);
+    assert!(!got.is_empty() && got.len() < rows.len());
+    // another client goes on from the token, and hands out exactly what the first had not
+    let other = Shoal::<DriveDbClient>::new(&addr).await?;
+    let mut resumed = other.resume(&covered, FilmScan::new())?.start().await?;
+    let mut rest = Vec::new();
+    while let Some(row) = resumed.next().await {
+        rest.push(row?);
+    }
+    assert!(rest.contains(&stray), "a row past the checkpoint was not handed out again");
+    got.extend(rest);
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids_once(&got), expected);
+    // the token is another table's, another filter's, another body's, or not a token
+    let refused = |outcome: Option<Errors>| match outcome {
+        Some(Errors::ScanToken(error)) => error,
+        other => panic!("a token was not refused by name: {other:?}"),
+    };
+    assert_eq!(
+        refused(other.resume(&covered, ActorScan::new()).err()),
+        TokenError::WrongFingerprint
+    );
+    let filter = FilmFilter {
+        year: Some(vec![1985]),
+        ..Default::default()
+    };
+    assert_eq!(
+        refused(other.resume(&covered, FilmScan::new().filters(filter)).err()),
+        TokenError::WrongSpec
+    );
+    assert_eq!(
+        refused(other.resume(&covered, FilmScan::new().partitions()).err()),
+        TokenError::WrongSpec
+    );
+    let mut damaged = covered.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    assert!(matches!(
+        refused(other.resume(&damaged, FilmScan::new()).err()),
+        TokenError::Damaged(_)
+    ));
+    drop(pool);
+    Ok(())
+}
+
+/// A page cut off mid answer is asked again from where it began, and hands out nothing twice
+///
+/// The forwarder writes half of the first data frame of a page's body and ends the connection.
+/// None of that page's rows were handed on, so the page asked again under a fresh id hands them
+/// out once.
+#[tokio::test]
+async fn a_page_cut_off_mid_answer_is_asked_again_and_hands_out_nothing_twice() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (_direct, pool, addr, rows) = start(&temp_dir, 300, 8_000).await?;
+    let meddler = Meddler::start(&addr, Meddle::Cut).await?;
+    let client = Shoal::<DriveDbClient>::new(&meddler.addr).await?;
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert!(meddler.meddled(), "no data frame went through the forwarder");
+    assert!(scan.stats().asked_again >= 1, "the cut page was not asked again");
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids_once(&got), expected);
+    assert_eq!(got.len(), rows.len());
+    drop(pool);
+    Ok(())
+}
+
+/// An answer that cannot be right ends its scan by name, having handed out none of its rows, and
+/// the scan's token resumes it
+#[tokio::test]
+async fn an_answer_that_cannot_be_right_ends_its_scan_by_name() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (direct, pool, addr, rows) = start(&temp_dir, 300, 8_000).await?;
+    let meddler = Meddler::start(&addr, Meddle::Damage).await?;
+    let client = Shoal::<DriveDbClient>::new(&meddler.addr).await?;
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    let (mut got, mut ended) = (Vec::new(), None);
+    while let Some(row) = scan.next().await {
+        match row {
+            Ok(row) => got.push(row),
+            Err(error) => {
+                assert!(ended.is_none(), "a scan that ended went on");
+                ended = Some(error);
+            }
+        }
+    }
+    assert!(meddler.meddled());
+    // refused by name, and not as a server's refusal: the client found it
+    let error = ended.expect("the scan ended by an error");
+    assert!(!matches!(error, Errors::Server { .. }), "{error:?}");
+    assert!(error.to_string().contains("chunk") || error.to_string().contains("scan"), "{error}");
+    assert!(scan.is_done());
+    // what it handed out and what its token resumes are the table, each film once
+    let mut resumed = direct.resume(&scan.checkpoint(), FilmScan::new())?.start().await?;
+    while let Some(row) = resumed.next().await {
+        got.push(row?);
+    }
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids_once(&got), expected);
+    drop(pool);
+    Ok(())
+}
+
+/// A tablet another executor hosts is asked in a stream of its own
+///
+/// A node of two executors: the scan's first page is refused the other executor's tablets
+/// `HostedElsewhere`, which become a stream, and both streams read the table between them. In
+/// rows and in partitions the scan hands out the same films.
+#[tokio::test]
+async fn a_tablet_another_shard_hosts_is_asked_in_a_stream_of_its_own() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 800, 2_000).await?;
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    let mut scan = client.scan(FilmScan::new()).streams_per_shard(1).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert_eq!(ids_once(&got), expected);
+    let stats = scan.stats();
+    assert!(stats.hosted_elsewhere > 0, "no tablet was another executor's: {stats:?}");
+    assert_eq!(stats.streams, 2, "a stream an executor: {stats:?}");
+    // the same films in partitions
+    let mut scan = client.scan(FilmScan::new().partitions()).start().await?;
+    let mut whole = Vec::new();
+    while let Some(row) = scan.next().await {
+        whole.push(row?);
+    }
+    whole.sort_by_key(|row| row.id);
+    got.sort_by_key(|row| row.id);
+    assert_eq!(whole, got);
+    // and a projection of them, by a filter
+    let filter = FilmFilter {
+        year: Some(vec![1990, 1991]),
+        ..Default::default()
+    };
+    let mut scan = client
+        .scan(FilmScan::new().filters(filter).projection::<FilmTitle>().limit(7))
+        .start()
+        .await?;
+    let mut titles = Vec::new();
+    while let Some(row) = scan.next().await {
+        titles.push(row?);
+    }
+    assert_eq!(titles.len(), 7, "a scan hands out no more than its limit");
+    assert!(titles.iter().all(|title| matches!(1980 + title.id % 40, 1990 | 1991)));
+    drop(pool);
+    Ok(())
+}
+
+/// A scan split in parts reads every tablet once
+#[tokio::test]
+async fn a_scan_split_in_parts_reads_every_tablet_once() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 800, 2_000).await?;
+    let parts = client.scan(FilmScan::new()).split(3);
+    assert_eq!(parts.len(), 3);
+    // the parts' tablets are disjoint and are every tablet
+    let mut seen = TabletSet::new();
+    for part in &parts {
+        for tablet in part.reads().iter() {
+            assert!(!seen.contains(tablet), "tablet {tablet} is in two parts");
+            seen.insert(tablet);
+        }
+    }
+    assert_eq!(seen, TabletSet::all());
+    // each part run by a worker of its own
+    let workers = parts.into_iter().map(|part| async move {
+        let mut scan = part.start().await?;
+        let mut got = Vec::new();
+        while let Some(row) = scan.next().await {
+            got.push(row?);
+        }
+        Ok::<_, Errors>(got)
+    });
+    let mut got = Vec::new();
+    for part in futures::future::join_all(workers).await {
+        let part = part?;
+        // a part's films are those of its own tablets
+        got.extend(part);
+    }
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids_once(&got), expected);
+    drop(pool);
+    Ok(())
+}
+
+/// A scan beside writes and deletes hands out every live partition once, held to the scan oracle
+///
+/// One writer sets and removes films in a few tablets while each of those tablets is scanned a
+/// page at a time. The test's own count of acknowledged writes is the clock: a write's index is
+/// its place in the writer's order, and a page's boundary is the count when its page was asked
+/// for, which the page read no earlier than. The oracle judges P20 to P22 from that history.
+#[tokio::test]
+async fn a_scan_hands_out_every_live_partition_once() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 0, 0).await?;
+    // films of four tablets, enough in each for several pages
+    let mut by_tablet: BTreeMap<u16, Vec<u64>> = BTreeMap::new();
+    for id in 0..400_000u64 {
+        let tablet = tablet_of(film(id, 0).get_partition_key()) as u16;
+        if tablet % 1024 == 7 {
+            by_tablet.entry(tablet).or_default().push(id);
+        }
+    }
+    assert_eq!(by_tablet.len(), 4);
+    let ids: Vec<u64> = by_tablet.values().flatten().copied().collect();
+    // the clock: how many writes were acknowledged, and every write in the writer's order
+    let acked = Arc::new(AtomicU64::new(0));
+    let writes = Arc::new(Mutex::new(Vec::<ScanWrite>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    // one write: a film set to a value, or removed
+    async fn write(
+        client: &Shoal<DriveDbClient>,
+        id: u64,
+        value: Option<u64>,
+        acked: &AtomicU64,
+        writes: &Mutex<Vec<ScanWrite>>,
+    ) -> Result<(), TestError> {
+        let key = film(id, 0).get_partition_key();
+        let index = acked.load(Ordering::SeqCst) + 1;
+        // recorded before it is sent, since a page may read it before its answer comes back
+        writes.lock().unwrap().push(ScanWrite {
+            group: 1,
+            tablet: tablet_of(key) as u16,
+            key,
+            index,
+            value,
+        });
+        match value {
+            Some(value) => {
+                let mut row = film(id, 300);
+                row.year = value as u32;
+                client.send_one(row).await?;
+            }
+            None => {
+                client.send_one(FilmDelete::new(id)).await?;
+            }
+        }
+        acked.store(index, Ordering::SeqCst);
+        Ok(())
+    }
+    // every film written once before the scan begins
+    for id in &ids {
+        write(&client, *id, Some(1), &acked, &writes).await?;
+    }
+    // then a writer that keeps setting and removing every third film
+    let writer = {
+        let (acked, writes, stop, ids) = (acked.clone(), writes.clone(), stop.clone(), ids.clone());
+        let client = Shoal::<DriveDbClient>::new(&addr).await?;
+        tokio::spawn(async move {
+            let mut round = 2u64;
+            while !stop.load(Ordering::SeqCst) {
+                for id in ids.iter().step_by(3) {
+                    // removed on every other round, set on the rest
+                    let value = (round % 2 == 0).then_some(round);
+                    write(&client, *id, value, &acked, &writes).await?;
+                }
+                round += 1;
+            }
+            Ok::<_, TestError>(())
+        })
+    };
+    // each tablet scanned alone, a page at a time, so a page's place is known
+    let mut history = ScanHistory::default();
+    for tablet in by_tablet.keys() {
+        history.tablets.insert(*tablet, 1);
+        let only: TabletSet = [*tablet].into_iter().collect();
+        let mut scan = client
+            .scan(FilmScan::new())
+            .tablets(only)
+            .page(8, 0, 0)
+            .start()
+            .await?;
+        let mut after = None;
+        loop {
+            let asked = acked.load(Ordering::SeqCst);
+            let Some(page) = scan.next_page().await else {
+                break;
+            };
+            let page = page?;
+            let answered = acked.load(Ordering::SeqCst);
+            // where the scan stands in the tablet after the page, from its token
+            let token = ScanToken::decode(&scan.checkpoint()).expect("a scan's own token reads");
+            let next = if token.unfinished.contains(*tablet) {
+                token.cursors.first().map(|cursor| cursor.key)
+            } else {
+                None
+            };
+            // a page that covered nothing is no page of the walk
+            if next == after && page.is_empty() && token.unfinished.contains(*tablet) {
+                continue;
+            }
+            let mut partitions: Vec<(u64, u64)> = page
+                .iter()
+                .map(|row| (row.get_partition_key(), u64::from(row.year)))
+                .collect();
+            partitions.sort_unstable();
+            history.pages.push(ModelPage {
+                group: 1,
+                tablet: *tablet,
+                boundary: asked,
+                asked,
+                answered,
+                after,
+                next,
+                partitions,
+            });
+            after = next;
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    writer.await.expect("the writer ran")?;
+    history.writes = writes.lock().unwrap().clone();
+    assert!(history.pages.len() > by_tablet.len(), "no tablet took more than a page");
+    assert!(history.writes.len() > ids.len(), "nothing was written beside the scan");
+    if let Err(violation) = check(&history) {
+        panic!("the scan broke its contract: {violation:?}");
+    }
+    drop(pool);
+    Ok(())
+}
+
+/// A scan needs its grant: `read` without `scan` is refused by name, on a standalone node from
+/// its file, and `scan` or `all` scans
+#[tokio::test]
+async fn a_scan_needs_its_grant() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("reader", password)
+        .user("scanner", password)
+        .user("owner", password)
+        .grant("reader", "Film", Privileges::READ)
+        .grant("scanner", "Film", Privileges::READ.union(Privileges::SCAN))
+        .grant("owner", "Film", Privileges::ALL);
+    let conf = utils::build_config(&temp_dir).auth(auth);
+    let mut pool = ShoalPool::<DriveDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let connect = |user: &'static str| {
+        let addr = addr.clone();
+        async move { Shoal::<DriveDbClient>::with_credentials(&addr, Credentials::scram(user, password)).await }
+    };
+    let owner = connect("owner").await?;
+    let rows: Vec<Film> = (0..50).map(|id| film(id, 100)).collect();
+    load(&owner, &rows).await?;
+    // a reader gets a film by its key, and is refused a scan of the same table by name
+    let reader = connect("reader").await?;
+    let got = reader.send_one(FilmGet::new(vec![7])).await?;
+    assert!(got.access::<Film>()?.is_some_and(|films| films.len() == 1));
+    let mut scan = reader.scan(FilmScan::new()).start().await?;
+    match scan.next().await {
+        Some(Err(Errors::Server { code, msg, .. })) => {
+            assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+            assert!(msg.contains("scan") && msg.contains("Film"), "{msg}");
+        }
+        other => panic!("a reader's scan was not refused: {:?}", other.map(|row| row.map(|film| film.id))),
+    }
+    assert!(scan.next().await.is_none(), "a refused scan went on");
+    // `scan` scans, and so does `all`
+    for user in ["scanner", "owner"] {
+        let client = connect(user).await?;
+        let mut scan = client.scan(FilmScan::new()).start().await?;
+        let mut got = Vec::new();
+        while let Some(row) = scan.next().await {
+            got.push(row?);
+        }
+        assert_eq!(ids_once(&got).len(), rows.len(), "{user} could not scan");
+    }
+    // and nobody scans a table it holds nothing on
+    let scanner = connect("scanner").await?;
+    let mut scan = scanner.scan(ActorScan::new()).start().await?;
+    assert!(matches!(
+        scan.next().await,
+        Some(Err(Errors::Server { code: ErrorCode::Unauthorized, .. }))
+    ));
+    drop(pool);
+    Ok(())
+}
+
+/// A get with no keys is still refused: it is answered `InvalidRequest` by name, reads nothing
+/// of its table, with a filter every row passes or without, and no page of a scan runs for it
+///
+/// Before item 381's fix such a get was routed to no shard and never answered at all.
+#[tokio::test]
+async fn a_get_with_no_keys_is_still_refused() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, _) = start(&temp_dir, 200, 100).await?;
+    let filter = FilmFilter {
+        year: Some((1980..2020).collect()),
+        ..Default::default()
+    };
+    for get in [FilmGet::new(Vec::new()), FilmGet::new(Vec::new()).filters(filter)] {
+        let answered = tokio::time::timeout(Duration::from_secs(10), client.send_one(get)).await;
+        let refusal = match answered.expect("a get that names no key was never answered") {
+            Ok(response) => {
+                let refusal = response.error().map(|error| (error.code(), error.msg.to_string()));
+                refusal.expect("a get that names no key was answered as though it read")
+            }
+            Err(Errors::Server { code, msg, .. }) => (code, msg),
+            Err(other) => return Err(other.into()),
+        };
+        assert_eq!(refusal.0, ErrorCode::InvalidRequest, "{}", refusal.1);
+        assert!(refusal.1.contains("no partition key"), "{}", refusal.1);
+    }
+    // a get that names a key beside it in the same bundle is answered as ever
+    let mut answers = client
+        .send(client.query().add(FilmGet::new(Vec::new())).add(FilmGet::new(vec![3])))
+        .await?;
+    let (mut refused, mut read) = (0, 0);
+    while let Some(answer) = answers.next().await? {
+        match answer.error() {
+            Some(_) => refused += 1,
+            None => read += answer.access::<Film>()?.map_or(0, |films| films.len()),
+        }
+    }
+    assert_eq!((refused, read), (1, 1));
+    // and none of it ran as a scan
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    assert_eq!(figures.client.answered, 0, "a get ran a scan's page");
+    drop(pool);
+    Ok(())
+}
+
+/// A scan's body under kernel TLS is written in pieces: no data frame of it is longer than
+/// `SCAN_DATA_FRAME_BYTES`, with TLS and without
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_frame_under_ktls_is_written_in_pieces() -> Result<(), TestError> {
+    let _turn = turn();
+    // without TLS first: a megabyte a page, in frames of a quarter of one
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 300, 20_000).await?;
+    let mut scan = client.scan(FilmScan::new().partitions()).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert_eq!(ids_once(&got).len(), rows.len());
+    let plain = scan.stats();
+    assert!(plain.bytes > 4 * SCAN_DATA_FRAME_BYTES as u64, "{plain:?}");
+    assert!(plain.longest_frame as usize <= SCAN_DATA_FRAME_BYTES, "{plain:?}");
+    assert!(plain.longest_frame as usize > SCAN_DATA_FRAME_BYTES / 2, "{plain:?}");
+    drop(pool);
+    // then the same under kernel TLS, where the module is loaded
+    if !utils::ktls_available() {
+        eprintln!("a_scan_frame_under_ktls_is_written_in_pieces: kernel TLS is not available; its TLS half is skipped");
+        return Ok(());
+    }
+    let temp_dir = utils::test_dir();
+    let cert = utils::TestCertificate::new();
+    let conf = utils::build_tls_config(&temp_dir, &cert);
+    let mut pool = ShoalPool::<DriveDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = Shoal::<DriveDbClient>::builder()
+        .endpoint(&addr)
+        .tls(cert.client_options())
+        .build()
+        .await?;
+    load(&client, &rows).await?;
+    for partitions in [true, false] {
+        let ask = if partitions { FilmScan::new().partitions() } else { FilmScan::new() };
+        let mut scan = client.scan(ask).start().await?;
+        let mut got = Vec::new();
+        while let Some(row) = scan.next().await {
+            got.push(row?);
+        }
+        assert_eq!(ids_once(&got).len(), rows.len());
+        let stats = scan.stats();
+        assert!(stats.bytes > 4 * SCAN_DATA_FRAME_BYTES as u64, "{stats:?}");
+        assert!(stats.longest_frame as usize <= SCAN_DATA_FRAME_BYTES, "{stats:?}");
+    }
+    drop(pool);
+    Ok(())
+}

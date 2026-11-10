@@ -561,6 +561,37 @@ one after another, pinning the object's id and content version, and start the re
 eight times, if either changes under them. `ObjectFile` is tokio's `AsyncWrite` too: what is written
 is buffered to a mebibyte and flushed as a `write_at`.
 
+## Scans
+
+`client.scan` reads a table whole, a page at a time ([F145](../features/scan-driver.md)). It takes the
+`{Row}Scan` the table derive generates beside `{Row}Get`: a get without keys, with the same filter,
+limit and projection.
+
+```rust
+let released = MovieFilter { status: Some(vec!["Released".to_owned()]), ..Default::default() };
+let scan = MovieScan::new().filters(released).projection::<MovieTitle>();
+let mut rows = client.scan(scan).start().await?;
+while let Some(title) = rows.next().await {
+    index.add(title?);
+}
+```
+
+Rows come back in no order across tablets. `next_page` hands out a whole page at once, which may hold
+no row; a short or empty page is not the end, `None` is. `MovieScan::new().partitions()` asks for an
+unfiltered scan's answer as whole partitions, which the client decodes into the same rows.
+
+`checkpoint()` is the scan's resume token, bytes to keep anywhere, covering exactly the pages handed
+out whole. `client.resume(&token, scan)` goes on from one on any client, and refuses by name a token
+that is damaged or was taken from another table's scan or another filter's. `split(n)` cuts a scan into
+`n` builders over disjoint tablets for `n` workers. Dropping a scan cancels its pages in flight.
+
+A scan needs the `scan` privilege on its table, which `read` does not imply. **A get that names no key
+is not a scan**: it is refused `InvalidRequest`
+([Resolved #381](../appendix/resolved/empty-get-refused.md)).
+
+Only a standalone node answers scans today. A cluster's are
+[M25](../future-work/scans/milestones.md)'s.
+
 ## Shutdown
 
 ```rust

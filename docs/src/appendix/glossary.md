@@ -567,7 +567,8 @@ walk's *floor*, which no later page goes below. The cursor is the last key a pag
 covered, handed out or read and found to hold no live row
 ([Resolved #371](resolved/scan-page-over-dead-partitions.md)).
 What M16's backfill reads a placement group's stripe rows by, and what the `walk` admin read and
-`tmdb-dataset-loader walk` ask a node's copy for. Not a scan a client can send.
+`tmdb-dataset-loader walk` ask a node's copy for. Not a scan a client can send. A client's scan is
+`client.scan`, pages asked by [F145](../features/scan-driver.md)'s driver, on a standalone node since M24's steps.
 
 **Scan class** — A table shard's third task queue, `ScanPriority:{shard}`, 100 shares at a 100 µs
 goal, below its high and medium queues, where a scan's page reads in *steps* of 64 KiB of work that

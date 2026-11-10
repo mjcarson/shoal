@@ -4756,6 +4756,17 @@ where
             // the partitions this query names, in its own order: a gather merges in it, and a
             // forward keeps its share of them so it can be sent to another holder
             let partitions = <<D::ClientType as QuerySupport>::QueryKinds as ArchivedShardRouting>::archived_partition_keys(kind);
+            // a query that names no partition has no shard to answer it: refused by name, since a
+            // query with no share was never answered at all, and no query reads a table by
+            // naming no key ([Resolved #381](../../../docs/src/appendix/resolved/empty-get-refused.md))
+            if found.is_empty() {
+                let error = crate::shared::responses::ResponseError::new(
+                    ErrorCode::InvalidRequest,
+                    "this query names no partition key, so it reads nothing: a table is read whole only by a scan".to_owned(),
+                );
+                refused_reads.push((table, index, end, query_span, stamps, error));
+                continue;
+            }
             // a query answered by one shard alone is replied to directly, so only a
             // query we actually split needs its shares collected back here
             let gather = if found.len() > 1 {

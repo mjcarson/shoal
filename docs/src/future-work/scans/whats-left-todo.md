@@ -356,6 +356,14 @@ its last frame is written, and stops a cancelled page at its next step.
 time*: an answer queued to a client that never reads holds its draw until that client's connection ends.
 It blocks no gate; a count of scans a principal, after M24, is the larger half of its cure.
 
+**The client's driver is built** ([F145](../../features/scan-driver.md)), its box green:
+`client.scan(MovieScan::new())` reads a table whole from a standalone node, its streams learned from
+the pages' own `HostedElsewhere` refusals, its rows handed on only once a page's answer is whole and
+held to its page, a shed or cut page asked again under a fresh id, a resume token over exactly the pages
+handed out, and `split(n)`. Its acceptance row for P24 found
+[item 381](../../appendix/resolved/empty-get-refused.md), fixed with it and drawn green under *Found on
+the way*: a get that named no key was never answered at all, where the contract had called it refused.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -364,7 +372,7 @@ flowchart LR
     S2b["✅ F142 A sorted partition<br>split across pages"]:::done
     S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
     S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
-    S5["F145 The client's driver:<br>streams, tokens, split"]
+    S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
     S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
     Run24["The workspace run, the counts,<br>a security review"]
     AB24["The reference cell before<br>and after, on a Zen1 host"]
@@ -489,6 +497,7 @@ flowchart LR
         I378["Item 378: a row past its node's<br>body bound refusable"]
         I379["Item 379: a bench's restart<br>timed on a survivor"]
         I380["Item 380: a client that never reads<br>holds its scans' draws"]
+        I381["✅ Item 381: a get that named<br>no key was never answered"]:::done
     end
 ```
 
@@ -884,7 +893,7 @@ flowchart TB
     S2b["✅ F142 A sorted partition<br>split across pages"]:::done
         S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
         S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
-        S5["F145 The client's driver:<br>streams, tokens, split"]
+        S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
         S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
         Run24["The workspace run, the counts,<br>a security review"]
         AB24["The reference cell before<br>and after, on a Zen1 host"]
@@ -959,6 +968,7 @@ flowchart TB
         I378["Item 378: a row past its node's<br>body bound refusable"]
         I379["Item 379: a bench's restart<br>timed on a survivor"]
         I380["Item 380: a client that never reads<br>holds its scans' draws"]
+        I381["✅ Item 381: a get that named<br>no key was never answered"]:::done
     end
     subgraph anytime["Optional, any time"]
         direction LR

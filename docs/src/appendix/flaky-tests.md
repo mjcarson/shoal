@@ -143,6 +143,7 @@ Each failed once and is filed at its next failure.
 | `a_move_waits_out_an_arrival_down_for_a_moment` | Setup | ws11 | *the initialization was not applied: NotLeader: no control leader could be reached*, both voters reachable from the asking node; passing alone after |
 | `one_reads_converge_without_exposing_uncommitted_state` | Deadline | ws11 | a note written with a follower cut answered *OutcomeUnknown: group … did not commit the write within the deadline*, the row's write timeout of 500 ms; passing alone after |
 | `a_routed_clients_strong_reads_follow_a_lead_moved_back` | Fixture | ws15 | *no routed write hopped, so the client was told of no leader to keep* (`cluster_fixture.rs:25508`): the row's premise, that some of its 300 writes reach a group still led away from its preferred leader, failed, which a balancer that settled every lead before the writes under load would give; passing again at three threads and alone |
+| `a_dropped_client_dials_nothing` (`pool.rs`) | Deadline | F145 | *the pool never replaced its broken connections*, in 10 s, once at four threads straight after a build; it passed alone and in three runs of its whole binary after |
 
 ## Runs
 

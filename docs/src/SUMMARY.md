@@ -209,6 +209,7 @@
   - [F142. A sorted partition too large for a page, split across pages](features/split-partitions.md)
   - [F143. A scan answered in rows, and a scan struct beside each get](features/scan-rows.md)
   - [F144. A scan's page on the wire](features/scan-pages-on-the-wire.md)
+  - [F145. The client's scan driver](features/scan-driver.md)
 
 # Direction
 
@@ -655,6 +656,7 @@
   - [373. A scan's page held its shard's thread for a whole archived partition's verify and fold](appendix/resolved/whole-record-holds.md)
   - [374. Scan pages each read a large partition and waited for room for its copy, shed with their reads thrown away](appendix/resolved/scan-draws-held-and-waited.md)
   - [376. A scan's page over dead archived partitions read past its bound to the end of its range](appendix/resolved/dead-archived-bytes-counted.md)
+  - [381. A get that named no partition key was never answered](appendix/resolved/empty-get-refused.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

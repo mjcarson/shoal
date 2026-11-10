@@ -530,3 +530,49 @@ fn a_client_reads_a_scans_rows_without_an_engine() {
     wrong.rows = 2;
     assert!(RowsPage::<MovieTitle>::read(body, &wrong).is_err());
 }
+
+/// A client drives a scan of every table kind with no engine linked
+///
+/// The driver is `shoal-client`'s alone ([F145](../../docs/src/features/scan-driver.md)). There
+/// is no node here to scan, so that this compiles is the check: a scan of an unsorted table as
+/// its rows and as a projection, of a sorted one in partitions, split in parts, resumed from a
+/// token, with every setting a builder has.
+#[test]
+fn a_client_scans_its_tables_without_an_engine() {
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::{Errors, Shoal};
+    use shoal_client_check::{MovieByKeywordScan, MovieScan, MovieTitle};
+    /// Every way a client asks a scan, never run
+    async fn drive(client: &Shoal<CheckDbClient>) -> Result<usize, Errors> {
+        // an unsorted table's rows, a row at a time
+        let mut scan = client
+            .scan(MovieScan::new())
+            .level(ReadLevel::One)
+            .page(100, 0, 0)
+            .streams_per_shard(1)
+            .start()
+            .await?;
+        let mut rows = 0;
+        while let Some(movie) = scan.next().await {
+            let _: Movie = movie?;
+            rows += 1;
+        }
+        let token = scan.checkpoint();
+        // a projection of them, resumed from a token, a page at a time
+        let mut titles = client.resume(&token, MovieScan::new().projection::<MovieTitle>())?.start().await?;
+        while let Some(page) = titles.next_page().await {
+            rows += page?.len();
+        }
+        // a sorted table in partitions, cut in parts
+        for part in client.scan(MovieByKeywordScan::new().partitions()).split(4) {
+            let mut scan = part.start().await?;
+            while scan.next().await.transpose()?.is_some() {
+                rows += 1;
+            }
+            rows += usize::try_from(scan.stats().pages).unwrap_or(0);
+        }
+        Ok(rows)
+    }
+    // naming it is what compiles it
+    let _ = drive;
+}

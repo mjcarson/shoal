@@ -347,6 +347,13 @@ pub enum ClientMsg {
         Box<shoal_proto::shared::protocol::object::ObjectAnswer>,
         Vec<u8>,
     ),
+    /// The answer to a page of a scan, and its body once all of it is in, in a buffer aligned as
+    /// its chunks' roots need ([F145](../../../../docs/src/features/scan-driver.md))
+    Scan(
+        Box<shoal_proto::shared::protocol::scan::ScanAnswer>,
+        AlignedVec,
+        u32,
+    ),
     /// A client side message to mark the end of a stream
     End(usize),
 }

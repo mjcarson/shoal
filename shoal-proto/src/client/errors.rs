@@ -105,6 +105,9 @@ pub enum Errors {
     /// A scan's answer in partitions was refused whole, none of its rows handed out
     /// ([F132](../../../docs/src/features/whole-partitions-in-answers.md))
     PartitionBody(PartitionBodyError),
+    /// A scan's resume token was refused before any page was sent: damaged, of another version,
+    /// or taken from another scan ([F145](../../../docs/src/features/scan-driver.md))
+    ScanToken(crate::shared::protocol::scan::TokenError),
 }
 
 /// Which end of one of the clients internal channels went away
@@ -373,6 +376,17 @@ impl From<ProtocolError> for Errors {
     /// * `error` - The error to convert
     fn from(error: ProtocolError) -> Self {
         Errors::Protocol(error)
+    }
+}
+
+impl From<crate::shared::protocol::scan::TokenError> for Errors {
+    /// Convert this error to our error type
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - The error to convert
+    fn from(error: crate::shared::protocol::scan::TokenError) -> Self {
+        Errors::ScanToken(error)
     }
 }
 

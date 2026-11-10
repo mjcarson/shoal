@@ -543,7 +543,7 @@ fn a_hello_without_streams_reads_as_none() {
     assert_eq!(stream::body_bound(older.max_body_log2), 0);
 }
 
-/// Every client capability is its own bit, and a client of this build asks for all four
+/// Every client capability is its own bit, and a client of this build asks for every one
 ///
 /// The byte is shared by every feature that negotiates on the client lane, so two that took one
 /// bit would each think the other's grant was its own
@@ -557,6 +557,8 @@ fn client_caps_include_cancel() {
         (read::CLIENT_CAP_LEADER_HINTS, 1 << 2),
         (cancel::CLIENT_CAP_CANCEL, 1 << 3),
         (object::CLIENT_CAP_OBJECTS, 1 << 4),
+        // a client asks for scans since its driver was built (F145)
+        (super::scan::CLIENT_CAP_SCANS, 1 << 5),
     ];
     let mut all = 0u8;
     for (cap, bit) in pinned {

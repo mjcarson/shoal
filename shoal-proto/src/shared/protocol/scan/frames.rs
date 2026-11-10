@@ -105,6 +105,11 @@ pub const SCAN_MAX_WORK_BYTES: u32 = 4 * 1024 * 1024;
 /// connection's writer can turn to another answer between a page's frames.
 pub const SCAN_DATA_FRAME_BYTES: usize = 256 * 1024;
 
+/// The most bytes of any page's body, which a client holds an answer to before it allocates for
+/// one and before it knows which page the answer is: a page's answer bytes at their most, and the
+/// largest row a node admits past them at its default
+pub const SCAN_BODY_BOUND: u64 = 2 * SCAN_MAX_ANSWER_BYTES as u64 + 64 * 1024 * 1024;
+
 /// The most bytes of a page's frame after its header, which a server checks before it reads one
 pub const MAX_SCAN_PAGE_FRAME: usize = SCAN_PAGE_HEAD_LEN
     + SCAN_TABLETS_BYTES

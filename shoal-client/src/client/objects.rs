@@ -709,7 +709,7 @@ impl<'a, S: QuerySupport> Objects<'a, S> {
                     code,
                     msg,
                 }),
-                ClientMsg::Response(..) | ClientMsg::Admin(_) | ClientMsg::End(_) => {
+                ClientMsg::Response(..) | ClientMsg::Admin(_) | ClientMsg::Scan(..) | ClientMsg::End(_) => {
                     Err(Errors::Config(
                         "an object operation was answered with another kind".to_string(),
                     ))

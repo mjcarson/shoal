@@ -57,7 +57,8 @@ pub const CLIENT_CAPS: u8 = CLIENT_CAP_READ_OPTIONS
     | CLIENT_CAP_STREAMS
     | CLIENT_CAP_LEADER_HINTS
     | CLIENT_CAP_CANCEL
-    | CLIENT_CAP_OBJECTS;
+    | CLIENT_CAP_OBJECTS
+    | super::scan::CLIENT_CAP_SCANS;
 
 /// The bytes after a data frame's header and before its payload: the id and the offset
 pub const DATA_HEAD_LEN: usize = QUERY_ID_LEN + 8;

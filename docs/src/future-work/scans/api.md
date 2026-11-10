@@ -53,6 +53,14 @@ while let Some(summary) = rows.next().await {
 | `.tablets(set)` | One part, over a tablet range a caller names |
 | `.start()` | Begins: rows with `.next()`, or whole pages with `.next_page()` |
 
+**As built** ([F145](../../features/scan-driver.md), against a standalone node): the surface above,
+with three differences. A scan's filter is set as a get's is, ~~`.filter(released)`~~
+`.filters(released)`. ~~`.partitions()` on `client.scan(...)`~~ `.partitions()` is the scan struct's,
+`MovieScan::new().partitions()`, since it is part of what the scan is and of what its token is held
+to. And the builder has `patience(time)`, how long a scan goes on asking with no page moving it on,
+and `reads()`, the tablets it reads. The driver learns a standalone node's executors from its pages'
+`HostedElsewhere` refusals; the route table and the copies in the diagram below are M25's.
+
 A running scan's **`checkpoint()`** is its resume token ([W4](cursor-and-pages.md#the-resume-token)),
 bytes a caller can store; **`client.resume(token, scan)`** carries on from it, from any client, after
 anything but a schema change of its table. Since [Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06)
@@ -181,7 +189,8 @@ cuts the run before, during and after ([W1](prerequisites.md#the-benchs-scan-kin
 bundle's deadline and is resumed by a token. A method of its own says so.
 
 **A scan expressed as a get with no keys.** A get with no keys is a mistake today and should stay one;
-an empty key list must never read a table.
+an empty key list must never read a table. ~~It is refused today~~ It was never answered at all until
+[Resolved #381](../../appendix/resolved/empty-get-refused.md) made it the refusal this page took it for.
 
 **`SELECT` without a key as a scan.** The same mistake in SHQL. ScyllaDB makes a query that would scan
 say `ALLOW FILTERING` for this reason ([W3](prior-art.md#scylladb)); Shoal makes it a different

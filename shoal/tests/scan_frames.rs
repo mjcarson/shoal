@@ -391,8 +391,9 @@ async fn a_scan_is_refused_without_the_capability() -> Result<(), TestError> {
     assert_eq!(ack.caps & CLIENT_CAP_SCANS, 0, "scans were granted without cancels");
     let (_, ack) = raw(&addr, SCAN_CAPS & !CLIENT_CAP_STREAMS, None).await?;
     assert_eq!(ack.caps & CLIENT_CAP_SCANS, 0, "scans were granted without streams");
-    // a page on a connection that never asked ends it
-    let (mut sock, ack) = raw(&addr, CLIENT_CAPS, None).await?;
+    // a page on a connection that never asked ends it; a client's own capabilities ask for
+    // scans since its driver was built, so they are taken out here
+    let (mut sock, ack) = raw(&addr, CLIENT_CAPS & !CLIENT_CAP_SCANS, None).await?;
     assert_eq!(ack.caps & CLIENT_CAP_SCANS, 0);
     let page = page_of(ScanBody::Rows, plain());
     sock.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;

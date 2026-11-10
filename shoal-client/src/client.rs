@@ -53,6 +53,7 @@ pub(crate) mod cancel;
 pub mod messages;
 pub mod objects;
 pub mod routing;
+pub mod scans;
 pub mod tls;
 
 pub use builder::{Deadlines, PoolConfig, ShoalBuilder, StreamConfig};
@@ -85,6 +86,7 @@ use shoal_proto::shared::protocol::stream::{self, Hold, Inbound, Step};
 use shoal_proto::shared::protocol::trace::TraceContext;
 use shoal_proto::shared::protocol::{self, handshake, Flags, MessageType, ProtocolError};
 use shoal_proto::shared::protocol::object::ObjectAnswer;
+use shoal_proto::shared::protocol::scan::{self, ScanAnswer};
 pub use shoal_proto::shared::queries::Queries;
 use shoal_proto::shared::responses::{
     ArchivedResponseError, ArchivedRowGroup, ResponseActionNames,
@@ -1740,7 +1742,7 @@ impl<S: QuerySupport> Shoal<S> {
                     code,
                     msg,
                 }),
-                ClientMsg::Response(..) | ClientMsg::Object(..) | ClientMsg::End(_) => {
+                ClientMsg::Response(..) | ClientMsg::Object(..) | ClientMsg::Scan(..) | ClientMsg::End(_) => {
                     Err(Errors::Config(
                         "the server answered an admin request with another kind of answer"
                             .to_string(),
@@ -2799,6 +2801,9 @@ enum Frame {
     /// The answer to an object operation, and a read's range once all of it is in
     /// ([F80](../../../docs/src/features/object-wire.md))
     Object(Uuid, Box<ObjectAnswer>, Vec<u8>),
+    /// The answer to a page of a scan, its body once all of it is in, and the longest data frame
+    /// the body came in ([F145](../../../docs/src/features/scan-driver.md))
+    Scan(Uuid, Box<ScanAnswer>, AlignedVec<16>, u32),
 }
 
 /// Read a response payload of a known length into an aligned buffer
@@ -3351,6 +3356,9 @@ struct Assembling {
     /// The object answer the bytes are a read's range of, when they are not a query's answer
     /// ([F80](../../../docs/src/features/object-wire.md))
     object: Option<Box<ObjectAnswer>>,
+    /// The scan answer the bytes are the body of, when they are a page's
+    /// ([F145](../../../docs/src/features/scan-driver.md))
+    scan: Option<(Box<ScanAnswer>, u32)>,
 }
 
 impl TcpProxy {
@@ -3537,6 +3545,7 @@ impl TcpProxy {
                         token,
                         frames: 0,
                         object: None,
+                        scan: None,
                     };
                     self.inbound
                         .open(frame.query_id, declared, Hold::Reserved, assembling)
@@ -3572,11 +3581,20 @@ impl TcpProxy {
                         // onto the end of the answer, never zeroed first, as a whole one is read
                         read_payload_into(&mut self.reader, &mut sink.buff, len).await?;
                         sink.frames += 1;
+                        // the longest data frame a page's body came in, which its scan keeps (F145)
+                        if let Some((_, longest)) = sink.scan.as_mut() {
+                            *longest = (*longest).max(u32::try_from(len).unwrap_or(u32::MAX));
+                        }
                         if finished {
                             let done = self
                                 .inbound
                                 .finish(&frame.query_id)
                                 .expect("a finished stream is open");
+                            // a page's body is its chunks, handed on with its answer where it
+                            // landed, aligned as their roots need (F145)
+                            if let Some((answer, longest)) = done.scan {
+                                return Ok(Some(Frame::Scan(frame.query_id, answer, done.buff, longest)));
+                            }
                             // an object read's range is bytes, handed on with its answer (F80)
                             if let Some(answer) = done.object {
                                 return Ok(Some(Frame::Object(
@@ -3624,6 +3642,57 @@ impl TcpProxy {
                 let (code, msg) = error::decode_error_tail(&rest)?;
                 Ok(Some(Frame::Error(frame.query_id, code, msg.into_owned())))
             }
+            // a page of a scan's answer: whole, or the opener of its body (F145)
+            MessageType::ScanAnswer => {
+                // an answer's head and sections are bounded, whatever its header says
+                if frame.rest_len > scan::MAX_SCAN_ANSWER_FRAME {
+                    return Err(Errors::Protocol(ProtocolError::MalformedScan(
+                        "a scan's answer is longer than an answer may be",
+                    )));
+                }
+                let mut rest = vec![0u8; frame.rest_len];
+                self.reader.read_exact(&mut rest).await?;
+                let answer = ScanAnswer::decode(&frame.header, frame.query_id, &rest)?;
+                if !answer.streams() {
+                    return Ok(Some(Frame::Scan(
+                        frame.query_id,
+                        Box::new(answer),
+                        AlignedVec::new(),
+                        0,
+                    )));
+                }
+                let fault = |fault| Errors::Protocol(ProtocolError::Stream(fault));
+                let declared = answer.body_len;
+                // a body nobody waits for any more is read and dropped, not assembled
+                if self.channel_map.pin().get(&frame.query_id).is_none() {
+                    self.inbound
+                        .refuse(frame.query_id, declared)
+                        .map_err(fault)?;
+                    return Ok(Some(Frame::Progress));
+                }
+                // judged before a byte is allocated, against the most any page's body may be: a
+                // page's answer bytes and the largest row a node admits past them, never the
+                // bound a bundle's answer is held to
+                let bound = self.inbound.bound().min(scan::SCAN_BODY_BOUND);
+                if declared > bound {
+                    return Err(fault(stream::StreamFault::OverBound {
+                        id: frame.query_id,
+                        declared,
+                        bound,
+                    }));
+                }
+                let assembling = Assembling {
+                    buff: AlignedVec::<16>::with_capacity(declared as usize),
+                    token: None,
+                    frames: 0,
+                    object: None,
+                    scan: Some((Box::new(answer), 0)),
+                };
+                self.inbound
+                    .open(frame.query_id, declared, Hold::Reserved, assembling)
+                    .map_err(fault)?;
+                Ok(Some(Frame::Progress))
+            }
             // an object operation's answer: whole, or the opener of a read's range (F80)
             MessageType::ObjectAnswer => {
                 let mut rest = vec![0u8; frame.rest_len];
@@ -3659,6 +3728,7 @@ impl TcpProxy {
                     token: None,
                     frames: 0,
                     object: Some(Box::new(answer)),
+                    scan: None,
                 };
                 self.inbound
                     .open(frame.query_id, declared, Hold::Reserved, assembling)
@@ -3934,6 +4004,10 @@ impl TcpProxy {
                 Frame::Admin(query_id, json) => (query_id, ClientMsg::Admin(json)),
                 Frame::Object(query_id, answer, bytes) => {
                     (query_id, ClientMsg::Object(answer, bytes))
+                }
+                // a page's answer goes to the scan waiting on its id (F145)
+                Frame::Scan(query_id, answer, body, longest) => {
+                    (query_id, ClientMsg::Scan(answer, body, longest))
                 }
             };
             // get the channel for this query
@@ -4548,7 +4622,7 @@ where
                             // a failure ends this stream where it lands, since it names the
                             // bundle rather than a position in it
                             // an admin answer belongs to no query stream, so one here is a server out of step
-                            ClientMsg::Admin(_) | ClientMsg::Object(..) => {
+                            ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) => {
                                 return Err(Errors::Config(
                                     "an admin or object answer arrived on a query stream".to_string(),
                                 ));
@@ -4625,7 +4699,7 @@ where
                 // a failure ends this stream where it lands, since it names the bundle rather
                 // than a position in it - there is no index to buffer it at
                 // an admin answer belongs to no query stream, so one here is a server out of step
-                ClientMsg::Admin(_) | ClientMsg::Object(..) => {
+                ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) => {
                     return Err(Errors::Config(
                         "an admin or object answer arrived on a query stream".to_string(),
                     ));
@@ -4959,7 +5033,7 @@ where
                 // a failure ends this stream where it lands, since it names the bundle rather
                 // than a position in it
                 // an admin answer belongs to no query stream, so one here is a server out of step
-                ClientMsg::Admin(_) | ClientMsg::Object(..) => {
+                ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) => {
                     return Err(Errors::Config(
                         "an admin or object answer arrived on a query stream".to_string(),
                     ));
