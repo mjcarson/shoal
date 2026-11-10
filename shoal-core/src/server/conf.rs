@@ -3520,7 +3520,7 @@ mod tests {
         let conf = conf.expect("a config naming grants failed to load");
         let grants = &conf.auth.grants;
         assert_eq!(grants.on_table("reader", "MovieByKeyword"), Privileges::READ);
-        assert_eq!(grants.on_table("reader", "Review"), Privileges::ALL);
+        assert_eq!(grants.on_table("reader", "Review"), Privileges::READ_WRITE);
         assert_eq!(grants.on_table("auditor", "Credit"), Privileges::READ);
         // checked against the schema, a served table and `*` pass and anything else is named
         assert!(conf

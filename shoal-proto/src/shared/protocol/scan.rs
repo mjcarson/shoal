@@ -7,7 +7,9 @@
 //! answer in partitions ([`PartitionPage`]), which a scan that asked for its table's partitions as
 //! the walk hands them out decodes into the same rows a scan in rows would carry
 //! ([F132](../../../../docs/src/features/whole-partitions-in-answers.md)). The frames that carry a
-//! body, `ScanPage` and `ScanAnswer`, are M24's.
+//! body, ~~`ScanPage` and `ScanAnswer`, are M24's~~ are [`ScanPage`] and [`ScanAnswer`]
+//! ([`frames`]) since [F140](../../../../docs/src/features/scan-frames.md), and what a client
+//! keeps of a scan between them is its [`ScanToken`] ([`token`]).
 //!
 //! # Invariants
 //!
@@ -23,6 +25,22 @@
 //!
 //! **The layout is checked before anything else.** An answer naming another [`PARTITION_LAYOUT`]
 //! is refused by name and none of it is read.
+
+pub mod frames;
+pub mod token;
+
+#[cfg(test)]
+mod frame_tests;
+
+pub use frames::{
+    ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanFloor, ScanPage, ScanRefusal, ScanTarget,
+    TabletSet, CLIENT_CAP_SCANS, MAX_SCAN_ANSWER_FRAME, MAX_SCAN_PAGE_FRAME, SCAN_ANSWER_HEAD_LEN,
+    SCAN_DATA_FRAME_BYTES, SCAN_DEFAULT_ANSWER_BYTES, SCAN_DEFAULT_ROWS, SCAN_DEFAULT_WORK_BYTES,
+    SCAN_MAP_REFUSED, SCAN_MAX_ANSWER_BYTES, SCAN_MAX_CURSORS, SCAN_MAX_FLOORS,
+    SCAN_MAX_POSITION_BYTES, SCAN_MAX_ROWS, SCAN_MAX_SPEC_BYTES, SCAN_MAX_WORK_BYTES,
+    SCAN_PAGE_HEAD_LEN,
+};
+pub use token::{ScanIdentity, ScanToken, TokenError};
 
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;

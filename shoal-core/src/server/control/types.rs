@@ -7125,7 +7125,7 @@ mod tests {
         assert_eq!(state.topology_version, before + 2);
         // every coordinator's map carries them, beside no table grant at all
         let map = crate::server::map::TabletMap::from_state(&state, None, &tables);
-        assert_eq!(map.grants.on_bucket("viewer", "Posters"), Privileges::ALL);
+        assert_eq!(map.grants.on_bucket("viewer", "Posters"), Privileges::READ_WRITE);
         assert_eq!(
             map.grants.on_table("viewer", "PostersObjectMeta"),
             Privileges::NONE

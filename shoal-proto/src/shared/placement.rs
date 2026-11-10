@@ -40,6 +40,26 @@ pub fn tablet_of(partition: u64) -> usize {
     tablet
 }
 
+/// The tablet a partition key belongs to when the key space is cut by another count of bits
+///
+/// A scan's cursor is a key and nothing else, and its tablet is the key's top bits, so a cursor
+/// stays a position should tablets ever be cut by one more bit: the tablet it names then is one
+/// of the two halves of the tablet it names now
+/// ([W2](../../../docs/src/future-work/scans/ordering.md#invariants-to-uphold)).
+///
+/// # Arguments
+///
+/// * `partition` - The partition key, as its hash
+/// * `bits` - How many of the key's top bits name its tablet, from 1 to 16
+#[inline]
+#[must_use]
+pub const fn tablet_of_bits(partition: u64, bits: u32) -> u16 {
+    // the top bits of the key; sixteen at most, so it fits a tablet's id
+    #[allow(clippy::cast_possible_truncation)]
+    let tablet = (partition >> (u64::BITS - bits)) as u16;
+    tablet
+}
+
 /// The inclusive range of partition keys one tablet holds
 ///
 /// A tablet is the top bits of a key ([`tablet_of`]), so its keys are one contiguous range, which
@@ -271,6 +291,52 @@ mod tests {
         ));
         let score = rendezvous_score(GroupId(0xdead_beef), node, 2);
         assert_eq!(score.to_bits(), FROZEN_SCORE_BITS, "score {score}");
+    }
+
+    /// A scan's cursor is a key, so a tablet cut by one more bit keeps every position
+    ///
+    /// Nothing splits tablets yet. Should a tablet ever be cut in two by taking one more bit of
+    /// its keys, a cursor's key names one of the two halves of the tablet it names today, the
+    /// halves' keys are that tablet's keys in the same order, and no other tablet's keys move:
+    /// the cursor still says where its scan stands
+    /// ([W2](../../../docs/src/future-work/scans/ordering.md#invariants-to-uphold)).
+    #[test]
+    fn a_position_survives_a_split_of_its_tablet() {
+        // keys across the space: each tablet's bounds, their neighbours, and a spread between
+        let mut keys = vec![0u64, 1, u64::MAX - 1, u64::MAX];
+        for tablet in [0u16, 1, 2047, 2048, 4094, 4095] {
+            let (low, high) = tablet_range(tablet);
+            keys.extend([low, low + 1, low + (high - low) / 2, high - 1, high]);
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..4096 {
+            seed = crate::shared::rendezvous::mix64(seed);
+            keys.push(seed);
+        }
+        for key in keys {
+            // today's rule is the rule at today's count of bits
+            let now = super::tablet_of_bits(key, super::TABLET_BITS);
+            assert_eq!(usize::from(now), tablet_of(key));
+            // one more bit names a half of today's tablet, and so on down
+            for more in 1..=4 {
+                let split = super::tablet_of_bits(key, super::TABLET_BITS + more);
+                assert_eq!(split >> more, now, "key {key:#x} left its tablet at {more} more bits");
+            }
+            // and the key is in the lower half exactly when it is below the tablet's middle
+            let (low, high) = tablet_range(now);
+            let middle = low + (high - low) / 2;
+            assert_eq!(super::tablet_of_bits(key, super::TABLET_BITS + 1) & 1 == 0, key <= middle);
+        }
+        // keys in ascending order name tablets in ascending order at any count of bits, which is
+        // what lets a page's progress across its tablets be one key
+        for bits in [super::TABLET_BITS, super::TABLET_BITS + 1, 16] {
+            let mut last = 0;
+            for step in 0..=u64::from(u16::MAX) {
+                let tablet = super::tablet_of_bits(step << 48 | 0xffff, bits);
+                assert!(tablet >= last);
+                last = tablet;
+            }
+        }
     }
 
     /// The bits of the frozen score above

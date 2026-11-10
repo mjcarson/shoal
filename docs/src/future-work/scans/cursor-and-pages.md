@@ -126,7 +126,7 @@ byte.
 | 56 | Target kind | 1 a table, 2 a bucket's listing, refused by name before [M26](milestones.md#m26-listing-a-buckets-objects) |
 | 57 | Level | `ReadLevel::from_byte`: 0 the table's policy, 1 `One`, 2 `Quorum` ([C6](../../distributed/reads.md)) |
 | 58 | Body | 0 rows, 1 partitions ([below](#the-body-rows-or-partitions-on-request)) |
-| 59 | Tablet bits | `TABLET_BITS`, 12. A node whose tablets are cut otherwise refuses the page by name, so a later split of tablets is a value here and not a frame |
+| 59 | Tablet bits | `TABLET_BITS`, 12. A node whose tablets are cut otherwise refuses the page by name, so a later split of tablets is a value here and not a frame; since F140 such a page is read no further than its head, since the bitmap's length follows the bits |
 | 60..62 | Flags | Bit 0 `GROUPS`: answer with each requested tablet's group ([below](#which-group-a-tablet-is-in)). Every other bit zero |
 | 62..64 | Cursors | How many, at most 64 |
 | 64..66 | Floors | How many, at most 255 |
@@ -144,11 +144,13 @@ Then, in this order, each length known from the head before any section is read:
 | --- | --- | --- |
 | Tablets | 2<sup>bits</sup> / 8, 512 | A bitmap of the tablets the page may read, at least one |
 | Cursors | 16 each | A key (8), its position's length (2), its flags (2) and four reserved bytes: the last key covered in a tablet the scan left part way, ascending, at most one a tablet, each in a requested tablet. The position's length and the flags are zero at M24 ([the cursor](#the-cursor-and-the-resume-token)) |
-| Floors | 16 each | A group (8) and the highest boundary the scan has seen in it (8), each group once |
-| Positions | The cursors' positions' lengths, padded to 16 | Empty at M24 |
+| Floors | 16 each | A group (8) and the highest boundary the scan has seen in it (8), each group once, ascending by group since F140, which is how once is held |
+| Positions | The cursors' positions' lengths, padded to 16 | ~~Empty at M24~~ Each cursor's position, one after another, since X19: the last sort key handed out of the partition at the cursor's key, in its table's archived form, at most 1,024 bytes (`SCAN_MAX_POSITION_BYTES`); a page never stops after a row whose sort key encodes past that |
 | Spec | Spec length, at an offset of the body that is a multiple of 16 | The table's archived `{Table}Scan`: its `R::Filters` and its `R::Projection`, the shapes a get carries ([Query Execution](../../tables/query-execution.md)), validated with bytecheck as that table's type in a buffer aligned to 16. The derive generates it ([W10](api.md#the-client)), so its layout moves with `CLIENT_WIRE_VERSION`, as a get's does |
 
-A request is at most about 70 KiB (96 + 512 + 64 × 16 + 255 × 16 + 64 KiB), and a server checks a
+A request is at most ~~about 70 KiB (96 + 512 + 64 × 16 + 255 × 16 + 64 KiB)~~ about 134 KiB since
+[F140](../../features/scan-frames.md) built the frames with their positions filled (96 + 512 + 64 × 16 +
+255 × 16 + 64 positions of at most 1,024 bytes + 64 KiB), and a server checks a
 page's frame against that, `MAX_SCAN_PAGE_FRAME`, before it reads it, as it checks an object
 operation's against `MAX_OBJECT_FRAME` (`shoal-core/src/server/shard.rs:1095-1096`).
 
@@ -189,11 +191,11 @@ Then, in this order:
 | Groups | 16 each | A group (8) and its boundary (8): the copy's applied index at the page's first capture of the group, which every later capture of it in the page is at or past. Empty on a standalone node, which has no groups |
 | Refusals | 4 each | A requested tablet (2) and its code (2), ascending: `StaleTopology`, `Unavailable`, `Quarantined` or `HostedElsewhere` |
 | Map | 1 each, padded to 8 | With `MAP`, each requested tablet's group as its index in the groups section, ascending by tablet, or 255 for a tablet refused |
-| Position | Position length | Empty at M24 |
+| Position | Position length | ~~Empty at M24~~ Since X19, how far into the partition at `reached` the page got when it handed that partition out part way: the last sort key handed out, at most 1,024 bytes |
 
 An answer that did not set `REACHED` covered nothing: every tablet it was asked was refused, or its
-deadline came first, and the client asks again as it did. An answer's head and sections are under
-25 KiB.
+deadline came first, and the client asks again as it did. An answer's head and sections are ~~under
+25 KiB~~ under 27 KiB with every section full and a position (F140).
 
 #### A chunk
 

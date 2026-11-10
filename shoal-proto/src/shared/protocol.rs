@@ -411,6 +411,18 @@ pub enum MessageType {
     ChunkRequest = 30,
     /// The answer to a [`MessageType::ChunkRequest`], under the same correlation id
     ChunkResponse = 31,
+    /// One page of a scan: the tablets of one hosting shard still to read, a cursor for each left
+    /// part way, the scan's floors and its spec
+    ///
+    /// Client to server, sent only on a connection granted [`scan::CLIENT_CAP_SCANS`]; a fixed
+    /// little-endian head and its sections, never an archive
+    /// ([F140](../../../docs/src/features/scan-frames.md)).
+    ScanPage = 32,
+    /// The answer to a [`MessageType::ScanPage`]: how far the page got and why it ended; its rows
+    /// follow in [`MessageType::Data`] frames
+    ///
+    /// Server to client, under the page's id ([F140](../../../docs/src/features/scan-frames.md)).
+    ScanAnswer = 33,
 }
 
 impl MessageType {
@@ -460,6 +472,8 @@ impl MessageType {
             29 => Ok(MessageType::ObjectAnswer),
             30 => Ok(MessageType::ChunkRequest),
             31 => Ok(MessageType::ChunkResponse),
+            32 => Ok(MessageType::ScanPage),
+            33 => Ok(MessageType::ScanAnswer),
             // anything else was written by a peer we do not understand, including a zeroed buffer
             unknown => Err(ProtocolError::UnknownMessageType(unknown)),
         }
@@ -500,6 +514,8 @@ impl MessageType {
             MessageType::ObjectAnswer => "ObjectAnswer",
             MessageType::ChunkRequest => "ChunkRequest",
             MessageType::ChunkResponse => "ChunkResponse",
+            MessageType::ScanPage => "ScanPage",
+            MessageType::ScanAnswer => "ScanAnswer",
         }
     }
 }
@@ -732,6 +748,12 @@ pub enum ProtocolError {
     /// A sentence for a person, like [`ProtocolError::MalformedCancel`]: it ends the connection it
     /// arrived on and is logged once.
     MalformedObject(&'static str),
+    /// A scan's page or its answer does not describe one this build reads
+    /// ([F140](../../../docs/src/features/scan-frames.md))
+    ///
+    /// A sentence for a person, like [`ProtocolError::MalformedObject`]: it ends the connection it
+    /// arrived on and is logged once.
+    MalformedScan(&'static str),
     /// A stream or a body is longer than the bound the peer advertised
     BodyTooLarge {
         /// The length it would have been
@@ -843,6 +865,9 @@ impl std::fmt::Display for ProtocolError {
             }
             ProtocolError::MalformedObject(what) => {
                 write!(f, "the peer sent a malformed object frame: {what}")
+            }
+            ProtocolError::MalformedScan(what) => {
+                write!(f, "the peer sent a malformed scan frame: {what}")
             }
             ProtocolError::BodyTooLarge { len, max } => write!(
                 f,

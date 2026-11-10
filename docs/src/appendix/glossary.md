@@ -455,7 +455,8 @@ connection sends to the principal's **grants**. See [F12](../features/authentica
 **Privileges** — What a **grant** allows on a table: `read` (a get, an exists, a filter), `write`
 (an insert, an update, a delete, conditional or not), or both; neither implies the other. Two bits
 in memory, a list of names in a file and on the control lane. See
-[F77](../features/authorization.md).
+[F77](../features/authorization.md). Since [F140](../features/scan-frames.md) a third,
+`scan`, a table read whole a page at a time, which `read` never implies and `all` includes.
 
 **Partition** — The unit of storage, caching, eviction, and IO, addressed by a `u64` partition
 key. A sorted partition holds a `BTreeMap` of rows; an unsorted partition holds exactly one

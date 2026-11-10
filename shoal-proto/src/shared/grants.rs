@@ -110,11 +110,17 @@ impl<'a> Served<'a> {
     }
 }
 
-/// What a grant allows: reading, writing, both, or neither
+/// What a grant allows: reading, writing, scanning, any of them, or nothing
 ///
-/// A set of two bits rather than an enum of four, so a check is one mask. It is written in a file
-/// and on the wire as a list of names, `[read, write]`, and read from that or from one string of
-/// names separated by commas, `read, write`.
+/// A set of ~~two~~ three bits rather than an enum, so a check is one mask. It is written in a
+/// file and on the wire as a list of names, `[read, write]`, and read from that or from one
+/// string of names separated by commas, `read, write`.
+///
+/// **`read` never implies `scan`**: a scan reads a table whole, and an operator may want an
+/// application to get rows by key and never read everything. **`all` includes `scan`**, decided
+/// with the user on 2026-11-10 (Q39). Every privilege is written as `[all]`, never as its three
+/// names, so a build from before scans, which knows no `scan`, still reads it, as reading and
+/// writing ([F140](../../../docs/src/features/scan-frames.md)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Privileges(u8);
 
@@ -125,8 +131,15 @@ impl Privileges {
     pub const READ: Privileges = Privileges(1);
     /// Changing rows: an insert, an update, a delete, conditional or not
     pub const WRITE: Privileges = Privileges(1 << 1);
-    /// Reading and writing
-    pub const ALL: Privileges = Privileges(Privileges::READ.0 | Privileges::WRITE.0);
+    /// Reading a table whole, a page at a time: a scan, and a bucket's listing
+    ///
+    /// Never implied by [`Privileges::READ`].
+    pub const SCAN: Privileges = Privileges(1 << 2);
+    /// Reading and writing, without scanning: what `all` meant before scans existed
+    pub const READ_WRITE: Privileges = Privileges(Privileges::READ.0 | Privileges::WRITE.0);
+    /// Everything: reading, writing and scanning
+    pub const ALL: Privileges =
+        Privileges(Privileges::READ.0 | Privileges::WRITE.0 | Privileges::SCAN.0);
 
     /// The privilege a query needs, by whether it changes its table
     ///
@@ -181,21 +194,36 @@ impl Privileges {
     /// The names of the privileges in this set, in the order they are written
     #[must_use]
     pub fn names(self) -> Vec<&'static str> {
-        // each privilege this set holds, read before write
-        let mut names = Vec::with_capacity(2);
+        // each privilege this set holds, read before write before scan
+        let mut names = Vec::with_capacity(3);
         if self.contains(Privileges::READ) {
             names.push("read");
         }
         if self.contains(Privileges::WRITE) {
             names.push("write");
         }
+        if self.contains(Privileges::SCAN) {
+            names.push("scan");
+        }
         names
+    }
+
+    /// The names these privileges are written as in a file and on the wire
+    ///
+    /// Every privilege is written `all`, which a build from before scans reads as reading and
+    /// writing; any other set is written as its names.
+    #[must_use]
+    pub fn written(self) -> Vec<&'static str> {
+        if self.contains(Privileges::ALL) {
+            return vec!["all"];
+        }
+        self.names()
     }
 
     /// Parse one privilege's name
     ///
-    /// `all` is accepted as both, since it is what an operator types for a principal that may do
-    /// anything to a table.
+    /// `all` is accepted as every privilege, since it is what an operator types for a principal
+    /// that may do anything to a table.
     ///
     /// # Arguments
     ///
@@ -208,6 +236,7 @@ impl Privileges {
         match name.trim().to_ascii_lowercase().as_str() {
             "read" => Ok(Privileges::READ),
             "write" => Ok(Privileges::WRITE),
+            "scan" => Ok(Privileges::SCAN),
             "all" => Ok(Privileges::ALL),
             _ => Err(GrantError::UnknownPrivilege(name.trim().to_string())),
         }
@@ -228,7 +257,8 @@ impl Privileges {
     /// ```
     /// use shoal_proto::shared::grants::Privileges;
     ///
-    /// assert_eq!(Privileges::parse("read, write").unwrap(), Privileges::ALL);
+    /// assert_eq!(Privileges::parse("read, write").unwrap(), Privileges::READ_WRITE);
+    /// assert_eq!(Privileges::parse("read, write, scan").unwrap(), Privileges::ALL);
     /// assert!(Privileges::parse("delete").is_err());
     /// ```
     pub fn parse(list: &str) -> Result<Self, GrantError> {
@@ -267,7 +297,7 @@ impl Serialize for Privileges {
     ///
     /// * `serializer` - Where to write them
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.names().serialize(serializer)
+        self.written().serialize(serializer)
     }
 }
 
@@ -791,12 +821,25 @@ mod tests {
     fn privileges_parse_from_their_names() {
         assert_eq!(Privileges::parse("read").unwrap(), Privileges::READ);
         assert_eq!(Privileges::parse("write").unwrap(), Privileges::WRITE);
-        assert_eq!(Privileges::parse("read,write").unwrap(), Privileges::ALL);
+        assert_eq!(
+            Privileges::parse("read,write").unwrap(),
+            Privileges::READ_WRITE
+        );
         assert_eq!(
             Privileges::parse(" Write , READ ").unwrap(),
+            Privileges::READ_WRITE
+        );
+        assert_eq!(Privileges::parse("scan").unwrap(), Privileges::SCAN);
+        assert_eq!(
+            Privileges::parse("read, scan").unwrap(),
+            Privileges::READ.union(Privileges::SCAN)
+        );
+        // `all` is every privilege, scanning with it (Q39, 2026-11-10)
+        assert_eq!(Privileges::parse("all").unwrap(), Privileges::ALL);
+        assert_eq!(
+            Privileges::parse("read, write, scan").unwrap(),
             Privileges::ALL
         );
-        assert_eq!(Privileges::parse("all").unwrap(), Privileges::ALL);
         // a name that is not a privilege is refused by name, never read as nothing
         assert_eq!(
             Privileges::parse("read,delete"),
@@ -816,9 +859,66 @@ mod tests {
         assert!(!Privileges::NONE.contains(Privileges::READ));
         assert_eq!(Privileges::for_query(false), Privileges::READ);
         assert_eq!(Privileges::for_query(true), Privileges::WRITE);
-        assert_eq!(Privileges::ALL.without(Privileges::WRITE), Privileges::READ);
+        assert_eq!(
+            Privileges::READ_WRITE.without(Privileges::WRITE),
+            Privileges::READ
+        );
         assert_eq!(Privileges::NONE.to_string(), "nothing");
-        assert_eq!(Privileges::ALL.to_string(), "read, write");
+        assert_eq!(Privileges::READ_WRITE.to_string(), "read, write");
+        assert_eq!(Privileges::ALL.to_string(), "read, write, scan");
+    }
+
+    /// Reading a table by key never reaches a scan of it, and `all` does
+    ///
+    /// A scan reads a table whole, so it is a privilege of its own: `read` does not imply it,
+    /// nor does `write`, and only `all` or its own name grants it.
+    #[test]
+    fn scan_is_a_privilege_of_its_own() {
+        assert!(!Privileges::READ.contains(Privileges::SCAN));
+        assert!(!Privileges::WRITE.contains(Privileges::SCAN));
+        assert!(!Privileges::READ_WRITE.contains(Privileges::SCAN));
+        assert!(!Privileges::SCAN.contains(Privileges::READ));
+        assert!(Privileges::ALL.contains(Privileges::SCAN));
+        assert!(Privileges::ALL.contains(Privileges::READ_WRITE));
+        assert_eq!(
+            Privileges::ALL.without(Privileges::SCAN),
+            Privileges::READ_WRITE
+        );
+        // a catalog reads the name, and holds it apart from reading by key
+        let grants: Grants = serde_yaml::from_str(
+            "exporter:\n  tables:\n    Movie: [read, scan]\n    Review: [read]\n    Credit: all\n",
+        )
+        .unwrap();
+        assert!(grants.on_table("exporter", "Movie").contains(Privileges::SCAN));
+        assert!(!grants.on_table("exporter", "Review").contains(Privileges::SCAN));
+        assert_eq!(grants.on_table("exporter", "Credit"), Privileges::ALL);
+    }
+
+    /// Every privilege is written `all`, which a build from before scans reads
+    ///
+    /// A build that knows no `scan` refuses a list naming it, so a grant of everything, which a
+    /// deploy tool of this build sends a cluster of that one, is written as the one name both
+    /// read; any narrower set is written as its names.
+    #[test]
+    fn every_privilege_is_written_as_all() {
+        assert_eq!(serde_json::to_string(&Privileges::ALL).unwrap(), r#"["all"]"#);
+        assert_eq!(
+            serde_json::to_string(&Privileges::READ_WRITE).unwrap(),
+            r#"["read","write"]"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Privileges::READ.union(Privileges::SCAN)).unwrap(),
+            r#"["read","scan"]"#
+        );
+        for privileges in [
+            Privileges::READ,
+            Privileges::SCAN,
+            Privileges::READ_WRITE,
+            Privileges::ALL,
+        ] {
+            let written = serde_json::to_string(&privileges).unwrap();
+            assert_eq!(serde_json::from_str::<Privileges>(&written).unwrap(), privileges);
+        }
     }
 
     /// A catalog reads from the YAML a config file writes, in both shapes, and refuses a key it
@@ -830,9 +930,9 @@ mod tests {
         )
         .expect("a catalog");
         assert_eq!(grants.on_table("reader", "Movie"), Privileges::READ);
-        assert_eq!(grants.on_table("reader", "Review"), Privileges::ALL);
+        assert_eq!(grants.on_table("reader", "Review"), Privileges::READ_WRITE);
         assert_eq!(grants.on_table("reader", "Credit"), Privileges::NONE);
-        assert_eq!(grants.on_table("loader", "Credit"), Privileges::ALL);
+        assert_eq!(grants.on_table("loader", "Credit"), Privileges::READ_WRITE);
         assert_eq!(grants.on_table("nobody", "Movie"), Privileges::NONE);
         // a list written back reads back the same
         let written = serde_yaml::to_string(&grants).expect("written");
@@ -885,8 +985,8 @@ mod tests {
         let mut grants = Grants::default();
         assert!(grants.grant("reader", "Movie", Privileges::READ));
         assert!(grants.grant("reader", "Movie", Privileges::WRITE));
-        assert!(!grants.grant("reader", "Movie", Privileges::ALL));
-        assert_eq!(grants.on_table("reader", "Movie"), Privileges::ALL);
+        assert!(!grants.grant("reader", "Movie", Privileges::READ_WRITE));
+        assert_eq!(grants.on_table("reader", "Movie"), Privileges::READ_WRITE);
         assert!(grants.revoke("reader", "Movie", Privileges::WRITE));
         assert_eq!(grants.on_table("reader", "Movie"), Privileges::READ);
         // nothing held is nothing to take back

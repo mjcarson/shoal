@@ -322,10 +322,14 @@ counts, a security review of the gate's changes, the reference cell before and a
 and the budget beside a client's scan over the wire to a standalone node on the lab
 ([the milestones page](milestones.md#m24-scans-on-one-node) has its evidence).
 
+The frames are built since 2026-11-10 ([F140](../../features/scan-frames.md)), and their box is green:
+`ScanPage`, `ScanAnswer` and the resume token as bytes in `shoal-proto`, the three refusal codes, the
+capability bit, and `scan` as a privilege `read` never implies. Nothing sends one yet.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    S1["F140 The scan frames,<br>the token, the grant's name"]
+    S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
     S2["F141 A page over a shard's<br>tablets, its bounds, the split"]
     S3["F142 The answer in rows,<br>a scan struct a table"]
     S4["F143 The page on the wire:<br>refusals, cancel, the draw"]
@@ -842,7 +846,7 @@ flowchart TB
     O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
     Floor["✅ A scan budget of at least<br>the largest row"]:::done
     subgraph m24steps["M24's steps and its exit"]
-        S1["F140 The scan frames,<br>the token, the grant's name"]
+        S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
         S2["F141 A page over a shard's<br>tablets, its bounds, the split"]
         S3["F142 The answer in rows,<br>a scan struct a table"]
         S4["F143 The page on the wire:<br>refusals, cancel, the draw"]

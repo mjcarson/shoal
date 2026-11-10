@@ -176,6 +176,17 @@ pub enum ErrorCode {
     /// commits, and the message names the table
     /// ([F93](../../../../docs/src/features/operations-and-the-real-cluster.md)).
     UncommittedTable = 57,
+    /// A scan's page asked a tablet that another shard of the node hosts
+    ///
+    /// Answered a tablet, inside a page's answer, never as a frame of its own: the client asks the
+    /// node for that tablet in a stream of its own, which is how a client of a standalone node
+    /// finds its executors ([F140](../../../../docs/src/features/scan-frames.md)).
+    HostedElsewhere = 58,
+    /// A scan named a fingerprint that is not its table's on this node
+    ///
+    /// The client's build of the table is not the node's, or a resume token was taken from
+    /// another schema's table. It ends the scan: no page of it will be answered.
+    WrongFingerprint = 59,
     /// The connection's principal may not do this
     ///
     /// An administrative mutation by a principal `cluster.admins` does not name, or since
@@ -227,6 +238,11 @@ pub enum ErrorCode {
     /// learns from this whether a try of its write committed elsewhere; the message is `applied`
     /// or `refused` ([F86](../../../../docs/src/features/replicated-pools.md)).
     IdentityReused = 74,
+    /// A scan asked for its table's partitions under a layout this node does not write
+    ///
+    /// Answered before anything is read. The client may ask again in rows, whose layout the
+    /// table's fingerprint covers ([F132](../../../../docs/src/features/whole-partitions-in-answers.md)).
+    UnknownLayout = 75,
 }
 
 impl ErrorCode {
@@ -273,6 +289,8 @@ impl ErrorCode {
             55 => ErrorCode::StaleTopology,
             56 => ErrorCode::GeneratedTable,
             57 => ErrorCode::UncommittedTable,
+            58 => ErrorCode::HostedElsewhere,
+            59 => ErrorCode::WrongFingerprint,
             60 => ErrorCode::Unauthorized,
             61 => ErrorCode::StaleVersion,
             62 => ErrorCode::NotLeader,
@@ -288,6 +306,7 @@ impl ErrorCode {
             72 => ErrorCode::UnknownOperation,
             73 => ErrorCode::WireVersion,
             74 => ErrorCode::IdentityReused,
+            75 => ErrorCode::UnknownLayout,
             // zero, and anything a newer peer knows about that we do not
             _ => ErrorCode::Unknown,
         }
@@ -319,6 +338,8 @@ impl ErrorCode {
             ErrorCode::StaleTopology => "StaleTopology",
             ErrorCode::GeneratedTable => "GeneratedTable",
             ErrorCode::UncommittedTable => "UncommittedTable",
+            ErrorCode::HostedElsewhere => "HostedElsewhere",
+            ErrorCode::WrongFingerprint => "WrongFingerprint",
             ErrorCode::Unauthorized => "Unauthorized",
             ErrorCode::StaleVersion => "StaleVersion",
             ErrorCode::NotLeader => "NotLeader",
@@ -334,6 +355,7 @@ impl ErrorCode {
             ErrorCode::UnknownOperation => "UnknownOperation",
             ErrorCode::WireVersion => "WireVersion",
             ErrorCode::IdentityReused => "IdentityReused",
+            ErrorCode::UnknownLayout => "UnknownLayout",
         }
     }
 }

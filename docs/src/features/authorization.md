@@ -64,8 +64,12 @@ auth:
         '*': [read, write]
 ```
 
-- **`Privileges`** is two bits, `READ` and `WRITE`, written as a list of names or one string of
-  them; `all` reads as both. A get, an exists and a filter need `read`; an insert, an update and a
+- **`Privileges`** is ~~two bits, `READ` and `WRITE`~~ three bits since
+  [F140](scan-frames.md), `READ`, `WRITE` and `SCAN`, written as a list of names or one string of
+  them; ~~`all` reads as both~~ `all` reads as every one, scanning with it, decided with the user
+  on 2026-11-10, and the full set is written back as `all`. `scan` is a scan's privilege, which no
+  build answers before M24's later steps; `read` never implies it, and a cluster commits none
+  before M25. A get, an exists and a filter need `read`; an insert, an update and a
   delete, conditional or not, need `write`. Neither implies the other.
 - **`PrincipalGrants`** holds a principal's grants by kind, and a table is ~~the only kind~~ the
   first: `tables`, keyed by the name the schema spells the table, or `*` for every table. What a
@@ -293,7 +297,10 @@ version only on a change, so a repeat pushes no map; the map carries the grants 
 client's topology frame never does.
 
 **Privileges are written by name, and a name is never reused.** `read` and `write` are on disk in
-the control state and in every config file; a new privilege is a new name.
+the control state and in every config file; a new privilege is a new name. `scan` is the first
+([F140](scan-frames.md)): a build from before it refuses the name, so every privilege is written
+`all`, which that build reads, and a cluster's committed grants hold no `scan` until every member
+reads it.
 
 **A refusal is `Unauthorized` and the query was not routed.** A client that retries is refused the
 same way, and a refused write changed nothing. A query of a bucket's generated table is refused

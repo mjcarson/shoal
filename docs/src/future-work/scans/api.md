@@ -150,7 +150,12 @@ activated** ([W4](cursor-and-pages.md#capability-and-activation)). ~~Whether `al
 **`all` includes `scan`**, [Q39](contract.md#questions-to-answer), settled with the user on 2026-11-10
 ahead of M24's grant: `all` is read, write and scan, so a grant of `all` made before scans existed
 reaches a scan of its table, and an operator who wants an application to get rows by key and never
-read everything writes `[read, write]`.
+read everything writes `[read, write]`. That is so of a standalone node's file, which is read at every
+start. A cluster's committed grants are names, and a grant of `all` made before scans existed was
+committed as `read` and `write`: it stays those two, and until the scans' wire version is activated at
+M25 a cluster commits `all` as those two still, and refuses `scan` alone by name
+([F140](../../features/scan-frames.md)). Every privilege is written `all`, never as its three names, so
+a member built before scans still reads it.
 
 ### Node counters
 

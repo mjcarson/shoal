@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(reader.on(2), Privileges::NONE);
         let auditor = authorizer.access("auditor");
         assert_eq!(auditor.on(0), Privileges::READ);
-        assert_eq!(auditor.on(2), Privileges::ALL);
+        assert_eq!(auditor.on(2), Privileges::READ_WRITE);
         // the admin skips the check whatever it was granted
         assert!(authorizer.access("admin").is_everything());
         // nobody named holds nothing, on every table and past the last

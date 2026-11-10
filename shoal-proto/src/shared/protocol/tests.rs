@@ -35,7 +35,9 @@ use super::{
 };
 
 /// Every message type this build knows, so a test can walk all of them
-const ALL_TYPES: [MessageType; 31] = [
+const ALL_TYPES: [MessageType; 33] = [
+    MessageType::ScanPage,
+    MessageType::ScanAnswer,
     MessageType::Hello,
     MessageType::HelloAck,
     MessageType::Auth,
@@ -70,7 +72,10 @@ const ALL_TYPES: [MessageType; 31] = [
 ];
 
 /// Every error code this build knows, so a test can walk all of them
-const ALL_CODES: [ErrorCode; 38] = [
+const ALL_CODES: [ErrorCode; 41] = [
+    ErrorCode::HostedElsewhere,
+    ErrorCode::WrongFingerprint,
+    ErrorCode::UnknownLayout,
     ErrorCode::Unknown,
     ErrorCode::Internal,
     ErrorCode::StorageRead,
@@ -261,6 +266,8 @@ fn every_message_type_round_trips_through_its_discriminant() {
         (MessageType::ObjectAnswer, 29),
         (MessageType::ChunkRequest, 30),
         (MessageType::ChunkResponse, 31),
+        (MessageType::ScanPage, 32),
+        (MessageType::ScanAnswer, 33),
     ];
     // check both directions for each one
     for (kind, byte) in pinned {
@@ -392,7 +399,7 @@ fn a_header_of_an_unknown_version_is_still_readable() {
 #[test]
 fn an_unknown_message_type_is_refused() {
     // zero in particular, so that a zeroed buffer is never mistaken for a hello
-    for kind in [0u8, 32, 255] {
+    for kind in [0u8, 34, 255] {
         let mut raw = Header::new(MessageType::Queries, Flags::NONE, 8, ROOMY)
             .unwrap()
             .encode();
@@ -744,6 +751,9 @@ fn every_error_code_round_trips_through_its_discriminant() {
         (ErrorCode::UnknownOperation, 72),
         (ErrorCode::WireVersion, 73),
         (ErrorCode::IdentityReused, 74),
+        (ErrorCode::HostedElsewhere, 58),
+        (ErrorCode::WrongFingerprint, 59),
+        (ErrorCode::UnknownLayout, 75),
     ];
     // check both directions for each one
     for (code, raw) in pinned {
@@ -762,7 +772,7 @@ fn every_error_code_round_trips_through_its_discriminant() {
 #[test]
 fn an_unknown_error_code_reads_as_unknown() {
     // walk some numbers no variant claims, including the gaps inside the bands
-    for raw in [2u16, 14, 23, 42, 58, 75, 9000, u16::MAX] {
+    for raw in [2u16, 14, 23, 42, 76, 77, 9000, u16::MAX] {
         assert_eq!(ErrorCode::from_u16(raw), ErrorCode::Unknown);
     }
 }

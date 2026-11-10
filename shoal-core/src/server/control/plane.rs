@@ -3360,6 +3360,18 @@ impl Core {
                 name,
                 privileges,
             } => {
+                // a cluster commits no `scan` before its scans' wire version is activated, which
+                // is M25's: a member built before scans cannot read the name. `all` is committed
+                // as reading and writing, as it always was, and `scan` alone is refused by name
+                let privileges = &privileges.without(crate::shared::grants::Privileges::SCAN);
+                if privileges.is_empty() {
+                    let _ = call.reply.send(answer(Err(AdminError::new(
+                        ErrorCode::InvalidRequest,
+                        "scan is not granted on a cluster yet: a cluster answers no scan until \
+                         its scans' wire version is activated",
+                    ))));
+                    return;
+                }
                 let (tables, buckets) = self.served_schema();
                 let served = served_of(&tables, &buckets);
                 if let Err(error) = check_grant(grantee, *on, name, &served) {
