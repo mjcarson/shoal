@@ -30,7 +30,8 @@ frames by the connection's reader.
 ### A scan and its pages
 
 `Shoal::scan` takes a table's `{Row}Scan` and returns a `ScanBuilder`; `start` returns a `Scan`
-(`shoal-client/src/client/scans.rs`).
+(`shoal-client/src/client/scans.rs`). Since [F146](shql-scan.md) both are typed by what a row is
+handed out as, `ScanBuilder<'a, S, T>`, and a scan parsed from SHQL runs on the same driver.
 
 | On the builder | Does |
 | --- | --- |

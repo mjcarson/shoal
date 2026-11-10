@@ -157,8 +157,8 @@ cargo run --example tmdb
 ```
 
 No config, no dataset, no flags. It starts a server against a temporary directory under
-`target/`, writes a dozen movies, and reads them back four ways — a keyed get, a projection, a
-filter, and the same query written in SHQL.
+`target/`, writes a dozen movies, and reads them back ~~four~~ five ways — a keyed get, a projection, a
+filter, the same query written in SHQL, and since [F146](../features/shql-scan.md) a scan.
 
 The benchmark harness it used to be is now twenty-three purpose-built workloads in `shoal-bench`.
 See

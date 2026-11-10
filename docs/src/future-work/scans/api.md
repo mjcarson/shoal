@@ -110,6 +110,7 @@ flowchart LR
 SCAN Movie WHERE status = 'Released' LIMIT 100
 ```
 
+**Built** ([F146](../../features/shql-scan.md)), on a standalone node; shoalctl's bucket view is M26's.
 `SCAN` is a statement of its own. Its `WHERE` names filter fields only, a get's filters; a partition
 key in it is refused, since a key named is a get. `SELECT` keeps its mandatory partition key, so a
 query that forgets one is still an error and never quietly a scan. `shoalctl` shows a scan a page at

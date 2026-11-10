@@ -585,6 +585,10 @@ out whole. `client.resume(&token, scan)` goes on from one on any client, and ref
 that is damaged or was taken from another table's scan or another filter's. `split(n)` cuts a scan into
 `n` builders over disjoint tablets for `n` workers. Dropping a scan cancels its pages in flight.
 
+`client.scan_text("SCAN Movie WHERE year = 1982 LIMIT 10")` scans by SHQL's statement
+([F146](../features/shql-scan.md)); its rows are each row's values as strings, under the headers
+`QuerySupport::parse_scan` names.
+
 A scan needs the `scan` privilege on its table, which `read` does not imply. **A get that names no key
 is not a scan**: it is refused `InvalidRequest`
 ([Resolved #381](../appendix/resolved/empty-get-refused.md)).

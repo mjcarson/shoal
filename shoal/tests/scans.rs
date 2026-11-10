@@ -19,7 +19,7 @@ use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::scan::{ScanToken, TabletSet, TokenError, SCAN_DATA_FRAME_BYTES};
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::protocol::{self, handshake, MessageType};
-use shoal::shared::traits::PartitionKeySupport;
+use shoal::shared::traits::{PartitionKeySupport, QuerySupport};
 use shoal::storage::FileSystem;
 use shoal::tables::PersistentUnsortedTable;
 use shoal::ShoalPool;
@@ -774,6 +774,62 @@ async fn a_get_with_no_keys_is_still_refused() -> Result<(), TestError> {
         figures.absorb(&shard);
     }
     assert_eq!(figures.client.answered, 0, "a get ran a scan's page");
+    drop(pool);
+    Ok(())
+}
+
+/// SHQL's `SCAN` names a table, filters by its filter fields, keeps a limit, and refuses a key;
+/// `SELECT` without a key is still an error and never a scan
+#[tokio::test]
+async fn shql_scan_names_filters_and_refuses_a_key() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 400, 500).await?;
+    // every row of the table, each as its values under the table's headers
+    let scan = DriveDbClient::parse_scan("SCAN Film;").expect("a scan of a table parses");
+    assert_eq!(scan.table_name, "Film");
+    assert_eq!(scan.headers, vec!["id", "year", "title", "body"]);
+    let mut all = client.scan_shql(scan).start().await?;
+    let mut ids = BTreeSet::new();
+    while let Some(row) = all.next().await {
+        let row = row?;
+        assert_eq!(row.len(), 4);
+        assert!(ids.insert(row[0].parse::<u64>().expect("an id")), "a row twice");
+    }
+    assert_eq!(ids, rows.iter().map(|row| row.id).collect());
+    // a filter field in its WHERE, several values and a limit
+    let scan = DriveDbClient::parse_scan("SCAN Film WHERE year IN (1985, 1986) LIMIT 12;")
+        .expect("a filtered scan parses");
+    assert_eq!(scan.limit, Some(12));
+    let mut some = client.scan_shql(scan).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = some.next().await {
+        got.push(row?);
+    }
+    assert_eq!(got.len(), 12);
+    assert!(got.iter().all(|row| row[1] == "1985" || row[1] == "1986"), "{got:?}");
+    // a partition key named is a get, and is refused where it is written
+    let query = "SCAN Film WHERE id = 7";
+    let refused = DriveDbClient::parse_scan(query).expect_err("a key in a scan");
+    assert!(refused.to_string().contains("not a filter field"), "{refused}");
+    // a field that is no filter's, a table that is not there, a bad value and a stray tail
+    for (query, why) in [
+        ("SCAN Film WHERE title = 'film 3'", "not a filter field"),
+        ("SCAN Films", "Unknown table"),
+        ("SCAN Film WHERE year = 'nineteen'", "Type mismatch"),
+        ("SCAN Film WHERE nope = 1", "Unknown field"),
+        ("SCAN Film LIMIT", "LIMIT"),
+        ("SCAN Film 12", "trailing"),
+        ("SCAN", "SCAN <table>"),
+        ("SELECT * FROM Film WHERE id = 1", "SCAN <table>"),
+    ] {
+        let refused = DriveDbClient::parse_scan(query).expect_err(query);
+        assert!(refused.to_string().contains(why), "{query}: {refused}");
+    }
+    // and a SELECT that names no key is still an error, never a scan
+    for query in ["SELECT * FROM Film", "SELECT * FROM Film WHERE year = 1985", "SCAN Film"] {
+        assert!(DriveDbClient::parse(query).is_err(), "{query} parsed as a query");
+    }
     drop(pool);
     Ok(())
 }

@@ -28,7 +28,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::IoSlice;
-use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,7 +53,8 @@ use shoal_proto::shared::protocol::scan::{
     ScanPage, ScanTarget, ScanToken, TabletSet, CLIENT_CAP_SCANS, SCAN_MAX_CURSORS,
 };
 use shoal_proto::shared::protocol::ProtocolError;
-use shoal_proto::shared::queries::{ScanSpec, TableScan};
+use shoal_proto::shared::identity::TableId;
+use shoal_proto::shared::queries::{ScanSpec, ShqlScan, TableScan};
 use shoal_proto::shared::responses::ArchivedGetRows;
 use shoal_proto::shared::traits::{QuerySupport, RkyvSupport, ShoalProjection, ShoalTableSupport};
 
@@ -126,11 +126,11 @@ where
 }
 
 /// A scan of a table about to be started: what it asks, and how its pages are asked
-pub struct ScanBuilder<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>> {
+pub struct ScanBuilder<'a, S: QuerySupport, T> {
     /// The client
     client: &'a Shoal<S>,
-    /// What the scan asks of each row
-    scan: TableScan<R, P>,
+    /// The table it reads, and what it asks of each row
+    what: ScanOf<T>,
     /// The level its pages are read at, or the table's policy
     level: Option<ReadLevel>,
     /// The rows a page may hand out, or zero for a page's default
@@ -149,6 +149,72 @@ pub struct ScanBuilder<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>>
     per_shard: usize,
     /// How long it goes on asking with no page answered
     patience: Duration,
+}
+
+/// What reads a page's body into the rows a scan hands out
+enum PageReader<T> {
+    /// A typed scan's: either body, into the scan's projection
+    Typed(fn(ScanBody, AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>),
+    /// A scan parsed from SHQL: the rows body, into each row's values
+    Rows(fn(AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>),
+}
+
+impl<T> Clone for PageReader<T> {
+    /// The same reader again
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for PageReader<T> {}
+
+impl<T> PageReader<T> {
+    /// Read a page's body into its rows, refusing all of it unless every chunk of it is right
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - What the page's answer carries its rows as
+    /// * `bytes` - The body, in a buffer aligned to sixteen
+    /// * `expect` - What the answer's head says of it, and what its page may hold
+    fn read(self, body: ScanBody, bytes: AlignedVec, expect: &PageExpect) -> Result<Vec<T>, Errors> {
+        match self {
+            PageReader::Typed(read) => read(body, bytes, expect),
+            PageReader::Rows(read) => read(bytes, expect),
+        }
+    }
+}
+
+/// The table a scan reads and what it asks of each row, with the row's type erased
+struct ScanOf<T> {
+    /// The table
+    table: TableId,
+    /// The table's name
+    table_name: &'static str,
+    /// Its spec, archived, or why it could not be
+    spec: Result<Vec<u8>, String>,
+    /// Whether it keeps every row and every field
+    plain: bool,
+    /// Whether it asks to be answered in partitions
+    partitions: bool,
+    /// The most rows it hands out
+    limit: Option<u64>,
+    /// What reads its pages
+    read: PageReader<T>,
+}
+
+impl<T> Clone for ScanOf<T> {
+    /// The same scan again
+    fn clone(&self) -> Self {
+        ScanOf {
+            table: self.table,
+            table_name: self.table_name,
+            spec: self.spec.clone(),
+            plain: self.plain,
+            partitions: self.partitions,
+            limit: self.limit,
+            read: self.read,
+        }
+    }
 }
 
 /// What a running scan has done
@@ -187,13 +253,13 @@ struct ScanStream {
 }
 
 /// A page that came back, read and waiting to be handed out
-struct ReadyPage<P> {
+struct ReadyPage<T> {
     /// The page that was asked
     asked: ScanPage,
     /// Its answer's head
     answer: ScanAnswer,
     /// Its rows
-    rows: Vec<P>,
+    rows: Vec<T>,
 }
 
 /// What one ask of a page came to, with the stream that asked it
@@ -210,7 +276,7 @@ struct Asked {
 type Asking<'a> = Pin<Box<dyn Future<Output = Asked> + Send + 'a>>;
 
 /// A running scan: its rows a page at a time, and where it stands
-pub struct Scan<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>> {
+pub struct Scan<'a, S: QuerySupport, T> {
     /// The client
     client: &'a Shoal<S>,
     /// The scan's identity, the same on every page
@@ -230,9 +296,9 @@ pub struct Scan<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>> {
     /// The pages in flight
     flight: FuturesUnordered<Asking<'a>>,
     /// The pages answered and read, in the order they came, waiting to be handed out
-    ready: VecDeque<ReadyPage<P>>,
+    ready: VecDeque<ReadyPage<T>>,
     /// The rows of the page being handed out a row at a time
-    buffer: VecDeque<P>,
+    buffer: VecDeque<T>,
     /// The page last handed out, which a checkpoint does not cover until its last row is taken
     uncounted: Option<(ScanPage, ScanAnswer)>,
     /// How many of its rows `next` has handed out
@@ -253,8 +319,8 @@ pub struct Scan<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>> {
     stats: ScanStats,
     /// Whether it ended: every tablet finished, its limit met, or a refusal
     done: bool,
-    /// The row type, and its table's
-    row: PhantomData<fn() -> (R, P)>,
+    /// What reads its pages
+    read: PageReader<T>,
 }
 
 /// What cancels a page nobody waits for any more: a scan that was dropped, or an ask given up
@@ -293,14 +359,67 @@ impl<S: QuerySupport> Shoal<S> {
     ///     index.add(movie?);
     /// }
     /// ```
-    pub fn scan<R, P>(&self, scan: TableScan<R, P>) -> ScanBuilder<'_, S, R, P>
+    pub fn scan<R, P>(&self, scan: TableScan<R, P>) -> ScanBuilder<'_, S, P>
     where
         R: ShoalTableSupport,
         P: ScanRow<R>,
+        ScanSpec<R>: RkyvSupport,
     {
+        let spec = scan.spec();
+        self.scan_of(ScanOf {
+            table: TableScan::<R, P>::table(),
+            table_name: TableScan::<R, P>::table_name(),
+            plain: spec.is_plain(),
+            spec: RkyvSupport::serialize(&spec)
+                .map(|bytes| bytes.to_vec())
+                .map_err(|error| format!("a scan's filter could not be archived: {error}")),
+            partitions: scan.partitions,
+            limit: scan.limit,
+            read: PageReader::Typed(<P as ScanRow<R>>::read_body),
+        })
+    }
+
+    /// Scan a table by a statement parsed from SHQL, each row handed out as its values
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The scan, from `QuerySupport::parse_scan`
+    pub fn scan_shql(&self, scan: ShqlScan) -> ScanBuilder<'_, S, Vec<String>> {
+        self.scan_of(ScanOf {
+            table: scan.table,
+            table_name: scan.table_name,
+            // a parsed scan names no filter exactly when its spec is the plain one; it is asked
+            // in rows either way, so nothing here turns on which
+            plain: false,
+            spec: Ok(scan.spec),
+            partitions: false,
+            limit: scan.limit,
+            read: PageReader::Rows(scan.read),
+        })
+    }
+
+    /// Scan a table by a SHQL `SCAN` statement, each row handed out as its values
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement: `SCAN <table> [WHERE <filter fields>] [LIMIT n]`
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a well formed scan of one of the schema's tables.
+    pub fn scan_text(&self, query: &str) -> Result<ScanBuilder<'_, S, Vec<String>>, Errors> {
+        Ok(self.scan_shql(S::parse_scan(query)?))
+    }
+
+    /// A scan about to be started, with every setting at its default
+    ///
+    /// # Arguments
+    ///
+    /// * `what` - The table it reads and what it asks of each row
+    fn scan_of<T>(&self, what: ScanOf<T>) -> ScanBuilder<'_, S, T> {
         ScanBuilder {
             client: self,
-            scan,
+            what,
             level: None,
             rows: 0,
             answer_bytes: 0,
@@ -324,26 +443,39 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// A token that is damaged, of a version this client does not read, or taken from a scan of
     /// another table, filter, projection or body, by name, before any page is sent.
-    pub fn resume<R, P>(&self, token: &[u8], scan: TableScan<R, P>) -> Result<ScanBuilder<'_, S, R, P>, Errors>
+    pub fn resume<R, P>(&self, token: &[u8], scan: TableScan<R, P>) -> Result<ScanBuilder<'_, S, P>, Errors>
     where
         R: ShoalTableSupport,
         P: ScanRow<R>,
         ScanSpec<R>: RkyvSupport,
     {
-        let token = ScanToken::decode(token)?;
-        let mut builder = self.scan(scan);
-        builder.level = token.identity.level;
-        // held to what the scan it is handed is, by this client's own build of the table
-        let (identity, _) = builder.identity()?;
-        token.resumes(&identity)?;
-        builder.id = token.scan;
-        builder.tablets = token.unfinished;
-        builder.cursors = token.cursors;
-        Ok(builder)
+        self.scan(scan).resume_from(token)
     }
 }
 
-impl<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>> ScanBuilder<'a, S, R, P> {
+impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
+    /// Go on from a checkpoint a run of this same scan took
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The checkpoint's bytes
+    ///
+    /// # Errors
+    ///
+    /// A token that is damaged, of a version this client does not read, or taken from another
+    /// scan, by name, before any page is sent.
+    pub fn resume_from(mut self, token: &[u8]) -> Result<Self, Errors> {
+        let token = ScanToken::decode(token)?;
+        self.level = token.identity.level;
+        // held to what this scan is, by this client's own build of the table
+        let (identity, _) = self.identity()?;
+        token.resumes(&identity)?;
+        self.id = token.scan;
+        self.tablets = token.unfinished;
+        self.cursors = token.cursors;
+        Ok(self)
+    }
+
     /// Read each page at a level, the table's read policy unless named
     ///
     /// # Arguments
@@ -434,7 +566,7 @@ impl<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>> ScanBuilder<'a, S
                     .collect();
                 ScanBuilder {
                     client: self.client,
-                    scan: self.scan.clone(),
+                    what: self.what.clone(),
                     level: self.level,
                     rows: self.rows,
                     answer_bytes: self.answer_bytes,
@@ -456,10 +588,7 @@ impl<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>> ScanBuilder<'a, S
     }
 }
 
-impl<'a, S: QuerySupport, R: ShoalTableSupport, P: ScanRow<R>> ScanBuilder<'a, S, R, P>
-where
-    ScanSpec<R>: RkyvSupport,
-{
+impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
     /// What the scan is, and its spec archived, by this client's own build of its table
     ///
     /// # Errors
@@ -467,24 +596,21 @@ where
     /// A scan this client cannot ask: of a table its schema does not have, or in partitions with
     /// a filter or a projection.
     fn identity(&self) -> Result<(ScanIdentity, Vec<u8>), Errors> {
-        let table = TableScan::<R, P>::table();
-        let Some(fingerprint) = S::table_fingerprint_of(table) else {
+        let what = &self.what;
+        let Some(fingerprint) = S::table_fingerprint_of(what.table) else {
             return Err(Errors::Config(format!(
                 "this client's schema has no table {}",
-                TableScan::<R, P>::table_name()
+                what.table_name
             )));
         };
-        let spec = self.scan.spec();
         // partitions are a scan of whole rows' alone, refused here before a node refuses it
-        if self.scan.partitions && !spec.is_plain() {
+        if what.partitions && !what.plain {
             return Err(Errors::Config(
                 "a scan with a filter or a projection cannot be answered in partitions".to_owned(),
             ));
         }
-        let spec = RkyvSupport::serialize(&spec)
-            .map_err(|error| Errors::Config(format!("a scan's filter could not be archived: {error}")))?
-            .to_vec();
-        let body = if self.scan.partitions {
+        let spec = what.spec.clone().map_err(Errors::Config)?;
+        let body = if what.partitions {
             ScanBody::Partitions
         } else {
             ScanBody::Rows
@@ -495,10 +621,10 @@ where
             body,
             // a standalone node is no cluster's
             cluster: Uuid::nil(),
-            target: table.0,
+            target: what.table.0,
             fingerprint,
             spec_digest: crc64(&spec),
-            layout: if self.scan.partitions { PARTITION_LAYOUT } else { 0 },
+            layout: if what.partitions { PARTITION_LAYOUT } else { 0 },
         };
         Ok((identity, spec))
     }
@@ -508,7 +634,7 @@ where
     /// # Errors
     ///
     /// A scan this client cannot ask, or a client that sends no queries.
-    pub async fn start(self) -> Result<Scan<'a, S, R, P>, Errors> {
+    pub async fn start(self) -> Result<Scan<'a, S, T>, Errors> {
         // a client presenting an ancestor's fingerprint asks no scan either
         self.client.refuse_queries()?;
         let (identity, spec) = self.identity()?;
@@ -543,7 +669,7 @@ where
             uncounted: None,
             partial: 0,
             handed: self.tablets,
-            limit: self.scan.limit,
+            limit: self.what.limit,
             per_shard: self.per_shard,
             patience: self.patience,
             progressed: Instant::now(),
@@ -553,16 +679,16 @@ where
             },
             idle,
             done: false,
-            row: PhantomData,
+            read: self.what.read,
         })
     }
 }
 
-impl<'a, S: QuerySupport + Sync, R: ShoalTableSupport, P: ScanRow<R>> Scan<'a, S, R, P> {
+impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     /// The scan's next row, or none once it has ended
     ///
     /// A refusal ends the scan: the error is handed out once, and nothing after it.
-    pub async fn next(&mut self) -> Option<Result<P, Errors>> {
+    pub async fn next(&mut self) -> Option<Result<T, Errors>> {
         loop {
             if let Some(row) = self.buffer.pop_front() {
                 self.partial += 1;
@@ -588,7 +714,7 @@ impl<'a, S: QuerySupport + Sync, R: ShoalTableSupport, P: ScanRow<R>> Scan<'a, S
     /// The scan's next page of rows, whole, or none once it has ended; a page may hold no row
     ///
     /// Rows a call of `next` left of the page before are handed out first, as a page of their own.
-    pub async fn next_page(&mut self) -> Option<Result<Vec<P>, Errors>> {
+    pub async fn next_page(&mut self) -> Option<Result<Vec<T>, Errors>> {
         if !self.buffer.is_empty() {
             let rest = std::mem::take(&mut self.buffer).into();
             self.count();
@@ -637,7 +763,7 @@ impl<'a, S: QuerySupport + Sync, R: ShoalTableSupport, P: ScanRow<R>> Scan<'a, S
     }
 }
 
-impl<'a, S: QuerySupport + Sync, R: ShoalTableSupport, P: ScanRow<R>> Scan<'a, S, R, P> {
+impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     /// Count the page last handed out as handed out whole: a checkpoint covers it from here
     fn count(&mut self) {
         self.partial = 0;
@@ -656,7 +782,7 @@ impl<'a, S: QuerySupport + Sync, R: ShoalTableSupport, P: ScanRow<R>> Scan<'a, S
     }
 
     /// The next page answered, its rows read: none once the scan has ended
-    async fn take_page(&mut self) -> Option<Result<Vec<P>, Errors>> {
+    async fn take_page(&mut self) -> Option<Result<Vec<T>, Errors>> {
         // the page before this one was handed out whole
         self.count();
         loop {
@@ -694,7 +820,7 @@ impl<'a, S: QuerySupport + Sync, R: ShoalTableSupport, P: ScanRow<R>> Scan<'a, S
     /// # Arguments
     ///
     /// * `page` - The page
-    fn hand_out(&mut self, page: ReadyPage<P>) -> Vec<P> {
+    fn hand_out(&mut self, page: ReadyPage<T>) -> Vec<T> {
         let mut rows = page.rows;
         self.uncounted = Some((page.asked, page.answer));
         if let Some(limit) = &mut self.limit {
@@ -845,7 +971,7 @@ impl<'a, S: QuerySupport + Sync, R: ShoalTableSupport, P: ScanRow<R>> Scan<'a, S
             cut: !answer.position.is_empty(),
         };
         let bytes = body.len() as u64;
-        let rows = P::read_body(answer.body, body, &expect)?;
+        let rows = self.read.read(answer.body, body, &expect)?;
         // where the scan stands in this stream's tablets after the page
         let finished = answer.finished(&page);
         let cursor = answer.cursor();

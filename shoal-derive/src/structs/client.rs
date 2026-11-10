@@ -222,6 +222,113 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             )),
         }
     });
+    // build the scan arms for each table a client can scan: a `SCAN` names filter fields alone
+    let scan_arms = tables
+        .iter()
+        .zip(&schema.tables)
+        .filter(|(_, table)| table.bucket.is_none())
+        .map(|(table, _)| {
+        let inner_type = &table.inner_type;
+        let archived_inner = format_ident!("Archived{}", inner_type);
+        let table_name_str = inner_type.to_string();
+        quote! {
+            #table_name_str => {
+                for condition in &parsed.conditions {
+                    // the field exists
+                    let names = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::field_names();
+                    if !names.iter().any(|name| *name == condition.field.as_str()) {
+                        return Err(::shoal::client::ShqlParseError::new(
+                            format!(
+                                "Unknown field '{}'. Valid fields are: {:?}",
+                                condition.field,
+                                names
+                            ),
+                            condition.field_start,
+                            condition.field_end,
+                            query,
+                        ));
+                    }
+                    // and is a filter's: a key named is a get, never a scan, and a field with
+                    // no role is one nothing can be asked by
+                    let role = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&condition.field);
+                    if role != Some(::shoal::shared::queries::parser::FieldRole::Filter) {
+                        return Err(::shoal::client::ShqlParseError::new(
+                            format!(
+                                "'{}' is not a filter field of {}: a SCAN reads its table whole and names \
+                                 filter fields only. To read by a key, SELECT",
+                                condition.field,
+                                #table_name_str,
+                            ),
+                            condition.field_start,
+                            condition.field_end,
+                            query,
+                        ));
+                    }
+                    // each value is one the field can hold
+                    let validator = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_validator(&condition.field)
+                        .ok_or_else(|| ::shoal::client::ShqlParseError::new(
+                            format!("No validator for field '{}'", condition.field),
+                            condition.field_start,
+                            condition.field_end,
+                            query,
+                        ))?;
+                    for found in condition.values() {
+                        validator(&found.value).map_err(|err| {
+                            ::shoal::client::ShqlParseError::new(
+                                format!("Type mismatch for field '{}': {}", condition.field, err),
+                                found.start,
+                                found.end,
+                                query,
+                            )
+                        })?;
+                    }
+                }
+                // the scan's spec: the filter its conditions name, and every field of each row
+                let spec = ::shoal::shared::queries::ScanSpec::<#inner_type> {
+                    filters: <#inner_type>::shql_build_filters(&parsed.conditions, query)?,
+                    projection: ::core::default::Default::default(),
+                };
+                let spec = <::shoal::shared::queries::ScanSpec<#inner_type> as ::shoal::shared::traits::RkyvSupport>::serialize(&spec)
+                    .map_err(|error| ::shoal::client::ShqlParseError::new(
+                        format!("This scan's filter could not be archived: {}", error),
+                        0,
+                        query.len(),
+                        query,
+                    ))?
+                    .to_vec();
+                Ok(::shoal::shared::queries::ShqlScan {
+                    table: ::shoal::shared::identity::TableId::of(#table_name_str),
+                    table_name: #table_name_str,
+                    headers: <#archived_inner as ::shoal::shared::traits::TableRowFormat>::headers(),
+                    spec,
+                    limit: parsed.limit.map(|limit| limit as u64),
+                    read: ::shoal::shared::queries::shql_rows::<#inner_type>,
+                })
+            }
+        }
+    }).collect::<Vec<_>>();
+    // and the arms refusing a scan of each table a bucket generated, by name
+    let generated_scan_arms = schema.generated().map(|table| {
+        let table_name_str = table.row.to_string();
+        let bucket = table
+            .bucket
+            .as_ref()
+            .map(Ident::to_string)
+            .unwrap_or_default();
+        quote! {
+            #table_name_str => Err(::shoal::client::ShqlParseError::new(
+                format!(
+                    "'{}' is a table bucket {} generated, which no scan reaches; it is reached \
+                     through the bucket alone",
+                    #table_name_str,
+                    #bucket,
+                ),
+                0,
+                query.len(),
+                query,
+            )),
+        }
+    }).collect::<Vec<_>>();
     // build our parse arms for each table a client can query
     let parse_arms = tables
         .iter()
@@ -669,6 +776,27 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 match parsed.table_name.as_str() {
                     #(#parse_arms)*
                     #(#generated_parse_arms)*
+                    _ => Err(::shoal::client::ShqlParseError::new(
+                        format!("Unknown table '{}'", parsed.table_name),
+                        0,
+                        query.len(),
+                        query,
+                    )),
+                }
+            }
+
+            /// Parse a SHQL `SCAN` statement into a scan of the table it names
+            ///
+            /// # Arguments
+            ///
+            /// * `query` - The SHQL statement to parse
+            fn parse_scan(query: &str) -> Result<::shoal::shared::queries::ShqlScan, ::shoal::client::ShqlParseError> {
+                // Parse the statement
+                let parsed = ::shoal::shared::queries::parser::ParsedScan::new(query)?;
+                // Match on the table name
+                match parsed.table_name.as_str() {
+                    #(#scan_arms)*
+                    #(#generated_scan_arms)*
                     _ => Err(::shoal::client::ShqlParseError::new(
                         format!("Unknown table '{}'", parsed.table_name),
                         0,

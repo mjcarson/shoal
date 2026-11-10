@@ -1608,3 +1608,103 @@ impl ParsedSelect {
         })
     }
 }
+
+/// A parsed SCAN statement: a table read whole, by its filter fields alone
+///
+/// `SCAN <table> [WHERE <filter conditions>] [LIMIT <n>][;]`. A statement of its own, so a
+/// `SELECT` that forgets its partition key is still an error and never quietly a scan
+/// ([F146](../../../../docs/src/features/shql-scan.md)). Whether a condition names a filter field
+/// is a question only the generated binder can answer, as for a select.
+#[derive(Debug, Clone)]
+pub struct ParsedScan {
+    /// The name of the table this scan reads
+    pub table_name: String,
+    /// The uncategorized conditions of its WHERE clause, none when it has no clause
+    pub conditions: Vec<WhereClause>,
+    /// Optional limit on the number of rows to hand out
+    pub limit: Option<usize>,
+}
+
+/// Whether a statement is a SCAN, by its first keyword
+///
+/// # Arguments
+///
+/// * `query` - The statement
+#[must_use]
+pub fn is_scan(query: &str) -> bool {
+    starts_with_keyword(query.trim_start(), "SCAN")
+}
+
+impl ParsedScan {
+    /// Parse a complete SHQL SCAN statement (returns intermediate representation)
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement to parse
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a scan, names no table, has a malformed WHERE or LIMIT clause, or
+    /// has anything after them, each pointing at where it went wrong.
+    pub fn new(query: &str) -> Result<Self, ShqlParseError> {
+        // create a mutable str for winnow to consume as it parses
+        let mut parsable = query;
+        // parse and consume any leading whitespace before the SCAN keyword
+        ws.parse_next(&mut parsable)
+            .map_err(|e| ShqlParseError::at_position(format!("Parse error: {}", e), 0, query))?;
+        // the keyword itself, as a whole word
+        if !starts_with_keyword(parsable, "SCAN") {
+            return Err(ShqlParseError::at_position(
+                "Expected SCAN <table>",
+                query.len() - parsable.len(),
+                query,
+            ));
+        }
+        parsable = &parsable["SCAN".len()..];
+        let _ = ws.parse_next(&mut parsable);
+        // the table it reads
+        let table_start = query.len() - parsable.len();
+        let table_name = identifier.parse_next(&mut parsable).map_err(|e| {
+            ShqlParseError::at_position(format!("Expected SCAN <table>: {}", e), table_start, query)
+        })?;
+        // a WHERE clause is optional: a scan with none reads every row. The clause's own parser
+        // takes the whitespace before its keyword
+        let conditions = if starts_with_keyword(parsable.trim_start(), "WHERE") {
+            where_conditions(&mut parsable, query)?
+        } else {
+            Vec::new()
+        };
+        let _ = ws.parse_next(&mut parsable);
+        // parse a LIMIT clause if one is present, reporting a malformed one rather than letting
+        // it fall through and get reported as trailing input
+        let limit = if starts_with_keyword(parsable, "LIMIT") {
+            let limit_start = query.len() - parsable.len();
+            let parsed_limit = limit_clause(&mut parsable).map_err(|e| {
+                ShqlParseError::at_position(
+                    format!("Error parsing LIMIT clause: {}", e),
+                    limit_start,
+                    query,
+                )
+            })?;
+            Some(parsed_limit)
+        } else {
+            None
+        };
+        // an optional semicolon, and nothing after it
+        let _ = ws.parse_next(&mut parsable);
+        let _ = opt::<_, _, winnow::error::ContextError, _>(";").parse_next(&mut parsable);
+        let _ = ws.parse_next(&mut parsable);
+        if !parsable.is_empty() {
+            return Err(ShqlParseError::at_position(
+                format!("Unexpected trailing input: '{}'", parsable),
+                query.len() - parsable.len(),
+                query,
+            ));
+        }
+        Ok(ParsedScan {
+            table_name,
+            conditions,
+            limit,
+        })
+    }
+}

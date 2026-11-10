@@ -236,3 +236,39 @@ async fn a_scan_kind_times_a_whole_scan_page_by_page() {
     assert!(sorted_scan.partitions > 0 && sorted_scan.partitions <= 1000, "{sorted_scan:?}");
     drop(pool);
 }
+
+/// The bench's driver reads a table through the client's own scan, as a caller that is not an
+/// administrator does: every row the preload wrote once, a page recorded in the second it was
+/// handed out, and a table that is not the schema's refused by name
+/// ([F146](../../../docs/src/features/shql-scan.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_scan_is_driven_and_recorded_a_page_at_a_time() {
+    let _turn = serial();
+    let dir = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (pool, client, _driver) = preloaded(&dir).await;
+    let scans = ScanDriver::new(vec![ScanMember {
+        name: "alone".to_string(),
+        node: None,
+        client: client.clone(),
+    }]);
+    let clock = ArmClock::start(Duration::from_secs(120));
+    let seconds = Arc::new(Mutex::new(Vec::new()));
+    let end = scans.scan_once_client("Item", 2, &clock, &seconds).await;
+    assert!(end.finished, "{end:?}");
+    assert!(end.failure.is_none(), "{end:?}");
+    // every item the preload wrote, each once
+    assert_eq!(end.partitions, 1000, "{end:?}");
+    let total = Window::sum(seconds.lock().expect("the seconds").iter());
+    let summary = total.summary(end.took);
+    let scan = summary.scan.as_ref().expect("the windows saw the scan's pages");
+    assert_eq!(scan.pages, end.pages);
+    assert_eq!(scan.rows, 1000);
+    assert!(scan.bytes > 0, "{scan:?}");
+    assert_eq!(summary.kinds[SCAN_KIND].ok, scan.pages);
+    assert_eq!(scan.first_page.count, 1);
+    // a table the schema does not have is refused before anything is asked
+    let none = scans.scan_once_client("Nope", 2, &clock, &seconds).await;
+    assert!(!none.finished);
+    assert!(none.failure.as_deref().is_some_and(|why| why.contains("Unknown table")), "{none:?}");
+    drop(pool);
+}

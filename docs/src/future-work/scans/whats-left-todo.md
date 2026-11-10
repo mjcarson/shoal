@@ -364,6 +364,11 @@ handed out, and `split(n)`. Its acceptance row for P24 found
 [item 381](../../appendix/resolved/empty-get-refused.md), fixed with it and drawn green under *Found on
 the way*: a get that named no key was never answered at all, where the contract had called it refused.
 
+**SHQL's `SCAN`, shoalctl's paging, the bench's client scan and the example are built**
+([F146](../../features/shql-scan.md)), its box green, and with it every build step of M24. What is
+left is the gate's exit: the workspace run, the reviews, the query path's before and after on a Zen1
+host, and the lab exit.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -373,7 +378,7 @@ flowchart LR
     S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
     S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
     S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
-    S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
+    S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
     Run24["The workspace run, the counts,<br>a security review"]
     AB24["The reference cell before<br>and after, on a Zen1 host"]
     Exit24["The exit's rounds<br>on the lab"]
@@ -894,7 +899,7 @@ flowchart TB
         S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
         S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
         S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
-        S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
+        S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
         Run24["The workspace run, the counts,<br>a security review"]
         AB24["The reference cell before<br>and after, on a Zen1 host"]
         Exit24["The exit's rounds<br>on the lab"]

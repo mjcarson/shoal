@@ -380,8 +380,10 @@ SELECT * FROM MovieByKeyword WHERE keyword = 'alien' AND title >= 'G' AND title 
 schema struct and not a snake_cased table name. Keywords are case-insensitive but this
 identifier is not, so `from movie` fails while `from Movie` works.
 
-**`WHERE` is mandatory and must constrain a partition key.** Every read path starts by locating
-a partition, so there is no way to express a full scan. `SELECT * FROM Movie` and
+**`WHERE` is mandatory and must constrain a partition key** in a `SELECT`. Every get starts by
+locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` cannot express a full
+scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
+at a time: scroll down to the end of what is drawn for the next page. `SELECT * FROM Movie` and
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
 then fails to bind because `title` is a filter, not the partition key.
 
@@ -566,7 +568,10 @@ rows.
   ~~No drift detection~~ - the hello refuses a mismatched fingerprint, and a UI built from the
   project is built from the same struct as the node.
 - Read-only: SHQL parses no writes, so shoalctl cannot insert, update, or delete.
-- Every query must name a partition key, so there is no way to browse a table.
+- ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
+  name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
+  time since [F146](../features/shql-scan.md), on a standalone node. Its paging has not been driven
+  by hand yet.
 - Dead `next`/`prev` methods.
 - The query round trip blocks the UI despite being spawned.
 - No connection retry or reconnect if the server goes away; a cluster tab whose poll fails

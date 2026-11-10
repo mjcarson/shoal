@@ -59,6 +59,125 @@ pub struct ClusterState {
     pub alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// A scan a query tab is showing, a page at a time
+/// ([F146](../../../docs/src/features/shql-scan.md))
+///
+/// The scan runs on a task of its own, which asks for one page, sends it to the app, and then
+/// waits until the view has asked for another. The tab says it wants one by raising `wanted`,
+/// and stops the scan by clearing `alive`: the task drops its scan, which cancels the pages it
+/// has in flight.
+#[derive(Debug, Clone, Default)]
+pub struct ScanView {
+    /// Whether the scan's task should keep going; cleared when the tab closes or runs another
+    /// query. It is also what tells one scan's pages from the scan before it
+    pub alive: Arc<std::sync::atomic::AtomicBool>,
+    /// How many pages the view has asked for
+    pub wanted: Arc<std::sync::atomic::AtomicU64>,
+    /// The name of each column
+    pub headers: Vec<&'static str>,
+    /// Every row handed out so far
+    pub rows: Vec<Vec<String>>,
+    /// Whether the scan has ended
+    pub done: bool,
+}
+
+impl ScanView {
+    /// Stop the scan, if one is running
+    pub fn stop(&self) {
+        self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Ask the scan for another page
+    pub fn more(&self) {
+        self.wanted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a scan is running and has more to hand out
+    pub fn running(&self) -> bool {
+        !self.done && self.alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// How long a scan's task waits between looks at whether its view wants another page
+const SCAN_VIEW_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Run a tab's scan: a page, then another each time the view asks, until it ends or is stopped
+///
+/// # Arguments
+///
+/// * `shoal` - The client to scan through
+/// * `tab_id` - The tab the pages are shown in
+/// * `scan` - The scan, as SHQL parsed it
+/// * `view` - The tab's view of it: whether it is still wanted, and how many pages are
+/// * `app_tx` - Where the pages go
+async fn run_scan<S>(
+    shoal: Arc<Shoal<S>>,
+    tab_id: Uuid,
+    scan: shoal::shared::queries::ShqlScan,
+    view: ScanView,
+    app_tx: AsyncSender<AppEvent<S>>,
+) where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    // one page of the scan sent to the app
+    let send = |rows: Result<Vec<Vec<String>>, String>, done: bool| {
+        let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
+        async move {
+            app_tx
+                .send(AppEvent::ScanPage {
+                    tab_id,
+                    alive,
+                    rows,
+                    done,
+                })
+                .await
+                .is_ok()
+        }
+    };
+    let mut running = match shoal.scan_shql(scan).start().await {
+        Ok(running) => running,
+        Err(error) => {
+            send(Err(format!("{error:?}")), true).await;
+            return;
+        }
+    };
+    // the first page is asked for by the query itself
+    let mut served = 0u64;
+    loop {
+        match running.next_page().await {
+            None => {
+                send(Ok(Vec::new()), true).await;
+                return;
+            }
+            Some(Err(error)) => {
+                send(Err(format!("{error:?}")), true).await;
+                return;
+            }
+            Some(Ok(rows)) => {
+                // a page of no rows is not worth a scroll: the next is asked for at once
+                let empty = rows.is_empty();
+                if !empty {
+                    if !send(Ok(rows), false).await {
+                        return;
+                    }
+                    served += 1;
+                }
+            }
+        }
+        // wait until the view asks for more; a stopped scan is dropped here, which cancels the
+        // pages it has in flight
+        loop {
+            if !view.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if served == 0 || view.wanted.load(std::sync::atomic::Ordering::SeqCst) >= served {
+                break;
+            }
+            tokio::time::sleep(SCAN_VIEW_POLL).await;
+        }
+    }
+}
+
 /// A single tab in the application
 #[derive(Debug, Clone)]
 pub struct Tab<S: QuerySupport> {
@@ -68,6 +187,8 @@ pub struct Tab<S: QuerySupport> {
     pub kind: TabKind,
     /// The cluster this tab shows, on a cluster tab
     pub cluster: ClusterState,
+    /// The scan this tab shows, when its query was one
+    pub scan: ScanView,
     /// The display label for this tab
     pub label: String,
     /// The content to display (query results or messages)
@@ -117,6 +238,7 @@ where
             id: Uuid::new_v4(),
             kind: TabKind::Query,
             cluster: ClusterState::default(),
+            scan: ScanView::default(),
             label: label.into(),
             content: String::new(),
             error: None,
@@ -295,6 +417,37 @@ where
         // a cluster tab's line is an operation, previewed once and sent on the second Enter
         if self.kind == TabKind::Cluster {
             self.submit_action(shoal, app_tx);
+            return;
+        }
+        // whatever this tab was scanning, it is scanning no longer
+        self.scan.stop();
+        // a SCAN is a statement of its own, shown a page at a time
+        if parser::is_scan(&self.query) {
+            let scan = match S::parse_scan(&self.query) {
+                Ok(scan) => scan,
+                Err(e) => {
+                    self.error = Some(QueryError::parse(&e));
+                    return;
+                }
+            };
+            // a view of its own, so a page of the scan before it is told apart and dropped
+            self.scan = ScanView {
+                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                wanted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                headers: scan.headers.clone(),
+                rows: Vec::new(),
+                done: false,
+            };
+            self.content = format!("scanning {}...", scan.table_name);
+            self.error = None;
+            self.scroll_y = 0;
+            tokio::task::spawn(run_scan::<S>(
+                shoal.clone(),
+                self.id,
+                scan,
+                self.scan.clone(),
+                app_tx.clone(),
+            ));
             return;
         }
         // try to parse our query
@@ -845,11 +998,12 @@ where
 
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
-        // a cluster tab's poller stops with it
+        // a cluster tab's poller stops with it, and so does a scan a query tab is showing
         if let Some(tab) = self.tabs.get(self.active) {
             tab.cluster
                 .alive
                 .store(false, std::sync::atomic::Ordering::SeqCst);
+            tab.scan.stop();
         }
         // remove our current tab
         self.tabs.remove(self.active);
@@ -1001,6 +1155,10 @@ where
             // apply delta and clamp
             tab.scroll_y = tab.scroll_y.saturating_add_signed(dy).min(max_y);
             tab.scroll_x = tab.scroll_x.saturating_add_signed(dx).min(max_x);
+            // a scan's next page is asked for as the view reaches the end of what it has
+            if dy > 0 && tab.scroll_y >= max_y && tab.scan.running() {
+                tab.scan.more();
+            }
         }
     }
 

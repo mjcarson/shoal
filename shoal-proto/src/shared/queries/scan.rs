@@ -29,8 +29,10 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::shared::identity::TableId;
 use crate::shared::partitions::PartitionValidator;
-use crate::shared::protocol::scan::SCAN_MAX_SPEC_BYTES;
-use crate::shared::traits::{RkyvSupport, ShoalProjection, ShoalTableSupport};
+use crate::client::Errors;
+use crate::shared::protocol::scan::{PageExpect, RowsPage, SCAN_MAX_SPEC_BYTES};
+use crate::shared::responses::ArchivedGetRows;
+use crate::shared::traits::{RkyvSupport, ShoalProjection, ShoalTableSupport, TableRowFormat};
 
 /// The deepest a spec's pointers may nest: a filter is a struct of options of vectors of values
 const SPEC_MAX_DEPTH: usize = 16;
@@ -236,4 +238,49 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> TableScan<R, P> {
             projection: P::PROJECTION,
         }
     }
+}
+
+/// A scan parsed from SHQL: its table by name and its spec in bytes, for a caller that does not
+/// know the table's type
+///
+/// `QuerySupport::parse_scan` builds one from `SCAN <table> [WHERE ...] [LIMIT n]`
+/// ([F146](../../../../docs/src/features/shql-scan.md)). It scans whole rows in the rows body, and
+/// hands each row out as the strings a table of results is drawn from.
+#[derive(Debug, Clone)]
+pub struct ShqlScan {
+    /// The table it reads
+    pub table: TableId,
+    /// The table's name
+    pub table_name: &'static str,
+    /// The name of each column a row's values come under
+    pub headers: Vec<&'static str>,
+    /// Its spec, archived: the table's `ScanSpec`
+    pub spec: Vec<u8>,
+    /// The most rows it hands out, none for every row
+    pub limit: Option<u64>,
+    /// What reads one page's body into its rows' values, refusing all of it unless every chunk
+    /// of it is right
+    pub read: fn(AlignedVec, &PageExpect) -> Result<Vec<Vec<String>>, Errors>,
+}
+
+/// Read a page's body of whole rows into each row's values as strings
+///
+/// What a [`ShqlScan`] of table `R` reads its pages with.
+///
+/// # Arguments
+///
+/// * `body` - The page's body, in a buffer aligned to sixteen
+/// * `expect` - What the answer's head says of it, and what its page may hold
+///
+/// # Errors
+///
+/// A body that is not what its answer describes, none of its rows handed out.
+pub fn shql_rows<R>(body: AlignedVec, expect: &PageExpect) -> Result<Vec<Vec<String>>, Errors>
+where
+    R: ShoalTableSupport + ShoalProjection<Row = R>,
+    <R as Archive>::Archived: TableRowFormat,
+    ArchivedGetRows<R>: rkyv::Portable + for<'a> rkyv::bytecheck::CheckBytes<PartitionValidator<'a>>,
+{
+    let page = RowsPage::<R>::read(body, expect)?;
+    Ok(page.rows().map(TableRowFormat::row_values).collect())
 }

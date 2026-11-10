@@ -84,6 +84,18 @@ pub enum AppEvent<S: QuerySupport> {
         table_name: S::TableNames,
         result: QueryResult<S>,
     },
+    /// A page of a scan a tab is showing, or why the scan ended
+    /// ([F146](../../docs/src/features/shql-scan.md))
+    ScanPage {
+        /// The tab
+        tab_id: Uuid,
+        /// The scan's own flag, which tells its pages from those of a scan the tab ran before
+        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The page's rows, each as its values, or the refusal that ended the scan
+        rows: Result<Vec<Vec<String>>, String>,
+        /// Whether the scan has ended
+        done: bool,
+    },
     /// A cluster tab's frames polled again, or why they could not be
     /// ([F50](../../docs/src/features/cluster-operations.md))
     ClusterFrame {

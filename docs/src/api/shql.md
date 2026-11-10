@@ -219,8 +219,11 @@ inside a conjunction.
   `ParsedSelect::new`, `parser.rs`
 
   `SELECT * FROM Movie;` does not parse. Since the only access path is by partition key, a
-  full scan is not expressible anyway. A scan is planned as a statement of its own, `SCAN`, which
-  leaves `SELECT`'s mandatory key as it is ([W10](../future-work/scans/api.md#shql-and-shoalctl)).
+  full scan is not expressible ~~anyway~~ as a `SELECT`. ~~A scan is planned as a statement of its
+  own~~ Since [F146](../features/shql-scan.md) a scan is a statement of its own,
+  `SCAN <table> [WHERE <filter fields>] [LIMIT n]`, parsed by `ParsedScan::new` and bound by
+  `QuerySupport::parse_scan`, which leaves `SELECT`'s mandatory key as it is: `SCAN` refuses a key,
+  and `parse` refuses a `SCAN`.
 
 ## The two-stage pipeline
 

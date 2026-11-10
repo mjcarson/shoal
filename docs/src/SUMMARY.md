@@ -210,6 +210,7 @@
   - [F143. A scan answered in rows, and a scan struct beside each get](features/scan-rows.md)
   - [F144. A scan's page on the wire](features/scan-pages-on-the-wire.md)
   - [F145. The client's scan driver](features/scan-driver.md)
+  - [F146. SHQL's SCAN, shoalctl's paging and the bench's client scan](features/shql-scan.md)
 
 # Direction
 

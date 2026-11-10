@@ -22,6 +22,26 @@ use crate::components::{
     TabSelector, TabState,
 };
 
+/// What a tab showing a scan draws: the rows handed out so far, and whether more would come
+///
+/// # Arguments
+///
+/// * `headers` - The name of each column
+/// * `rows` - Every row handed out so far
+/// * `done` - Whether the scan has ended
+fn scan_content(headers: &[&str], rows: &[Vec<String>], done: bool) -> String {
+    let mut content = format_ascii_table(headers, rows);
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    if done {
+        content.push_str(&format!("-- {} rows, the scan has ended --", rows.len()));
+    } else {
+        content.push_str(&format!("-- {} rows so far, scroll down for the next page --", rows.len()));
+    }
+    content
+}
+
 /// Format column headers and row data as an ASCII table
 ///
 /// Produces output like:
@@ -518,6 +538,40 @@ where
         }
     }
 
+    /// Show a page of a tab's scan under the pages before it
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    /// * `alive` - The flag of the scan the page is of
+    /// * `rows` - The page's rows, or the refusal that ended the scan
+    /// * `done` - Whether the scan has ended
+    pub fn handle_scan_page(
+        &mut self,
+        tab_id: Uuid,
+        alive: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        rows: Result<Vec<Vec<String>>, String>,
+        done: bool,
+    ) {
+        let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        // a page of a scan the tab has since replaced is not this view's
+        if !std::sync::Arc::ptr_eq(alive, &tab.scan.alive) {
+            return;
+        }
+        tab.scan.done = done;
+        match rows {
+            Ok(rows) => {
+                tab.scan.rows.extend(rows);
+                tab.error = None;
+            }
+            // the rows handed out so far stay, under the refusal that ended the scan
+            Err(error) => tab.error = Some(QueryError::plain(format!("Error: {error}"))),
+        }
+        tab.content = scan_content(&tab.scan.headers, &tab.scan.rows, done);
+    }
+
     /// Draw a cluster tab's frames, and read the record it follows once more
     ///
     /// # Arguments
@@ -725,6 +779,14 @@ where
                         }
                         AppEvent::ClusterFrame { tab_id, model } => {
                             self.handle_cluster_frame(tab_id, model).await;
+                        }
+                        AppEvent::ScanPage {
+                            tab_id,
+                            alive,
+                            rows,
+                            done,
+                        } => {
+                            self.handle_scan_page(tab_id, &alive, rows, done);
                         }
                         AppEvent::AdminOutcome {
                             tab_id,

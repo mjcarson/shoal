@@ -5,7 +5,7 @@
 //! ```
 //!
 //! No config file, no dataset, no flags. The example starts a server against a temporary
-//! directory, writes a dozen movies into it, and reads them back four different ways.
+//! directory, writes a dozen movies into it, and reads them back five different ways.
 //!
 //! # What it shows, in the order it shows it
 //!
@@ -15,6 +15,8 @@
 //!    reads only those fields out of the archive instead of every field of every row.
 //! 3. **A filter.** A get can narrow itself to rows whose field is in a set.
 //! 4. **SHQL.** The same query, written as text and parsed.
+//! 5. **A scan.** Every row of a table, read a page at a time with no key named, typed and as SHQL's
+//!    `SCAN`.
 //!
 //! # What it used to be
 //!
@@ -406,7 +408,49 @@ async fn read_with_shql(client: &Shoal<TmdbClient>) -> Result<(), Errors> {
     Ok(())
 }
 
-/// Starts a server, writes some movies, and reads them back four ways
+/// Reads a whole table back with a scan, which names no key
+///
+/// A get names the partitions it reads. A scan reads its table whole, a page at a time, in no
+/// order across partitions, and is the only thing that does: a get that names no key is refused.
+///
+/// # Arguments
+///
+/// * `client` - The client to read with
+async fn read_with_a_scan(client: &Shoal<TmdbClient>) -> Result<(), Errors> {
+    println!("-- every movie from 1979 or 1982, by a scan --");
+    // `MovieScan` is generated beside `MovieGet`: the same filter and projection, and no keys
+    let filter = MovieFilter {
+        year: Some(vec![1979, 1982]),
+        ..Default::default()
+    };
+    let scan = MovieScan::new().filters(filter).projection::<MovieSummary>();
+    let mut rows = client.scan(scan).start().await?;
+    // each row is handed out once its page has arrived whole; the order is the table's, not ours
+    let mut found = Vec::new();
+    while let Some(movie) = rows.next().await {
+        found.push(movie?);
+    }
+    found.sort_by(|a, b| a.title.cmp(&b.title));
+    for movie in &found {
+        println!("  {:<24} {:.1}", movie.title, movie.vote_average);
+    }
+    println!();
+    println!("-- how many rows each table holds, via SHQL's SCAN --");
+    // the same thing as text: `SCAN <table> [WHERE <filter fields>] [LIMIT n]`
+    for table in ["Movie", "MovieByKeyword"] {
+        let mut rows = client.scan_text(&format!("SCAN {table}"))?.start().await?;
+        let mut count = 0;
+        // a page may hold no rows, and that is not the end: `None` is
+        while let Some(page) = rows.next_page().await {
+            count += page?.len();
+        }
+        println!("  {table:<16} {count}");
+    }
+    println!();
+    Ok(())
+}
+
+/// Starts a server, writes some movies, and reads them back five ways
 #[tokio::main]
 async fn main() -> Result<(), Errors> {
     // a temporary directory under `target/`, not `/tmp`
@@ -427,12 +471,13 @@ async fn main() -> Result<(), Errors> {
         .expect("a shard failed to start");
     let client = connect(&addr).await?;
     println!();
-    // write, then read the same rows back four different ways
+    // write, then read the same rows back five different ways
     write_movies(&client).await?;
     read_one(&client).await?;
     read_projected(&client).await?;
     read_filtered(&client).await?;
     read_with_shql(&client).await?;
+    read_with_a_scan(&client).await?;
     // stop the shards, which flushes everything still buffered
     pool.exit().expect("failed to stop shoal");
     // shutdown our tracer, which ships whatever the exporter still has queued

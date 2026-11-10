@@ -295,6 +295,24 @@ pub trait QuerySupport: 'static + Sized {
     /// * `query` - The SHQL query string to parse
     fn parse(query: &str) -> Result<Self::QueryKinds, ShqlParseError>;
 
+    /// Parse a SHQL `SCAN` statement into a scan of the table it names
+    ///
+    /// ```text
+    /// SCAN <table_name> [WHERE <filter_field> = '<value>'] [LIMIT <n>];
+    /// ```
+    ///
+    /// Its `WHERE` names filter fields only: a partition key or a sort key named is a get's, and
+    /// is refused by name ([F146](../../../docs/src/features/shql-scan.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The SHQL statement to parse
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a well formed scan of one of this schema's tables.
+    fn parse_scan(query: &str) -> Result<crate::shared::queries::ShqlScan, ShqlParseError>;
+
     /// Get the names of every table in this database
     ///
     /// These are the names that can follow `FROM` in a query, apart from the tables a bucket

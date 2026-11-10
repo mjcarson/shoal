@@ -574,6 +574,89 @@ where
         }
     }
 
+    /// Scan a table whole once through the client's own scan, as a caller that is not an
+    /// administrator reads it ([F146](../../docs/src/features/shql-scan.md))
+    ///
+    /// The first member's client asks `SCAN <table>` and is handed its rows a page at a time; a
+    /// standalone node answers it, and a cluster's node, which grants no scans before M25, refuses
+    /// it by name. Every page is recorded in the second it was handed out, with the time the
+    /// driver waited for it, its rows and its body's bytes. The end's `partitions` counts rows,
+    /// since rows are what a client's scan hands out.
+    ///
+    /// Stops early, unfinished, once the clock does.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table, by the name the schema spells it
+    /// * `streams` - How many pages are asked at once of each executor
+    /// * `clock` - The arm's clock
+    /// * `seconds` - The windows a page is recorded in, one a second of the clock
+    pub async fn scan_once_client(
+        &self,
+        table: &str,
+        streams: usize,
+        clock: &Arc<ArmClock>,
+        seconds: &Arc<Mutex<Vec<Window>>>,
+    ) -> ScanEnd
+    where
+        S: Sync,
+    {
+        let started = Instant::now();
+        let kind = OpKind::Supplied(Arc::from(SCAN_KIND));
+        // how the scan ended, with what it handed out before it did
+        let end = |finished: bool, pages: u64, rows: u64, failure: Option<String>| ScanEnd {
+            finished,
+            pages,
+            partitions: rows,
+            took: started.elapsed(),
+            failure,
+        };
+        let Some(member) = self.members.first() else {
+            return end(false, 0, 0, Some("a scan has no member to ask".to_string()));
+        };
+        let scan = match S::parse_scan(&format!("SCAN {table}")) {
+            Ok(scan) => scan,
+            Err(error) => return end(false, 0, 0, Some(format!("{table} cannot be scanned: {error}"))),
+        };
+        let mut running = match member.client.scan_shql(scan).streams_per_shard(streams.max(1)).start().await {
+            Ok(running) => running,
+            Err(error) => return end(false, 0, 0, Some(format!("{}: {error:?}", member.name))),
+        };
+        let (mut pages, mut rows, mut bytes) = (0u64, 0u64, 0u64);
+        loop {
+            // a scan stopped part way is dropped, which cancels the pages it has in flight
+            if !clock.live() {
+                return end(false, pages, rows, None);
+            }
+            let asked = Instant::now();
+            match running.next_page().await {
+                None => return end(true, pages, rows, None),
+                Some(Err(error)) => {
+                    return end(false, pages, rows, Some(format!("{} refused a page: {error:?}", member.name)));
+                }
+                Some(Ok(page)) => {
+                    let waited = asked.elapsed();
+                    let stats = running.stats();
+                    let figures = PageFigures {
+                        rows: page.len() as u64,
+                        bytes: stats.bytes.saturating_sub(bytes),
+                        ..PageFigures::default()
+                    };
+                    bytes = stats.bytes;
+                    record(seconds, clock, |window| {
+                        window.record(&kind, Outcome::Ok(waited));
+                        window.scan_mut().page(&member.name, &figures);
+                        if pages == 0 {
+                            window.scan_mut().first_page_us.push(micros(started.elapsed()));
+                        }
+                    });
+                    pages += 1;
+                    rows += page.len() as u64;
+                }
+            }
+        }
+    }
+
     /// Walk one tablet on from where its walk stood, page by page, its floor raised by every page,
     /// until it reaches its end or a shard sheds a page
     ///
