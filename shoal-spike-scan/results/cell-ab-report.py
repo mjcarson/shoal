@@ -238,6 +238,50 @@ def segments(mem_dir):
     return found
 
 
+def wal_syncs(mem_dir):
+    """Each member's WAL syncs over its busy seconds, from `stats.json`: the mean time a batch took to write and
+    sync, the syncs a second and the appends a sync, each the median of the seconds it synced over 200 times (O147)
+
+    Arguments:
+        mem_dir: the side-round's memory directory
+    """
+    seconds = {}
+    for name in ("stats.json", "stats.json.gz"):
+        path = os.path.join(mem_dir, name)
+        if not os.path.exists(path):
+            continue
+        opener = gzip.open if name.endswith(".gz") else open
+        with opener(path, "rt") as handle:
+            text = handle.read()
+        decoder = json.JSONDecoder()
+        index = 0
+        while True:
+            index = text.find("{", index)
+            if index < 0:
+                break
+            try:
+                view, index = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                index += 1
+                continue
+            for member in view.get("members") or []:
+                stats = member.get("stats") or {}
+                host, at = stats.get("hostname"), stats.get("at_ms")
+                # a second the cell's writes were syncing, never an idle one between arms
+                if host and at and (stats.get("wal_syncs_per_sec") or 0) > 200:
+                    seconds.setdefault(host, {})[int(at / 1000)] = (
+                        stats.get("wal_sync_ms"), stats.get("wal_syncs_per_sec"), stats.get("wal_appends_per_sync"))
+        break
+    out = {}
+    for host, by_second in seconds.items():
+        values = list(by_second.values())
+        for index, label in ((0, "wal ms a batch written and synced"), (1, "wal syncs/s"), (2, "wal appends a sync")):
+            picked = [value[index] for value in values if value[index] is not None]
+            if picked:
+                out["%s %s" % (label, host)] = statistics.median(picked)
+    return out
+
+
 def written_rates(run):
     """Each host's MiB written a second over a run to the devices its roots are on, summed
 
@@ -379,6 +423,9 @@ def main(root, first="A", second="B"):
                 if values:
                     figures.setdefault("%s most %s" % (label, host), []).append(max(values))
                     figures.setdefault("%s mean %s" % (label, host), []).append(statistics.mean(values))
+        # each member's WAL syncs over the side-round's busy seconds (O147)
+        for name, value in wal_syncs(mem_dir).items():
+            figures.setdefault(name, []).append(value)
         for (when, host), values in resident(mem_dir).items():
             for key in ("VmRSS", "RssAnon", "RssFile", "AnonHugePages"):
                 if key in values:

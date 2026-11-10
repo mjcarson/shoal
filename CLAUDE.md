@@ -1044,6 +1044,10 @@ sh shoal-spike-scan/results/m23-lab.sh rewrite-data && REWRITE_ONLY=1 AB_A=<wt> 
 python3 -I shoal-spike-scan/results/ab-report.py rewrite|keyword|big <out>/m23
 python3 -I shoal-spike-scan/results/ab-report.py pace <out-n2>/m23 <out-n4>/m23 <out-n8>/m23 <out-n16>/m23
 sh shoal-spike/results/o151-lab.sh start && sh shoal-spike/results/o151-lab.sh status   # then fetch, report
+# O147's probe (2026-11-10): o151-flushprobe.py's buffered way alone (`--ways buffered`), five writers syncing each from a cpu
+# of its own or all from two (`--cpus 0+1,0+1,...`), so through five of a 970 EVO's hardware queues or two, on titan, its node
+# and governor put back on every way out; its records under shoal-spike-scan/results/o147/probe/
+sh shoal-spike/results/o147-lab.sh start && sh shoal-spike/results/o147-lab.sh status   # then fetch, report
 # and F138's: the cell alone with each side's WALs in a mode of its own (AB_A_WAL, AB_B_WAL, rendered as its inventory's
 # `replication.wal_mode`), every host's whole NVMe sampled each second for its flushes, which cell-ab-report.py reads
 CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_A=<wt> AB_B=<wt> AB_A_WAL=buffered AB_B_WAL=shared LAB=target/lab/<x> OUT=<out> \

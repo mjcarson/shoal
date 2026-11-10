@@ -28,6 +28,11 @@ written as json. The ways rotate their order by round. Runs on the host, as its 
 it there, stops the host's node and sets its governor around it, and puts both back.
 
     python3 -I o151-flushprobe.py --dir /xfs/o151 --out <json> [--round N] [--writers 5] [--bytes 8192]
+
+Since O147 (2026-11-10) `--ways` runs some of the ways alone, and an entry of `--cpus` may name a set of cpus
+a writer may run on, `0+1`: five writers on `0+1,0+1,0+1,0+1,0+1` sync from two cpus, and so through two of
+the drive's hardware queues, where `2,3,4,5,6` syncs each from its own, as a node's shards' io_uring workers
+do on their executors' cpus and off them (o147-lab.sh).
 """
 
 import argparse
@@ -36,6 +41,7 @@ import mmap
 import multiprocessing
 import os
 import statistics
+import sys
 import time
 
 # a direct write's alignment and the files' blocks
@@ -85,7 +91,7 @@ def writer(way, index, cpu, args, start_at, measure_at, end_at, flush, results):
     Arguments:
         way: buffered, direct or shared
         index: its number
-        cpu: the cpu it is pinned to
+        cpu: the cpus it is pinned to, a set
         args: the probe's arguments
         start_at: when to begin, by the monotonic clock
         measure_at: from when its commits count
@@ -93,7 +99,7 @@ def writer(way, index, cpu, args, start_at, measure_at, end_at, flush, results):
         flush: the shared flusher's condition and counters, for the shared way
         results: where its counts go
     """
-    os.sched_setaffinity(0, {cpu})
+    os.sched_setaffinity(0, cpu)
     size = args.bytes
     latencies = []
     if way == "buffered":
@@ -260,10 +266,15 @@ def main():
     parser.add_argument("--measure", type=float, default=60.0)
     parser.add_argument("--device", default="nvme0n1")
     parser.add_argument("--cpus", default="1,2,3,4,5")
+    parser.add_argument("--ways", default="buffered,direct,shared")
     parser.add_argument("--flusher-cpu", type=int, default=6)
     args = parser.parse_args()
-    args.cpus = [int(cpu) for cpu in args.cpus.split(",")]
-    ways = ["buffered", "direct", "shared"]
+    # each writer's cpus, one or a set joined by `+` (O147)
+    args.cpus = [{int(cpu) for cpu in entry.split("+")} for entry in args.cpus.split(",")]
+    ways = [way for way in args.ways.split(",") if way]
+    for way in ways:
+        if way not in ("buffered", "direct", "shared"):
+            sys.exit(f"no way {way}: buffered, direct or shared")
     # the order rotates by round, so no way is always the first after a rest
     shift = (args.round - 1) % len(ways)
     order = ways[shift:] + ways[:shift]
@@ -279,6 +290,7 @@ def main():
     with open(args.out, "w", encoding="utf-8") as handle:
         json.dump({"round": args.round, "writers": args.writers, "bytes": args.bytes, "warm": args.warm,
                    "measure": args.measure, "host": os.uname().nodename, "device": args.device,
+                   "cpus": [sorted(cpus) for cpus in args.cpus[: args.writers]],
                    "write_cache": write_cache, "ways": figures}, handle, indent=1)
 
 
