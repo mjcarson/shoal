@@ -1141,6 +1141,19 @@ pub trait StorageSupport: Sized {
         crate::server::tables::walk::ArchivedWalk::empty()
     }
 
+    /// Whether this engine's archives hold any partition of a tablet, from counters it keeps and
+    /// never from its index: what lets a scan's page skip a tablet that holds nothing without
+    /// reading it ([F141](../../../docs/src/features/scan-pages-over-tablets.md)). An engine that
+    /// stores nothing holds none.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    fn archive_holds_tablet(&self, tablet: u16) -> bool {
+        let _ = tablet;
+        false
+    }
+
     /// Note the WAL generation a replicated command is applied in
     ///
     /// On a cluster node the shard's shared WAL is the log and this engine writes none of its

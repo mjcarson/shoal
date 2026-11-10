@@ -296,6 +296,16 @@ pub struct WalkPage {
     /// How long a scan's page's reads waited for their device's idle time or its trickle
     /// ([F119](../../../../docs/src/features/scan-pacing.md)); zero for a driver's
     pub paced: Duration,
+    /// The bytes of the archived partitions its merge read and found to hold no live row, which
+    /// counted toward its byte bound as the bytes it handed out did (item 371)
+    pub passed: u64,
+    /// The bytes a scan's page's draws count it as holding, its buffers and its copies
+    /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md)); zero for a driver's
+    pub held_bytes: u64,
+    /// The bytes it handed out of partitions that were resident (F141)
+    pub from_memory: u64,
+    /// The bytes of the archived records it read (F141)
+    pub from_archives: u64,
 }
 
 impl WalkPage {
@@ -505,6 +515,10 @@ pub struct WalkCall {
     /// The waiter says there when it gives the page up, and the page stops where it waits
     /// ([item 355](../../../../docs/src/appendix/resolved/scan-pages-served-in-turn.md))
     pub progress: Option<Arc<PageWatch>>,
+    /// Whether this page is one tablet of a scan's page over several, admitted with it: it is
+    /// counted in its page's place among its class, never beside it
+    /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md))
+    pub paged: bool,
 }
 
 impl std::fmt::Debug for WalkCall {
@@ -540,6 +554,8 @@ struct InFlight {
     /// What a scan's page has done and whether its waiter gave it up, which says how it is counted
     /// once its reads land (item 355)
     watch: Option<Arc<PageWatch>>,
+    /// Whether it is one tablet of a scan's page over several, counted in that page's place (F141)
+    paged: bool,
 }
 
 /// A scan's page admitted and waiting in the loop's second inbox for its capture
@@ -557,6 +573,8 @@ pub struct QueuedCapture {
     /// Where it counts what it has done, if anything waits on it with a deadline (F128), and where
     /// its waiter says it gave it up (item 355)
     progress: Option<Arc<PageWatch>>,
+    /// Whether it is one tablet of a scan's page over several, counted in that page's place (F141)
+    paged: bool,
 }
 
 /// A refusal of a scan's page that found no room in its node's scan budget
@@ -570,7 +588,7 @@ pub struct QueuedCapture {
 ///
 /// * `shed` - What the budget shed
 /// * `key` - The partition that needed the room, if the page's reads did
-fn scan_refusal(shed: Shed, key: Option<u64>) -> WalkRefusal {
+pub(super) fn scan_refusal(shed: Shed, key: Option<u64>) -> WalkRefusal {
     if shed.never_fits() {
         // the page's partition, by its key, or the page itself when its admission was too large
         let what = match key {
@@ -672,6 +690,10 @@ pub(super) struct Walks {
     /// How many scan pages are admitted and waiting for their capture, which count against the
     /// scan class from their admission
     queued: usize,
+    /// How many scan pages over several tablets are admitted and not yet answered, each one page
+    /// of its class however many of its tablets' pages it is reading
+    /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md))
+    pub(super) pages: usize,
     /// What this shard's pages did since it started, a class each, which its report carries to
     /// the node's figures ([M23](../../../../docs/src/future-work/scans/milestones.md#m23-the-walk-rebuilt-for-load))
     figures: ScanFigures,
@@ -699,6 +721,7 @@ impl Walks {
             flight: HashMap::new(),
             scans: scans.clone(),
             queued: 0,
+            pages: 0,
             figures: ScanFigures::default(),
             encodes: EncodeCosts::default(),
             shard,
@@ -731,7 +754,7 @@ impl Walks {
     ///
     /// * `class` - The page's class
     /// * `refusal` - Why it was refused
-    fn count_refusal(&mut self, class: WalkClass, refusal: &WalkRefusal) {
+    pub(super) fn count_refusal(&mut self, class: WalkClass, refusal: &WalkRefusal) {
         // by what refused it
         let figures = self.class_figures(class);
         match refusal.shed {
@@ -881,9 +904,39 @@ impl Walks {
         // waiting for its capture count from their admission (F117)
         let waiting = match class {
             WalkClass::Driver => 0,
-            WalkClass::Scan => self.queued,
+            // a scan's page over several tablets is one page, whichever of its tablets it reads (F141)
+            WalkClass::Scan => self.queued + self.pages,
         };
-        waiting + self.flight.values().filter(|flight| flight.ask.class == class).count()
+        waiting
+            + self
+                .flight
+                .values()
+                .filter(|flight| flight.ask.class == class && !flight.paged)
+                .count()
+    }
+
+    /// Whether this node answers a scan's pages at all (F116)
+    pub(super) fn scans_enabled(&self) -> bool {
+        self.scans.enabled
+    }
+
+    /// Count a page of a class its waiter gave up, whatever it came to (item 355)
+    ///
+    /// # Arguments
+    ///
+    /// * `class` - The class
+    pub(super) fn count_abandoned(&mut self, class: WalkClass) {
+        self.class_figures(class).abandoned += 1;
+    }
+
+    /// Whether another page of a class would be shed: its class is reading all it admits
+    ///
+    /// # Arguments
+    ///
+    /// * `class` - The class
+    pub(super) fn full(&self, class: WalkClass) -> Option<usize> {
+        let admits = self.admits(class);
+        (self.reading(class) >= admits).then_some(admits)
     }
 }
 
@@ -930,6 +983,7 @@ pub async fn walk_page<D: ShoalDatabase>(
         reply,
         permit: None,
         progress: None,
+        paged: false,
     };
     if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
         return Err(WalkRefusal::new(ErrorCode::Unavailable, LOOP_GONE));
@@ -1141,9 +1195,10 @@ where
             reply,
             permit,
             progress,
+            paged,
         } = call;
         let class = ask.class;
-        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress) {
+        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -1161,6 +1216,7 @@ where
     /// * `reply` - Where its answer goes
     /// * `permit` - A scan's page's bytes, if drawn before it reached a loop (F118)
     /// * `progress` - Where a scan's page counts what it has done, if anything waits on it (F128)
+    /// * `paged` - Whether it is one tablet of a scan's page over several, admitted with it (F141)
     fn start_walk(
         &mut self,
         ask: WalkAsk,
@@ -1168,6 +1224,7 @@ where
         reply: &kanal::Sender<Result<WalkPage, WalkRefusal>>,
         permit: Option<Permit>,
         progress: Option<Arc<PageWatch>>,
+        paged: bool,
     ) -> Result<(), WalkRefusal> {
         // a node that answers no scan says so, never as a refusal a scan asks again (F116)
         self.answers_scans(&ask)?;
@@ -1201,6 +1258,7 @@ where
                 // to where its waiter watches it (F128)
                 permit,
                 progress,
+                paged,
             };
             let mut comms = self.comms.clone();
             let reply = reply.clone();
@@ -1247,13 +1305,17 @@ where
                 queued: Duration::ZERO,
                 drawn: Vec::new(),
                 paced: Duration::ZERO,
+                passed: 0,
+                held_bytes: 0,
+                from_memory: 0,
+                from_archives: 0,
             }));
             return Ok(());
         };
         // a shard reads a few pages of each class at once and sheds the rest of that class, so a
         // scan's pages never take a driver's admission (F116)
-        let admits = self.walks.admits(ask.class);
-        if self.walks.reading(ask.class) >= admits {
+        // a tablet of a scan's page over several was admitted with its page (F141)
+        if let Some(admits) = self.walks.full(ask.class).filter(|_| !paged) {
             return Err(WalkRefusal::shed(
                 ErrorCode::Shedding,
                 format!("this shard is reading {admits} {} pages already", ask.class.as_str()),
@@ -1273,7 +1335,10 @@ where
                         .ok_or_else(|| scan_refusal(budget.note_shed(bytes), None))?
                 }
             };
-            self.walks.queued += 1;
+            // a tablet of a scan's page over several waits in its page's place, never beside it
+            if !paged {
+                self.walks.queued += 1;
+            }
             faults::count_capture(true);
             self.idle.push(IdleStep::Capture(Box::new(QueuedCapture {
                 ask,
@@ -1281,11 +1346,12 @@ where
                 admitted: Instant::now(),
                 permit,
                 progress,
+                paged,
             })));
             return Ok(());
         }
         // a driver's page is captured now, as every page was
-        self.read_page(ask, table, bounds, (group, boundary, led), reply, Duration::ZERO, Vec::new(), progress)
+        self.read_page(ask, table, bounds, (group, boundary, led), reply, Duration::ZERO, Vec::new(), progress, false)
     }
 
     /// Refuse a scan's page on a node that answers no scans, by name and by a code no scan asks
@@ -1314,7 +1380,9 @@ where
     /// * `queued` - The page, as it was admitted
     pub(super) fn capture_queued(&mut self, queued: QueuedCapture) {
         // no longer waiting: from here it is in flight or answered
-        self.walks.queued = self.walks.queued.saturating_sub(1);
+        if !queued.paged {
+            self.walks.queued = self.walks.queued.saturating_sub(1);
+        }
         faults::count_capture(false);
         let QueuedCapture {
             ask,
@@ -1322,6 +1390,7 @@ where
             admitted,
             permit,
             progress,
+            paged,
         } = queued;
         let class = ask.class;
         // a page its waiter gave up while it waited for its capture is let go uncaptured, its bytes
@@ -1330,7 +1399,7 @@ where
             self.walks.class_figures(class).abandoned += 1;
             return;
         }
-        if let Err(refusal) = self.capture_now(ask, &reply, admitted.elapsed(), permit, progress) {
+        if let Err(refusal) = self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -1409,7 +1478,9 @@ where
     ///
     /// * `queued` - The page, as it was admitted
     pub(super) fn refuse_queued(&mut self, queued: QueuedCapture) {
-        self.walks.queued = self.walks.queued.saturating_sub(1);
+        if !queued.paged {
+            self.walks.queued = self.walks.queued.saturating_sub(1);
+        }
         faults::count_capture(false);
         let _ = queued.reply.try_send(Err(WalkRefusal::new(
             ErrorCode::Unavailable,
@@ -1433,6 +1504,7 @@ where
         queued: Duration,
         permit: Permit,
         progress: Option<Arc<PageWatch>>,
+        paged: bool,
     ) -> Result<(), WalkRefusal> {
         // the table and the bounds, as admission found them
         let table = D::table_of_id(ask.table).ok_or_else(|| {
@@ -1461,7 +1533,7 @@ where
                 "a page with nothing to walk waited to be captured",
             ));
         };
-        self.read_page(ask, table, bounds, copy, reply, queued, vec![permit], progress)
+        self.read_page(ask, table, bounds, copy, reply, queued, vec![permit], progress, paged)
     }
 
     /// Capture a page and hand its reads to a task in its class's queue
@@ -1477,6 +1549,7 @@ where
     /// * `queued` - How long it waited for its capture
     /// * `drawn` - What a scan's page drew from the scan budget, none for a driver's (F118)
     /// * `progress` - Where a scan's page counts what it has done, if anything waits on it (F128)
+    /// * `paged` - Whether it is one tablet of a scan's page over several (F141)
     #[allow(clippy::too_many_arguments)]
     fn read_page(
         &mut self,
@@ -1488,6 +1561,7 @@ where
         queued: Duration,
         mut drawn: Vec<Permit>,
         progress: Option<Arc<PageWatch>>,
+        paged: bool,
     ) -> Result<(), WalkRefusal> {
         let (group, boundary, led) = copy;
         // the capture, which is the only part the loop waits on, timed by the wall and on this
@@ -1565,6 +1639,7 @@ where
                 queued,
                 drawn,
                 watch: progress.clone(),
+                paged,
             },
         );
         // the reads, posting back to this loop: a driver's in the medium queue as they always
@@ -1683,7 +1758,7 @@ where
     /// # Arguments
     ///
     /// * `tablet` - The tablet
-    fn walk_host(&self, tablet: u16) -> Result<usize, WalkRefusal> {
+    pub(super) fn walk_host(&self, tablet: u16) -> Result<usize, WalkRefusal> {
         // a standalone node deals its tablets to its executors itself
         let Some(local) = &self.local else {
             return Ok(self.hosting.owner_of_tablet(usize::from(tablet)));
@@ -1937,6 +2012,10 @@ where
             queued: flight.queued,
             drawn: flight.drawn.into_iter().chain(rows.drawn).collect(),
             paced: rows.paced,
+            passed: rows.passed,
+            held_bytes: rows.held,
+            from_memory: rows.from_memory,
+            from_archives: rows.from_archives,
         }
     }
 
@@ -2014,6 +2093,7 @@ where
                 reply,
                 permit: None,
                 progress: None,
+                paged: false,
             }),
             // a scan's page on a node answering none is refused by name before it draws (F116);
             // otherwise it draws its bytes first off the loop, waiting its turn for room until its
@@ -2035,6 +2115,7 @@ where
                                     reply: reply.clone(),
                                     permit: Some(permit),
                                     progress: Some(progress),
+                                    paged: false,
                                 };
                                 if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
                                     let _ = reply.try_send(Err(WalkRefusal::new(

@@ -2317,6 +2317,23 @@ where
         }
     }
 
+    /// Whether this table holds any partition of a tablet, resident or archived, from the counts
+    /// it keeps: a tablet's own map of resident partitions, and its archive map's count of the
+    /// tablet's partitions ([F141](../../../../docs/src/features/scan-pages-over-tablets.md))
+    ///
+    /// It errs toward holding: a tablet whose every partition is dead holds them until a merge
+    /// rewrites them, and a scan's page reads past them.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn tablet_holds(&self, tablet: u16) -> bool {
+        // a resident partition of the tablet, or one its archives count
+        self.partitions.tablet_map(tablet).is_some_and(|map| !map.is_empty())
+            || self.storage.archive_holds_tablet(tablet)
+    }
+
     /// Drop every resident partition of some tablets, whatever generation it is stamped with
     ///
     /// What a snapshot install ends with on a persistent table: the archives now hold the

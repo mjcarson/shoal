@@ -450,6 +450,14 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#variant_ident => self.#field_ident.walk(bounds),
         }
     });
+    // build our tablet holds arms, whether each table holds anything of a tablet
+    let tablet_holds_arms = schema.tables.iter().map(|table| {
+        let field_ident = &table.access;
+        let variant_ident = &table.row;
+        quote! {
+            #table_names_ident::#variant_ident => self.#field_ident.tablet_holds(tablet),
+        }
+    });
     // build our encode tablet arms, an encode step of a table's planned partitions (F137)
     let encode_tablet_arms = schema.tables.iter().map(|table| {
         let field_ident = &table.access;
@@ -828,6 +836,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             fn walk_tablet(&self, table: Self::TableNames, bounds: &::shoal::server::tables::walk::WalkBounds) -> Result<::shoal::server::tables::walk::PendingWalk, ::shoal::server::ServerError> {
                 match table {
                     #(#walk_tablet_arms)*
+                }
+            }
+
+            /// Whether a table holds any partition of a tablet, from its counts (F141)
+            fn tablet_holds(&self, table: Self::TableNames, tablet: u16) -> bool {
+                match table {
+                    #(#tablet_holds_arms)*
                 }
             }
 

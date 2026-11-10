@@ -404,6 +404,14 @@ pub struct WalkRows {
     pub drawn: Vec<Permit>,
     /// How long a scan page's reads waited for their device's idle time or its trickle (F119)
     pub paced: std::time::Duration,
+    /// The bytes a scan page's draws count it as holding at its end, its buffers and its copies,
+    /// which a page of several tablets shrinks each tablet's draws to
+    /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md)); zero for a driver's
+    pub held: u64,
+    /// The bytes it handed out of partitions that were resident (F141)
+    pub from_memory: u64,
+    /// The bytes of the archived records it read (F141)
+    pub from_archives: u64,
 }
 
 /// What a scan page has drawn from its node's scan budget, drawn again as its reads pass it
@@ -1912,10 +1920,15 @@ impl PendingWalk {
             };
             // the work counted into a step, which a scan's page yields at (F117)
             steps.take(handled).await;
+            // where its bytes came from, as a scan's answer says (F141)
+            page.from_archives = page.from_archives.saturating_add(read_bytes as u64);
             // hand it out, every piece of it
             if let Some((rows, mut pieces, piece_rows)) = walked {
                 let size: u64 = pieces.iter().map(|piece| piece.len() as u64).sum();
                 page.bytes = page.bytes.saturating_add(size);
+                if read_bytes == 0 {
+                    page.from_memory = page.from_memory.saturating_add(size);
+                }
                 let bytes = if pieces.is_empty() { RecordBytes::default() } else { pieces.remove(0) };
                 // the rows of each piece after the first, beside them: none for a partition whole
                 let more_rows = piece_rows.get(1..).map_or_else(Vec::new, <[u32]>::to_vec);
@@ -1987,6 +2000,7 @@ impl PendingWalk {
     ) -> WalkRows {
         // the permits drop with the page's bytes (F118), and its readers' reads and waits are its own
         page.next = next;
+        page.held = draws.as_ref().map_or(0, |draws| draws.held);
         page.drawn = draws.map(|draws| draws.permits).unwrap_or_default();
         page.paced = pace.map_or_else(Default::default, PagePace::waited) + self.reads.paced();
         page.reads += self.reads.issued();

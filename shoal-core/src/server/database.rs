@@ -440,6 +440,19 @@ where
         bounds: &crate::server::tables::walk::WalkBounds,
     ) -> Result<crate::server::tables::walk::PendingWalk, ServerError>;
 
+    /// Whether a table holds any partition of a tablet, resident or archived, from counts it
+    /// keeps and never from a read
+    ///
+    /// What a scan's page skips a tablet by on its shard's loop
+    /// ([F141](../../../docs/src/features/scan-pages-over-tablets.md)). It errs toward holding:
+    /// a tablet whose every partition is dead still holds them until a merge rewrites them.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `tablet` - The tablet
+    fn tablet_holds(&self, table: Self::TableNames, tablet: u16) -> bool;
+
     /// An encode step of some of a table's planned partitions, each as a fresh lookup of its key
     /// finds it: the first as a step of one partition takes it, and each after it whole into the
     /// room the step has left or not at all

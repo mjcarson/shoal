@@ -102,6 +102,20 @@ impl Permit {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// Give back every byte past some, keeping the rest: what a holder that drew for more than
+    /// it came to hold does, so the room goes to the draws waiting for it
+    /// ([F141](../../../docs/src/features/scan-pages-over-tablets.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes to keep; a permit that holds no more than these is left as it is
+    pub fn shrink_to(&mut self, bytes: u64) {
+        if self.bytes > bytes {
+            self.budget.used.fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+            self.bytes = bytes;
+        }
+    }
 }
 
 impl Drop for Permit {
@@ -363,6 +377,33 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
+
+    /// A permit shrunk gives back what it held past what it keeps, at once, and the rest when it
+    /// is dropped; a permit asked to keep more than it holds is left as it is
+    /// ([F141](../../../docs/src/features/scan-pages-over-tablets.md))
+    #[test]
+    fn a_permit_shrunk_gives_back_what_it_no_longer_holds() {
+        let budget = Budget::new("a test's budget", 10 << 20);
+        let mut permit = budget.try_draw(8 << 20).expect("fits");
+        assert!(budget.try_draw(4 << 20).is_none());
+        // shrunk to two, six go back, and a draw that found no room finds it
+        permit.shrink_to(2 << 20);
+        assert_eq!(permit.bytes(), 2 << 20);
+        assert_eq!(budget.used(), 2 << 20);
+        let other = budget.try_draw(8 << 20).expect("the room given back");
+        // a permit never grows by being asked to keep more
+        permit.shrink_to(9 << 20);
+        assert_eq!(permit.bytes(), 2 << 20);
+        assert_eq!(budget.used(), 10 << 20);
+        // shrunk to nothing it holds nothing, and its drop gives nothing back twice
+        permit.shrink_to(0);
+        assert_eq!(budget.used(), 8 << 20);
+        drop(permit);
+        assert_eq!(budget.used(), 8 << 20);
+        drop(other);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.peak(), 10 << 20);
+    }
 
     /// A draw fits or it does not, a permit gives its bytes back on drop, and the peak is kept
     #[test]

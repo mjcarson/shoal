@@ -1163,6 +1163,15 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         )
     }
 
+    /// Whether the map counts any partition on a tablet, a chain of dead records included
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    fn archive_holds_tablet(&self, tablet: u16) -> bool {
+        self.map.holds_any(&[tablet])
+    }
+
     /// Note the WAL generation a replicated command is applied in
     fn observe_generation(&mut self, observed: u64) {
         if let LogSink::Shared { generation } = &mut self.sink {

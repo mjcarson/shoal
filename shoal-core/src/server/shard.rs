@@ -15,6 +15,7 @@ mod reads;
 pub mod repair;
 pub mod restore;
 mod snapshots;
+pub mod scan;
 pub mod walk;
 
 use shoal_channel::KeptReceiver;
@@ -7530,6 +7531,9 @@ where
                 } => self.handle_admin(client, id, principal, request),
                 // a page of a walk of a tablet this node hosts, and one whose reads have landed
                 ServerMsg::Walk(call) => self.handle_walk(*call),
+                // a page of a scan over some of this node's tablets, and one whose task has ended
+                ServerMsg::Scan(call) => self.handle_scan(*call),
+                ServerMsg::Scanned(scanned) => self.handle_scanned(*scanned),
                 ServerMsg::Walked { call, outcome, read } => {
                     self.handle_walked(call, outcome, read).await?;
                 }

@@ -1073,6 +1073,71 @@ where
             // its caller waits with no deadline of the node's (F128)
             permit: None,
             progress: None,
+            paged: false,
+        })))
+        .map_err(|_| ServerError::ShardFailed {
+            shard: 0,
+            error: "the shard is not taking messages".to_string(),
+        })?;
+        Ok(rx)
+    }
+
+    /// Read one page of a scan over some tablets of a table from this node's copy
+    ///
+    /// The trusted seam an in-process caller scans through, as [`ShoalPool::walk`] is a walk's:
+    /// the page goes to the first executor, which hands it to the one hosting the lowest of its
+    /// tablets; that one reads its own and refuses the rest `HostedElsewhere`
+    /// ([F141](../../../docs/src/features/scan-pages-over-tablets.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `ask` - What the page asks for
+    ///
+    /// # Errors
+    ///
+    /// Fails if no shard takes the page or answers it; a shard's own refusal is the inner error.
+    pub fn scan_page(
+        &self,
+        ask: shard::scan::ScanAsk,
+    ) -> Result<Result<shard::scan::ScanRead, shard::walk::WalkRefusal>, ServerError> {
+        // asked, then waited for
+        let rx = self.ask_scan(ask)?;
+        // a page waits on nothing longer than its reads
+        rx.recv_timeout(Duration::from_secs(60))
+            .map_err(|error| ServerError::ShardFailed {
+                shard: 0,
+                error: format!("the page was not answered: {error}"),
+            })
+    }
+
+    /// Ask one page of a scan from this node's copy, its answer to be waited for
+    ///
+    /// What [`ShoalPool::scan_page`] asks and then waits on at once.
+    ///
+    /// # Arguments
+    ///
+    /// * `ask` - What the page asks for
+    ///
+    /// # Errors
+    ///
+    /// Fails if no shard takes the page.
+    pub fn ask_scan(
+        &self,
+        ask: shard::scan::ScanAsk,
+    ) -> Result<kanal::Receiver<Result<shard::scan::ScanRead, shard::walk::WalkRefusal>>, ServerError> {
+        // the first executor routes it to the one hosting its lowest tablet
+        let Some(tx) = self.shard_txs.first() else {
+            return Err(ServerError::Shoal(ShoalError::NoShards));
+        };
+        let (reply, rx) = kanal::bounded(1);
+        tx.send(messages::ServerMsg::Scan(Box::new(shard::scan::ScanCall {
+            ask,
+            routed: false,
+            reply,
+            // a page asked here draws on its node's budget as its tablets are read (F118), and its
+            // caller waits with no deadline of the node's (F128)
+            permit: None,
+            progress: None,
         })))
         .map_err(|_| ServerError::ShardFailed {
             shard: 0,

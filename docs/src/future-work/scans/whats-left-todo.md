@@ -314,8 +314,8 @@ M24's plan was agreed with the user on 2026-11-10. Three things were decided wit
 - **M24 is built in steps, a feature page and a commit each**, drawn here in the order they are built.
 
 Each step lands with its acceptance rows passing. The frames come first, since every later step speaks
-them; the page over a shard's tablets, with its bounds and the split of a sorted partition across pages,
-is the engine's half and is proven in process before anything is on a wire; the answer in rows follows
+them; the page over a shard's tablets, with its bounds, and then the split of a sorted partition across
+pages, are the engine's half and are proven in process before anything is on a wire; the answer in rows follows
 it, then the page served to a connection, the client's driver, and what a caller sees: SHQL's `SCAN`,
 `shoalctl`'s paging, the bench's client scan and the example. The exit is a workspace run and its
 counts, a security review of the gate's changes, the reference cell before and after on a Zen1 host,
@@ -326,20 +326,30 @@ The frames are built since 2026-11-10 ([F140](../../features/scan-frames.md)), a
 `ScanPage`, `ScanAnswer` and the resume token as bytes in `shoal-proto`, the three refusal codes, the
 capability bit, and `scan` as a privilege `read` never implies. Nothing sends one yet.
 
+The second step was cut in two as it was built, and the steps after it renumbered: the page and its
+bounds first, then the split of a sorted partition too large for a page, which changes the walk of one
+tablet where the page does not. **The page is built** since 2026-11-10
+([F141](../../features/scan-pages-over-tablets.md)), its box green: a page over the tablets of one
+executor, read in ascending order until its rows, its answer bytes, its work, its deadline or the end
+of its tablets, a tablet another executor hosts refused `HostedElsewhere`, a tablet that holds nothing
+skipped on the loop, and its progress one key. It is a task over M23's walk of one tablet, admitted
+once.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
     S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
-    S2["F141 A page over a shard's<br>tablets, its bounds, the split"]
-    S3["F142 The answer in rows,<br>a scan struct a table"]
-    S4["F143 The page on the wire:<br>refusals, cancel, the draw"]
-    S5["F144 The client's driver:<br>streams, tokens, split"]
-    S6["F145 SHQL's SCAN, shoalctl,<br>the bench, the example"]
+    S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
+    S2b["F142 A sorted partition<br>split across pages"]
+    S3["F143 The answer in rows,<br>a scan struct a table"]
+    S4["F144 The page on the wire:<br>refusals, cancel, the draw"]
+    S5["F145 The client's driver:<br>streams, tokens, split"]
+    S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
     Run24["The workspace run, the counts,<br>a security review"]
     AB24["The reference cell before<br>and after, on a Zen1 host"]
     Exit24["The exit's rounds<br>on the lab"]
     M24["M24 Scans on<br>one node"]
-    S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
     S6 --> Run24 --> AB24 --> Exit24 --> M24
 ```
 
@@ -847,11 +857,12 @@ flowchart TB
     Floor["✅ A scan budget of at least<br>the largest row"]:::done
     subgraph m24steps["M24's steps and its exit"]
         S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
-        S2["F141 A page over a shard's<br>tablets, its bounds, the split"]
-        S3["F142 The answer in rows,<br>a scan struct a table"]
-        S4["F143 The page on the wire:<br>refusals, cancel, the draw"]
-        S5["F144 The client's driver:<br>streams, tokens, split"]
-        S6["F145 SHQL's SCAN, shoalctl,<br>the bench, the example"]
+        S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
+    S2b["F142 A sorted partition<br>split across pages"]
+        S3["F143 The answer in rows,<br>a scan struct a table"]
+        S4["F144 The page on the wire:<br>refusals, cancel, the draw"]
+        S5["F145 The client's driver:<br>streams, tokens, split"]
+        S6["F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]
         Run24["The workspace run, the counts,<br>a security review"]
         AB24["The reference cell before<br>and after, on a Zen1 host"]
         Exit24["The exit's rounds<br>on the lab"]
@@ -972,7 +983,7 @@ flowchart TB
     X19 --> Bounded --> I373 --> m24steps
     X19 --> O162 --> m24steps
     X19 --> Floor --> m24steps
-    S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
     S6 --> Run24 --> AB24 --> Exit24 --> M24
     M24 --> after24
     Q38 --> M25

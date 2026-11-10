@@ -1150,6 +1150,11 @@ where
     /// One page of a walk of a tablet's rows, for the shard hosting the tablet
     /// ([F87](../../../docs/src/features/tablet-walk.md))
     Walk(Box<crate::server::shard::walk::WalkCall>),
+    /// One page of a scan over some tablets of a table, for the shard hosting the lowest of them
+    /// ([F141](../../../docs/src/features/scan-pages-over-tablets.md))
+    Scan(Box<crate::server::shard::scan::ScanCall>),
+    /// A page of a scan whose task has ended, posted by it to its own shard (F141)
+    Scanned(Box<crate::server::shard::scan::Scanned>),
     /// A planned scan page's partition to encode in a step of the loop's second inbox (M23,
     /// [W5](../../../docs/src/future-work/scans/tablet-reader.md#4-encode-resident-partitions-in-steps-on-the-loop))
     EncodeStep(Box<crate::server::tables::walk::EncodeAsk>),
@@ -1224,6 +1229,8 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::CoresProbed { .. } => "message:CoresProbed",
             ServerMsg::CheckpointWritten { .. } => "message:CheckpointWritten",
             ServerMsg::Walk { .. } => "message:Walk",
+            ServerMsg::Scan { .. } => "message:Scan",
+            ServerMsg::Scanned { .. } => "message:Scanned",
             ServerMsg::EncodeStep { .. } => "message:EncodeStep",
             ServerMsg::Walked { .. } => "message:Walked",
             _ => "message:other",
@@ -1433,6 +1440,8 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::ReplicationVerb { .. } => return Err("A replication verb is for one shard"),
             // a page of a walk is for the shard hosting its tablet, and its reads for the reader
             ServerMsg::Walk(_) => return Err("A page of a walk is for the shard hosting its tablet"),
+            ServerMsg::Scan(_) => return Err("A page of a scan is for the shard hosting its lowest tablet"),
+            ServerMsg::Scanned(_) => return Err("A scanned page is the reading shard's"),
             ServerMsg::Walked { .. } => return Err("A walked page is the reading shard's"),
             ServerMsg::EncodeStep(_) => return Err("An encode step is the reading shard's"),
             ServerMsg::ReadVerb { .. } => return Err("A read verb is for one shard"),
