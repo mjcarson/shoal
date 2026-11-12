@@ -13,7 +13,8 @@
 #     can fill in (X20's rounds carrying rows);
 #   - the archived arms, the node restarted and settled before each: the cell alone over the same
 #     windows (the control), and beside a scan in rows, in partitions, filtered and projected;
-#   - the scans alone, the node restarted before each: rows, partitions, filtered, projected.
+#   - the scans alone, the node restarted before each: rows, partitions, filtered, projected, and
+#     rows again at one stream a shard.
 #
 # The archived arms' order reverses by round. Every cell arm warms WARMUP seconds before its first
 # window (Resolved #351: a 970 EVO's flush changes about 75 s into synced writes). Both hosts are
@@ -64,7 +65,7 @@ NODE_MEMORY=${NODE_MEMORY:-6Gi}
 SCANS=${SCANS:-}
 # the rows, the cell's depth and the windows
 CELL_ROWS=${CELL_ROWS:-100000}
-TAGGED_ROWS=${TAGGED_ROWS:-2000000}
+TAGGED_ROWS=${TAGGED_ROWS:-1000000}
 DEPTH=${DEPTH:-16}
 WARMUP=${WARMUP:-100}
 BEFORE=${BEFORE:-60}
@@ -73,6 +74,9 @@ AFTER=${AFTER:-30}
 SETTLE=${SETTLE:-20}
 ROUNDS=${ROUNDS:-8}
 ROUND_FROM=${ROUND_FROM:-1}
+# the rounds up to this one run the filtered and the projected scan beside the cell too; past it
+# they run alone only, since beside the cell each reads its device as the unfiltered scan does
+EXTRA_ROUNDS=${EXTRA_ROUNDS:-4}
 # the cpus the driver runs on, clear of europa's own node's, and the sampler's on titan
 DRIVER_CPUS=${DRIVER_CPUS:-12-15,28-31}
 SAMPLER_CPU=${SAMPLER_CPU:-7}
@@ -344,11 +348,16 @@ driver() {
         --password-file "$LAB/run/exit.pw" "$@"
 }
 
-# one arm: its label, its way, then any of `alone` and `resident`
+# one arm: its label, its way, then any of `alone`, `resident` and `streams=<n>`
 arm() {
     ar_label=$1; ar_way=$2; shift 2
     ar_flags=""
-    for ar_flag in "$@"; do ar_flags="$ar_flags --$ar_flag"; done
+    for ar_flag in "$@"; do
+        case $ar_flag in
+            streams=*) ar_flags="$ar_flags --streams ${ar_flag#streams=}" ;;
+            *) ar_flags="$ar_flags --$ar_flag" ;;
+        esac
+    done
     ARM_INDEX=$((ARM_INDEX + 1))
     echo "== $(date -u +%FT%TZ) $ar_label"
     # shellcheck disable=SC2086
@@ -384,8 +393,10 @@ round() {
         arm "r$rd-res-$rd_way" "$rd_way" resident
     done
     # the archived arms, the node restarted before each, their order reversed by round
-    if [ $((rd % 2)) -eq 1 ]; then rd_arms="cell rows partitions filtered projected"
-    else rd_arms="projected filtered partitions rows cell"; fi
+    if [ "$rd" -le "$EXTRA_ROUNDS" ]; then rd_extra="filtered projected"; rd_artxe="projected filtered"
+    else rd_extra=""; rd_artxe=""; fi
+    if [ $((rd % 2)) -eq 1 ]; then rd_arms="cell rows partitions $rd_extra"
+    else rd_arms="$rd_artxe partitions rows cell"; fi
     for rd_way in $rd_arms; do
         restarted "r$rd-arc-$rd_way"
         arm "r$rd-arc-$rd_way" "$rd_way"
@@ -395,12 +406,15 @@ round() {
         restarted "r$rd-alone-$rd_way"
         arm "r$rd-alone-$rd_way" "$rd_way" alone
     done
+    # and rows alone at one stream a shard, under the eight pages a connection serves (item 386)
+    restarted "r$rd-alone-rows1"
+    arm "r$rd-alone-rows1" rows alone streams=1
     samplers_stop
     # the node's own figures of the round, then the node and its rows gone
     node_down
     mkdir -p "$CAPS/figures"
     scp -q "$NODE_HOST:$STAGE/figures/r$rd-*.jsonl" "$CAPS/figures/" || echo "!! round $rd's figures did not copy"
-    on "$NODE_HOST" "rm -f $STAGE/figures/r$rd-*.jsonl; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
+    on "$NODE_HOST" "sudo rm -f $STAGE/figures/r$rd-*.jsonl; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
 }
 
 cmd_run() {
@@ -445,7 +459,7 @@ cmd_start() {
         -p KillMode=mixed -p TimeoutStopSec=600 -p RefuseManualStop=yes -p LimitNOFILE=524288 \
         -p WorkingDirectory="$REPO" --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
         --setenv=LAB="$LAB" --setenv=OUT="$OUT" --setenv=BUILD="$BUILD" --setenv=ROUNDS="$ROUNDS" \
-        --setenv=ROUND_FROM="$ROUND_FROM" --setenv=QUICK="${QUICK:-}" --setenv=SCANS="$SCANS" \
+        --setenv=ROUND_FROM="$ROUND_FROM" --setenv=EXTRA_ROUNDS="$EXTRA_ROUNDS" --setenv=QUICK="${QUICK:-}" --setenv=SCANS="$SCANS" \
         --setenv=CELL_ROWS="$CELL_ROWS" --setenv=TAGGED_ROWS="$TAGGED_ROWS" --setenv=DEPTH="$DEPTH" \
         --setenv=WARMUP="$WARMUP" --setenv=BEFORE="$BEFORE" --setenv=DURING="$DURING" --setenv=AFTER="$AFTER" \
         --setenv=SETTLE="$SETTLE" --setenv=NODE_MEMORY="$NODE_MEMORY" --setenv=CORES="$CORES" \

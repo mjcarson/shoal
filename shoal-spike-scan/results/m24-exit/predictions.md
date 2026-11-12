@@ -60,3 +60,22 @@ can say what the predictions got wrong.
 - An archived arm outside the budget with disjoint ranges against the control.
 - A scan in partitions slower than a scan in rows by the wall.
 - Any failed cell operation, in any window.
+
+## After the quick pass, before the rounds (2026-11-12)
+
+The `QUICK` pass (one round, 200,000 tagged rows, ten second windows; no measurement) changed the
+run and bears on three predictions, said here so the record does not flatter them:
+
+- **The table is one million rows, not two.** An archived scan read 12 MiB a second alone and 4 beside
+  the cell, under prediction 2's 18 to 33: titan's fresh archives cost its scans 5.9 ns a byte, and the
+  device's share of 75 ms a second buys 12 MiB of that. Two million rows would be 500 s an arm beside
+  the cell. Prediction 2's times do not stand; its claim, the link not filled, does.
+- **Prediction 4 was already borne out in the quick pass**: a resident scan ran at 108 MiB a second
+  beside the cell and the cell's read p99 rose 2.5 and 4 times. The rounds measure it; they no longer
+  test a guess.
+- **Prediction 10 is wrong as written**: a scan alone was shed a page for every page answered. A
+  client's default of two streams a shard asks ten pages of one connection on a node of five shards,
+  and a node serves eight ([item 386](../../../docs/src/appendix/known-issues.md), filed at M24's
+  review). The rounds gain an arm, rows alone at one stream a shard, to price it.
+- The filtered and projected scans run beside the cell in the first four rounds only, and alone in all
+  eight: beside the cell each reads its device as the unfiltered scan does.

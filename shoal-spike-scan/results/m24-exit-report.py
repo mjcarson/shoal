@@ -37,6 +37,7 @@ ALONE = [
     ("alone-partitions", "partitions"),
     ("alone-filtered", "filtered"),
     ("alone-projected", "projected"),
+    ("alone-rows1", "rows, one stream a shard"),
 ]
 
 
@@ -241,6 +242,7 @@ def derive(caps, name, capture, host_series, cache):
     if scan and arm["node"]:
         arm["scan"]["node_partitions_per_sec"] = ratio(arm["node"]["partitions"], arm["node"]["secs"])
         arm["scan"]["node_mib_per_sec"] = ratio(arm["node"]["bytes"] / 1048576.0, arm["node"]["secs"])
+        arm["scan"]["step_cpu_us_per_read"] = ratio(arm["node"]["step_cpu_ns"] / 1000.0, scan["rows_read"])
     return arm
 
 
@@ -383,15 +385,16 @@ def report(data):
 
     print("## What a row costs, the scans alone\n")
     print("| Way | Bytes of body a row handed out | Wire bytes a row handed out | Driver cpu a row handed out, µs | "
-          "Driver cpu a row read, µs | Node cpu a row read, µs |")
-    print("| --- | --- | --- | --- | --- | --- |")
+          "Driver cpu a row read, µs | Node cpu a row read, µs | Scan steps' own cpu a row read, µs |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
     for kind, title in ALONE:
         s = [arm["scan"] for arm in pick(arms, kind)]
         if not s:
             continue
         print(f"| {title} | {spread([x['bytes_per_row'] for x in s], 0)} | {spread([x.get('wire_bytes_per_row') for x in s], 0)} | "
               f"{spread([x['driver_cpu_us_per_row'] for x in s], 2)} | {spread([x['driver_cpu_us_per_read'] for x in s], 2)} | "
-              f"{spread([x.get('node_cpu_us_per_read') for x in s], 2)} |")
+              f"{spread([x.get('node_cpu_us_per_read') for x in s], 2)} | "
+              f"{spread([x.get('step_cpu_us_per_read') for x in s], 2)} |")
     print()
 
     print("## The node's own figures over each scan\n")
