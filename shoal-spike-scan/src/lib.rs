@@ -16,7 +16,11 @@
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
-use shoal::{FileSystem, PersistentSortedTable, PersistentUnsortedTable, ShoalSortedTable, ShoalUnsortedTable};
+use shoal::{
+    FileSystem, PersistentSortedTable, PersistentUnsortedTable, ShoalProjection, ShoalSortedTable, ShoalUnsortedTable,
+};
+
+pub mod exit;
 
 /// The foreground's table: one row of about a kibibyte a partition, kept resident
 #[derive(
@@ -93,6 +97,58 @@ pub struct Keyword {
     pub id: u64,
 }
 
+/// The table M24's exit scans: the cell's rows with a tag a scan can filter on
+///
+/// It is written by the exit's driver from a seed and never from a dataset file, so it is not a
+/// `dataset` table ([M24's exit](../../docs/src/future-work/scans/m24-exit.md)).
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize, ShoalUnsortedTable, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "ScanLab")]
+pub struct Tagged {
+    /// The row's id, which it is partitioned by
+    #[shoal(partition)]
+    pub id: u64,
+    /// The id modulo [`TAGS`], which a scan can filter on
+    #[shoal(filter)]
+    pub tag: u32,
+    /// Its bytes
+    pub body: String,
+}
+
+/// A tagged row without its bytes, what a projected scan carries
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize, ShoalProjection, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "Tagged")]
+pub struct TaggedTag {
+    /// The row's id
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its tag
+    pub tag: u32,
+}
+
+/// How many tags the tagged rows are spread over, so one tag keeps a hundredth of them
+pub const TAGS: u64 = 100;
+
+impl Tagged {
+    /// The tagged row of an id
+    ///
+    /// # Arguments
+    ///
+    /// * `seed` - The seed its bytes are made from
+    /// * `id` - The row's id
+    /// * `width` - How many bytes its body is
+    #[must_use]
+    pub fn of(seed: u64, id: u64, width: usize) -> Self {
+        Tagged {
+            id,
+            // the remainder is below a hundred, so it fits
+            tag: (id % TAGS) as u32,
+            body: body(seed ^ 0x7a6, id, width),
+        }
+    }
+}
+
 /// The spike's schema
 #[shoal::db]
 pub struct ScanLab {
@@ -102,6 +158,9 @@ pub struct ScanLab {
     pub big: PersistentUnsortedTable<Big, FileSystem>,
     /// The rows scanned resident and overlaid
     pub keyword: PersistentSortedTable<Keyword, FileSystem>,
+    /// The rows M24's exit scans, appended so the tables before it keep their places
+    #[shoal(projections(TaggedTag))]
+    pub tagged: PersistentUnsortedTable<Tagged, FileSystem>,
 }
 
 /// A row's bytes, the same for a seed and an id on every run: hex digits of a SplitMix64 stream

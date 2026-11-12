@@ -1,0 +1,497 @@
+#!/bin/sh
+# M24's exit on the lab (docs/src/future-work/scans/m24-exit.md): a client's scan over the wire to
+# one standalone node, the reference cell on the scan's own client and link.
+#
+# The node is `m24-node` on titan, the product's standalone node writing its own figures each
+# second, in a transient unit as the user `shoal`, its roots under ROOT alone, a principal
+# required and granted `all`; the driver is `m24-exit` on europa over the lab's 1 GbE. Both are
+# built for znver1 in a clean worktree at the commit, one build, and every capture keeps their
+# sha256. A round is a node made fresh and loaded, then:
+#
+#   - the resident arms, with no restart, so the tagged rows are still resident: the cell beside a
+#     scan in rows and in partitions. A resident row is not paced, so these are the arms the link
+#     can fill in (X20's rounds carrying rows);
+#   - the archived arms, the node restarted and settled before each: the cell alone over the same
+#     windows (the control), and beside a scan in rows, in partitions, filtered and projected;
+#   - the scans alone, the node restarted before each: rows, partitions, filtered, projected.
+#
+# The archived arms' order reverses by round. Every cell arm warms WARMUP seconds before its first
+# window (Resolved #351: a 970 EVO's flush changes about 75 s into synced writes). Both hosts are
+# sampled each second (m24-exit-sample.sh), titan's pinned to SAMPLER_CPU.
+#
+#   sh shoal-spike-scan/results/m24-exit-lab.sh snapshot    # both hosts' state, before anything
+#   sh shoal-spike-scan/results/m24-exit-lab.sh build       # the worktree at HEAD, znver1
+#   sh shoal-spike-scan/results/m24-exit-lab.sh check       # the build, the hosts, the clocks
+#   QUICK=1 sh shoal-spike-scan/results/m24-exit-lab.sh start   # one round, short windows, few rows
+#   sh shoal-spike-scan/results/m24-exit-lab.sh start       # ROUNDS rounds; then status, stop
+#   sh shoal-spike-scan/results/m24-exit-lab.sh fetch       # the captures and the report into OUT
+#   sh shoal-spike-scan/results/m24-exit-lab.sh verify      # both hosts against their snapshots
+#
+# titan's and europa's tmdb nodes, their maintenance timers and their governors are held for the
+# whole run and put back on every way out; the node's unit is stopped and ROOT and its password
+# removed on every way out too. Every change is recorded in m24-exit-host-changes.txt. Never edit
+# this file while a run's unit runs: `start` runs a copy of it. Never point ROOT at anything but a
+# directory of this run's own: it is removed whole.
+set -u
+
+REPO=$(pwd)
+LAB=${LAB:-target/lab/m24-exit}
+OUT=${OUT:-shoal-spike-scan/results/m24-exit}
+case $LAB in /*) ;; *) LAB=$REPO/$LAB ;; esac
+case $OUT in /*) ;; *) OUT=$REPO/$OUT ;; esac
+BUILD=${BUILD:-$LAB/wt}
+BIN=$BUILD/target/deploy/release
+SNAP=$LAB/snap
+CAPS=$LAB/captures
+CHANGES=$OUT/m24-exit-host-changes.txt
+SAMPLER=${SAMPLER:-$REPO/shoal-spike-scan/results/m24-exit-sample.sh}
+REPORT=${REPORT:-$REPO/shoal-spike-scan/results/m24-exit-report.py}
+HOSTS="europa titan"
+# the node's host, its address on the lab's network, its NIC, and the driver's
+NODE_HOST=titan
+NODE_ADDR=${NODE_ADDR:-172.16.2.4}
+NODE_NIC=${NODE_NIC:-enp3s0}
+DRIVER_NIC=${DRIVER_NIC:-br0}
+PORT=${PORT:-12600}
+# the node's storage, removed whole on every way out, and where its program and files go
+ROOT=${ROOT:-/xfs/shoal-m24-exit}
+STAGE=/var/tmp/m24-exit
+UNIT=m24-exit-node
+# the node: five shards as titan's tmdb node has, and its memory
+CORES=${CORES:-5}
+NODE_MEMORY=${NODE_MEMORY:-6Gi}
+# extra lines for the node's `scans:` section, every setting its default when empty
+SCANS=${SCANS:-}
+# the rows, the cell's depth and the windows
+CELL_ROWS=${CELL_ROWS:-100000}
+TAGGED_ROWS=${TAGGED_ROWS:-2000000}
+DEPTH=${DEPTH:-16}
+WARMUP=${WARMUP:-100}
+BEFORE=${BEFORE:-60}
+DURING=${DURING:-100}
+AFTER=${AFTER:-30}
+SETTLE=${SETTLE:-20}
+ROUNDS=${ROUNDS:-8}
+ROUND_FROM=${ROUND_FROM:-1}
+# the cpus the driver runs on, clear of europa's own node's, and the sampler's on titan
+DRIVER_CPUS=${DRIVER_CPUS:-12-15,28-31}
+SAMPLER_CPU=${SAMPLER_CPU:-7}
+if [ -n "${QUICK:-}" ]; then
+    ROUNDS=1; TAGGED_ROWS=200000; CELL_ROWS=20000; WARMUP=10; BEFORE=10; DURING=10; AFTER=5; SETTLE=5
+fi
+
+# run a script on a host, fed on stdin to `sh -s` so no login shell reads it; europa is here
+on() {
+    host=$1; shift
+    if [ "$host" = europa ]; then printf '%s\n' "$*" | sh -s; else printf '%s\n' "$*" | ssh -o BatchMode=yes "$host" sh -s; fi
+}
+
+# append a line to the record of what was changed on the hosts
+changed() {
+    mkdir -p "$OUT"
+    echo "$(date -u +%FT%TZ) $*" >> "$CHANGES"
+}
+
+die() {
+    echo "m24-exit-lab: $*" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# a host's state, before and after
+
+snapshot_host() {
+    sn_host=$1; sn_label=$2
+    sn_dir="$SNAP/$sn_host-$sn_label"
+    mkdir -p "$sn_dir"
+    on "$sn_host" "systemctl list-unit-files --state=enabled --no-legend --plain | awk '{print \$1}' | sort" > "$sn_dir/units-enabled.txt"
+    on "$sn_host" "systemctl list-units --all --plain --no-legend 'shoal-*' 'm24-exit*' | awk '{print \$1, \$3}' | sort" > "$sn_dir/units-shoal.txt"
+    on "$sn_host" "ls -d /xfs/shoal-m24* /optane/shoal-m24* $STAGE 2>/dev/null; ls /etc/sysctl.d | sort" > "$sn_dir/paths.txt"
+    on "$sn_host" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; systemctl is-active shoal-tmdb; \
+        systemctl is-active e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
+        cat /proc/sys/net/ipv4/tcp_slow_start_after_idle; ss -ltnH | grep -c ':$PORT '" > "$sn_dir/state.txt"
+}
+
+cmd_snapshot() {
+    for h in $HOSTS; do
+        snapshot_host "$h" before
+        echo "snapshot $h -> $SNAP/$h-before"
+    done
+}
+
+cmd_verify() {
+    vf_status=0
+    for h in $HOSTS; do
+        snapshot_host "$h" after
+        if diff -r "$SNAP/$h-before" "$SNAP/$h-after" > "$SNAP/$h.diff"; then
+            echo "$h: identical to its snapshot"
+        else
+            echo "$h: differs from its snapshot:"; cat "$SNAP/$h.diff"; vf_status=1
+        fi
+    done
+    on "$NODE_HOST" "df -h / /xfs | tail -n 2"
+    return $vf_status
+}
+
+# ---------------------------------------------------------------------------------------------
+# the hosts held for a run, and put back
+
+hold() {
+    for h in $HOSTS; do
+        [ -s "$LAB/governor-$h" ] || on "$h" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor" > "$LAB/governor-$h"
+        [ -s "$LAB/tmdb-$h" ] || on "$h" "systemctl is-active shoal-tmdb" > "$LAB/tmdb-$h"
+        on "$h" "sudo systemctl stop shoal-tmdb e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
+            while systemctl show -p ActiveState --value apt-daily.service apt-daily-upgrade.service | grep -qx -e active -e activating -e deactivating; do sleep 10; done; \
+            sudo cpupower frequency-set -g performance > /dev/null"
+        changed "$h: shoal-tmdb, e2scrub_all.timer, fstrim.timer, apt-daily.timer and apt-daily-upgrade.timer stopped; governor performance (was $(cat "$LAB/governor-$h"))"
+    done
+}
+
+restore() {
+    for h in $HOSTS; do
+        [ -s "$LAB/governor-$h" ] || continue
+        rs_was=$(cat "$LAB/governor-$h")
+        on "$h" "sudo cpupower frequency-set -g $rs_was > /dev/null"
+        # the tmdb node is started again only where it ran before the hold
+        rs_tmdb=""
+        [ "$(cat "$LAB/tmdb-$h" 2>/dev/null)" = active ] && rs_tmdb=" shoal-tmdb"
+        on "$h" "sudo systemctl start e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer$rs_tmdb"
+        changed "$h: governor $rs_was; e2scrub_all.timer, fstrim.timer, apt-daily.timer, apt-daily-upgrade.timer${rs_tmdb:+ and shoal-tmdb} started"
+        rm -f "$LAB/governor-$h" "$LAB/tmdb-$h"
+    done
+}
+
+# ---------------------------------------------------------------------------------------------
+# the build
+
+build_ok() {
+    [ -x "$BIN/m24-node" ] && [ -x "$BIN/m24-exit" ] || die "build the exit's programs in $BUILD first (\`build\`)"
+    [ -z "$(git -C "$BUILD" status --porcelain --untracked-files=no)" ] || die "$BUILD has uncommitted changes"
+}
+
+# the exit's two programs built for the Zen1 node in a clean worktree at the repository's HEAD
+cmd_build() {
+    mkdir -p "$LAB"
+    bd_head=$(git -C "$REPO" rev-parse HEAD)
+    if [ -d "$BUILD" ]; then
+        git -C "$BUILD" checkout -q --detach "$bd_head" || die "the worktree could not move to $bd_head"
+    else
+        git -C "$REPO" worktree add -q --detach "$BUILD" "$bd_head" || die "no worktree at $BUILD"
+    fi
+    # the forks beside the repository, which the worktree names by the same relative paths
+    for bd_fork in glommio openraft base2histogram; do
+        [ -e "$LAB/$bd_fork" ] || ln -s "$(dirname "$REPO")/$bd_fork" "$LAB/$bd_fork"
+    done
+    (cd "$BUILD" && CARGO_TARGET_DIR="$BUILD/target/deploy" RUSTFLAGS="-C target-cpu=znver1" \
+        cargo build -q --release -p shoal-spike-scan --bin m24-node --bin m24-exit) || die "the build failed"
+    echo "$bd_head"
+    sha256sum "$BIN/m24-node" "$BIN/m24-exit"
+}
+
+cmd_check() {
+    build_ok
+    [ -d "$SNAP/titan-before" ] || die "take a snapshot first (\`snapshot\`)"
+    # the node's root is this run's own and nothing else's, since it is removed whole
+    case $ROOT in /xfs/shoal-m24-exit*) ;; *) die "ROOT must be under /xfs/shoal-m24-exit, not $ROOT" ;; esac
+    on "$NODE_HOST" "[ ! -e $ROOT ]" || die "$NODE_HOST already has $ROOT: a run left it, look before removing it"
+    [ "$(on "$NODE_HOST" "ss -ltnH | grep -c ':$PORT '")" = 0 ] || die "$NODE_HOST already listens on $PORT"
+    [ "$(on "$NODE_HOST" "systemctl is-active $UNIT")" != active ] || die "$NODE_HOST already runs $UNIT"
+    # room for a round's rows and its cell's inserts, and titan's own root not near full
+    ck_used=$(on "$NODE_HOST" "df --output=pcent /xfs | tail -n 1 | tr -dc '0-9'")
+    [ "${ck_used:-100}" -lt 60 ] || die "$NODE_HOST's /xfs is ${ck_used}% full"
+    ck_used=$(on "$NODE_HOST" "df --output=pcent / | tail -n 1 | tr -dc '0-9'")
+    [ "${ck_used:-100}" -lt 90 ] || die "$NODE_HOST's / is ${ck_used}% full"
+    # the hosts' clocks, which the report joins the captures and the samples by
+    ck_here=$(date +%s); ck_there=$(on "$NODE_HOST" "date +%s")
+    ck_skew=$((ck_here - ck_there)); [ "${ck_skew#-}" -le 1 ] || die "the hosts' clocks are ${ck_skew}s apart"
+    echo "check: the build is clean at $(git -C "$BUILD" rev-parse --short HEAD), $NODE_HOST is free, the clocks agree"
+}
+
+# ---------------------------------------------------------------------------------------------
+# the node
+
+# the node's configuration: standalone, a principal required, every scan setting its default
+node_conf() {
+    cat <<EOF
+resources:
+  cores: $CORES
+  memory: $NODE_MEMORY
+  node_memory: $NODE_MEMORY
+networking:
+  interface: $NODE_ADDR
+  port: $PORT
+auth:
+  required: true
+  users:
+    exit: {password: $(cat "$LAB/run/exit.pw")}
+    reader: {password: $(cat "$LAB/run/reader.pw")}
+  grants:
+    exit:
+      tables:
+        '*': [all]
+    reader:
+      tables:
+        '*': [read]
+storage:
+  default:
+    filesystem:
+      latency_sensitive:
+        path: $ROOT
+      throughput_sensitive:
+        path: $ROOT
+tracing:
+  level: Warn
+EOF
+    if [ -n "$SCANS" ]; then
+        echo "scans:"
+        printf '%s\n' "$SCANS" | tr ';' '\n' | sed 's/^ */  /'
+    fi
+}
+
+# the node's program, its configuration and its root, made once a run
+node_stage() {
+    # two passwords of this run's own, kept out of every capture and removed with the run
+    umask 077
+    head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$LAB/run/exit.pw"
+    head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$LAB/run/reader.pw"
+    node_conf > "$LAB/run/shoal.yml"
+    umask 022
+    on "$NODE_HOST" "sudo rm -rf $STAGE && mkdir -p $STAGE/figures && chmod 755 $STAGE"
+    scp -q "$BIN/m24-node" "$NODE_HOST:$STAGE/m24-node" || die "the node's program did not copy"
+    scp -q "$LAB/run/shoal.yml" "$NODE_HOST:$STAGE/shoal.yml" || die "the node's configuration did not copy"
+    # the configuration holds the passwords: the node's user alone reads it
+    on "$NODE_HOST" "sudo chown -R shoal:shoal $STAGE && sudo chmod 600 $STAGE/shoal.yml"
+    changed "$NODE_HOST: $STAGE made, the node's program and configuration in it"
+}
+
+# an empty root for the node, whatever a round before left
+node_wipe() {
+    case $ROOT in /xfs/shoal-m24-exit*) ;; *) die "ROOT must be under /xfs/shoal-m24-exit, not $ROOT" ;; esac
+    on "$NODE_HOST" "sudo rm -rf $ROOT && sudo mkdir -p $ROOT && sudo chown shoal:shoal $ROOT"
+}
+
+# how many times the node's log says it serves, a number whether the log is there or not
+node_served() {
+    on "$NODE_HOST" "cat $STAGE/node.log 2>/dev/null | grep -c SHOAL_NODE_SERVING; true"
+}
+
+# start the node, its figures to a file named for what runs next, and wait until it serves
+node_up() {
+    nu_label=$1
+    nu_seen=$(node_served)
+    on "$NODE_HOST" "sudo systemd-run --quiet --unit=$UNIT --collect --uid=shoal --gid=shoal \
+        -p LimitMEMLOCK=infinity -p LimitNOFILE=1048576 -p KillSignal=SIGTERM -p TimeoutStopSec=180 \
+        -p WorkingDirectory=$STAGE -p StandardOutput=append:$STAGE/node.log -p StandardError=append:$STAGE/node.log \
+        --setenv=MIMALLOC_PURGE_DELAY=100 \
+        $STAGE/m24-node --conf $STAGE/shoal.yml --figures $STAGE/figures/$nu_label.jsonl" || die "the node's unit did not start"
+    nu_tries=0
+    while [ "$(node_served)" = "$nu_seen" ]; do
+        nu_tries=$((nu_tries + 1))
+        [ $nu_tries -lt 300 ] || die "the node did not serve within five minutes ($nu_label)"
+        [ "$(on "$NODE_HOST" "systemctl show $UNIT -p ActiveState --value")" = active ] \
+            || die "the node's unit ended before it served ($nu_label): $(on "$NODE_HOST" "tail -n 5 $STAGE/node.log")"
+        sleep 1
+    done
+}
+
+# stop the node cleanly and wait until its unit is gone
+node_down() {
+    on "$NODE_HOST" "sudo systemctl stop $UNIT 2>/dev/null; \
+        while [ \"\$(systemctl show $UNIT -p ActiveState --value)\" = deactivating ]; do sleep 1; done; true"
+}
+
+# the node gone, its root, its program and its passwords with it: every way out of a run
+node_gone() {
+    node_down
+    case $ROOT in /xfs/shoal-m24-exit*) on "$NODE_HOST" "sudo rm -rf $ROOT" ;; esac
+    # the node's log and figures are kept beside the captures before the stage is removed
+    mkdir -p "$CAPS/node"
+    scp -q "$NODE_HOST:$STAGE/node.log" "$CAPS/node/node-$(date -u +%FT%H%M%SZ).log" 2>/dev/null
+    on "$NODE_HOST" "sudo rm -rf $STAGE"
+    rm -f "$LAB/run/exit.pw" "$LAB/run/reader.pw" "$LAB/run/shoal.yml"
+    changed "$NODE_HOST: $UNIT stopped; $ROOT and $STAGE removed"
+}
+
+# ---------------------------------------------------------------------------------------------
+# the samplers
+
+samplers_start() {
+    ss_round=$1
+    ss_deadline=$(($(date +%s) + 14400))
+    ssh -o BatchMode=yes "$NODE_HOST" taskset -c "$SAMPLER_CPU" sh -s -- "$ss_deadline" "$PORT" "$NODE_NIC" \
+        < "$LAB/run/m24-exit-sample.sh" > "$CAPS/r$ss_round-samples-$NODE_HOST.log" 2>/dev/null &
+    echo $! > "$LAB/run/sampler-titan.pid"
+    taskset -c 0 sh "$LAB/run/m24-exit-sample.sh" "$ss_deadline" "$PORT" "$DRIVER_NIC" \
+        > "$CAPS/r$ss_round-samples-europa.log" 2>/dev/null &
+    echo $! > "$LAB/run/sampler-europa.pid"
+}
+
+samplers_stop() {
+    for ss_pid in "$LAB/run/sampler-titan.pid" "$LAB/run/sampler-europa.pid"; do
+        [ -s "$ss_pid" ] && kill "$(cat "$ss_pid")" 2>/dev/null
+        rm -f "$ss_pid"
+    done
+    # the remote loop ends when its output closes, at its next line
+    wait 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------------------------
+# the driver and the rounds
+
+driver() {
+    dr_command=$1; shift
+    taskset -c "$DRIVER_CPUS" "$BIN/m24-exit" "$dr_command" --addr "$NODE_ADDR:$PORT" --user exit \
+        --password-file "$LAB/run/exit.pw" "$@"
+}
+
+# one arm: its label, its way, then any of `alone` and `resident`
+arm() {
+    ar_label=$1; ar_way=$2; shift 2
+    ar_flags=""
+    for ar_flag in "$@"; do ar_flags="$ar_flags --$ar_flag"; done
+    ARM_INDEX=$((ARM_INDEX + 1))
+    echo "== $(date -u +%FT%TZ) $ar_label"
+    # shellcheck disable=SC2086
+    driver run --way "$ar_way" --label "$ar_label" --out "$CAPS/$ar_label.json" --arm-index "$ARM_INDEX" \
+        --cell-rows "$CELL_ROWS" --tagged-rows "$TAGGED_ROWS" --depth "$DEPTH" \
+        --warmup "$WARMUP" --before "$BEFORE" --during "$DURING" --after "$AFTER" $ar_flags \
+        || echo "!! $ar_label failed: its capture, if any, is kept"
+}
+
+# the node stopped and started again, so nothing is resident, then left to settle
+restarted() {
+    rt_label=$1
+    node_down
+    node_up "$rt_label"
+    sleep "$SETTLE"
+}
+
+round() {
+    rd=$1
+    echo "== $(date -u +%FT%TZ) round $rd"
+    ARM_INDEX=0
+    node_down
+    node_wipe
+    node_up "r$rd-fresh"
+    samplers_start "$rd"
+    # the load, timed by the driver
+    driver load --cell-rows "$CELL_ROWS" --tagged-rows "$TAGGED_ROWS" > "$CAPS/r$rd-load.json" || die "round $rd's load failed"
+    cat "$CAPS/r$rd-load.json"
+    sleep "$SETTLE"
+    # the resident arms, with no restart between the load and them, their order by round
+    if [ $((rd % 2)) -eq 1 ]; then rd_res="rows partitions"; else rd_res="partitions rows"; fi
+    for rd_way in $rd_res; do
+        arm "r$rd-res-$rd_way" "$rd_way" resident
+    done
+    # the archived arms, the node restarted before each, their order reversed by round
+    if [ $((rd % 2)) -eq 1 ]; then rd_arms="cell rows partitions filtered projected"
+    else rd_arms="projected filtered partitions rows cell"; fi
+    for rd_way in $rd_arms; do
+        restarted "r$rd-arc-$rd_way"
+        arm "r$rd-arc-$rd_way" "$rd_way"
+    done
+    # the scans alone, the node restarted before each
+    for rd_way in rows partitions filtered projected; do
+        restarted "r$rd-alone-$rd_way"
+        arm "r$rd-alone-$rd_way" "$rd_way" alone
+    done
+    samplers_stop
+    # the node's own figures of the round, then the node and its rows gone
+    node_down
+    mkdir -p "$CAPS/figures"
+    scp -q "$NODE_HOST:$STAGE/figures/r$rd-*.jsonl" "$CAPS/figures/" || echo "!! round $rd's figures did not copy"
+    on "$NODE_HOST" "rm -f $STAGE/figures/r$rd-*.jsonl; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
+}
+
+cmd_run() {
+    mkdir -p "$CAPS" "$OUT"
+    build_ok
+    # what was run, beside its captures
+    {
+        echo "commit $(git -C "$BUILD" rev-parse HEAD)"
+        sha256sum "$BIN/m24-node" "$BIN/m24-exit"
+        echo "node $NODE_HOST $NODE_ADDR:$PORT cores $CORES node_memory $NODE_MEMORY root $ROOT scans '${SCANS:-defaults}'"
+        echo "rows cell $CELL_ROWS tagged $TAGGED_ROWS depth $DEPTH windows $WARMUP/$BEFORE/$DURING/$AFTER settle $SETTLE"
+        echo "driver europa cpus $DRIVER_CPUS; sampler cpu $SAMPLER_CPU on $NODE_HOST"
+        on "$NODE_HOST" "uname -r; lscpu | grep 'Model name'"
+        uname -r; lscpu | grep 'Model name'
+    } > "$CAPS/run.txt"
+    trap 'samplers_stop; node_gone; restore' EXIT
+    trap 'exit 143' INT TERM
+    hold
+    node_stage
+    # a principal with `read` alone is refused a scan by name before any round
+    node_wipe
+    node_up refused
+    driver load --cell-rows 100 --tagged-rows 100 > /dev/null || die "the first load failed"
+    taskset -c "$DRIVER_CPUS" "$BIN/m24-exit" refused --addr "$NODE_ADDR:$PORT" --user reader \
+        --password-file "$LAB/run/reader.pw" > "$CAPS/refused.json" || die "a principal without scan was not refused"
+    cat "$CAPS/refused.json"
+    rn=$ROUND_FROM
+    while [ "$rn" -lt $((ROUND_FROM + ROUNDS)) ]; do
+        round "$rn"
+        rn=$((rn + 1))
+    done
+    echo "== $(date -u +%FT%TZ) every round done"
+}
+
+cmd_start() {
+    cmd_check
+    mkdir -p "$LAB/run"
+    cp "$0" "$LAB/run/m24-exit-lab.sh"
+    cp "$SAMPLER" "$LAB/run/m24-exit-sample.sh"
+    # refusing a manual stop or restart, as the stores legs' units do (Resolved #306)
+    sudo systemd-run --unit=m24-exit-lab --collect -p User="$(id -un)" -p Group="$(id -gn)" \
+        -p KillMode=mixed -p TimeoutStopSec=600 -p RefuseManualStop=yes -p LimitNOFILE=524288 \
+        -p WorkingDirectory="$REPO" --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
+        --setenv=LAB="$LAB" --setenv=OUT="$OUT" --setenv=BUILD="$BUILD" --setenv=ROUNDS="$ROUNDS" \
+        --setenv=ROUND_FROM="$ROUND_FROM" --setenv=QUICK="${QUICK:-}" --setenv=SCANS="$SCANS" \
+        --setenv=CELL_ROWS="$CELL_ROWS" --setenv=TAGGED_ROWS="$TAGGED_ROWS" --setenv=DEPTH="$DEPTH" \
+        --setenv=WARMUP="$WARMUP" --setenv=BEFORE="$BEFORE" --setenv=DURING="$DURING" --setenv=AFTER="$AFTER" \
+        --setenv=SETTLE="$SETTLE" --setenv=NODE_MEMORY="$NODE_MEMORY" --setenv=CORES="$CORES" \
+        --setenv=ROOT="$ROOT" --setenv=PORT="$PORT" --setenv=DRIVER_CPUS="$DRIVER_CPUS" --setenv=SAMPLER_CPU="$SAMPLER_CPU" \
+        sh -c "exec sh $LAB/run/m24-exit-lab.sh run >> $LAB/run/m24-exit.log 2>&1"
+    echo "started m24-exit-lab; tail -f $LAB/run/m24-exit.log"
+}
+
+cmd_stop() {
+    st_main=$(systemctl show m24-exit-lab -p MainPID --value)
+    [ -n "$st_main" ] && [ "$st_main" != 0 ] || die "m24-exit-lab is not running"
+    # the script, then the driver under it, so its trap puts the hosts back once the driver exits
+    kill -TERM "$st_main"
+    for st_child in $(pgrep -P "$st_main"); do
+        kill -INT "$st_child" 2>/dev/null
+    done
+    st_tries=0
+    while [ "$(systemctl show m24-exit-lab -p ActiveState --value)" != inactive ]; do
+        st_tries=$((st_tries + 1)); [ $st_tries -lt 120 ] || die "m24-exit-lab is still running"; sleep 5
+    done
+    tail -n 5 "$LAB/run/m24-exit.log"
+}
+
+cmd_status() {
+    systemctl show m24-exit-lab -p ActiveState --value
+    grep -E '^(==|!!) ' "$LAB/run/m24-exit.log" 2>/dev/null | tail -n 6
+}
+
+# the captures as they are, each arm's samples and figures cut to its own seconds by the report,
+# and the report itself, into the results
+cmd_fetch() {
+    mkdir -p "$OUT/captures"
+    cp "$CAPS"/r*-*.json "$CAPS/refused.json" "$CAPS/run.txt" "$OUT/captures/" || die "no captures under $CAPS"
+    python3 -I "$REPORT" "$CAPS" --slim "$OUT/arms.json" > "$OUT/report.md" || die "the report failed"
+    echo "fetched $(ls "$OUT/captures" | wc -l) files into $OUT; the report is $OUT/report.md"
+}
+
+case ${1:-} in
+    snapshot) cmd_snapshot ;;
+    build) cmd_build ;;
+    check) cmd_check ;;
+    run) cmd_run ;;
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    status) cmd_status ;;
+    fetch) cmd_fetch ;;
+    verify) cmd_verify ;;
+    *) die "snapshot, build, check, start, status, stop, fetch or verify" ;;
+esac

@@ -37,6 +37,16 @@ path = "src/bin/x16.rs"
 name = "x16-data"
 path = "src/bin/data.rs"
 
+# The node of M24's exit: the product's standalone node, writing its own figures each second
+[[bin]]
+name = "m24-node"
+path = "src/bin/m24_node.rs"
+
+# The driver of M24's exit: the reference cell and a client's scan on one client
+[[bin]]
+name = "m24-exit"
+path = "src/bin/m24_exit.rs"
+
 [features]
 # the node's loop profile, an attribution build for O140 (`shoal-core`'s `loop-profile`)
 loop-profile = ["shoal/loop-profile"]
@@ -59,6 +69,11 @@ serde_json = "1"
 csv = "1"
 clap = { version = "4.2", features = ["derive"] }
 color-eyre = "0.6.3"
+# M24's exit: the driver's runtime, its latency histograms, and the node's stop signals, each at
+# the version another crate here already asks for
+tokio = { workspace = true }
+hdrhistogram = "7.5"
+signal-hook = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

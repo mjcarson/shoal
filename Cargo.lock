@@ -5765,14 +5765,17 @@ dependencies = [
  "color-eyre",
  "csv",
  "deepsize2",
+ "hdrhistogram",
  "mimalloc",
  "rkyv 0.8.12",
  "serde",
  "serde_json",
  "shoal",
  "shoaladm",
+ "signal-hook 0.3.18",
  "tempfile",
  "tmdb-dataset",
+ "tokio",
 ]
 
 [[package]]
