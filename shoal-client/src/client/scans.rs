@@ -313,7 +313,7 @@ pub struct Scan<'a, S: QuerySupport, T> {
     per_shard: usize,
     /// How long it goes on asking with no page answered
     patience: Duration,
-    /// When a page was last answered
+    /// When a page last moved the scan on, or its caller last began to wait for one, if later
     progressed: Instant,
     /// What it has done
     stats: ScanStats,
@@ -785,6 +785,8 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     async fn take_page(&mut self) -> Option<Result<Vec<T>, Errors>> {
         // the page before this one was handed out whole
         self.count();
+        // whether this call has waited for a page yet
+        let mut waited = false;
         loop {
             // a page answered and read is handed out before another is waited for
             if let Some(page) = self.ready.pop_front() {
@@ -794,6 +796,12 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
                 return None;
             }
             self.launch();
+            // the scan's patience counts what it waits, from here, never what its caller took
+            // between pages: pages asked before a caller's pause are settled only now (Resolved #384)
+            if !waited {
+                self.progressed = Instant::now();
+                waited = true;
+            }
             // nothing in flight and nothing left to ask: every tablet is finished
             let Some(asked) = self.flight.next().await else {
                 self.done = true;

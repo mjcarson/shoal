@@ -1960,7 +1960,7 @@ mod tests {
                 principal: "reader".to_string(),
                 on: GrantOn::Table,
                 name: "Movie".to_string(),
-                privileges: Privileges::ALL,
+                privileges: Privileges::READ_WRITE,
             }
         );
         assert!(action.is_mutation());
@@ -1974,7 +1974,7 @@ mod tests {
                     principal: "reader".to_string(),
                     on: GrantOn::Table,
                     name: "Movie".to_string(),
-                    privileges: Privileges::ALL,
+                    privileges: Privileges::READ_WRITE,
                 },
                 Follow::None
             )

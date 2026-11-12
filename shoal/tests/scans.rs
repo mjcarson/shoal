@@ -406,6 +406,36 @@ async fn a_page_cut_off_mid_answer_is_asked_again_and_hands_out_nothing_twice() 
     Ok(())
 }
 
+/// A scan's patience counts the time it waits for a page, never the time its caller takes between
+/// pages: a caller that paused past the patience and then met a page cut off part way has it asked
+/// again, as a caller that never paused has
+/// ([Resolved #384](../../docs/src/appendix/resolved/scan-patience-counts-its-own-wait.md))
+#[tokio::test]
+async fn a_callers_pause_is_not_counted_against_a_scans_patience() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (_direct, pool, addr, rows) = start(&temp_dir, 300, 8_000).await?;
+    let meddler = Meddler::start(&addr, Meddle::Cut).await?;
+    let client = Shoal::<DriveDbClient>::new(&meddler.addr).await?;
+    // a scan patient for half a second, whose caller takes a second before its first page
+    let mut scan = client
+        .scan(FilmScan::new())
+        .patience(Duration::from_millis(500))
+        .start()
+        .await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // its first page is cut off part way, and asked again: the pause was the caller's
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert!(meddler.meddled(), "no data frame went through the forwarder");
+    assert!(scan.stats().asked_again >= 1, "the cut page was not asked again");
+    assert_eq!(ids_once(&got), rows.iter().map(|row| row.id).collect::<BTreeSet<u64>>());
+    drop(pool);
+    Ok(())
+}
+
 /// An answer that cannot be right ends its scan by name, having handed out none of its rows, and
 /// the scan's token resumes it
 #[tokio::test]

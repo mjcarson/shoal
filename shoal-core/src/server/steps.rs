@@ -77,6 +77,18 @@ impl Steps {
             glommio::yield_if_needed().await;
         }
     }
+
+    /// Offer the core up now if anything waits for it, whatever work was counted since the last
+    /// time: for work whose cost its bytes do not say, a row held to a filter of many values
+    /// ([Resolved #382](../../../docs/src/appendix/resolved/dropped-rows-stepped.md))
+    pub async fn offer(&mut self) {
+        // steps that never yield offer nothing
+        if !self.yields {
+            return;
+        }
+        // the check alone is a read of the executor's own state, and yields only when asked to
+        glommio::yield_if_needed().await;
+    }
 }
 
 #[cfg(test)]

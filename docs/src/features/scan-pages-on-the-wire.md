@@ -83,6 +83,12 @@ at their next step, its draws stop waiting for room, and its answer, if it had o
 The cancel is answered once, by one `Cancelled` under the page's id, whether or not the page had been
 answered. A connection that ends gives up every page it had in flight the same way.
 
+A page that makes no progress for a whole query deadline is given up by its own waiter and answered
+`Timeout` under its id. ~~It was answered nothing~~: the page's watch had one mark for a cancelled
+page and a given-up one, and a cancelled page's answer is dropped. The watch now says them apart
+(`PageWatch::unask` for a cancel and an ended connection), and only an unasked page is answered
+nothing ([Resolved #383](../appendix/resolved/stalled-page-answered.md)).
+
 ### What a node counts
 
 `NodeStats.scans.client` (`ScanPageFigures`) counts the pages a node's connections asked: those
@@ -156,7 +162,9 @@ table's missing grant would end the scans beside it.
   fingerprint.
 - **A page is answered once**: by its answer, by one error frame, or by its cancel's.
 - **Every root of a body holds the page's draw**, and nothing else gives it back.
-- **A page's watch is marked before its cancel is recorded, and when its connection ends.**
+- **A page's watch is marked before its cancel is recorded, and when its connection ends.** Only
+  those two `unask` it; a page its waiter gave up is abandoned and still answered
+  ([Resolved #383](../appendix/resolved/stalled-page-answered.md)).
 - **A page is forgotten by its coordinating shard exactly once**, when its task says it is done.
 - **No data frame of a scan's body is longer than `SCAN_DATA_FRAME_BYTES`.**
 - **Nothing is awaited on the loop for a page** but the sends of its refusals.
@@ -172,6 +180,7 @@ Zen1 host, and a scan's rate over the wire on the lab.
 
 | Test | Where | Breaks if |
 | --- | --- | --- |
+| `a_page_given_up_for_no_progress_is_answered_a_timeout` | `shoal`, `scan_frames.rs` | A page its waiter gave up is never answered, and its client waits out its own 45 seconds ([Resolved #383](../appendix/resolved/stalled-page-answered.md)) |
 | `a_scan_is_refused_without_the_capability` | `shoal`, `scan_frames.rs` | Scans are granted without streams or cancels, or a page is read on a connection not granted them |
 | `an_unfiltered_scan_in_partitions_hands_out_the_rows_a_scan_in_rows_does` | the same | Either body loses or repeats a row over the wire, or a data frame passes 256 KiB |
 | `partitions_are_refused_with_a_filter_a_projection_or_a_listing` | the same | A page the node will not serve is read, is refused under the wrong name, or costs its connection |

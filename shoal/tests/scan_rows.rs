@@ -447,6 +447,17 @@ async fn a_filter_that_keeps_nothing_still_moves_its_scan() -> Result<(), TestEr
     }
     let read: u64 = pages.iter().map(|page| page.rows_body.as_ref().unwrap().rows_read()).sum();
     assert_eq!(read, 1200, "a scan that kept nothing did not read every row");
+    // the rows it read and dropped were counted into its steps, so the page offered its core up
+    // as it read them: a filter that keeps nothing never holds its shard for a page's whole work
+    // ([Resolved #382](../../docs/src/appendix/resolved/dropped-rows-stepped.md))
+    for page in pages.iter().filter(|page| page.work > 0) {
+        let stepped = page.rows_body.as_ref().unwrap().stepped();
+        assert!(
+            stepped >= page.work / 2,
+            "a page that read {} bytes and kept none told its steps of {stepped}",
+            page.work
+        );
+    }
     pool.exit()?;
     drop(client);
     Ok(())

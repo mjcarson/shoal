@@ -1900,7 +1900,7 @@ mod tests {
         );
         assert_eq!(
             inventory.grants.on_table("loader", "Credit"),
-            Privileges::ALL
+            Privileges::READ_WRITE
         );
         // a principal holding a bucket's grant alone is read, and written back, beside the
         // tables' (F79)

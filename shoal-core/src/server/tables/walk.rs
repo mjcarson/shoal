@@ -127,6 +127,14 @@ impl Position {
     /// The bytes before a position's sort key: its version, its hint and its stamp
     const HEAD: usize = 16;
 
+    /// The bit of a hint that says its page was still looking for the position's place: the
+    /// records before the hint lie wholly at or before the position, and the one at it may too
+    /// ([Resolved #385](../../../../docs/src/appendix/resolved/position-search-bounded.md))
+    ///
+    /// A partition is a few hundred records at most, so no count of them reaches this bit, and a
+    /// build that does not know it reads the hint as one past every record, which it never trusts.
+    pub const SEARCHING: u32 = 1 << 31;
+
     /// The version of a position this build writes and reads
     const VERSION: u8 = 1;
 
@@ -2534,13 +2542,16 @@ impl PendingWalk {
             let records: Vec<ArchiveEntry> = chain.base_records().copied().collect();
             let stamp = chain_stamp(&chain);
             // the hint names a record of this archive, or of none
+            let hinted = resume.as_ref().map_or(0, |position| (position.hint & !Position::SEARCHING) as usize);
             let trusted = resume
                 .as_ref()
-                .is_some_and(|position| position.stamp == stamp && position.hint as usize <= records.len());
-            let mut at = match (&resume, trusted) {
-                (Some(position), true) => position.hint as usize,
-                _ => 0,
-            };
+                .is_some_and(|position| position.stamp == stamp && hinted <= records.len());
+            // a hint a page left while it still looked for the position is where to look on from,
+            // never the record after the position
+            let found = trusted && resume.as_ref().is_some_and(|position| position.hint & Position::SEARCHING == 0);
+            let mut at = if trusted { hinted } else { 0 };
+            // the bytes of the records passed over looking for the position
+            let mut passed_over = 0u64;
             let mut window: Vec<RecordBytes> = Vec::new();
             let (mut window_bytes, mut drew) = (0u64, 0u64);
             let mut straddles = false;
@@ -2588,7 +2599,7 @@ impl PendingWalk {
                     Err(error) => return Err(error),
                 };
                 // found from the sort key alone: a record wholly at or before the position is passed over
-                if !trusted && window.is_empty() {
+                if !found && window.is_empty() {
                     if let Some(after) = after {
                         match edge(key, &read, Some(after))?.past {
                             Past::None => {
@@ -2597,6 +2608,21 @@ impl PendingWalk {
                                 }
                                 steps.take(read.len()).await;
                                 at += 1;
+                                passed_over = passed_over.saturating_add(read.len() as u64);
+                                // the search is the page's work as any read is: once it has read
+                                // what the page has left, the page ends where the search got to,
+                                // and the next page looks on from there (Resolved #385)
+                                if passed_over >= left && at < records.len() {
+                                    page.passed = page.passed.saturating_add(passed_over);
+                                    // truncation cannot happen: a partition is at most a few hundred records
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    let searching = Position {
+                                        sort: after.clone(),
+                                        hint: at as u32 | Position::SEARCHING,
+                                        stamp,
+                                    };
+                                    return Ok(Split::Cut(None, Some(searching), passed_over));
+                                }
                                 continue;
                             }
                             Past::Some => straddles = true,

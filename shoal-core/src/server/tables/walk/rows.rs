@@ -13,8 +13,10 @@
 //! **A chunk is drawn from the scan budget before it is made**, by what its rows hold in the
 //! partitions they came from, and what it drew past what it came to is given back.
 //!
-//! **The page's steps are taken after every chunk**, so a page's rows never hold its shard's
-//! loop for more than a step's bytes of them.
+//! **The page's steps are taken for every row read, kept or not, and after every chunk**, so a
+//! page's rows never hold its shard's loop for more than a step's bytes of them, and a row held to
+//! a filter offers the core up after it, since a filter's cost is not in a row's bytes
+//! ([Resolved #382](../../../../../docs/src/appendix/resolved/dropped-rows-stepped.md)).
 //!
 //! **A row a filter drops is read and never handed out, and counted as read.** A partition whose
 //! every row was dropped is in no chunk.
@@ -66,6 +68,8 @@ pub struct RowsBody {
     last_read: Option<u64>,
     /// What its chunks drew from the scan budget, given back when it is dropped
     drawn: Vec<Permit>,
+    /// The bytes of work its page's steps were told of while it was made
+    stepped: u64,
 }
 
 impl RowsBody {
@@ -110,6 +114,13 @@ impl RowsBody {
     #[must_use]
     pub fn partitions_read(&self) -> u32 {
         self.partitions_read
+    }
+
+    /// The bytes of work its page's steps were told of while it was made: what its rows held where
+    /// they were read, kept or not, and what its chunks came to
+    #[must_use]
+    pub fn stepped(&self) -> u64 {
+        self.stepped
     }
 
     /// What the body's chunks drew from the scan budget
@@ -236,9 +247,21 @@ where
             let each = (piece.len() as u64 / live).max(1);
             for row in archived.live_values() {
                 body.rows_read += 1;
+                // every row read is a step's work, kept or not: a filter that keeps little never
+                // holds its shard for the rows it drops (Resolved #382)
+                body.stepped += each;
+                // truncation cannot happen: a row's share of its piece is no more than the piece
+                #[allow(clippy::cast_possible_truncation)]
+                steps.take(each as usize).await;
                 // a row the filter drops is read and never handed out
-                if filter.is_some_and(|filter| !R::is_filtered_archived(filter, row)) {
-                    continue;
+                if let Some(filter) = filter {
+                    let kept = R::is_filtered_archived(filter, row);
+                    // what holding a row to a filter cost is not in the row's bytes, so the core
+                    // is offered up after each
+                    steps.offer().await;
+                    if !kept {
+                        continue;
+                    }
                 }
                 // the whole row from where it lies, or its projection built from it
                 match P::ARCHIVED_IDENTITY {
@@ -360,6 +383,7 @@ where
     let made = root.len();
     body.roots.push(root);
     // the chunk's work counted into a step, which a scan's page yields at
+    body.stepped += made as u64;
     steps.take(made).await;
     Ok(Ok(()))
 }

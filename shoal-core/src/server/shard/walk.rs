@@ -982,7 +982,7 @@ impl Walks {
     pub(super) fn cancel_served(&mut self, client: Uuid, page: Uuid) -> bool {
         match self.served.get(&(client, page)) {
             Some(watch) => {
-                watch.abandon();
+                watch.unask();
                 self.client.cancelled += 1;
                 true
             }
@@ -998,7 +998,7 @@ impl Walks {
     pub(super) fn forget_served(&mut self, client: Uuid) {
         self.served.retain(|(owner, _), watch| {
             if *owner == client {
-                watch.abandon();
+                watch.unask();
             }
             *owner != client
         });

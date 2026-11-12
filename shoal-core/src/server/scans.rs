@@ -100,6 +100,9 @@ pub struct PageWatch {
     progress: AtomicU64,
     /// Whether the page's waiter gave it up
     abandoned: AtomicBool,
+    /// Whether whoever asked the page no longer waits for any answer to it: its client cancelled
+    /// it, or its connection ended
+    unasked: AtomicBool,
 }
 
 impl PageWatch {
@@ -123,6 +126,24 @@ impl PageWatch {
     #[must_use]
     pub fn is_abandoned(&self) -> bool {
         self.abandoned.load(Ordering::Acquire)
+    }
+
+    /// Say whoever asked the page waits for no answer to it any more, so it takes nothing more and
+    /// is answered nothing: a cancel answers a cancelled page, and nobody hears a connection that
+    /// ended ([Resolved #383](../../../docs/src/appendix/resolved/stalled-page-answered.md))
+    ///
+    /// A page its own waiter gave up for making no progress is abandoned and not this: its client
+    /// still waits, and is told.
+    pub fn unask(&self) {
+        // nobody is to be answered, and the page stops where it waits
+        self.unasked.store(true, Ordering::Release);
+        self.abandon();
+    }
+
+    /// Whether whoever asked the page waits for no answer to it any more
+    #[must_use]
+    pub fn is_unasked(&self) -> bool {
+        self.unasked.load(Ordering::Acquire)
     }
 }
 

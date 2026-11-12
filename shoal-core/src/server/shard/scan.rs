@@ -1215,9 +1215,10 @@ where
                 }
                 None => None,
             };
-            // a page its client cancelled is answered by the cancel alone; its answer, and the
-            // draw it holds, are dropped here
-            if let Some(reply) = reply.filter(|_| !watch.is_abandoned()) {
+            // a page its client cancelled is answered by the cancel alone, and one whose connection
+            // ended by nobody; its answer, and the draw it holds, are dropped here. A page its own
+            // waiter gave up is told so: its client still waits (Resolved #383)
+            if let Some(reply) = reply.filter(|_| !watch.is_unasked()) {
                 let _ = reply_tx.send(reply).await;
             }
             let _ = loop_tx.send(ServerMsg::ScanServed(Box::new(served))).await;

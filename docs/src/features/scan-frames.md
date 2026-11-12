@@ -162,7 +162,9 @@ written around it.
   name.** Keep the two apart: `decode` for the first, `refusal` and the server for the second.
 - **Every count has a cap judged before anything is sized by it, and sections fill their frame
   exactly.**
-- **A client checks an answer against its page before it allocates for its body.**
+- **A client checks an answer against its page before it allocates for its body.** As built the
+  reader holds a body to the most any page's may be, `SCAN_BODY_BOUND`, before it allocates, and to
+  its own page only once the scan settles it ([item 388](../appendix/known-issues.md)).
 - **`read` never implies `scan`.**
 - **A set that holds every privilege is written `all`, never as its names**, until every build in
   service reads `scan`.

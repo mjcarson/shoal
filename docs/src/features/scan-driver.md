@@ -92,7 +92,9 @@ A page that was shed, timed out, or whose connection ended is asked again from w
 a fresh page id, after a wait that doubles from 2 ms to 250 ms. None of its rows were handed on, so
 nothing is handed out twice. A page not answered within 45 seconds is given up and cancelled on the
 connection that owes it. A scan with no page moving it on for its patience ends by the refusal it
-last met.
+last met. Its patience counts what the scan waits, from when a page last moved it on or its caller
+last began to wait for one: ~~the time a caller took between pages counted too~~ a caller's own pause
+between pages is never counted ([Resolved #384](../appendix/resolved/scan-patience-counts-its-own-wait.md)).
 
 A page that hands out no row, or covers nothing because its budget or deadline was met first, never
 ends a scan. A scan ends when every tablet it reads is finished.
@@ -171,7 +173,10 @@ executor finishes every tablet its counters call empty.
   row, a megabyte or so by default, a stream.
 - **The reader bounds a body by `SCAN_BODY_BOUND`**, 72 MiB, before the scan can hold it to its page.
   A node that lied about a body's length could make a client allocate that much a page before the
-  scan refused it.
+  scan refused it ([item 388](../appendix/known-issues.md)).
+- **A scan asks two pages an executor, and a node serves eight a connection**: on a node of more
+  than a few executors the pages past eight are shed and asked again
+  ([item 386](../appendix/known-issues.md)).
 - **A scan ended by its limit has a token that covers its whole last page**, the rows past the limit
   with it. A limit ends a scan; it is not a place to resume from.
 - **`rows` is a soft bound**, as the node's is: a page may pass it by a partition.
@@ -208,6 +213,7 @@ no figure is claimed here.
 | Test | What breaks if the feature is reverted |
 | --- | --- |
 | `a_short_or_empty_page_never_ends_a_scan` | A filtered scan in small pages stops at its first empty page |
+| `a_callers_pause_is_not_counted_against_a_scans_patience` | A scan whose caller paused past its patience ends at the next page cut off or shed ([Resolved #384](../appendix/resolved/scan-patience-counts-its-own-wait.md)) |
 | `a_resume_token_resumes_and_is_refused_for_another_table` | A token resumes nothing, hands out a page twice, or resumes another table's scan |
 | `a_page_cut_off_mid_answer_is_asked_again_and_hands_out_nothing_twice` | A page whose connection ended half way through its body ends the scan or repeats rows |
 | `an_answer_that_cannot_be_right_ends_its_scan_by_name` | A chunk whose head lies hands rows out, or the scan cannot be resumed |

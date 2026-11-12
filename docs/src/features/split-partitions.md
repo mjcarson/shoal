@@ -82,6 +82,12 @@ Then it starts at the record the hint names and reads nothing before it. Otherwi
 found from its sort key alone: the records are passed over from the first, each wholly at or before
 it let go, and the rows before it folded out of the record it lies in. That happens once after a
 merge rewrites the partition, and the page it ends with carries a hint for the new archive.
+~~The search was counted nowhere, so one page could read a partition of any size to find its place~~
+Since [Resolved #385](../appendix/resolved/position-search-bounded.md) the search is the page's work:
+once the records passed over hold what the page has left to read, the page ends, hands out nothing,
+and answers with the same sort key and a hint of where the search got to, marked as a search
+(`Position::SEARCHING`, the hint's top bit), under the archive's stamp. The next page looks on from
+that record, each still held to the sort key.
 
 ### What a page answers
 
@@ -155,6 +161,9 @@ It costs a copy of every record cut, and a page's rows are met, not cut to, for 
   it.** Every path takes its rows by that bound, whatever the hint says.
 - **A hint is trusted only when it is shown to hold**: an archive's by its stamp, memory's by the
   record before it ending at the position. Never otherwise.
+- **A hint marked as a search is where to look on from, never the record after the position**, and
+  a page reads no more than its work and a record past it looking
+  ([Resolved #385](../appendix/resolved/position-search-bounded.md)).
 - **A page cut inside a partition ends there**: `next` is the partition's key and `position` is set,
   and nothing after that partition is on the page.
 - **A window's fold never passes the window's last record's last key** unless the window reaches the
@@ -180,6 +189,7 @@ times. Nothing was timed here; the gate's lab exit measures a scan's rate.
 | --- | --- | --- |
 | `a_resident_partition_past_a_page_is_split_across_pages` | `shoal`, `scan_pages.rs` | A resident partition past a page comes whole, or a row of it twice, out of order or not at all, or a page passes its bytes by more than a piece |
 | `an_archived_partition_past_a_page_is_read_a_record_at_a_time` | the same | A page going on inside a partition reads a record before where the last stopped, or a record is read twice, or copied where it could be handed out as it lies |
+| `a_search_for_a_position_is_held_to_its_pages_work` | the same | A page whose position's hint is another archive's passes over every record before it in one page, outside its work ([Resolved #385](../appendix/resolved/position-search-bounded.md)) |
 | `a_split_partition_holds_through_writes_and_a_restart` | the same | Rows written or deleted between pages, or a merge that rewrites the archive, make a scan hand a row out twice, miss one, or hand out one deleted ahead of it |
 | `a_partition_deleted_under_its_scan_hands_out_nothing_more` | the same | A page going on inside a partition that is gone fails, loops or hands out a deleted row |
 | `a_cut_partitions_body_says_more_of_it_is_to_come` | the same | A cut partition is written as whole, or a client reads a body that ends inside a partition its answer did not say was cut |

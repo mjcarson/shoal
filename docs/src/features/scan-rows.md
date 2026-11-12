@@ -63,7 +63,10 @@ Once the rows gathered hold about a step's bytes, 64 KiB, they are written as on
 `GetRows<P>`, the rows and the partitions each run of them came from, behind a chunk head of kind
 `Rows`. Each chunk is drawn from the scan budget before it is made and its draw shrunk to what it came
 to; the page's steps are taken after each, so no more than a step's bytes of rows are written without
-yielding. The partitions the rows came from, and what they drew, are let go as their tablet is done.
+yielding. ~~That was the only place they were taken, so a filter that kept little read a whole tablet
+page of rows without yielding~~ Since [Resolved #382](../appendix/resolved/dropped-rows-stepped.md)
+every row read is counted into the page's steps too, kept or not, and a row held to a filter offers
+the core up after it. The partitions the rows came from, and what they drew, are let go as their tablet is done.
 
 `RowsBody` is the page's answer: its chunks, the rows and partitions handed out, and the rows and
 partitions read before the filter, which the answer's head carries.
@@ -153,6 +156,8 @@ in partitions, and then answered a fraction of them.
 - **Only a plain spec is answered in partitions.**
 - **A row the filter drops is never in a chunk, and is counted as read.**
 - **A chunk is drawn before it is made, and the page's steps are taken after it.**
+- **Every row read is a step's work, kept or not**, and a row held to a filter offers the core up
+  after it ([Resolved #382](../appendix/resolved/dropped-rows-stepped.md)).
 - **A chunk's groups cover exactly its rows, in key order**, a partition that goes on from the chunk
   before first.
 - **A chunk ends a key (`THROUGH`) only when that partition's last row is in it**: never the partition

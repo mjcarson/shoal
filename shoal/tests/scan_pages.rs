@@ -888,6 +888,63 @@ async fn an_archived_partition_past_a_page_is_read_a_record_at_a_time() -> Resul
     Ok(())
 }
 
+/// A page that goes on inside a partition from a position whose hint cannot be trusted, another
+/// archive's as after a merge, looks for its place within its work: it passes over no more records
+/// than the page may read, answers with where its search got to, and the pages after go on from
+/// there, each row still handed out once
+/// ([Resolved #385](../../docs/src/appendix/resolved/position-search-bounded.md))
+#[tokio::test]
+async fn a_search_for_a_position_is_held_to_its_pages_work() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = split_conf(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    write_groups(&client).await?;
+    // a start compacts every log, and the loop evicts what it archived
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    until_archived(&pool, "Entry");
+    // pages of 128 KiB until the scan stands deep inside the big group: some six records in
+    let mut rows = BTreeMap::new();
+    let mut scan = Scan::of("Entry");
+    scan.answer_bytes = 128 << 10;
+    let mut inside = 0;
+    while inside < 3 {
+        let paged = scan.page(&pool);
+        held(&paged);
+        inside += usize::from(take_rows(&paged, &mut rows));
+        assert!(!scan.done(), "the scan ended before it stood inside the big group");
+    }
+    // its position's stamp is no archive's any more, as it is once a merge rewrote the partition
+    let cursor = scan.cursors.values_mut().find(|cursor| !cursor.position.is_empty()).expect("a cursor inside");
+    for byte in &mut cursor.position[8..16] {
+        *byte ^= 0x5a;
+    }
+    // pages of 64 KiB from there: a record each, so the search takes several pages
+    scan.answer_bytes = 64 << 10;
+    let pages = scan_some(&pool, &mut scan, &mut rows, usize::MAX);
+    check_groups(&rows, &(0..BIG_ROWS).collect::<Vec<u64>>());
+    // the search handed out nothing while it looked, moved its position each page, and no page
+    // read more than its work and a record past it
+    let searching = pages.iter().take_while(|paged| paged.read.rows == 0).count();
+    assert!(searching >= 3, "a search past some six records in pages of one took {searching} pages");
+    for paged in &pages[..searching] {
+        assert!(!paged.read.position.is_empty(), "a page that searched says where it got to");
+        assert!(paged.read.work > 0, "a page that searched counted no work");
+    }
+    for paged in &pages {
+        assert!(
+            paged.read.from_archives <= (64 << 10) + (2 * 66 << 10),
+            "a page of 64 KiB read {} bytes of its archive",
+            paged.read.from_archives
+        );
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// A scan inside a partition holds through what is written to it between its pages, and through
 /// a restart that rewrites its archive: every row live when the scan began and still live when
 /// the scan reaches it is handed out once, a row deleted ahead of the scan is not, and a row

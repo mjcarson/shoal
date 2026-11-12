@@ -769,3 +769,47 @@ async fn a_node_counts_its_scans() -> Result<(), TestError> {
     drop(client);
     Ok(())
 }
+
+/// A page that makes no progress for a whole query deadline is answered once, by a `Timeout` under
+/// its id, where it was given up and its client heard nothing
+/// ([Resolved #383](../../docs/src/appendix/resolved/stalled-page-answered.md))
+#[tokio::test]
+async fn a_page_given_up_for_no_progress_is_answered_a_timeout() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // a node whose pages are given up after a second without progress
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.networking = conf.networking.query_deadline(Duration::from_secs(1));
+    let (client, pool) = utils::start_with_conf::<WireDb>(conf).await?;
+    let mut bundle = client.query();
+    for id in 0..60 {
+        bundle = bundle.add(film(id, 500));
+    }
+    let mut answers = client.send(bundle).await?;
+    while let Some(answer) = answers.next().await? {
+        assert!(answer.error().is_none(), "a write failed");
+    }
+    let addr = pool.bound_addr().to_string();
+    let (mut sock, _) = raw(&addr, SCAN_CAPS, None).await?;
+    // a page whose first tablet's reads are held, so it moves nowhere
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, true);
+    let page = page_of(ScanBody::Rows, plain());
+    sock.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+    // its waiter gives it up at the deadline, and says so to the client that asked it
+    let answered = tokio::time::timeout(Duration::from_secs(8), read_answer(&mut sock)).await;
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, false);
+    let answered = answered.expect("a page given up for no progress was never answered")?;
+    assert_eq!(answered.id, page.page);
+    assert_eq!(answered.refused.map(|(code, _)| code), Some(ErrorCode::Timeout));
+    // it gives back what it drew, and the connection serves its next page
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while figures(&pool).budget_used != 0 {
+        assert!(Instant::now() < deadline, "a page given up kept its draw");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let answered = ask(&mut sock, &page_of(ScanBody::Rows, plain())).await?;
+    assert_eq!(answered.answer.map(|answer| answer.rows_out), Some(60));
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
