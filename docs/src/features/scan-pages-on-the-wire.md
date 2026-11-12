@@ -173,8 +173,63 @@ table's missing grant would end the scans beside it.
 
 A query's path gained one comparison of a frame's type in the read relay and one arm in the loop's
 dispatch. A scan's answer is written from the buffers its page was read into, as an object read's is.
-Nothing was timed here: M24's exit measures the reference cell before and after these changes on a
-Zen1 host, and a scan's rate over the wire on the lab.
+~~Nothing was timed here: M24's exit measures the reference cell before and after these changes on a
+Zen1 host, and a scan's rate over the wire on the lab.~~ The reference cell is measured since
+2026-11-12, below; a scan's rate over the wire is the lab exit's.
+
+### The reference cell before and after M24
+
+The grid's reference cell (`macro/grid/unsorted/r50/1024`) on titan (Zen1, a Ryzen Embedded V1756B,
+four cores) under `performance`, by
+[the lab's procedure](../performance/benchmarking.md#before-and-after-on-the-lab), on 2026-11-12
+(`shoal-spike-scan/results/m24-ab/`, its predictions written first):
+
+- **Two builds of `shoal-workload`**, each for znver1 in a worktree of its own, against the same forks:
+  - before, `5a1c162f`, the last commit before M24's first;
+  - after, `01950968`, every step of M24 (F140 to F146) and its exit review's four fixes.
+- **O156's scratch configuration**: two shards on cpus 2 and 4, the client on 6 and 7, read from a
+  run's threads in the first round.
+- **The host held still**: titan's tmdb node stopped, locked memory unlimited (no run's log warns of
+  unregistered buffers), and the storage wiped before every run. Both were put back after.
+- **Every run short**: 20,000 operations, two or three seconds, well inside the 970 EVO's rested
+  flush ([Resolved #351](../appendix/resolved/the-cells-fall-is-the-drives.md)).
+- **Eight rounds**, the first side alternating.
+
+Two arms were run beside the cell, since half the cell's operations are writes that wait about 7 ms
+on a sync and would hide a small cost a query: the same cell reading alone
+(`macro/grid/unsorted/r100/1024`), and the storage-free control (`macro/get_ephemeral`). Neither is
+the cell, and neither is judged as it.
+
+Each side's median with its lowest and highest:
+
+| Arm | Figure | Before | After | After ÷ before |
+| --- | --- | --- | --- | --- |
+| The cell | Operations a second | 8,087 [7,975–8,233] | 8,064 [7,888–8,209] | 1.00, within |
+| | Read p50 µs | 171 [165–179] | 170 [164–178] | 0.99, within |
+| | Read p99 µs | 393 [357–425] | 383 [355–408] | 0.97, within |
+| | Read mean µs | 180 [174–192] | 181 [174–188] | 1.01, within |
+| | Write p50 µs | 6,948 [6,776–7,023] | 6,962 [6,802–7,092] | 1.00, within |
+| | Write p99 µs | 14,782 [14,098–16,109] | 14,896 [14,232–15,233] | 1.01, within |
+| | Write mean µs | 7,307 [7,176–7,401] | 7,305 [7,189–7,513] | 1.00, within |
+| Reads alone, 24 rounds | Operations a second | 71,414 [61,648–73,969] | 71,925 [63,220–74,244] | 1.01, within |
+| | Read p50 µs | 389 [368–493] | 388 [370–468] | 1.00, within |
+| | Read p99 µs | 825 [794–988] | 844 [791–1,003] | 1.02, within |
+| | Read mean µs | 408 [392–480] | 402 [392–460] | 0.98, within |
+| The control | Operations a second | 67,161 [59,732–69,676] | 66,494 [62,956–68,914] | 0.99, within |
+| | Get p50 µs | 227 [214–265] | 229 [217–247] | 1.01, within |
+| | Get p99 µs | 401 [364–443] | 402 [370–431] | 1.00, within |
+| | Get mean µs | 227 [219–256] | 230 [221–242] | 1.01, within |
+
+What this says:
+
+- **M24 costs the cell nothing that this can see.** Every figure of the cell is within, its rate and
+  its writes' mean the same to three figures.
+- **Nor a read by itself.** After eight rounds the reads-only arm's mean stood 2.8% higher, its ranges
+  overlapping, so it was run sixteen rounds more before anything was said of it: over the
+  twenty-four its mean is 0.98, the after side the slower in eight of them. That was the rounds'
+  noise: this arm's rounds range over a sixth of its rate.
+- **What it cannot say**: a cost under about 2% of a read. The arms' ranges are that wide on a host
+  whose runs are two seconds long, and a cost that small would need the criterion layer, not this.
 
 ## Tests
 

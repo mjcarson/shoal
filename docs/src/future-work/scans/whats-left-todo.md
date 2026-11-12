@@ -402,6 +402,16 @@ to the page that asked it; and item 389, a page in rows shed at a chunk refused 
 optimizations, [O173](../../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)
 to O177, are optional and before no gate. The three tests the fixes added take the count to 3,203.
 
+**The reference cell before and after is done** since 2026-11-12, its box green
+([F144's page](../../features/scan-pages-on-the-wire.md#the-reference-cell-before-and-after-m24) has
+its table). The grid's reference cell on titan, the commit before M24's first against M24 as built,
+eight rounds with the first side alternating: every figure within, the cell's rate 8,087 operations a
+second before and 8,064 after. The same cell reading alone and the storage-free control were run
+beside it, since the cell's writes wait on a sync that would hide a small cost a query; both within,
+the reads-only arm over twenty-four rounds once its first eight left its mean 2.8% apart inside
+overlapping ranges. M24's comparison in the read relay and its arm in the loop's dispatch cost a query
+nothing these arms can see, and nothing was filed. What is left of the gate is the lab exit.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -413,7 +423,7 @@ flowchart LR
     S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
     S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
     Run24["✅ The workspace run, the counts,<br>a security review"]:::done
-    AB24["The reference cell before<br>and after, on a Zen1 host"]
+    AB24["✅ The reference cell before<br>and after, on a Zen1 host"]:::done
     Exit24["The exit's rounds<br>on the lab"]
     M24["M24 Scans on<br>one node"]
     S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
@@ -948,7 +958,7 @@ flowchart TB
         S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
         S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
         Run24["✅ The workspace run, the counts,<br>a security review"]:::done
-        AB24["The reference cell before<br>and after, on a Zen1 host"]
+        AB24["✅ The reference cell before<br>and after, on a Zen1 host"]:::done
         Exit24["The exit's rounds<br>on the lab"]
     end
     M24["M24 Scans on<br>one node"]

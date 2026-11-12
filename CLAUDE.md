@@ -1524,6 +1524,12 @@ cargo test -p shoal --test scan_rows a_filter_that_keeps_nothing_still_moves_its
 cargo test -p shoal --test scan_frames a_page_given_up_for_no_progress_is_answered_a_timeout
 cargo test -p shoal --test scans a_callers_pause_is_not_counted_against_a_scans_patience
 cargo test -p shoal --test scan_pages a_search_for_a_position_is_held_to_its_pages_work
+# M24's query path before and after on a Zen1 host (2026-11-12): the reference cell, the same cell reading alone and the
+# storage-free control, each side a znver1 `shoal-workload` in a worktree of its own built one after the other, copied
+# to the host as `before` and `after` beside m24-ab-host.sh as host.sh and o156-conf.yml as conf.yml, and run in a user
+# unit there; ROUNDS, FROM and ARMS run some arms again under later round numbers. The table is on F144's page
+ssh titan 'systemd-run --user --unit m24-ab -p LimitNOFILE=524288 --collect sh -c "sh /var/tmp/m24-ab/host.sh > /var/tmp/m24-ab/host.log 2>&1"'
+python3 -I shoal-spike-scan/results/m24-ab-report.py shoal-spike-scan/results/m24-ab/runs
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
