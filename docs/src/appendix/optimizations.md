@@ -6155,3 +6155,63 @@ of four with its range:
 | **Blocks** | Nothing |
 | **Tradeoff** | A fragment's bounds are sixteen bytes or more a fragment in an index slot that has none to spare, or a read of each fragment's head |
 | **Benchmark** | X19's huge partition leg (`x19-lab.sh`, `LEGS=huge`) with a paced stream of inserts into the partition while it is scanned, reading each page's archive bytes against the page's own |
+
+### O173. A record is validated up to three times on a page that cuts it
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, any time. Found by M24's exit review (2026-11-12), by reading; nothing is built or measured for it |
+| **Impact** | A page that hands a sorted partition out part way asks its table where each record ends (`walk_edge`, `shoal-core/src/server/tables/persistent/sorted.rs`), which validates the whole record and walks its rows to the last. It is asked once to see whether a record lies before the position, again for the last record taken when the page is cut, and the fold or the hand-out validates the record once more; a page answered in rows validates every piece again as it reads its rows (`tables/walk/rows.rs`). Each is one run on the shard of up to a record, a mebibyte at the default, and none yields inside it |
+| **Difficulty** | Low to moderate. Keep a record's validated view, or its first and last sort keys, with its bytes from the first look (`RecordBytes`), and have the rows encoder take a piece the walk already validated as validated |
+| **Depends on** | F142, F143 |
+| **Blocks** | Nothing |
+| **Tradeoff** | A validated view borrows its bytes, so what is kept is a flag and two keys, and a flag that says "validated" is one more thing every path that makes a `RecordBytes` must get right |
+| **Benchmark** | X19's huge partition leg (`x19-lab.sh`, `LEGS=huge`), a scan's long steps and its cpu a row before and after; `scan_encodes.rs`'s step figures for a page in rows |
+
+### O174. A page takes one round trip of its shard's loop for every tablet that holds anything
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, any time. Found by M24's exit review (2026-11-12), by reading; nothing is built or measured for it |
+| **Impact** | A scan's page reads its tablets one at a time, each a walk page of its own: a message to the loop, a capture from the second inbox, a message back and a channel made for it (`shoal-core/src/server/shard/scan.rs`, `read_tablet`). The second inbox's steps run only while no message waits, or one every 10 ms ([F117](../features/scan-class.md)), so beside a busy foreground a page gets through about a hundred tablets a second whatever they hold, and a small table spread thin over a shard's tablets takes pages of a few rows each. Tablets that hold nothing are already skipped on the loop from counts ([F141](../features/scan-pages-over-tablets.md)) |
+| **Difficulty** | Moderate. Plan several small tablets in one capture, as [F137](../features/encode-steps-together.md) takes several small partitions in one encode step; the page's bounds and its `reached` are already a tablet's sum |
+| **Depends on** | F141 |
+| **Blocks** | Nothing |
+| **Tradeoff** | A capture of several tablets holds the loop longer, so it needs the bound an encode step has |
+| **Benchmark** | X19's empty and sparse tablet legs (`x19-lab.sh`, E1) with a few rows a tablet, a scan's rate beside the cell |
+
+### O175. A body in partitions allocates twice a partition, and its frames are cut by a search from its first part
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, any time. Found by M24's exit review (2026-11-12), by reading; nothing is built or measured for it |
+| **Impact** | A page's body is handed to its connection's writer as a range of parts (`range_of`, `shoal-core/src/server/tables/walk/body.rs`): each chunk's head copied into a vector of its own and its root wrapped in a `Bytes` with an owner, so a page of ten thousand one-row partitions makes some twenty thousand small allocations and thirty thousand parts. The writer then cuts the range into data frames with `RangeParts::window` (`server/objects/range.rs`), which looks for each frame's first part from the range's first, so the cut is quadratic in the parts |
+| **Difficulty** | Low. The heads in one buffer shared by every part, and a cursor kept across a range's windows |
+| **Depends on** | F144 |
+| **Blocks** | Nothing |
+| **Tradeoff** | None known; a cursor in `RangeParts` is the object store's reads' too, which take few parts and gain nothing |
+| **Benchmark** | M24's lab exit, a scan in partitions of the cell's small rows: the node's cpu a row against a scan in rows |
+
+### O176. A scan's spec is copied for every page and read again for every tablet
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, any time. Found by M24's exit review (2026-11-12), by reading; nothing is built or measured for it |
+| **Impact** | A spec may be 64 KiB. The client's driver copies it out of its `Arc` into every page's frame (`shoal-client/src/client/scans.rs`, `page_of`); the node copies it again into the page's ask (`ScanAsk::of_page`), validates and deserializes it on the loop at admission to see whether it is plain (`scan_plain`), and validates and deserializes it once more for every tablet whose rows it writes (the generated `scan_rows`). Each is bounded and each tablet's yields between; a page over many small tablets with a large filter pays for its spec many times |
+| **Difficulty** | Low to moderate. The client writes the spec as a part of a vectored frame; the node reads it once into the page's task and hands the encoder the typed spec |
+| **Depends on** | F143, F144 |
+| **Blocks** | Nothing |
+| **Tradeoff** | The typed spec is the schema's, so the task that carries it is generic over the database where today it carries bytes |
+| **Benchmark** | M24's lab exit's filtered arm with a filter of some thousands of values, the node's cpu a page |
+
+### O177. Small copies a chunk and a row in a scan's answer, and shoalctl formats every row again at each page
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, any time. Found by M24's exit review (2026-11-12), by reading; nothing is built or measured for it |
+| **Impact** | The rows encoder clones a chunk's groups and builds a second vector of its rows to serialize them, and makes three vectors afresh for every chunk (`tables/walk/rows.rs`, `flush`, `Gathering::new`). A client reading a body in partitions deserializes each row and then builds the row it hands out from that (`shoal-client/src/client/scans.rs`, `read_body`), two copies where a whole row needs one. `shoalctl`'s scan view formats every row it has kept each time a page arrives, which is quadratic over a long scroll, and keeps its rows without bound |
+| **Difficulty** | Low, each on its own |
+| **Depends on** | F143, F145, F146 |
+| **Blocks** | Nothing |
+| **Tradeoff** | None known for the first two; shoalctl's view needs a cap on the rows it keeps, which is a choice of what a reader may scroll back to |
+| **Benchmark** | M24's lab exit: the client's cpu a row, in rows and in partitions |

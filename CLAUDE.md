@@ -1506,6 +1506,24 @@ cargo test -p shoal --test scan_edges -- --test-threads 1
 # small frame too, so the floor stays under it
 cargo test -p shoal-core --lib -- budget:: turns:: a_scan_budget_is_at_least_the_largest_row a_scan_floor_past_node_memory
 cargo test -p shoal --test scan_admission a_scans_buffers_are_drawn_from_its_budget
+# scans on one node (M24, F140-F146): the frames, the resume token and the `scan` privilege in shoal-proto; a page over
+# one executor's tablets, its bounds and a sorted partition split across pages, in process; the answer in rows; the page
+# on the wire against raw sockets; the client's driver; SHQL's `SCAN`; and the client half with no engine. scan_pages,
+# scan_frames and scans hold process-wide faults behind a lock of their own. A standalone node alone grants
+# `CLIENT_CAP_SCANS`; a cluster node grants none before M25, and `shoaladm bench` on a cluster stays on the admin walk
+cargo test -p shoal-proto --lib -- protocol::scan grants queries::scan
+cargo test -p shoal --test scan_pages --test scan_rows --test scan_frames --test scans
+cargo test -p shoal --test shql scan
+cargo test -p shoal-client-check --test client_half scan
+cargo test -p bench-dataset --test scans
+cargo run --example tmdb          # scans its rows back since F146
+# M24's exit review (2026-11-12): a row held to a filter is a step's work kept or not (Resolved #382), a page given up
+# for no progress is answered `Timeout` (#383), a scan's patience counts its own wait (#384), and a page looking for its
+# position ends at its work with where it got to (#385)
+cargo test -p shoal --test scan_rows a_filter_that_keeps_nothing_still_moves_its_scan
+cargo test -p shoal --test scan_frames a_page_given_up_for_no_progress_is_answered_a_timeout
+cargo test -p shoal --test scans a_callers_pause_is_not_counted_against_a_scans_patience
+cargo test -p shoal --test scan_pages a_search_for_a_position_is_held_to_its_pages_work
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -1984,7 +2002,11 @@ go through `shoal`.**
   engine's partitions an `archived =`, `derive(..)` or `bytecheck(..)`, keep the layouts' fields theirs in their order,
   and move `PARTITION_LAYOUT_VERSION` with any change to those bytes**, which is an archive format change too; and
   `shared/protocol/scan.rs` is a scan answer's chunk head and the client's reader of a body in partitions, which hands
-  out no row until every chunk of its page validated. **Links no async runtime.** Do not add tokio,
+  out no row until every chunk of its page validated. Since [F140](docs/src/features/scan-frames.md)
+  `shared/protocol/scan/frames.rs` is `ScanPage` (type 32) and `ScanAnswer` (33), fixed little-endian heads and never
+  archives, and `token.rs` the resume token (`SHSC`, a CRC, unsigned: every page is authorized on its own): **every
+  count is capped before anything is sized by it, sections fill their frame exactly, a new field takes reserved bytes**,
+  and `shared/grants.rs` has `scan` as a privilege **`read` never implies**, `all` holding it. **Links no async runtime.** Do not add tokio,
   glommio or kanal here
 - **shoal-channel** - `KeptReceiver`, a kanal receiver whose receive in progress survives the
   future that waited on it ([Resolved #152](docs/src/appendix/resolved/kanal-receive-races.md)).
@@ -2103,6 +2125,20 @@ go through `shoal`.**
     since a page's answer crosses threads and `ServerMsg`'s `unsafe impl Send` checks none of it, **a walked
     partition's bytes are held no longer than its page's draw**, and a wave draws its reads in whole blocks at
     its map's read alignment and copy room only where a fold will make bytes
+  - `server/shard/scan.rs`, `server/tables/walk/rows.rs` - A client's scan page (M24): a task over the walk of one
+    tablet, admitted once ([F141](docs/src/features/scan-pages-over-tablets.md)), its tablets read in ascending order
+    until its rows, its answer bytes, its work or its deadline, **no executor reading a tablet it does not host**
+    (`HostedElsewhere`), and **a page that covered a key answering with it**. A sorted partition that fits no page is
+    handed out part way ([F142](docs/src/features/split-partitions.md)): **a position's sort key is the last row
+    handed out, a hint is trusted only by its archive's stamp, and a hint marked `Position::SEARCHING` is where to
+    look on from, never the record after the position**, a page reading no more than its work looking (Resolved
+    #385). In rows ([F143](docs/src/features/scan-rows.md)) **every row read is a step's work, kept or not, and a row
+    held to a filter offers the core up after it** (`Steps::offer`, Resolved #382), a chunk drawn before it is made.
+    On the wire ([F144](docs/src/features/scan-pages-on-the-wire.md)) the refusals keep their order (a generated
+    table, an uncommitted one, the `scan` grant, the fingerprint, the layout, the bounds), **a page is answered once**
+    (its answer, one error frame, or its cancel's), every root of its body holds its draw, and at most
+    `SCAN_PAGES_A_CONNECTION` (8) are in flight a connection. **Only a cancel and an ended connection
+    `PageWatch::unask` a page**: one its waiter gave up is abandoned and still answered `Timeout` (Resolved #383)
   - `pub use shoal_proto::shared` - so the whole of `server/` names the protocol unchanged.
     Depends on `shoal-proto`, and **never** on `shoal-client`
 - **shoal-derive** - Procedural macros. Emits `::shoal::` paths only and depends on no shoal crate
@@ -2605,6 +2641,13 @@ go through `shoal`.**
   [F86](docs/src/features/replicated-pools.md) it writes in place, appends and truncates, reads in
   ranges of at most `max_read` restarting if the object changes under it, and `ObjectFile` writes
   as `AsyncWrite`
+- Since [F145](docs/src/features/scan-driver.md) `client.scan(MovieScan::new())` reads a table whole from a standalone
+  node (`client/scans.rs`): a stream an executor learned from the pages' own `HostedElsewhere` refusals, **no row of a
+  page handed on until its whole answer is in, held to the page that asked it, and every chunk validated**, **every ask
+  under a fresh page id**, a checkpoint over exactly the pages handed out whole, and `split(n)`. **A short or empty page
+  never ends a scan**, and **its patience counts what the scan waits, never what its caller takes between pages**
+  (Resolved #384). SHQL's `SCAN` and shoalctl's paging share the driver ([F146](docs/src/features/shql-scan.md));
+  `SELECT` never scans
 - Since [F75](docs/src/features/client-cancel.md) a result stream that ends before its answers
   are all in - dropped, timed out, or failed - cancels what it is still owed on every connection
   that owes it (`client/cancel.rs`, `cancel_owed`). A pooled connection's write half is shared
@@ -2668,6 +2711,12 @@ carries the schema fingerprint ([F10](docs/src/features/framing-and-protocol-evo
   keeps every window through an idle with each node's host's `net.ipv4.tcp_slow_start_after_idle =
   0`, in `/etc/sysctl.d/60-<unit>.conf`; **a unit's file carries the host's own value from before any
   Shoal unit set it, and `destroy` puts it back only once no Shoal unit's file remains**
+- Since [F144](docs/src/features/scan-pages-on-the-wire.md) a scan's page is `ScanPage` (type 32), answered by one
+  `ScanAnswer` (33) under the page's id and its body in F73's `Data` frames of at most `SCAN_DATA_FRAME_BYTES`
+  (256 KiB), sent only on a connection granted `CLIENT_CAP_SCANS` (bit 5), which **a node grants only where it answers
+  scans, a standalone node before M25, and only beside streams and cancels**. A page's frame is held to
+  `MAX_SCAN_PAGE_FRAME` before anything is allocated for it, a frame that cannot be right ends its connection, and a
+  page the node will not serve is answered by name. A `Cancel` of a page's id stops it at its next step
 - Since [F75](docs/src/features/client-cancel.md) `Cancel` (type 12) is `[8-byte header][16-byte
   bundle id]`, sent only on a connection granted `CLIENT_CAP_CANCEL` and answered with exactly one
   `Error` frame of code `Cancelled` (33). It covers the arrivals of the bundle on its connection

@@ -369,6 +369,39 @@ the way*: a get that named no key was never answered at all, where the contract 
 left is the gate's exit: the workspace run, the reviews, the query path's before and after on a Zen1
 host, and the lab exit.
 
+**The workspace run, the counts and the review are done** since 2026-11-12, their box green. Every
+check and feature build of the runbook passed. The workspace run (ws22) ran 3,200 tests: 3,198
+passed, and two of `shoaladm`'s unit tests failed on an expectation F140 had made stale, `read,
+write` being every privilege, corrected; nothing failed under load. The gate's changes, some 12,400
+lines of Rust over `5a1c162f`, were then read by two readers given the diff and not each other's
+conclusions, one for what a client, a node and a token can do to each other, one for stability and
+cost, and every finding was checked against the source before anything was done with it. Neither
+found a memory safety defect, a way round the `scan` privilege or a panic a frame can reach: every
+count is capped before anything is sized by it, a spec and every chunk are validated before they are
+read, the refusals keep their order, a cluster node grants no scans, and a get's path gained one
+compare.
+
+Four defects were found, each reproduced by a test before it was fixed, drawn green under *Found on
+the way*:
+
+- [Item 382](../../appendix/resolved/dropped-rows-stepped.md): a scan in rows held its shard for
+  every row its filter dropped, since only the chunks it wrote were counted into its steps.
+- [Item 383](../../appendix/resolved/stalled-page-answered.md): a page given up for making no
+  progress was never answered, its `Timeout` dropped as a cancelled page's answer is.
+- [Item 384](../../appendix/resolved/scan-patience-counts-its-own-wait.md): a scan's patience
+  counted the time its caller took between pages, so a paused scan ended at its next shed page.
+- [Item 385](../../appendix/resolved/position-search-bounded.md): a page looking for its position
+  after a merge, or from a position a client changed, read the whole partition outside its work.
+
+Four more are filed and drawn, none of them before M24: [item 386](../../appendix/known-issues.md), a
+scan asking more pages of a connection than its node serves there, on a node of more than a few
+executors, whose cure is a choice of what that bound means and is the user's; item 387, a page that
+refuses a tablet part way answering a key its own client refuses, which no standalone node produces
+and which is drawn before M25; item 388, a client allocating a page's body before its answer is held
+to the page that asked it; and item 389, a page in rows shed at a chunk refused whole. Five
+optimizations, [O173](../../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)
+to O177, are optional and before no gate. The three tests the fixes added take the count to 3,203.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -379,7 +412,7 @@ flowchart LR
     S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
     S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
     S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
-    Run24["The workspace run, the counts,<br>a security review"]
+    Run24["✅ The workspace run, the counts,<br>a security review"]:::done
     AB24["The reference cell before<br>and after, on a Zen1 host"]
     Exit24["The exit's rounds<br>on the lab"]
     M24["M24 Scans on<br>one node"]
@@ -432,6 +465,8 @@ flowchart LR
     Exec["Scan work on executors<br>of its own"]
     Apart["A listing's fields kept<br>apart from inline bytes"]
     M23 --> M24 --> M25 --> M26
+    I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
+    I387 --> M25
     M23 --> O149 --> Rate
     M23 --> O147 --> O170
     O147 -.-> O171
@@ -503,6 +538,18 @@ flowchart LR
         I379["Item 379: a bench's restart<br>timed on a survivor"]
         I380["Item 380: a client that never reads<br>holds its scans' draws"]
         I381["✅ Item 381: a get that named<br>no key was never answered"]:::done
+        I382["✅ Item 382: a scan in rows held its<br>shard for the rows it dropped"]:::done
+        I383["✅ Item 383: a page given up for no<br>progress was never answered"]:::done
+        I384["✅ Item 384: a scan's patience counted<br>its caller's own pauses"]:::done
+        I385["✅ Item 385: a page looking for its<br>position read past its work"]:::done
+        I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
+        I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
+        I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
+        O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
+        O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
+        O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
+        O176["O176 A scan's spec copied a page<br>and read again a tablet (optional)"]:::optional
+        O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
     end
 ```
 
@@ -900,7 +947,7 @@ flowchart TB
         S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
         S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
         S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
-        Run24["The workspace run, the counts,<br>a security review"]
+        Run24["✅ The workspace run, the counts,<br>a security review"]:::done
         AB24["The reference cell before<br>and after, on a Zen1 host"]
         Exit24["The exit's rounds<br>on the lab"]
     end
@@ -974,6 +1021,18 @@ flowchart TB
         I379["Item 379: a bench's restart<br>timed on a survivor"]
         I380["Item 380: a client that never reads<br>holds its scans' draws"]
         I381["✅ Item 381: a get that named<br>no key was never answered"]:::done
+        I382["✅ Item 382: a scan in rows held its<br>shard for the rows it dropped"]:::done
+        I383["✅ Item 383: a page given up for no<br>progress was never answered"]:::done
+        I384["✅ Item 384: a scan's patience counted<br>its caller's own pauses"]:::done
+        I385["✅ Item 385: a page looking for its<br>position read past its work"]:::done
+        I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
+        I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
+        I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
+        O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
+        O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
+        O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
+        O176["O176 A scan's spec copied a page<br>and read again a tablet (optional)"]:::optional
+        O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR
@@ -1028,6 +1087,8 @@ flowchart TB
     M24 --> after24
     Q38 --> M25
     Q39 --> M25
+    I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
+    I387 --> M25
     M25 --> after25
     X19 --> Apart --> M26
     M25 --> X21 --> M27 --> X22 --> M28

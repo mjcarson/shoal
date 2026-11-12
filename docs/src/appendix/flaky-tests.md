@@ -235,6 +235,7 @@ notes of #253's and F94's runs name only some of their failures.
 | ws17 | the workspace with the scans plan's *After M23, optional* box (O150, F136, F137, O152, O153's fixes, O155's figures) on `03953a02`, as ws1 | 2026-11-08 | 0 of 3,121 |
 | ws18 | the workspace with O155's floor and [F138](../features/wal-segments-written-ahead.md) on `cf9aaafc`, as ws1 | 2026-11-08 | 0 of 3,130 |
 | ws19 | the workspace with [O152](optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound) reverted on `bf783364`, as ws1, before the revert's commit | 2026-11-09 | 0 of 3,128 |
+| ws22 | the workspace with M24's seven steps ([F140](../features/scan-frames.md) to [F146](../features/shql-scan.md)) on `2daa779a`, as ws1, for M24's exit | 2026-11-12 | 0 of 3,200 under load. Two failed and fail alone, so neither is this page's: `shoaladm`'s `a_grant_parses_previews_and_renders` and `users_and_grants_are_read_and_their_names_held_to_plain` expected `read, write` to be every privilege, which F140 ended by giving `all` the `scan` privilege; the expectations were corrected in the exit's change |
 
 ## Left the page
 
