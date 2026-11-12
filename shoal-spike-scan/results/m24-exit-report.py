@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""M24's exit: every arm's capture read beside the node's own figures and both hosts' samples.
+
+    python3 -I m24-exit-report.py <captures dir> [--slim arms.json]      # the run's own files
+    python3 -I m24-exit-report.py --from arms.json                       # the slim record again
+
+An arm's capture (`r<round>-<kind>-<way>.json`, written by `m24-exit run`) says where its windows
+were cut and what its scan did. The node's figures (`figures/<label>.jsonl`, a line a second from
+`m24-node`) and the hosts' samples (`r<round>-samples-<host>.log`, `m24-exit-sample.sh`) are cut to
+the scan's own seconds: the node's scan steps and eviction passes, its cpu, the bytes its NIC sent
+and both hosts' TCP counters. Every figure is printed as its median over the rounds and its range,
+and a difference is a result only where two arms' ranges do not overlap. `--slim` keeps each arm's
+derived figures, so the tables can be printed again without the samples.
+"""
+import glob
+import json
+import os
+import re
+import statistics
+import sys
+
+# the TCP counters read beside a scan, as `nstat` names them
+TCP = ["TcpRetransSegs", "TcpOutSegs", "TcpExtTCPLossProbes", "TcpExtTCPTimeouts", "TcpExtTCPFastRetrans",
+       "TcpExtTCPSlowStartRetrans", "TcpExtTCPLostRetransmit"]
+# the kinds of arm, in the order the tables print them, and what each is
+KINDS = [
+    ("arc-cell", "the cell alone, archived (the control)"),
+    ("arc-rows", "archived, rows"),
+    ("arc-partitions", "archived, partitions"),
+    ("arc-filtered", "archived, filtered"),
+    ("arc-projected", "archived, projected"),
+    ("res-rows", "resident, rows"),
+    ("res-partitions", "resident, partitions"),
+]
+ALONE = [
+    ("alone-rows", "rows"),
+    ("alone-partitions", "partitions"),
+    ("alone-filtered", "filtered"),
+    ("alone-projected", "projected"),
+]
+
+
+def samples(path):
+    """One host's samples: a list of (unix seconds, nic, tcp, node cpu ticks by thread, disk)."""
+    out, at, section, cur = [], None, None, None
+    if not os.path.exists(path):
+        return out
+    with open(path, errors="replace") as lines:
+        for line in lines:
+            if line.startswith("@ "):
+                if cur is not None:
+                    out.append(cur)
+                at = float(line[2:])
+                cur = {"at": at, "nic": None, "tcp": {}, "threads": {}, "disk": None, "cpu": {}}
+                section = None
+            elif line.startswith("# "):
+                section = line[2:].split()[0]
+            elif cur is None:
+                continue
+            elif section == "nic":
+                cur["nic"] = [int(x) for x in line.split()]
+            elif section == "nstat":
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in TCP:
+                    cur["tcp"][parts[0]] = int(parts[1])
+            elif section == "threads":
+                parts = line.split(None, 4)
+                if len(parts) >= 4:
+                    name = parts[4].strip() if len(parts) > 4 else ""
+                    cur["threads"][parts[0]] = (int(parts[2]) + int(parts[3]), name)
+            elif section == "disk":
+                parts = line.split()
+                # reads, sectors read, writes, sectors written, flushes of the whole device
+                if cur["disk"] is None and len(parts) >= 17:
+                    cur["disk"] = [int(parts[3]), int(parts[5]), int(parts[7]), int(parts[9]), int(parts[14])]
+            elif section == "stat":
+                parts = line.split()
+                # busy ticks: everything but idle and iowait
+                ticks = [int(x) for x in parts[1:9]]
+                cur["cpu"][parts[0]] = sum(ticks) - ticks[3] - ticks[4]
+    if cur is not None:
+        out.append(cur)
+    return out
+
+
+def nearest(series, at):
+    """The sample nearest a time, or none when the series is empty or far from it."""
+    if not series:
+        return None
+    best = min(series, key=lambda s: abs(s["at"] - at))
+    return best if abs(best["at"] - at) <= 3 else None
+
+
+def host_window(series, start, end):
+    """What a host did between two times: its NIC's bytes, its TCP counters, the node's cpu."""
+    a, b = nearest(series, start), nearest(series, end)
+    if a is None or b is None or b["at"] <= a["at"]:
+        return None
+    secs = b["at"] - a["at"]
+    out = {"secs": secs}
+    if a["nic"] and b["nic"]:
+        out["rx_bytes"] = b["nic"][0] - a["nic"][0]
+        out["tx_bytes"] = b["nic"][1] - a["nic"][1]
+    out["tcp"] = {name: b["tcp"].get(name, 0) - a["tcp"].get(name, 0) for name in TCP}
+    # the node's threads there at both ends, in clock ticks of a hundredth of a second
+    ticks, by_name = 0, {}
+    for tid, (end_ticks, name) in b["threads"].items():
+        if tid in a["threads"]:
+            took = end_ticks - a["threads"][tid][0]
+            ticks += took
+            # a thread's kind is its name less its number
+            kind = re.sub(r"[-_ ]?\d+$", "", name) or name
+            by_name[kind] = by_name.get(kind, 0) + took
+    out["node_cpu_secs"] = ticks / 100.0
+    out["node_cpu_by"] = {kind: took / 100.0 for kind, took in by_name.items() if took}
+    if a["disk"] and b["disk"]:
+        out["disk"] = [y - x for x, y in zip(a["disk"], b["disk"])]
+    return out
+
+
+def figures(path):
+    """The node's own figures, a line a second."""
+    out = []
+    if not os.path.exists(path):
+        return out
+    with open(path) as lines:
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if "walks" in row:
+                out.append(row)
+    return out
+
+
+def node_totals(row):
+    """One line of figures summed over the node's shards."""
+    total = {"steps": 0, "past_wall": 0, "past_1ms": 0, "past_10ms": 0, "past_cpu": 0, "longest_us": 0,
+             "bytes": 0, "partitions": 0, "archived": 0, "resident": 0, "reads": 0, "answered": 0, "shed": 0,
+             "client_rows": 0, "client_bytes": 0, "resident_passes": 0, "budget_passes": 0, "floor_passes": 0,
+             "floor_checks": 0, "read_waits": 0, "take_waits": 0, "idle_bytes": 0, "trickled_bytes": 0,
+             "abandoned": 0, "step_cpu_ns": 0, "budget_shed": 0}
+    for shard in row["walks"]:
+        if "scan" not in shard:
+            continue
+        scan, client = shard["scan"], shard.get("client", {})
+        total["steps"] += scan["steps"]
+        total["past_wall"] += scan["steps_past"][0]
+        total["past_1ms"] += scan["steps_past"][1]
+        total["past_10ms"] += scan["steps_past"][2]
+        total["past_cpu"] += scan["captures"]["past_cpu"][0] + scan["encodes"]["past_cpu"][0]
+        total["step_cpu_ns"] += scan["captures"]["all"]["cpu_ns"] + scan["encodes"]["all"]["cpu_ns"]
+        total["longest_us"] = max(total["longest_us"], scan["longest_step_us"])
+        for key in ("bytes", "partitions", "archived", "resident", "reads", "abandoned"):
+            total[key] += scan[key]
+        total["answered"] += client.get("answered", 0)
+        total["shed"] += client.get("shed", 0)
+        total["client_rows"] += client.get("rows", 0)
+        total["client_bytes"] += client.get("bytes", 0)
+        for key in ("read_waits", "take_waits", "idle_bytes", "trickled_bytes", "budget_shed"):
+            total[key] += shard.get(key, 0)
+    for shard in row.get("evictions", []):
+        for key in ("resident_passes", "budget_passes", "floor_passes", "floor_checks"):
+            total[key] += shard.get(key, 0)
+    return total
+
+
+def node_window(rows, start_ms, end_ms):
+    """What the node's figures gained between two times."""
+    if not rows:
+        return None
+    a = min(rows, key=lambda r: abs(r["unix_ms"] - start_ms))
+    b = min(rows, key=lambda r: abs(r["unix_ms"] - end_ms))
+    if b["unix_ms"] <= a["unix_ms"] or abs(a["unix_ms"] - start_ms) > 3000 or abs(b["unix_ms"] - end_ms) > 3000:
+        return None
+    first, last = node_totals(a), node_totals(b)
+    out = {key: last[key] - first[key] for key in last if key != "longest_us"}
+    # the longest step is the node's since its start, so it is the window's only if it grew in it
+    out["longest_us"] = last["longest_us"]
+    out["longest_grew"] = last["longest_us"] > first["longest_us"]
+    out["secs"] = (b["unix_ms"] - a["unix_ms"]) / 1000.0
+    return out
+
+
+def ratio(top, bottom):
+    """One figure over another, or none when there is nothing to divide by."""
+    return top / bottom if bottom else None
+
+
+def derive(caps, name, capture, host_series, cache):
+    """Everything the tables read of one arm."""
+    match = re.match(r"r(\d+)-(res|arc|alone)-(\w+)$", name)
+    rnd, group, way = int(match.group(1)), match.group(2), match.group(3)
+    arm = {"round": rnd, "kind": f"{group}-{way}", "label": name}
+    before, during, after = capture["before"], capture["during"], capture["after"]
+    arm["ops"] = [w["ops_per_sec"] for w in (before, during, after)]
+    arm["failed"] = sum(w["failed"] for w in (before, during, after))
+    for kind in ("read", "insert"):
+        arm[f"{kind}_p99"] = [w[kind]["p99_us"] for w in (before, during, after)]
+        arm[f"{kind}_p50"] = [w[kind]["p50_us"] for w in (before, during, after)]
+        arm[f"{kind}_p99_sec"] = [w[f"{kind}_p99_second_median_us"] for w in (before, during, after)]
+        arm[f"{kind}_ratio"] = ratio(during[kind]["p99_us"], before[kind]["p99_us"])
+        arm[f"{kind}_ratio_sec"] = ratio(during[f"{kind}_p99_second_median_us"], before[f"{kind}_p99_second_median_us"])
+    arm["ops_ratio"] = ratio(during["ops_per_sec"], before["ops_per_sec"])
+    arm["during_secs"] = capture["marks"]["after"] - capture["marks"]["scan"]
+    arm["driver_cpu_ms"] = capture["cpu_ms"]
+    # the scan's seconds on the wall, which the samples and the node's figures are cut at
+    start_ms = capture["started_unix_ms"] + capture["marks"]["scan"] * 1000
+    scan = capture.get("scan")
+    end_ms = start_ms + (scan["millis"] if scan else arm["during_secs"] * 1000)
+    if scan:
+        secs = scan["millis"] / 1000.0
+        arm["scan"] = {
+            "whole": scan["finished"] and scan["rows"] == scan["rows_expected"] and scan["id_sum"] == scan["id_sum_expected"],
+            "error": scan["error"], "secs": secs, "rows": scan["rows"], "rows_read": scan["rows_read"],
+            "pages": scan["pages"], "bytes": scan["bytes"], "asked_again": scan["asked_again"], "cut": scan["cut"],
+            "streams": scan["streams"], "longest_frame": scan["longest_frame"], "first_page_ms": scan["first_page_ms"],
+            "rows_per_sec": ratio(scan["rows"], secs), "read_per_sec": ratio(scan["rows_read"], secs),
+            "mib_per_sec": ratio(scan["bytes"] / 1048576.0, secs),
+            "bytes_per_row": ratio(scan["bytes"], scan["rows"]),
+            "driver_cpu_us_per_row": ratio(scan["cpu_ms"] * 1000.0, scan["rows"]),
+            "driver_cpu_us_per_read": ratio(scan["cpu_ms"] * 1000.0, scan["rows_read"]),
+        }
+    # the node's own figures: the resident arms share the file the round's fresh node wrote
+    label = f"r{rnd}-fresh" if group == "res" else name
+    if label not in cache:
+        cache[label] = figures(os.path.join(caps, "figures", f"{label}.jsonl"))
+    arm["node"] = node_window(cache[label], start_ms, end_ms)
+    for host in ("titan", "europa"):
+        arm[host] = host_window(host_series.get((rnd, host), []), start_ms / 1000.0, end_ms / 1000.0)
+        # and the window before, for a rate to read the scan's against
+        lead_ms = capture["started_unix_ms"] + capture["marks"]["before"] * 1000
+        if not capture["alone"] and start_ms > lead_ms:
+            arm[host + "_before"] = host_window(host_series.get((rnd, host), []), lead_ms / 1000.0, start_ms / 1000.0)
+    if scan and arm["titan"]:
+        read = scan["rows_read"]
+        arm["scan"]["node_cpu_us_per_read"] = ratio(arm["titan"]["node_cpu_secs"] * 1e6, read)
+        arm["scan"]["wire_bytes_per_row"] = ratio(arm["titan"].get("tx_bytes", 0), scan["rows"])
+        arm["scan"]["wire_mib_per_sec"] = ratio(arm["titan"].get("tx_bytes", 0) / 1048576.0, arm["titan"]["secs"])
+    if scan and arm["node"]:
+        arm["scan"]["node_partitions_per_sec"] = ratio(arm["node"]["partitions"], arm["node"]["secs"])
+        arm["scan"]["node_mib_per_sec"] = ratio(arm["node"]["bytes"] / 1048576.0, arm["node"]["secs"])
+    return arm
+
+
+def gather(caps):
+    """Every arm of a run, derived."""
+    host_series, cache, arms = {}, {}, []
+    for path in sorted(glob.glob(os.path.join(caps, "r*-samples-*.log"))):
+        match = re.match(r"r(\d+)-samples-(\w+)\.log$", os.path.basename(path))
+        host_series[(int(match.group(1)), match.group(2))] = samples(path)
+    for path in sorted(glob.glob(os.path.join(caps, "r*-*.json"))):
+        name = os.path.basename(path)[:-5]
+        if not re.match(r"r\d+-(res|arc|alone)-\w+$", name):
+            continue
+        with open(path) as file:
+            arms.append(derive(caps, name, json.load(file), host_series, cache))
+    loads = []
+    for path in sorted(glob.glob(os.path.join(caps, "r*-load.json"))):
+        with open(path) as file:
+            loads.append(json.loads(file.read().strip().splitlines()[-1]))
+    return {"arms": arms, "loads": loads}
+
+
+def spread(values, digits=2, scale=1.0):
+    """A figure's median over the rounds and its range, as `median [low, high]`."""
+    values = [v * scale for v in values if v is not None]
+    if not values:
+        return "-"
+    fmt = f"{{:,.{digits}f}}"
+    if len(values) == 1:
+        return fmt.format(values[0])
+    return f"{fmt.format(statistics.median(values))} [{fmt.format(min(values))}, {fmt.format(max(values))}]"
+
+
+def span(values):
+    """A figure's range over the rounds, or none."""
+    values = [v for v in values if v is not None]
+    return (min(values), max(values)) if values else None
+
+
+def disjoint(one, other):
+    """Whether two ranges do not overlap."""
+    if one is None or other is None:
+        return "-"
+    return "disjoint" if one[1] < other[0] or other[1] < one[0] else "overlap"
+
+
+def pick(arms, kind):
+    """The arms of one kind, by round."""
+    return sorted((arm for arm in arms if arm["kind"] == kind), key=lambda arm: arm["round"])
+
+
+def get(arm, *path):
+    """A nested figure of an arm, or none where any step is missing."""
+    for key in path:
+        if arm is None:
+            return None
+        arm = arm.get(key) if isinstance(arm, dict) else arm[key]
+    return arm
+
+
+def budget(before_us, during_us):
+    """W7's rule: within the larger of 1.10 times alone and alone plus 0.1 ms."""
+    return during_us <= max(1.10 * before_us, before_us + 100.0)
+
+
+def report(data):
+    """Print the run's tables."""
+    arms = data["arms"]
+    rounds = sorted({arm["round"] for arm in arms})
+    print(f"# M24's exit: {len(rounds)} round{'s' if len(rounds) != 1 else ''}, {len(arms)} arms\n")
+    if data["loads"]:
+        cell = spread([load["cell_secs"] for load in data["loads"]], 1)
+        tagged = spread([load["tagged_secs"] for load in data["loads"]], 1)
+        rows = data["loads"][0]["loaded"]
+        print(f"Loads: {rows['cell_rows']:,} cell rows in {cell} s, {rows['tagged_rows']:,} tagged rows in {tagged} s.\n")
+    whole = [arm for arm in arms if "scan" in arm]
+    broken = [arm["label"] for arm in whole if not arm["scan"]["whole"]]
+    failed = [(arm["label"], arm["failed"]) for arm in arms if arm["failed"]]
+    print(f"Scans that handed out every row once: {len(whole) - len(broken)} of {len(whole)}"
+          + (f"; not whole: {', '.join(broken)}" if broken else "") + ".")
+    print("Cell operations answered with an error: "
+          + (", ".join(f"{label} {count}" for label, count in failed) if failed else "none") + ".\n")
+
+    print("## The cell beside a scan\n")
+    print("Each cell is the median over the rounds and its range. The ratio is the window beside the scan over the "
+          "window before it; W7's budget is `max(1.10 x before, before + 0.1 ms)`, judged at the medians.\n")
+    print("| Arm | Ops/s before | Ops during / before | Read p99 before, µs | Read p99 during, µs | Read ratio | "
+          "Insert p99 before, µs | Insert p99 during, µs | Insert ratio | Budget |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    control = pick(arms, "arc-cell")
+    for kind, title in KINDS:
+        rows = pick(arms, kind)
+        if not rows:
+            continue
+        verdicts = []
+        for op in ("read", "insert"):
+            before = statistics.median([arm[f"{op}_p99"][0] for arm in rows])
+            during = statistics.median([arm[f"{op}_p99"][1] for arm in rows])
+            verdicts.append(f"{op} {'within' if budget(before, during) else 'OVER'}")
+        print(f"| {title} | {spread([a['ops'][0] for a in rows], 0)} | {spread([a['ops_ratio'] for a in rows])} | "
+              f"{spread([a['read_p99'][0] for a in rows], 0)} | {spread([a['read_p99'][1] for a in rows], 0)} | "
+              f"{spread([a['read_ratio'] for a in rows])} | {spread([a['insert_p99'][0] for a in rows], 0)} | "
+              f"{spread([a['insert_p99'][1] for a in rows], 0)} | {spread([a['insert_ratio'] for a in rows])} | "
+              f"{', '.join(verdicts)} |")
+    print()
+    print("### Against the control\n")
+    print("The same ratios beside the control's, the cell alone over the same seconds of an arm: a scan arm's rise "
+          "is the scan's only where its range is disjoint from the control's.\n")
+    print("| Arm | Read ratio | vs control | Insert ratio | vs control | Read p99 a second, ratio | vs control | "
+          "Insert p99 a second, ratio | vs control |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for kind, title in KINDS:
+        rows = pick(arms, kind)
+        if not rows:
+            continue
+        cells = []
+        for key in ("read_ratio", "insert_ratio", "read_ratio_sec", "insert_ratio_sec"):
+            mine, theirs = span([a[key] for a in rows]), span([a[key] for a in control])
+            cells.append(spread([a[key] for a in rows]))
+            cells.append("-" if kind == "arc-cell" else disjoint(mine, theirs))
+        print(f"| {title} | " + " | ".join(cells) + " |")
+    print()
+
+    print("## The scans\n")
+    print("| Arm | Scan, s | Rows/s handed out | Rows/s read | MiB/s of bodies | Node: partitions/s | Node: MiB/s | "
+          "Wire MiB/s (titan's NIC) | Pages | Asked again | Cut | Longest frame |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for kind, title in KINDS[1:] + [(k, "alone, " + t) for k, t in ALONE]:
+        rows = pick(arms, kind)
+        if not rows:
+            continue
+        s = [arm["scan"] for arm in rows]
+        print(f"| {title} | {spread([x['secs'] for x in s], 1)} | {spread([x['rows_per_sec'] for x in s], 0)} | "
+              f"{spread([x['read_per_sec'] for x in s], 0)} | {spread([x['mib_per_sec'] for x in s], 1)} | "
+              f"{spread([x.get('node_partitions_per_sec') for x in s], 0)} | {spread([x.get('node_mib_per_sec') for x in s], 1)} | "
+              f"{spread([x.get('wire_mib_per_sec') for x in s], 1)} | {spread([x['pages'] for x in s], 0)} | "
+              f"{spread([x['asked_again'] for x in s], 0)} | {spread([x['cut'] for x in s], 0)} | "
+              f"{max(x['longest_frame'] for x in s):,} |")
+    print()
+
+    print("## What a row costs, the scans alone\n")
+    print("| Way | Bytes of body a row handed out | Wire bytes a row handed out | Driver cpu a row handed out, µs | "
+          "Driver cpu a row read, µs | Node cpu a row read, µs |")
+    print("| --- | --- | --- | --- | --- | --- |")
+    for kind, title in ALONE:
+        s = [arm["scan"] for arm in pick(arms, kind)]
+        if not s:
+            continue
+        print(f"| {title} | {spread([x['bytes_per_row'] for x in s], 0)} | {spread([x.get('wire_bytes_per_row') for x in s], 0)} | "
+              f"{spread([x['driver_cpu_us_per_row'] for x in s], 2)} | {spread([x['driver_cpu_us_per_read'] for x in s], 2)} | "
+              f"{spread([x.get('node_cpu_us_per_read') for x in s], 2)} |")
+    print()
+
+    print("## The node's own figures over each scan\n")
+    print("| Arm | Scan steps | Past 100 µs by the wall, a 10,000 | Past 100 µs on their own cpu, a 10,000 | Past 1 ms | "
+          "Past 10 ms | Eviction passes: resident | budget | floor | Pages shed | Abandoned | Read waits | Take waits |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for kind, title in KINDS + [(k, "alone, " + t) for k, t in ALONE]:
+        n = [arm["node"] for arm in pick(arms, kind) if arm.get("node")]
+        if not n:
+            continue
+        print(f"| {title} | {spread([x['steps'] for x in n], 0)} | "
+              f"{spread([ratio(x['past_wall'] * 10000.0, x['steps']) for x in n], 1)} | "
+              f"{spread([ratio(x['past_cpu'] * 10000.0, x['steps']) for x in n], 1)} | "
+              f"{sum(x['past_1ms'] for x in n):,} | {sum(x['past_10ms'] for x in n):,} | "
+              f"{sum(x['resident_passes'] for x in n):,} | {sum(x['budget_passes'] for x in n):,} | "
+              f"{sum(x['floor_passes'] for x in n):,} | {sum(x['shed'] for x in n):,} | {sum(x['abandoned'] for x in n):,} | "
+              f"{spread([x['read_waits'] for x in n], 0)} | {spread([x['take_waits'] for x in n], 0)} |")
+    print()
+
+    print("## The link\n")
+    print("Both hosts' TCP counters over each scan's seconds, a second: titan sends the scan's bytes and the cell's "
+          "answers, europa the requests. The control's are the cell's alone.\n")
+    print("| Arm | titan: sent MiB/s | titan: segments resent /s | titan: loss probes /s | titan: timeouts /s | "
+          "europa: segments resent /s | europa: loss probes /s | europa: timeouts /s |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for kind, title in KINDS + [(k, "alone, " + t) for k, t in ALONE]:
+        rows = pick(arms, kind)
+        if not rows:
+            continue
+        cells = [spread([ratio(get(a, "titan", "tx_bytes") / 1048576.0, get(a, "titan", "secs"))
+                         if get(a, "titan", "tx_bytes") is not None else None for a in rows], 1)]
+        for host in ("titan", "europa"):
+            for name in ("TcpRetransSegs", "TcpExtTCPLossProbes", "TcpExtTCPTimeouts"):
+                cells.append(spread([ratio(get(a, host, "tcp", name), get(a, host, "secs"))
+                                     if get(a, host, "tcp", name) is not None else None for a in rows], 2))
+        print(f"| {title} | " + " | ".join(cells) + " |")
+    print()
+
+    print("## Every arm\n")
+    print("| Arm | Ops/s b/d/a | Read p99 b/d/a, µs | Insert p99 b/d/a, µs | Scan s | Rows | Whole | Asked again | Failed |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for arm in sorted(arms, key=lambda a: (a["round"], a["label"])):
+        scan = arm.get("scan")
+        triple = lambda values, digits=0: " / ".join(f"{v:,.{digits}f}" for v in values)
+        print(f"| {arm['label']} | {triple(arm['ops'])} | {triple(arm['read_p99'])} | {triple(arm['insert_p99'])} | "
+              f"{scan['secs']:.1f} | {scan['rows']:,} | {'yes' if scan['whole'] else 'NO: ' + str(scan['error'])} | "
+              f"{scan['asked_again']} | {arm['failed']} |" if scan else
+              f"| {arm['label']} | {triple(arm['ops'])} | {triple(arm['read_p99'])} | {triple(arm['insert_p99'])} | "
+              f"- | - | - | - | {arm['failed']} |")
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--from":
+        with open(args[1]) as file:
+            data = json.load(file)
+    elif args:
+        data = gather(args[0])
+        if len(args) == 3 and args[1] == "--slim":
+            with open(args[2], "w") as file:
+                json.dump(data, file, indent=1, sort_keys=True)
+    else:
+        sys.exit(__doc__)
+    if not data["arms"]:
+        sys.exit("no arm's capture was found")
+    report(data)
+
+
+if __name__ == "__main__":
+    main()
