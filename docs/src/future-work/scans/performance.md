@@ -50,7 +50,7 @@ pairs.
 | A fixed ceiling, and idle time with a ceiling and a trickle | The device | Which pace holds the foreground and how fast a scan goes | [X18](spikes.md#x18-table-reads-paced-by-idle-time) |
 | A scan on followers, and on leaders | The table, the cluster | What preferring followers is worth to writes | M25 |
 | Pages at `One`, and at `Quorum` | The scan | What one barrier a group costs | M25 |
-| A scan unfiltered, filtered and projected | The table | What a filter and a projection save, and cost | M24 |
+| A scan unfiltered, filtered and projected | The table | What a filter and a projection save, and cost | M24: ✅ measured at [its exit](m24-exit.md#what-a-row-costs-a-scan-alone) (2026-11-12). Each reads every record at the unfiltered scan's rate; a filter keeping a row in a hundred puts 1% of the bytes on the wire, a projection of two fields 3.4% |
 | A table larger than memory after a restart, and one resident | The scan | The archived path against the resident one | X16, X17 |
 | A table placed by its whole key, and the same declaring an order | The workload | What an order index costs gets and writes, and buys ordered scans | [X21](spikes.md#x21-declared-order-priced), M27 |
 | A listing of a bucket of inline objects, and of striped ones | The bucket's size | What inline bytes cost a listing | [X19](spikes.md#x19-the-edges), M26 |

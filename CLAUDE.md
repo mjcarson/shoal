@@ -1530,6 +1530,19 @@ cargo test -p shoal --test scan_pages a_search_for_a_position_is_held_to_its_pag
 # unit there; ROUNDS, FROM and ARMS run some arms again under later round numbers. The table is on F144's page
 ssh titan 'systemd-run --user --unit m24-ab -p LimitNOFILE=524288 --collect sh -c "sh /var/tmp/m24-ab/host.sh > /var/tmp/m24-ab/host.log 2>&1"'
 python3 -I shoal-spike-scan/results/m24-ab-report.py shoal-spike-scan/results/m24-ab/runs
+# M24's exit on the lab (2026-11-12): a client's scan over the wire to a standalone node, the reference cell on the scan's
+# own client and link. `m24-node` (titan, a transient unit as uid shoal, a principal required, its own scan, step and
+# eviction figures written each second, since a standalone node answers no stats remotely) and `m24-exit` (europa: `load`,
+# `run --way cell|rows|partitions|filtered|projected [--alone] [--streams n]`, `refused`), one znver1 build in
+# target/lab/m24-exit/wt. Eight rounds: the cell beside a scan of resident rows, of archived rows each way after a
+# restart, the cell alone (the control), and each scan alone; both hosts' cpus, NICs and TCP counters sampled each second.
+# About six hours; the tmdb node, timers and governors held and put back. The predictions were written first
+# (shoal-spike-scan/results/m24-exit/predictions.md); the record is docs/src/future-work/scans/m24-exit.md
+cargo test -p shoal-spike-scan
+sh shoal-spike-scan/results/m24-exit-lab.sh snapshot && sh shoal-spike-scan/results/m24-exit-lab.sh build && sh shoal-spike-scan/results/m24-exit-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/m24-exit-lab.sh start     # one round, short windows: every arm runs
+sh shoal-spike-scan/results/m24-exit-lab.sh start             # then status, stop, fetch, verify
+python3 -I shoal-spike-scan/results/m24-exit-report.py target/lab/m24-exit/captures > shoal-spike-scan/results/m24-exit/report.md
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -2212,7 +2225,10 @@ go through `shoal`.**
   scan kind and `scan` event; its node program `x16-node`, its admin program `x16` (every `shoaladm`
   command) and `x16-data`, which writes Cell and Big from a seed and Keyword from the TMDB csv through
   the TMDB loader's own rows. A workspace member, since it adds no crate to the lockfile; thrown away
-  once the scans spikes are done with it
+  once the scans spikes are done with it. Since [M24's exit](docs/src/future-work/scans/m24-exit.md) it has
+  `Tagged`, a table with a filterable tag and a projection, appended to the schema, `m24-node`, a standalone
+  node that writes its own figures to a file each second, and `m24-exit`, a driver of the reference cell's
+  mixture and a typed `client.scan(..)` on one client (`src/exit.rs` its captures)
 - **shoal-model** - The deterministic protocol model ([F36](docs/src/features/cluster-harness.md)):
   the contract P1–P6 as executable checks over a Raft-shaped tablet group, with saved schedules
   under `shoal-model/schedules/`. Since [X1](docs/src/object-storage/stripe-model.md) a second

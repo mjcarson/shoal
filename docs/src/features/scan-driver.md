@@ -203,8 +203,14 @@ executor finishes every tablet its counters call empty.
 ## Performance
 
 The driver adds nothing to a get's or a write's path but one arm of the reader's match on a frame's
-type. A scan's own rate and cost are measured at M24's lab exit, on the scan's own client and link;
-no figure is claimed here.
+type. ~~A scan's own rate and cost are measured at M24's lab exit, on the scan's own client and link;
+no figure is claimed here.~~ [M24's lab exit](../future-work/scans/m24-exit.md) measured them
+(2026-11-12, titan the node, europa the client over 1 GbE, `performance`): a scan of a million
+archived kibibyte rows took 59.4 s alone, 16.7 MiB a second, its device's share, and 270 s beside the
+reference cell on the same client; of resident rows 9 s, 110.6 MiB a second, the link. The driver's
+cpu was 0.69 µs a row. At its default of two streams a shard on a node of five shards a page was shed
+for nearly every page answered ([item 386](../appendix/known-issues.md)), which cost the node cpu and
+the scan no time.
 
 ## Tests
 

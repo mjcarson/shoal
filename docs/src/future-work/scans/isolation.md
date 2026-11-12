@@ -228,6 +228,11 @@ cannot take every shard's class, is a later addition that changes no frame.
   that wait; nothing here shares out the link itself, which
   [M24](milestones.md#m24-scans-on-one-node)'s evidence measures with the foreground on the scan's
   own client.
+- **Measured at [M24's exit](m24-exit.md) (2026-11-12).** A scan of resident rows filled a gigabit,
+  110.6 MiB a second of rows, and its client's own cell went from a read p99 of 0.46 ms to 1.6 ms, 3.5
+  times, and an insert p99 1.63 times: milliseconds where the other store went to 200 ms, and over the
+  budget all the same ([item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it)). A scan of archived rows, paced by
+  its device, put 4.8 MiB a second on the wire and moved neither.
 
 ### Leaders and followers
 
@@ -317,6 +322,7 @@ the Optane and a disk.
 | Test | Gate | Proves |
 | --- | --- | --- |
 | `a_scan_beside_the_reference_cell_holds_its_budget` | M23 | The lab's run: the cell's p99s within the budget, by the rule above. An exit, not a unit test. **Lab exit**, recorded in [M23's exit](m23-exit.md#the-rounds-again) ([Resolved #360](../../appendix/resolved/lab-exit-rows.md)) |
+| `a_clients_scan_beside_the_reference_cell_holds_its_budget` | M24 | The lab's run of a client's scan over the wire to a standalone node, the cell on the scan's own client and link: within the budget beside a scan of archived rows, **over it beside a scan of resident rows, which fills the link** ([item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it), the user's to decide). An exit, not a unit test. **Lab exit**, recorded in [M24's exit](m24-exit.md) |
 | `a_scan_never_causes_a_resident_eviction` | M23 | A scan of a table larger than memory moves no `Resident` counter |
 | `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` | M23 | A page that cannot draw within 250 ms is refused `Shedding`, and nothing is allocated past the budget |
 | `a_scan_reads_only_in_idle_time_or_its_trickle` | M23 | With a foreground read always in flight, a scan reads at its trickle and no faster |

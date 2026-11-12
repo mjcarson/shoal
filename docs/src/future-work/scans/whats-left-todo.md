@@ -410,7 +410,21 @@ second before and 8,064 after. The same cell reading alone and the storage-free 
 beside it, since the cell's writes wait on a sync that would hide a small cost a query; both within,
 the reads-only arm over twenty-four rounds once its first eight left its mean 2.8% apart inside
 overlapping ranges. M24's comparison in the read relay and its arm in the loop's dispatch cost a query
-nothing these arms can see, and nothing was filed. What is left of the gate is the lab exit.
+nothing these arms can see, and nothing was filed. ~~What is left of the gate is the lab exit.~~
+
+**The exit's rounds on the lab are run** since 2026-11-12, their box green ([M24's exit](m24-exit.md)).
+Eight rounds of a client's scan over the wire to a standalone node on titan, the reference cell on the
+scan's own client on europa, every scan handing out every row once. Beside a scan of archived rows the
+budget held, in rows, in partitions, filtered and projected. **Beside a scan of resident rows it
+missed**: nothing paces a resident row, the scan filled the gigabit link, and the cell's read p99 rose
+3.5 times and its insert p99 1.63 times.
+[Item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it) is that
+miss, drawn between the exit and the gate: **M24 is not marked delivered until the user decides what
+the budget asks of a link**. The exit also priced [item 386](../../appendix/known-issues.md), a page shed
+for nearly every page answered at the client's defaults on five shards, and found
+[O178](../../appendix/optimizations.md#o178-a-clients-connection-probes-three-in-a-hundred-of-its-small-answers-for-a-loss-that-did-not-happen),
+a client's connection probing its small answers for a loss that did not happen, optional and drawn under
+*Found on the way*. Its node and driver add seven tests, which takes the count to 3,210.
 
 ```mermaid
 flowchart LR
@@ -424,10 +438,11 @@ flowchart LR
     S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
     Run24["✅ The workspace run, the counts,<br>a security review"]:::done
     AB24["✅ The reference cell before<br>and after, on a Zen1 host"]:::done
-    Exit24["The exit's rounds<br>on the lab"]
+    Exit24["✅ The exit's rounds<br>on the lab"]:::done
+    I390["Item 390: a resident scan fills<br>its client's link"]
     M24["M24 Scans on<br>one node"]
     S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
-    S6 --> Run24 --> AB24 --> Exit24 --> M24
+    S6 --> Run24 --> AB24 --> Exit24 --> I390 --> M24
 ```
 
 ## The work beside the gates
@@ -560,6 +575,7 @@ flowchart LR
         O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
         O176["O176 A scan's spec copied a page<br>and read again a tablet (optional)"]:::optional
         O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
+        O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
     end
 ```
 
@@ -959,7 +975,8 @@ flowchart TB
         S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
         Run24["✅ The workspace run, the counts,<br>a security review"]:::done
         AB24["✅ The reference cell before<br>and after, on a Zen1 host"]:::done
-        Exit24["The exit's rounds<br>on the lab"]
+        Exit24["✅ The exit's rounds<br>on the lab"]:::done
+        I390["Item 390: a resident scan fills<br>its client's link"]
     end
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]
@@ -1043,6 +1060,7 @@ flowchart TB
         O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
         O176["O176 A scan's spec copied a page<br>and read again a tablet (optional)"]:::optional
         O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
+        O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR
@@ -1093,7 +1111,7 @@ flowchart TB
     X19 --> O162 --> m24steps
     X19 --> Floor --> m24steps
     S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
-    S6 --> Run24 --> AB24 --> Exit24 --> M24
+    S6 --> Run24 --> AB24 --> Exit24 --> I390 --> M24
     M24 --> after24
     Q38 --> M25
     Q39 --> M25

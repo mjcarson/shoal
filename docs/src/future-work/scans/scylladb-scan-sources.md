@@ -309,7 +309,9 @@ scan, beside the cell, read about 460 MiB a second a node, a third of the table'
   inferred from the tail's shape, not measured. Shoal's client already holds `networking.rto_min`,
   5 ms, on a foreground connection, and [W7](isolation.md#network) puts a scan on connections of its
   own that keep the kernel's. Neither shares out the link, which is why M24's evidence now asks for
-  the budget with the foreground on the scan's own client.
+  the budget with the foreground on the scan's own client. [M24's exit](m24-exit.md) ran it
+  (2026-11-12): a Shoal scan of resident rows filled the link too, and its client's read p99 rose 3.5
+  times, to 1.6 ms, with no wait of 200 ms.
 - **ScyllaDB's foreground was faster than Shoal's before any scan.** At the same level on the same
   hosts, ScyllaDB's cell had a read p99 of 1.15 ms before the scan and 2.7 ms during it; X16's had
   6.6 ms before a scan and 7.7 ms alone, its median 0.43 ms, below ScyllaDB's 0.57. A Python client

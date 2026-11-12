@@ -6190,7 +6190,7 @@ of four with its range:
 | **Depends on** | F144 |
 | **Blocks** | Nothing |
 | **Tradeoff** | None known; a cursor in `RangeParts` is the object store's reads' too, which take few parts and gain nothing |
-| **Benchmark** | M24's lab exit, a scan in partitions of the cell's small rows: the node's cpu a row against a scan in rows |
+| **Benchmark** | M24's lab exit, a scan in partitions of the cell's small rows: the node's cpu a row against a scan in rows. [Measured there](../future-work/scans/m24-exit.md#what-a-row-costs-a-scan-alone) (2026-11-12) at a kibibyte a row, one a partition: the node's threads spent 23.2 µs a row in partitions against 22.4 in rows, 1.04 times, the ranges disjoint, on a scan its device held to 17,000 rows a second |
 
 ### O176. A scan's spec is copied for every page and read again for every tablet
 
@@ -6202,7 +6202,7 @@ of four with its range:
 | **Depends on** | F143, F144 |
 | **Blocks** | Nothing |
 | **Tradeoff** | The typed spec is the schema's, so the task that carries it is generic over the database where today it carries bytes |
-| **Benchmark** | M24's lab exit's filtered arm with a filter of some thousands of values, the node's cpu a page |
+| **Benchmark** | M24's lab exit's filtered arm with a filter of some thousands of values, the node's cpu a page. [The exit's](../future-work/scans/m24-exit.md) filter was one value, so it priced nothing here |
 
 ### O177. Small copies a chunk and a row in a scan's answer, and shoalctl formats every row again at each page
 
@@ -6214,4 +6214,16 @@ of four with its range:
 | **Depends on** | F143, F145, F146 |
 | **Blocks** | Nothing |
 | **Tradeoff** | None known for the first two; shoalctl's view needs a cap on the rows it keeps, which is a choice of what a reader may scroll back to |
-| **Benchmark** | M24's lab exit: the client's cpu a row, in rows and in partitions |
+| **Benchmark** | M24's lab exit: the client's cpu a row, in rows and in partitions. [Measured there](../future-work/scans/m24-exit.md#what-a-row-costs-a-scan-alone) (2026-11-12): 0.69 µs a row in rows and 0.77 in partitions, 1.12 times, the ranges disjoint |
+
+### O178. A client's connection probes three in a hundred of its small answers for a loss that did not happen
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, any time. Found by [M24's lab exit](../future-work/scans/m24-exit.md#the-link) (2026-11-12), in both hosts' TCP counters; nothing is built for it |
+| **Impact** | A client's connection holds `networking.rto_min`, 5 ms, until it carries an object ([Resolved #304](resolved/lone-frame-loss-probe.md)), so the kernel probes a lone answer it has not heard acknowledged after about that long. Beside the reference cell at sixteen in flight, 1,400 operations a second, titan's node resent 40 segments a second, every one a loss probe and every one answered by the client as a duplicate (`TCPLossProbes` 4,008 and `TCPDSACKRecv` 4,008 on the node over 100 s, `TCPDSACKOldSent` 4,005 on the client): about three answers in a hundred sent twice. A scan alone, on connections that keep the kernel's minimum, resent nothing. The cost seen is a small segment each; whether a probe ever holds an answer back was not measured |
+| **Difficulty** | Low to try: the minimum is a setting. What to set it to is the question, since Resolved #304 measured what the kernel's 200 ms costs a strong read beside a full link |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A longer minimum is a longer wait for an answer that was lost |
+| **Benchmark** | The exit's control arm (`m24-exit-lab.sh`, the cell alone) at two values of `networking.rto_min`, the node's resent segments and the cell's p99 beside each |

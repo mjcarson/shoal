@@ -175,7 +175,8 @@ A query's path gained one comparison of a frame's type in the read relay and one
 dispatch. A scan's answer is written from the buffers its page was read into, as an object read's is.
 ~~Nothing was timed here: M24's exit measures the reference cell before and after these changes on a
 Zen1 host, and a scan's rate over the wire on the lab.~~ The reference cell is measured since
-2026-11-12, below; a scan's rate over the wire is the lab exit's.
+2026-11-12, below; a scan's rate over the wire is the lab exit's
+([M24's exit](../future-work/scans/m24-exit.md), run the same day).
 
 ### The reference cell before and after M24
 

@@ -170,8 +170,13 @@ in partitions, and then answered a fraction of them.
 Nothing on a query's path changed, and a scan in partitions does what it did. A scan in rows adds the
 encoder's work to each page, a chunk a step in the scan queue. Nothing was timed here. X17 measured
 the shape before it was built: rows cost the shard 80 to 280 ns each, 1.3 to 2.9 times what decoding
-partitions costs a client. M24's lab exit measures a client's cpu a row in rows and in partitions, and
-the bytes each puts on the wire.
+partitions costs a client. ~~M24's lab exit measures a client's cpu a row in rows and in partitions, and
+the bytes each puts on the wire.~~ [M24's lab exit](../future-work/scans/m24-exit.md#what-a-row-costs-a-scan-alone)
+measured it (2026-11-12, titan the node, europa the client, `performance`), a scan alone of a million
+kibibyte rows, one a partition: in rows a row cost the client 0.69 µs and 1,085 bytes of wire, in
+partitions 0.77 µs and 1,133 bytes; a filter keeping a row in a hundred and a projection of two
+fields each read every record at the unfiltered scan's rate, and put 1% and 3.4% of its bytes on the
+wire.
 
 ## Tests
 

@@ -1051,7 +1051,13 @@ rather than from the diff:
   `tables.handle` and answering a standalone read is the shape. Since
   [F65](../features/query-figures-home-tab.md) a standalone node's shards do count what its
   clients were answered, since the meter sits on every client connection; nothing reads it
-  there yet, for the same reason.
+  there yet, for the same reason. [M24's lab exit](../future-work/scans/m24-exit.md) (2026-11-12) met
+  it: a standalone node's scan, step and eviction figures are read only in process
+  (`ShoalPool::read_verb`), so the exit's node, `m24-node`, wrote them to a file each second. And
+  `shoaladm bench` cannot drive a client's scan beside a cell: it scans by the admin walk, and
+  `--addr` refuses every event, which is why that exit has a driver of its own. A standalone
+  `Stats` read and a `scan` event that takes the client's driver are the two things that would let
+  the bench run that exit.
 - **An export.** The figures are a read a tool polls, not a metrics endpoint; a Prometheus or
   OTLP exporter reading the tracker's output on the control thread is the shape
   ([Observability](#observability)).

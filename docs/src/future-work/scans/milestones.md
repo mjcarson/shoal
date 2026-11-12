@@ -272,6 +272,13 @@ foreground on the scan's own client and link too, as [X20](scylladb-scan-sources
 rounds carrying rows had it, with the hosts' TCP counters read beside it; and the scan's rate a node
 reported.
 
+**The exit was run on 2026-11-12** ([M24's exit](m24-exit.md)): eight rounds, titan the node and
+europa the client over 1 GbE. Beside a scan of archived rows the budget held, in rows, in partitions,
+filtered and projected, with no eviction pass and no long step at the median. **Beside a scan of
+resident rows it missed**: the scan filled the link and the cell's read p99 rose 3.5 times
+([item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it)). M24 is not marked delivered: what the clause
+asks of the link is [the user's to decide](m24-exit.md#for-the-user-to-decide).
+
 *Not at this gate*: a cluster, a listing, an ordered scan.
 
 ### M25. Scans across a cluster

@@ -181,7 +181,9 @@ past a page, what is held is a count and not a time, by
 `an_archived_partition_past_a_page_is_read_a_record_at_a_time`: the tests' big group, 600 rows of a
 kibibyte archived as about ten records, scanned in pages of 128 KiB, reads no more than its archive's
 bytes and one record, where reading the partition again for every page would read it about five
-times. Nothing was timed here; the gate's lab exit measures a scan's rate.
+times. Nothing was timed here; the gate's lab exit measured a scan's rate
+([M24's exit](../future-work/scans/m24-exit.md)), on a table of one row a partition, so no partition
+was split in it.
 
 ## Tests
 

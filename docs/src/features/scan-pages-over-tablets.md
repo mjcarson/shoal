@@ -174,8 +174,8 @@ Nothing on a query's path changed: the loop's dispatch gained two arms, and a cl
 one addition. A page's cost a tablet that holds something is a walk's page of it. What a scan saves is
 between the tablets: a scan of an empty table of 4,096 tablets on a node of two executors is two pages
 that read nothing, where it was 4,096 pages, each a turn of the second inbox. The gate's lab exit
-measures a scan's rate and its cost beside the foreground
-([Finishing M24](../future-work/scans/whats-left-todo.md#finishing-m24)).
+measured a scan's rate and its cost beside the foreground
+([M24's exit](../future-work/scans/m24-exit.md), 2026-11-12).
 
 ## Tests
 

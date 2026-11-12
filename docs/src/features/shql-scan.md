@@ -152,7 +152,7 @@ M25.
 
 ## Performance
 
-Nothing on a query's path changed. `SCAN`'s own rate is the driver's, measured at M24's lab exit.
+Nothing on a query's path changed. `SCAN`'s own rate is the driver's, measured at [M24's lab exit](../future-work/scans/m24-exit.md) (2026-11-12).
 
 ## Tests
 
