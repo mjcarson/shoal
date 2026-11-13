@@ -95,6 +95,10 @@ CORES=${CORES:-5}
 NODE_MEMORY=${NODE_MEMORY:-6Gi}
 # extra lines for the node's `scans:` section, every setting its default when empty
 SCANS=${SCANS:-}
+# extra lines for the node's `resources:` section, and its allocator's purge delay, an arm's own in
+# the sweep (item 391)
+RESOURCES_EXTRA=${RESOURCES_EXTRA:-}
+PURGE_DELAY=${PURGE_DELAY:-100}
 # the rows, the cell's depth and the windows
 CELL_ROWS=${CELL_ROWS:-100000}
 TAGGED_ROWS=${TAGGED_ROWS:-1000000}
@@ -259,6 +263,7 @@ resources:
   cores: $CORES
   memory: $NODE_MEMORY
   node_memory: $NODE_MEMORY
+$(printf '%s\n' "$RESOURCES_EXTRA" | tr ';' '\n' | sed '/^ *$/d; s/^ */  /')
 networking:
   interface: $NODE_ADDR
   port: $PORT
@@ -351,7 +356,7 @@ node_up() {
     on "$NODE_HOST" "sudo systemd-run --quiet --unit=$UNIT --collect --uid=shoal --gid=shoal \
         -p LimitMEMLOCK=infinity -p LimitNOFILE=1048576 -p KillSignal=SIGTERM -p TimeoutStopSec=180 \
         -p WorkingDirectory=$STAGE -p StandardOutput=append:$STAGE/node.log -p StandardError=append:$STAGE/node.log \
-        --setenv=MIMALLOC_PURGE_DELAY=100 \
+        --setenv=MIMALLOC_PURGE_DELAY=$PURGE_DELAY \
         $STAGE/m24-node --conf $STAGE/shoal.yml --figures $STAGE/figures/$nu_label.jsonl" || die "the node's unit did not start"
     nu_tries=0
     while [ "$(node_served)" = "$nu_seen" ]; do
@@ -413,7 +418,8 @@ driver() {
         --password-file "$LAB/run/exit.pw" "$@"
 }
 
-# one arm: its label, its way, then any of `alone`, `resident`, `streams=<n>` and `repeat=<secs>`
+# one arm: its label, its way, then any of `alone`, `resident`, `streams=<n>`, `repeat=<secs>` and
+# `page=<rows>/<answer bytes>`
 arm() {
     ar_label=$1; ar_way=$2; shift 2
     ar_flags=""
@@ -421,6 +427,8 @@ arm() {
         case $ar_flag in
             streams=*) ar_flags="$ar_flags --streams ${ar_flag#streams=}" ;;
             repeat=*) ar_flags="$ar_flags --repeat-for ${ar_flag#repeat=}" ;;
+            page=*) ar_page=${ar_flag#page=}
+                ar_flags="$ar_flags --page-rows ${ar_page%/*} --page-bytes ${ar_page#*/}" ;;
             *) ar_flags="$ar_flags --$ar_flag" ;;
         esac
     done
@@ -536,9 +544,22 @@ round_pace() {
                 fresh_node "r$rd-pace-$rp_tag"
                 arm "r$rd-pace-$rp_tag" "$rp_tag" resident "repeat=$(share_secs "$rp_value")" ;;
             *)
-                SCANS="link_share: $rp_value"
+                # a share, then any of what item 391's diagnostic moves an arm by
+                rp_share=${rp_value%%,*}
+                RESOURCES_EXTRA=""; PURGE_DELAY=100; rp_flags=""
+                for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
+                    case $rp_opt in
+                        purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
+                        iowq=*) RESOURCES_EXTRA="io_worker_cpus: ${rp_opt#iowq=}" ;;
+                        page=*) rp_flags="$rp_flags $rp_opt" ;;
+                        *) die "an item of SHARES names $rp_opt, which no arm moves" ;;
+                    esac
+                done
+                SCANS="link_share: $rp_share"
                 fresh_node "r$rd-pace-$rp_tag"
-                arm "r$rd-pace-$rp_tag" rows resident ;;
+                # shellcheck disable=SC2086
+                arm "r$rd-pace-$rp_tag" rows resident $rp_flags
+                RESOURCES_EXTRA=""; PURGE_DELAY=100 ;;
         esac
     done
     samplers_stop

@@ -14,7 +14,7 @@
 //! with no cell. `refused` proves a principal with `read` and no `scan` is refused a scan by name.
 
 use clap::{Args, Parser, Subcommand};
-use shoal::client::scans::Scan;
+use shoal::client::scans::{Scan, ScanBuilder};
 use shoal::shared::auth::Credentials;
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::{Errors, Shoal};
@@ -160,6 +160,43 @@ struct RunArgs {
     /// sends little still has seconds of the cell beside it (F147's sweep)
     #[arg(long)]
     repeat_for: Option<u64>,
+    /// The rows a page may hand out, the client's default when not named (item 391's diagnostic)
+    #[arg(long)]
+    page_rows: Option<u32>,
+    /// The bytes a page's answer may reach, the client's default when not named
+    #[arg(long)]
+    page_bytes: Option<u32>,
+}
+
+/// What an arm asks of its scan's pages: its streams a shard and its pages' bounds, each the
+/// client's default when not named
+#[derive(Clone, Copy, Debug, Default)]
+struct Shape {
+    /// The scan's streams a shard
+    streams: Option<usize>,
+    /// The rows a page may hand out
+    page_rows: Option<u32>,
+    /// The bytes a page's answer may reach
+    page_bytes: Option<u32>,
+}
+
+impl Shape {
+    /// A scan's builder asked for this shape
+    ///
+    /// # Arguments
+    ///
+    /// * `builder` - The scan's builder
+    fn on<'a, T>(self, mut builder: ScanBuilder<'a, ScanLabClient, T>) -> ScanBuilder<'a, ScanLabClient, T> {
+        // its streams a shard, when named
+        if let Some(streams) = self.streams {
+            builder = builder.streams_per_shard(streams);
+        }
+        // its pages' bounds, zero for a page's default
+        if self.page_rows.is_some() || self.page_bytes.is_some() {
+            builder = builder.page(self.page_rows.unwrap_or(0), self.page_bytes.unwrap_or(0), 0);
+        }
+        builder
+    }
 }
 
 /// The milliseconds since the epoch, or zero before it
@@ -474,13 +511,13 @@ async fn drive<T>(
 ///
 /// * `client` - The client the cell shares
 /// * `way` - How the scan reads
-/// * `streams` - Its streams a shard, when named
+/// * `shape` - Its streams a shard and its pages' bounds, when named
 /// * `progress` - Where its rows, bytes and pages are counted
 /// * `stop` - Set to end it early
 async fn scan(
     client: &Shoal<ScanLabClient>,
     way: Way,
-    streams: Option<usize>,
+    shape: Shape,
     progress: &Progress,
     stop: &AtomicBool,
 ) -> ScanOutcome {
@@ -495,11 +532,7 @@ async fn scan(
         // every row, in rows or in partitions
         Way::Rows | Way::Partitions => {
             let what = if way == Way::Partitions { TaggedScan::new().partitions() } else { TaggedScan::new() };
-            let mut builder = client.scan(what);
-            if let Some(streams) = streams {
-                builder = builder.streams_per_shard(streams);
-            }
-            match builder.start().await {
+            match shape.on(client.scan(what)).start().await {
                 Ok(scan) => drive(scan, |row: &Tagged| row.id, progress, stop).await,
                 Err(error) => failed(error),
             }
@@ -510,22 +543,14 @@ async fn scan(
                 tag: Some(vec![KEPT_TAG]),
                 ..Default::default()
             };
-            let mut builder = client.scan(TaggedScan::new().filters(filter));
-            if let Some(streams) = streams {
-                builder = builder.streams_per_shard(streams);
-            }
-            match builder.start().await {
+            match shape.on(client.scan(TaggedScan::new().filters(filter))).start().await {
                 Ok(scan) => drive(scan, |row: &Tagged| row.id, progress, stop).await,
                 Err(error) => failed(error),
             }
         }
         // every row as its id and tag
         Way::Projected => {
-            let mut builder = client.scan(TaggedScan::new().projection::<TaggedTag>());
-            if let Some(streams) = streams {
-                builder = builder.streams_per_shard(streams);
-            }
-            match builder.start().await {
+            match shape.on(client.scan(TaggedScan::new().projection::<TaggedTag>())).start().await {
                 Ok(scan) => drive(scan, |row: &TaggedTag| row.id, progress, stop).await,
                 Err(error) => failed(error),
             }
@@ -649,6 +674,7 @@ async fn run(args: &RunArgs) -> Result<(), Failure> {
     let cpu_before = process_cpu_ms();
     // the middle window: the scan to its end or its bound, or a control's fixed seconds
     let scan_stop = Arc::new(AtomicBool::new(false));
+    let shape = Shape { streams: args.streams, page_rows: args.page_rows, page_bytes: args.page_bytes };
     let outcome = if args.way.scans() {
         let bound = Duration::from_secs((args.during.max(1) * 10).max(args.repeat_for.unwrap_or(0) * 2));
         // one pass, or passes until the repeat's seconds are up, each whole and folded into one
@@ -656,7 +682,7 @@ async fn run(args: &RunArgs) -> Result<(), Failure> {
             let began = Instant::now();
             let mut outcome = ScanOutcome::default();
             loop {
-                outcome.absorb(&scan(&client, args.way, args.streams, &progress, &scan_stop).await);
+                outcome.absorb(&scan(&client, args.way, shape, &progress, &scan_stop).await);
                 let more = args.repeat_for.is_some_and(|secs| began.elapsed() < Duration::from_secs(secs));
                 if !more || outcome.error.is_some() || scan_stop.load(Ordering::Relaxed) {
                     break outcome;

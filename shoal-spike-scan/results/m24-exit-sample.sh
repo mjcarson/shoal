@@ -14,6 +14,8 @@
 # - `# disk`: /proc/diskstats' line of every whole NVMe (never an LV: only the device counts flushes)
 # - `# nstat`: the host's Tcp and TcpExt counters, absolute
 # - `# threads <pid|none>`: one line a thread of the node, `<tid> <cpu> <utime> <stime> <comm>`
+# - `# sched`: one line a thread of the node, `<tid> <on cpu ns> <waiting to run ns> <timeslices>`,
+#   its /proc schedstat, so a thread kept off its cpu by another is seen (item 391)
 # - `# ss`, every fifth sample: the port's established connections, two lines each
 set -u
 deadline=$1
@@ -51,6 +53,11 @@ $(cat /sys/class/net/"$nic"/statistics/rx_packets) $(cat /sys/class/net/"$nic"/s
             # shellcheck disable=SC2086
             set -- $rest
             echo "${task##*/} ${37} ${12} ${13} $comm"
+        done
+        echo "# sched"
+        for task in /proc/"$pid"/task/*; do
+            read -r sched < "$task/schedstat" 2>/dev/null || continue
+            echo "${task##*/} $sched"
         done
     fi
     # every connection of the node's port, either end, less often: it is the long section

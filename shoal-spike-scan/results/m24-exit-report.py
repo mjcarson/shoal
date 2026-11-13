@@ -67,7 +67,7 @@ def samples(path):
                 if cur is not None:
                     out.append(cur)
                 at = float(line[2:])
-                cur = {"at": at, "nic": None, "tcp": {}, "threads": {}, "disk": None, "cpu": {}}
+                cur = {"at": at, "nic": None, "tcp": {}, "threads": {}, "disk": None, "cpu": {}, "sched": {}}
                 section = None
             elif line.startswith("# "):
                 section = line[2:].split()[0]
@@ -89,6 +89,11 @@ def samples(path):
                 # reads, sectors read, writes, sectors written, flushes of the whole device
                 if cur["disk"] is None and len(parts) >= 17:
                     cur["disk"] = [int(parts[3]), int(parts[5]), int(parts[7]), int(parts[9]), int(parts[14])]
+            elif section == "sched":
+                parts = line.split()
+                # a thread's ns on its cpu and ns waiting to run (item 391)
+                if len(parts) >= 3:
+                    cur["sched"][parts[0]] = (int(parts[1]), int(parts[2]))
             elif section == "stat":
                 parts = line.split()
                 # busy ticks: everything but idle and iowait
@@ -129,6 +134,18 @@ def host_window(series, start, end):
             by_name[kind] = by_name.get(kind, 0) + took
     out["node_cpu_secs"] = ticks / 100.0
     out["node_cpu_by"] = {kind: took / 100.0 for kind, took in by_name.items() if took}
+    # how long the node's threads waited to run, the shards' apart: a thread kept off its cpu by
+    # another (item 391), in milliseconds a second; none from a sampler that read no schedstat
+    if a.get("sched") and b.get("sched"):
+        waited, shards = 0, 0
+        for tid, (_, end_wait) in b["sched"].items():
+            if tid in a["sched"]:
+                took = end_wait - a["sched"][tid][1]
+                waited += took
+                if b["threads"].get(tid, (0, ""))[1].startswith("unnamed"):
+                    shards += took
+        out["run_delay_ms_per_s"] = waited / 1e6 / secs
+        out["shard_run_delay_ms_per_s"] = shards / 1e6 / secs
     if a["disk"] and b["disk"]:
         out["disk"] = [y - x for x, y in zip(a["disk"], b["disk"])]
     return out
@@ -327,8 +344,8 @@ def pace_report(data):
           "range is disjoint from the control's.\n")
     print("| Share | Scan, s | MiB/s of bodies | titan sent MiB/s | Read p99 before, µs | During, µs | Read ratio | "
           "vs control | Insert p99 before, µs | During, µs | Insert ratio | vs control | Budget | "
-          "titan resent /s | Steps past 100 µs, a 10,000 |")
-    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+          "titan resent /s | Steps past 100 µs, a 10,000 | Shards waiting to run, ms/s |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for tag in ["ctl"] + tags:
         rows = pick(arms, "pace-" + tag)
         if not rows:
@@ -358,7 +375,8 @@ def pace_report(data):
               f"{spread([a['read_p99'][1] for a in rows], 0)} | {spread([a['read_ratio'] for a in rows])} | "
               f"{vs('read_ratio')} | {spread([a['insert_p99'][0] for a in rows], 0)} | "
               f"{spread([a['insert_p99'][1] for a in rows], 0)} | {spread([a['insert_ratio'] for a in rows])} | "
-              f"{vs('insert_ratio')} | {', '.join(verdicts)} | {spread(resent, 1)} | {spread(steps, 1)} |")
+              f"{vs('insert_ratio')} | {', '.join(verdicts)} | {spread(resent, 1)} | {spread(steps, 1)} | "
+              f"{spread([get(a, 'titan', 'shard_run_delay_ms_per_s') for a in rows], 2)} |")
     print()
 
 

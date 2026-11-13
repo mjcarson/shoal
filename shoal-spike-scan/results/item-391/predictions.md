@@ -1,0 +1,57 @@
+# Item 391's diagnostic: predictions, written before the rounds
+
+Written 2026-11-13, before any round of the diagnostic (`PACE_ONLY=1 m24-exit-lab.sh` with the items
+below); a `QUICK` pass proves the arms run and is no measurement. The node, the driver, the hosts and
+the data are [the share's sweep](../../../docs/src/future-work/scans/link-pace.md#the-sweep)'s:
+
+- `m24-node` on titan, five shards on cpus 1 to 4 and 6, its NIC's interrupts on cpu 5;
+- `m24-exit` on europa;
+- a million resident tagged rows, the cell at sixteen in flight.
+
+Every arm is the cell beside a scan in rows at the default share, 25% of titan's gigabit, on a node
+made fresh and loaded, each moved by one thing. The control is the cell alone.
+
+The sweep found the cell's read p99 at 2.07 times beside that scan, about 0.4 ms over its own, raised
+the same every second while its median does not move. The shards are 11% busy, and another client's
+cell rises the same. Paced scans pass 100 µs in three times the share of their steps the unpaced scan
+does, and about 9% of those long steps took page faults, where the unpaced scan's took none.
+
+The sampler now reads each node thread's schedstat too, so a shard kept off its cpu by another thread
+is seen as its run delay.
+
+## The arms
+
+| Tag | Moved by | The cause it tests |
+| --- | --- | --- |
+| `p25` | nothing | The sweep's own arm again, the reference |
+| `purge25` | `MIMALLOC_PURGE_DELAY=-1`, the allocator never returning memory | A slow scan's buffers given back between its pages and faulted in again, which the unpaced scan, reusing them within the 100 ms delay, never meets |
+| `iowq25` | `resources.io_worker_cpus: spare`, io_uring's workers on cpus 5 and 7 | A shard kept off its cpu by its own io_uring workers, which run on it by default (F139) and appeared beside paced scans alone |
+| `bigpage25` | pages of 10,000 rows and 4 MiB of answer, against 1,000 and 1 MiB | A page's fixed costs: its admission, plan, capture and draws, a fifth as many a second |
+| `ctl` | no scan | The control |
+
+## Predictions
+
+1. **`p25` repeats the sweep's**: read p99 1.95 to 2.20 times, insert p99 1.10 to 1.30, the read
+   median within 15 µs of the control's.
+2. **`purge25` takes off part of the floor and not all**: read p99 1.4 to 1.8 times, its long steps
+   back to the unpaced scan's 30 to 40 in 10,000 and none faulted. Why part: only a tenth of the long
+   steps faulted, but a purge also shoots down every thread's TLB, which costs the cell's own reads
+   beside the scan's.
+3. **`iowq25` moves the read p99 little**, within 0.1 of `p25`, and the shards' run delay falls,
+   since the workers ran at about 2% of a cpu beside paced scans. Its insert p99 may rise, since a
+   sync sent from two cpus goes through two of the 970 EVO's queues (O147's A/B, O171).
+4. **`bigpage25` moves the read p99 little**, within 0.15 of `p25`: a page's fixed costs are a
+   capture of about 55 µs a page, and at a fifth of the pages a second that is 3 ms a second of
+   loop time less, across five shards.
+5. **The shards' run delay is under 1 ms a second in every arm**, the control's included: the node's
+   threads are the only work on their cpus but for the sampler's cpu 7 and the NIC's cpu 5.
+
+## What would surprise
+
+- **None of the three moving the read p99 by more than 0.15**: then the floor is the scan's steps
+  themselves, beside the cell's own work on the same shards, and the next arm is a scan whose steps
+  run on cpus the cell's reads do not, which needs a node built for it.
+- **`purge25` curing the floor whole**: then item 391 is item 353's purge again, at a slower scan's
+  pace, and its cure is the allocator's, not the scan's.
+- **The shards' run delay in milliseconds a second beside a paced scan**: then something does keep
+  them off their cpus, and the run delay names which thread did.
