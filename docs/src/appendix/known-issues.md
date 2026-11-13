@@ -914,14 +914,24 @@ It has two parts, and only one is Shoal's.
     cpus, nor pages four times larger moved it. Ethernet flow control is off at both ends.
   - Any steady flow out of titan's NIC, paced or not, makes the packets behind it wait about half a millisecond at
     the tail. titan's NIC queue took bursts of up to 65 KB beside the paced scan.
-- **The insert rise is the scan's own.** Beside the bulk flow the cell's insert p99 held, 1.00 [0.99, 1.02] times;
-  beside the scan at the same rate it rose 1.27 [1.19, 1.29], the ranges disjoint. What differs: the bulk flow was
-  sent from the sampler's cpu, and the scan's frames are copied and segmented by the kernel on the shards' own cpus,
-  beside the scan's work there. Which of the two holds the inserts back is not separated.
+- **The insert rise is the scan's own work on the shards.** Beside the bulk flow the cell's insert p99 held, 1.00
+  [0.99, 1.02] times; beside the scan at the same rate it rose 1.27 [1.19, 1.29], the ranges disjoint. The same flow
+  sent from a shard's own cpu held them too, 1.02 [0.99, 1.02] and the node's own insert wait 1.00, where the scan
+  raised them 1.23 and 1.20: the kernel's transmit work on a shard's cpu is not it.
+- **On the node it is a write's wait for its fdatasync.** A `stage-profile` node split each write's time: beside the
+  scan its p99 rose in waiting for its sync (19.4 to 23.4 ms) and in the sync as the shard sees it (23.6 to 27.8),
+  not in its write (9.1 to 7.0); the cell alone's stayed flat. titan's NVMe flushed 478 times a second beside the
+  scan against 366 before, each faster (2.30 ms against 3.38): the drive is no slower, and the shard syncs its intent
+  log about 30% more often, in smaller pieces, for the same inserts. A shard's loop writes its staged intents after
+  any message that leaves its inbox empty (`shard.rs`, the flush after each message); a shard kept awake by a scan's
+  steps meets an empty inbox after more of its inserts than an idle one does, so its writes and syncs come smaller and
+  more often, and a write waits on a busier chain of syncs. That reading is the code's; the counts agree with it.
 
-**Fix direction:** the user's. The read part is the hosts' network path, which W7's budget can be judged against
-with a flow of the same rate as its twin, as M23's read clause was judged against a twin of its arm. The insert part is
-the node's, and the next arm that places it sends the bulk flow from a shard's cpu.
+**Fix direction:** the read part is judged against a flow of the same rate as its twin, decided with the user on
+2026-11-13, as M23's read clause was judged against a twin of its arm. The insert part's cure is the user's to choose:
+a standalone intent log grouping its writes into syncs by time, as [F98](../features/commit-delay-bounded-by-the-sync.md)
+bounds the cluster WAL's commit delay by its last sync, so a busy loop no longer splits them; or the flush made after a
+write's message alone, not after any message. A cluster node's writes go through the WAL, which already groups so.
 
 ### 386. A scan asks more pages of a connection than its node serves, on a node of more than a few executors
 

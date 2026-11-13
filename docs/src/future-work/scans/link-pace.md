@@ -213,9 +213,32 @@ together by `SO_MAX_PACING_RATE` as a scan's are, with no Shoal in them
   the ranges overlapping, and the ping with them. Any steady flow out of the lab's NICs makes what follows it wait
   about half a millisecond at the tail.
 - **The cell's inserts are the scan's to answer for**: the same flow leaves them where they were, and the scan
-  raises them 1.27 times, the ranges disjoint. The flow was sent from the sampler's cpu; a scan's frames are copied
-  and segmented by the kernel on the shards' own cpus, beside its work there. Which holds the inserts back is not
-  separated.
+  raises them 1.27 times, the ranges disjoint.
+
+### The insert part: the scan's work, and the intent log's syncs
+
+Three rounds with the same flow sent from a shard's own cpu (cpu 2) left the cell's inserts at 1.02 [0.99, 1.02] times
+and the node's own insert wait at 1.00, where the 25% scan raised them 1.23 [1.13, 1.61] and 1.20: the kernel's
+transmit work on a shard's cpu is not what costs the inserts.
+
+Then three rounds of a `stage-profile` node, each sampled write's time on the node split by stage, p99 in milliseconds:
+
+| Stage | The cell alone: before, during | Beside the 25% scan: before, during |
+| --- | --- | --- |
+| Written | 9.2, 8.8 | 9.1, 7.0 |
+| Waited for its sync | 18.4, 19.1 | 19.4, **23.4** |
+| Synced, as the shard sees it | 22.8, 23.3 | 23.6, **27.8** |
+| On the node | 38.9, 39.4 | 39.9, **44.2** |
+
+| titan's NVMe | The cell alone: before, during | Beside the 25% scan: before, during |
+| --- | --- | --- |
+| Flushes a second | 375, 375 | 366, **478** |
+| Milliseconds a flush | 3.30, 3.27 | 3.38, 2.30 |
+
+The drive is no slower beside the scan, each flush faster; the shard syncs its intent log about 30% more often for the
+same inserts, in smaller pieces, and a write waits on a busier chain of syncs. A shard's loop writes its staged
+intents after any message that leaves its inbox empty, and a loop a scan keeps awake meets an empty inbox after more
+of its inserts.
 
 ## The confirmation
 
