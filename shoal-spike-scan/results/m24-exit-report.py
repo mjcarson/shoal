@@ -362,7 +362,7 @@ def gather(caps):
         with open(run) as file:
             for line in file:
                 if line.startswith("mode the pace sweep, shares "):
-                    for item in line.split("shares ", 1)[1].split(",")[0].split():
+                    for item in line.split("shares ", 1)[1].split(", other client")[0].split():
                         tag, _, value = item.partition("=")
                         shares[tag] = value
     return {"arms": arms, "loads": loads, "shares": shares}
@@ -426,7 +426,7 @@ def pace_report(data):
                   if get(a, "titan", "tcp", "TcpRetransSegs") is not None else None for a in rows]
         steps = [ratio(get(a, "node", "past_wall") * 10000.0, get(a, "node", "steps"))
                  if get(a, "node", "steps") else None for a in rows]
-        label = "the control" if tag == "ctl" else shares.get(tag, tag)
+        label = "the control" if tag == "ctl" else f"{tag}: {shares.get(tag, tag)}"
         if tag.startswith("other"):
             label = f"{label}, another client's cell"
         elif tag in ("projected", "filtered"):
@@ -454,7 +454,7 @@ def pace_report(data):
         rows = [arm for arm in pick(arms, "pace-" + tag) if arm.get("node_waits")]
         if not rows:
             continue
-        label = "the control" if tag == "ctl" else shares.get(tag, tag)
+        label = "the control" if tag == "ctl" else f"{tag}: {shares.get(tag, tag)}"
         print(f"| {label} | {spread([get(a, 'node_waits_before', 'get_p99_us') for a in rows], 0)} | "
               f"{spread([get(a, 'node_waits', 'get_p99_us') for a in rows], 0)} | "
               f"{spread([a['read_p99'][0] for a in rows], 0)} | {spread([a['read_p99'][1] for a in rows], 0)} | "

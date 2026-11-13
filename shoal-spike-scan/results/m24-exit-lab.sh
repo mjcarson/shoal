@@ -149,7 +149,8 @@ snapshot_host() {
     on "$sn_host" "ls -d /xfs/shoal-m24* /optane/shoal-m24* $STAGE $OTHER_STAGE 2>/dev/null; ls /etc/sysctl.d | sort" > "$sn_dir/paths.txt"
     on "$sn_host" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; systemctl is-active shoal-tmdb; \
         systemctl is-active e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
-        cat /proc/sys/net/ipv4/tcp_slow_start_after_idle; ss -ltnH | grep -c ':$PORT '" > "$sn_dir/state.txt"
+        cat /proc/sys/net/ipv4/tcp_slow_start_after_idle; ss -ltnH | grep -c ':$PORT '; \
+        tc qdisc show dev \$(ip -o route get 172.16.2.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p') root | awk '{print \$2}'" > "$sn_dir/state.txt"
 }
 
 cmd_snapshot() {
@@ -513,6 +514,21 @@ round_figures() {
     on "$NODE_HOST" "sudo rm -f $STAGE/figures/r$rf_round-*.jsonl; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
 }
 
+# the node's NIC's root qdisc set for an arm (item 391), recorded; `default` puts back the host's own
+# (the kernel's net.core.default_qdisc, which `tc qdisc del` restores), which every way out does
+qdisc_set() {
+    qs_kind=$1
+    if [ "$qs_kind" = default ]; then
+        on "$NODE_HOST" "sudo tc qdisc del dev $NODE_NIC root 2>/dev/null; true"
+        [ -f "$LAB/run/qdisc-changed" ] && changed "$NODE_HOST: $NODE_NIC's root qdisc put back to the host's default"
+        rm -f "$LAB/run/qdisc-changed"
+    else
+        on "$NODE_HOST" "sudo tc qdisc replace dev $NODE_NIC root $qs_kind" || die "$NODE_HOST refused qdisc $qs_kind"
+        touch "$LAB/run/qdisc-changed"
+        changed "$NODE_HOST: $NODE_NIC's root qdisc $qs_kind"
+    fi
+}
+
 # a round of the share's sweep: each share's node made fresh and loaded, and the cell beside a scan
 # of its resident rows; and the cell alone on a node made fresh and loaded, the round's control
 round_pace() {
@@ -546,19 +562,29 @@ round_pace() {
             *)
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
-                RESOURCES_EXTRA=""; PURGE_DELAY=100; rp_flags=""
+                RESOURCES_EXTRA=""; PURGE_DELAY=100; rp_flags=""; rp_qdisc=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
                         iowq=*) RESOURCES_EXTRA="io_worker_cpus: ${rp_opt#iowq=}" ;;
                         page=*) rp_flags="$rp_flags $rp_opt" ;;
+                        qdisc=*) rp_qdisc=${rp_opt#qdisc=} ;;
                         *) die "an item of SHARES names $rp_opt, which no arm moves" ;;
                     esac
                 done
-                SCANS="link_share: $rp_share"
-                fresh_node "r$rd-pace-$rp_tag"
-                # shellcheck disable=SC2086
-                arm "r$rd-pace-$rp_tag" rows resident $rp_flags
+                [ -n "$rp_qdisc" ] && qdisc_set "$rp_qdisc"
+                # a share of `cell` is the cell alone, a control under what the item moves
+                if [ "$rp_share" = cell ]; then
+                    SCANS=""
+                    fresh_node "r$rd-pace-$rp_tag"
+                    arm "r$rd-pace-$rp_tag" cell resident
+                else
+                    SCANS="link_share: $rp_share"
+                    fresh_node "r$rd-pace-$rp_tag"
+                    # shellcheck disable=SC2086
+                    arm "r$rd-pace-$rp_tag" rows resident $rp_flags
+                fi
+                [ -n "$rp_qdisc" ] && qdisc_set default
                 RESOURCES_EXTRA=""; PURGE_DELAY=100 ;;
         esac
     done
@@ -657,7 +683,7 @@ cmd_run() {
         on "$NODE_HOST" "uname -r; lscpu | grep 'Model name'"
         uname -r; lscpu | grep 'Model name'
     } > "$CAPS/run.txt"
-    trap 'samplers_stop; other_gone; node_gone; restore' EXIT
+    trap 'samplers_stop; other_gone; node_gone; qdisc_set default; restore' EXIT
     trap 'exit 143' INT TERM
     hold
     node_stage
