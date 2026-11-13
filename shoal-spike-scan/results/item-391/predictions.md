@@ -149,3 +149,21 @@ the 25% scan and the cell alone, three rounds.
     milliseconds each, `synced` within a tenth of its own before.
 15. **If `synced` grows instead**, a scan's work changes the drive's flushes: more of them, or later, and the
     next arm counts the device's flushes a second.
+
+## The stages' result corrected, and the polling test's predictions (2026-11-13, before any of its rounds)
+
+Prediction 14 held in part. Beside the scan a write's p99 on the node rose in waiting for its sync and in the sync as
+the shard sees it, not in its write and not in its staging. Its reading of more, smaller syncs did not hold: over the
+share's sweep's four rounds the scan arms flushed 0.80 to 0.93 times as often beside their scans, fewer, the drive no
+slower. The syncs come later. A sync is stamped issued before its submission reaches the ring and synced when its task
+runs again after the completion is reaped, and a shard's executor submits and reaps its ring only when it polls.
+
+The test: the glommio fork's `GLOMMIO_PREEMPT_ON_DEADLINE=1` (a diagnostic, `4fb93d2`) makes a preemption due once the
+shortest latency of the queues active now has passed since the last poll, where today the timer a poll armed for the
+queues active then decides, up to 100 ms. Arms on the stage-profile node: the 25% scan and the cell alone, each with
+the switch off and on, three rounds.
+
+16. **With the switch on, the 25% scan's insert rise is gone**: the cell's insert p99 within 1.10 times its before, the
+    node's own within 1.10, and a write's waited-for-its-sync and synced p99 within 2 ms of their before.
+17. **The cell alone is unchanged by the switch**, its insert and read p99 within the control's range.
+18. **The scan's read rise is unchanged by the switch**, about 2 times: that part is the network path's.

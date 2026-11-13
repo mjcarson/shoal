@@ -102,6 +102,8 @@ SCANS=${SCANS:-}
 # the sweep (item 391)
 RESOURCES_EXTRA=${RESOURCES_EXTRA:-}
 PURGE_DELAY=${PURGE_DELAY:-100}
+# an arm's own variable for the node's environment, KEY=VALUE, none unless an item names one
+NODE_ENV_EXTRA=${NODE_ENV_EXTRA:-}
 # the programs' features (`stage-profile` for item 391's write stages), and whether the node writes
 # each write's stages beside its figures, one in STAGE_SAMPLE kept, each shard handing them over
 # every STAGE_FLUSH_AT so a node stopped after an arm loses none of its scan's
@@ -368,7 +370,7 @@ node_up() {
     on "$NODE_HOST" "sudo systemd-run --quiet --unit=$UNIT --collect --uid=shoal --gid=shoal \
         -p LimitMEMLOCK=infinity -p LimitNOFILE=1048576 -p KillSignal=SIGTERM -p TimeoutStopSec=180 \
         -p WorkingDirectory=$STAGE -p StandardOutput=append:$STAGE/node.log -p StandardError=append:$STAGE/node.log \
-        --setenv=MIMALLOC_PURGE_DELAY=$PURGE_DELAY \
+        --setenv=MIMALLOC_PURGE_DELAY=$PURGE_DELAY ${NODE_ENV_EXTRA:+--setenv=$NODE_ENV_EXTRA} \
         ${STAGES:+--setenv=SHOAL_STAGE_SAMPLE=$STAGE_SAMPLE --setenv=SHOAL_STAGE_FLUSH_AT=$STAGE_FLUSH_AT} \
         $STAGE/m24-node --conf $STAGE/shoal.yml --figures $STAGE/figures/$nu_label.jsonl \
         ${STAGES:+--stages $STAGE/figures/$nu_label.stages}" || die "the node's unit did not start"
@@ -602,7 +604,7 @@ round_pace() {
             *)
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
-                RESOURCES_EXTRA=""; PURGE_DELAY=100; rp_flags=""; rp_qdisc=""; rp_bulk=""; rp_sendcpu=""
+                RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA=""; rp_flags=""; rp_qdisc=""; rp_bulk=""; rp_sendcpu=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
@@ -611,6 +613,7 @@ round_pace() {
                         qdisc=*) rp_qdisc=${rp_opt#qdisc=} ;;
                         bulk=*) rp_bulk=${rp_opt#bulk=} ;;
                         sendcpu=*) rp_sendcpu=${rp_opt#sendcpu=} ;;
+                        nodeenv=*) NODE_ENV_EXTRA=${rp_opt#nodeenv=} ;;
                         *) die "an item of SHARES names $rp_opt, which no arm moves" ;;
                     esac
                 done
@@ -631,7 +634,7 @@ round_pace() {
                     arm "r$rd-pace-$rp_tag" rows resident $rp_flags
                 fi
                 [ -n "$rp_qdisc" ] && qdisc_set default
-                RESOURCES_EXTRA=""; PURGE_DELAY=100 ;;
+                RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA="" ;;
         esac
     done
     samplers_stop
