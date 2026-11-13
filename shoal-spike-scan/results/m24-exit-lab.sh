@@ -25,8 +25,12 @@
 #
 #   - PACE_ONLY=1 sweeps the share: for each of SHARES (tag=value, `none=null` for no pace) a node
 #     made fresh with `scans.link_share: <value>` and loaded, and the cell beside a scan of its
-#     resident rows; then the cell alone on a node made fresh and loaded (the round's control). The
-#     shares' order reverses by round.
+#     resident rows; then the cell alone on a node made fresh and loaded (the round's control). A
+#     tag beginning `other` (`other25=25%`) is the cell driven from OTHER_HOST beside a scan from
+#     europa at that share, so a rise the share does not explain is placed on the node or on the
+#     scanning client's host; `projected` and `filtered` are the cell beside a projected or filtered
+#     scan of the resident rows, every row read and encoded by the node and almost nothing sent, so
+#     the node's own work is told from its sending. The shares' order reverses by round.
 #   - CONFIRM=1 is the exit's resident half again at the node's default share, and another client's
 #     cell: a node made fresh and loaded, then, their order alternating by round, the cell beside a
 #     resident scan in rows and in partitions, the cell alone (the control), a resident scan alone,
@@ -63,12 +67,19 @@ CHANGES=$OUT/m24-exit-host-changes.txt
 SAMPLER=${SAMPLER:-$REPO/shoal-spike-scan/results/m24-exit-sample.sh}
 REPORT=${REPORT:-$REPO/shoal-spike-scan/results/m24-exit-report.py}
 # the confirmation's other client, driving the cell from a host of its own
-if [ -n "${CONFIRM:-}" ]; then OTHER_HOST=${OTHER_HOST:-hyperion}; else OTHER_HOST=${OTHER_HOST:-}; fi
+# the sweep's shares, a tag and the setting's value each; a tag beginning `other` is another
+# client's cell beside a scan at that share, which says whether a scan's cost to the cell is the
+# node's or the scanning client's own host's
+SHARES=${SHARES:-none=null p125=12.5% p25=25% p50=50% p75=75% other25=25% projected=25% filtered=25%}
+case " $SHARES " in *" other"*) SHARES_OTHER=1 ;; *) SHARES_OTHER= ;; esac
+if [ -n "${CONFIRM:-}" ] || { [ -n "${PACE_ONLY:-}" ] && [ -n "$SHARES_OTHER" ]; }; then
+    OTHER_HOST=${OTHER_HOST:-hyperion}
+else
+    OTHER_HOST=${OTHER_HOST:-}
+fi
 OTHER_CPUS=${OTHER_CPUS:-4-7}
 OTHER_STAGE=/var/tmp/m24-exit-other
 HOSTS="europa titan${OTHER_HOST:+ $OTHER_HOST}"
-# the sweep's shares, a tag and the setting's value each
-SHARES=${SHARES:-none=null p125=12.5% p25=25% p50=50% p75=75%}
 # the node's host, its address on the lab's network, its NIC, and the driver's
 NODE_HOST=${NODE_HOST:-titan}
 NODE_ADDR=${NODE_ADDR:-172.16.2.4}
@@ -402,13 +413,14 @@ driver() {
         --password-file "$LAB/run/exit.pw" "$@"
 }
 
-# one arm: its label, its way, then any of `alone`, `resident` and `streams=<n>`
+# one arm: its label, its way, then any of `alone`, `resident`, `streams=<n>` and `repeat=<secs>`
 arm() {
     ar_label=$1; ar_way=$2; shift 2
     ar_flags=""
     for ar_flag in "$@"; do
         case $ar_flag in
             streams=*) ar_flags="$ar_flags --streams ${ar_flag#streams=}" ;;
+            repeat=*) ar_flags="$ar_flags --repeat-for ${ar_flag#repeat=}" ;;
             *) ar_flags="$ar_flags --$ar_flag" ;;
         esac
     done
@@ -504,16 +516,30 @@ round_pace() {
     samplers_start "$rd"
     for rp_item in $rp_items; do
         rp_tag=${rp_item%%=*}; rp_value=${rp_item#*=}
-        if [ "$rp_tag" = ctl ]; then
-            # every scan setting its default, and no scan
-            SCANS=""
-            fresh_node "r$rd-pace-ctl"
-            arm "r$rd-pace-ctl" cell resident
-        else
-            SCANS="link_share: $rp_value"
-            fresh_node "r$rd-pace-$rp_tag"
-            arm "r$rd-pace-$rp_tag" rows resident
-        fi
+        case $rp_tag in
+            ctl)
+                # every scan setting its default, and no scan
+                SCANS=""
+                fresh_node "r$rd-pace-ctl"
+                arm "r$rd-pace-ctl" cell resident ;;
+            other*)
+                # another client's cell beside a scan at the share, its middle window as long as a
+                # scan of the rows at that share takes
+                SCANS="link_share: $rp_value"
+                fresh_node "r$rd-pace-$rp_tag"
+                OTHER_DURING=$(share_secs "$rp_value")
+                other_arm "r$rd-pace-$rp_tag" "r$rd-pace-${rp_tag}scan" ;;
+            projected|filtered)
+                # every row read and encoded, almost nothing on the wire, scanned again and again
+                # for as long as a scan in rows takes at the share, so the cell has its seconds
+                SCANS="link_share: $rp_value"
+                fresh_node "r$rd-pace-$rp_tag"
+                arm "r$rd-pace-$rp_tag" "$rp_tag" resident "repeat=$(share_secs "$rp_value")" ;;
+            *)
+                SCANS="link_share: $rp_value"
+                fresh_node "r$rd-pace-$rp_tag"
+                arm "r$rd-pace-$rp_tag" rows resident ;;
+        esac
     done
     samplers_stop
     round_figures "$rd"
@@ -526,11 +552,18 @@ alone_secs() {
     python3 -I -c 'import json, sys; print(-(-json.load(open(sys.argv[1]))["scan"]["millis"] // 1000))' "$as_file" 2>/dev/null
 }
 
+# the seconds a scan of the tagged rows takes at a share of titan's gigabit, rounded up: a row is
+# about 1,085 bytes on the wire (M24's exit)
+share_secs() {
+    python3 -I -c 'import sys, math; pct = float(sys.argv[2].rstrip("%")); print(math.ceil(int(sys.argv[1]) * 1085 / (pct / 100 * 125e6)))' \
+        "$TAGGED_ROWS" "$1"
+}
+
 # another client's cell, driven from its own host, beside a scan of the resident rows from europa:
-# both started by the wall's clock, the cell's middle window as long as the round's scan alone took
+# both started by the wall's clock, the cell's middle window OTHER_DURING seconds, as long as the
+# scan is expected to take; its two captures' labels
 other_arm() {
-    oa_rd=$1
-    oa_cell="r$oa_rd-res-other"; oa_scan="r$oa_rd-res-otherscan"
+    oa_cell=$1; oa_scan=$2
     ARM_INDEX=$((ARM_INDEX + 1)); oa_index=$ARM_INDEX
     ARM_INDEX=$((ARM_INDEX + 1))
     oa_at=$(($(date +%s) + 20))
@@ -568,7 +601,7 @@ round_confirm() {
                 arm "r$rd-res-alone" rows alone resident
                 rc_secs=$(alone_secs "$rd"); [ -n "$rc_secs" ] && OTHER_DURING=$rc_secs ;;
             ctl) arm "r$rd-res-ctl" cell resident ;;
-            other) other_arm "$rd" ;;
+            other) other_arm "r$rd-res-other" "r$rd-res-otherscan" ;;
             *) arm "r$rd-res-$rc_way" "$rc_way" resident ;;
         esac
     done
@@ -592,7 +625,7 @@ cmd_run() {
         sha256sum "$BIN/m24-node" "$BIN/m24-exit"
         echo "node $NODE_HOST $NODE_ADDR:$PORT cores $CORES node_memory $NODE_MEMORY root $ROOT scans '${SCANS:-defaults}'"
         if [ -n "${PACE_ONLY:-}" ]; then
-            echo "mode the pace sweep, shares $SHARES"
+            echo "mode the pace sweep, shares $SHARES${OTHER_HOST:+, other client $OTHER_HOST cpus $OTHER_CPUS}"
         elif [ -n "${CONFIRM:-}" ]; then
             echo "mode the confirmation, scans '${CONFIRM_SCANS:-defaults}', other client $OTHER_HOST cpus $OTHER_CPUS"
         else

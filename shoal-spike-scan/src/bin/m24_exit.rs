@@ -156,6 +156,10 @@ struct RunArgs {
     /// starts with it ([F147](../../../docs/src/features/scan-link-pace.md)'s other client)
     #[arg(long)]
     start_at: Option<u64>,
+    /// Scan the table whole again and again until this many seconds have passed, so a scan that
+    /// sends little still has seconds of the cell beside it (F147's sweep)
+    #[arg(long)]
+    repeat_for: Option<u64>,
 }
 
 /// The milliseconds since the epoch, or zero before it
@@ -646,8 +650,19 @@ async fn run(args: &RunArgs) -> Result<(), Failure> {
     // the middle window: the scan to its end or its bound, or a control's fixed seconds
     let scan_stop = Arc::new(AtomicBool::new(false));
     let outcome = if args.way.scans() {
-        let bound = Duration::from_secs(args.during.max(1) * 10);
-        let scanning = scan(&client, args.way, args.streams, &progress, &scan_stop);
+        let bound = Duration::from_secs((args.during.max(1) * 10).max(args.repeat_for.unwrap_or(0) * 2));
+        // one pass, or passes until the repeat's seconds are up, each whole and folded into one
+        let scanning = async {
+            let began = Instant::now();
+            let mut outcome = ScanOutcome::default();
+            loop {
+                outcome.absorb(&scan(&client, args.way, args.streams, &progress, &scan_stop).await);
+                let more = args.repeat_for.is_some_and(|secs| began.elapsed() < Duration::from_secs(secs));
+                if !more || outcome.error.is_some() || scan_stop.load(Ordering::Relaxed) {
+                    break outcome;
+                }
+            }
+        };
         tokio::pin!(scanning);
         let mut outcome = tokio::select! {
             outcome = &mut scanning => outcome,
@@ -659,8 +674,10 @@ async fn run(args: &RunArgs) -> Result<(), Failure> {
                 outcome
             }
         };
+        // every pass hands out every row once
         let (rows, sum) = args.way.expects(args.rows.tagged_rows);
-        (outcome.rows_expected, outcome.id_sum_expected) = (rows, sum);
+        let passes = outcome.passes.max(1);
+        (outcome.rows_expected, outcome.id_sum_expected) = (rows * passes, sum.wrapping_mul(passes));
         Some(outcome)
     } else {
         tokio::time::sleep(Duration::from_secs(args.during)).await;

@@ -423,9 +423,45 @@ pub struct ScanOutcome {
     pub longest_frame: u32,
     /// The driver process's cpu while it ran, in milliseconds
     pub cpu_ms: u64,
+    /// How many times the table was scanned whole, one unless an arm repeats its scan for a time
+    /// ([F147](../../docs/src/features/scan-link-pace.md)'s sweep)
+    #[serde(default)]
+    pub passes: u64,
 }
 
 impl ScanOutcome {
+    /// Fold another pass of the same scan into these: its counts summed, its first error kept, and
+    /// finished only if every pass finished
+    ///
+    /// # Arguments
+    ///
+    /// * `pass` - The pass
+    pub fn absorb(&mut self, pass: &ScanOutcome) {
+        // the first pass is taken whole
+        if self.passes == 0 {
+            *self = pass.clone();
+            self.passes = 1;
+            return;
+        }
+        self.passes += 1;
+        self.finished &= pass.finished;
+        if self.error.is_none() {
+            self.error.clone_from(&pass.error);
+        }
+        self.millis += pass.millis;
+        self.rows += pass.rows;
+        self.id_sum = self.id_sum.wrapping_add(pass.id_sum);
+        self.pages += pass.pages;
+        self.bytes += pass.bytes;
+        self.rows_read += pass.rows_read;
+        self.asked_again += pass.asked_again;
+        self.hosted_elsewhere += pass.hosted_elsewhere;
+        self.cut += pass.cut;
+        self.streams += pass.streams;
+        self.longest_frame = self.longest_frame.max(pass.longest_frame);
+        self.cpu_ms += pass.cpu_ms;
+    }
+
     /// Whether the scan handed out every row it should have, once
     #[must_use]
     pub fn whole(&self) -> bool {

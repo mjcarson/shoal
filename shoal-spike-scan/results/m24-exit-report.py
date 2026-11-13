@@ -284,7 +284,7 @@ def gather(caps):
         with open(run) as file:
             for line in file:
                 if line.startswith("mode the pace sweep, shares "):
-                    for item in line.split("shares ", 1)[1].split():
+                    for item in line.split("shares ", 1)[1].split(",")[0].split():
                         tag, _, value = item.partition("=")
                         shares[tag] = value
     return {"arms": arms, "loads": loads, "shares": shares}
@@ -301,11 +301,22 @@ def share_order(tag, shares):
         return 1e9
 
 
+def pace_group(tag):
+    """Where a sweep's arm sorts among the kinds: the scanner's cell by share, then a projected or
+    filtered scan's, then another client's cell."""
+    if tag.startswith("other"):
+        return 2
+    return 1 if tag in ("projected", "filtered") else 0
+
+
 def pace_report(data):
     """The share's sweep: each share's cell and scan beside the round's control."""
     arms, shares = data["arms"], data.get("shares", {})
-    tags = sorted({arm["kind"][5:] for arm in arms if arm["kind"].startswith("pace-") and arm["kind"] != "pace-ctl"},
-                  key=lambda tag: share_order(tag, shares))
+    # every share's arm, another client's cell after the scanner's own; the scan beside another
+    # client's cell is read with it, never as a row of its own
+    tags = sorted({arm["kind"][5:] for arm in arms if arm["kind"].startswith("pace-") and arm["kind"] != "pace-ctl"
+                   and not arm["kind"].endswith("scan")},
+                  key=lambda tag: (pace_group(tag), share_order(tag, shares), tag))
     if not tags:
         return
     control = pick(arms, "pace-ctl")
@@ -327,7 +338,9 @@ def pace_report(data):
             before = statistics.median([arm[f"{op}_p99"][0] for arm in rows])
             during = statistics.median([arm[f"{op}_p99"][1] for arm in rows])
             verdicts.append(f"{op} {'within' if budget(before, during) else 'OVER'}")
-        scans = [arm["scan"] for arm in rows if "scan" in arm]
+        # another client's cell ran no scan: its scan is the arm beside it
+        beside = rows if not tag.startswith("other") else pick(arms, f"pace-{tag}scan")
+        scans = [arm["scan"] for arm in beside if "scan" in arm]
         vs = lambda key: "-" if tag == "ctl" else disjoint(span([a[key] for a in rows]), span([a[key] for a in control]))
         sent = [ratio(get(a, "titan", "tx_bytes") / 1048576.0, get(a, "titan", "secs"))
                 if get(a, "titan", "tx_bytes") is not None else None for a in rows]
@@ -336,6 +349,10 @@ def pace_report(data):
         steps = [ratio(get(a, "node", "past_wall") * 10000.0, get(a, "node", "steps"))
                  if get(a, "node", "steps") else None for a in rows]
         label = "the control" if tag == "ctl" else shares.get(tag, tag)
+        if tag.startswith("other"):
+            label = f"{label}, another client's cell"
+        elif tag in ("projected", "filtered"):
+            label = f"{label}, {tag}"
         print(f"| {label} | {spread([x['secs'] for x in scans], 1)} | {spread([x['mib_per_sec'] for x in scans], 1)} | "
               f"{spread(sent, 1)} | {spread([a['read_p99'][0] for a in rows], 0)} | "
               f"{spread([a['read_p99'][1] for a in rows], 0)} | {spread([a['read_ratio'] for a in rows])} | "
