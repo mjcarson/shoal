@@ -920,18 +920,25 @@ It has two parts, and only one is Shoal's.
   raised them 1.23 and 1.20: the kernel's transmit work on a shard's cpu is not it.
 - **On the node it is a write's wait for its fdatasync.** A `stage-profile` node split each write's time: beside the
   scan its p99 rose in waiting for its sync (19.4 to 23.4 ms) and in the sync as the shard sees it (23.6 to 27.8),
-  not in its write (9.1 to 7.0); the cell alone's stayed flat. titan's NVMe flushed 478 times a second beside the
+  not in its write (9.1 to 7.0); the cell alone's stayed flat. ~~titan's NVMe flushed 478 times a second beside the
   scan against 366 before, each faster (2.30 ms against 3.38): the drive is no slower, and the shard syncs its intent
-  log about 30% more often, in smaller pieces, for the same inserts. A shard's loop writes its staged intents after
-  any message that leaves its inbox empty (`shard.rs`, the flush after each message); a shard kept awake by a scan's
-  steps meets an empty inbox after more of its inserts than an idle one does, so its writes and syncs come smaller and
-  more often, and a write waits on a busier chain of syncs. That reading is the code's; the counts agree with it.
+  log about 30% more often, in smaller pieces, for the same inserts.~~ That run's flush count did not hold up: over the
+  share's sweep's four rounds the scan arms flushed **fewer** times beside the scan than before it, 0.80 to 0.93 as
+  often, the more scan work the fewer, each flush 3.4 to 3.7 ms against the cell alone's 3.2. So the drive is not what
+  slows, and the shard's syncs come later, not smaller. A sync is stamped issued before its submission reaches the
+  ring and synced once its task runs again after the completion is reaped, and a shard's executor submits and reaps
+  its main ring's I/O only when it polls, which runnable scan work can put off until a latency event or the preempt
+  timer (`glommio`'s `run_task_queues`, an Explore agent's reading of the code). That is the reading the counts fit;
+  it is not yet shown.
 
 **Fix direction:** the read part is judged against a flow of the same rate as its twin, decided with the user on
 2026-11-13, as M23's read clause was judged against a twin of its arm. The insert part's cure is the user's to choose:
-a standalone intent log grouping its writes into syncs by time, as [F98](../features/commit-delay-bounded-by-the-sync.md)
+~~a standalone intent log grouping its writes into syncs by time, as [F98](../features/commit-delay-bounded-by-the-sync.md)
 bounds the cluster WAL's commit delay by its last sync, so a busy loop no longer splits them; or the flush made after a
-write's message alone, not after any message. A cluster node's writes go through the WAL, which already groups so.
+write's message alone, not after any message. A cluster node's writes go through the WAL, which already groups so.~~
+the user chose group commit by the sync on 2026-11-13, on the reading of more, smaller syncs this entry made then; the
+sweep's flush counts contradict it, so it goes back to the user before anything is built: a shard's executor polling its
+I/O while a scan's work runs is the cause the counts fit, and a diagnostic of it comes first.
 
 ### 386. A scan asks more pages of a connection than its node serves, on a node of more than a few executors
 

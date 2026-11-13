@@ -235,10 +235,25 @@ Then three rounds of a `stage-profile` node, each sampled write's time on the no
 | Flushes a second | 375, 375 | 366, **478** |
 | Milliseconds a flush | 3.30, 3.27 | 3.38, 2.30 |
 
-The drive is no slower beside the scan, each flush faster; the shard syncs its intent log about 30% more often for the
+~~The drive is no slower beside the scan, each flush faster; the shard syncs its intent log about 30% more often for the
 same inserts, in smaller pieces, and a write waits on a busier chain of syncs. A shard's loop writes its staged
 intents after any message that leaves its inbox empty, and a loop a scan keeps awake meets an empty inbox after more
-of its inserts.
+of its inserts.~~ The flush counts of this run did not hold up against the share's sweep's four rounds, where every scan
+arm flushed **fewer** times beside its scan than before it, 0.80 to 0.93 as often, each flush 3.4 to 3.7 ms against the
+cell alone's 3.2, the more scan work the fewer:
+
+| The sweep's arm, four rounds | Flushes during over before | Milliseconds a flush during | Insert p99 ratio |
+| --- | --- | --- | --- |
+| The cell alone | 1.03 | 3.18 | 0.98 |
+| 25% | 0.93 | 3.40 | 1.16 |
+| 75% | 0.80 | 3.71 | 1.66 |
+| No pace | 0.83 | 3.49 | 1.59 |
+| A projected scan, the node's work alone | 0.83 | 3.51 | 1.42 |
+
+So the drive is not what slows, and the shard's syncs come later, not smaller. A sync is stamped issued before its
+submission reaches the ring, and synced once its task runs again after the completion is reaped; a shard's executor
+submits and reaps its main ring's I/O only when it polls, which runnable scan work can put off. That is the reading the
+counts fit, not yet shown.
 
 ## The confirmation
 
