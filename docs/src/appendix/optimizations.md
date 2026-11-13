@@ -6227,3 +6227,15 @@ of four with its range:
 | **Blocks** | Nothing |
 | **Tradeoff** | A longer minimum is a longer wait for an answer that was lost |
 | **Benchmark** | The exit's control arm (`m24-exit-lab.sh`, the cell alone) at two values of `networking.rto_min`, the node's resent segments and the cell's p99 beside each |
+
+### O179. A shard holds its cpu through its EEVDF slice while the io-wq worker running its fdatasync waits
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found chasing [item 391](known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)'s insert part on the lab (2026-11-13, [the record](../future-work/scans/link-pace.md#a-shorter-slice-for-the-nodes-threads)); nothing is built for it |
+| **Impact** | A shard's io_uring workers run each fdatasync of its intent log (and a cluster node's WAL) on the shard's own cpu (`io_worker_cpus: own`, F139), and an fdatasync sleeps and wakes more than once. Linux 7.0's EEVDF lets the task running on a cpu finish its slice before a woken task of the same slice preempts it (`RUN_TO_PARITY`); titan's base slice is 2.8 ms. Beside a 25% scan of resident rows the workers waited past a millisecond about ten times a second against one, 87% of those waits straight after a shard's executor ran. With every thread of the node at a custom slice of 100 µs (`sched_setattr`'s `sched_runtime` under `SCHED_OTHER`, which `chrt -o -T` sets and a forked thread inherits), those waits fell to the cell alone's and the cell's insert p99 rose 1.04 [1.03, 1.25] times against 1.34 [1.31, 1.39], the ranges disjoint. But one round of the three still rose 1.25, the kernel's fdatasync p99 9 ms longer, and in the other two the drive flushed more often and faster beside the scan than before it, which no arm at the default slice did; whether the slice brings that on is not settled. The scan's own reads of its map ([item 392](known-issues.md#392-a-scans-walk-reads-its-tables-archive-map-from-the-device-on-every-page-unpaced-and-uncounted-even-over-resident-rows)) were the same at either slice |
+| **Difficulty** | Low to build: each shard's executor asks for its slice as it starts, before its first file is opened, so the io-wq workers it forks inherit it (`shard.rs`, the closure `on_all_shards` runs). A kernel before 6.12 takes no slice for `SCHED_OTHER`, so a refusal is a warning and nothing more |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A shard preempted sooner by every task that wakes on its cpu: its own workers, but titan's etcd and kubelet too, which share the shards' cpus there. The cell alone held its tail at 100 µs (inserts 0.99, reads 1.03); the reference cell's rate and the step counts were not measured |
+| **Benchmark** | The slice test's arms (`m24-exit-lab.sh`, an item's `nodeslice=`) again once item 392 is fixed, more rounds, and the reference cell before and after on a Zen1 host (`m24-ab-host.sh`) |

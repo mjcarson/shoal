@@ -228,3 +228,19 @@ each long wait.
 
 If 22 is wrong while 24 holds, a shard's protection is not its slice alone, and the next arm turns `RUN_TO_PARITY` off
 on the host. If 24 is wrong, the waits are behind something else on the shards' cpus, which the trace's names say.
+
+## The slice test's result (2026-11-13)
+
+Three rounds had 23, 24 and 25 right and 22 right in two rounds of three. At the default slice 87% of the io-wq
+workers' waits past 1 ms beside the scan came straight after a shard's executor ran (24); with every thread of the node
+at 100 µs those waits fell to the cell alone's (0.2 a second) and the cell's inserts rose 1.04 [1.03, 1.25] times
+against 1.34 [1.31, 1.39], the ranges disjoint, but round 2 still rose 1.25 with the kernel's fdatasync p99 9 ms
+longer, and rounds 1 and 3 ran with the drive flushing more often and faster beside the scan than before it, which no
+arm at the default slice did (22). The cell alone at 100 µs was the cell alone (23), and the scan's reads rose 1.85
+times (25).
+
+titan's NVMe counters, read again across every run, said what the scan's figures had not: beside a scan of resident
+rows the node read its drive about 250 times a second, 3,858 beside a projected scan, where the cell alone read it 20
+times. A reading of the code found every page of a scan reading its table's archive map from the device, unpaced and
+uncounted, filed as item 392. The slice is filed as O179, optional and unsettled. Item 392's cure and O179 go to the
+user; the next rounds wait on that choice.

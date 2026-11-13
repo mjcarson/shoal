@@ -314,10 +314,68 @@ cpus. Medians of three rounds:
 - **The trace costs the cell nothing that shows**: the traced cell alone's insert ratio is 0.99 [0.93, 1.01] against the
   untraced control's 0.98 [0.94, 1.01]. It adds about 40 µs to the cell's read p99 throughout, before and during alike.
 
-That is the reading the long waits fit, not yet shown. The next test gives every thread of the node a custom EEVDF slice
-of 100 µs (`chrt -o -T`, which Linux 7.0 takes for `SCHED_OTHER` and a forked thread inherits), as each shard could ask
-for at its start, so a woken worker preempts its shard within a slice's worth; and the trace names the thread that ran
-just before each long wait.
+~~That is the reading the long waits fit, not yet shown.~~ The slice test below found the long waits removable and not
+the whole of it, and the drive's counters found the scan reading it. The next test gives every thread of the node a
+custom EEVDF slice of 100 µs (`chrt -o -T`, which Linux 7.0 takes for `SCHED_OTHER` and a forked thread inherits), as
+each shard could ask for at its start, so a woken worker preempts its shard within a slice's worth; and the trace names
+the thread that ran just before each long wait.
+
+### A shorter slice for the node's threads
+
+**Run 2026-11-13, 21:54 to 23:03 UTC**, three rounds of the stage-profile node: the 25% scan traced at the default slice,
+the 25% scan and the cell alone traced with every thread of the node at a custom slice of 100 µs (an item's
+`nodeslice=100000`: `chrt -a -o -T`, set once the node was made and loaded, each thread's slice read back), and the
+untraced control. The trace names the thread that ran on a cpu just before each wait past a millisecond.
+
+| Arm, three rounds | Cell's insert p99 ratio | Fdatasync in the kernel, p99 ms: before, during | Fsyncs a second | Workers' waits past 1 ms a second | Those waits after a shard's executor |
+| --- | --- | --- | --- | --- | --- |
+| The cell alone | 1.01 [1.00, 1.03] | - | - | - | - |
+| The cell alone, 100 µs | 0.99 [0.97, 1.00] | 23.4, 22.9 | 364, 364 | 0.1, 0.3 | 42% of 106 |
+| The 25% scan | 1.34 [1.31, 1.39] | 23.5, **33.2** | 358, 322 | 1.0, **10.2** | **87%** of 1,170 |
+| The 25% scan, 100 µs | **1.04 [1.03, 1.25]** | 23.9, 26.3 | 363, 469 | 0.2, 0.2 | 44% of 39 |
+
+- **A busy shard did hold its workers off**: 87% of the long waits beside the scan came straight after a shard's
+  executor ran on the cpu, and at 100 µs they fell to the cell alone's.
+- **The inserts rose less, but not in every round.** The short slice's range is wholly below the default's. Round 2's
+  rose 1.25 times all the same, its fdatasync p99 still 9 ms longer and its fsyncs fewer, with the workers' long waits
+  gone. In rounds 1 and 3 the drive flushed more often and faster beside the scan than before it (469 and 498 fsyncs a
+  second, round 1's flushes 2.2 ms each against 3.4 before), the cell running 1,760 to 1,860 operations a second against 1,360, which
+  no arm at the default slice did in this run; whether the slice brings that on, or the drive changed its pace on its
+  own as it has in a few windows of earlier runs, three rounds do not settle.
+- **The cell alone is the same at 100 µs**, its reads too (1.03), and the scan's read rise is unchanged (1.85).
+
+Filed as [O179](../../appendix/optimizations.md#o179-a-shard-holds-its-cpu-through-its-eevdf-slice-while-the-io-wq-worker-running-its-fdatasync-waits),
+optional and unsettled: what the slice is worth is measured again once the scan's reads of its map below are fixed.
+
+### A scan's walk reads the map from the device
+
+Through every run above titan's NVMe counters said what the scan's figures did not: beside a scan of resident rows the
+node read its drive hundreds of times a second, in reads of 7 to 14 KB, where its scan figures counted no archive read
+(`reads` and `archived` 0 on every shard).
+
+| Arm | titan's NVMe reads a second: before, during | MB/s during | Flushes a second: before, during |
+| --- | --- | --- | --- |
+| The cell alone (the sweep, four rounds) | 24, 23 | 1.3 | 368, 385 |
+| 12.5% | 22, 131 | 1.8 | 369, 396 |
+| 25% | 30, 194 | 1.9 | 390, 356 |
+| 50% | 20, 444 | 4.1 | 371, 331 |
+| 75% | 16, 679 | 7.4 | 369, 292 |
+| No pace | 29, 803 | 6.3 | 400, 314 |
+| Projected, almost nothing sent | 20, **3,858** | **28.7** | 368, 314 |
+| Filtered | 16, 3,110 | 25.2 | 367, 328 |
+| The 25% scan, traced (three rounds) | 17, 246 | 3.6 | 365, 331 |
+| The 25% scan at 100 µs (the slice test) | 22, 278 | 2.7 | 367, 470 |
+
+A reading of the code (an Explore agent's, 2026-11-13) found what they are: every page of a scan reads its table's
+archive map from the device. A page's merge pulls the map's view of its range to compare keys with its resident
+partitions, and each of the map's runs reads its index pages for the range with direct I/O, never through the map's
+page cache, and the page after it reads the boundary page again. Every partition a table ever archived is in its runs,
+so a page over resident rows reads them too; none of it draws on the scan's device pace or budget, and no figure counts
+it. The node's own figures predict the rate: 5,090 pages in 33 s at 1.4 runs a page is about 214 run cursors started a
+second, against about 230 reads more than the cell alone's. Filed as
+[item 392](../../appendix/known-issues.md#392-a-scans-walk-reads-its-tables-archive-map-from-the-device-on-every-page-unpaced-and-uncounted-even-over-resident-rows),
+the cause of item 391's insert part: the faster a scan walks, the more it reads, the fewer fdatasyncs the intent logs
+get through, and the higher the cell's inserts.
 
 ## The confirmation
 

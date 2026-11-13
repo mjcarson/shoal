@@ -889,6 +889,52 @@ node no hosted tablet's page is refused with those codes, so nothing produces it
 **Fix direction:** never move `reached` over a refused tablet, and say so in `ScanAnswer::judge`, the server's own
 check of what it is about to send, so a node that would send one fails its own test first.
 
+### 392. A scan's walk reads its table's archive map from the device on every page, unpaced and uncounted, even over resident rows
+
+`shoal-core/src/server/tables/storage/fs/index/run.rs`, `RunCursor::next` (its `read_at_aligned` of up to `SCAN_PAGES`);
+`shoal-core/src/server/tables/storage/fs/index/mod.rs`, `Scan::merge`; `shoal-core/src/server/tables/walk.rs`, the
+merge's `reads.head(&mut self.archived)`; `shoal-core/src/server/scans.rs`, `TablePace`
+
+**Medium**, a foreground's tail beside a scan and a pace that does not bound what it was built to, never a row. A walk
+page's capture takes the archive map's view of its key range (`scan_range`), which reads nothing on the loop. Its merge,
+off the loop, pulls the view's entries to compare their keys with the page's resident partitions, and each run's cursor
+reads the run's index pages for the range from the device: 4 KiB pages, up to sixteen a read, direct, never through the
+map's page cache (`run.rs`'s comment says so, so a scan does not evict what point lookups cached).
+
+- **A page over resident rows reads it too.** Every partition a table ever archived is in its runs, so the merge pulls
+  their entries before a resident copy shadows them: one or more index reads a run a page, and the next page reads the
+  boundary page again.
+- **Nothing paces them.** F119, F125 and F128 pace and draw an archived record's read; none of the calls between the
+  merge's `head` and `RunCursor::next` takes from the device's pace, its read slots or the scan budget, so the device's
+  learned cost a byte never sees them either.
+- **Nothing counts them.** A scan's `reads` and `archived` stay 0; `PagedIndex::page_reads` counts the cached point
+  lookups alone and is not exported.
+
+On the lab (2026-11-13, titan's 970 EVO, a million resident tagged rows over five shards, 1.4 of the map's runs a page),
+a resident scan read titan's NVMe at a rate set by its own: 131 reads a second beside a scan at an eighth of the link,
+194 at a quarter, 679 at three quarters, 803 unpaced, and 3,858 (28.7 MB/s) beside a projected scan that sends almost
+nothing, against 23 beside the cell alone. The node's own figures predict it: 5,090 pages in 33 s at 1.4 runs a page is
+about 214 cursors started a second, against about 230 reads more than the cell alone's. They share the device with the
+intent logs' fdatasyncs, which beside the scan come later and take longer, the kernel's fdatasync p99 23.4 to 34.7 ms
+and the fsyncs 364 to 329 a second beside the 25% scan: item 391's insert part. The faster a scan walks, the fewer the
+fsyncs (0.80 times as many beside a 75% scan) and the higher the cell's insert p99 (1.66 times).
+
+**Established by measuring it on the lab and reading the source** (an Explore agent's reading of the walk, the map's
+index and the paces, 2026-11-13;
+[the record](../future-work/scans/link-pace.md#a-scans-walk-reads-the-map-from-the-device)). No test reproduces it yet.
+
+**Fix direction**, for the user to choose; the first two do not exclude each other:
+
+- A scan's index reads drawn from its device's pace and the scan budget as its record reads are, and counted, so every
+  read a scan makes of its device keeps to F119's share. At the default share it would not have bound the 25% scan's
+  reads, about 50 ms of the device's 75 a second, so it bounds the unpaced and projected scans and is not the whole cure.
+- A scan stream's run cursors kept from page to page, so a whole scan reads each index page once, in 64 KiB reads in
+  key order, rather than its range and its boundary again for every page: about 1,400 index pages a run a shard for the
+  lab's table, read sixteen at a time, about twenty reads a second across the node where it makes two hundred, and
+  half the bytes.
+- A page over a range whose partitions are all resident and whole skipping the map's view, which needs a rule that
+  holds across evictions: a table that never evicted a partition its runs hold needs no view to know it.
+
 ### 391. Beside a paced scan of resident rows the foreground's reads wait in its host's network path, and its inserts on the node
 
 `shoal-core/src/server/shard.rs`, `write_replies`, a scan's frames written on the accepting shard; `shoal-core/src/server/shard/scan.rs` and `tables/walk/rows.rs`, the page's work on the shards; the lab's hosts' NICs (Realtek r8169, no scatter-gather or segmentation offload)
@@ -937,8 +983,16 @@ It has two parts, and only one is Shoal's.
   fdatasync**: traced on titan, its p99 in the kernel rose 23.4 to 34.7 ms beside the scan, the ring adding 0.1 ms to
   it, and the io-wq workers that run the shards' fdatasyncs on their shards' cpus waited past a millisecond fifteen
   times a second against under one
-  ([the trace](../future-work/scans/link-pace.md#the-kernels-fdatasync-its-worker-waiting-for-a-shards-cpu)). The
-  reading they fit, not yet shown: a woken worker waits out its busy shard's EEVDF slice, 2.8 ms on titan.
+  ([the trace](../future-work/scans/link-pace.md#the-kernels-fdatasync-its-worker-waiting-for-a-shards-cpu)). ~~The
+  reading they fit, not yet shown: a woken worker waits out its busy shard's EEVDF slice, 2.8 ms on titan.~~ A busy
+  shard does hold its workers off, 87% of the long waits straight after it ran, and with every thread of the node at a
+  100 µs slice the waits went and the inserts rose 1.04 [1.03, 1.25] times against 1.34, but not in every round
+  ([the slice test](../future-work/scans/link-pace.md#a-shorter-slice-for-the-nodes-threads),
+  [O179](optimizations.md#o179-a-shard-holds-its-cpu-through-its-eevdf-slice-while-the-io-wq-worker-running-its-fdatasync-waits)).
+  **What lengthens the fdatasyncs is the scan reading the drive**: titan's NVMe served about 250 reads a second beside
+  the 25% scan against 20 without it, and up to 3,858 beside a projected one, which the scan's figures never counted,
+  its walk reading the archive map's index on every page,
+  [item 392](#392-a-scans-walk-reads-its-tables-archive-map-from-the-device-on-every-page-unpaced-and-uncounted-even-over-resident-rows).
 
 **Fix direction:** the read part is judged against a flow of the same rate as its twin, decided with the user on
 2026-11-13, as M23's read clause was judged against a twin of its arm. The insert part's cure is the user's to choose:
@@ -948,7 +1002,8 @@ write's message alone, not after any message. A cluster node's writes go through
 the user chose group commit by the sync on 2026-11-13, on the reading of more, smaller syncs this entry made then; the
 sweep's flush counts contradict it, so it goes back to the user before anything is built: ~~a shard's executor polling its
 I/O while a scan's work runs is the cause the counts fit, and a diagnostic of it comes first~~ the polling test the user
-chose ruled the executor's polling out, and the cure waits on where the sync's time is found.
+chose ruled the executor's polling out, and ~~the cure waits on where the sync's time is found~~ the insert part's cure
+is item 392's, with O179 beside it, both the user's to choose.
 
 ### 386. A scan asks more pages of a connection than its node serves, on a node of more than a few executors
 
