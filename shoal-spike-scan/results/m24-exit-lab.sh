@@ -20,6 +20,21 @@
 # window (Resolved #351: a 970 EVO's flush changes about 75 s into synced writes). Both hosts are
 # sampled each second (m24-exit-sample.sh), titan's pinned to SAMPLER_CPU.
 #
+# Two more kinds of round came with item 390's cure, a scan's answers paced by a share of their
+# link (F147, docs/src/future-work/scans/link-pace.md):
+#
+#   - PACE_ONLY=1 sweeps the share: for each of SHARES (tag=value, `none=null` for no pace) a node
+#     made fresh with `scans.link_share: <value>` and loaded, and the cell beside a scan of its
+#     resident rows; then the cell alone on a node made fresh and loaded (the round's control). The
+#     shares' order reverses by round.
+#   - CONFIRM=1 is the exit's resident half again at the node's default share, and another client's
+#     cell: a node made fresh and loaded, then, their order alternating by round, the cell beside a
+#     resident scan in rows and in partitions, the cell alone (the control), a resident scan alone,
+#     and the cell driven from OTHER_HOST (hyperion) beside a resident scan from europa, started
+#     together by the wall's clock; in the rounds up to EXTRA_ROUNDS the archived control and the
+#     cell beside an archived scan in rows too. OTHER_HOST is held, snapshotted and put back as the
+#     other hosts are, and its stage removed on every way out.
+#
 #   sh shoal-spike-scan/results/m24-exit-lab.sh snapshot    # both hosts' state, before anything
 #   sh shoal-spike-scan/results/m24-exit-lab.sh build       # the worktree at HEAD, znver1
 #   sh shoal-spike-scan/results/m24-exit-lab.sh check       # the build, the hosts, the clocks
@@ -47,9 +62,15 @@ CAPS=$LAB/captures
 CHANGES=$OUT/m24-exit-host-changes.txt
 SAMPLER=${SAMPLER:-$REPO/shoal-spike-scan/results/m24-exit-sample.sh}
 REPORT=${REPORT:-$REPO/shoal-spike-scan/results/m24-exit-report.py}
-HOSTS="europa titan"
+# the confirmation's other client, driving the cell from a host of its own
+if [ -n "${CONFIRM:-}" ]; then OTHER_HOST=${OTHER_HOST:-hyperion}; else OTHER_HOST=${OTHER_HOST:-}; fi
+OTHER_CPUS=${OTHER_CPUS:-4-7}
+OTHER_STAGE=/var/tmp/m24-exit-other
+HOSTS="europa titan${OTHER_HOST:+ $OTHER_HOST}"
+# the sweep's shares, a tag and the setting's value each
+SHARES=${SHARES:-none=null p125=12.5% p25=25% p50=50% p75=75%}
 # the node's host, its address on the lab's network, its NIC, and the driver's
-NODE_HOST=titan
+NODE_HOST=${NODE_HOST:-titan}
 NODE_ADDR=${NODE_ADDR:-172.16.2.4}
 NODE_NIC=${NODE_NIC:-enp3s0}
 DRIVER_NIC=${DRIVER_NIC:-br0}
@@ -110,7 +131,7 @@ snapshot_host() {
     mkdir -p "$sn_dir"
     on "$sn_host" "systemctl list-unit-files --state=enabled --no-legend --plain | awk '{print \$1}' | sort" > "$sn_dir/units-enabled.txt"
     on "$sn_host" "systemctl list-units --all --plain --no-legend 'shoal-*' 'm24-exit*' | awk '{print \$1, \$3}' | sort" > "$sn_dir/units-shoal.txt"
-    on "$sn_host" "ls -d /xfs/shoal-m24* /optane/shoal-m24* $STAGE 2>/dev/null; ls /etc/sysctl.d | sort" > "$sn_dir/paths.txt"
+    on "$sn_host" "ls -d /xfs/shoal-m24* /optane/shoal-m24* $STAGE $OTHER_STAGE 2>/dev/null; ls /etc/sysctl.d | sort" > "$sn_dir/paths.txt"
     on "$sn_host" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; systemctl is-active shoal-tmdb; \
         systemctl is-active e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
         cat /proc/sys/net/ipv4/tcp_slow_start_after_idle; ss -ltnH | grep -c ':$PORT '" > "$sn_dir/state.txt"
@@ -205,9 +226,15 @@ cmd_check() {
     [ "${ck_used:-100}" -lt 60 ] || die "$NODE_HOST's /xfs is ${ck_used}% full"
     ck_used=$(on "$NODE_HOST" "df --output=pcent / | tail -n 1 | tr -dc '0-9'")
     [ "${ck_used:-100}" -lt 90 ] || die "$NODE_HOST's / is ${ck_used}% full"
-    # the hosts' clocks, which the report joins the captures and the samples by
-    ck_here=$(date +%s); ck_there=$(on "$NODE_HOST" "date +%s")
-    ck_skew=$((ck_here - ck_there)); [ "${ck_skew#-}" -le 1 ] || die "the hosts' clocks are ${ck_skew}s apart"
+    # the hosts' clocks, which the report joins the captures and the samples by, and the other
+    # client's arms are started together by
+    for ck_host in $NODE_HOST $OTHER_HOST; do
+        ck_here=$(date +%s); ck_there=$(on "$ck_host" "date +%s")
+        ck_skew=$((ck_here - ck_there)); [ "${ck_skew#-}" -le 1 ] || die "europa's and $ck_host's clocks are ${ck_skew}s apart"
+    done
+    if [ -n "$OTHER_HOST" ]; then
+        on "$OTHER_HOST" "[ ! -e $OTHER_STAGE ]" || die "$OTHER_HOST already has $OTHER_STAGE: a run left it, look before removing it"
+    fi
     echo "check: the build is clean at $(git -C "$BUILD" rev-parse --short HEAD), $NODE_HOST is free, the clocks agree"
 }
 
@@ -266,6 +293,33 @@ node_stage() {
     # the configuration holds the passwords: the node's user alone reads it
     on "$NODE_HOST" "sudo chown -R shoal:shoal $STAGE && sudo chmod 600 $STAGE/shoal.yml"
     changed "$NODE_HOST: $STAGE made, the node's program and configuration in it"
+}
+
+# the node's configuration written again with the scan settings SCANS names now, before its next
+# start: a share of the link is read once, as a node starts (F147)
+node_reconf() {
+    umask 077
+    node_conf > "$LAB/run/shoal.yml"
+    umask 022
+    scp -q "$LAB/run/shoal.yml" "$NODE_HOST:/tmp/m24-exit-shoal.yml" || die "the node's configuration did not copy"
+    on "$NODE_HOST" "sudo install -o shoal -g shoal -m 600 /tmp/m24-exit-shoal.yml $STAGE/shoal.yml && rm -f /tmp/m24-exit-shoal.yml"
+}
+
+# the other client's program and password on its host, made once a run
+other_stage() {
+    [ -n "$OTHER_HOST" ] || return 0
+    on "$OTHER_HOST" "mkdir -p $OTHER_STAGE && chmod 700 $OTHER_STAGE"
+    scp -q "$BIN/m24-exit" "$OTHER_HOST:$OTHER_STAGE/m24-exit" || die "the driver did not copy to $OTHER_HOST"
+    scp -q "$LAB/run/exit.pw" "$OTHER_HOST:$OTHER_STAGE/exit.pw" || die "the password did not copy to $OTHER_HOST"
+    on "$OTHER_HOST" "chmod 600 $OTHER_STAGE/exit.pw"
+    changed "$OTHER_HOST: $OTHER_STAGE made, the driver and a password in it"
+}
+
+# the other client's stage gone, its password with it: every way out of a run
+other_gone() {
+    [ -n "$OTHER_HOST" ] || return 0
+    on "$OTHER_HOST" "pkill -f '^$OTHER_STAGE/m24-exit' 2>/dev/null; rm -rf $OTHER_STAGE"
+    changed "$OTHER_HOST: $OTHER_STAGE removed"
 }
 
 # an empty root for the node, whatever a round before left
@@ -417,6 +471,118 @@ round() {
     on "$NODE_HOST" "sudo rm -f $STAGE/figures/r$rd-*.jsonl; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
 }
 
+# a node made fresh with the scan settings SCANS names now, and loaded; its figures under a label
+fresh_node() {
+    fn_label=$1
+    node_down
+    node_reconf
+    node_wipe
+    node_up "$fn_label"
+    ARM_INDEX=0
+    driver load --cell-rows "$CELL_ROWS" --tagged-rows "$TAGGED_ROWS" > "$CAPS/$fn_label-load.json" || die "$fn_label's load failed"
+    cat "$CAPS/$fn_label-load.json"
+    sleep "$SETTLE"
+}
+
+# the round's figures copied beside its captures, the node stopped first
+round_figures() {
+    rf_round=$1
+    node_down
+    mkdir -p "$CAPS/figures"
+    scp -q "$NODE_HOST:$STAGE/figures/r$rf_round-*.jsonl" "$CAPS/figures/" || echo "!! round $rf_round's figures did not copy"
+    on "$NODE_HOST" "sudo rm -f $STAGE/figures/r$rf_round-*.jsonl; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
+}
+
+# a round of the share's sweep: each share's node made fresh and loaded, and the cell beside a scan
+# of its resident rows; and the cell alone on a node made fresh and loaded, the round's control
+round_pace() {
+    rd=$1
+    echo "== $(date -u +%FT%TZ) round $rd, the pace sweep"
+    rp_items="$SHARES ctl=ctl"
+    # the order reversed by round, so no share always follows another
+    if [ $((rd % 2)) -eq 0 ]; then rp_items=$(printf '%s\n' $rp_items | sed '1!G;h;$!d' | tr '\n' ' '); fi
+    samplers_start "$rd"
+    for rp_item in $rp_items; do
+        rp_tag=${rp_item%%=*}; rp_value=${rp_item#*=}
+        if [ "$rp_tag" = ctl ]; then
+            # every scan setting its default, and no scan
+            SCANS=""
+            fresh_node "r$rd-pace-ctl"
+            arm "r$rd-pace-ctl" cell resident
+        else
+            SCANS="link_share: $rp_value"
+            fresh_node "r$rd-pace-$rp_tag"
+            arm "r$rd-pace-$rp_tag" rows resident
+        fi
+    done
+    samplers_stop
+    round_figures "$rd"
+}
+
+# the seconds a round's resident scan alone took, rounded up, or none before one ran
+alone_secs() {
+    as_file="$CAPS/r$1-res-alone.json"
+    [ -s "$as_file" ] || return 0
+    python3 -I -c 'import json, sys; print(-(-json.load(open(sys.argv[1]))["scan"]["millis"] // 1000))' "$as_file" 2>/dev/null
+}
+
+# another client's cell, driven from its own host, beside a scan of the resident rows from europa:
+# both started by the wall's clock, the cell's middle window as long as the round's scan alone took
+other_arm() {
+    oa_rd=$1
+    oa_cell="r$oa_rd-res-other"; oa_scan="r$oa_rd-res-otherscan"
+    ARM_INDEX=$((ARM_INDEX + 1)); oa_index=$ARM_INDEX
+    ARM_INDEX=$((ARM_INDEX + 1))
+    oa_at=$(($(date +%s) + 20))
+    echo "== $(date -u +%FT%TZ) $oa_cell from $OTHER_HOST over ${OTHER_DURING}s, beside $oa_scan from europa"
+    on "$OTHER_HOST" "taskset -c $OTHER_CPUS $OTHER_STAGE/m24-exit run --addr $NODE_ADDR:$PORT --user exit \
+        --password-file $OTHER_STAGE/exit.pw --way cell --resident --label $oa_cell --out $OTHER_STAGE/$oa_cell.json \
+        --arm-index $oa_index --cell-rows $CELL_ROWS --tagged-rows $TAGGED_ROWS --depth $DEPTH --warmup $WARMUP \
+        --before $BEFORE --during $OTHER_DURING --after $AFTER --start-at $oa_at" > "$CAPS/$oa_cell.log" 2>&1 &
+    oa_pid=$!
+    driver run --way rows --alone --resident --label "$oa_scan" --out "$CAPS/$oa_scan.json" --arm-index "$ARM_INDEX" \
+        --cell-rows "$CELL_ROWS" --tagged-rows "$TAGGED_ROWS" --depth "$DEPTH" \
+        --warmup "$WARMUP" --before "$BEFORE" --during "$DURING" --after "$AFTER" \
+        --start-at $((oa_at + WARMUP + BEFORE)) || echo "!! $oa_scan failed: its capture, if any, is kept"
+    wait "$oa_pid" || echo "!! $oa_cell failed on $OTHER_HOST"
+    cat "$CAPS/$oa_cell.log"
+    scp -q "$OTHER_HOST:$OTHER_STAGE/$oa_cell.json" "$CAPS/$oa_cell.json" || echo "!! $oa_cell's capture did not copy"
+    on "$OTHER_HOST" "rm -f $OTHER_STAGE/$oa_cell.json"
+}
+
+# a round of the confirmation: the exit's resident arms again at the node's default share, the
+# control beside them, a resident scan alone, and another client's cell; the archived control and
+# an archived scan in the rounds up to EXTRA_ROUNDS
+round_confirm() {
+    rd=$1
+    echo "== $(date -u +%FT%TZ) round $rd, the confirmation"
+    SCANS=${CONFIRM_SCANS:-}
+    samplers_start "$rd"
+    fresh_node "r$rd-fresh"
+    # the load's capture where the report looks for a round's
+    cp "$CAPS/r$rd-fresh-load.json" "$CAPS/r$rd-load.json"
+    if [ $((rd % 2)) -eq 1 ]; then rc_res="alone rows partitions ctl other"; else rc_res="other ctl partitions rows alone"; fi
+    for rc_way in $rc_res; do
+        case $rc_way in
+            alone)
+                arm "r$rd-res-alone" rows alone resident
+                rc_secs=$(alone_secs "$rd"); [ -n "$rc_secs" ] && OTHER_DURING=$rc_secs ;;
+            ctl) arm "r$rd-res-ctl" cell resident ;;
+            other) other_arm "$rd" ;;
+            *) arm "r$rd-res-$rc_way" "$rc_way" resident ;;
+        esac
+    done
+    if [ "$rd" -le "$EXTRA_ROUNDS" ]; then
+        if [ $((rd % 2)) -eq 1 ]; then rc_arc="cell rows"; else rc_arc="rows cell"; fi
+        for rc_way in $rc_arc; do
+            restarted "r$rd-arc-$rc_way"
+            arm "r$rd-arc-$rc_way" "$rc_way"
+        done
+    fi
+    samplers_stop
+    round_figures "$rd"
+}
+
 cmd_run() {
     mkdir -p "$CAPS" "$OUT"
     build_ok
@@ -425,15 +591,25 @@ cmd_run() {
         echo "commit $(git -C "$BUILD" rev-parse HEAD)"
         sha256sum "$BIN/m24-node" "$BIN/m24-exit"
         echo "node $NODE_HOST $NODE_ADDR:$PORT cores $CORES node_memory $NODE_MEMORY root $ROOT scans '${SCANS:-defaults}'"
+        if [ -n "${PACE_ONLY:-}" ]; then
+            echo "mode the pace sweep, shares $SHARES"
+        elif [ -n "${CONFIRM:-}" ]; then
+            echo "mode the confirmation, scans '${CONFIRM_SCANS:-defaults}', other client $OTHER_HOST cpus $OTHER_CPUS"
+        else
+            echo "mode the exit"
+        fi
         echo "rows cell $CELL_ROWS tagged $TAGGED_ROWS depth $DEPTH windows $WARMUP/$BEFORE/$DURING/$AFTER settle $SETTLE"
         echo "driver europa cpus $DRIVER_CPUS; sampler cpu $SAMPLER_CPU on $NODE_HOST"
         on "$NODE_HOST" "uname -r; lscpu | grep 'Model name'"
         uname -r; lscpu | grep 'Model name'
     } > "$CAPS/run.txt"
-    trap 'samplers_stop; node_gone; restore' EXIT
+    trap 'samplers_stop; other_gone; node_gone; restore' EXIT
     trap 'exit 143' INT TERM
     hold
     node_stage
+    other_stage
+    # the other client's middle window until a round's scan alone says how long a scan takes
+    OTHER_DURING=$DURING
     # a principal with `read` alone is refused a scan by name before any round
     node_wipe
     node_up refused
@@ -443,7 +619,13 @@ cmd_run() {
     cat "$CAPS/refused.json"
     rn=$ROUND_FROM
     while [ "$rn" -lt $((ROUND_FROM + ROUNDS)) ]; do
-        round "$rn"
+        if [ -n "${PACE_ONLY:-}" ]; then
+            round_pace "$rn"
+        elif [ -n "${CONFIRM:-}" ]; then
+            round_confirm "$rn"
+        else
+            round "$rn"
+        fi
         rn=$((rn + 1))
     done
     echo "== $(date -u +%FT%TZ) every round done"
@@ -464,6 +646,9 @@ cmd_start() {
         --setenv=WARMUP="$WARMUP" --setenv=BEFORE="$BEFORE" --setenv=DURING="$DURING" --setenv=AFTER="$AFTER" \
         --setenv=SETTLE="$SETTLE" --setenv=NODE_MEMORY="$NODE_MEMORY" --setenv=CORES="$CORES" \
         --setenv=ROOT="$ROOT" --setenv=PORT="$PORT" --setenv=DRIVER_CPUS="$DRIVER_CPUS" --setenv=SAMPLER_CPU="$SAMPLER_CPU" \
+        --setenv=PACE_ONLY="${PACE_ONLY:-}" --setenv=SHARES="$SHARES" --setenv=CONFIRM="${CONFIRM:-}" \
+        --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
+        --setenv=NODE_HOST="$NODE_HOST" \
         sh -c "exec sh $LAB/run/m24-exit-lab.sh run >> $LAB/run/m24-exit.log 2>&1"
     echo "started m24-exit-lab; tail -f $LAB/run/m24-exit.log"
 }

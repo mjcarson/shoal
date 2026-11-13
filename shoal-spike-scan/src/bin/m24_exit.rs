@@ -152,6 +152,10 @@ struct RunArgs {
     /// The scan's streams a shard, the client's default when not named
     #[arg(long)]
     streams: Option<usize>,
+    /// When the arm starts, in seconds since the epoch, once connected: so an arm on another host
+    /// starts with it ([F147](../../../docs/src/features/scan-link-pace.md)'s other client)
+    #[arg(long)]
+    start_at: Option<u64>,
 }
 
 /// The milliseconds since the epoch, or zero before it
@@ -597,6 +601,11 @@ fn fill(seconds: &mut Vec<Second>, samples: &[Sample], cpu_at_start: u64) {
 /// * `args` - The arm's settings
 async fn run(args: &RunArgs) -> Result<(), Failure> {
     let client = Arc::new(connect(&args.node).await?);
+    // an arm told when to start waits for it once connected, so arms on two hosts start together
+    if let Some(at) = args.start_at {
+        let wait = at.saturating_mul(1000).saturating_sub(unix_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
     let (start, started_unix_ms, cpu_at_start) = (Instant::now(), unix_ms(), process_cpu_ms());
     // the cell's workers, unless the scan runs alone
     let state = Arc::new(CellState {

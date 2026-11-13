@@ -29,8 +29,10 @@ KINDS = [
     ("arc-partitions", "archived, partitions"),
     ("arc-filtered", "archived, filtered"),
     ("arc-projected", "archived, projected"),
+    ("res-ctl", "the cell alone, resident (the control)"),
     ("res-rows", "resident, rows"),
     ("res-partitions", "resident, partitions"),
+    ("res-other", "another client's cell beside a resident scan"),
 ]
 ALONE = [
     ("alone-rows", "rows"),
@@ -38,7 +40,20 @@ ALONE = [
     ("alone-filtered", "filtered"),
     ("alone-projected", "projected"),
     ("alone-rows1", "rows, one stream a shard"),
+    ("res-alone", "resident, rows"),
+    ("res-otherscan", "resident, rows, beside another client's cell"),
 ]
+# an arm's name: its round, its group and its way
+ARM = r"r(\d+)-(res|arc|alone|pace)-(\w+)$"
+
+
+def control_of(kind):
+    """The kind of arm a cell arm is read against: its own group's control where there is one."""
+    if kind.startswith("pace-"):
+        return "pace-ctl"
+    if kind.startswith("res-"):
+        return "res-ctl"
+    return "arc-cell"
 
 
 def samples(path):
@@ -191,7 +206,7 @@ def ratio(top, bottom):
 
 def derive(caps, name, capture, host_series, cache):
     """Everything the tables read of one arm."""
-    match = re.match(r"r(\d+)-(res|arc|alone)-(\w+)$", name)
+    match = re.match(ARM, name)
     rnd, group, way = int(match.group(1)), match.group(2), match.group(3)
     arm = {"round": rnd, "kind": f"{group}-{way}", "label": name}
     before, during, after = capture["before"], capture["during"], capture["after"]
@@ -254,7 +269,7 @@ def gather(caps):
         host_series[(int(match.group(1)), match.group(2))] = samples(path)
     for path in sorted(glob.glob(os.path.join(caps, "r*-*.json"))):
         name = os.path.basename(path)[:-5]
-        if not re.match(r"r\d+-(res|arc|alone)-\w+$", name):
+        if not re.match(ARM, name):
             continue
         with open(path) as file:
             arms.append(derive(caps, name, json.load(file), host_series, cache))
@@ -262,7 +277,72 @@ def gather(caps):
     for path in sorted(glob.glob(os.path.join(caps, "r*-load.json"))):
         with open(path) as file:
             loads.append(json.loads(file.read().strip().splitlines()[-1]))
-    return {"arms": arms, "loads": loads}
+    # a sweep's shares, by their tags, as its run says them
+    shares = {}
+    run = os.path.join(caps, "run.txt")
+    if os.path.exists(run):
+        with open(run) as file:
+            for line in file:
+                if line.startswith("mode the pace sweep, shares "):
+                    for item in line.split("shares ", 1)[1].split():
+                        tag, _, value = item.partition("=")
+                        shares[tag] = value
+    return {"arms": arms, "loads": loads, "shares": shares}
+
+
+def share_order(tag, shares):
+    """Where a sweep's share sorts: no pace first, then by its percent."""
+    value = shares.get(tag, tag)
+    if value in ("null", "none"):
+        return -1.0
+    try:
+        return float(value.rstrip("%"))
+    except ValueError:
+        return 1e9
+
+
+def pace_report(data):
+    """The share's sweep: each share's cell and scan beside the round's control."""
+    arms, shares = data["arms"], data.get("shares", {})
+    tags = sorted({arm["kind"][5:] for arm in arms if arm["kind"].startswith("pace-") and arm["kind"] != "pace-ctl"},
+                  key=lambda tag: share_order(tag, shares))
+    if not tags:
+        return
+    control = pick(arms, "pace-ctl")
+    print("## The share's sweep\n")
+    print("Each share's node was made fresh and loaded, and the cell ran beside a scan of its resident rows in rows; "
+          "the control is the cell alone on a node made fresh and loaded. W7's budget is "
+          "`max(1.10 x before, before + 0.1 ms)`, judged at the medians, and a ratio is the scan's only where its "
+          "range is disjoint from the control's.\n")
+    print("| Share | Scan, s | MiB/s of bodies | titan sent MiB/s | Read p99 before, µs | During, µs | Read ratio | "
+          "vs control | Insert p99 before, µs | During, µs | Insert ratio | vs control | Budget | "
+          "titan resent /s | Steps past 100 µs, a 10,000 |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for tag in ["ctl"] + tags:
+        rows = pick(arms, "pace-" + tag)
+        if not rows:
+            continue
+        verdicts = []
+        for op in ("read", "insert"):
+            before = statistics.median([arm[f"{op}_p99"][0] for arm in rows])
+            during = statistics.median([arm[f"{op}_p99"][1] for arm in rows])
+            verdicts.append(f"{op} {'within' if budget(before, during) else 'OVER'}")
+        scans = [arm["scan"] for arm in rows if "scan" in arm]
+        vs = lambda key: "-" if tag == "ctl" else disjoint(span([a[key] for a in rows]), span([a[key] for a in control]))
+        sent = [ratio(get(a, "titan", "tx_bytes") / 1048576.0, get(a, "titan", "secs"))
+                if get(a, "titan", "tx_bytes") is not None else None for a in rows]
+        resent = [ratio(get(a, "titan", "tcp", "TcpRetransSegs"), get(a, "titan", "secs"))
+                  if get(a, "titan", "tcp", "TcpRetransSegs") is not None else None for a in rows]
+        steps = [ratio(get(a, "node", "past_wall") * 10000.0, get(a, "node", "steps"))
+                 if get(a, "node", "steps") else None for a in rows]
+        label = "the control" if tag == "ctl" else shares.get(tag, tag)
+        print(f"| {label} | {spread([x['secs'] for x in scans], 1)} | {spread([x['mib_per_sec'] for x in scans], 1)} | "
+              f"{spread(sent, 1)} | {spread([a['read_p99'][0] for a in rows], 0)} | "
+              f"{spread([a['read_p99'][1] for a in rows], 0)} | {spread([a['read_ratio'] for a in rows])} | "
+              f"{vs('read_ratio')} | {spread([a['insert_p99'][0] for a in rows], 0)} | "
+              f"{spread([a['insert_p99'][1] for a in rows], 0)} | {spread([a['insert_ratio'] for a in rows])} | "
+              f"{vs('insert_ratio')} | {', '.join(verdicts)} | {spread(resent, 1)} | {spread(steps, 1)} |")
+    print()
 
 
 def spread(values, digits=2, scale=1.0):
@@ -325,6 +405,7 @@ def report(data):
           + (f"; not whole: {', '.join(broken)}" if broken else "") + ".")
     print("Cell operations answered with an error: "
           + (", ".join(f"{label} {count}" for label, count in failed) if failed else "none") + ".\n")
+    pace_report(data)
 
     print("## The cell beside a scan\n")
     print("Each cell is the median over the rounds and its range. The ratio is the window beside the scan over the "
@@ -358,11 +439,13 @@ def report(data):
         rows = pick(arms, kind)
         if not rows:
             continue
+        # a resident arm read against the resident control where the run has one (F147)
+        control = pick(arms, control_of(kind)) or pick(arms, "arc-cell")
         cells = []
         for key in ("read_ratio", "insert_ratio", "read_ratio_sec", "insert_ratio_sec"):
             mine, theirs = span([a[key] for a in rows]), span([a[key] for a in control])
             cells.append(spread([a[key] for a in rows]))
-            cells.append("-" if kind == "arc-cell" else disjoint(mine, theirs))
+            cells.append("-" if kind in ("arc-cell", "res-ctl") else disjoint(mine, theirs))
         print(f"| {title} | " + " | ".join(cells) + " |")
     print()
 
@@ -371,7 +454,8 @@ def report(data):
           "Wire MiB/s (titan's NIC) | Pages | Asked again | Cut | Longest frame |")
     print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for kind, title in KINDS[1:] + [(k, "alone, " + t) for k, t in ALONE]:
-        rows = pick(arms, kind)
+        # a control, or another client's cell, ran no scan of its own
+        rows = [arm for arm in pick(arms, kind) if "scan" in arm]
         if not rows:
             continue
         s = [arm["scan"] for arm in rows]
