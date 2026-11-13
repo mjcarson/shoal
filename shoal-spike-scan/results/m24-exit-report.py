@@ -366,7 +366,10 @@ def gather(caps):
     loads = []
     for path in sorted(glob.glob(os.path.join(caps, "r*-load.json"))):
         with open(path) as file:
-            loads.append(json.loads(file.read().strip().splitlines()[-1]))
+            # a load still being written, as a run read while it goes has, holds nothing yet
+            lines = file.read().strip().splitlines()
+            if lines:
+                loads.append(json.loads(lines[-1]))
     # a sweep's shares, by their tags, as its run says them
     shares = {}
     run = os.path.join(caps, "run.txt")
