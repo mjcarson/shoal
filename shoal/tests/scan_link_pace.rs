@@ -187,6 +187,41 @@ async fn two_scans_on_one_link_share_its_pace() -> Result<(), TestError> {
     Ok(())
 }
 
+/// A standalone node's shards say what their clients were answered and how long each waited on
+/// the node, by kind, so a lab run can tell a wait on the node from one on the way to it
+/// ([item 391](../../docs/src/appendix/known-issues.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nodes_answers_and_their_waits_are_read_from_its_shards() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool) = start(&temp_dir, false).await?;
+    // some gets, each a bundle of its own
+    for id in 0..20u64 {
+        let answer = client.send_one(ReelGet::new(vec![id])).await?;
+        assert!(answer.error().is_none(), "a get failed");
+    }
+    // every shard's counters, summed by kind
+    let (mut answers, mut timed) = ([0u64; 7], [0u64; 7]);
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Queries)
+        .expect("the shards answered")
+    {
+        let shard: shoal::server::replication::QueryCounters =
+            serde_json::from_value(answer.expect("a shard's counters")).expect("counters read back");
+        for kind in 0..7 {
+            answers[kind] += shard.answers[kind];
+            timed[kind] += shard.latency[kind].iter().sum::<u64>();
+        }
+    }
+    // the loads' inserts and the twenty gets, each timed on the node
+    let (get, insert) = (0, 2);
+    assert_eq!(answers[get], 20, "{answers:?}");
+    assert_eq!(timed[get], 20, "{timed:?}");
+    assert!(answers[insert] >= ROWS, "{answers:?}");
+    drop(pool);
+    Ok(())
+}
+
 /// A scan over loopback is never paced: it shares no wire, so the node paces no connection and
 /// sets no rate (F147)
 #[tokio::test(flavor = "multi_thread")]

@@ -82,11 +82,14 @@ fn figures(pool: &ShoalPool<ScanLab>) -> Result<serde_json::Value, ServerError> 
     let walks = read(ReadVerb::Walks)?;
     let evictions = read(ReadVerb::Evictions)?;
     let sheds = read(ReadVerb::WriteSheds)?;
+    // and what each shard's clients were answered and how long each waited on the node (item 391)
+    let queries = read(ReadVerb::Queries)?;
     Ok(serde_json::json!({
         "unix_ms": unix_ms(),
         "walks": walks,
         "evictions": evictions,
         "write_sheds": sheds,
+        "queries": queries,
     }))
 }
 

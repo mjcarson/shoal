@@ -151,6 +151,63 @@ def host_window(series, start, end):
     return out
 
 
+# QUERY_OPS' order on the node: a get is the first kind and an insert the third
+GET, INSERT = 0, 2
+
+
+def bucket_bounds(bucket):
+    """A node's latency bucket's bounds in microseconds, as `shoal-core`'s `meter::bucket_bounds`."""
+    if bucket < 4:
+        return float(bucket), float(bucket + 1)
+    octave, quarter = bucket // 4 + 1, bucket % 4
+    width, low = 1 << (octave - 2), (4 + quarter) << (octave - 2)
+    return float(low), float(low + width)
+
+
+def bucket_percentile(buckets, quantile):
+    """A quantile of the waits bucket counts hold, placed into its bucket, as the node's own is."""
+    total = sum(buckets)
+    if total < 1:
+        return None
+    target, below = quantile * total, 0.0
+    for bucket, count in enumerate(buckets):
+        if count > 0 and below + count >= target:
+            low, high = bucket_bounds(bucket)
+            return low + min(max((target - below) / count, 0.0), 1.0) * (high - low)
+        below += count
+    return None
+
+
+def node_waits(rows, start_ms, end_ms):
+    """The p99 of a get's and an insert's wait on the node between two times, from the figures'
+    query counters (item 391): the buckets each kind gained, every shard's summed."""
+    rows = [row for row in rows if "queries" in row]
+    if not rows:
+        return None
+    a = min(rows, key=lambda r: abs(r["unix_ms"] - start_ms))
+    b = min(rows, key=lambda r: abs(r["unix_ms"] - end_ms))
+    if b["unix_ms"] <= a["unix_ms"] or abs(a["unix_ms"] - start_ms) > 3000 or abs(b["unix_ms"] - end_ms) > 3000:
+        return None
+
+    def summed(row, kind):
+        out = []
+        for shard in row["queries"]:
+            for bucket, count in enumerate((shard.get("latency") or [[]] * 7)[kind]):
+                out.extend([0] * (bucket + 1 - len(out)))
+                out[bucket] += count
+        return out
+
+    waits = {}
+    for name, kind in (("get", GET), ("insert", INSERT)):
+        first, last = summed(a, kind), summed(b, kind)
+        first.extend([0] * (len(last) - len(first)))
+        gained = [later - earlier for earlier, later in zip(first, last)]
+        waits[name + "_p99_us"] = bucket_percentile(gained, 0.99)
+        waits[name + "_p50_us"] = bucket_percentile(gained, 0.50)
+        waits[name + "_count"] = sum(gained)
+    return waits
+
+
 def figures(path):
     """The node's own figures, a line a second."""
     out = []
@@ -260,6 +317,10 @@ def derive(caps, name, capture, host_series, cache):
     if label not in cache:
         cache[label] = figures(os.path.join(caps, "figures", f"{label}.jsonl"))
     arm["node"] = node_window(cache[label], start_ms, end_ms)
+    # and how long its gets and inserts waited on the node itself, beside the window before (item 391)
+    lead_ms = capture["started_unix_ms"] + capture["marks"]["before"] * 1000
+    arm["node_waits"] = node_waits(cache[label], start_ms, end_ms)
+    arm["node_waits_before"] = node_waits(cache[label], lead_ms, start_ms) if start_ms > lead_ms else None
     for host in ("titan", "europa"):
         arm[host] = host_window(host_series.get((rnd, host), []), start_ms / 1000.0, end_ms / 1000.0)
         # and the window before, for a rate to read the scan's against
@@ -377,6 +438,28 @@ def pace_report(data):
               f"{spread([a['insert_p99'][1] for a in rows], 0)} | {spread([a['insert_ratio'] for a in rows])} | "
               f"{vs('insert_ratio')} | {', '.join(verdicts)} | {spread(resent, 1)} | {spread(steps, 1)} | "
               f"{spread([get(a, 'titan', 'shard_run_delay_ms_per_s') for a in rows], 2)} |")
+    print()
+    waits = [arm for arm in arms if arm["kind"].startswith("pace-") and arm.get("node_waits")]
+    if not waits:
+        return
+    print("### On the node\n")
+    print("How long the cell's gets and inserts waited on the node itself, from their frame's arrival to "
+          "their answer's write, by the node's own query counters (item 391), beside the cell's own p99 at "
+          "the client. A rise at the client the node's wait does not show was spent outside the node's "
+          "threads: in its kernel, on the wire, or at the client.\n")
+    print("| Share | Node's get p99 before, µs | During, µs | Client's read p99 before, µs | During, µs | "
+          "Node's insert p99 before, µs | During, µs |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
+    for tag in ["ctl"] + tags:
+        rows = [arm for arm in pick(arms, "pace-" + tag) if arm.get("node_waits")]
+        if not rows:
+            continue
+        label = "the control" if tag == "ctl" else shares.get(tag, tag)
+        print(f"| {label} | {spread([get(a, 'node_waits_before', 'get_p99_us') for a in rows], 0)} | "
+              f"{spread([get(a, 'node_waits', 'get_p99_us') for a in rows], 0)} | "
+              f"{spread([a['read_p99'][0] for a in rows], 0)} | {spread([a['read_p99'][1] for a in rows], 0)} | "
+              f"{spread([get(a, 'node_waits_before', 'insert_p99_us') for a in rows], 0)} | "
+              f"{spread([get(a, 'node_waits', 'insert_p99_us') for a in rows], 0)} |")
     print()
 
 

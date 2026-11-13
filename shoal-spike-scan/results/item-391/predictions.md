@@ -46,6 +46,17 @@ is seen as its run delay.
 5. **The shards' run delay is under 1 ms a second in every arm**, the control's included: the node's
    threads are the only work on their cpus but for the sampler's cpu 7 and the NIC's cpu 5.
 
+6. **The node's own wait shows the rise.** Since the quick pass, `m24-node` also writes each
+   shard's query counters (`ReadVerb::Queries`): how long every get and insert waited on the node,
+   from its frame's arrival to its answer's write. Beside `p25` the node's get p99 rises by 0.25 to
+   0.4 ms over its before, most of what the cell sees at the client, since another client's cell
+   rose as much and the link is a quarter used.
+
+Amended after the quick pass, before any round: the quick pass (ten-second windows, no measurement)
+had `purge25`, `iowq25` and `bigpage25` each at 0.86 to 0.88 ms beside `p25`'s 0.90, against 0.40
+for the control, so predictions 2 to 4 already look wrong in kind. Prediction 6 and the node's
+counters were added for that reason.
+
 ## What would surprise
 
 - **None of the three moving the read p99 by more than 0.15**: then the floor is the scan's steps

@@ -779,6 +779,11 @@ pub enum ReadVerb {
     /// This shard's walk and scan figures, each class's steps by kind with their own cpu
     /// ([F130](../../../../docs/src/features/loop-steps-by-kind.md)), for a test on a standalone node
     Walks,
+    /// What this shard's clients were answered and how long each waited on the node, from its
+    /// frame's arrival to its answer's write ([`QueryCounters`]), for a lab run on a standalone
+    /// node, which reports no figures of its own
+    /// ([item 391](../../../../docs/src/appendix/known-issues.md))
+    Queries,
     /// Block this shard's executor for a while, so every group on it falls silent
     ///
     /// The control thread keeps reporting, so the node stays `Up` while its tablets miss their
