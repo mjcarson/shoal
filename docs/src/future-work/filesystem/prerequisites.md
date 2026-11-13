@@ -31,16 +31,21 @@ crowd every other table's writes is required.
 
 ## Required, shared with block volumes
 
-Each is designed on the volumes' page named, and lands at the volumes' gate, before any gate of this
-plan.
+Each is designed on the volumes' page named and lands at the start of the volumes' gate named, ~~before
+any gate of this plan~~ and is first needed at this plan's gate in the last column. Only the first is
+needed before [M38](milestones.md#m38-file-data-on-the-lane): a tree declared at
+[M36](milestones.md#m36-the-namespace-on-one-node) binds an attached pool ([W31](namespace.md#the-declaration)),
+so that row lands at the volumes' M30, or at M36 should it come first. The other four are first used by a
+file's bytes, at M38, which waits on the volumes' [M32](../volumes/milestones.md#m32-placement-under-a-writer)
+and so finds them landed.
 
-| Row | Why the filesystem needs it | Designed on | Lands |
-| --- | --- | --- | --- |
-| **Bindings for consumers other than buckets, and a pool's write policy** | A file tree's files bind an attached pool | [W14](../volumes/prerequisites.md#bindings-for-consumers-other-than-buckets-and-a-pools-write-policy) | [M30](../volumes/milestones.md#m30-the-lane-on-one-node) |
-| **A client lane to object executors** | A mount writes and reads a file's stripes on it, as a volume's writer does | [W14](../volumes/prerequisites.md#a-client-lane-to-object-executors) | M30 |
-| **A lane queue with admission on object executors** | A file's lane work runs there | [W14](../volumes/prerequisites.md#a-lane-queue-with-admission-on-object-executors) | M30 |
-| **A node ceiling on client-lane bytes** | Item 244, as for volumes | [W14](../volumes/prerequisites.md#a-node-ceiling-on-client-lane-bytes) | [M31](../volumes/milestones.md#m31-across-nodes) |
-| **The bench's block kinds and volume events** | The lane's arms, which file data's arms extend | [W14](../volumes/prerequisites.md#the-benchs-block-kinds-and-volume-events) | [M29](../volumes/milestones.md#m29-the-harness) |
+| Row | Why the filesystem needs it | Designed on | Lands | Needed by |
+| --- | --- | --- | --- | --- |
+| **Bindings for consumers other than buckets, and a pool's write policy** | A file tree's files bind an attached pool | [W14](../volumes/prerequisites.md#bindings-for-consumers-other-than-buckets-and-a-pools-write-policy) | [M30](../volumes/milestones.md#m30-the-lane-on-one-node) | [M36](milestones.md#m36-the-namespace-on-one-node) |
+| **A client lane to object executors** | A mount writes and reads a file's stripes on it, as a volume's writer does | [W14](../volumes/prerequisites.md#a-client-lane-to-object-executors) | M30 | [M38](milestones.md#m38-file-data-on-the-lane) |
+| **A lane queue with admission on object executors** | A file's lane work runs there | [W14](../volumes/prerequisites.md#a-lane-queue-with-admission-on-object-executors) | M30 | M38 |
+| **A node ceiling on client-lane bytes** | Item 244, as for volumes | [W14](../volumes/prerequisites.md#a-node-ceiling-on-client-lane-bytes) | [M31](../volumes/milestones.md#m31-across-nodes) | M38 |
+| **The bench's block kinds and volume events** | The lane's arms, which file data's arms extend | [W14](../volumes/prerequisites.md#the-benchs-block-kinds-and-volume-events) | [M29](../volumes/milestones.md#m29-the-harness) | M38 |
 
 ## Required, the filesystem's
 
@@ -214,7 +219,7 @@ the gate that requires it; dashed is *helps*.
 ```mermaid
 flowchart LR
     classDef optional stroke-dasharray: 5 5
-    V30["The volumes' M30<br>and M31: the shared rows"]
+    VBind["The volumes' row: bindings<br>and a pool's write policy"]
     V32["The volumes' M32:<br>placement under a writer"]
     Cmd["A command of several<br>writes in one tablet"]
     Keys["Partition keys with<br>a supplied hash"]
@@ -239,11 +244,14 @@ flowchart LR
     M36 --> M37
     Reg --> M37
     Push --> M37
-    V30 --> M36
+    VBind --> M36
     M37 --> M38
     V32 --> M38
     Spread -.-> M36
 ```
+
+The volumes' other four shared rows land at their M29 to M31, before their M32, so M38's wait on M32
+covers them and the diagram draws no arrow of theirs.
 
 ## Related
 

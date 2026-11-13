@@ -25,8 +25,6 @@ limits and the memory cap that hold a namespace's work to it.
   and a node past `node_memory` has every shard do so (`shoal-core/src/server/shard.rs:6869-6872`); the
   book has met memory that was not rows squeezing rows out
   ([Resolved #191](../../appendix/resolved/raft-channels-preallocated.md)).
-- **The scans' class** is a queue, a memory budget, an admission count and a device ceiling of its own, and
-  its budget the reference cell within `max(1.10 × alone, alone + 0.1 ms)` ([W7](../scans/isolation.md#the-budget)).
 
 ## The design
 
@@ -44,8 +42,9 @@ hyperion and europa. And:
 - **a file's bytes held to the volumes' budget** ([volumes' W23](../volumes/isolation.md#the-budget));
 - **the tree's own rates and latencies reported beside it**, so the limits' price is a number too.
 
-It is the scans' budget and the volumes', and the hardest of the three to hold, since a namespace's
-commands are table writes. The numbers are hypotheses until [X32](spikes.md#x32-metadata-operations-priced)
+It is the budget the scans' and the volumes' plans set ([W7](../scans/isolation.md#the-budget),
+[W23](../volumes/isolation.md#the-budget)), neither built yet, and the hardest of the three to hold, since a
+namespace's commands are table writes. The numbers are hypotheses until [X32](spikes.md#x32-metadata-operations-priced)
 sets them; [Q58](contract.md#questions-to-answer) asks whether the namespace needs executors of its own to
 hold them.
 
@@ -54,7 +53,10 @@ hold them.
 **A namespace's work runs in a queue of its own on each table shard**: a `TreeOp`'s coordination, its
 command's building, an operation record's driver, at a 100 µs goal and below the listeners' shares, every
 loop yielding each 64 KiB of work ([W28](prerequisites.md#a-namespace-queue-on-table-shards-and-limits-a-tree-and-a-mount)).
-A namespace command's apply is a few rows on the loop, as every table's is.
+A namespace command's apply is a few rows on the loop, as every table's is. The Scans plan puts a queue of its
+own on every table shard too, its scan class at 100 shares and a 100 µs goal ([W7](../scans/isolation.md#cpu)),
+which the diagram leaves out since it is not built; neither queue needs the other, and whichever is built second
+sets its shares beside the first's.
 
 ```mermaid
 flowchart LR

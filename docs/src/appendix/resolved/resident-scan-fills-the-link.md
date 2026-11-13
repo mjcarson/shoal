@@ -59,7 +59,8 @@ The pace binds at every share, the scan's bodies at 95 to 100% of it, and takes 
 added. The link no longer holds the cell's median, and its read p99 is two thirds lower. Its insert
 p99 is back to within a sixth of its own, and titan's NIC's softirq is down from 38% of its cpu to
 10%. What is left does not move with the share, and another client's cell shows it as the scanner's
-own does: the node's own cost, item 391 below.
+own does: ~~the node's own cost~~ placed since by a diagnostic: the reads' part titan's network path, any paced flow
+out of its NIC costing as much, and the inserts' part the scan's own, item 391 below.
 
 ## The fix
 
@@ -101,9 +102,9 @@ F147's page says more of each.
 
 ## Still open
 
-- **The node's own cost of a resident scan to the foreground** is not the link's, and no share
-  removes it: about 0.4 ms on the cell's read p99 at any rate, and its inserts at 1.16 times,
-  [item 391](../known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate).
+- **What a paced resident scan still costs the foreground**, which no share removes: about 0.4 ms on the cell's
+  read p99, which any paced flow out of the lab's NICs costs as much, and its inserts at 1.27 times, the scan's own,
+  [item 391](../known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node).
   So W7's budget is still not held beside a resident scan, and M24 waits on it.
 - **A client on a slower link than its node's** is not protected by a share of the node's link, and
   M25's many nodes answering one client add up on the client's: a client's own asked pace is in

@@ -63,6 +63,7 @@ flowchart TB
     X25["X25 Geometry"]
     X28["X28 The lane beside<br>the reference cell"]
     Ceiling["A node ceiling on<br>client-lane bytes"]
+    Q60["Q60 decided<br>with the user"]
     X26["X26 Working sets and<br>takeover time"]
     X27["X27 ublk beside NBD"]
     X29["X29 Copy-on-write"]
@@ -78,6 +79,7 @@ flowchart TB
     X25 --> M30
     X28 --> M30
     Ceiling --> M31
+    Q60 --> M31
     X26 --> M31
     X27 --> M33
     X29 --> M34
@@ -90,6 +92,7 @@ flowchart TB
         Reflink["XFS reflink<br>(optional)"]:::optional
         Push["A push to a barred<br>writer (optional)"]:::optional
         Gate["An NVMe-oF/TCP gateway,<br>a gate of its own (optional)"]:::optional
+        List["Listing a set's volumes,<br>after the scans' M25 (optional)"]:::optional
     end
 ```
 

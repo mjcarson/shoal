@@ -430,9 +430,9 @@ a client's connection probing its small answers for a loss that did not happen, 
 scan's answers to a share of its link's speed ([F147](../../features/scan-link-pace.md)). [The sweep](link-pace.md#the-sweep)
 on the exit's resident arm found the pace taking off what the link added: at a quarter of the link and under,
 the cell's read median is its own, its read p99 falls from 3.33 to about 2 times, and its insert p99 from 1.59 to
-1.16. No share holds the budget, though. A resident scan costs the reads beside it on its node about 0.4 ms at p99 at
+1.16. No share holds the budget, though. A resident scan costs the reads beside it ~~on its node~~ about 0.4 ms at p99 at
 any rate, beside another client's cell too, and more beside scans that send almost nothing:
-[item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate),
+[item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node),
 drawn before the gate. **Decided with the user the same day**: item 390 is resolved as the link's part, its box green,
 item 391 is chased next and M24 waits on it, and the share stays at 25%
 ([the decisions](link-pace.md#decided-with-the-user-2026-11-13)). F147's fourteen tests take the count to 3,224, every one passing in a workspace run.
@@ -453,7 +453,7 @@ flowchart LR
     I390["✅ Item 390: a resident scan fills<br>its client\'s link"]:::done
     Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
     Sweep["✅ The share's sweep<br>on the lab"]:::done
-    I391["Item 391: a resident scan costs<br>its node's reads 0.4 ms at p99"]
+    I391["Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]
     M24["M24 Scans on<br>one node"]
     S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
     S6 --> Run24 --> AB24 --> Exit24 --> I390
@@ -994,7 +994,7 @@ flowchart TB
         I390["✅ Item 390: a resident scan fills<br>its client\'s link"]:::done
         Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
         Sweep["✅ The share's sweep<br>on the lab"]:::done
-        I391["Item 391: a resident scan costs<br>its node's reads 0.4 ms at p99"]
+        I391["Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]
     end
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]

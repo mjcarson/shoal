@@ -34,7 +34,7 @@ is passed without [W23](isolation.md#the-budget)'s budget measured beside it.
 | Before M29 | The contract agreed and the model passing | P27–P35; X23 | — |
 | M29 | The harness: the bench's block kinds, the volume oracle, the model's schedules as tests | — | The bench's block kinds and volume events |
 | M30 | The lane on one node | Q44, Q46, Q47, Q51 | Bindings and a pool's write policy, the client lane, the lane queue, grants for volume sets |
-| M31 | Across nodes: marks, bars, takeovers | Q43, Q45 | A node ceiling on client-lane bytes |
+| M31 | Across nodes: marks, bars, takeovers | Q43, Q45, Q60 for volume sets | A node ceiling on client-lane bytes |
 | M32 | Placement under a writer: moves, rebuilds, backfill, scrub, reclamation | Q48 | — |
 | M33 | The host block device | Q49 | — |
 | M34 | Snapshots and clones | Q50 | — |
@@ -63,7 +63,7 @@ No type, frame or file format of a volume is added at this gate.
   across stripes.
 - The model's schedules under `shoal-model/schedules/volume/` as acceptance tests.
 - `shoal-bench/tests/acceptance_tables.rs` learning M29 to M39, so a test name is unique across every
-  part.
+  part, or M29 to M34 should the filesystem's M35, which needs nothing here, have come first.
 - X24's, X26's and X28's baselines on the record.
 
 **Acceptance.** [W26](model.md#acceptance-tests)'s and [W25](performance.md#acceptance-tests)'s M29 rows,
@@ -102,7 +102,9 @@ standalone node on the lab; `dm-log-writes` replayed over lane applies on XFS an
 ### M31. Across nodes
 
 **Closed before it.** Q43, where a writer is barred, confirmed on what M30 built; Q45, the tracts, by
-X26.
+X26; Q60, whether a grant of `all` includes volume sets, with the user, since `volumes:` is grantable
+from this gate ([asked on the filesystem's W41](../filesystem/contract.md#questions-to-answer) for file
+trees too).
 
 **Lands first.** A node ceiling on client-lane bytes ([W14](prerequisites.md#a-node-ceiling-on-client-lane-bytes)).
 
@@ -191,6 +193,9 @@ None of these is needed by a gate, and each can be added later without changing 
 - **An NVMe-oF/TCP gateway on the nodes**, a gate of its own when it is set ([W22](host-device.md#the-other-front-ends)).
 - **Write-back as a deployment's default for devices with power-loss protection**, if the user later
   asks, as a named setting still.
+- **Listing a set's volumes**, a scan of its volume table, once the Scans plan's
+  [M25](../scans/milestones.md#m25-scans-across-a-cluster) is built; until then an attachment names its
+  volume ([W16](volumes-and-rows.md#the-clients-handle)).
 
 Recorded and not scheduled: mirroring between clusters, encryption at rest, a write-back cache on a
 host's own SSD. Not in these gates: erasure coded volumes ([Q52](contract.md#questions-to-answer)).

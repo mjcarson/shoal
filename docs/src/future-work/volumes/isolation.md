@@ -26,8 +26,6 @@ the budget, and where a volume's work runs, what it may hold, and what keeps it 
   and a table's strong reads across hosts beside link-filling gets had a 110 ms tail until the
   replication and control lanes took a minimum RTO of their own
   ([Resolved #304](../../appendix/resolved/lone-frame-loss-probe.md)).
-- **The scans' budget** is the reference cell's read and write p99 within
-  `max(1.10 × alone, alone + 0.1 ms)` beside a full scan ([W7](../scans/isolation.md#the-budget)).
 
 ## The design
 
@@ -47,7 +45,8 @@ titan, hyperion and europa. And:
 - **the table writes a volume does make under their bound** ([below](#table-writes-a-volume-makes));
 - **the volume's own rates and latencies reported beside it**, so the ceiling's price is a number too.
 
-It is the scans' budget for the tables, and X9's result on executors of their own says it can hold.
+It is the budget the Scans plan sets the tables beside a full scan ([W7](../scans/isolation.md#the-budget)),
+unbuilt too and no prerequisite here, and X9's result on executors of their own says it can hold.
 The numbers are hypotheses until [X28](spikes.md#x28-the-lane-beside-the-reference-cell) sets them,
 and [Q51](contract.md#questions-to-answer) records what it sets. A pool that shares the tables' devices
 is measured and reported beside the budget, never judged by it, as S13's promises are stated.

@@ -152,7 +152,7 @@ filesystem. Disks are not used: an attached pool is SSD-only in these gates.
 | --- | --- |
 | M29 | Q43, Q44 and Q48 in the model, by X23 |
 | M30 | Q46 with the user, by X24; Q47 by X25; Q51 by X28 |
-| M31 | Q45 by X26; Q43 confirmed on what M30 built |
+| M31 | Q45 by X26; Q43 confirmed on what M30 built; Q60 with the user |
 | M32 | Q48 confirmed on what M31 built |
 | M33 | Q49 by X27 |
 | M34 | Q50 by X29 |

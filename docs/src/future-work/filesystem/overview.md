@@ -214,7 +214,7 @@ object storage part's design pages kept: **Context**, **What exists today**, **T
 is open, *The design* gives the options, names a preferred direction, and the question carries its
 gate on [W41](contract.md#questions-to-answer). An acceptance table names tests that do not exist yet,
 each against a provisional gate; they join `shoal-bench/tests/acceptance_tables.rs` at the volumes'
-[M29](../volumes/milestones.md#m29-the-harness), which learns M29 to M39.
+[M29](../volumes/milestones.md#m29-the-harness), which learns M29 to M39, or at M35 should it come first.
 
 ## What this subchapter is not
 

@@ -196,7 +196,8 @@ over every placement group of its set, so one volume's writes spread over every 
 `volumes:` beside `tables:` and `buckets:` ([W14](prerequisites.md#grants-for-volume-sets)): `read`
 attaches a volume's snapshot read-only, `write` attaches one to write and creates, resizes and
 deletes. A client lane checks the principal's grant at the executor on every request
-([W17](writer-lane.md)).
+([W17](writer-lane.md)). Whether a grant of `all` includes volume sets is
+[Q60](../filesystem/contract.md#questions-to-answer), decided with the user before M31.
 
 ### The client's handle
 

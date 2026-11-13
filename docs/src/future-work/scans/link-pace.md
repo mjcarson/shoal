@@ -153,14 +153,69 @@ Notes on the columns:
 Three questions went to the user after the sweep, and were settled the same day.
 
 1. **Item 390 is resolved as the link's part**, which the pace cures
-   ([its page](../../appendix/resolved/resident-scan-fills-the-link.md)). **The node's own cost is
-   [item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)**,
+   ([its page](../../appendix/resolved/resident-scan-fills-the-link.md)). **~~The node's own cost~~ What is left is
+   [item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)**,
    chased next: a lab diagnostic places it before anything is built for it.
 2. **M24 stays open behind item 391**: the budget does not hold beside a resident scan at any share
    while it stands.
 3. **The default share is 25%.** 12.5% and 25% cost the cell's inserts the same, 1.16 times. 25%
    costs its reads 0.09 ms more at p99, the ranges disjoint, for a scan twice as fast, 29.8 MiB a
    second against 14.9.
+
+## Item 391 placed
+
+**Run 2026-11-13, 07:22 to 10:26 UTC**, the same node, driver and harness, every arm a 25% scan of the resident
+rows on a node made fresh and loaded, moved by one thing. The predictions were written before each run
+([predictions.md](../../../../shoal-spike-scan/results/item-391/predictions.md)) and amended only before a run's
+rounds. The records are under
+[shoal-spike-scan/results/item-391/](../../../../shoal-spike-scan/results/item-391).
+
+### Not the node's threads
+
+Four rounds with one candidate moved each. Rounds 1 and 2 ran clean. Rounds 3 and 4 are set apart: a sampler of
+mine ran on titan unpinned, forking processes on the shards' cpus, and every arm of them had the cell's read p99
+near 2 ms, the control's too ([why](../../../../shoal-spike-scan/results/item-391/diag/disturbed/README.md)).
+
+| Arm, rounds 1 and 2 | Cell's read p99 ratio | Node's own get p99, ms: before, during | Ping p99 from hyperion, ms (round 2) |
+| --- | --- | --- | --- |
+| The cell alone | 0.99 | 0.26, 0.26 | 0.15, 0.15 |
+| 25% | 1.97 | 0.27, 0.31 | 0.15, 0.71 |
+| 25%, the allocator never purging | 2.08 | 0.26, 0.31 | 0.14, 0.71 |
+| 25%, io_uring's workers on spare cpus | 2.53 (0.36 to 0.91 ms) | 0.17, 0.25 | 0.15, 0.70 |
+| 25%, pages of 4 MiB | 2.07 | 0.26, 0.31 | 0.15, 0.70 |
+
+- **None of the three moved the cell's read p99.** io_uring's workers on spare cpus cut the shards' time waiting to
+  run from 51 ms a second to 2.7, and the cell's read tail did not notice.
+- **The node's own wait for a get barely moved**: from its frame's arrival to its answer's write, by the node's own
+  query counters (`ReadVerb::Queries`, added for this), 0.04 ms at p99, where the client saw 0.47.
+- **A ping answered in titan's kernel rose as the cell did**, beside every scan arm and not the control.
+- **titan's NIC queue took bursts of up to 65 KB** beside the paced scan, about half a millisecond of the gigabit:
+  its BQL limit rose from 4 to 35 KB and its bytes in flight peaked at 65 KB.
+
+A quick pass with titan's root qdisc `fq` in place of `fq_codel` left the ping's p99 at 0.68 ms beside the scan.
+Ethernet flow control is off at both ends; both NICs are Realtek r8169s without scatter-gather or segmentation
+offload.
+
+### Any paced flow, for reads; the scan's own, for inserts
+
+Three rounds, the 25% scan beside the cell alone with two TCP connections from titan to a sink on europa, paced
+together by `SO_MAX_PACING_RATE` as a scan's are, with no Shoal in them
+([item-391-bulk.py](../../../../shoal-spike-scan/results/item-391-bulk.py)), in its middle window:
+
+| Arm, three rounds | Cell's read p99 ratio | Cell's read median during, µs | Insert p99 ratio | Ping p99 during, ms |
+| --- | --- | --- | --- | --- |
+| The cell alone | 0.96 [0.96, 1.00] | 243 | 1.01 [0.97, 1.07] | 0.13 |
+| The 25% scan | 2.03 [2.00, 2.17] | 253 | **1.27 [1.19, 1.29]** | 0.69 |
+| A bulk flow at 25%, no Shoal | 1.93 [1.85, 2.64] | 265 | 1.00 [0.99, 1.02] | 0.74 |
+| A bulk flow at 12.5%, no Shoal | 1.50 [1.27, 2.40] | 253 | 1.02 [0.95, 1.10] | 0.52 |
+
+- **The cell's reads wait in titan's network path**: a paced flow with no Shoal in it costs them as much as the scan,
+  the ranges overlapping, and the ping with them. Any steady flow out of the lab's NICs makes what follows it wait
+  about half a millisecond at the tail.
+- **The cell's inserts are the scan's to answer for**: the same flow leaves them where they were, and the scan
+  raises them 1.27 times, the ranges disjoint. The flow was sent from the sampler's cpu; a scan's frames are copied
+  and segmented by the kernel on the shards' own cpus, beside its work there. Which holds the inserts back is not
+  separated.
 
 ## The confirmation
 

@@ -148,9 +148,9 @@ the scans get a pool of their own.
   [item 380](../appendix/known-issues.md#380-a-client-that-never-reads-its-scans-answers-holds-their-draws-on-the-scan-budget).
 - **No floor on a connection's part.** A thousand connections streaming at once each crawl at a
   thousandth, and their pages may give up. The bound holds under abuse instead.
-- **The pace bounds what the link adds, not what the node's own work costs.** Beside a paced scan of
+- **The pace bounds what the link adds, not what is left beside it.** Beside a paced scan of
   resident rows the reads on the node still wait about 0.4 ms longer at p99
-  ([item 391](../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)).
+  ([item 391](../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)).
 - **Only a client's scan answers are paced.** A driver's walk over the peer lanes, an operator's walk
   on the admin verb, and an object read are not.
 - **A connection that carries an object and a scan at once** paces the object while the scan streams.
@@ -193,8 +193,9 @@ was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit
 - **The pace binds where it is set**, 95 to 100% of the share of 125 MB a second.
 - **It takes off the link's part**: at a quarter and under, the cell's read median is its own, and
   titan's NIC's softirq falls from 38% of its cpu to 10%.
-- **No share holds W7's budget.** The rest of the rise is the node's own cost, beside another
-  client's cell too ([item 391](../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)).
+- **No share holds W7's budget.** The rest of the rise is ~~the node's own cost~~, for reads, titan's network
+  path, which a paced flow with no Shoal in it costs as much, and for inserts the scan's own, beside another
+  client's cell too ([item 391](../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)).
 - **A paced scan passes 100 µs in three times the share of its steps the unpaced scan does**: 88
   to 115 in 10,000 against 32. Its steps find the shard idler.
 - **The default is a quarter**, chosen with the user. It cost the inserts what an eighth did and

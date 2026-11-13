@@ -53,7 +53,7 @@ flowchart TB
     classDef optional stroke-dasharray: 5 5
     M35["M35 The engine's<br>capabilities"]
     Rows36["W28's rows: the namespace queue,<br>the resident cap, grants, bench kinds"]
-    V31["The volumes' M30 and M31:<br>the shared rows"]
+    VBind["The volumes' row: bindings<br>and a pool's write policy"]
     X32["X32 Metadata operations,<br>priced"]
     X33["X33 A part's size"]
     Rows37["Client registrations,<br>server pushes"]
@@ -66,7 +66,7 @@ flowchart TB
     M39["M39 The FUSE mount"]
     M35 --> M36 --> M37 --> M38 --> M39
     Rows36 --> M36
-    V31 --> M36
+    VBind --> M36
     X32 --> M36
     X33 --> M36
     Rows37 --> M37
@@ -81,12 +81,15 @@ flowchart TB
         Feed["A change feed of the<br>namespace (optional)"]:::optional
         Nfs["An NFS gateway and<br>virtiofs (optional)"]:::optional
         Own["The namespace on executors<br>of its own (optional)"]:::optional
+        Checks["A tree's checks as scans,<br>after the scans' M23 (optional)"]:::optional
     end
 ```
 
 The chain is the claim [the milestones page](milestones.md#the-order-is-a-claim) argues for: the model before any
 code, the engine before the namespace, one tablet before many, the namespace before the bytes and the volumes'
-lane before a file's, the mount last. M35 to M37 can run beside the volumes' gates; only M38 waits on them. The
+lane before a file's, the mount last. M35 to M37 can run beside the volumes' gates. M36 needs one row of theirs,
+bindings and a pool's write policy, which lands at their M30 or sooner; only M38 waits on a gate of theirs, M32,
+by which their other four shared rows have landed ([W28](prerequisites.md#required-shared-with-block-volumes)). The
 rest of the optional work, write leases on a byte range, snapshots, quotas and ACLs, is on
 [the milestones page](milestones.md#optional-any-time); it changes no box here.
 

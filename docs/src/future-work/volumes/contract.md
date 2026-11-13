@@ -19,7 +19,6 @@ acceptance index.
 - **The object store's contract, P7–P19** ([S18](../../object-storage/contract.md#the-contract)), whose
   write rules (P9 to P11) bind committed stripes and not lane stripes, and whose placement rules bind
   both.
-- **The scans' contract, P20–P26** ([W13](../scans/contract.md#the-contract)).
 
 ## The design
 
@@ -40,7 +39,8 @@ acceptance index.
 
 ### The contract
 
-`P` numbers continue W13's and are never reused. P1–P6 bind the volume row and the stripe table's
+`P` numbers continue W13's and are never reused; the scans' P20–P26 there are a plan's too, and nothing
+here leans on them. P1–P6 bind the volume row and the stripe table's
 groups unchanged, and S18's placement properties bind lane stripes' placement groups. P27–P35 are
 what volumes add, each beside the violation that breaks it.
 
@@ -109,6 +109,11 @@ direction preferred until then.
 | Q51 | What may a volume cost the queries beside it, and what node ceiling holds that? | Before M30 | [X28](spikes.md#x28-the-lane-beside-the-reference-cell) | [W23](isolation.md#the-budget)'s budget; a ceiling below the link |
 | Q52 | Are erasure coded volumes ever offered? | None set | — | Not in these gates: parity cannot be merged by labels ([W17](writer-lane.md#erasure-coding-not-in-these-gates)) |
 
+One question asked on another plan's page blocks a gate here too:
+[Q60](../filesystem/contract.md#questions-to-answer), whether a grant of `all` includes volume sets,
+decided with the user before M31, where `volumes:` becomes grantable. It is asked once for volume sets
+and file trees, as the scans' [Q39](../scans/contract.md#questions-to-answer) asks it of `scan`.
+
 ### Decision record
 
 #### The plan drawn, and four decisions taken with the user (2026-10-26)
@@ -169,7 +174,7 @@ Nine properties, each owned by tests, and every gate held to them.
 
 ## What it breaks
 
-Nothing. P1–P26 bind as they did.
+Nothing. P1–P19 bind as they did, and nothing here touches the scans' P20–P26.
 
 ## Invariants to uphold
 

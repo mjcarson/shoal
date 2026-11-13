@@ -50,9 +50,10 @@ moves and scrub would have to ask a consumer what it is, the reservation
 [S4](../../object-storage/pools-and-devices.md#pools-and-bindings-are-policy) kept.
 
 **What else gains.** [The filesystem](../filesystem/prerequisites.md), whose file trees bind the same
-way; any later consumer.
+way and need it at its M36, before any other row here; any later consumer.
 
-**Lands** at the start of [M30](milestones.md#m30-the-lane-on-one-node). Designed on
+**Lands** at the start of [M30](milestones.md#m30-the-lane-on-one-node), or at the filesystem's
+[M36](../filesystem/milestones.md#m36-the-namespace-on-one-node) should that come first. Designed on
 [W16](volumes-and-rows.md).
 
 ### A client lane to object executors
@@ -144,7 +145,8 @@ write, create, resize and delete it. No privilege is added.
 (`shoal-proto/src/shared/grants.rs:414-428`, `deny_unknown_fields`). A grant naming volumes would
 fail to read on a member built before it, so the entry exists, and is grantable only past the
 volumes' wire version, before any principal is given one, as the scans' `scan` is
-([W10](../scans/api.md#grants)).
+([W10](../scans/api.md#grants)). Whether a grant of `all` includes volume sets is
+[Q60](../filesystem/contract.md#questions-to-answer), decided with the user before M31.
 
 **What else gains.** Nothing else; it is small.
 
@@ -163,6 +165,7 @@ volumes' wire version, before any principal is given one, as the scans' `scan` i
 | **NBD and vhost-user-blk front ends** | ublk is the host device chosen ([W22](host-device.md)) | Hosts whose kernel has no ublk; QEMU guests without a host device |
 | **An NVMe-oF/TCP gateway on the nodes** | A gate of its own, later, by the decision of 2026-10-26 | Hosts that run no Shoal software, through the kernel's initiator |
 | **[O105](../../appendix/optimizations.md)**, a write in place cut and checksummed off the table shard | No volume write runs on a table shard | A bucket's writes, beside volumes that do not need it |
+| **The Scans plan's scans across a cluster** ([M25](../scans/milestones.md#m25-scans-across-a-cluster)) | An attachment names its volume ([W16](volumes-and-rows.md#the-clients-handle)) | Listing a set's volumes, a scan of its volume table |
 
 ## What the lab needs
 
@@ -233,4 +236,4 @@ flowchart LR
 [S1](../../object-storage/prerequisites.md) and [W1](../scans/prerequisites.md), whose rule this
 keeps; [W23](isolation.md) for the design of two of the six rows; [the milestones](milestones.md)
 for where each lands; [What's left to do](whats-left-todo.md) for all of it drawn;
-[the filesystem's W28](../filesystem/prerequisites.md), which shares four of these rows.
+[the filesystem's W28](../filesystem/prerequisites.md), which shares ~~four~~ five of these rows.

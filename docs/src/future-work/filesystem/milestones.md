@@ -7,7 +7,9 @@ acceptance tests named on their owning pages and its evidence stated before its 
 
 M35–M39 continue the volumes' [M29–M34](../volumes/milestones.md) and are stable identifiers. Acceptance tests
 live on their owning W pages, indexed by [W41](contract.md#the-acceptance-index). **M38 waits on the volumes'
-M32**, since a file's bytes travel the lane; M35 to M37 can run beside the volumes' gates.
+M32**, since a file's bytes travel the lane; M35 to M37 can run beside the volumes' gates, and M36 needs one row
+of theirs, bindings and a pool's write policy, landed at their M30 or at M36 should it come first
+([W28](prerequisites.md#required-shared-with-block-volumes)).
 
 **Every gate keeps the cluster's rules.** No gate adds a consensus protocol, a coordination service or a clock
 that decides anything ([R7](../../distributed/overview.md#what-is-asked-of-it)); no gate is passed by weakening
@@ -31,9 +33,9 @@ a clause of [the contract](contract.md#the-contract); and no gate a mount can re
 | --- | --- | --- | --- |
 | Before M35 | The contract agreed and the model passing | P36–P44; X31 | — |
 | M35 | The engine's capabilities: the one-tablet command, supplied hashes, byte sort keys | — | The command, partition keys with a supplied hash, sort keys of a hash and bytes |
-| M36 | The namespace on one node | Q54, Q55, Q58's default, Q61 | The namespace queue and limits, the resident cap, grants and bench kinds; the volumes' shared rows |
-| M37 | Across groups: records, renames, `rmdir`, links, mounts | Q53, Q57 | Client registrations, server pushes |
-| M38 | File data on the lane | Q56; the volumes' M32 | — |
+| M36 | The namespace on one node | Q54, Q55, Q58's default, Q61 | The namespace queue and limits, the resident cap, grants and bench kinds; the volumes' bindings and a pool's write policy |
+| M37 | Across groups: records, renames, `rmdir`, links, mounts | Q53, Q57, Q60 for file trees | Client registrations, server pushes |
+| M38 | File data on the lane | Q56; the volumes' M32 | — (the volumes' other four shared rows, landed by their M31) |
 | M39 | The FUSE mount | Q59; Q58 asked again | — |
 
 ## The gates
@@ -64,7 +66,9 @@ hash and bytes ([W28](prerequisites.md#required-the-filesystems)).
 **Evidence/exit.** Every F68 and F61 test unchanged; the workload grid's reference cell before and after, on
 the lab, within its intervals: a table that uses none of the capabilities runs as it did.
 
-*Not at this gate*: a file tree. This gate can run beside the volumes' M30 to M34.
+*Not at this gate*: a file tree. This gate needs nothing of the volumes' and can run beside ~~their M30 to M34~~
+any of their gates; should it come before their M29, it joins this part's acceptance tables to
+`shoal-bench/tests/acceptance_tables.rs` itself.
 
 ### M36. The namespace on one node
 
@@ -72,8 +76,9 @@ the lab, within its intervals: a table that uses none of the capabilities runs a
 bits.
 
 **Lands first.** The namespace queue and its limits; the cap on a table's resident rows; grants for file trees and
-the bench's filesystem kinds ([W28](prerequisites.md)); and the volumes' shared rows, bindings and the pool's
-write policy above all.
+the bench's filesystem kinds ([W28](prerequisites.md)); and ~~the volumes' shared rows, bindings and the pool's
+write policy above all~~ the one of the volumes' shared rows a tree's declaration needs, bindings and a pool's
+write policy ([W31](namespace.md#the-declaration)), landed at their M30 or here should this gate come first.
 
 **Delivers.**
 - `FileTree<M>`, its generated tables, minted keys and inode numbers ([W31](namespace.md)).
@@ -91,7 +96,8 @@ on the lab; a `find` over a tree past its cap evicting no other table's rows.
 
 ### M37. Across groups
 
-**Closed before it.** Q53, the cross-group protocol, confirmed on what M36 built; Q57, held inodes, by X31 and X32.
+**Closed before it.** Q53, the cross-group protocol, confirmed on what M36 built; Q57, held inodes, by X31 and X32;
+Q60, whether a grant of `all` includes file trees, with the user, since `trees:` is grantable from this gate.
 
 **Lands first.** Client registrations; server pushes beyond topology ([W28](prerequisites.md)).
 
@@ -113,6 +119,9 @@ checked by the oracle; the budget on the lab's three nodes with three mounts' cl
 ### M38. File data on the lane
 
 **Closed before it.** Q56, call-backs, by X35; the volumes' [M32](../volumes/milestones.md#m32-placement-under-a-writer).
+
+**Lands first.** Nothing of its own. The volumes' other four shared rows, the client lane, the lane queue, the
+node ceiling and the bench's block kinds, landed by their M31 ([W28](prerequisites.md#required-shared-with-block-volumes)).
 
 **Delivers.**
 - Write leases, taken at a create or an open, called back and revoked ([W34](file-data.md#the-write-lease)).
@@ -155,6 +164,9 @@ None of these is needed by a gate, and each can be added later without changing 
 - **An NFS gateway and virtiofs** ([W36](fuse.md#other-ways-onto-a-host)).
 - **Snapshots of a tree, quotas, ACLs.**
 - **The namespace on executors of its own**, should Q58 be answered so ([W37](isolation.md#executors-of-its-own)).
+- **A tree's checks as scans**, a `fsck` and a quota recount in the Scans plan's scan class, once its
+  [M23](../scans/milestones.md#m23-the-walk-rebuilt-for-load) is built; until then they walk a tree's tablets as
+  [F87](../../features/tablet-walk.md)'s walk does ([W28](prerequisites.md#optional)).
 
 ## The order is a claim
 
@@ -165,7 +177,7 @@ None of these is needed by a gate, and each can be added later without changing 
 - **The namespace before the bytes**, and **the volumes' lane before a file's**: a file's bytes are the lane's.
 - **The mount last**, the engine before the wire, as in every plan here.
 
-M35 to M37 can run beside the volumes' gates; only M38 waits on them.
+M35 to M37 can run beside the volumes' gates, M36 needing one row of theirs; only M38 waits on a gate of theirs.
 
 ## Related
 

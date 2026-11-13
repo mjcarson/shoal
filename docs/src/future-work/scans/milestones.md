@@ -282,8 +282,8 @@ asks of the link is [the user's to decide](m24-exit.md#for-the-user-to-decide).
 **The user decided on 2026-11-13 that the node paces a scan's answers to a share of its link**
 ([F147](../../features/scan-link-pace.md), 25% unless set). [Its sweep](link-pace.md#the-sweep) cured the link's
 part: at a quarter the cell's read median is its own and its p99s fall from 3.33 and 1.59 times to 2.07 and
-1.16. No share holds the budget: a resident scan costs the reads beside it on its node about 0.4 ms at p99 at any
-rate ([item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)).
+1.16. No share holds the budget: a resident scan costs the reads beside it ~~on its node~~ about 0.4 ms at p99 at any
+rate ([item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)).
 **M24 stays open behind item 391**, and its exit's resident half is run again once 391 is cured.
 
 *Not at this gate*: a cluster, a listing, an ordered scan.

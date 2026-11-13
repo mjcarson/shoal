@@ -64,7 +64,103 @@ Block volumes stand on the object store's devices, placement, lane handoff, reco
 reclamation, and add a write path with no commit a write: one writer numbers its writes and sends each
 to its stripe's holders. A network filesystem writes its files' bytes on that lane under a write lease,
 keeps its namespace in generated tables as a bucket keeps its metadata, conditions its changes as F68's
-writes are conditioned, and adds a command of several writes in one tablet.
+writes are conditioned, and adds a command of several writes in one tablet. Only two of its gates wait on
+the volumes' work: M36 on one row of theirs and M38 on their M32 ([below](#between-the-plans)).
+
+## Between the plans
+
+The diagrams above draw each plan on what is built; these draw the plans on each other, gate by gate, as
+each plan's own What's left to do draws its work ([scans](scans/whats-left-todo.md),
+[volumes](volumes/whats-left-todo.md), [the filesystem](filesystem/whats-left-todo.md)). An arrow points from
+a piece of work to what requires it, a box with a dashed border is optional work, and the full list of what
+each gate waits on is on its plan's milestones page.
+
+**Block volumes and the filesystem.** Two of the filesystem's gates wait on the volumes' work, and nothing of
+the volumes' waits on the filesystem's:
+
+```mermaid
+flowchart TB
+    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
+    subgraph vol["Block volumes"]
+        VBind["A W14 row: bindings and<br>a pool's write policy"]
+        VX24["X24 One 4 KiB write,<br>three ways"]
+        V29["M29 The harness"]
+        V30["M30 The lane<br>on one node"]
+        V31["M31 Across nodes"]
+        V32["M32 Placement<br>under a writer"]
+        V33["M33 The host<br>block device"]
+        V34["M34 Snapshots<br>and clones"]
+    end
+    subgraph fs["A network filesystem"]
+        F35["M35 The engine's<br>capabilities"]
+        F36["M36 The namespace<br>on one node"]
+        F37["M37 Across groups"]
+        FX35["X35 A call-back,<br>priced"]
+        F38["M38 File data<br>on the lane"]
+        F39["M39 The FUSE mount"]
+    end
+    V29 --> V30 --> V31 --> V32 --> V33 --> V34
+    VBind --> V30
+    F35 --> F36 --> F37 --> F38 --> F39
+    VBind --> F36
+    V32 --> F38
+    VX24 --> FX35
+    FX35 ----> F38
+```
+
+- **M36 needs one row of the volumes'**, bindings and a pool's write policy, since a tree binds an attached
+  pool ([W31](filesystem/namespace.md#the-declaration)). It lands at the volumes' M30, or at M36 should that
+  come first.
+- **M38 waits on the volumes' M32**, since a file's bytes travel the lane, which M32 makes safe under moves,
+  rebuilds and scrubs. The volumes' other four rows the filesystem shares, the client lane, the lane queue,
+  the node ceiling and the bench's block kinds, land by their M31, so they need no arrow of their own
+  ([W28](filesystem/prerequisites.md#required-shared-with-block-volumes)).
+- **X35 reuses the volumes' X24 spike build**, a holder and a writer of the lane's shape.
+- **Nothing of the volumes' waits on the filesystem's.** Client registrations, server pushes and the
+  one-tablet command would help them and are optional there ([W14](volumes/prerequisites.md#optional)).
+
+So the filesystem's M35 to M37 can run beside the volumes' gates, and the volumes' M33 and M34 beside the
+filesystem's M38 and M39. Volumes come first by the decision of 2026-10-26
+([the filesystem's overview](filesystem/overview.md#decisions-taken-on-2026-10-26)), since a file's bytes
+travel their lane.
+
+**Scans and the other two.** No gate of either plan waits on a gate of the scans', and no gate of the scans'
+waits on theirs. Two pieces of optional work wait on scans:
+
+```mermaid
+flowchart LR
+    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
+    classDef optional stroke-dasharray: 5 5
+    S23["Scans' M23 The walk<br>rebuilt for load"]
+    S25["Scans' M25 Scans<br>across a cluster"]
+    Checks["The filesystem's: a tree's<br>checks as scans (optional)"]:::optional
+    List["The volumes': listing<br>a set's volumes (optional)"]:::optional
+    S23 --> Checks
+    S25 --> List
+```
+
+Until the scans' M25 a volume is attached by its name ([W16](volumes/volumes-and-rows.md#the-clients-handle)),
+and until their M23 a tree's checks walk its tablets as [F87](../features/tablet-walk.md)'s walk does today
+([W28](filesystem/prerequisites.md#optional)).
+
+**Where the plans meet without an arrow.** Three places, each settled once, by whichever plan is built first:
+
+- **A partition's placement.** The filesystem's supplied hashes
+  ([W31](filesystem/namespace.md#keys-that-place-themselves), at M35) and the scans' declared order
+  ([W8](scans/declared-order.md#where-a-partition-lives), at M27) are one lever: a partition's `u64` made of
+  tablet bits and something else, never gxhash of its whole key. Their layouts differ, W31 keeping eight bits
+  below the tablet for splits down to 2^20 tablets and W8 a fixed twelve. A partition's key is persisted, so
+  the layout is settled before the first of the two lands, and the second reuses it.
+- **A table shard's queues.** The scans' class ([W7](scans/isolation.md#cpu), at M23) and the namespace queue
+  ([W37](filesystem/isolation.md#the-namespace-queue), at M36) each add a queue to every table shard at a
+  100 µs goal. Neither needs the other; the second built sets its shares beside the first's.
+- **Grants.** The scans add a `scan` privilege, the volumes a `volumes:` entry and the filesystem a `trees:`
+  entry, each grantable behind a wire version of its own, numbered in the order they land. Whether `all`
+  includes what each adds is one question: the scans' [Q39](scans/contract.md#questions-to-answer) at M25,
+  and [Q60](filesystem/contract.md#questions-to-answer) before the volumes' M31 and the filesystem's M37.
+
+**Keeping it current.** A box drawn here is turned green in the same change that turns its plan's own, and an
+arrow that a plan adds, moves or drops between plans is added, moved or dropped here too.
 
 ## How a plan here is written
 

@@ -283,8 +283,8 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
 
    **Decided with the user on 2026-11-13: the first**, as a share of the link's speed
    ([F147](../../features/scan-link-pace.md)). Its sweep ([the record](link-pace.md)) cured the link's
-   part, item 390, and found the node's own cost beneath it,
-   [item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate),
+   part, item 390, and found ~~the node's own cost~~ what is left beneath it,
+   [item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node),
    which M24 now waits on.
 2. **The step clause in the resident arms**: 34 and 77 steps in 10,000 past 100 µs, encode steps on
    their own cpu. M23 read this clause with its remainders apart

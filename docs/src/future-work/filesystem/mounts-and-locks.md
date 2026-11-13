@@ -55,7 +55,8 @@ stateDiagram-v2
 `trees:` beside `tables:`, `buckets:` and `volumes:` in a principal's grants: `read` to mount read-only,
 `write` to mount to write. A mount is confined to the tree its grant names; confining one to a subtree,
 an export's root, is optional and later, since checking an inode's ancestry on every operation is a walk
-of parent pointers.
+of parent pointers. Whether a grant of `all` includes file trees is [Q60](contract.md#questions-to-answer),
+decided with the user before M37.
 
 **Who enforces a file's mode bits** is [Q61](contract.md#questions-to-answer). Preferred: the host's kernel,
 FUSE's `default_permissions` over the attributes the daemon fetched, with the daemon passing its caller's

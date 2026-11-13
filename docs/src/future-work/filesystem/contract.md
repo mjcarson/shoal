@@ -15,8 +15,6 @@ and the acceptance index.
 
 - **A tablet group's contract, P1–P6**, which every tablet of the namespace keeps: commands applied in one
   order on every copy, `One` and `Quorum`, and nothing across tablets.
-- **The volumes' contract, P27–P35**, which binds a file's bytes on the lane unchanged, with a file's writer
-  number in a volume's place ([W27](../volumes/contract.md#the-contract)).
 
 ## The design
 
@@ -37,8 +35,10 @@ and the acceptance index.
 
 ### The contract
 
-`P` numbers continue the volumes' and are never reused. P1–P6 bind every tablet of the namespace and P27–P35
-a file's bytes; P36–P44 are what a file tree adds, each beside the violation that breaks it.
+`P` numbers continue the volumes' and are never reused. P1–P6 bind every tablet of the namespace. P27–P35,
+the volumes' contract ([W27](../volumes/contract.md#the-contract)), a plan's too, to be agreed before their
+M29, bind a file's bytes on the lane unchanged, with a file's writer number in a volume's place. P36–P44 are what a
+file tree adds, each beside the violation that breaks it.
 
 | # | Property | Binds | The violation | Owning tests |
 | --- | --- | --- | --- | --- |
@@ -99,7 +99,7 @@ direction preferred until then.
 | Q57 | How is an unlinked file held while another mount has it open: by asking the mounts, or by recording opens? | Before M37 | X31, X32 | The unlinking mount's hold, and the other mounts asked before reclamation ([W35](mounts-and-locks.md#held-inodes)) |
 | Q58 | Does the namespace stay on the table shards, or move to executors of its own? | A default before M36; asked again at M39 | X32 | On the shards, in its queue, under its limits and cap ([W37](isolation.md#executors-of-its-own)) |
 | Q59 | Which FUSE transport, and does the daemon's client stay tokio's? | Before M39 | [X34](spikes.md#x34-fuse-classic-and-over-io_uring) | FUSE over io_uring where the kernel has it; tokio unless X34 says ([W36](fuse.md#the-transport)) |
-| Q60 | Does a grant of `all` include volume sets and file trees? | At M31 and M37, with the user | — | Open, as the scans' Q39 is: including them widens every `all` granted before |
+| Q60 | Does a grant of `all` include volume sets and file trees? | Before the volumes' [M31](../volumes/milestones.md#m31-across-nodes) for volume sets and before M37 for file trees, the gates each becomes grantable at, with the user | — | Open, as the scans' Q39 is: including them widens every `all` granted before |
 | Q61 | Who enforces a file's mode bits: the host's kernel, trusting a mount within its grant, or the coordinating shard? | Before M36 | Design | The kernel's `default_permissions` ([W35](mounts-and-locks.md#grants)) |
 
 ### Decision record
@@ -163,7 +163,8 @@ Nine properties, each owned by tests, and every gate held to them.
 
 ## What it breaks
 
-Nothing. P1–P35 bind as they did.
+Nothing. P1–P19 bind as they did, nothing here touches the scans' P20–P26, and the volumes' P27–P35 bind a
+file's bytes as they bind a volume's.
 
 ## Invariants to uphold
 

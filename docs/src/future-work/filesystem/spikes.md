@@ -118,7 +118,7 @@ labelled by host, cpu, governor, device and filesystem.
 | --- | --- |
 | M35 | Q53 in the model, by X31 |
 | M36 | Q54 and Q58's default by X32; Q55 by X33; Q61 by design |
-| M37 | Q53 confirmed on what M36 built; Q57 by X31 and X32 |
+| M37 | Q53 confirmed on what M36 built; Q57 by X31 and X32; Q60 with the user |
 | M38 | Q56 by X35 |
 | M39 | Q59 by X34; Q58 asked again |
 
