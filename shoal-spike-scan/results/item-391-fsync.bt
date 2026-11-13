@@ -15,6 +15,11 @@
 //                                         until it ran there: woken or preempted
 //   K <wakeups> <sum> <max> <over 1 ms>   the same for a kworker
 //
+// and a line for each such wait past 1 ms, naming the thread that ran on the cpu just before the
+// waiter did, which is most often the one it waited behind:
+//
+//   h <at> <us> <cpu> <waiter> <the thread before it>
+//
 // What a shard's executor adds, its submission and its reap of the ring, is a write's "synced" stage
 // less r. The second's figures are kept in plain maps a CPU may race another on; a lost count is
 // noise here.
@@ -72,6 +77,9 @@ tracepoint:sched:sched_switch
 /((1 << cpu) & $2) && @runnable[args.next_pid]/
 {
     $us = (nsecs - @runnable[args.next_pid]) / 1000;
+    if ($us > 1000) {
+        printf("h %llu %llu %d %s %s\n", nsecs / 1000000, $us, cpu, args.next_comm, args.prev_comm);
+    }
     if (strncmp(args.next_comm, "iou-wrk", 7) == 0) {
         @wn += 1; @wsum += $us;
         if ($us > @wmax) { @wmax = $us; }

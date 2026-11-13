@@ -288,6 +288,37 @@ So the sync's extra time is spent between its claim and its return as the shard 
 out. The next test times each fdatasync in the kernel and from its ring's submission to its completion, on titan, to
 say whether the kernel's sync itself is what lengthens.
 
+### The kernel's fdatasync, its worker waiting for a shard's cpu
+
+**Run 2026-11-13, 20:54 to 21:47 UTC**, three rounds of the stage-profile node: the 25% scan and the cell alone, each
+traced on titan by [item-391-fsync.bt](../../../../shoal-spike-scan/results/item-391-fsync.bt) (bpftrace, pinned to the
+sampler's cpu), and the round's untraced control. The trace times every fdatasync of the node twice, in the kernel
+(`vfs_fsync_range` in the io-wq worker that runs it: XFS's log force and the device's flush) and from its ring's
+submission to its completion, and counts how long the node's io-wq workers and the kworkers waited to run on the shards'
+cpus. Medians of three rounds:
+
+| Arm | Fdatasync in the kernel, p99 ms: before, during | Through the ring, p99 ms, during | Fsyncs a second | Workers' waits past 1 ms a second | Kworkers' run delay, ms a second |
+| --- | --- | --- | --- | --- | --- |
+| The cell alone, traced | 23.6, 23.1 | 23.3 | 362, 366 | 0.8, 0.7 | 4.2, 4.3 |
+| The 25% scan, traced | 23.4, **34.7** | 34.8 | 364, 329 | 0.8, **15.6** | 4.1, 7.1 |
+
+- **The kernel's own fdatasync is what lengthens**, about 11 ms at p99, and a write's `synced` stage with it (23.8 to
+  34.9). The ring adds 0.1 ms to the kernel's time, so a shard's executor adds nothing to a sync: what the polling
+  test ruled out, shown.
+- **Fewer syncs, each longer**: a shard has one in flight at a time, so a longer one leaves room for fewer.
+- **The io-wq workers that run them wait for their shard's cpu**: their waits past a millisecond rise twentyfold beside
+  the scan, where their total wait rises only 1.17 times. A worker runs on its shard's cpu (`io_worker_cpus: own`, F139),
+  and an fdatasync sleeps and is woken more than once (the log's write, the device's flush). Linux 7.0's EEVDF lets the
+  task running on a cpu finish its slice before a woken one of the same slice preempts it (`RUN_TO_PARITY`), and the
+  base slice on titan is 2.8 ms; a shard kept busy by a scan's steps holds its cpu through more of them.
+- **The trace costs the cell nothing that shows**: the traced cell alone's insert ratio is 0.99 [0.93, 1.01] against the
+  untraced control's 0.98 [0.94, 1.01]. It adds about 40 µs to the cell's read p99 throughout, before and during alike.
+
+That is the reading the long waits fit, not yet shown. The next test gives every thread of the node a custom EEVDF slice
+of 100 µs (`chrt -o -T`, which Linux 7.0 takes for `SCHED_OTHER` and a forked thread inherits), as each shard could ask
+for at its start, so a woken worker preempts its shard within a slice's worth; and the trace names the thread that ran
+just before each long wait.
+
 ## The confirmation
 
 Not run: it judges M24's exit at the default, and no share holds the budget while item 391 stands. It runs once 391 is cured, as M24's exit again.

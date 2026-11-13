@@ -341,7 +341,8 @@ def derive(caps, name, capture, host_series, cache):
         p99 = lambda values: sorted(values)[int(len(values) * 0.99)] if values else None
         def summed(spans, first_ms, last_ms):
             secs = max((last_ms - first_ms - 2000) / 1000.0, 1.0)
-            summary = {key: value for key, value in spans.items() if not isinstance(value, list)}
+            summary = {key: value for key, value in spans.items() if not isinstance(value, (list, dict))}
+            summary["held_by"] = spans["held_by"]
             summary["kernel_p99"] = p99(spans["kernel"])
             summary["ring_p99"] = p99(spans["ring"])
             summary["rate"] = len(spans["ring"]) / secs
@@ -599,12 +600,14 @@ def trace_spans(path, start_ms, end_ms):
     inside each end for it."""
     if not os.path.exists(path):
         return None
-    events, seconds, offsets = [], [], []
+    events, seconds, offsets, holds = [], [], [], []
     with open(path) as lines:
         for line in lines:
             parts = line.split()
             if len(parts) == 3 and parts[0] in ("s", "r"):
                 events.append((parts[0], int(parts[1]), int(parts[2])))
+            elif len(parts) == 6 and parts[0] == "h":
+                holds.append((int(parts[1]), parts[4], parts[5]))
             elif len(parts) == 12 and parts[2] == "W" and parts[7] == "K":
                 wall_ms = int(parts[0]) * 1000 + 500
                 offsets.append(wall_ms - int(parts[1]))
@@ -617,6 +620,16 @@ def trace_spans(path, start_ms, end_ms):
     for kind, at, us in events:
         if first <= at + offset < last:
             spans["kernel" if kind == "s" else "ring"].append(us)
+    # each wait past 1 ms, by what ran on its cpu just before the waiter: a shard's executor (glommio
+    # names it `unnamed-<n>`), another io-wq worker, a kworker, softirq's thread, or anything else
+    held_by = {"shard": 0, "io-wq worker": 0, "kworker": 0, "ksoftirqd": 0, "other": 0}
+    for at, _, before in holds:
+        if first <= at + offset < last:
+            kind = ("shard" if before.startswith("unnamed") else "io-wq worker" if before.startswith("iou-wrk")
+                    else "kworker" if before.startswith("kworker") else "ksoftirqd" if before.startswith("ksoftirqd")
+                    else "other")
+            held_by[kind] += 1
+    spans["held_by"] = held_by
     inside = [figures for wall_ms, figures in seconds if first <= wall_ms < last]
     secs = max(len(inside), 1)
     spans["worker_delay_ms_per_sec"] = sum(f[1] for f in inside) / 1000.0 / secs
@@ -652,6 +665,22 @@ def traces_report(data):
             return f"{statistics.median(before):,.1f}, {statistics.median(during):,.1f}"
         print(f"| {kind} | {pair('rate')} | {pair('kernel_p99')} | {pair('ring_p99')} | {pair('worker_delay_ms_per_sec')} "
               f"| {pair('worker_over_1ms_per_sec')} | {pair('kworker_delay_ms_per_sec')} |")
+    print()
+    # and whom the long waits beside each arm's scan waited behind, summed over the rounds, in a trace that names them
+    named = [arm for arm in arms if sum(arm["trace"]["during"]["held_by"].values())]
+    if not named:
+        return
+    kinds = list(named[0]["trace"]["during"]["held_by"])
+    print("Every wait past 1 ms of an io-wq worker or a kworker on a shard's cpu, by the thread that ran on that cpu "
+          "just before the waiter did, which is most often the one it waited behind; the window beside each arm's scan, "
+          "summed over the rounds.\n")
+    print("| Arm | Waits | " + " | ".join(kinds) + " |")
+    print("| --- | --- | " + " | ".join("---" for _ in kinds) + " |")
+    for kind in sorted({arm["kind"] for arm in named}):
+        rows = [arm for arm in named if arm["kind"] == kind]
+        total = {k: sum(a["trace"]["during"]["held_by"][k] for a in rows) for k in kinds}
+        waits = sum(total.values())
+        print(f"| {kind} | {waits:,} | " + " | ".join(f"{total[k]:,} ({100 * total[k] / waits:.0f}%)" for k in kinds) + " |")
     print()
 
 

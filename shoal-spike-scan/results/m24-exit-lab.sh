@@ -164,7 +164,8 @@ snapshot_host() {
     on "$sn_host" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; systemctl is-active shoal-tmdb; \
         systemctl is-active e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
         cat /proc/sys/net/ipv4/tcp_slow_start_after_idle; ss -ltnH | grep -c ':$PORT '; \
-        tc qdisc show dev \$(ip -o route get 172.16.2.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p') root | awk '{print \$2}'" > "$sn_dir/state.txt"
+        tc qdisc show dev \$(ip -o route get 172.16.2.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p') root | awk '{print \$2}'; \
+        sudo cat /sys/kernel/debug/sched/base_slice_ns" > "$sn_dir/state.txt"
 }
 
 cmd_snapshot() {
@@ -575,6 +576,40 @@ trace_stop() {
     fi
 }
 
+# the node's host's EEVDF base slice set for an arm (item 391's insert part), recorded: the host's own
+# value is kept once in the run's directory and `default` puts it back, which every way out does. A
+# woken thread waits out the slice of the one running on its cpu, so a shorter one lets a shard's io-wq
+# worker in sooner
+slice_set() {
+    sl_ns=$1
+    sl_path=/sys/kernel/debug/sched/base_slice_ns
+    if [ "$sl_ns" = default ]; then
+        [ -s "$LAB/run/slice-orig" ] || return 0
+        on "$NODE_HOST" "echo $(cat "$LAB/run/slice-orig") | sudo tee $sl_path > /dev/null" \
+            || echo "!! $NODE_HOST's base slice was not put back to $(cat "$LAB/run/slice-orig")"
+        changed "$NODE_HOST: the scheduler's base slice put back to $(cat "$LAB/run/slice-orig") ns"
+        rm -f "$LAB/run/slice-orig"
+    else
+        [ -s "$LAB/run/slice-orig" ] || on "$NODE_HOST" "sudo cat $sl_path" > "$LAB/run/slice-orig" \
+            || die "$NODE_HOST's base slice could not be read"
+        on "$NODE_HOST" "echo $sl_ns | sudo tee $sl_path > /dev/null" || die "$NODE_HOST refused a base slice of $sl_ns ns"
+        changed "$NODE_HOST: the scheduler's base slice $sl_ns ns, from $(cat "$LAB/run/slice-orig")"
+    fi
+}
+
+# every thread of the running node given a custom EEVDF slice (item 391's insert part), as each shard's
+# executor would ask for one at its start and the io-wq workers it makes after would inherit it: no host
+# change, gone with the node. Each thread's slice is kept beside the arm's capture as <label>.slices
+node_slice() {
+    ns_label=$1; ns_ns=$2
+    ns_pid=$(on "$NODE_HOST" "systemctl show $UNIT -p MainPID --value")
+    [ -n "$ns_pid" ] && [ "$ns_pid" != 0 ] || die "the node has no pid to set a slice on ($ns_label)"
+    on "$NODE_HOST" "sudo taskset -c $SAMPLER_CPU chrt -a -o -T $ns_ns -p 0 $ns_pid > /dev/null" \
+        || die "the node's threads refused a slice of $ns_ns ns"
+    on "$NODE_HOST" "sudo taskset -c $SAMPLER_CPU sh -c 'cd /proc/$ns_pid/task && for t in *; do echo \$(cat \$t/comm) \$(grep -m1 se.slice \$t/sched); done'" \
+        > "$CAPS/$ns_label.slices"
+}
+
 # the cell alone beside a paced bulk flow with no Shoal in it, from the node's host to europa, in the
 # arm's middle window (item 391): two connections paced together to `rate` bytes a second, as a scan's
 # two are at a share of the link, so the cell's rise beside a scan is told from any bulk flow's
@@ -633,7 +668,7 @@ round_pace() {
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
                 RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA=""; rp_flags=""; rp_qdisc=""; rp_bulk=""; rp_sendcpu=""
-                rp_trace=""
+                rp_trace=""; rp_slice=""; rp_nodeslice=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
@@ -644,10 +679,13 @@ round_pace() {
                         sendcpu=*) rp_sendcpu=${rp_opt#sendcpu=} ;;
                         nodeenv=*) NODE_ENV_EXTRA=${rp_opt#nodeenv=} ;;
                         trace=1) rp_trace=1 ;;
+                        slice=*) rp_slice=${rp_opt#slice=} ;;
+                        nodeslice=*) rp_nodeslice=${rp_opt#nodeslice=} ;;
                         *) die "an item of SHARES names $rp_opt, which no arm moves" ;;
                     esac
                 done
                 [ -n "$rp_qdisc" ] && qdisc_set "$rp_qdisc"
+                [ -n "$rp_slice" ] && slice_set "$rp_slice"
                 # a share of `cell` is the cell alone, a control under what the item moves
                 if [ "$rp_share" = cell ] && [ -n "$rp_bulk" ]; then
                     SCANS=""
@@ -656,18 +694,21 @@ round_pace() {
                 elif [ "$rp_share" = cell ]; then
                     SCANS=""
                     fresh_node "r$rd-pace-$rp_tag"
+                    [ -n "$rp_nodeslice" ] && node_slice "r$rd-pace-$rp_tag" "$rp_nodeslice"
                     [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_tag"
                     arm "r$rd-pace-$rp_tag" cell resident
                     [ -n "$rp_trace" ] && trace_stop
                 else
                     SCANS="link_share: $rp_share"
                     fresh_node "r$rd-pace-$rp_tag"
+                    [ -n "$rp_nodeslice" ] && node_slice "r$rd-pace-$rp_tag" "$rp_nodeslice"
                     [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_tag"
                     # shellcheck disable=SC2086
                     arm "r$rd-pace-$rp_tag" rows resident $rp_flags
                     [ -n "$rp_trace" ] && trace_stop
                 fi
                 [ -n "$rp_qdisc" ] && qdisc_set default
+                [ -n "$rp_slice" ] && slice_set default
                 RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA="" ;;
         esac
     done
@@ -766,7 +807,7 @@ cmd_run() {
         on "$NODE_HOST" "uname -r; lscpu | grep 'Model name'"
         uname -r; lscpu | grep 'Model name'
     } > "$CAPS/run.txt"
-    trap 'samplers_stop; trace_stop; other_gone; node_gone; qdisc_set default; restore' EXIT
+    trap 'samplers_stop; trace_stop; other_gone; node_gone; qdisc_set default; slice_set default; restore' EXIT
     trap 'exit 143' INT TERM
     hold
     node_stage

@@ -201,3 +201,30 @@ for a shard's cpu a second.
 If 19 is wrong and the kernel's fsync holds while `synced` rises, the time is the executor's after all, in the sync's
 task waiting for its queue's turn rather than in its ring's polling, and the next arm moves the intent log's sync onto a
 queue of its own.
+
+## The trace's result, and the slice's predictions (2026-11-13, before any of its rounds)
+
+Three rounds had 19 and 21 right and 20 wrong as written. Beside the 25% scan the kernel's own fdatasync p99 rose 23.4 to
+34.7 ms and a write's `synced` stage 23.8 to 34.9, the ring adding 0.1 ms to the kernel's time and the fsyncs a second
+falling 364 to 329. The kworkers' run delay rose 1.7 times, not twice, and the io-wq workers' total 1.17 times, but the
+workers' waits past 1 ms for a shard's cpu rose from 0.8 a second to 15.6 (the cell alone, traced: 0.8 and 0.7). The
+traced cell alone's inserts held, 0.99 against the untraced control's 0.98.
+
+On titan the scheduler is Linux 7.0's EEVDF with `RUN_TO_PARITY` and `PREEMPT_SHORT`, a base slice of 2.8 ms: a woken
+task of the same slice waits for the running one to finish its own. The test: every thread of the node given a custom
+slice of 100 µs once it is made and loaded (`chrt -a -o -T 100000`, an arm's item `nodeslice=`; a forked thread inherits
+it, so the io-wq workers made after do too), the 25% scan and the cell alone, each traced, beside the 25% scan traced at
+the default slice and the round's untraced control, three rounds. The trace now names the thread that ran just before
+each long wait.
+
+22. **With the node's slice at 100 µs the scan's insert part is gone**: the io-wq workers' waits past 1 ms beside the
+    scan under 2 a second, the kernel's fdatasync p99 within 2 ms of its before, and the cell's insert p99 within 1.10
+    times its before.
+23. **The cell alone at 100 µs is the cell alone**, its insert and read p99 within the control's range: a shard
+    preempted sooner by its own workers pays a few more switches and nothing that shows.
+24. **Beside the scan at the default slice most long waits follow a shard's thread**: more than seven in ten name an
+    executor (`unnamed-<n>`) as the thread that ran before the worker.
+25. **The scan's reads are unchanged by the slice**, about twice the control's: that part is the network path's.
+
+If 22 is wrong while 24 holds, a shard's protection is not its slice alone, and the next arm turns `RUN_TO_PARITY` off
+on the host. If 24 is wrong, the waits are behind something else on the shards' cpus, which the trace's names say.

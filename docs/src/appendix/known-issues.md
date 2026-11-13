@@ -933,8 +933,12 @@ It has two parts, and only one is Shoal's.
   makes a shard submit and reap its ring at least every task queue's latency while scan work runs, left the rise,
   1.27 [1.15, 1.35] times against 1.40 [1.18, 1.41] without it, the ranges overlapping, a write's wait for its sync and
   the sync as the shard sees it still about 10 ms longer at p99
-  ([the polling test](../future-work/scans/link-pace.md#not-the-executors-polling)). Where between a sync's claim and
-  its return the time goes is the next test's: each fdatasync timed in the kernel and through its ring.
+  ([the polling test](../future-work/scans/link-pace.md#not-the-executors-polling)). **It is the kernel's
+  fdatasync**: traced on titan, its p99 in the kernel rose 23.4 to 34.7 ms beside the scan, the ring adding 0.1 ms to
+  it, and the io-wq workers that run the shards' fdatasyncs on their shards' cpus waited past a millisecond fifteen
+  times a second against under one
+  ([the trace](../future-work/scans/link-pace.md#the-kernels-fdatasync-its-worker-waiting-for-a-shards-cpu)). The
+  reading they fit, not yet shown: a woken worker waits out its busy shard's EEVDF slice, 2.8 ms on titan.
 
 **Fix direction:** the read part is judged against a flow of the same rate as its twin, decided with the user on
 2026-11-13, as M23's read clause was judged against a twin of its arm. The insert part's cure is the user's to choose:
