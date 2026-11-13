@@ -244,3 +244,21 @@ rows the node read its drive about 250 times a second, 3,858 beside a projected 
 times. A reading of the code found every page of a scan reading its table's archive map from the device, unpaced and
 uncounted, filed as item 392. The slice is filed as O179, optional and unsettled. Item 392's cure and O179 go to the
 user; the next rounds wait on that choice.
+
+## The spike's predictions: the map's runs in memory (2026-11-13, before any of its rounds)
+
+Decided with the user: item 392 is cured by pacing and counting a scan's reads of its map and by keeping a stream's run
+cursors from page to page, and O179 is measured again once 392 is fixed. Before building the cure, a spike checks the
+cause directly: branch `i392-spike` (`05d92122`, never merged), whose runs read every page into memory at open when the
+node's environment names `SHOAL_SPIKE_RUNS_IN_MEMORY=1` and whose cursors read from there, so a scan does all its work
+and reads none of its map from the device. Arms on the stage-profile node, each traced: the 25% scan and the cell alone
+with the switch, the 25% scan without it, and the untraced control, three rounds.
+
+26. **With the runs in memory the scan's insert part is gone**: titan's NVMe reads beside the 25% scan under 40 a second,
+    the kernel's fdatasync p99 within 2 ms of its before, the fsyncs a second within 0.95 to 1.05 times their before,
+    and the cell's insert p99 within 1.10 times its before.
+27. **The cell alone with the runs in memory is the cell alone**, within the control's range.
+28. **The scan's read rise is unchanged**, about twice: the network path's part.
+
+If 26 is wrong, with the reads gone and the inserts still raised, the scan's work on the shards is part of the insert
+part, and O179's slice is measured beside the spike.
