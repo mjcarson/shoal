@@ -111,3 +111,22 @@ scan's two connections are, their unsent bytes bounded to 256 KiB, in the middle
     question about their NICs.
 11. **If instead the bulk flow costs the cell nothing**, the cost is in how a node's scan connection sends,
     and the next arm is the scan with its frames written smaller.
+
+## The bulk rounds' result, and the insert part's predictions (2026-11-13, before any of its rounds)
+
+Three rounds held prediction 10: a bulk flow at a quarter of the link with no Shoal in it cost the cell's reads
+1.93 [1.85, 2.64] times against the scan's 2.03 [2.00, 2.17], the ping 0.74 ms against 0.69; at an eighth, 1.50.
+It left the inserts where they were, 1.00 [0.99, 1.02] against the scan's 1.27 [1.19, 1.29], and the node's own
+insert wait with them (40.3 to 40.0 ms at p99, where beside the scan it rose 40.6 to 48.6, 42.2 to 53.9, 40.3
+to 50.4). Beside the scan one shard's cpu carried about 3% softirq, which the bulk flow put on the sampler's cpu.
+Decided with the user: the read clause is judged against a flow of the same rate as its twin, and M24 waits on
+the insert part.
+
+The next arm sends the same bulk flow from a shard's cpu (`sendcpu=2`), so the kernel's transmit work and its
+pacing timers land where a scan's do, with none of a scan's work on the shards.
+
+12. **The bulk flow from a shard's cpu raises the inserts as the scan does**, 1.15 to 1.30 times, and the node's
+    own insert wait with them: the scan's cost to the inserts is its sends on the shards' cpus, the kernel copying
+    and segmenting every frame where the shard runs, on a NIC that offloads neither.
+13. **If instead the inserts hold**, the cost is the scan's own work on the shards, and the next arm is a scan whose
+    node work is larger for its bytes (the projected scan at its share).

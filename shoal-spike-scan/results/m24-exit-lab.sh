@@ -536,15 +536,15 @@ qdisc_set() {
 # arm's middle window (item 391): two connections paced together to `rate` bytes a second, as a scan's
 # two are at a share of the link, so the cell's rise beside a scan is told from any bulk flow's
 bulk_arm() {
-    ba_label=$1; ba_rate=$2
+    ba_label=$1; ba_rate=$2; ba_cpu=${3:-$SAMPLER_CPU}
     ARM_INDEX=$((ARM_INDEX + 1))
     ba_at=$(($(date +%s) + 15)); ba_mid=$((ba_at + WARMUP + BEFORE))
-    echo "== $(date -u +%FT%TZ) $ba_label: the cell alone beside $ba_rate bytes a second from $NODE_HOST to europa"
+    echo "== $(date -u +%FT%TZ) $ba_label: the cell alone beside $ba_rate bytes a second from $NODE_HOST's cpu $ba_cpu to europa"
     scp -q "$REPO/shoal-spike-scan/results/item-391-bulk.py" "$NODE_HOST:/tmp/item-391-bulk.py" || die "the bulk sender did not copy"
     taskset -c 1 python3 -I "$REPO/shoal-spike-scan/results/item-391-bulk.py" sink "$BULK_PORT" $((WARMUP + BEFORE + DURING + 60)) \
         > "$CAPS/$ba_label-sink.log" 2>&1 &
     ba_sink=$!
-    on "$NODE_HOST" "taskset -c $SAMPLER_CPU python3 -I /tmp/item-391-bulk.py send $DRIVER_ADDR $BULK_PORT $ba_rate $ba_mid $DURING; rm -f /tmp/item-391-bulk.py" \
+    on "$NODE_HOST" "taskset -c $ba_cpu python3 -I /tmp/item-391-bulk.py send $DRIVER_ADDR $BULK_PORT $ba_rate $ba_mid $DURING; rm -f /tmp/item-391-bulk.py" \
         > "$CAPS/$ba_label-send.log" 2>&1 &
     ba_send=$!
     driver run --way cell --resident --label "$ba_label" --out "$CAPS/$ba_label.json" --arm-index "$ARM_INDEX" \
@@ -589,7 +589,7 @@ round_pace() {
             *)
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
-                RESOURCES_EXTRA=""; PURGE_DELAY=100; rp_flags=""; rp_qdisc=""; rp_bulk=""
+                RESOURCES_EXTRA=""; PURGE_DELAY=100; rp_flags=""; rp_qdisc=""; rp_bulk=""; rp_sendcpu=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
@@ -597,6 +597,7 @@ round_pace() {
                         page=*) rp_flags="$rp_flags $rp_opt" ;;
                         qdisc=*) rp_qdisc=${rp_opt#qdisc=} ;;
                         bulk=*) rp_bulk=${rp_opt#bulk=} ;;
+                        sendcpu=*) rp_sendcpu=${rp_opt#sendcpu=} ;;
                         *) die "an item of SHARES names $rp_opt, which no arm moves" ;;
                     esac
                 done
@@ -605,7 +606,7 @@ round_pace() {
                 if [ "$rp_share" = cell ] && [ -n "$rp_bulk" ]; then
                     SCANS=""
                     fresh_node "r$rd-pace-$rp_tag"
-                    bulk_arm "r$rd-pace-$rp_tag" "$rp_bulk"
+                    bulk_arm "r$rd-pace-$rp_tag" "$rp_bulk" "$rp_sendcpu"
                 elif [ "$rp_share" = cell ]; then
                     SCANS=""
                     fresh_node "r$rd-pace-$rp_tag"
