@@ -66,3 +66,31 @@ counters were added for that reason.
   pace, and its cure is the allocator's, not the scan's.
 - **The shards' run delay in milliseconds a second beside a paced scan**: then something does keep
   them off their cpus, and the run delay names which thread did.
+
+## The rounds' result, and the next test's predictions (2026-11-13, before any fq round)
+
+Rounds 1 and 2 ran clean; rounds 3 and 4 were disturbed by an unpinned sampler of mine on titan and are
+set apart ([diag/disturbed](diag/disturbed/README.md)). Against the predictions:
+
+- 1 held: `p25` 1.97 times on the read p99, 1.35 on the insert.
+- 2 to 4 were wrong in kind. Each arm left the read p99 where `p25` had it: `purge25` 2.08, `iowq25` 2.53 from a
+  lower before (906 µs during against `p25`'s 938), `bigpage25` 2.07.
+- 5 was wrong for the control too: the shards waited 51 ms a second to run in every arm, on their own io_uring
+  workers, and 2.7 with the workers on spare cpus, which moved the cell's read tail not at all.
+- 6 was wrong, and is the finding. The node's own get p99 rose 0.27 to 0.31 ms while the client's rose 0.47 to
+  0.94. A ping from hyperion, answered in titan's kernel, rose 0.15 to 0.70 ms at p99 beside every scan arm and
+  not beside the control.
+
+So the wait is in titan's network path, at a quarter of the link. titan's NIC queue took bursts of the paced
+scan of up to 65 KB, about half a millisecond of the gigabit, which a packet behind them in the ring waits out.
+
+**The next test**: the same 25% arm with titan's root qdisc `fq` in place of `fq_codel`, which paces each flow
+itself and hands the NIC a flow's quantum at a time, and the cell alone under `fq`.
+
+7. **Under `fq` the ping's p99 beside a 25% scan is under 0.25 ms**, and the cell's read p99 rises at most
+   0.15 ms, holding W7's budget or within 0.05 ms of it. The NIC queue's bytes in flight stay under 10 KB.
+8. **The insert p99 holds too**, within 1.15 times.
+9. **The cell alone under `fq` is the cell alone under `fq_codel`**, its read p99 within 30 µs.
+
+If 7 is wrong, the burst is not the qdisc's to shape and the wait is titan's NAPI or its NIC's own, and the
+next test is a lower BQL limit.
