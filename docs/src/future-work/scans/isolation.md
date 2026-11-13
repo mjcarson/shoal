@@ -221,13 +221,21 @@ cannot take every shard's class, is a later addition that changes no frame.
 - **A scan's connection is a connection of bytes**: it keeps the kernel's minimum retransmission
   timeout, as the object lanes do since [Resolved #304](../../appendix/resolved/lone-frame-loss-probe.md),
   and inherits the hosts' window kept through an idle from [F113](../../features/slow-start-after-idle.md).
+  Since [F147](../../features/scan-link-pace.md) a client keeps its scans on connections of their own,
+  apart from those that carry its objects.
+- **A scan's answers take a share of their link**, since [F147](../../features/scan-link-pace.md)
+  (2026-11-13). A node reads each interface's speed at its start, and every connection writing a
+  scan's answer is paced by the kernel to its part of `scans.link_share` of the link it leaves by,
+  shared out among the connections streaming one there, with at most a data frame of each unsent in
+  the kernel. Loopback is never paced. It is the link's twin of the device's share: the device's
+  bounds what a scan reads, and the link's what it sends.
 - **What the last two rules defend against, measured on another store.** [X20](scylladb-scan-sources.md#what-the-run-says)'s
   ScyllaDB scan, carrying every row to one client over 1 GbE, filled that client's link, and the
   client's own foreground went from a read p99 of 1.15 ms to about 200 ms, the kernel's minimum
   retransmission timeout, at a tenth of its rate. A foreground connection's 5 ms minimum shortens
-  that wait; nothing here shares out the link itself, which
-  [M24](milestones.md#m24-scans-on-one-node)'s evidence measures with the foreground on the scan's
-  own client.
+  that wait; ~~nothing here shares out the link itself~~ since F147 a scan's answers take a share of
+  the link, which [M24](milestones.md#m24-scans-on-one-node)'s evidence measures with the foreground
+  on the scan's own client.
 - **Measured at [M24's exit](m24-exit.md) (2026-11-12).** A scan of resident rows filled a gigabit,
   110.6 MiB a second of rows, and its client's own cell went from a read p99 of 0.46 ms to 1.6 ms, 3.5
   times, and an insert p99 1.63 times: milliseconds where the other store went to 200 ms, and over the
@@ -259,6 +267,8 @@ is a device, which the ceiling bounds.
 | `scans.trickle` | Bytes a second a scan reads even while ~~its shard is never idle~~ any shard has a foreground read in flight on its device | ~~Set by X18~~ 2 MiB a second ~~until X18 sets it~~, which X18 found never engaged beside a warm foreground; ✅ built by F119 |
 | `scans.device_time` | A device's busy time a second every shard's scans take of it together, at what their own reads have shown a byte costs | 75 ms a second, by M23's plan from [X18's record](table-reads-paced.md): about 32 MiB a second of a 970 EVO, the pace that held the cell's insert p99; ✅ built by [F128](../../features/device-time-pace.md) |
 | `scans.device_reads` | Scan reads in flight on a device at once, every shard's together | ~~4~~ 16; ✅ built by F128, sixteen since O146, never under four since O155 |
+| `scans.link_share` | The share of each link's speed every scan answer leaving by it takes together, paced by the kernel on each connection writing one; `null` for none | 25%, provisional until the lab's sweep ([the record](link-pace.md)); ✅ built by [F147](../../features/scan-link-pace.md), the cure of [item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it) |
+| `scans.link_speed` | The speed every link but loopback is taken to have, in place of what its interface reports | Read from each interface, a gigabit where one reports none; ✅ built by F147 |
 
 A node refuses at start a scan budget that, with the object budget and the rows', exceeds
 `node_memory`, as it refuses an object budget that does.
@@ -300,6 +310,9 @@ ceiling, which is their change to make.
 - **Every buffer a scan holds is drawn from the scan budget** before it is allocated.
 - **A scan reads a device only in ~~its shard's~~ its device's idle time, under its device's ceiling, or within its
   trickle.**
+- **A scan's answers leave a node at no more than their link's share**, every connection writing one
+  paced by the kernel to its part, and only by its own write relay
+  ([F147](../../features/scan-link-pace.md)).
 - **Client scans never take a driver's admission.**
 - **Nothing a scan reads becomes resident.**
 

@@ -889,6 +889,37 @@ node no hosted tablet's page is refused with those codes, so nothing produces it
 **Fix direction:** never move `reached` over a refused tablet, and say so in `ScanAnswer::judge`, the server's own
 check of what it is about to send, so a node that would send one fails its own test first.
 
+### 391. A scan of resident rows costs the reads beside it on its node about 0.4 ms at p99, at any rate
+
+`shoal-core/src/server/shard/scan.rs`, `tables/walk.rs` and `tables/walk/rows.rs`, the page's plan, encodes and rows on the shard's loop; `shoal-core/src/server/shard.rs`, `write_replies`, a scan's frames written on the accepting shard
+
+**Medium**, a foreground's tail beside a scan, never a row. With its answers held to a share of its link
+([F147](../features/scan-link-pace.md)), a scan of resident rows still moves the reference cell's read p99 from 0.46 ms
+to 0.87 ms at a twelfth of titan's gigabit, 1.88 [1.81, 1.94] times, and 0.96 ms at a quarter, 2.07 [1.99, 2.15]
+times, where [W7's budget](../future-work/scans/isolation.md#the-budget) allows 0.56. The rise is the same for another
+client's cell on its own host and link, 1.99 times at a quarter. The cell's median does not move at a quarter and under
+(244 and 253 µs against 242), and its p99 is raised the same every second, so about a read in a hundred waits about
+0.4 ms longer the whole scan. The shards are 10 and 11% busy against the cell alone's 8%, and the NIC's interrupts are
+on a cpu no shard runs on.
+
+A scan that reads every row and sends almost nothing costs the cell more: a filtered scan that sends a row in a hundred
+moves its read p99 3.19 [2.91, 3.40] times, a projected one 2.98, every shard 37 to 40% busy. Its insert p99 moves too:
+1.16 times beside the paced scans in rows, 1.37 and 1.42 beside these, against a budget of 1.10.
+
+**Established by measurement**, in [the share's sweep](../future-work/scans/link-pace.md#the-sweep) (2026-11-13): four
+rounds on titan, every scan arm disjoint from the control on both p99s. **Its cause is not separated.** The candidates:
+
+- **The scan's own steps on the shards** the cell's reads run on: a page's plan, encodes and rows. They are most of the
+  cost where a scan reads at the node's speed, as the filtered and projected scans do.
+- **The scan's frames written on the accepting shard.** On a NIC without segmentation offload the kernel segments every
+  256 KiB frame on that shard's cpu, the pacing timer's softirq lands there, and io_uring's workers, which run on the
+  shard's own cpu ([F139](../features/io-workers-off-the-shards.md)), appear beside paced scans and no other.
+- **A slower scan's steps finding the shard idle and cold.** Paced scans pass 100 µs in three times the share of their
+  steps the unpaced scan does.
+
+**Fix direction:** the user's, since it is what W7's budget asks of a scan's node work. First place it: the same arms
+with the io workers off the shards' cpus, and with the scan's connection on a shard its steps do not run on.
+
 ### 390. A scan of resident rows fills its client's link, and the client's own foreground waits behind it
 
 `shoal-core/src/server/shard/scan.rs`; `shoal-core/src/server/scans.rs`, the pace, a device's alone; `shoal-client/src/client/scans.rs`
@@ -912,9 +943,12 @@ bytes a second, a node's or a connection's, beside the device's; or the client h
 flight where it shares a link with its own foreground; or the clause read as the device's, and the link left to the
 deployment and said so. M24 is not marked delivered until one is chosen.~~ **Chosen with the user on 2026-11-13: the
 node paces a scan's answer bytes, at a share of the link speed its interface reports**, and M24 is delivered once
-that holds the budget on the lab. Built as [F147](../features/scan-link-pace.md); its share is being swept and
-confirmed on the lab ([the record](../future-work/scans/link-pace.md)), and this item moves to the resolved page
-with its result.
+that holds the budget on the lab. Built as [F147](../features/scan-link-pace.md). **Its sweep (2026-11-13, [the
+record](../future-work/scans/link-pace.md#the-sweep)) found the pace taking off what the link added**: at a quarter
+of the link and under, the cell's read median is its own again, its read p99 falls from 3.33 to 2.07 times and its
+insert p99 from 1.59 to 1.16. **No share holds the budget**, though: what is left is the node's own cost, filed as
+[item 391](#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate). Whether this
+item is resolved as the link's part, or stays open until both are cured, is the user's.
 
 ### 386. A scan asks more pages of a connection than its node serves, on a node of more than a few executors
 

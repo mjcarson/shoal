@@ -72,11 +72,96 @@ whose output lands beside the predictions in
 
 ## The sweep
 
-To be written from the rounds.
+**Run 2026-11-13, 02:59 to 06:03 UTC**, four rounds and 40 arms at `d24c0777`:
+
+- every scan handed out every row once (32 of 32);
+- no cell operation failed;
+- all three hosts matched their snapshots after.
+
+Four `QUICK` passes ran first. They found the cell's read p99 rising at every share beside a flat
+control, so three arms joined the sweep before its rounds, to place that rise: another client's
+cell, and a projected and a filtered scan that send almost nothing. The predictions were amended
+the same way before any round.
+
+Every cell is the median over the four rounds and its range. The whole output is
+[report.md](../../../../shoal-spike-scan/results/link-pace/sweep/report.md).
+
+| Arm | Wire, titan sent MiB/s | Cell's read p99, µs: before, during | Read ratio | Insert ratio | Cell's read p50 during, µs | Shards busy | cpu5's softirq |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| The cell alone (the control) | 1.0 | 460, 464 | 1.00 [0.98, 1.03] | 0.98 [0.93, 1.01] | 242 | 8% | 2% |
+| No pace | 113.0 | 478, 1,602 | 3.33 [2.41, 3.40] | 1.59 [0.84, 1.75] | 552 | 18% | 38% |
+| 12.5% | 16.6 | 464, 873 | 1.88 [1.81, 1.94] | 1.16 [1.07, 1.23] | 244 | 10% | 6% |
+| 25% | 32.1 | 466, 962 | 2.07 [1.99, 2.15] | 1.16 [1.13, 1.28] | 253 | 11% | 10% |
+| 50% | 62.5 | 458, 1,038 | 2.27 [2.20, 2.41] | 1.42 [1.37, 1.46] | 314 | 15% | 17% |
+| 75% | 91.7 | 454, 1,366 | 3.02 [2.85, 3.14] | 1.66 [1.49, 1.81] | 664 | 17% | 25% |
+| 25%, another client's cell (hyperion) | 30.6 | 476, 949 | 1.99 [1.97, 2.07] | 1.30 [1.20, 1.39] | 268 | 11% | 10% |
+| A filtered scan, a row in a hundred sent | 5.6 | 450, 1,437 | 3.19 [2.91, 3.40] | 1.37 [1.19, 1.65] | 285 | 37% | 3% |
+| A projected scan, 33 bytes a row sent | 15.5 | 457, 1,360 | 2.98 [2.83, 3.28] | 1.42 [1.23, 1.47] | 296 | 40% | 7% |
+
+**Every scan arm's rise is disjoint from the control's, on both p99s, and none holds the budget.**
+At the cell's 0.46 ms the budget's larger arm is `before + 0.1 ms`, 0.56 ms.
+
+Notes on the columns:
+
+- The shards are titan's cpus 1 to 4 and 6. cpu5, which titan's NIC interrupts, hosts none.
+- The projected and filtered scans repeat for as long as a 25% scan in rows takes, each pass whole,
+  and read about 500,000 rows a second.
+
+### What it says
+
+- **The pace binds where it is set.** The scan's bodies move at 14.9, 29.8, 59.5 and 89.1 MiB a
+  second at 12.5% to 75%: 95 to 100% of the share of 125 MB a second, less the wire's framing.
+  The scan alone takes 66.7, 33.3, 16.7 and 11.1 s, against 9.0 unpaced, every round within a
+  tenth of a second.
+- **It takes off what the link added.** At 25% and under, the cell's read median is its own
+  (244 and 253 µs against 242), where at 75% and unpaced it doubles (664 and 552). The read p99
+  falls from 3.33 times to 1.88 and 2.07. The insert p99 falls from 1.59 times to 1.16. cpu5's
+  softirq, the link's own work, falls from 38% to 6 and 10%.
+- **What is left is the node's, not the link's or the client's.**
+  - Another client's cell, on its own host and link, rises as the scanner's own does: 1.99 times
+    against 2.07.
+  - A filtered scan that sends a fifth of what the 12.5% scan does costs the cell more than any
+    paced scan in rows: 3.19 times on the read p99, every shard 37% busy.
+  - So a resident scan costs the cell's reads on the node itself, through its reading and
+    encoding on the shards the cell's reads run on. It does so even at 12.5%, where the shards
+    are 10% busy against the control's 8%.
+- **The read rise beside a paced scan is steady, not spikes.** Second by second the cell's read p99
+  is about 860 µs through the whole 12.5% scan and its median does not move: about one read in a
+  hundred waits about 0.4 ms longer, every second. A cause that steady at a shard load that small
+  is not the steps' share of the cpu. The candidates are listed in item 391.
+- **Long steps rise with the pace.** A paced scan in rows passes 100 µs in 88 to 115 of its steps
+  in 10,000, where the unpaced and the repeated scans pass it in 32 to 35. A slower scan's steps
+  find the shard idler and colder. It is the step clause's to read, beside item 391.
+
+### Against the predictions
+
+| Prediction | Result |
+| --- | --- |
+| 1. No pace reproduces the exit's miss | **Held**: read p99 3.33 times, insert 1.59, the scan at 110.4 MiB a second |
+| 2. The pace binds where it is set | **Held**, 95 to 100% of each share |
+| 3. The budget holds at 25% and under | **Wrong**: 1.88 and 2.07 times on the read p99, 1.16 on the insert p99 |
+| 4, 5. 50% near the edge, 75% over | 50% over on both, 75% over on both |
+| 6. Resent segments follow the link's use | **Held**: 57 and 63 a second at 12.5% and 25%, 77 at 50%, 138 at 75%, against the control's 43 |
+| 7. The step clause does not change with the pace | **Wrong**: paced scans' long steps are three times the unpaced scan's |
+| 8. The default is 25% | Not judged by the budget, which no share holds: [for the user to decide](#for-the-user-to-decide) |
+| 9. The pace takes off what the link added | **Held**, above |
+| 10. A floor remains that no share removes | **Held**: about 0.4 ms at 12.5% and up, beside another client's cell too, and larger beside scans that send almost nothing. Its rule for the default would pick 75%, since the repeated scans read rows faster than any paced scan does; that makes them a measure of the node's floor, not a yardstick for a share, so the rule is not used |
+| 11. The insert p99 holds at every share | **Wrong**: 1.16 times at 12.5% and 25%, disjoint from the control |
+
+## For the user to decide
+
+1. **The node's own cost**, [item 391](../../appendix/known-issues.md): a resident scan costs the
+   cell's read p99 about 0.4 ms at any rate. M24's budget does not hold beside a resident scan at
+   any share while it stands.
+2. **The default share.** 12.5% and 25% cost the cell's inserts the same, 1.16 times. 25% costs
+   its reads 0.09 ms more at p99, the ranges disjoint, for a scan twice as fast, 29.8 MiB a second
+   against 14.9.
+3. **Item 390.** The link's part is cured by the pace, and the node's part remains: either item 390
+   is resolved as the link's part and 391 carries the rest, or 390 stays open until both are cured.
 
 ## The confirmation
 
-To be written from the rounds.
+Not run: it judges M24's exit at the default, and no share holds the budget.
 
 ## Related
 
