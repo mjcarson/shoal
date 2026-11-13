@@ -16,7 +16,7 @@ once, no cell operation failed, both hosts identical to their snapshots after.
   of rows over 1 GbE, and the cell's read p99 went from 0.46 ms to 1.6 ms, 3.50 [2.41, 4.82] times,
   and its insert p99 1.63 [1.31, 1.77] times, both disjoint from the control in rows. The node's
   shards were each under a quarter of a core meanwhile. It is filed as
-  [item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it),
+  [item 390](../../appendix/resolved/resident-scan-fills-the-link.md),
   and **whether M24 is delivered with it is [the user's to decide](#for-the-user-to-decide)**: M24
   is not marked delivered by this record.
 - **The step clause misses in the resident arms alone**: 34 and 77 of 10,000 scan steps passed
@@ -241,7 +241,7 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
 ## What was found on the way
 
 - **A scan of resident rows fills its client's link**
-  ([item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it)),
+  ([item 390](../../appendix/resolved/resident-scan-fills-the-link.md)),
   the miss above.
 - **A client's connection probes its small answers for a loss that did not happen**
   ([O178](../../appendix/optimizations.md#o178-a-clients-connection-probes-three-in-a-hundred-of-its-small-answers-for-a-loss-that-did-not-happen)),
@@ -280,6 +280,12 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
      with its own foreground, which only the client knows;
    - **reading the clause as the device's**, the link left to the deployment, and saying so on W7.
    Until one is chosen M24 stays open: its box and its gate's row are not marked.
+
+   **Decided with the user on 2026-11-13: the first**, as a share of the link's speed
+   ([F147](../../features/scan-link-pace.md)). Its sweep ([the record](link-pace.md)) cured the link's
+   part, item 390, and found the node's own cost beneath it,
+   [item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate),
+   which M24 now waits on.
 2. **The step clause in the resident arms**: 34 and 77 steps in 10,000 past 100 µs, encode steps on
    their own cpu. M23 read this clause with its remainders apart
    ([Resolved #350](../../appendix/resolved/encode-copy-deadline.md)'s Still open is the same kind);

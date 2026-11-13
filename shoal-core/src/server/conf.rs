@@ -2490,8 +2490,9 @@ impl<'de> Deserialize<'de> for LinkSpeed {
 }
 
 /// The share of each of its links every scan answer leaving a node by it takes together when the
-/// config says nothing ([F147](../../../docs/src/features/scan-link-pace.md)): provisional until the
-/// lab's sweep sets it
+/// config says nothing ([F147](../../../docs/src/features/scan-link-pace.md)): a quarter, chosen with
+/// the user from the lab's sweep (2026-11-13), where it cost the cell beside a scan what an eighth
+/// did on its inserts and 0.09 ms more on its read p99, for a scan twice as fast
 pub const DEFAULT_SCAN_LINK_SHARE: Share = Share::from_basis_points(2_500);
 
 /// The speed a link is taken to have when its interface reports none and the config names none:

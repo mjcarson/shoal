@@ -418,7 +418,7 @@ scan's own client on europa, every scan handing out every row once. Beside a sca
 budget held, in rows, in partitions, filtered and projected. **Beside a scan of resident rows it
 missed**: nothing paces a resident row, the scan filled the gigabit link, and the cell's read p99 rose
 3.5 times and its insert p99 1.63 times.
-[Item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it) is that
+[Item 390](../../appendix/resolved/resident-scan-fills-the-link.md) is that
 miss, drawn between the exit and the gate: **M24 is not marked delivered until the user decides what
 the budget asks of a link**. The exit also priced [item 386](../../appendix/known-issues.md), a page shed
 for nearly every page answered at the client's defaults on five shards, and found
@@ -433,7 +433,9 @@ the cell's read median is its own, its read p99 falls from 3.33 to about 2 times
 1.16. No share holds the budget, though. A resident scan costs the reads beside it on its node about 0.4 ms at p99 at
 any rate, beside another client's cell too, and more beside scans that send almost nothing:
 [item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate),
-drawn before the gate until the user decides what it asks of M24.
+drawn before the gate. **Decided with the user the same day**: item 390 is resolved as the link's part, its box green,
+item 391 is chased next and M24 waits on it, and the share stays at 25%
+([the decisions](link-pace.md#decided-with-the-user-2026-11-13)). F147's fourteen tests take the count to 3,224, every one passing in a workspace run.
 
 ```mermaid
 flowchart LR
@@ -448,7 +450,7 @@ flowchart LR
     Run24["✅ The workspace run, the counts,<br>a security review"]:::done
     AB24["✅ The reference cell before<br>and after, on a Zen1 host"]:::done
     Exit24["✅ The exit's rounds<br>on the lab"]:::done
-    I390["Item 390: a resident scan fills<br>its client's link"]
+    I390["✅ Item 390: a resident scan fills<br>its client\'s link"]:::done
     Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
     Sweep["✅ The share's sweep<br>on the lab"]:::done
     I391["Item 391: a resident scan costs<br>its node's reads 0.4 ms at p99"]
@@ -989,7 +991,7 @@ flowchart TB
         Run24["✅ The workspace run, the counts,<br>a security review"]:::done
         AB24["✅ The reference cell before<br>and after, on a Zen1 host"]:::done
         Exit24["✅ The exit's rounds<br>on the lab"]:::done
-        I390["Item 390: a resident scan fills<br>its client's link"]
+        I390["✅ Item 390: a resident scan fills<br>its client\'s link"]:::done
         Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
         Sweep["✅ The share's sweep<br>on the lab"]:::done
         I391["Item 391: a resident scan costs<br>its node's reads 0.4 ms at p99"]

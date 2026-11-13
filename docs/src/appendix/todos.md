@@ -4040,3 +4040,23 @@ operator may want that trade. It is an inventory key, false unless named, that r
 (`shoaladm/src/deploy/unit.rs`), with the wizard keeping it. Left out because O157's 1 GiB arm ran two
 side-rounds a side; the trade is worth more rounds at the memories a small node runs at before an
 operator is offered it.
+
+## A client's own asked pace for its scans
+
+Left out of [F147](../features/scan-link-pace.md) (2026-11-13), which paces a scan's answers to a share of the
+link they leave their node by. A node sees its own link alone, so a client on a slower link than its node's is
+not protected by it: a node on 2.5 GbE paces a scan at a share of 2.5 Gbit/s, which can fill a client's gigabit.
+And at [M25](../future-work/scans/milestones.md#m25-scans-across-a-cluster) several nodes answer one client at a
+share each, which add up on the client's own link. The client knows both: a scan could ask its pages at a pace of
+its own, bytes a second across every node it reads, or a node could take the lower of its share and a pace a page
+names in [`ScanPage`'s reserved bytes](../future-work/scans/cursor-and-pages.md). Left out because nothing
+measures it yet. The lab can, once europa is on 2.5 GbE: titan's and hyperion's gigabit clients scanning a node on
+europa with the cell beside them, which `m24-exit-lab.sh` runs with `NODE_HOST`.
+
+## An operator's walk and a driver's paced on the wire
+
+Left out of F147 too. Only a client's scan answers are paced. A driver's walk crosses the peer lanes, and an
+operator's walk crosses the admin verb on a client's connection, and both go as fast as their links take them.
+Neither is a client's scan, and neither has shown a cost on the lab: the drivers' walks are read off the
+foreground's devices by their own pace ([F129](../features/drivers-on-the-rebuilt-walk.md)). An admin walk would
+take the same pace as a scan's answer, read where `write_replies` turns a long answer into a stream.

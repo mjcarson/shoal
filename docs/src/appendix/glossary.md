@@ -583,6 +583,12 @@ scan's page reads of an archive is drawn from, and a *trickle*, `scans.trickle`,
 while any shard has a foreground read in flight on the device, so a scan reads in the device's idle
 time and slows, never stops, while a get needs the device. A driver's walk page is not paced.
 
+**Scan's link share** — The share of a link's speed every client scan's answer leaving a node by
+that link takes together, `scans.link_share`, 25% unless set ([F147](../features/scan-link-pace.md)):
+the device's pace bounds what a scan reads, and this what it sends. A node reads each interface's
+speed at its start; each connection writing a scan's answer is paced by the kernel to its part, the
+link's rate shared out among those streaming one there. Loopback is never paced.
+
 **Step (on a loop)** — What a walk page holds its shard's loop for in one go: its *capture*, its
 tablet's resident keys looked at and its own planned, or an *encode step*, one planned partition
 looked up again and a piece of it taken. W7 fails a scan with a step past 100 µs. Since

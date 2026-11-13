@@ -276,8 +276,15 @@ reported.
 europa the client over 1 GbE. Beside a scan of archived rows the budget held, in rows, in partitions,
 filtered and projected, with no eviction pass and no long step at the median. **Beside a scan of
 resident rows it missed**: the scan filled the link and the cell's read p99 rose 3.5 times
-([item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it)). M24 is not marked delivered: what the clause
+([item 390](../../appendix/resolved/resident-scan-fills-the-link.md)). M24 is not marked delivered: what the clause
 asks of the link is [the user's to decide](m24-exit.md#for-the-user-to-decide).
+
+**The user decided on 2026-11-13 that the node paces a scan's answers to a share of its link**
+([F147](../../features/scan-link-pace.md), 25% unless set). [Its sweep](link-pace.md#the-sweep) cured the link's
+part: at a quarter the cell's read median is its own and its p99s fall from 3.33 and 1.59 times to 2.07 and
+1.16. No share holds the budget: a resident scan costs the reads beside it on its node about 0.4 ms at p99 at any
+rate ([item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)).
+**M24 stays open behind item 391**, and its exit's resident half is run again once 391 is cured.
 
 *Not at this gate*: a cluster, a listing, an ordered scan.
 

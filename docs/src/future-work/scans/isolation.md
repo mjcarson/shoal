@@ -239,8 +239,15 @@ cannot take every shard's class, is a later addition that changes no frame.
 - **Measured at [M24's exit](m24-exit.md) (2026-11-12).** A scan of resident rows filled a gigabit,
   110.6 MiB a second of rows, and its client's own cell went from a read p99 of 0.46 ms to 1.6 ms, 3.5
   times, and an insert p99 1.63 times: milliseconds where the other store went to 200 ms, and over the
-  budget all the same ([item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it)). A scan of archived rows, paced by
+  budget all the same ([item 390](../../appendix/resolved/resident-scan-fills-the-link.md)). A scan of archived rows, paced by
   its device, put 4.8 MiB a second on the wire and moved neither.
+- **Paced by its link, measured on 2026-11-13** ([the sweep](link-pace.md#the-sweep)). At a quarter of the link
+  the cell's read median is its own again, its read p99 2.07 times and its insert p99 1.16, from 3.33 and 1.59
+  unpaced. That cured the link's part, [item 390](../../appendix/resolved/resident-scan-fills-the-link.md). What is left
+  is the node's own: a resident scan costs the reads beside it on its node about 0.4 ms at p99 at any rate, beside
+  another client's cell too, and more beside scans that send almost nothing
+  ([item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)).
+  It is the [CPU](#cpu) section's question more than this one's.
 
 ### Leaders and followers
 
@@ -267,7 +274,7 @@ is a device, which the ceiling bounds.
 | `scans.trickle` | Bytes a second a scan reads even while ~~its shard is never idle~~ any shard has a foreground read in flight on its device | ~~Set by X18~~ 2 MiB a second ~~until X18 sets it~~, which X18 found never engaged beside a warm foreground; ✅ built by F119 |
 | `scans.device_time` | A device's busy time a second every shard's scans take of it together, at what their own reads have shown a byte costs | 75 ms a second, by M23's plan from [X18's record](table-reads-paced.md): about 32 MiB a second of a 970 EVO, the pace that held the cell's insert p99; ✅ built by [F128](../../features/device-time-pace.md) |
 | `scans.device_reads` | Scan reads in flight on a device at once, every shard's together | ~~4~~ 16; ✅ built by F128, sixteen since O146, never under four since O155 |
-| `scans.link_share` | The share of each link's speed every scan answer leaving by it takes together, paced by the kernel on each connection writing one; `null` for none | 25%, provisional until the lab's sweep ([the record](link-pace.md)); ✅ built by [F147](../../features/scan-link-pace.md), the cure of [item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it) |
+| `scans.link_share` | The share of each link's speed every scan answer leaving by it takes together, paced by the kernel on each connection writing one; `null` for none ~~25%, provisional until the lab's sweep~~ 25%, chosen with the user from the lab's sweep on 2026-11-13 ([the record](link-pace.md#the-sweep)); ✅ built by [F147](../../features/scan-link-pace.md), the cure of [item 390](../../appendix/resolved/resident-scan-fills-the-link.md) |
 | `scans.link_speed` | The speed every link but loopback is taken to have, in place of what its interface reports | Read from each interface, a gigabit where one reports none; ✅ built by F147 |
 
 A node refuses at start a scan budget that, with the object budget and the rows', exceeds
@@ -335,7 +342,7 @@ the Optane and a disk.
 | Test | Gate | Proves |
 | --- | --- | --- |
 | `a_scan_beside_the_reference_cell_holds_its_budget` | M23 | The lab's run: the cell's p99s within the budget, by the rule above. An exit, not a unit test. **Lab exit**, recorded in [M23's exit](m23-exit.md#the-rounds-again) ([Resolved #360](../../appendix/resolved/lab-exit-rows.md)) |
-| `a_clients_scan_beside_the_reference_cell_holds_its_budget` | M24 | The lab's run of a client's scan over the wire to a standalone node, the cell on the scan's own client and link: within the budget beside a scan of archived rows, **over it beside a scan of resident rows, which fills the link** ([item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it), the user's to decide). An exit, not a unit test. **Lab exit**, recorded in [M24's exit](m24-exit.md) |
+| `a_clients_scan_beside_the_reference_cell_holds_its_budget` | M24 | The lab's run of a client's scan over the wire to a standalone node, the cell on the scan's own client and link: within the budget beside a scan of archived rows, **over it beside a scan of resident rows, which fills the link** ([item 390](../../appendix/resolved/resident-scan-fills-the-link.md), ~~the user's to decide~~ its link's part cured by [F147](../../features/scan-link-pace.md); still over on the node's own cost, [item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)). An exit, not a unit test. **Lab exit**, recorded in [M24's exit](m24-exit.md) |
 | `a_scan_never_causes_a_resident_eviction` | M23 | A scan of a table larger than memory moves no `Resident` counter |
 | `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` | M23 | A page that cannot draw within 250 ms is refused `Shedding`, and nothing is allocated past the budget |
 | `a_scan_reads_only_in_idle_time_or_its_trickle` | M23 | With a foreground read always in flight, a scan reads at its trickle and no faster |

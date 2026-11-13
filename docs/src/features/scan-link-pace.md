@@ -120,7 +120,7 @@ the scans get a pool of their own.
   It protects only that client's own foreground: another client on the node's link, or a client
   that does not hold back, is not protected. The user chose the node's pace. A client's own ask, for a
   link slower than its node's and for M25's many nodes into one client, is filed in
-  [the todos](../appendix/todos.md).
+  [the todos](../appendix/todos.md#a-clients-own-asked-pace-for-its-scans).
 - **Reading W7's clause as the device's**, the link left to the deployment. It was offered, and not
   chosen.
 - **A fixed byte ceiling as the default.** It is simpler. But it is the wrong share of every link but
@@ -137,8 +137,8 @@ the scans get a pool of their own.
 
 - **The node sees its own link alone.** A client on a slower link than its node's is not protected:
   a node on 2.5 GbE paces a scan at a share of 2.5 Gbit/s, which can fill a client's gigabit. Its own
-  ask is filed in [the todos](../appendix/todos.md), with the run on a 2.5 GbE europa that
-  measures it.
+  ask is filed in [the todos](../appendix/todos.md#a-clients-own-asked-pace-for-its-scans), with the run on a
+  2.5 GbE europa that measures it.
 - **Speeds are read at the start.** A link that renegotiates its speed, or an address added later, is
   paced as it was read, the unknown link's speed for the latter.
 - **An interface that misreports**, as a container's veth reports 10 Gbit/s, is paced at that.
@@ -148,6 +148,9 @@ the scans get a pool of their own.
   [item 380](../appendix/known-issues.md#380-a-client-that-never-reads-its-scans-answers-holds-their-draws-on-the-scan-budget).
 - **No floor on a connection's part.** A thousand connections streaming at once each crawl at a
   thousandth, and their pages may give up. The bound holds under abuse instead.
+- **The pace bounds what the link adds, not what the node's own work costs.** Beside a paced scan of
+  resident rows the reads on the node still wait about 0.4 ms longer at p99
+  ([item 391](../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)).
 - **Only a client's scan answers are paced.** A driver's walk over the peer lanes, an operator's walk
   on the admin verb, and an object read are not.
 - **A connection that carries an object and a scan at once** paces the object while the scan streams.
@@ -175,8 +178,27 @@ answer is a whole frame. A scan's frame costs one atomic load, and a `setsockopt
 part of the link changed. An object stream's frame costs a branch while the connection was never
 paced.
 
-**The rate itself is measured on the lab**: the share swept on the exit's resident arm, and the
-confirmation at the default. [Its record](../future-work/scans/link-pace.md) has the tables.
+**On the lab** ([the sweep](../future-work/scans/link-pace.md#the-sweep), 2026-11-13). The share
+was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit, four rounds.
+
+| Arm | Scan's bodies, MiB/s | Cell's read p99 ratio | Insert p99 ratio | Cell's read median, µs |
+| --- | --- | --- | --- | --- |
+| The cell alone | - | 1.00 | 0.98 | 242 |
+| No pace | 110.4 | 3.33 | 1.59 | 552 |
+| 12.5% | 14.9 | 1.88 | 1.16 | 244 |
+| **25%, the default** | 29.8 | 2.07 | 1.16 | 253 |
+| 50% | 59.5 | 2.27 | 1.42 | 314 |
+| 75% | 89.1 | 3.02 | 1.66 | 664 |
+
+- **The pace binds where it is set**, 95 to 100% of the share of 125 MB a second.
+- **It takes off the link's part**: at a quarter and under, the cell's read median is its own, and
+  titan's NIC's softirq falls from 38% of its cpu to 10%.
+- **No share holds W7's budget.** The rest of the rise is the node's own cost, beside another
+  client's cell too ([item 391](../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)).
+- **A paced scan passes 100 µs in three times the share of its steps the unpaced scan does**: 88
+  to 115 in 10,000 against 32. Its steps find the shard idler.
+- **The default is a quarter**, chosen with the user. It cost the inserts what an eighth did and
+  the read p99 0.09 ms more, for a scan twice as fast.
 
 ## Tests
 

@@ -44,14 +44,31 @@ thread 'two_scans_on_one_link_share_its_pace' panicked at shoal/tests/scan_link_
 ```
 
 **Placed on the link, for the part the link adds, by the lab's sweep**
-([its record](../../future-work/scans/link-pace.md)). It swept the share on the exit's own
-resident arm and set the cell beside it against three things: the cell alone, another client's
-cell, and scans that send almost nothing. The figures are on that page.
+([its record](../../future-work/scans/link-pace.md#the-sweep), 2026-11-13). It swept the share on
+the exit's own resident arm over four rounds on titan, and set the cell beside it against the cell
+alone, another client's cell, and scans that send almost nothing.
+
+| Arm | Wire, MiB/s | Cell's read p99 ratio | Insert p99 ratio | Cell's read median, µs |
+| --- | --- | --- | --- | --- |
+| The cell alone | 1.0 | 1.00 | 0.98 | 242 |
+| No pace, as at the exit | 113.0 | 3.33 | 1.59 | 552 |
+| A quarter of the link, the default | 32.1 | 2.07 | 1.16 | 253 |
+| An eighth | 16.6 | 1.88 | 1.16 | 244 |
+
+The pace binds at every share, the scan's bodies at 95 to 100% of it, and takes off what the link
+added. The link no longer holds the cell's median, and its read p99 is two thirds lower. Its insert
+p99 is back to within a sixth of its own, and titan's NIC's softirq is down from 38% of its cpu to
+10%. What is left does not move with the share, and another client's cell shows it as the scanner's
+own does: the node's own cost, item 391 below.
 
 ## The fix
 
 [F147](../../features/scan-link-pace.md), decided with the user on 2026-11-13: the node paces a
-scan's answers to a share of the link they leave by.
+scan's answers to a share of the link they leave by, 25% unless set, the share chosen with the
+user from the sweep.
+
+The item is resolved as the link's part, also decided with the user once the sweep had run. The
+node's part is item 391, which M24 now waits on.
 
 - A node reads its interfaces' speeds at its start.
 - Every connection writing a scan's answer is paced by its own write relay. Its part is
@@ -85,10 +102,12 @@ F147's page says more of each.
 ## Still open
 
 - **The node's own cost of a resident scan to the foreground** is not the link's, and no share
-  removes it: [item 391](../known-issues.md).
+  removes it: about 0.4 ms on the cell's read p99 at any rate, and its inserts at 1.16 times,
+  [item 391](../known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate).
+  So W7's budget is still not held beside a resident scan, and M24 waits on it.
 - **A client on a slower link than its node's** is not protected by a share of the node's link, and
   M25's many nodes answering one client add up on the client's: a client's own asked pace is in
-  [the todos](../todos.md).
+  [the todos](../todos.md#a-clients-own-asked-pace-for-its-scans).
 - **The share is a link's, never a principal's**, beside
   [item 380](../known-issues.md#380-a-client-that-never-reads-its-scans-answers-holds-their-draws-on-the-scan-budget).
 

@@ -1543,6 +1543,20 @@ sh shoal-spike-scan/results/m24-exit-lab.sh snapshot && sh shoal-spike-scan/resu
 QUICK=1 sh shoal-spike-scan/results/m24-exit-lab.sh start     # one round, short windows: every arm runs
 sh shoal-spike-scan/results/m24-exit-lab.sh start             # then status, stop, fetch, verify
 python3 -I shoal-spike-scan/results/m24-exit-report.py target/lab/m24-exit/captures > shoal-spike-scan/results/m24-exit/report.md
+# a scan's answers paced by a share of their link (F147, Resolved #390): the socket options, a node's links read at its start
+# and a connection's pace by its rules, the conf, and a resident scan held to its share on loopback paced as a link (its own
+# binary, since `faults::pace_loopback` is process wide); a client's scans ride connections of their own
+cargo test -p shoal-proto --lib sockets
+cargo test -p shoal-core --lib -- link_pace:: a_link_share_and_speed
+cargo test -p shoal --test scan_link_pace
+cargo test -p shoal --test scans a_scan_takes_connections_of_its_own
+# and its sweep on the lab (2026-11-13): PACE_ONLY=1 runs, a round each, a node made fresh at each of SHARES' link_share with
+# the cell beside a scan of its resident rows, the cell from OTHER_HOST (hyperion) beside a scan from europa (`other25`),
+# scans that send almost nothing repeated for a 25% scan's time (`projected`, `filtered`, the driver's --repeat-for) and a
+# freshly loaded control; an item's `,purge=<ms>`, `,iowq=<cpus>` and `,page=<rows>/<bytes>` move one arm by one thing
+# (item 391's diagnostic). The record is docs/src/future-work/scans/link-pace.md
+PACE_ONLY=1 ROUNDS=4 LAB=target/lab/link-pace-sweep OUT=shoal-spike-scan/results/link-pace/sweep BUILD=$PWD/target/lab/m24-exit/wt \
+    sh shoal-spike-scan/results/m24-exit-lab.sh start
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -2738,7 +2752,13 @@ carries the schema fingerprint ([F10](docs/src/features/framing-and-protocol-evo
   (256 KiB), sent only on a connection granted `CLIENT_CAP_SCANS` (bit 5), which **a node grants only where it answers
   scans, a standalone node before M25, and only beside streams and cancels**. A page's frame is held to
   `MAX_SCAN_PAGE_FRAME` before anything is allocated for it, a frame that cannot be right ends its connection, and a
-  page the node will not serve is answered by name. A `Cancel` of a page's id stops it at its next step
+  page the node will not serve is answered by name. A `Cancel` of a page's id stops it at its next step.
+  Since [F147](docs/src/features/scan-link-pace.md) a node reads its interfaces' speeds at its start and every connection
+  writing a scan's answer is paced by the kernel (`SO_MAX_PACING_RATE`) to its part of `scans.link_share` (25%) of the
+  link it leaves by, the link's rate shared out among the connections streaming one there, at most a data frame unsent
+  (`server/link_pace.rs`, `ConnPace` in `write_replies`): **only a connection's own write relay sets its socket's pace**,
+  since a descriptor is reused once closed, **a connection counts on its link through a guard**, a whole frame asks the
+  pace nothing, and loopback is never paced. A client's scans ride `scan_pool`, apart from the connections its objects use
 - Since [F75](docs/src/features/client-cancel.md) `Cancel` (type 12) is `[8-byte header][16-byte
   bundle id]`, sent only on a connection granted `CLIENT_CAP_CANCEL` and answered with exactly one
   `Error` frame of code `Cancelled` (33). It covers the arrivals of the bundle on its connection
@@ -2791,6 +2811,7 @@ scans:                         # F116: a scan's walk pages, admitted apart from 
   trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
   device_time: 75ms            # F128: a device's busy time a second its scans take, at what their reads show a byte costs
   device_reads: 16             # F128: scan reads in flight on a device at once (O146); never under 4 (O155)
+  link_share: 25%              # F147: of each link's speed, every scan answer leaving by it together; null for none
 ```
 
 ## Usage Pattern

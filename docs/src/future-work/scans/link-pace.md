@@ -1,6 +1,6 @@
 # A scan paced by its link, on the lab
 
-**Under way since 2026-11-13.** This is the record of [item 390](../../appendix/known-issues.md#390-a-scan-of-resident-rows-fills-its-clients-link-and-the-clients-own-foreground-waits-behind-it)'s
+**Run 2026-11-13.** This is the record of [item 390](../../appendix/resolved/resident-scan-fills-the-link.md)'s
 cure on the lab, [F147](../../features/scan-link-pace.md): a node paces a scan's answers to a share
 of the link they leave by. It has two runs:
 
@@ -143,25 +143,28 @@ Notes on the columns:
 | 4, 5. 50% near the edge, 75% over | 50% over on both, 75% over on both |
 | 6. Resent segments follow the link's use | **Held**: 57 and 63 a second at 12.5% and 25%, 77 at 50%, 138 at 75%, against the control's 43 |
 | 7. The step clause does not change with the pace | **Wrong**: paced scans' long steps are three times the unpaced scan's |
-| 8. The default is 25% | Not judged by the budget, which no share holds: [for the user to decide](#for-the-user-to-decide) |
+| 8. The default is 25% | Not judged by the budget, which no share holds; **chosen with the user**, [above](#decided-with-the-user-2026-11-13) |
 | 9. The pace takes off what the link added | **Held**, above |
 | 10. A floor remains that no share removes | **Held**: about 0.4 ms at 12.5% and up, beside another client's cell too, and larger beside scans that send almost nothing. Its rule for the default would pick 75%, since the repeated scans read rows faster than any paced scan does; that makes them a measure of the node's floor, not a yardstick for a share, so the rule is not used |
 | 11. The insert p99 holds at every share | **Wrong**: 1.16 times at 12.5% and 25%, disjoint from the control |
 
-## For the user to decide
+## Decided with the user (2026-11-13)
 
-1. **The node's own cost**, [item 391](../../appendix/known-issues.md): a resident scan costs the
-   cell's read p99 about 0.4 ms at any rate. M24's budget does not hold beside a resident scan at
-   any share while it stands.
-2. **The default share.** 12.5% and 25% cost the cell's inserts the same, 1.16 times. 25% costs
-   its reads 0.09 ms more at p99, the ranges disjoint, for a scan twice as fast, 29.8 MiB a second
-   against 14.9.
-3. **Item 390.** The link's part is cured by the pace, and the node's part remains: either item 390
-   is resolved as the link's part and 391 carries the rest, or 390 stays open until both are cured.
+Three questions went to the user after the sweep, and were settled the same day.
+
+1. **Item 390 is resolved as the link's part**, which the pace cures
+   ([its page](../../appendix/resolved/resident-scan-fills-the-link.md)). **The node's own cost is
+   [item 391](../../appendix/known-issues.md#391-a-scan-of-resident-rows-costs-the-reads-beside-it-on-its-node-about-04-ms-at-p99-at-any-rate)**,
+   chased next: a lab diagnostic places it before anything is built for it.
+2. **M24 stays open behind item 391**: the budget does not hold beside a resident scan at any share
+   while it stands.
+3. **The default share is 25%.** 12.5% and 25% cost the cell's inserts the same, 1.16 times. 25%
+   costs its reads 0.09 ms more at p99, the ranges disjoint, for a scan twice as fast, 29.8 MiB a
+   second against 14.9.
 
 ## The confirmation
 
-Not run: it judges M24's exit at the default, and no share holds the budget.
+Not run: it judges M24's exit at the default, and no share holds the budget while item 391 stands. It runs once 391 is cured, as M24's exit again.
 
 ## Related
 
