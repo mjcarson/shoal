@@ -52,3 +52,32 @@ frame of each connection's unsent in the kernel (`TCP_NOTSENT_LOWAT`). The share
   unsent bound together cost a scan throughput the share does not account for.
 - **The insert p99 moving with the share when the read p99 does not**, which would put the insert's
   rise in the exit on something other than the link.
+
+## Amended after the quick passes, before any round (2026-11-13)
+
+Four `QUICK` passes ran before the rounds, a round each of 200,000 rows and windows of ten seconds,
+no measurement. They proved every arm runs, and they already showed predictions 3 to 5 wrong in
+kind: the cell's read p99 rose about 0.4 ms beside a paced scan at **every** share, 12.5% as much
+as 50%, where the control (the cell alone) stayed flat, 0.47 to 0.52 ms. So the sweep gained three
+arms a round before it ran, to place that rise:
+
+- **another client's cell**, driven from hyperion beside a 25% scan from europa: in the quick pass
+  it rose as the scanner's own did, 0.47 to 0.90 ms, so the rise is the node's and not the
+  scanning client's host;
+- **the cell beside a projected and a filtered scan** of the resident rows, every row read and
+  encoded by the node and almost nothing sent, repeated for as long as a 25% scan in rows takes: in
+  the quick pass the cell's read p99 rose 0.45 to 0.75 ms and 0.55 to 0.70 ms beside them, and its
+  rate fell by about a seventh.
+
+The predictions for the rounds, amended:
+
+9. **The pace takes off what the link added**: the unpaced arm's rise over the paced arms' is the
+   link's share of the exit's miss, and it is most of the full-length arms' rise (the exit's read
+   p99 went 3.5 times, the quick passes' paced arms 1.6 to 2.2).
+10. **A floor remains that no share removes**, the node's own cost of a resident scan to the cell
+    beside it: the read p99 0.25 to 0.45 ms over its before at every share, beside another
+    client's cell, and beside a projected or a filtered scan that sends almost nothing. If so the
+    budget misses at every share, the default is chosen as the largest share whose rise is no
+    larger than the projected scan's (the link adding nothing the node's floor does not), the
+    floor is filed as an item of its own, and M24's delivery goes back to the user.
+11. **The insert p99 holds at every share**, as the quick passes had it.
