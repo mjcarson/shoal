@@ -102,6 +102,13 @@ SCANS=${SCANS:-}
 # the sweep (item 391)
 RESOURCES_EXTRA=${RESOURCES_EXTRA:-}
 PURGE_DELAY=${PURGE_DELAY:-100}
+# the programs' features (`stage-profile` for item 391's write stages), and whether the node writes
+# each write's stages beside its figures, one in STAGE_SAMPLE kept, each shard handing them over
+# every STAGE_FLUSH_AT so a node stopped after an arm loses none of its scan's
+BUILD_FEATURES=${BUILD_FEATURES:-}
+STAGES=${STAGES:-}
+STAGE_SAMPLE=${STAGE_SAMPLE:-2}
+STAGE_FLUSH_AT=${STAGE_FLUSH_AT:-256}
 # the rows, the cell's depth and the windows
 CELL_ROWS=${CELL_ROWS:-100000}
 TAGGED_ROWS=${TAGGED_ROWS:-1000000}
@@ -227,7 +234,8 @@ cmd_build() {
         [ -e "$LAB/$bd_fork" ] || ln -s "$(dirname "$REPO")/$bd_fork" "$LAB/$bd_fork"
     done
     (cd "$BUILD" && CARGO_TARGET_DIR="$BUILD/target/deploy" RUSTFLAGS="-C target-cpu=znver1" \
-        cargo build -q --release -p shoal-spike-scan --bin m24-node --bin m24-exit) || die "the build failed"
+        cargo build -q --release -p shoal-spike-scan --bin m24-node --bin m24-exit ${BUILD_FEATURES:+--features $BUILD_FEATURES}) \
+        || die "the build failed"
     echo "$bd_head"
     sha256sum "$BIN/m24-node" "$BIN/m24-exit"
 }
@@ -361,7 +369,9 @@ node_up() {
         -p LimitMEMLOCK=infinity -p LimitNOFILE=1048576 -p KillSignal=SIGTERM -p TimeoutStopSec=180 \
         -p WorkingDirectory=$STAGE -p StandardOutput=append:$STAGE/node.log -p StandardError=append:$STAGE/node.log \
         --setenv=MIMALLOC_PURGE_DELAY=$PURGE_DELAY \
-        $STAGE/m24-node --conf $STAGE/shoal.yml --figures $STAGE/figures/$nu_label.jsonl" || die "the node's unit did not start"
+        ${STAGES:+--setenv=SHOAL_STAGE_SAMPLE=$STAGE_SAMPLE --setenv=SHOAL_STAGE_FLUSH_AT=$STAGE_FLUSH_AT} \
+        $STAGE/m24-node --conf $STAGE/shoal.yml --figures $STAGE/figures/$nu_label.jsonl \
+        ${STAGES:+--stages $STAGE/figures/$nu_label.stages}" || die "the node's unit did not start"
     nu_tries=0
     while [ "$(node_served)" = "$nu_seen" ]; do
         nu_tries=$((nu_tries + 1))
@@ -514,7 +524,10 @@ round_figures() {
     node_down
     mkdir -p "$CAPS/figures"
     scp -q "$NODE_HOST:$STAGE/figures/r$rf_round-*.jsonl" "$CAPS/figures/" || echo "!! round $rf_round's figures did not copy"
-    on "$NODE_HOST" "sudo rm -f $STAGE/figures/r$rf_round-*.jsonl; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
+    if [ -n "$STAGES" ]; then
+        scp -q "$NODE_HOST:$STAGE/figures/r$rf_round-*.stages" "$CAPS/figures/" || echo "!! round $rf_round's stages did not copy"
+    fi
+    on "$NODE_HOST" "sudo rm -f $STAGE/figures/r$rf_round-*.jsonl $STAGE/figures/r$rf_round-*.stages; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
 }
 
 # the node's NIC's root qdisc set for an arm (item 391), recorded; `default` puts back the host's own
@@ -761,7 +774,8 @@ cmd_start() {
         --setenv=ROOT="$ROOT" --setenv=PORT="$PORT" --setenv=DRIVER_CPUS="$DRIVER_CPUS" --setenv=SAMPLER_CPU="$SAMPLER_CPU" \
         --setenv=PACE_ONLY="${PACE_ONLY:-}" --setenv=SHARES="$SHARES" --setenv=CONFIRM="${CONFIRM:-}" \
         --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
-        --setenv=NODE_HOST="$NODE_HOST" \
+        --setenv=NODE_HOST="$NODE_HOST" --setenv=STAGES="$STAGES" --setenv=STAGE_SAMPLE="$STAGE_SAMPLE" \
+        --setenv=STAGE_FLUSH_AT="$STAGE_FLUSH_AT" \
         sh -c "exec sh $LAB/run/m24-exit-lab.sh run >> $LAB/run/m24-exit.log 2>&1"
     echo "started m24-exit-lab; tail -f $LAB/run/m24-exit.log"
 }

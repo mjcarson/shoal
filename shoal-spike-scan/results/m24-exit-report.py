@@ -321,6 +321,18 @@ def derive(caps, name, capture, host_series, cache):
     lead_ms = capture["started_unix_ms"] + capture["marks"]["before"] * 1000
     arm["node_waits"] = node_waits(cache[label], start_ms, end_ms)
     arm["node_waits_before"] = node_waits(cache[label], lead_ms, start_ms) if start_ms > lead_ms else None
+    # and each write's stages on the node, in a build that profiles them (item 391)
+    stages_path = os.path.join(caps, "figures", f"{label}.stages")
+    before_spans = stage_spans(stages_path, lead_ms, start_ms)
+    during_spans = stage_spans(stages_path, start_ms, end_ms)
+    if before_spans is not None and during_spans is not None:
+        p99 = lambda values: sorted(values)[int(len(values) * 0.99)] if values else None
+        arm["stages"] = {
+            "before": {name: p99(values) for name, values in before_spans.items()},
+            "during": {name: p99(values) for name, values in during_spans.items()},
+            "before_count": len(before_spans["on the node"]),
+            "during_count": len(during_spans["on the node"]),
+        }
     for host in ("titan", "europa"):
         arm[host] = host_window(host_series.get((rnd, host), []), start_ms / 1000.0, end_ms / 1000.0)
         # and the window before, for a rate to read the scan's against
@@ -506,6 +518,61 @@ def budget(before_us, during_us):
     return during_us <= max(1.10 * before_us, before_us + 100.0)
 
 
+# a write's stages on the node, each the offset where it ends, in the stages file's order
+STAGE_COLUMNS = ["exec_done", "write_submitted", "write_completed", "sync_issued", "sync_completed", "released",
+                 "queued_to_client", "socket_written"]
+# the intervals between them a report prints: a name, the stage it starts at and the one it ends at
+STAGE_SPANS = [("executed", None, "exec_done"), ("staged", "exec_done", "write_submitted"),
+               ("written", "write_submitted", "write_completed"), ("waited for its sync", "write_completed", "sync_issued"),
+               ("synced", "sync_issued", "sync_completed"), ("released", "sync_completed", "released"),
+               ("answered", "released", "socket_written"), ("on the node", None, "socket_written")]
+
+
+def stage_spans(path, start_ms, end_ms):
+    """Each interval of every write that arrived between two times, in microseconds, from a node's
+    stages file (item 391): none where the file is not there."""
+    if not os.path.exists(path):
+        return None
+    spans = {name: [] for name, _, _ in STAGE_SPANS}
+    with open(path) as lines:
+        for line in lines:
+            parts = line.split()
+            if len(parts) != 2 + len(STAGE_COLUMNS) or not start_ms <= int(parts[0]) < end_ms:
+                continue
+            at = {name: (None if value == "-" else int(value)) for name, value in zip(STAGE_COLUMNS, parts[2:])}
+            for name, begin, end in STAGE_SPANS:
+                first = 0 if begin is None else at[begin]
+                if first is not None and at[end] is not None and at[end] >= first:
+                    spans[name].append(at[end] - first)
+    return spans
+
+
+def stages_report(data, caps):
+    """A write's time on the node, by stage, before each arm's scan and beside it (item 391)."""
+    arms = [arm for arm in data["arms"] if arm.get("stages")]
+    if not arms:
+        return
+    print("## A write's time on the node, by stage\n")
+    print("Every sampled write's stages on the node (a `stage-profile` build), by when it arrived: the window "
+          "before the arm's scan and beside it. Each cell is the p99 in microseconds, the median over the rounds; "
+          "an interval that grows beside the scan is where the scan holds writes up.\n")
+    print("| Arm | Writes before, during | " + " | ".join(f"{name}: before, during" for name, _, _ in STAGE_SPANS) + " |")
+    print("| --- | --- | " + " | ".join("---" for _ in STAGE_SPANS) + " |")
+    kinds = sorted({arm["kind"] for arm in arms})
+    for kind in kinds:
+        rows = [arm for arm in arms if arm["kind"] == kind]
+        cells = [f"{statistics.median([a['stages']['before_count'] for a in rows]):,.0f}, "
+                 f"{statistics.median([a['stages']['during_count'] for a in rows]):,.0f}"]
+        for name, _, _ in STAGE_SPANS:
+            before = [a["stages"]["before"].get(name) for a in rows]
+            during = [a["stages"]["during"].get(name) for a in rows]
+            before = [v for v in before if v is not None]
+            during = [v for v in during if v is not None]
+            cells.append(f"{statistics.median(before):,.0f}, {statistics.median(during):,.0f}" if before and during else "-")
+        print(f"| {kind} | " + " | ".join(cells) + " |")
+    print()
+
+
 def report(data):
     """Print the run's tables."""
     arms = data["arms"]
@@ -524,6 +591,7 @@ def report(data):
     print("Cell operations answered with an error: "
           + (", ".join(f"{label} {count}" for label, count in failed) if failed else "none") + ".\n")
     pace_report(data)
+    stages_report(data, None)
 
     print("## The cell beside a scan\n")
     print("Each cell is the median over the rounds and its range. The ratio is the window beside the scan over the "

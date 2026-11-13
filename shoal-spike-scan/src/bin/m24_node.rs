@@ -47,6 +47,50 @@ struct Cli {
     /// The file its figures are appended to, a line of json a second
     #[arg(long)]
     figures: PathBuf,
+    /// The file each write's stages on the node are appended to, a line each, in a build with
+    /// the `stage-profile` feature (item 391's lab run); `SHOAL_STAGE_SAMPLE` keeps one in so many
+    #[arg(long)]
+    stages: Option<PathBuf>,
+}
+
+/// Every stage record the node's threads handed over since the last call, a line each for a
+/// write: its arrival on the wall's clock, then each stage's offset from its arrival in
+/// microseconds, `-` where it was never reached
+///
+/// # Arguments
+///
+/// * `out` - Where the lines go
+/// * `start` - The node's clock and the wall's, read together at its start
+#[cfg(feature = "stage-profile")]
+fn write_stages(out: &mut std::fs::File, start: (shoal::server::stage_profile::Stamp, u64)) -> std::io::Result<()> {
+    use shoal::server::stage_profile::{drain_stage_records, StageOp};
+    let (stamp, wall_ms) = start;
+    for record in drain_stage_records() {
+        let stamps = record.stamps;
+        // writes alone, their durability whole: a rotated log's carries no durability stages
+        if stamps.flags.op != StageOp::Insert || stamps.flags.rotated {
+            continue;
+        }
+        // the arrival on the wall's clock, by its distance from the node's start
+        let at_ms = wall_ms + stamps.base.since(stamp) / 1_000_000;
+        let us = |offset: shoal::server::stage_profile::Offset| {
+            offset.nanos().map_or_else(|| "-".to_string(), |nanos| (u64::from(nanos) / 1_000).to_string())
+        };
+        writeln!(
+            out,
+            "{at_ms} {} {} {} {} {} {} {} {} {}",
+            stamps.flags.shard,
+            us(stamps.exec_done),
+            us(stamps.write_submitted),
+            us(stamps.write_completed),
+            us(stamps.sync_issued),
+            us(stamps.sync_completed),
+            us(stamps.released),
+            us(stamps.queued_to_client),
+            us(stamps.socket_written),
+        )?;
+    }
+    Ok(())
 }
 
 /// Turn a refusal of this program's own into a server error
@@ -108,6 +152,18 @@ fn main() -> Result<(), ServerError> {
     }
     // the figures file is opened before anything starts, so a path that cannot be written stops the node
     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&cli.figures)?;
+    // and the stages file, in a build that profiles them
+    #[cfg(feature = "stage-profile")]
+    let mut stages = match &cli.stages {
+        Some(path) => Some(std::fs::OpenOptions::new().create(true).append(true).open(path)?),
+        None => None,
+    };
+    #[cfg(not(feature = "stage-profile"))]
+    if cli.stages.is_some() {
+        return Err(refused("--stages needs a build with the stage-profile feature".to_string()));
+    }
+    #[cfg(feature = "stage-profile")]
+    let start = (shoal::server::stage_profile::Stamp::now(), unix_ms());
     // register for the signals a supervisor stops us with before anything starts
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
@@ -137,6 +193,11 @@ fn main() -> Result<(), ServerError> {
             match figures(&pool) {
                 Ok(line) => writeln!(out, "{line}")?,
                 Err(error) => writeln!(out, "{}", serde_json::json!({ "unix_ms": unix_ms(), "unread": error.to_string() }))?,
+            }
+            // and every write's stages the shards handed over since
+            #[cfg(feature = "stage-profile")]
+            if let Some(stages) = stages.as_mut() {
+                write_stages(stages, start)?;
             }
         }
         std::thread::sleep(POLL_INTERVAL);

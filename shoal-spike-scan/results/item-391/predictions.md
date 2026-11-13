@@ -130,3 +130,22 @@ pacing timers land where a scan's do, with none of a scan's work on the shards.
     and segmenting every frame where the shard runs, on a NIC that offloads neither.
 13. **If instead the inserts hold**, the cost is the scan's own work on the shards, and the next arm is a scan whose
     node work is larger for its bytes (the projected scan at its share).
+
+## The shard-cpu rounds' result, and the stages' predictions (2026-11-13, before any stages round)
+
+Three rounds had prediction 12 wrong and 13 right. The bulk flow sent from a shard's cpu left the inserts at
+1.02 [0.99, 1.02] times and the node's own insert wait at 1.00, where the 25% scan raised them 1.23 [1.13, 1.61]
+and 1.20 [1.13, 1.62]. So the insert part is the scan's own work on the shards, not its sends. A code reading
+(an Explore agent's, 2026-11-13) found nothing a scan shares with the intent log's flush but its shard's thread
+and executor: the writes and fdatasyncs go to the ring only when the executor polls its I/O, which a
+stretch of runnable tasks can put off until a latency event or the preempt timer.
+
+The next run is a `stage-profile` build of the node: each sampled write's stages on the node, the cell beside
+the 25% scan and the cell alone, three rounds.
+
+14. **The time the scan adds to a write is in `staged` and `waited for its sync`**, a write sitting unsubmitted
+    or waiting for its fdatasync's slot while the shard runs the scan's work, and not in `synced`, the
+    fdatasync itself, which no scan touches: the p99 of those two intervals beside the scan up by several
+    milliseconds each, `synced` within a tenth of its own before.
+15. **If `synced` grows instead**, a scan's work changes the drive's flushes: more of them, or later, and the
+    next arm counts the device's flushes a second.

@@ -50,6 +50,8 @@ path = "src/bin/m24_exit.rs"
 [features]
 # the node's loop profile, an attribution build for O140 (`shoal-core`'s `loop-profile`)
 loop-profile = ["shoal/loop-profile"]
+# each write's stages on the node, an attribution build for item 391 (`shoal`'s `stage-profile`)
+stage-profile = ["shoal/stage-profile"]
 
 [dependencies]
 # the engine, for the node; the admin program links it too, as tmdb's loader does, since one

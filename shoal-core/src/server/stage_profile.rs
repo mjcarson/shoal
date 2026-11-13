@@ -711,11 +711,32 @@ mod sink {
     use std::sync::{Mutex, OnceLock};
     use uuid::Uuid;
 
-    /// How many records a thread buffers before handing them to the global collector
+    /// How many records a thread buffers before handing them to the global collector, unless
+    /// [`FLUSH_AT_ENV`] names fewer
     ///
     /// Bounded so a long run does not grow one unbounded vec per shard, and so the collector
     /// holds nearly everything by the time the run ends rather than only at shutdown.
     const FLUSH_AT: usize = 8192;
+
+    /// The environment variable that names a smaller hand-over, so a node read each second while
+    /// it serves sees each shard's records within seconds of its queries (item 391's lab run)
+    pub const FLUSH_AT_ENV: &str = "SHOAL_STAGE_FLUSH_AT";
+
+    /// How many records a thread buffers before handing them over in this run
+    static FLUSH_EVERY: OnceLock<usize> = OnceLock::new();
+
+    /// Get the hand-over this run was started with: [`FLUSH_AT`], or fewer where the
+    /// environment names a number from one to it
+    fn flush_at() -> usize {
+        *FLUSH_EVERY.get_or_init(|| {
+            // an unset, unparseable, zero or larger number keeps the default
+            std::env::var(FLUSH_AT_ENV)
+                .ok()
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .filter(|at| (1..=FLUSH_AT).contains(at))
+                .unwrap_or(FLUSH_AT)
+        })
+    }
 
     /// The environment variable that sets how many queries to keep one record for
     ///
@@ -804,7 +825,7 @@ mod sink {
                 stamps,
             });
             // hand our buffer over once it is full enough to be worth taking the lock
-            if local.len() >= FLUSH_AT {
+            if local.len() >= flush_at() {
                 flush_local(&mut local);
             }
         });
