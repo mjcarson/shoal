@@ -1,0 +1,105 @@
+// Item 391's insert part: where a write's fdatasync spends its time on a node, and how long the
+// threads that run it wait for a shard's cpu.
+//
+// $1 the node's pid, $2 a mask of the shards' cpus, $3 the seconds to run. Every time is in
+// microseconds and every `at` in milliseconds of the monotonic clock. A line an fsync:
+//
+//   s <at> <us>   vfs_fsync_range in the node's threads, ended at `at`: the kernel's own fsync, its
+//                 log force and its device's flush, run by an io-wq worker
+//   r <at> <us>   an fsync from its submission to its ring to its completion posted at `at`: the
+//                 kernel's fsync, the worker's queue and its wakeups
+//
+// and a line a second, the wall's unix second and the monotonic `at` read together, then:
+//
+//   W <wakeups> <sum> <max> <over 1 ms>   an io-wq worker of the node made runnable on a shard's cpu
+//                                         until it ran there: woken or preempted
+//   K <wakeups> <sum> <max> <over 1 ms>   the same for a kworker
+//
+// What a shard's executor adds, its submission and its reap of the ring, is a write's "synced" stage
+// less r. The second's figures are kept in plain maps a CPU may race another on; a lost count is
+// noise here.
+
+BEGIN
+{
+    @secs = 0;
+}
+
+// an fsync handed to the ring by one of the node's shards
+tracepoint:io_uring:io_uring_submit_req
+/pid == $1 && args.opcode == 3/
+{
+    @submitted[args.req] = nsecs;
+}
+
+// and its completion posted, wherever it ran
+tracepoint:io_uring:io_uring_complete
+/@submitted[args.req]/
+{
+    printf("r %llu %llu\n", nsecs / 1000000, (nsecs - @submitted[args.req]) / 1000);
+    delete(@submitted[args.req]);
+}
+
+// the kernel's own fsync, in an io-wq worker of the node
+kprobe:vfs_fsync_range
+/pid == $1/
+{
+    @fsync_at[tid] = nsecs;
+}
+
+kretprobe:vfs_fsync_range
+/@fsync_at[tid]/
+{
+    printf("s %llu %llu\n", nsecs / 1000000, (nsecs - @fsync_at[tid]) / 1000);
+    delete(@fsync_at[tid]);
+}
+
+// an io-wq worker or a kworker woken onto a shard's cpu
+tracepoint:sched:sched_wakeup
+/((1 << args.target_cpu) & $2) && (strncmp(args.comm, "iou-wrk", 7) == 0 || strncmp(args.comm, "kworker", 7) == 0)/
+{
+    @runnable[args.pid] = nsecs;
+}
+
+// or preempted on one while it could still run
+tracepoint:sched:sched_switch
+/((1 << cpu) & $2) && args.prev_state == 0 && (strncmp(args.prev_comm, "iou-wrk", 7) == 0 || strncmp(args.prev_comm, "kworker", 7) == 0)/
+{
+    @runnable[args.prev_pid] = nsecs;
+}
+
+// until it runs
+tracepoint:sched:sched_switch
+/((1 << cpu) & $2) && @runnable[args.next_pid]/
+{
+    $us = (nsecs - @runnable[args.next_pid]) / 1000;
+    if (strncmp(args.next_comm, "iou-wrk", 7) == 0) {
+        @wn += 1; @wsum += $us;
+        if ($us > @wmax) { @wmax = $us; }
+        if ($us > 1000) { @wover += 1; }
+    } else {
+        @kn += 1; @ksum += $us;
+        if ($us > @kmax) { @kmax = $us; }
+        if ($us > 1000) { @kover += 1; }
+    }
+    delete(@runnable[args.next_pid]);
+}
+
+// a line a second, every figure started again after it
+interval:s:1
+{
+    time("%s");
+    printf(" %llu W %d %d %d %d K %d %d %d %d\n", nsecs / 1000000,
+        @wn, @wsum, @wmax, @wover, @kn, @ksum, @kmax, @kover);
+    @wn = 0; @wsum = 0; @wmax = 0; @wover = 0;
+    @kn = 0; @ksum = 0; @kmax = 0; @kover = 0;
+    @secs += 1;
+    if (@secs >= $3) { exit(); }
+}
+
+END
+{
+    // nothing printed at exit but the lines above
+    clear(@submitted); clear(@fsync_at); clear(@runnable); clear(@secs);
+    clear(@wn); clear(@wsum); clear(@wmax); clear(@wover);
+    clear(@kn); clear(@ksum); clear(@kmax); clear(@kover);
+}

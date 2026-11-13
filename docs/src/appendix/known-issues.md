@@ -928,8 +928,13 @@ It has two parts, and only one is Shoal's.
   slows, and the shard's syncs come later, not smaller. A sync is stamped issued before its submission reaches the
   ring and synced once its task runs again after the completion is reaped, and a shard's executor submits and reaps
   its main ring's I/O only when it polls, which runnable scan work can put off until a latency event or the preempt
-  timer (`glommio`'s `run_task_queues`, an Explore agent's reading of the code). That is the reading the counts fit;
-  it is not yet shown.
+  timer (`glommio`'s `run_task_queues`, an Explore agent's reading of the code). ~~That is the reading the counts fit;
+  it is not yet shown.~~ **Not the executor's polling**: three rounds with the glommio fork's diagnostic switch, which
+  makes a shard submit and reap its ring at least every task queue's latency while scan work runs, left the rise,
+  1.27 [1.15, 1.35] times against 1.40 [1.18, 1.41] without it, the ranges overlapping, a write's wait for its sync and
+  the sync as the shard sees it still about 10 ms longer at p99
+  ([the polling test](../future-work/scans/link-pace.md#not-the-executors-polling)). Where between a sync's claim and
+  its return the time goes is the next test's: each fdatasync timed in the kernel and through its ring.
 
 **Fix direction:** the read part is judged against a flow of the same rate as its twin, decided with the user on
 2026-11-13, as M23's read clause was judged against a twin of its arm. The insert part's cure is the user's to choose:
@@ -937,8 +942,9 @@ It has two parts, and only one is Shoal's.
 bounds the cluster WAL's commit delay by its last sync, so a busy loop no longer splits them; or the flush made after a
 write's message alone, not after any message. A cluster node's writes go through the WAL, which already groups so.~~
 the user chose group commit by the sync on 2026-11-13, on the reading of more, smaller syncs this entry made then; the
-sweep's flush counts contradict it, so it goes back to the user before anything is built: a shard's executor polling its
-I/O while a scan's work runs is the cause the counts fit, and a diagnostic of it comes first.
+sweep's flush counts contradict it, so it goes back to the user before anything is built: ~~a shard's executor polling its
+I/O while a scan's work runs is the cause the counts fit, and a diagnostic of it comes first~~ the polling test the user
+chose ruled the executor's polling out, and the cure waits on where the sync's time is found.
 
 ### 386. A scan asks more pages of a connection than its node serves, on a node of more than a few executors
 

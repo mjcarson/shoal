@@ -252,8 +252,41 @@ cell alone's 3.2, the more scan work the fewer:
 
 So the drive is not what slows, and the shard's syncs come later, not smaller. A sync is stamped issued before its
 submission reaches the ring, and synced once its task runs again after the completion is reaped; a shard's executor
-submits and reaps its main ring's I/O only when it polls, which runnable scan work can put off. That is the reading the
-counts fit, not yet shown.
+submits and reaps its main ring's I/O only when it polls, which runnable scan work can put off. ~~That is the reading the
+counts fit, not yet shown.~~ The polling test below disproved it.
+
+### Not the executor's polling
+
+**Run 2026-11-13, 19:40 to 20:46 UTC**, three rounds of the stage-profile node, the 25% scan and the cell alone, each
+with the glommio fork's `GLOMMIO_PREEMPT_ON_DEADLINE=1` off and on. The fork's switch (a diagnostic, `4fb93d2`, never
+on by default) makes a preemption due once the shortest latency of the task queues active now has passed since the
+executor last polled its rings, where the timer armed at that poll, for the queues active then, decides by itself up to
+100 ms. With it on, a shard submits and reaps its ring at least every queue's latency while scan work runs. The switch
+was read back from the running node's environment. Round 1's untraced control is set apart: a compile check of mine
+ran bpftrace on titan inside its middle window
+([why](../../../../shoal-spike-scan/results/item-391/poll/disturbed/README.md)).
+
+| Arm, three rounds | Cell's insert p99 ratio | Node's own insert p99, ms: before, during | Waited for its sync, p99 ms | Synced, p99 ms | Cell's read p99 ratio |
+| --- | --- | --- | --- | --- | --- |
+| The cell alone | 0.97 [0.96, 0.98] | 40.5, 40.0 | 19.1, 18.5 | 23.1, 22.8 | 0.98 |
+| The cell alone, the switch on | 0.96 [0.96, 0.97] | 40.9, 40.5 | 19.7, 19.0 | 23.7, 23.1 | 1.03 |
+| The 25% scan | 1.40 [1.18, 1.41] | 40.5, **55.7** | 19.3, **29.0** | 23.4, **34.2** | 2.05 |
+| The 25% scan, the switch on | 1.27 [1.15, 1.35] | 40.7, **52.7** | 19.7, **27.7** | 23.8, **32.0** | 1.84 |
+
+- **The switch leaves the inserts' rise**, the ranges overlapping: a write still waits about 10 ms more for its sync
+  at p99 and the sync about 9 ms more, where the cell alone's hold flat with it on or off. A shard's polling is not
+  where the scan's time goes, or not most of it.
+- **The cell alone is unchanged by the switch**, and its reads rise beside the scan about twice either way, the
+  network path's part.
+- **The insert tail has a second population this profile missed.** A write whose intent log rotated under it carries
+  no durability stages and `m24-node` leaves it out, and a few arms' node insert wait had seconds of 130 to 300 ms at
+  p99 that no write in the stage file held. They are rare: no arm of the stages run had one, and of this run's only
+  the disturbed control more than two, all ten of its from four seconds after my check began on. They do not make
+  the scan's rise: no scan window of either run held more than one.
+
+So the sync's extra time is spent between its claim and its return as the shard sees it, the executor's polling ruled
+out. The next test times each fdatasync in the kernel and from its ring's submission to its completion, on titan, to
+say whether the kernel's sync itself is what lengthens.
 
 ## The confirmation
 

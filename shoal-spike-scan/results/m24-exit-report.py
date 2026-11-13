@@ -333,6 +333,20 @@ def derive(caps, name, capture, host_series, cache):
             "before_count": len(before_spans["on the node"]),
             "during_count": len(during_spans["on the node"]),
         }
+    # and its fsyncs on the node's host, in an arm traced there (item 391)
+    trace_path = os.path.join(caps, f"{name}.trace")
+    before_trace = trace_spans(trace_path, lead_ms, start_ms)
+    during_trace = trace_spans(trace_path, start_ms, end_ms)
+    if before_trace is not None and during_trace is not None:
+        p99 = lambda values: sorted(values)[int(len(values) * 0.99)] if values else None
+        def summed(spans, first_ms, last_ms):
+            secs = max((last_ms - first_ms - 2000) / 1000.0, 1.0)
+            summary = {key: value for key, value in spans.items() if not isinstance(value, list)}
+            summary["kernel_p99"] = p99(spans["kernel"])
+            summary["ring_p99"] = p99(spans["ring"])
+            summary["rate"] = len(spans["ring"]) / secs
+            return summary
+        arm["trace"] = {"before": summed(before_trace, lead_ms, start_ms), "during": summed(during_trace, start_ms, end_ms)}
     for host in ("titan", "europa"):
         arm[host] = host_window(host_series.get((rnd, host), []), start_ms / 1000.0, end_ms / 1000.0)
         # and the window before, for a rate to read the scan's against
@@ -576,6 +590,71 @@ def stages_report(data, caps):
     print()
 
 
+def trace_spans(path, start_ms, end_ms):
+    """An arm's fsyncs and its workers' run delay between two times, from the trace of its node's host
+    (`item-391-fsync.bt`, item 391): none where the file is not there.
+
+    The trace times its fsyncs on the monotonic clock and reads the wall's second beside it once a
+    second, so its fsyncs are placed on the wall to within half a second; the window is cut a second
+    inside each end for it."""
+    if not os.path.exists(path):
+        return None
+    events, seconds, offsets = [], [], []
+    with open(path) as lines:
+        for line in lines:
+            parts = line.split()
+            if len(parts) == 3 and parts[0] in ("s", "r"):
+                events.append((parts[0], int(parts[1]), int(parts[2])))
+            elif len(parts) == 12 and parts[2] == "W" and parts[7] == "K":
+                wall_ms = int(parts[0]) * 1000 + 500
+                offsets.append(wall_ms - int(parts[1]))
+                seconds.append((wall_ms, [int(value) for value in parts[3:7] + parts[8:12]]))
+    if not offsets:
+        return None
+    offset = statistics.median(offsets)
+    first, last = start_ms + 1000, end_ms - 1000
+    spans = {"kernel": [], "ring": []}
+    for kind, at, us in events:
+        if first <= at + offset < last:
+            spans["kernel" if kind == "s" else "ring"].append(us)
+    inside = [figures for wall_ms, figures in seconds if first <= wall_ms < last]
+    secs = max(len(inside), 1)
+    spans["worker_delay_ms_per_sec"] = sum(f[1] for f in inside) / 1000.0 / secs
+    spans["worker_over_1ms_per_sec"] = sum(f[3] for f in inside) / secs
+    spans["kworker_delay_ms_per_sec"] = sum(f[5] for f in inside) / 1000.0 / secs
+    spans["kworker_over_1ms_per_sec"] = sum(f[7] for f in inside) / secs
+    return spans
+
+
+def traces_report(data):
+    """An arm's fsyncs on the node's host, before its scan and beside it (item 391)."""
+    arms = [arm for arm in data["arms"] if arm.get("trace")]
+    if not arms:
+        return
+    print("## An fsync's time on the node's host\n")
+    print("Every fdatasync the node's io-wq workers ran (`vfs_fsync_range`: the kernel's fsync, its log force "
+          "and the device's flush) and every fsync from its ring's submission to its completion posted, by a "
+          "trace of the node's host (`item-391-fsync.bt`), in the window before the arm's scan and beside it. "
+          "A write's `synced` stage less the ring's time is what the shard's executor adds by submitting and "
+          "reaping its ring. The run delay is how long the node's io-wq workers and the kworkers waited on the "
+          "shards' cpus to run, in milliseconds a second. Each cell is the median over the rounds.\n")
+    print("| Arm | Fsyncs a second before, during | Kernel p99 µs before, during | Ring p99 µs before, during | "
+          "Workers' run delay ms/s before, during | Workers' waits past 1 ms a second | "
+          "Kworkers' run delay ms/s before, during |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
+    for kind in sorted({arm["kind"] for arm in arms}):
+        rows = [arm for arm in arms if arm["kind"] == kind]
+        def pair(key):
+            before = [a["trace"]["before"][key] for a in rows if a["trace"]["before"].get(key) is not None]
+            during = [a["trace"]["during"][key] for a in rows if a["trace"]["during"].get(key) is not None]
+            if not before or not during:
+                return "-"
+            return f"{statistics.median(before):,.1f}, {statistics.median(during):,.1f}"
+        print(f"| {kind} | {pair('rate')} | {pair('kernel_p99')} | {pair('ring_p99')} | {pair('worker_delay_ms_per_sec')} "
+              f"| {pair('worker_over_1ms_per_sec')} | {pair('kworker_delay_ms_per_sec')} |")
+    print()
+
+
 def report(data):
     """Print the run's tables."""
     arms = data["arms"]
@@ -595,6 +674,7 @@ def report(data):
           + (", ".join(f"{label} {count}" for label, count in failed) if failed else "none") + ".\n")
     pace_report(data)
     stages_report(data, None)
+    traces_report(data)
 
     print("## The cell beside a scan\n")
     print("Each cell is the median over the rounds and its range. The ratio is the window beside the scan over the "

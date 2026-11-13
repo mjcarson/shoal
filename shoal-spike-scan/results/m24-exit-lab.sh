@@ -128,6 +128,8 @@ EXTRA_ROUNDS=${EXTRA_ROUNDS:-4}
 # the cpus the driver runs on, clear of europa's own node's, and the sampler's on titan
 DRIVER_CPUS=${DRIVER_CPUS:-12-15,28-31}
 SAMPLER_CPU=${SAMPLER_CPU:-7}
+# the node's shards' cpus as a mask, for an arm traced with `trace=1` (item 391): cpus 1 to 4 and 6
+SHARD_MASK=${SHARD_MASK:-94}
 if [ -n "${QUICK:-}" ]; then
     ROUNDS=1; TAGGED_ROWS=200000; CELL_ROWS=20000; WARMUP=10; BEFORE=10; DURING=10; AFTER=5; SETTLE=5
 fi
@@ -547,6 +549,32 @@ qdisc_set() {
     fi
 }
 
+# an arm's fsyncs traced on the node's host (item 391's insert part): every fdatasync's time in the
+# kernel and from its ring's submission to its completion, and the run delay of the io-wq workers and
+# kworkers on the shards' cpus, by `item-391-fsync.bt` pinned to the sampler's cpu, its lines kept
+# beside the arm's capture as <label>.trace
+trace_start() {
+    ts_label=$1
+    ts_pid=$(on "$NODE_HOST" "systemctl show $UNIT -p MainPID --value")
+    [ -n "$ts_pid" ] && [ "$ts_pid" != 0 ] || die "the node has no pid to trace ($ts_label)"
+    scp -q "$REPO/shoal-spike-scan/results/item-391-fsync.bt" "$NODE_HOST:/tmp/item-391-fsync.bt" \
+        || die "the trace did not copy"
+    ssh -o BatchMode=yes "$NODE_HOST" "sudo taskset -c $SAMPLER_CPU bpftrace -q /tmp/item-391-fsync.bt $ts_pid $SHARD_MASK \
+        $((WARMUP + BEFORE + DURING + AFTER + 60))" > "$CAPS/$ts_label.trace" 2>&1 &
+    echo $! > "$LAB/run/trace.pid"
+    # its probes attached before the arm's driver starts
+    sleep 10
+}
+
+# the trace stopped, wherever it is, and its script removed: after a traced arm and on every way out
+trace_stop() {
+    on "$NODE_HOST" "sudo pkill -INT -f '[i]tem-391-fsync.bt'; rm -f /tmp/item-391-fsync.bt; true"
+    if [ -s "$LAB/run/trace.pid" ]; then
+        wait "$(cat "$LAB/run/trace.pid")" 2>/dev/null
+        rm -f "$LAB/run/trace.pid"
+    fi
+}
+
 # the cell alone beside a paced bulk flow with no Shoal in it, from the node's host to europa, in the
 # arm's middle window (item 391): two connections paced together to `rate` bytes a second, as a scan's
 # two are at a share of the link, so the cell's rise beside a scan is told from any bulk flow's
@@ -605,6 +633,7 @@ round_pace() {
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
                 RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA=""; rp_flags=""; rp_qdisc=""; rp_bulk=""; rp_sendcpu=""
+                rp_trace=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
@@ -614,6 +643,7 @@ round_pace() {
                         bulk=*) rp_bulk=${rp_opt#bulk=} ;;
                         sendcpu=*) rp_sendcpu=${rp_opt#sendcpu=} ;;
                         nodeenv=*) NODE_ENV_EXTRA=${rp_opt#nodeenv=} ;;
+                        trace=1) rp_trace=1 ;;
                         *) die "an item of SHARES names $rp_opt, which no arm moves" ;;
                     esac
                 done
@@ -626,12 +656,16 @@ round_pace() {
                 elif [ "$rp_share" = cell ]; then
                     SCANS=""
                     fresh_node "r$rd-pace-$rp_tag"
+                    [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_tag"
                     arm "r$rd-pace-$rp_tag" cell resident
+                    [ -n "$rp_trace" ] && trace_stop
                 else
                     SCANS="link_share: $rp_share"
                     fresh_node "r$rd-pace-$rp_tag"
+                    [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_tag"
                     # shellcheck disable=SC2086
                     arm "r$rd-pace-$rp_tag" rows resident $rp_flags
+                    [ -n "$rp_trace" ] && trace_stop
                 fi
                 [ -n "$rp_qdisc" ] && qdisc_set default
                 RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA="" ;;
@@ -732,7 +766,7 @@ cmd_run() {
         on "$NODE_HOST" "uname -r; lscpu | grep 'Model name'"
         uname -r; lscpu | grep 'Model name'
     } > "$CAPS/run.txt"
-    trap 'samplers_stop; other_gone; node_gone; qdisc_set default; restore' EXIT
+    trap 'samplers_stop; trace_stop; other_gone; node_gone; qdisc_set default; restore' EXIT
     trap 'exit 143' INT TERM
     hold
     node_stage

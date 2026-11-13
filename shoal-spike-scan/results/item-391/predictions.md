@@ -167,3 +167,37 @@ the switch off and on, three rounds.
     node's own within 1.10, and a write's waited-for-its-sync and synced p99 within 2 ms of their before.
 17. **The cell alone is unchanged by the switch**, its insert and read p99 within the control's range.
 18. **The scan's read rise is unchanged by the switch**, about 2 times: that part is the network path's.
+
+## The polling test's result, and the trace's predictions (2026-11-13, before any traced round)
+
+Three rounds (round 1's untraced control set apart, [poll/disturbed](poll/disturbed/README.md)) had prediction 16
+wrong and 17 and 18 right. With the switch on the 25% scan still raised the cell's inserts 1.27 [1.15, 1.35] times against
+1.40 [1.18, 1.41] with it off, the ranges overlapping, and the node's own insert p99 40.7 to 52.7 ms against 40.5 to
+55.7; a write's wait for its sync rose 19.7 to 27.7 ms at p99 and the sync 23.8 to 32.0, where with it off they rose 19.3
+to 29.0 and 23.4 to 34.2. The cell alone was the same with it on (0.96) and off (0.97), and the scan's reads rose 1.84
+and 2.05 times. So a shard's polling of its ring is not where the sync's time goes.
+
+The same run showed the insert tail a second population: a write whose intent log rotated under it carries no
+durability stages and `m24-node` leaves it out, and a few arms had seconds of 130 to 300 ms on the node's own insert
+wait that no write in the stage file held. They are rare and are not the scan's (no scan window held more than one).
+
+The test: each fdatasync of the node's traced on titan by `item-391-fsync.bt` (bpftrace, pinned to the sampler's cpu,
+an arm's item `trace=1`), the 25% scan and the cell alone, each traced, and the round's untraced control beside them,
+three rounds on the stage-profile node. The trace times every fsync twice: the kernel's own (`vfs_fsync_range`, in the
+io-wq worker that runs it: XFS's log force and the device's flush) and its ring's (from the shard's submission to the
+completion posted). A write's `synced` stage less the ring's time is the executor's: spawning the sync's task, running
+it to its submission and reaping the completion. And it sums how long the node's io-wq workers and the kworkers waited
+for a shard's cpu a second.
+
+19. **The scan's rise is in the kernel's fsync**: beside the 25% scan its p99 rises about as much as `synced` does
+    (about 9 ms in the polling test, 1.3 to 1.5 times), the ring's p99 with it, and the fsyncs a second fall as the flushes did (0.80 to
+    0.93 times). Why: the polling switch, which shortens only the executor's part, moved nothing.
+20. **The kworkers' run delay on the shards' cpus rises beside the scan**, at least doubling its milliseconds a second,
+    and the io-wq workers' with it: XFS's log work and the fsync's own wakeups wait behind a shard busier with the
+    scan's steps, which a bulk flow sent from a shard's cpu did not make busy.
+21. **The traced cell alone is the untraced one**, its insert p99 within the control's range: the probes cost the cell
+    nothing that shows.
+
+If 19 is wrong and the kernel's fsync holds while `synced` rises, the time is the executor's after all, in the sync's
+task waiting for its queue's turn rather than in its ring's polling, and the next arm moves the intent log's sync onto a
+queue of its own.
