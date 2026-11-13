@@ -1823,6 +1823,16 @@ pub struct ScanFigures {
     /// What clients' scan pages came to
     /// ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
     pub client: ScanPageFigures,
+    /// The bytes a second the scans' answers leaving by a link take of it together, the largest of
+    /// the node's links that paced a connection, zero while none has
+    /// ([F147](../../../../docs/src/features/scan-link-pace.md))
+    pub link_rate: u64,
+    /// The connections writing a scan's answer now, every link's summed
+    pub link_streaming: u64,
+    /// The connections paced on a link since the node started, every link's summed
+    pub link_paced: u64,
+    /// The times a connection's pace was set, every link's summed
+    pub link_rates_set: u64,
 }
 
 /// The pages of clients' scans a node answered, which its figures carry beside its walk classes
@@ -1904,6 +1914,11 @@ impl ScanFigures {
         self.take_wait_us = self.take_wait_us.max(other.take_wait_us);
         // and what each shard's connections' pages came to
         self.client.absorb(&other.client);
+        // its links' paces, which every shard reads alike (F147)
+        self.link_rate = self.link_rate.max(other.link_rate);
+        self.link_streaming = self.link_streaming.max(other.link_streaming);
+        self.link_paced = self.link_paced.max(other.link_paced);
+        self.link_rates_set = self.link_rates_set.max(other.link_rates_set);
     }
 
     /// Whether the node walked nothing and its scans read nothing
@@ -3259,6 +3274,30 @@ mod tests {
         // and a node that walked nothing leaves them out of its frame
         let written = serde_json::to_string(&read).expect("written");
         assert!(!written.contains("\"scans\""), "{written}");
+    }
+
+    /// A node's links' paces are its own, which every shard reads alike, so its figures keep the
+    /// later read; figures from a build before them read as no link paced, the rest as written
+    /// ([F147](../../../../docs/src/features/scan-link-pace.md))
+    #[test]
+    fn a_nodes_link_paces_are_its_own_and_read_as_none_from_before() {
+        // one shard read the links early, another later
+        let mut early = ScanFigures::default();
+        (early.link_rate, early.link_streaming, early.link_paced, early.link_rates_set) = (31_250_000, 1, 2, 3);
+        let mut later = ScanFigures::default();
+        (later.link_rate, later.link_streaming, later.link_paced, later.link_rates_set) = (31_250_000, 2, 4, 9);
+        later.scan.pages = 1;
+        let mut node = early;
+        node.absorb(&later);
+        assert_eq!(
+            (node.link_rate, node.link_streaming, node.link_paced, node.link_rates_set),
+            (31_250_000, 2, 4, 9)
+        );
+        // a pace alone is something to report
+        assert!(!early.is_zero());
+        // and a build's figures from before them
+        let before: ScanFigures = serde_json::from_str(r#"{"budget_peak":7}"#).expect("read without them");
+        assert_eq!((before.budget_peak, before.link_rate, before.link_paced), (7, 0, 0));
     }
 
     /// A node's figures from a build before F108 read as no object work at all, and a node with

@@ -925,6 +925,10 @@ pub struct ScanResources {
     /// The pace of every device a table's archives are on, none on a node that answers no scans
     /// (F119)
     pub paces: Option<Paces>,
+    /// Every link this node's connections leave by and the share of it its scans' answers take,
+    /// read at its start; none on a node that answers no client's scan
+    /// ([F147](../../../docs/src/features/scan-link-pace.md))
+    pub links: Option<Arc<crate::server::link_pace::Links>>,
 }
 
 impl ScanResources {
@@ -952,6 +956,11 @@ impl ScanResources {
                         conf.scans.device_reads,
                     )
                 }),
+            // a client's scan is answered on a standalone node alone until M25, so only it reads
+            // its links; their answers paced at a share of each (F147)
+            links: (conf.scans.enabled && conf.cluster.is_none()).then(|| {
+                Arc::new(crate::server::link_pace::Links::read(conf.scans.link_share, conf.scans.link_speed))
+            }),
         }
     }
 }

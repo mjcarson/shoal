@@ -205,6 +205,154 @@ pub fn set_object_congestion<S: std::os::fd::AsRawFd>(
     set_object_congestion_of(stream.as_raw_fd(), name)
 }
 
+/// What the kernel reads as no pacing rate at all, `~0UL`
+const UNPACED: u64 = u64::MAX;
+
+/// Pace a connection's bytes to at most a rate, or let them go as fast as the link takes them
+/// (`SO_MAX_PACING_RATE`, [F147](../../../docs/src/features/scan-link-pace.md))
+///
+/// The kernel spaces the connection's packets so they leave at no more than `rate` bytes a second,
+/// with TCP's own pacing where the host's queueing discipline does none; any process may set it on
+/// its own sockets. It bounds what leaves the socket, never what a write puts in it.
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+/// * `rate` - The most bytes a second it sends, or `None` for no bound
+///
+/// # Errors
+///
+/// Fails as `setsockopt` does.
+pub fn set_pacing_rate_of(fd: std::os::fd::RawFd, rate: Option<u64>) -> std::io::Result<()> {
+    // the kernel reads a 64 bit rate when it is given eight bytes, and ~0 as no bound
+    let value: u64 = rate.unwrap_or(UNPACED);
+    // SAFETY: the caller holds the descriptor open as a socket for this call, and the value is a
+    // u64 of the size passed
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MAX_PACING_RATE,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<u64>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// A connection's pacing rate as the kernel holds it, `None` when it has none
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+///
+/// # Errors
+///
+/// Fails as `getsockopt` does.
+pub fn pacing_rate_of(fd: std::os::fd::RawFd) -> std::io::Result<Option<u64>> {
+    // the kernel writes eight bytes when it is given room for them
+    let mut value: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: the caller holds the descriptor open as a socket for this call, and the out pointers
+    // are valid for the length passed
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MAX_PACING_RATE,
+            std::ptr::from_mut(&mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // a kernel that wrote four bytes wrote ~0U for no bound
+    let unpaced = if len as usize == std::mem::size_of::<u32>() {
+        value & u64::from(u32::MAX) == u64::from(u32::MAX)
+    } else {
+        value == UNPACED
+    };
+    Ok((!unpaced).then_some(value))
+}
+
+/// Bound the bytes a connection holds written and not yet sent (`TCP_NOTSENT_LOWAT`)
+///
+/// A write waits while the connection holds this many bytes it has not sent, so a paced
+/// connection keeps about this much in the kernel and the rest where its writer drew it
+/// ([F147](../../../docs/src/features/scan-link-pace.md)).
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+/// * `bytes` - The most unsent bytes it holds before a write waits
+///
+/// # Errors
+///
+/// Fails as `setsockopt` does.
+pub fn set_unsent_bound_of(fd: std::os::fd::RawFd, bytes: u32) -> std::io::Result<()> {
+    set_unsent_bound_raw(fd, libc::c_int::try_from(bytes).unwrap_or(libc::c_int::MAX))
+}
+
+/// A connection's own bound on its unsent bytes, zero while it takes its host's
+/// (`net.ipv4.tcp_notsent_lowat`), which setting zero puts back
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+///
+/// # Errors
+///
+/// Fails as `getsockopt` does.
+pub fn unsent_bound_of(fd: std::os::fd::RawFd) -> std::io::Result<u32> {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the caller holds the descriptor open as a TCP socket for this call, and the out
+    // pointers are valid for their sizes
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            std::ptr::from_mut(&mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(u32::try_from(value).unwrap_or(0))
+}
+
+/// Set a connection's bound on its unsent bytes as the kernel takes it, an int
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+/// * `value` - The bound, zero for its host's
+fn set_unsent_bound_raw(fd: std::os::fd::RawFd, value: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: the caller holds the descriptor open as a TCP socket for this call, and the value
+    // is a c_int of the size passed
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd;
@@ -273,6 +421,34 @@ mod tests {
         let error = super::set_object_congestion(&stream, "nosuchcc").expect_err("no kernel has it");
         assert_eq!(error.raw_os_error(), Some(libc::ENOENT), "{error:?}");
         assert_eq!(super::congestion_of(fd).expect("read back"), "reno");
+    }
+
+    /// A connection paced to a rate reads it back from the kernel, and one let go reads none; its
+    /// bound on unsent bytes reads back too (F147)
+    #[test]
+    fn a_pacing_rate_and_unsent_bound_are_set_on_the_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let stream = std::net::TcpStream::connect(listener.local_addr().expect("its address"))
+            .expect("a dial");
+        let fd = stream.as_raw_fd();
+        // a fresh socket has no pacing rate
+        assert_eq!(super::pacing_rate_of(fd).expect("read"), None);
+        // a rate past four bytes' reach is kept whole
+        let wide = 5u64 << 30;
+        super::set_pacing_rate_of(fd, Some(wide)).expect("paced");
+        assert_eq!(super::pacing_rate_of(fd).expect("read"), Some(wide));
+        super::set_pacing_rate_of(fd, Some(30 << 20)).expect("paced again");
+        assert_eq!(super::pacing_rate_of(fd).expect("read"), Some(30 << 20));
+        // and let go
+        super::set_pacing_rate_of(fd, None).expect("unpaced");
+        assert_eq!(super::pacing_rate_of(fd).expect("read"), None);
+        // the unsent bound, as the kernel holds it: the host's until set, and put back by zero
+        assert_eq!(super::unsent_bound_of(fd).expect("read"), 0);
+        super::set_unsent_bound_of(fd, 256 * 1024).expect("bounded");
+        assert_eq!(option(&stream, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT), 256 * 1024);
+        assert_eq!(super::unsent_bound_of(fd).expect("read"), 256 * 1024);
+        super::set_unsent_bound_of(fd, 0).expect("the host's again");
+        assert_eq!(super::unsent_bound_of(fd).expect("read"), 0);
     }
 
     /// A congestion control's name is a short lowercase word, and nothing else a unit could write

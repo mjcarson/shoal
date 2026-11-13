@@ -914,3 +914,26 @@ async fn a_scan_frame_under_ktls_is_written_in_pieces() -> Result<(), TestError>
     drop(pool);
     Ok(())
 }
+
+/// A scan's pages go on connections of their own, apart from those set apart for long streams, so
+/// a node that paces a connection to its scans' share of its link holds back no object's answer
+/// ([F147](../../docs/src/features/scan-link-pace.md))
+#[tokio::test]
+async fn a_scan_takes_connections_of_its_own() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 300, 1_000).await?;
+    // none opened before a scan
+    assert_eq!((client.connections().1, client.scan_connections()), (0, 0));
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert_eq!(ids_once(&got).len(), rows.len());
+    // the scan's own connections opened, and none of those set apart for long streams
+    assert!(client.scan_connections() >= 1, "a scan's page went on no connection of the scans'");
+    assert_eq!(client.connections().1, 0, "a scan's page went on a connection set apart for long streams");
+    drop(pool);
+    Ok(())
+}

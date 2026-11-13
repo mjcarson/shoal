@@ -211,6 +211,7 @@
   - [F144. A scan's page on the wire](features/scan-pages-on-the-wire.md)
   - [F145. The client's scan driver](features/scan-driver.md)
   - [F146. SHQL's SCAN, shoalctl's paging and the bench's client scan](features/shql-scan.md)
+  - [F147. A scan's answers paced by a share of their link](features/scan-link-pace.md)
 
 # Direction
 
@@ -332,6 +333,7 @@
     - [Milestones](future-work/scans/milestones.md)
       - [M23's exit on the lab](future-work/scans/m23-exit.md)
       - [M24's exit on the lab](future-work/scans/m24-exit.md)
+      - [A scan paced by its link, on the lab](future-work/scans/link-pace.md)
     - [What's left to do](future-work/scans/whats-left-todo.md)
   - [Block volumes](future-work/volumes/overview.md)
     - [W14. What has to exist first](future-work/volumes/prerequisites.md)

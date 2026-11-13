@@ -919,6 +919,29 @@ pub fn served_on_tracked() -> bool {
     SERVED_ON.load(Ordering::Relaxed)
 }
 
+/// Whether a node started from now on takes its loopback interface for a link its scans' answers
+/// are paced on
+static LOOPBACK_PACED: AtomicBool = AtomicBool::new(false);
+
+/// Have every node started from now on pace its scans' answers on loopback as on a link of the
+/// speed its config names, or a gigabit, or stop: a node in process and its client meet on
+/// loopback, which a node otherwise never paces, since it shares no wire
+/// ([F147](../../../docs/src/features/scan-link-pace.md)). Read once, as a node reads its links at
+/// its start. Process wide.
+///
+/// # Arguments
+///
+/// * `paced` - Whether loopback is paced
+pub fn pace_loopback(paced: bool) {
+    LOOPBACK_PACED.store(paced, Ordering::Release);
+}
+
+/// Whether a node starting now paces its scans' answers on loopback
+#[must_use]
+pub fn loopback_paced() -> bool {
+    LOOPBACK_PACED.load(Ordering::Acquire)
+}
+
 /// Whether a WAL shares its device's flushes on a filesystem that may not overwrite in place, for
 /// a test on the repository's btrfs
 static SHARED_WAL_ANYWHERE: AtomicBool = AtomicBool::new(false);

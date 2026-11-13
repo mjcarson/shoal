@@ -901,6 +901,18 @@ impl Walks {
                 figures.take_wait_us += u64::try_from(take_waited.as_micros()).unwrap_or(u64::MAX);
             }
         }
+        // and its links' paces: the largest rate of a link that paced a connection, the rest
+        // every link's summed (F147)
+        if let Some(links) = resources.links.as_ref() {
+            for link in links.all() {
+                if link.paced() > 0 {
+                    figures.link_rate = figures.link_rate.max(link.rate());
+                }
+                figures.link_streaming += u64::from(link.streaming());
+                figures.link_paced += link.paced();
+                figures.link_rates_set += link.rates_set();
+            }
+        }
         figures
     }
 

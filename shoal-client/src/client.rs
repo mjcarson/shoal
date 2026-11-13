@@ -1149,6 +1149,10 @@ pub struct Shoal<S: QuerySupport> {
     /// never ahead of small answers on a connection other bundles share
     /// ([F73](../../../docs/src/features/bodies-across-frames.md)).
     bulk_pool: Option<bb8::Pool<ShoalConnectionManager>>,
+    /// The connections a scan's pages go on, as many as are set apart for long streams and apart
+    /// from them, so an object's answer is never on a connection its node paces to a scan's share
+    /// of its link ([F147](../../../docs/src/features/scan-link-pace.md))
+    scan_pool: Option<bb8::Pool<ShoalConnectionManager>>,
     /// A concurrent map of what channel to send streaming results too
     channel_map: Arc<HashMap<Uuid, Waiter>>,
     /// The channel to add unused response streams too
@@ -1508,19 +1512,21 @@ impl<S: QuerySupport> Shoal<S> {
         // the connections set apart for long streams, opened only when one is needed, sharing
         // the manager's ids, proxy and dead connections with the pool every other send uses
         // ([F73](../../../docs/src/features/bodies-across-frames.md))
-        let bulk_pool = if streams.dedicated_connections > 0 {
-            Some(
+        let set_apart = || {
+            (streams.dedicated_connections > 0).then(|| {
                 bb8::Pool::builder()
                     .min_idle(0)
                     .max_size(streams.dedicated_connections)
                     .connection_timeout(pool_config.connection_timeout)
                     .idle_timeout(pool_config.idle_timeout)
                     .max_lifetime(pool_config.max_lifetime)
-                    .build_unchecked(manager.clone()),
-            )
-        } else {
-            None
+                    .build_unchecked(manager.clone())
+            })
         };
+        let bulk_pool = set_apart();
+        // and as many again for a scan's pages, which a node paces to its scans' share of the
+        // link they leave by, so no object's answer shares one (F147)
+        let scan_pool = set_apart();
         // the template every node's pool is made from, before the endpoint pool takes the manager
         let template = manager.clone();
         // build our connection pool
@@ -1576,6 +1582,7 @@ impl<S: QuerySupport> Shoal<S> {
         let shoal = Shoal {
             pool,
             bulk_pool,
+            scan_pool,
             channel_map,
             channel_queue_tx,
             channel_queue_rx,
@@ -1629,6 +1636,13 @@ impl<S: QuerySupport> Shoal<S> {
             .as_ref()
             .map_or(0, |pool| pool.state().connections);
         (self.pool.state().connections, bulk)
+    }
+
+    /// How many connections this client holds open for its scans' pages, apart from those set
+    /// apart for long streams ([F147](../../../docs/src/features/scan-link-pace.md))
+    #[must_use]
+    pub fn scan_connections(&self) -> u32 {
+        self.scan_pool.as_ref().map_or(0, |pool| pool.state().connections)
     }
 
     /// Where this client sends its queries

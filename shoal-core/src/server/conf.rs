@@ -2281,6 +2281,224 @@ pub const DEFAULT_SCAN_DEVICE_READS: u32 = 16;
 /// ([O155](../../../docs/src/appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold))
 pub const SCAN_DEVICE_READS_FLOOR: u32 = 4;
 
+/// A share of something, in basis points: [`Share::WHOLE`] is all of it
+///
+/// Written as a percent with at most two places, `"25%"` or `"12.5%"`, and read back the same way
+/// ([F147](../../../docs/src/features/scan-link-pace.md)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Share(u32);
+
+impl Share {
+    /// The basis points of all of something
+    pub const WHOLE: u32 = 10_000;
+
+    /// A share of so many basis points, a hundredth of a percent each
+    ///
+    /// # Arguments
+    ///
+    /// * `points` - The basis points
+    #[must_use]
+    pub const fn from_basis_points(points: u32) -> Self {
+        Share(points)
+    }
+
+    /// Its basis points
+    #[must_use]
+    pub const fn basis_points(self) -> u32 {
+        self.0
+    }
+
+    /// This share of an amount, rounded down
+    ///
+    /// # Arguments
+    ///
+    /// * `amount` - The whole
+    #[must_use]
+    pub fn of(self, amount: u64) -> u64 {
+        // widened, so no amount a u64 holds overflows on its way to the division
+        let share = u128::from(amount) * u128::from(self.0) / u128::from(Self::WHOLE);
+        u64::try_from(share).unwrap_or(u64::MAX)
+    }
+
+    /// Read a share from a percent, `"25%"`, `"12.5%"` or `"100%"`
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The percent
+    ///
+    /// # Errors
+    ///
+    /// When it is not a number of at most two places followed by `%`. Its range is
+    /// [`Scans::check`]'s to judge.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        // a percent sign closes it, and spaces around the number are forgiven
+        let refused = || format!("{text:?} is not a percent such as \"25%\" or \"12.5%\"");
+        let number = text.trim().strip_suffix('%').ok_or_else(refused)?.trim();
+        let (whole, places) = number.split_once('.').unwrap_or((number, ""));
+        // digits only, and no more places than a basis point holds
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if whole.is_empty() || !digits(whole) || !digits(places) || places.len() > 2 {
+            return Err(refused());
+        }
+        // whole percents and hundredths of one, in basis points
+        let whole: u32 = whole.parse().map_err(|_| refused())?;
+        let hundredths: u32 = format!("{places:0<2}").parse().map_err(|_| refused())?;
+        whole
+            .checked_mul(100)
+            .and_then(|points| points.checked_add(hundredths))
+            .map(Share)
+            .ok_or_else(refused)
+    }
+}
+
+impl std::fmt::Display for Share {
+    /// Write it as the percent it was read from, its places only where it has them
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (whole, hundredths) = (self.0 / 100, self.0 % 100);
+        if hundredths == 0 {
+            write!(f, "{whole}%")
+        } else if hundredths % 10 == 0 {
+            write!(f, "{whole}.{}%", hundredths / 10)
+        } else {
+            write!(f, "{whole}.{hundredths:02}%")
+        }
+    }
+}
+
+impl Serialize for Share {
+    /// Written as its percent
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Share {
+    /// Read from a percent
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Share::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A link's speed in bits a second, written as a link's is named: `"1Gbit"`, `"2.5Gbit"` or
+/// `"2500Mbit"` ([F147](../../../docs/src/features/scan-link-pace.md))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkSpeed(u64);
+
+impl LinkSpeed {
+    /// A speed of so many bits a second
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - Bits a second
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        LinkSpeed(bits)
+    }
+
+    /// A speed of so many megabits a second, as the kernel reports an interface's
+    ///
+    /// # Arguments
+    ///
+    /// * `megabits` - Megabits a second
+    #[must_use]
+    pub const fn from_megabits(megabits: u64) -> Self {
+        LinkSpeed(megabits.saturating_mul(1_000_000))
+    }
+
+    /// Its bits a second
+    #[must_use]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Its bytes a second
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.0 / 8
+    }
+
+    /// Read a speed from a number and a unit of bits, `kbit`, `Mbit`, `Gbit` or `Tbit`, a thousand
+    /// apart, the number with at most three places
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The speed
+    ///
+    /// # Errors
+    ///
+    /// When it is not such a number and unit, or is no speed at all.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let refused = || format!("{text:?} is not a link's speed such as \"1Gbit\", \"2.5Gbit\" or \"2500Mbit\"");
+        let text = text.trim();
+        // the unit is the letters at the end, a thousand apart and named whatever the case
+        let split = text.find(|c: char| c.is_ascii_alphabetic()).ok_or_else(refused)?;
+        let (number, unit) = (text[..split].trim(), text[split..].to_ascii_lowercase());
+        let scale: u64 = match unit.as_str() {
+            "kbit" => 1_000,
+            "mbit" => 1_000_000,
+            "gbit" => 1_000_000_000,
+            "tbit" => 1_000_000_000_000,
+            _ => return Err(refused()),
+        };
+        // whole units and thousandths of one, digits only
+        let (whole, places) = number.split_once('.').unwrap_or((number, ""));
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if whole.is_empty() || !digits(whole) || !digits(places) || places.len() > 3 {
+            return Err(refused());
+        }
+        let whole: u64 = whole.parse().map_err(|_| refused())?;
+        let thousandths: u64 = format!("{places:0<3}").parse().map_err(|_| refused())?;
+        let bits = whole
+            .checked_mul(scale)
+            .and_then(|bits| bits.checked_add(thousandths * (scale / 1_000)))
+            .ok_or_else(refused)?;
+        // no speed is not a link
+        if bits == 0 {
+            return Err(format!("{text:?} is no speed; a link carries at least a bit a second"));
+        }
+        Ok(LinkSpeed(bits))
+    }
+}
+
+impl std::fmt::Display for LinkSpeed {
+    /// Write it in the largest unit it is a whole number of, or in megabits with places
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (scale, unit) in [(1_000_000_000_000, "Tbit"), (1_000_000_000, "Gbit"), (1_000_000, "Mbit"), (1_000, "kbit")] {
+            if self.0 % scale == 0 {
+                return write!(f, "{}{unit}", self.0 / scale);
+            }
+        }
+        // under a kilobit's whole numbers, which parse refuses anyway; written in kilobits' places
+        write!(f, "{}.{:03}kbit", self.0 / 1_000, self.0 % 1_000)
+    }
+}
+
+impl Serialize for LinkSpeed {
+    /// Written as its speed and unit
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for LinkSpeed {
+    /// Read from a speed and unit
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        LinkSpeed::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The share of each of its links every scan answer leaving a node by it takes together when the
+/// config says nothing ([F147](../../../docs/src/features/scan-link-pace.md)): provisional until the
+/// lab's sweep sets it
+pub const DEFAULT_SCAN_LINK_SHARE: Share = Share::from_basis_points(2_500);
+
+/// The speed a link is taken to have when its interface reports none and the config names none:
+/// a gigabit, the slowest link a node is likely to share with its clients, so an unknown link is
+/// paced as if it were the narrowest (F147)
+pub const ASSUMED_LINK_SPEED: LinkSpeed = LinkSpeed::from_megabits(1_000);
+
 /// What a node does for a scan of a table, beside its own drivers' walks
 /// ([F116](../../../docs/src/features/scan-admission.md))
 ///
@@ -2309,12 +2527,20 @@ pub struct Scans {
     /// The reads every shard's scans keep in flight on one device together; ~~4~~ 16 unless set
     /// (F128, O146), and never fewer than [`SCAN_DEVICE_READS_FLOOR`] once a node settles it (O155)
     pub device_reads: u32,
+    /// The share of each link's speed every scan answer leaving by it takes together, shared out
+    /// among the connections writing one and paced by the kernel; [`DEFAULT_SCAN_LINK_SHARE`]
+    /// unless set, `null` for none, and a loopback connection never paced
+    /// ([F147](../../../docs/src/features/scan-link-pace.md))
+    pub link_share: Option<Share>,
+    /// The speed every link but loopback is taken to have, in place of what its interface reports;
+    /// none unless set, an interface that reports none then taken at [`ASSUMED_LINK_SPEED`] (F147)
+    pub link_speed: Option<LinkSpeed>,
 }
 
 impl Default for Scans {
     /// Scans answered, two pages a shard, as many as its drivers read, at 75 ms of a device's time
-    /// a second and 100 MiB at most, 2 MiB while a foreground read is in flight on it, and sixteen
-    /// reads in flight a device (O146)
+    /// a second and 100 MiB at most, 2 MiB while a foreground read is in flight on it, sixteen
+    /// reads in flight a device (O146), and their answers at a share of each link's speed (F147)
     fn default() -> Self {
         Scans {
             enabled: true,
@@ -2323,6 +2549,8 @@ impl Default for Scans {
             trickle: DEFAULT_SCAN_TRICKLE,
             device_time: DurationSpec::from(DEFAULT_SCAN_DEVICE_TIME),
             device_reads: DEFAULT_SCAN_DEVICE_READS,
+            link_share: Some(DEFAULT_SCAN_LINK_SHARE),
+            link_speed: None,
         }
     }
 }
@@ -2394,6 +2622,28 @@ impl Scans {
         self
     }
 
+    /// Set the share of each link's speed every scan answer leaving by it takes together, or none
+    ///
+    /// # Arguments
+    ///
+    /// * `share` - The share, or `None` for scan answers no link paces
+    #[must_use]
+    pub fn link_share(mut self, share: Option<Share>) -> Self {
+        self.link_share = share;
+        self
+    }
+
+    /// Set the speed every link but loopback is taken to have, or read each from its interface
+    ///
+    /// # Arguments
+    ///
+    /// * `speed` - The speed, or `None` to read it
+    #[must_use]
+    pub fn link_speed(mut self, speed: Option<LinkSpeed>) -> Self {
+        self.link_speed = speed;
+        self
+    }
+
     /// Refuse a setting no node can serve by
     ///
     /// # Errors
@@ -2440,6 +2690,15 @@ impl Scans {
                  flight",
                 self.device_reads
             ));
+        }
+        // a share of none would never send a scan's answer, and past all of it is no share (F147)
+        if let Some(share) = self.link_share {
+            if share.basis_points() == 0 || share.basis_points() > Share::WHOLE {
+                return Err(format!(
+                    "scans.link_share is {share}; a scan's share of its link is above 0% and at most 100%, \
+                     or null for scan answers no link paces"
+                ));
+            }
         }
         Ok(())
     }
@@ -2862,6 +3121,69 @@ mod tests {
         let mut off = super::Scans::default().enabled(false).device_reads(2);
         off.settle_device_reads();
         assert_eq!(off.device_reads, 2);
+    }
+
+    /// A scan's share of its link reads as a percent and its speed as bits a second, each written
+    /// back as it was read; a share of nothing or past all of it is refused by name, `null` paces
+    /// nothing, and what is not a percent or a speed is refused as it is read
+    /// ([F147](../../../docs/src/features/scan-link-pace.md))
+    #[test]
+    fn a_link_share_and_speed_parse_and_are_refused_out_of_range() {
+        use super::{LinkSpeed, Share};
+        // unnamed: the default share, every link's speed read from its interface
+        let defaults = super::Scans::default();
+        assert_eq!(defaults.link_share, Some(super::DEFAULT_SCAN_LINK_SHARE));
+        assert_eq!(defaults.link_speed, None);
+        defaults.check().expect("the defaults are served by");
+        // percents in basis points, written back as they were read
+        for (text, points) in [("25%", 2_500), ("12.5%", 1_250), ("0.25%", 25), ("100%", 10_000), (" 7 %", 700)] {
+            let share = Share::parse(text).expect("a percent parses");
+            assert_eq!(share.basis_points(), points, "{text}");
+            assert_eq!(Share::parse(&share.to_string()), Ok(share), "{share} reads back");
+        }
+        assert_eq!(Share::parse("25%").unwrap().of(1_000_000), 250_000);
+        assert_eq!(Share::from_basis_points(Share::WHOLE).of(u64::MAX), u64::MAX);
+        for text in ["25", "%", "-5%", "1.234%", "a%", "25%%", "1e2%", ""] {
+            assert!(Share::parse(text).is_err(), "{text:?} was read as a share");
+        }
+        // speeds in bits a second, a thousand apart whatever the unit's case
+        for (text, bits) in [
+            ("1Gbit", 1_000_000_000),
+            ("2.5Gbit", 2_500_000_000),
+            ("2500Mbit", 2_500_000_000),
+            ("100 mbit", 100_000_000),
+            ("10GBIT", 10_000_000_000),
+            ("1.001Gbit", 1_001_000_000),
+            ("64kbit", 64_000),
+        ] {
+            let speed = LinkSpeed::parse(text).expect("a speed parses");
+            assert_eq!(speed.bits(), bits, "{text}");
+            assert_eq!(LinkSpeed::parse(&speed.to_string()), Ok(speed), "{speed} reads back");
+        }
+        assert_eq!(LinkSpeed::parse("1Gbit").unwrap().bytes(), 125_000_000);
+        for text in ["1G", "1GB", "Gbit", "0Gbit", "1.0001Gbit", "-1Gbit", "1 Gbps", "99999999999Tbit"] {
+            assert!(LinkSpeed::parse(text).is_err(), "{text:?} was read as a speed");
+        }
+        // named in a config, null among them, beside what is left unnamed
+        let parsed: super::Scans =
+            serde_yaml::from_str("link_share: 12.5%\nlink_speed: 2.5Gbit\n").expect("a link's pace parses");
+        assert_eq!(parsed.link_share, Some(Share::from_basis_points(1_250)));
+        assert_eq!(parsed.link_speed, Some(LinkSpeed::from_bits(2_500_000_000)));
+        assert_eq!(parsed.device_reads, 16);
+        let unpaced: super::Scans = serde_yaml::from_str("link_share: null\n").expect("null parses");
+        assert_eq!(unpaced.link_share, None);
+        unpaced.check().expect("no link's pace is served by");
+        assert!(serde_yaml::from_str::<super::Scans>("link_share: 25\n").is_err());
+        assert!(serde_yaml::from_str::<super::Scans>("link_speed: 1GB\n").is_err());
+        // and written back the way it was read
+        let written = serde_yaml::to_string(&parsed).expect("written");
+        assert_eq!(serde_yaml::from_str::<super::Scans>(&written).expect("read back"), parsed);
+        // a share of nothing or past all of it is refused by name
+        for points in [0, 10_001, 20_000] {
+            let scans = super::Scans::default().link_share(Some(Share::from_basis_points(points)));
+            let refused = scans.check().expect_err("a share no link serves by was taken");
+            assert!(refused.contains("scans.link_share") && !refused.contains("  "), "{refused}");
+        }
     }
 
     /// A node's resources name no cache of read units unless set, until its start settles one

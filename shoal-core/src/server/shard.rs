@@ -490,6 +490,9 @@ struct StreamSettings {
     objects: ObjectGate,
     /// Whether this node answers a scan's pages: a standalone one (F144)
     scans: bool,
+    /// The node's links, whose share a scan's answers leaving by each are paced to; none on a node
+    /// that answers no scan ([F147](../../../docs/src/features/scan-link-pace.md))
+    links: Option<Arc<crate::server::link_pace::Links>>,
 }
 
 /// A future that resolves once a client connection owes fewer answers than its bound
@@ -1621,6 +1624,7 @@ fn answer_op<S: ShoalDatabase>(archived: &[u8]) -> usize {
 /// * `client` - The client this relay writes to
 /// * `meter` - Where this shard counts what its clients were answered
 /// * `cancels` - The bundles this node's clients cancelled, whose answers are never written
+/// * `pace` - The connection's pace on its link, which this relay alone touches (F147)
 #[allow(clippy::too_many_arguments)]
 async fn client_tx_relay<S: ShoalDatabase>(
     client_rx: AsyncReceiver<Reply>,
@@ -1632,6 +1636,7 @@ async fn client_tx_relay<S: ShoalDatabase>(
     client: Uuid,
     meter: Rc<QueryMeter>,
     cancels: Arc<CancelBoard>,
+    mut pace: crate::server::link_pace::ConnPace<crate::server::link_pace::FdSocket>,
 ) {
     // write until the client or the channel goes away
     write_replies::<S>(
@@ -1644,6 +1649,7 @@ async fn client_tx_relay<S: ShoalDatabase>(
         client,
         &meter,
         &cancels,
+        &mut pace,
     )
     .await;
     // then tell the read relay, which may be waiting on this one for room that will never come
@@ -1679,6 +1685,9 @@ enum Wrote {
 /// * `client` - The client this relay writes to
 /// * `meter` - Where this shard counts what its clients were answered
 /// * `cancels` - The bundles this node's clients cancelled, whose answers are never written
+/// * `pace` - The connection's pace on its link: a scan's frames paced to its share, every other
+///   stream's let go once no scan's answer is owed, a whole frame never asked about
+///   ([F147](../../../docs/src/features/scan-link-pace.md))
 #[allow(clippy::too_many_arguments)]
 async fn write_replies<S: ShoalDatabase>(
     client_rx: &AsyncReceiver<Reply>,
@@ -1690,7 +1699,10 @@ async fn write_replies<S: ShoalDatabase>(
     client: Uuid,
     meter: &QueryMeter,
     cancels: &CancelBoard,
+    pace: &mut crate::server::link_pace::ConnPace<crate::server::link_pace::FdSocket>,
 ) {
+    // whether an answer owed is a scan's, which its link's pace is counted by
+    let is_scan = |reply: &Reply| matches!(reply.kind, ReplyKind::Scan);
     // what this connection owes, in the order it is written
     let frame = streams.map_or(usize::MAX, |streams| streams.frame);
     let mut outbox: Outbox<Reply> = Outbox::new(STREAM_INTERLEAVE, frame);
@@ -1798,6 +1810,11 @@ async fn write_replies<S: ShoalDatabase>(
         if dead {
             break;
         }
+        // a cancel that took back the last scan's answer owed uncounts the connection on its link,
+        // so its share goes to the connections still streaming one (F147)
+        if pace.is_streaming() {
+            pace.scans_owed(outbox.holds_stream(is_scan));
+        }
         // say how many answers wait unstarted, which the read relay counts as owed
         backlog.set_unstarted(outbox.unstarted());
         let Some(next) = outbox.next() else { continue };
@@ -1815,6 +1832,13 @@ async fn write_replies<S: ShoalDatabase>(
                 .await
             }
             Next::Stream(mut stream) => {
+                // a scan's frame leaves at its part of its link's share; any other stream's at the
+                // link's speed once the connection owes no scan's answer (F147)
+                if is_scan(&stream.item) {
+                    pace.before_scan_frame();
+                } else {
+                    pace.before_other_frame();
+                }
                 let wrote = write_stream_frame::<S>(
                     &mut tcp_tx,
                     &mut stream,
@@ -1825,6 +1849,10 @@ async fn write_replies<S: ShoalDatabase>(
                 )
                 .await;
                 outbox.put_back(stream);
+                // and a connection whose last scan's answer is written is uncounted on its link
+                if pace.is_streaming() {
+                    pace.scans_owed(outbox.holds_stream(is_scan));
+                }
                 // a write that never blocks never lets the read relay run, and a long stream to a
                 // client that reads as fast as it is written would hold back the cancel the relay
                 // has not read, so the executor is offered its turn between frames (F114)
@@ -2923,6 +2951,12 @@ async fn client_acceptor<S: ShoalDatabase>(
                 }
                 None => event!(Level::DEBUG, msg = "accepted a client", %client),
             }
+            // the connection's pace on its link, which only its write relay touches, so its
+            // descriptor is never paced once another socket may hold the number (F147)
+            let pace = crate::server::link_pace::ConnPace::new(
+                crate::server::link_pace::FdSocket(std::os::fd::AsRawFd::as_raw_fd(&stream)),
+                streams.links.clone(),
+            );
             // break this stream up into a writer and a reader
             let (tcp_rx, tcp_tx) = stream.split();
             // create a channel for all of our shards to give data to send back to clients
@@ -2976,6 +3010,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                 client,
                 meter.clone(),
                 comms.cancels().clone(),
+                pace,
             ));
             // read this clients bundles until it goes away, sends something we refuse, or can no
             // longer be written to; its principal rides along, since an admin request on this
@@ -4192,6 +4227,8 @@ where
                     },
                     // a cluster answers no scan until its scans' wire version, which is M25's
                     scans: self.local.is_none(),
+                    // and a scan's answers leave by their link at its share, paced (F147)
+                    links: self.local.is_none().then(|| self.scans.links.clone()).flatten(),
                 },
             ),
             self.high_priority,

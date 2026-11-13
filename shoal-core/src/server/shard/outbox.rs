@@ -342,6 +342,20 @@ impl<T> Outbox<T> {
         cut
     }
 
+    /// Whether any stream owed, begun or waiting its turn, is of an answer a test picks out
+    ///
+    /// What a connection's pace asks once a frame is written or a cancel took answers back, so it
+    /// stops counting on its link once it owes no scan's answer
+    /// ([F147](../../../../docs/src/features/scan-link-pace.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `picked` - Whether an answer is one asked about
+    #[must_use]
+    pub fn holds_stream(&self, picked: impl Fn(&T) -> bool) -> bool {
+        self.open.iter().chain(self.waiting.iter()).any(|stream| picked(&stream.item))
+    }
+
     /// How many answers are owed and not yet started: whole frames and waiting streams
     #[must_use]
     pub fn unstarted(&self) -> usize {

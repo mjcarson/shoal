@@ -31,6 +31,7 @@ pub mod faults;
 pub mod hosting;
 pub mod installing;
 pub mod io_workers;
+pub mod link_pace;
 pub mod map;
 pub mod memory;
 pub mod messages;

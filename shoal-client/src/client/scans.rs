@@ -1089,8 +1089,9 @@ async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(Sca
         code: ErrorCode::Timeout,
         msg: format!("a scan's page made no progress for {PAGE_WAIT:?} {during}"),
     };
-    // a connection set apart for long streams, so a page's data frames are ahead of no small answer
-    let chosen = client.bulk_pool.as_ref().unwrap_or(&client.pool);
+    // a connection set apart for scans, so a page's data frames are ahead of no small answer and
+    // its node's pace on the link holds back no object's answer (F147)
+    let chosen = client.scan_pool.as_ref().unwrap_or(&client.pool);
     let conn = chosen.get_owned().await.map_err(routing::pool_failed)?;
     // a connection not granted scans is sent no scan frame: its server would close it
     if conn.caps & CLIENT_CAP_SCANS == 0 {

@@ -907,10 +907,14 @@ the node and europa the client, both resident arms over the budget and disjoint 
 separated: no arm ran a resident scan held under the link's rate, so that the link and not the node holds the cell
 rests on the shards' idle cpu in one round's samples.
 
-**Fix direction:** the user's to choose, since it is what W7's budget asks of a link. A ceiling on a scan's answer
+**Fix direction:** ~~the user's to choose, since it is what W7's budget asks of a link. A ceiling on a scan's answer
 bytes a second, a node's or a connection's, beside the device's; or the client holding its scan to fewer bytes in
 flight where it shares a link with its own foreground; or the clause read as the device's, and the link left to the
-deployment and said so. M24 is not marked delivered until one is chosen.
+deployment and said so. M24 is not marked delivered until one is chosen.~~ **Chosen with the user on 2026-11-13: the
+node paces a scan's answer bytes, at a share of the link speed its interface reports**, and M24 is delivered once
+that holds the budget on the lab. Built as [F147](../features/scan-link-pace.md); its share is being swept and
+confirmed on the lab ([the record](../future-work/scans/link-pace.md)), and this item moves to the resolved page
+with its result.
 
 ### 386. A scan asks more pages of a connection than its node serves, on a node of more than a few executors
 
