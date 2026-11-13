@@ -94,3 +94,20 @@ itself and hands the NIC a flow's quantum at a time, and the cell alone under `f
 
 If 7 is wrong, the burst is not the qdisc's to shape and the wait is titan's NAPI or its NIC's own, and the
 next test is a lower BQL limit.
+
+## The fq quick pass, and the bulk flow's predictions (2026-11-13, before any bulk round)
+
+The fq test's quick pass (ten-second windows, no measurement) had prediction 7 wrong already: under `fq` the
+ping's p99 beside a 25% scan still rose 0.15 to 0.68 ms and the cell's read p99 0.45 to 0.89, the cell alone
+under `fq` flat. Ethernet flow control is off on both titan's and europa's NICs (`ethtool -a`), both
+Realtek r8169s. So the next arm leaves Shoal out of the flow: two TCP connections from titan to a sink on
+europa, paced together by `SO_MAX_PACING_RATE` to 31.25 MB a second, a quarter of the gigabit as the 25%
+scan's two connections are, their unsent bytes bounded to 256 KiB, in the middle window of the cell alone
+(`item-391-bulk.py`).
+
+10. **The bulk flow costs the cell what the 25% scan does**: its read p99 0.85 to 1.0 ms during against
+    about 0.46 before, its median unmoved, and the ping's p99 about 0.7 ms. If so, item 391 is any paced
+    bulk flow out of titan's NIC and not Shoal's, and the budget's resident clause on the lab's hosts is a
+    question about their NICs.
+11. **If instead the bulk flow costs the cell nothing**, the cost is in how a node's scan connection sends,
+    and the next arm is the scan with its frames written smaller.

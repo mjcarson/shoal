@@ -85,6 +85,9 @@ NODE_HOST=${NODE_HOST:-titan}
 NODE_ADDR=${NODE_ADDR:-172.16.2.4}
 NODE_NIC=${NODE_NIC:-enp3s0}
 DRIVER_NIC=${DRIVER_NIC:-br0}
+# the driver's address, which a bulk arm's flow is sent to, and the port its sink listens on (item 391)
+DRIVER_ADDR=${DRIVER_ADDR:-172.16.2.10}
+BULK_PORT=${BULK_PORT:-12700}
 PORT=${PORT:-12600}
 # the node's storage, removed whole on every way out, and where its program and files go
 ROOT=${ROOT:-/xfs/shoal-m24-exit}
@@ -529,6 +532,30 @@ qdisc_set() {
     fi
 }
 
+# the cell alone beside a paced bulk flow with no Shoal in it, from the node's host to europa, in the
+# arm's middle window (item 391): two connections paced together to `rate` bytes a second, as a scan's
+# two are at a share of the link, so the cell's rise beside a scan is told from any bulk flow's
+bulk_arm() {
+    ba_label=$1; ba_rate=$2
+    ARM_INDEX=$((ARM_INDEX + 1))
+    ba_at=$(($(date +%s) + 15)); ba_mid=$((ba_at + WARMUP + BEFORE))
+    echo "== $(date -u +%FT%TZ) $ba_label: the cell alone beside $ba_rate bytes a second from $NODE_HOST to europa"
+    scp -q "$REPO/shoal-spike-scan/results/item-391-bulk.py" "$NODE_HOST:/tmp/item-391-bulk.py" || die "the bulk sender did not copy"
+    taskset -c 1 python3 -I "$REPO/shoal-spike-scan/results/item-391-bulk.py" sink "$BULK_PORT" $((WARMUP + BEFORE + DURING + 60)) \
+        > "$CAPS/$ba_label-sink.log" 2>&1 &
+    ba_sink=$!
+    on "$NODE_HOST" "taskset -c $SAMPLER_CPU python3 -I /tmp/item-391-bulk.py send $DRIVER_ADDR $BULK_PORT $ba_rate $ba_mid $DURING; rm -f /tmp/item-391-bulk.py" \
+        > "$CAPS/$ba_label-send.log" 2>&1 &
+    ba_send=$!
+    driver run --way cell --resident --label "$ba_label" --out "$CAPS/$ba_label.json" --arm-index "$ARM_INDEX" \
+        --cell-rows "$CELL_ROWS" --tagged-rows "$TAGGED_ROWS" --depth "$DEPTH" \
+        --warmup "$WARMUP" --before "$BEFORE" --during "$DURING" --after "$AFTER" --start-at "$ba_at" \
+        || echo "!! $ba_label failed: its capture, if any, is kept"
+    wait "$ba_send" || echo "!! $ba_label's sender failed"
+    kill "$ba_sink" 2>/dev/null; wait "$ba_sink" 2>/dev/null
+    cat "$CAPS/$ba_label-send.log" "$CAPS/$ba_label-sink.log"
+}
+
 # a round of the share's sweep: each share's node made fresh and loaded, and the cell beside a scan
 # of its resident rows; and the cell alone on a node made fresh and loaded, the round's control
 round_pace() {
@@ -562,19 +589,24 @@ round_pace() {
             *)
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
-                RESOURCES_EXTRA=""; PURGE_DELAY=100; rp_flags=""; rp_qdisc=""
+                RESOURCES_EXTRA=""; PURGE_DELAY=100; rp_flags=""; rp_qdisc=""; rp_bulk=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
                         iowq=*) RESOURCES_EXTRA="io_worker_cpus: ${rp_opt#iowq=}" ;;
                         page=*) rp_flags="$rp_flags $rp_opt" ;;
                         qdisc=*) rp_qdisc=${rp_opt#qdisc=} ;;
+                        bulk=*) rp_bulk=${rp_opt#bulk=} ;;
                         *) die "an item of SHARES names $rp_opt, which no arm moves" ;;
                     esac
                 done
                 [ -n "$rp_qdisc" ] && qdisc_set "$rp_qdisc"
                 # a share of `cell` is the cell alone, a control under what the item moves
-                if [ "$rp_share" = cell ]; then
+                if [ "$rp_share" = cell ] && [ -n "$rp_bulk" ]; then
+                    SCANS=""
+                    fresh_node "r$rd-pace-$rp_tag"
+                    bulk_arm "r$rd-pace-$rp_tag" "$rp_bulk"
+                elif [ "$rp_share" = cell ]; then
                     SCANS=""
                     fresh_node "r$rd-pace-$rp_tag"
                     arm "r$rd-pace-$rp_tag" cell resident
