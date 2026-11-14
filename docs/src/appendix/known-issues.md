@@ -951,8 +951,11 @@ It has two parts, and only one is Shoal's.
   of a scan's page drawn and paced. ~~Whether the insert part holds W7's budget with it is the lab's rounds again.~~
   **It does**: three rounds with the fix held the cell's inserts at 1.01 to 1.04 times second by second, 1.06 [0.95,
   1.18] over the window ([the rounds](../future-work/scans/link-pace.md#the-fix-on-the-lab)). **What is left is the read
-  part**, and with the fix it is larger: 2.16 to 2.21 times second by second against 1.90 to 1.98 before it, more than
-  the paced bulk flow it is judged against (1.93), the node's own get wait rising alike, so outside the node's threads.
+  part**, and with the fix it is larger: 2.16 to 2.21 times second by second against 1.90 to 1.98 before it, ~~more than
+  the paced bulk flow it is judged against (1.93)~~ the node's own get wait rising alike, so outside the node's threads.
+  Set beside its twin in the same rounds it is the twin's: 2.07 [2.03, 2.25] second by second beside the scan, 2.09
+  [2.06, 2.18] for another client's cell beside the same scan, and 1.88 [1.83, 2.58] beside a paced bulk flow with no
+  Shoal in it, the ranges overlapping ([the read part beside its twin](../future-work/scans/link-pace.md#the-read-part-beside-its-twin)).
 
 **Fix direction:** the read part is judged against a flow of the same rate as its twin, decided with the user on
 2026-11-13, as M23's read clause was judged against a twin of its arm. The insert part's cure is the user's to choose:

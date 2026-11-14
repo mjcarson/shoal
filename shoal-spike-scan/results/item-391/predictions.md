@@ -323,3 +323,10 @@ segmentation off with it, so the kernel hands it single packets already and ther
 
 If 34 is wrong and another client's cell rises as much as the scanning client's, the scan's flow leaves titan otherwise
 than the bulk flow does, and the next arm samples titan's NIC queue, pinned, beside each.
+
+## The read part's result (2026-11-14)
+
+Three rounds had 33, 35 and 36 right and 34 wrong. The scanning client's cell rose 2.07 [2.03, 2.25] times second by second
+(33, a little under its range's floor of 2.1); another client's cell beside the same scan rose 2.09 [2.06, 2.18], as much,
+not the bulk flow's (34); the bulk flow cost 1.88 [1.83, 2.58] (35); the control was flat (36). The scan's cost to the
+reads is not its client's work, and is within the spread of a paced bulk flow's of its rate, its medians a tenth above.

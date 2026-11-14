@@ -442,7 +442,33 @@ and the cell alone, each traced, and the untraced control
   2,200 to 3,300 pages from the scans' cache.
 - **The read part is larger than before the fix**: 2.16 to 2.21 times second by second, against 1.90 to 1.98, the node's
   own get p99 rising alike in both (312 to 373 µs with the fix). The difference is outside the node's threads, as the
-  spike's was. It is item 391's read part, and now more than its twin, the paced bulk flow with no Shoal in it (1.93).
+  spike's was. It is item 391's read part, ~~and now more than its twin, the paced bulk flow with no Shoal in it (1.93)~~
+  which the next run set beside its twin in the same rounds.
+
+### The read part beside its twin
+
+**Run 2026-11-14, 03:14 to 04:23 UTC**, three rounds on the fix's node, none traced: the 25% scan beside the cell on the
+scanning client (europa), the cell driven from hyperion beside the same scan from europa, the cell beside two TCP
+connections from titan to a sink on europa paced together to 31.25 MB a second with no Shoal in them, and the control
+([the predictions](../../../../shoal-spike-scan/results/item-391/predictions.md)).
+
+| Arm, three rounds | Cell's read p99 ratio | Its p99 a second, the median's ratio | Insert p99 a second |
+| --- | --- | --- | --- |
+| The cell alone | 1.00 [1.00, 1.02] | 1.00 [1.00, 1.01] | 0.99 |
+| The 25% scan, the cell on its client | 2.22 [2.16, 2.71] | 2.07 [2.03, 2.25] | 1.06 |
+| The 25% scan, the cell on another client | 2.22 [2.00, 2.27] | 2.09 [2.06, 2.18] | 1.03 |
+| A bulk flow at 25%, no Shoal | 1.89 [1.83, 2.51] | 1.88 [1.83, 2.58] | 1.02 |
+
+- **Another client's cell rises as much as the scanning client's**: the scan's cost to the reads is not its own client's
+  work beside the cell, and the earlier run's other client said the same before the fix.
+- **The scan costs the reads what a paced bulk flow of its rate costs, within its spread**: the scan's medians are about
+  a tenth above the twin's, 2.07 and 2.09 against 1.88 second by second, and the ranges overlap, the twin's own from 1.83
+  to 2.58 a round. The fix's 2.2 against the trace's 1.9 before it is inside that spread too.
+- **The inserts hold beside each**, 1.02 to 1.06 second by second.
+
+So item 391's read part is titan's network path under any steady quarter of its link: a scan, or two connections with
+nothing of Shoal in them, raises the cell's read p99 about twice. W7's read clause is judged against that twin, as decided
+with the user.
 
 ## The confirmation
 
