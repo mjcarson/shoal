@@ -274,6 +274,14 @@ pub struct WalkPage {
     /// How many archive reads the page issued: a run of a scan's page one, a chain's records a
     /// read each ([F125](../../../../docs/src/features/page-reads-in-runs.md))
     pub reads: u64,
+    /// How many reads its view made of its archive map's runs from the device, their bytes, and the
+    /// map's pages it took from the scans' cache with no read
+    /// ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    pub map_reads: u64,
+    /// The bytes of those reads (item 392)
+    pub map_bytes: u64,
+    /// The map's pages taken from the scans' cache (item 392)
+    pub map_cached: u64,
     /// How many of its resident partitions it planned and had encoded in steps of its loop (M23)
     pub planned: u32,
     /// How many encode steps it asked of its loop, a planned partition too large for one a piece
@@ -873,6 +881,10 @@ impl Walks {
         figures.rows += page.partitions.iter().map(|partition| u64::from(partition.rows)).sum::<u64>();
         figures.bytes += page.bytes;
         figures.reads += page.reads;
+        // and what its view read of its map (item 392)
+        figures.map_reads += page.map_reads;
+        figures.map_bytes += page.map_bytes;
+        figures.map_cached += page.map_cached;
     }
 
     /// This shard's figures, with the node's scan budget and pace as this shard reads them
@@ -1403,6 +1415,9 @@ where
                 archived: 0,
                 reprobed: 0,
                 reads: 0,
+                map_reads: 0,
+                map_bytes: 0,
+                map_cached: 0,
                 planned: 0,
                 encode_steps: 0,
                 largest_step: 0,
@@ -2135,6 +2150,9 @@ where
             archived: rows.archived,
             reprobed: rows.reprobed,
             reads: rows.reads,
+            map_reads: rows.map_reads,
+            map_bytes: rows.map_bytes,
+            map_cached: rows.map_cached,
             planned: rows.planned,
             encode_steps: rows.encode_steps,
             largest_step: rows.largest_step,

@@ -16,7 +16,9 @@ use shoal::shared::identity::TableId;
 use shoal::shared::placement::{tablet_of, tablet_range, TABLET_COUNT};
 use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest, WalkAnswer, WalkClass};
 use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::traits::PartitionKeySupport;
+use shoal::storage::fs::conf::ArchiveMapConf;
 use shoal::storage::FileSystem;
 use shoal::tables::walk::{walked_sorted, walked_unsorted};
 use shoal::tables::{
@@ -523,6 +525,76 @@ fn walk_until_archived(pool: &ShoalPool<WalkDb>, expected: &BTreeMap<u64, Item>)
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// What every shard of a node's walk pages did since it started, read through each shard
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn walks(pool: &ShoalPool<WalkDb>) -> ScanFigures {
+    // each shard's figures, summed as the control thread sums them
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's walk figures")).expect("walk figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// A walk reads its table's archive map ahead, sixteen of its pages a read and past its tablet, so a
+/// walk of a table in small pages reads each page of the map's runs about once and takes the rest
+/// from the scans' cache, where every page once read its range's index pages and the next its
+/// boundary again, every read counted in its class's figures, a driver's and a scan's alike
+/// ([item 392](../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+#[tokio::test]
+async fn a_walk_reads_its_tables_map_ahead_and_counts_it() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // a map whose entries go to its runs every 512 partitions
+    let mut conf = utils::build_config(&temp_dir);
+    conf.storage.default.filesystem.map = ArchiveMapConf::default().delta_entries(512);
+    let (client, pool) = utils::start_with_conf::<WalkDb>(conf.clone()).await?;
+    let items: Vec<Item> = (0..8_000).map(|id| item(id, 1)).collect();
+    insert_all(&client, items).await?;
+    // a start compacts every table's intent logs, so after one every partition is in its map
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<WalkDb>(conf).await?;
+    // walked in pages of sixty four, a page a tablet or so, as a driver's pages and as a scan's
+    for class in [WalkClass::Driver, WalkClass::Scan] {
+        CLASS.with(|asked| asked.set(class));
+        let before = walks(&pool);
+        let walk = walk_tablets(&pool, "Item", every_tablet(), 64);
+        let after = walks(&pool);
+        CLASS.with(|asked| asked.set(WalkClass::Driver));
+        assert_eq!(walk.partitions.len(), 8_000);
+        let (before, after) = match class {
+            WalkClass::Scan => (before.scan, after.scan),
+            _ => (before.driver, after.driver),
+        };
+        let reads = after.map_reads - before.map_reads;
+        let bytes = after.map_bytes - before.map_bytes;
+        let cached = after.map_cached - before.map_cached;
+        // a few reads of each shard's runs, where every page read its own
+        assert!(
+            reads * 10 < walk.pages as u64,
+            "{class:?}: {reads} reads of the map for {} pages",
+            walk.pages
+        );
+        assert!(bytes <= reads * 16 * 4096, "{class:?}: {bytes} bytes in {reads} reads");
+        assert!(cached > reads, "{class:?}: {cached} pages from the scans' cache beside {reads} reads");
+        // the first walk read the map, which the second found read ahead
+        if class == WalkClass::Driver {
+            assert!(reads > 0, "the driver's walk counted no read of its map");
+        }
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
 }
 
 /// Partitions evicted to their archives are walked from the archives, and again after a restart

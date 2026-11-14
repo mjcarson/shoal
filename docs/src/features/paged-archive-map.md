@@ -105,7 +105,12 @@ kept. Once it passes 1 MiB or `delta_entries` times 128 bytes, whichever is more
 
 A tablet is a key's top twelve bits, so it is a key range of every run. `scan_tablets` and
 `scan_all` merge the delta and every run in key order, a few pages a read and never through the
-cache. The snapshot cut, a snapshot install, a tablet drop, the canonical cut, a digest's keys, an
+cache. ~~A walk page's view is such a scan too, of its own range, every page reading its range's
+index pages again.~~ Since [Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)
+a walk page's view is `scan_walk`: its cursors read sixteen pages ahead of its range, past its
+tablet, and keep them in a scans' cache of their own (`scan_cache_bytes`) that its walk's next
+pages take theirs from, and each read of a scan's page is drawn from its budget and paced by its
+device through the `RunReads` its page hands down. The snapshot cut, a snapshot install, a tablet drop, the canonical cut, a digest's keys, an
 export and a rehome step are scans; whether a shard holds any partition of some tablets is read
 from the counters. An archive pass orders archives by the live bytes the map keeps per archive,
 chooses its archives until their live bytes cover its budget, and gathers all of their records in
@@ -119,6 +124,7 @@ Under `storage.default.filesystem.map` (or a table's own):
 | --- | --- | --- |
 | `delta_entries` | 16384 | partitions in the delta before a flush, about 90 bytes each |
 | `page_cache_bytes` | 2 MiB | the pages a map caches; below one page caches none |
+| `scan_cache_bytes` | 1 MiB | the pages its walks read ahead, apart from the cache ([Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)); below one page reads none ahead |
 | `filter_bits` | 10 | bits a key of each run's filter; zero keeps none |
 | `merge_ratio` | 4 | how much larger a run is than the one above it before they merge |
 

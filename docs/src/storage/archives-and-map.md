@@ -132,6 +132,11 @@ log-structured merge of sorted runs:
   in memory (`filter_bits`, 10 bits a key) and its pages on disk;
 - a **page cache**, the least recently used pages point lookups read, up to `page_cache_bytes`
   (2 MiB);
+- a **scans' cache**, the pages walks' cursors read ahead of their ranges, up to
+  `scan_cache_bytes` (1 MiB), apart from the page cache so a scan never evicts what lookups cached:
+  a walk page's cursor reads sixteen pages at once and its walk's next pages take theirs from here,
+  and every read of a scan's is drawn from its budget and paced by its device
+  ([Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md));
 - the **manifest**, which names the runs and is the map's commit point.
 
 ~~**The index is compact.** Since [O83](../appendix/optimizations.md#o83-the-partition-index-held-forty-eight-bytes-a-partition)

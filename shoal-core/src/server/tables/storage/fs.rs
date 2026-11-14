@@ -1156,10 +1156,14 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
     /// * `start` - The first key of the range
     /// * `end` - The last key of the range
     fn archived_walk(&self, start: u64, end: u64) -> crate::server::tables::walk::ArchivedWalk {
-        // the view is taken before this returns, so it is the map as the page found it
+        // the view is taken before this returns, so it is the map as the page found it; its cursors
+        // read the map's runs up to sixteen pages ahead of its range, past its tablet too, since a
+        // walk goes on through its executor's tablets in key order and a shard's map holds only its
+        // own partitions, so the next tablet's entries are the run's next pages
+        // ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
         crate::server::tables::walk::ArchivedWalk::new(
             self.map.clone(),
-            self.map.scan_range(start, end),
+            self.map.scan_walk(start, end, u64::MAX),
         )
     }
 

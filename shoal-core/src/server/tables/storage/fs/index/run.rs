@@ -14,6 +14,7 @@ use futures::AsyncWriteExt;
 use glommio::io::{DmaFile, DmaStreamWriter, DmaStreamWriterBuilder, OpenOptions};
 use gxhash::GxHasher;
 use rkyv::{Archive, Deserialize, Serialize};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ use crate::server::errors::ShoalError;
 use crate::server::ServerError;
 
 use super::bloom::Bloom;
+use super::cache::PageCache;
 use super::page::{ArchiveTable, Change, Page, PageBuilder, PageView, PAGE_SIZE};
 
 /// The magic a run's trailer ends with
@@ -115,6 +117,10 @@ pub struct Run {
     pub entries: u64,
     /// How many of them are removals
     pub removed: u64,
+    /// How many reads of its pages its cursors have made of the device, which a test of what a walk
+    /// costs its map counts
+    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    pub(super) cursor_reads: Cell<u64>,
 }
 
 impl Run {
@@ -170,6 +176,7 @@ impl Run {
             filter: footer.filter,
             entries: footer.entries,
             removed: footer.removed,
+            cursor_reads: Cell::new(0),
         })
     }
 
@@ -408,10 +415,110 @@ impl RunWriter {
     }
 }
 
+/// What a read of a run's pages from the device waits for and holds before it is made, and lets go
+/// of once its bytes are in
+/// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+///
+/// A scan page's reads of its map take their bytes from its device's pace and its place among the
+/// device's scan reads, and their buffer from the scan budget, as its reads of records do; a driver's
+/// page, a merge and a scan of the whole map wait for nothing ([`Unpaced`]).
+#[allow(async_fn_in_trait)]
+pub trait RunReads {
+    /// Wait until `bytes` of a run's pages may be read from the device, holding what the read holds
+    /// until [`RunReads::done`]
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - What the read reads
+    ///
+    /// # Errors
+    ///
+    /// Fails once its reader is given up or its budget has no room for it, and nothing is read.
+    async fn admit(&mut self, bytes: u64) -> Result<(), ServerError>;
+
+    /// The read admitted last has its bytes in, or failed: what it held is let go
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - What it read
+    fn done(&mut self, bytes: u64);
+}
+
+/// The reads of a reader nothing paces: a driver's page, a merge, a scan of the whole map
+#[derive(Debug, Default)]
+pub struct Unpaced;
+
+impl RunReads for Unpaced {
+    /// Nothing to wait for
+    ///
+    /// # Arguments
+    ///
+    /// * `_bytes` - What the read reads
+    async fn admit(&mut self, _bytes: u64) -> Result<(), ServerError> {
+        Ok(())
+    }
+
+    /// Nothing to let go of
+    ///
+    /// # Arguments
+    ///
+    /// * `_bytes` - What it read
+    fn done(&mut self, _bytes: u64) {}
+}
+
+/// What a walk's cursors read of their runs, which its page's figures count (item 392)
+#[derive(Debug, Default)]
+pub struct CursorReads {
+    /// Reads of the runs' pages made of the device
+    pub reads: Cell<u64>,
+    /// Their bytes
+    pub bytes: Cell<u64>,
+    /// Pages taken from the scans' cache, with no read
+    pub cached: Cell<u64>,
+}
+
+/// A walk page's read ahead: the scans' cache of its map's pages, the last key its walk will ask
+/// for, and what its cursors read, which every walk page counts whether it reads ahead or not
+/// (item 392)
+///
+/// A walk asks for a tablet a page at a time, each page's view its own scan of the map, so each
+/// page read its range's index pages and the next read its boundary page again. A walk's cursor
+/// reads up to [`SCAN_PAGES`] at once, ahead of its range up to `to`, and keeps the pages it did not
+/// need yet, and its range's last, in a cache of the scans' own, which its walk's next pages take
+/// them from. A run's pages never change, so a cached page is never stale.
+#[derive(Debug)]
+pub struct ReadAhead {
+    /// The map's cache of the pages its walks read ahead, apart from the point lookups' cache; none
+    /// where it has no room for a page, and then nothing is read ahead
+    cache: Option<Rc<RefCell<PageCache>>>,
+    /// The last key the walk will ask for, past which nothing is read ahead
+    to: u64,
+    /// What the scan's cursors read and took from the cache
+    pub counts: CursorReads,
+}
+
+impl ReadAhead {
+    /// A walk page's read ahead
+    ///
+    /// # Arguments
+    ///
+    /// * `cache` - The map's cache of the pages its walks read ahead, none for no read ahead
+    /// * `to` - The last key the walk will ask for
+    #[must_use]
+    pub fn new(cache: Option<Rc<RefCell<PageCache>>>, to: u64) -> Self {
+        ReadAhead {
+            cache,
+            to,
+            counts: CursorReads::default(),
+        }
+    }
+}
+
 /// Reads a run's entries in key order, within some key ranges
 ///
-/// A scan or a merge reads a run this way, a few pages at a time and never through the cache, so
-/// a pass over a whole run does not evict what point lookups have cached.
+/// A scan or a merge reads a run this way, a few pages at a time and never through the point
+/// lookups' cache, so a pass over a whole run does not evict what point lookups have cached. A walk
+/// page's cursor reads ahead of its range into a cache of the scans' own (item 392).
 pub struct RunCursor {
     /// The run
     run: Rc<Run>,
@@ -429,6 +536,8 @@ pub struct RunCursor {
     end_page: u32,
     /// Entries read and not yet handed out
     buffer: VecDeque<(u64, Change)>,
+    /// A walk page's read ahead, shared by its scan's cursors; none for any other reader (item 392)
+    ahead: Option<Rc<ReadAhead>>,
 }
 
 impl RunCursor {
@@ -449,6 +558,20 @@ impl RunCursor {
             next_page: 0,
             end_page: 0,
             buffer: VecDeque::new(),
+            ahead: None,
+        }
+    }
+
+    /// The same cursor, a walk page's, reading ahead through its scan's read ahead (item 392)
+    ///
+    /// # Arguments
+    ///
+    /// * `ahead` - The walk page's read ahead, shared by its scan's cursors
+    #[must_use]
+    pub fn reading_ahead(self, ahead: Rc<ReadAhead>) -> Self {
+        RunCursor {
+            ahead: Some(ahead),
+            ..self
         }
     }
 
@@ -475,8 +598,33 @@ impl RunCursor {
         false
     }
 
-    /// The next entry in key order, or none once every range is read
-    pub async fn next(&mut self) -> Result<Option<(u64, Change)>, ServerError> {
+    /// Keep a page's entries inside the current range
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - The page
+    /// * `low` - The range's first key
+    /// * `high` - Its last key
+    fn keep(&mut self, view: &PageView<'_>, low: u64, high: u64) {
+        // from the first entry at or past its low end, until one past its high
+        let start = view.lower_bound(low);
+        for index in start..view.len() {
+            let key = view.key(index);
+            if key > high {
+                break;
+            }
+            self.buffer
+                .push_back((key, view.change(index, &self.run.archives)));
+        }
+    }
+
+    /// The next entry in key order, or none once every range is read, each read of the device
+    /// admitted by its reader first (item 392)
+    ///
+    /// # Arguments
+    ///
+    /// * `reads` - What each read of the device waits for and holds
+    pub async fn next_with<R: RunReads>(&mut self, reads: &mut R) -> Result<Option<(u64, Change)>, ServerError> {
         loop {
             // an entry already read is handed out first
             if let Some(entry) = self.buffer.pop_front() {
@@ -489,35 +637,76 @@ impl RunCursor {
                 }
                 continue;
             }
-            // a few pages at once, in one read
-            let count = (self.end_page - self.next_page).min(SCAN_PAGES);
+            let (low, high) = self.current.unwrap_or((0, u64::MAX));
+            // a page a walk's cursor read ahead earlier is taken from the scans' cache, with no read
+            // of the device (item 392)
+            let cached = self
+                .ahead
+                .as_ref()
+                .and_then(|ahead| ahead.cache.as_ref())
+                .and_then(|cache| cache.borrow_mut().get(self.run.id, self.next_page));
+            if let Some(page) = cached {
+                if let Some(ahead) = &self.ahead {
+                    ahead.counts.cached.set(ahead.counts.cached.get() + 1);
+                }
+                self.keep(&page.view(), low, high);
+                self.next_page += 1;
+                continue;
+            }
+            // a few pages at once, in one read: the range's pages left, or for a walk's cursor every
+            // page up to the last its walk will ask for, at most `SCAN_PAGES` either way
+            let last = match self.ahead.as_ref().filter(|ahead| ahead.cache.is_some()) {
+                // a bound past the run's last key reads ahead to its last page, one before its
+                // first reads none ahead
+                Some(ahead) => {
+                    let past = if ahead.to > self.run.last_key {
+                        self.run.pages()
+                    } else {
+                        self.run.page_for(ahead.to).map_or(self.end_page, |page| page + 1)
+                    };
+                    past.clamp(self.end_page, self.run.pages())
+                }
+                None => self.end_page,
+            };
+            let count = (last - self.next_page).min(SCAN_PAGES);
+            let bytes = count as usize * PAGE_SIZE;
+            // the read waits for what its reader paces it by, and holds its place and its room
+            // only while it is in flight (item 392)
+            reads.admit(bytes as u64).await?;
             let read = self
                 .run
                 .file
-                .read_at_aligned(
-                    u64::from(self.next_page) * PAGE_SIZE as u64,
-                    count as usize * PAGE_SIZE,
-                )
-                .await?;
-            let (low, high) = self.current.unwrap_or((0, u64::MAX));
-            for at in 0..count as usize {
-                // every page checked, and its entries inside the range kept
-                let bytes = read
-                    .get(at * PAGE_SIZE..(at + 1) * PAGE_SIZE)
+                .read_at_aligned(u64::from(self.next_page) * PAGE_SIZE as u64, bytes)
+                .await;
+            reads.done(bytes as u64);
+            let read = read?;
+            // counted for the run, and for a walk's page (item 392)
+            self.run.cursor_reads.set(self.run.cursor_reads.get() + 1);
+            if let Some(ahead) = &self.ahead {
+                ahead.counts.reads.set(ahead.counts.reads.get() + 1);
+                ahead.counts.bytes.set(ahead.counts.bytes.get() + bytes as u64);
+            }
+            for at in 0..count {
+                let number = self.next_page + at;
+                // every page checked
+                let page = read
+                    .get(at as usize * PAGE_SIZE..(at as usize + 1) * PAGE_SIZE)
                     .unwrap_or(&[]);
-                let view = PageView::parse(bytes)
-                    .inspect_err(|_| self.run.report(self.next_page + at as u32))?;
-                let start = view.lower_bound(low);
-                for index in start..view.len() {
-                    let key = view.key(index);
-                    if key > high {
-                        break;
+                let view = PageView::parse(page).inspect_err(|_| self.run.report(number))?;
+                // a page of the range has its entries inside it kept
+                if number < self.end_page {
+                    self.keep(&view, low, high);
+                }
+                // and a walk's cursor keeps for its walk's next pages the range's last page, where
+                // the next begins, and every page past it it read ahead (item 392)
+                if let Some(cache) = self.ahead.as_ref().and_then(|ahead| ahead.cache.as_ref()) {
+                    if number + 1 >= self.end_page {
+                        cache.borrow_mut().insert(self.run.id, number, Rc::new(Page::new(page)?));
                     }
-                    self.buffer
-                        .push_back((key, view.change(index, &self.run.archives)));
                 }
             }
-            self.next_page += count;
+            // the pages read past the range are its walk's, kept in the cache
+            self.next_page = (self.next_page + count).min(self.end_page);
         }
     }
 }

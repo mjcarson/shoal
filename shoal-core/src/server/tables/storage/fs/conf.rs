@@ -405,6 +405,19 @@ fn default_map_page_cache_bytes() -> usize {
     2 << 20
 }
 
+/// Set how many bytes of index pages a map keeps for its walks' read ahead, 1 Mebibyte
+///
+/// A walk asks for a tablet a page at a time, and each page's view reads the map's runs where its
+/// range lies; its cursors read sixteen pages at once ahead of the range and keep what the walk's next
+/// pages will need here, apart from the point lookups' cache, so each index page is read from the
+/// device once a walk ([item 392](../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md)).
+/// A walk's read ahead holds sixteen pages a run, 64 KiB, so this holds about sixteen of them at
+/// once on a map of a run or two; below one page there is no read ahead and every page reads its
+/// range alone.
+fn default_map_scan_cache_bytes() -> usize {
+    1 << 20
+}
+
 /// Set how many bits a key each run's filter keeps in memory, 10
 ///
 /// About one percent of lookups for a key a run does not hold read a page anyway. Zero keeps no
@@ -437,6 +450,11 @@ pub struct ArchiveMapConf {
     #[serde(default = "default_map_page_cache_bytes")]
     #[serde(deserialize_with = "utils::deserialize_byte_size")]
     pub page_cache_bytes: usize,
+    /// How many bytes of index pages the map keeps for its walks' read ahead, apart from its cache
+    /// (item 392); zero for no read ahead
+    #[serde(default = "default_map_scan_cache_bytes")]
+    #[serde(deserialize_with = "utils::deserialize_byte_size")]
+    pub scan_cache_bytes: usize,
     /// How many bits a key each run's filter keeps in memory, zero for no filter
     #[serde(default = "default_map_filter_bits")]
     pub filter_bits: u32,
@@ -451,6 +469,7 @@ impl Default for ArchiveMapConf {
         ArchiveMapConf {
             delta_entries: default_map_delta_entries(),
             page_cache_bytes: default_map_page_cache_bytes(),
+            scan_cache_bytes: default_map_scan_cache_bytes(),
             filter_bits: default_map_filter_bits(),
             merge_ratio: default_map_merge_ratio(),
         }
@@ -480,6 +499,16 @@ impl ArchiveMapConf {
     /// * `bytes` - The cache's budget, zero for no cache
     pub fn page_cache_bytes(mut self, bytes: usize) -> Self {
         self.page_cache_bytes = bytes;
+        self
+    }
+
+    /// Set how many bytes of index pages the map keeps for its walks' read ahead (item 392)
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The read ahead's budget, zero for no read ahead
+    pub fn scan_cache_bytes(mut self, bytes: usize) -> Self {
+        self.scan_cache_bytes = bytes;
         self
     }
 

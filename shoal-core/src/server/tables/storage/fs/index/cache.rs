@@ -35,6 +35,12 @@ impl PageCache {
         }
     }
 
+    /// Whether the budget holds at least one page, below which nothing is ever kept
+    #[must_use]
+    pub fn holds_a_page(&self) -> bool {
+        self.budget >= PAGE_SIZE + PAGE_OVERHEAD
+    }
+
     /// A cached page, marked as the most recently used
     ///
     /// # Arguments

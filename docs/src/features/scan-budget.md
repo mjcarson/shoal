@@ -176,7 +176,9 @@ first; the drivers move onto the rebuilt walk at M23, with their own budget or n
 ## Invariants to uphold
 
 - **No buffer of a scan's page is allocated past the node's scan budget**: the bound before the page
-  reaches a loop, the capture's excess before its reads, each record before it is read.
+  reaches a loop, the capture's excess before its reads, each record before it is read, and since
+  [Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md) each read of its
+  archive map's runs, which it lets go once the read's pages are taken in.
 - **A page's permits drop with its bytes**, never before: they move into the `WalkPage`.
 - **A scan's page that needs more than the whole budget is refused by a code no scan asks again**,
   its need counted as everything it would hold at once, and only once it has covered no key

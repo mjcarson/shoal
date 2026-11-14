@@ -209,6 +209,13 @@ cargo test -p shoal --test tablet_walk
 cargo test -p shoal --test tablet_walk partly_read
 cargo test -p shoal-core --lib an_overlay_without_an_archived_record_is_hashed_alone
 cargo test -p shoal --test objects a_walked_stripe
+# a walk's reads of its table's archive map (Resolved #392): its cursors read sixteen pages ahead, past its tablet, into a
+# scans' cache of the map's own (`scan_cache_bytes`), each page read once a walk, every read of a scan's page drawn from
+# its budget and paced by its device through the `RunReads` its page hands down, and counted (`map_reads`)
+cargo test -p shoal-core --lib -- index::tests::a_walks index::tests::a_merged_away_run index::tests::no_room_for_the_scans \
+    walk::reads::tests::a_scan_pages_reads_of_its_map walk::reads::tests::a_scan_page_with_no_room_for_a_read
+cargo test -p shoal-proto --lib a_classs_map_reads_are_its_shards_summed
+cargo test -p shoal --test tablet_walk a_walk_reads_its_tables_map_ahead_and_counts_it
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 walk
 target/release/tmdb-dataset-loader walk -i tmdb_cluster.yaml --dataset ~/datasets/TMDB_movie_dataset_v11.csv --limit 100000
 
@@ -2067,7 +2074,13 @@ go through `shoal`.**
     "no fragments" is not "one record", which is `is_single()` - above all the counters and the sweep, or an
     archive holding pieces alone is deleted as empty; **`MapIntent` is append only and no larger than it was**
     (`Pieces` is boxed: a reader finds an old frame's root by the enum's size), `LoggedChain`'s bytes are
-    pinned, and a slot's flags keep bit 0 for `REMOVED` and bits 1-7 for its piece count
+    pinned, and a slot's flags keep bit 0 for `REMOVED` and bits 1-7 for its piece count. Since
+    [Resolved #392](docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md) a walk page's view is
+    `ArchiveMap::scan_walk`, whose cursors read the map's runs sixteen pages ahead into a scans' cache of the index's
+    own (`PagedIndex::scan_cache`, `scan_cache_bytes`), apart from the point lookups' cache: **every read a scan's page
+    makes of its map is admitted through the `RunReads` its page hands down** (`PageMapReads`: its draws, its device's
+    pace and read slot), **never `Unpaced` but for a driver's page, a merge or a whole scan**, and **a merge forgets a
+    retired run's pages from the scans' cache**, which holds pages and never a run's handle
   - `server/devices/` - A node's devices ([F85](docs/src/features/devices-and-pools.md)): the
     claim (`claim.rs`, three outcomes, a path never created), the probe (`probe.rs`, tmpfs and btrfs
     refused, a test's facts through `SHOAL_TEST_DEVICE_FACTS`), and `NodeDevices`, what was claimed,

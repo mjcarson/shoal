@@ -119,6 +119,7 @@ storage:
       map:                           # the archive map, paged (F76); per table, per shard
         delta_entries: 16384         # changed partitions held in memory before a flush into a run
         page_cache_bytes: "2MiB"     # index pages kept cached; below one page caches none
+        scan_cache_bytes: "1MiB"     # index pages walks read ahead, apart from the cache (item 392); below one page none
         filter_bits: 10              # bits a key of each run's filter; 0 keeps none
         merge_ratio: 4               # how much larger a run is than the one above before they merge
   flush_interval: 1ms                # longest a busy shard leaves a staged write unwritten
@@ -529,6 +530,7 @@ and three persistent tables holds eighteen maps, so each setting is multiplied b
 | --- | --- | --- |
 | `delta_entries` | 16384 | Changed partitions held in memory before they are flushed into a run, about 90 bytes each. A job's repoints can carry it past this by the partitions they touched |
 | `page_cache_bytes` | `2MiB` | Index pages a map keeps cached; a cold read whose page is not here costs one more device read. Below one page caches none |
+| `scan_cache_bytes` | `1MiB` | Index pages a map keeps for its walks' read ahead, apart from `page_cache_bytes` so a scan never evicts what lookups cached: a walk's cursor reads sixteen pages at once past its range and its next pages take theirs from here, each page read once a walk ([Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)). Below one page there is no read ahead, and every walk page reads its own range |
 | `filter_bits` | 10 | Bits a key of each run's Bloom filter, about one key in a hundred a run let through. The one part of the map that grows with it; `0` keeps none, and every lookup of a key a run does not hold then reads a page |
 | `merge_ratio` | 4 | Runs are merged while the newest times this is at least the next; higher writes less and leaves more runs to look through |
 

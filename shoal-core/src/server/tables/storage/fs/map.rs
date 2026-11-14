@@ -1380,6 +1380,21 @@ impl ArchiveMap {
         self.index.scan_one(low, high)
     }
 
+    /// A walk page's view of its range, whose cursors read the map's runs ahead up to the last key
+    /// the walk will ask for and keep the pages for its next pages, apart from the point lookups'
+    /// cache ([item 392](../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `low` - The first key of the range
+    /// * `high` - The last key of the range
+    /// * `to` - The last key the walk will ask for
+    #[must_use]
+    pub fn scan_walk(&self, low: u64, high: u64, to: u64) -> Scan {
+        // nothing is allocated here either: the read ahead is made at the scan's first read (O154)
+        self.index.scan_walk(low, high, to)
+    }
+
     /// Every live partition in key order, as the map stands now
     #[must_use]
     pub fn scan_all(&self) -> Scan {

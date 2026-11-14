@@ -1716,6 +1716,17 @@ pub struct WalkClassFigures {
     /// The captures taken apart, each part by the wall
     /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
     pub capture_parts: CapturePartFigures,
+    /// Reads the pages made of their archive maps' runs from the device, which a page's view of its
+    /// range makes to compare its archived keys with its resident ones whatever it then reads, apart
+    /// from `reads` of records
+    /// ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md));
+    /// zero from a build before it
+    pub map_reads: u64,
+    /// Their bytes, sixteen of the map's 4 KiB pages a read at most (item 392)
+    pub map_bytes: u64,
+    /// The maps' pages the pages took from the scans' cache, read ahead by an earlier page of their
+    /// walk, with no read (item 392)
+    pub map_cached: u64,
 }
 
 impl WalkClassFigures {
@@ -1776,6 +1787,10 @@ impl WalkClassFigures {
         self.encodes.absorb(&other.encodes);
         // and the captures by their parts (item 353)
         self.capture_parts.absorb(&other.capture_parts);
+        // and what the pages read of their maps (item 392)
+        self.map_reads += other.map_reads;
+        self.map_bytes += other.map_bytes;
+        self.map_cached += other.map_cached;
     }
 }
 
@@ -3230,6 +3245,28 @@ mod tests {
         let read: WalkClassFigures = serde_json::from_value(old).expect("read without them");
         assert_eq!(read.capture_parts, CapturePartFigures::default());
         assert_eq!(read.captures, class.captures);
+    }
+
+    /// What the pages read of their archive maps adds up over shards, and a class's figures from a
+    /// build before item 392 read as no read of a map
+    /// ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    #[test]
+    fn a_classs_map_reads_are_its_shards_summed() {
+        // two shards' reads of their maps
+        let one = WalkClassFigures { map_reads: 3, map_bytes: 3 << 16, map_cached: 40, ..WalkClassFigures::default() };
+        let two = WalkClassFigures { map_reads: 2, map_bytes: 2 << 16, map_cached: 25, ..WalkClassFigures::default() };
+        let mut node = one;
+        node.absorb(&two);
+        assert_eq!((node.map_reads, node.map_bytes, node.map_cached), (5, 5 << 16, 65));
+        // figures from a build before them read as no read of a map
+        let mut old = serde_json::to_value(WalkClassFigures { pages: 7, ..WalkClassFigures::default() })
+            .expect("figures as json");
+        let fields = old.as_object_mut().expect("an object");
+        for field in ["map_reads", "map_bytes", "map_cached"] {
+            fields.remove(field);
+        }
+        let read: WalkClassFigures = serde_json::from_value(old).expect("read without them");
+        assert_eq!((read.pages, read.map_reads, read.map_bytes, read.map_cached), (7, 0, 0, 0));
     }
 
     /// A step is counted past every bound it held its loop beyond, shards' classes add up with the

@@ -50,13 +50,13 @@ use reads::{PageReads, ReadState};
 
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::errors::ShoalError;
-use crate::server::scans::{PagePace, PageWatch, TablePace};
+use crate::server::scans::{PagePace, PageWatch, ScanRead, TablePace};
 use crate::server::step_clock::CaptureClock;
 use crate::server::steps::{Steps, STEP};
 use crate::server::tables::partitions::{
     ArchivedMaybeRow, RecordBytes, SortedPartition, UnsortedPartition, RECORD_BYTES_ALIGN,
 };
-use crate::server::tables::storage::fs::index::Scan;
+use crate::server::tables::storage::fs::index::{RunReads, Scan};
 use crate::server::tables::storage::fs::map::{ArchiveEntry, ARCHIVE_RECORD_ALIGN, RECORD_PREFIX_CHECKSUM};
 use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
 use crate::server::tables::PartitionBytes;
@@ -536,6 +536,14 @@ pub struct WalkRows {
     /// How many archive reads the page issued, a chain's records a read each, which a node's
     /// figures count ([M23](../../../../docs/src/future-work/scans/milestones.md#m23-the-walk-rebuilt-for-load))
     pub reads: u64,
+    /// How many reads its view made of its archive map's runs from the device, their bytes, and the
+    /// map's pages it took from the scans' cache with no read
+    /// ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    pub map_reads: u64,
+    /// The bytes of those reads (item 392)
+    pub map_bytes: u64,
+    /// The map's pages taken from the scans' cache (item 392)
+    pub map_cached: u64,
     /// How many of its resident partitions it planned and had encoded in steps of the loop (M23)
     pub planned: u32,
     /// How many encode steps it asked of its loop, a planned partition's pieces a step each (M23)
@@ -716,6 +724,94 @@ impl PageDraws {
     }
 }
 
+/// What a walk page's reads of its archive map's runs wait for and hold
+/// ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+///
+/// A scan page's view reads the map's runs from the device wherever its range lies, resident rows
+/// or not, and those reads keep to what its reads of records keep to: their buffer drawn from the
+/// scan budget before it is allocated (F118), their bytes taken from the device's pace (F119,
+/// F128) and their place among the device's scan reads in flight (F128), held only while the read
+/// is in flight. A driver's page has neither and waits for nothing (F129).
+pub(super) struct PageMapReads<'a> {
+    /// A scan page's pace through its device, none for a driver's page or a node that paces nothing
+    pace: Option<&'a mut PagePace>,
+    /// A scan page's draws on its node's scan budget, none for a driver's page
+    draws: Option<&'a mut PageDraws>,
+    /// The place among its device's scan reads the read in flight holds
+    slot: Option<ScanRead>,
+}
+
+impl<'a> PageMapReads<'a> {
+    /// A page's reads of its map, through its pace and its draws if it is a scan's
+    ///
+    /// # Arguments
+    ///
+    /// * `pace` - A scan page's pace through its device
+    /// * `draws` - A scan page's draws on its node's scan budget
+    pub(super) fn new(pace: Option<&'a mut PagePace>, draws: Option<&'a mut PageDraws>) -> Self {
+        PageMapReads { pace, draws, slot: None }
+    }
+}
+
+impl RunReads for PageMapReads<'_> {
+    /// Draw the read's buffer, take its bytes from the device's pace, then its place among the
+    /// device's scan reads, in the order a read of records does
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - What the read reads
+    ///
+    /// # Errors
+    ///
+    /// The scan budget's refusal once it has no room, or the page's giving up, and nothing is read.
+    async fn admit(&mut self, bytes: u64) -> Result<(), ServerError> {
+        // its buffer drawn before it is allocated, as every buffer a scan's page holds is (F118)
+        if let Some(draws) = self.draws.as_deref_mut() {
+            draws.cover(bytes).await.map_err(|shed| {
+                ServerError::Shoal(ShoalError::ScanBudget {
+                    needed: shed.needed,
+                    limit: shed.limit,
+                    key: 0,
+                })
+            })?;
+        }
+        let Some(pace) = self.pace.as_deref_mut() else {
+            return Ok(());
+        };
+        // its bytes from its device's pace, and nothing more taken once its waiter gave it up
+        if !pace.take(bytes).await {
+            self.done(bytes);
+            return Err(given_up());
+        }
+        // and its place among the device's scan reads in flight, held until it is done (F128)
+        let watch = pace.watch();
+        let device = pace.device().clone();
+        match device.read(bytes, watch.as_deref()).await {
+            Some(slot) => {
+                self.slot = Some(slot);
+                Ok(())
+            }
+            None => {
+                self.done(bytes);
+                Err(given_up())
+            }
+        }
+    }
+
+    /// Let go of the read's place among the device's scan reads, and of its buffer's room
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - What it read
+    fn done(&mut self, bytes: u64) {
+        // the place first, which counts the read done on its device and what its bytes cost
+        self.slot = None;
+        if let Some(draws) = self.draws.as_deref_mut() {
+            draws.release(bytes);
+        }
+    }
+}
+
 /// The archived half of a page: the map's view of the range, and the map to read through
 pub struct ArchivedWalk {
     /// The map, and its index as it stood when the page began; none for an engine that stores nothing
@@ -784,12 +880,30 @@ impl ArchivedWalk {
         }
     }
 
-    /// The next archived partition of the range and where its records are
-    async fn next(&mut self) -> Result<Option<(u64, ChainEntry)>, ServerError> {
+    /// The next archived partition of the range and where its records are, each read of the map's
+    /// runs admitted by its page first: a scan page's take from its device's pace and its draw on
+    /// the scan budget, a driver's page's nothing
+    /// ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `reads` - What each read of the map waits for and holds
+    async fn next_with<R: RunReads>(&mut self, reads: &mut R) -> Result<Option<(u64, ChainEntry)>, ServerError> {
         // an engine that stores nothing has nothing archived
         match &mut self.inner {
-            Some((_, scan)) => scan.next().await,
+            Some((_, scan)) => scan.next_with(reads).await,
             None => Ok(None),
+        }
+    }
+
+    /// What the view read of its map's runs: reads of the device, their bytes, and the map's pages
+    /// taken from the scans' cache, none for an engine that stores nothing (item 392)
+    #[must_use]
+    pub fn map_reads(&self) -> (u64, u64, u64) {
+        // a view of no map, or one not yet read, read nothing
+        match self.inner.as_ref().and_then(|(_, scan)| scan.reads()) {
+            Some(reads) => (reads.reads.get(), reads.bytes.get(), reads.cached.get()),
+            None => (0, 0, 0),
         }
     }
 
@@ -1933,7 +2047,20 @@ impl PendingWalk {
             }
             // the smaller of the two heads; a key both hold is the resident one's
             let resident_key = self.resident.front().map(|(key, _)| *key);
-            let archived_key = self.reads.head(&mut self.archived).await?;
+            let archived_key = match self
+                .reads
+                .head(&mut self.archived, &mut PageMapReads::new(pace.as_mut(), draws.as_mut()))
+                .await
+            {
+                Ok(key) => key,
+                // a read of the map its budget has no room for ends the page short where it stands,
+                // as a record's read does, or sheds it if it covered nothing (item 392)
+                Err(ServerError::Shoal(ShoalError::ScanBudget { needed, limit, .. })) => {
+                    let start = self.bounds.start;
+                    return self.short(page, start, &Shed { needed, limit }, draws, pace.as_ref());
+                }
+                Err(error) => return Err(error),
+            };
             let key = match (resident_key, archived_key) {
                 (Some(resident), Some(archived)) => resident.min(archived),
                 (Some(resident), None) => resident,
@@ -1960,7 +2087,7 @@ impl PendingWalk {
                         if let Some(next) = self.paced_out(&page, pace.as_ref()) {
                             return Ok(self.ended(page, Some(next), draws, pace.as_ref()));
                         }
-                        if let Err(shed) = self.plan_reads(&page, draws.as_mut(), pace.as_ref()).await? {
+                        if let Err(shed) = self.plan_reads(&page, draws.as_mut(), pace.as_mut()).await? {
                             return self.short(page, key, &shed, draws, pace.as_ref());
                         }
                     }
@@ -2228,8 +2355,18 @@ impl PendingWalk {
             // and the page stops once its bounds are met
             if page.partitions.len() >= limit || page.bytes.saturating_add(page.passed) >= self.bounds.max_bytes {
                 // nothing left to read means the range is done, not the page
+                // a read of the map its budget has no room for leaves more to read, as far as the
+                // page can tell (item 392)
                 let more = !self.resident.is_empty()
-                    || self.reads.head(&mut self.archived).await?.is_some()
+                    || match self
+                        .reads
+                        .head(&mut self.archived, &mut PageMapReads::new(pace.as_mut(), draws.as_mut()))
+                        .await
+                    {
+                        Ok(key) => key.is_some(),
+                        Err(ServerError::Shoal(ShoalError::ScanBudget { .. })) => true,
+                        Err(error) => return Err(error),
+                    }
                     || self.end < self.bounds.high;
                 return Ok(self.ended(page, more.then_some(key), draws, pace.as_ref()));
             }
@@ -2809,6 +2946,8 @@ impl PendingWalk {
         page.drawn = draws.map(|draws| draws.permits).unwrap_or_default();
         page.paced = pace.map_or_else(Default::default, PagePace::waited) + self.reads.paced();
         page.reads += self.reads.issued();
+        // and what its view read of its map (item 392)
+        (page.map_reads, page.map_bytes, page.map_cached) = self.archived.map_reads();
         page
     }
 

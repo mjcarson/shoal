@@ -436,12 +436,15 @@ any rate, beside another client's cell too, and more beside scans that send almo
 drawn before the gate. **Decided with the user the same day**: item 390 is resolved as the link's part, its box green,
 item 391 is chased next and M24 waits on it, and the share stays at 25%
 ([the decisions](link-pace.md#decided-with-the-user-2026-11-13)). F147's fourteen tests take the count to 3,224, every one passing in a workspace run.
-Chasing item 391's insert part found its cause, [item 392](../../appendix/known-issues.md#392-a-scans-walk-reads-its-tables-archive-map-from-the-device-on-every-page-unpaced-and-uncounted-even-over-resident-rows):
+Chasing item 391's insert part found its cause, [item 392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md):
 a scan's walk reads its table's archive map from the device on every page, unpaced and uncounted, even over resident
 rows, beside the intent logs' fdatasyncs ([the record](link-pace.md#a-scans-walk-reads-the-map-from-the-device)), drawn
 before item 391; and [O179](../../appendix/optimizations.md#o179-a-shard-holds-its-cpu-through-its-eevdf-slice-while-the-io-wq-worker-running-its-fdatasync-waits),
 a shard holding its cpu through its scheduler slice while the worker running its fdatasync waits, optional and drawn
-under *Found on the way*.
+under *Found on the way*. **Item 392 is fixed** (2026-11-14), its box green: a spike that served the map from memory showed
+it the insert part, and decided with the user a walk's cursors now read the map sixteen pages ahead into a scans' cache of
+its own, each read of a scan's page drawn from its budget and paced by its device. Item 391 waits on the lab's rounds
+with the fix, and O179 is measured again after them.
 
 ```mermaid
 flowchart LR
@@ -460,7 +463,7 @@ flowchart LR
     Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
     Sweep["✅ The share's sweep<br>on the lab"]:::done
     I391["Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]
-    I392["Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]
+    I392["✅ Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]:::done
     M24["M24 Scans on<br>one node"]
     S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
     S6 --> Run24 --> AB24 --> Exit24 --> I390
@@ -1004,7 +1007,7 @@ flowchart TB
         Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
         Sweep["✅ The share's sweep<br>on the lab"]:::done
         I391["Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]
-        I392["Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]
+        I392["✅ Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]:::done
     end
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]

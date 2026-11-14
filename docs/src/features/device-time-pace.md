@@ -186,7 +186,9 @@ both new settings through to every node's file as written
 - **A scan read is busy until its last byte is read and verified**, so the cost counts the read's
   checksums and the wait for its task to be run again too. It is a little high on a busy node.
 - **The cost is of the scan's own reads**, at their run sizes: a scan of scattered records costs more
-  a byte than one of runs, and its share buys it fewer bytes.
+  a byte than one of runs, and its share buys it fewer bytes. Since
+  [Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md) those include its
+  reads of its archive map's runs, 64 KiB each, which a resident scan's cost is learned from alone.
 - **A scan's rate falls about as its reads in flight do** ([O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)). The device is busy for its
   scans while any one of their reads is in flight, so with few in flight the share charges each read
   nearly its whole latency. On the Zen1 hosts' 970 EVOs, a scan of `Big` alone took 17.5 ms of busy

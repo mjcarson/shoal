@@ -39,7 +39,8 @@ use cache::PageCache;
 use manifest::{Manifest, MapState};
 pub use page::{chain_fits, Change};
 use page::Page;
-use run::{run_files, run_path, Run, RunCursor, RunWriter};
+pub use run::{CursorReads, RunReads, Unpaced};
+use run::{run_files, run_path, ReadAhead, Run, RunCursor, RunWriter};
 
 /// How many pages a batch of lookups reads at once
 const LOOKUP_READS_IN_FLIGHT: usize = 32;
@@ -145,6 +146,11 @@ struct ScanStart {
     runs: Rc<Vec<Rc<Run>>>,
     /// The ranges
     ranges: ScanRanges,
+    /// A walk page's read ahead: the map's cache of the pages its walks read ahead, none where it
+    /// has no room for a page, and the last key the walk will ask for; none for any other scan. Only
+    /// an `Rc`'s count moves at the start, so a capture's view still asks the allocator for nothing
+    /// (item 392, O154)
+    ahead: Option<(Option<Rc<RefCell<PageCache>>>, u64)>,
 }
 
 /// The entries a merged run holds from which its merge is logged at info, not debug
@@ -173,15 +179,20 @@ enum Source {
 }
 
 impl Source {
-    /// The source's next entry in key order
-    async fn next(&mut self) -> Result<Option<(u64, Change)>, ServerError> {
+    /// The source's next entry in key order, a run's reads of the device admitted by its reader
+    /// first ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `reads` - What each read of the device waits for and holds
+    async fn next_with<R: RunReads>(&mut self, reads: &mut R) -> Result<Option<(u64, Change)>, ServerError> {
         match self {
             // handed out by value off the loop, cloned only while the delta still holds it
             Source::Delta(copy) => Ok(copy
                 .entries
                 .pop_front()
                 .map(|(key, change)| (key, Rc::unwrap_or_clone(change)))),
-            Source::Run(cursor) => cursor.next().await,
+            Source::Run(cursor) => cursor.next_with(reads).await,
         }
     }
 }
@@ -211,12 +222,23 @@ impl MergeCursor {
         }
     }
 
-    /// The next key and what the newest source holding it says, removals included
+    /// The next key and what the newest source holding it says, removals included, its reads
+    /// waiting for nothing
     pub async fn next(&mut self) -> Result<Option<(u64, Change)>, ServerError> {
+        self.next_with(&mut Unpaced).await
+    }
+
+    /// The next key and what the newest source holding it says, removals included, each read of
+    /// the device admitted by its reader first (item 392)
+    ///
+    /// # Arguments
+    ///
+    /// * `reads` - What each read of the device waits for and holds
+    pub async fn next_with<R: RunReads>(&mut self, reads: &mut R) -> Result<Option<(u64, Change)>, ServerError> {
         // every source's first entry, once
         if !self.primed {
             for (head, source) in self.heads.iter_mut().zip(self.sources.iter_mut()) {
-                *head = source.next().await?;
+                *head = source.next_with(reads).await?;
             }
             self.primed = true;
         }
@@ -234,7 +256,7 @@ impl MergeCursor {
         };
         // the winner's entry, and its next read ahead
         let entry = self.heads[winner].take();
-        self.heads[winner] = self.sources[winner].next().await?;
+        self.heads[winner] = self.sources[winner].next_with(reads).await?;
         // the same key in an older source is shadowed and skipped; a newer one cannot hold it,
         // since the winner was the first with the smallest key
         for at in winner + 1..self.heads.len() {
@@ -242,7 +264,7 @@ impl MergeCursor {
                 .as_ref()
                 .is_some_and(|(older, _)| *older == key)
             {
-                self.heads[at] = self.sources[at].next().await?;
+                self.heads[at] = self.sources[at].next_with(reads).await?;
             }
         }
         Ok(entry)
@@ -259,6 +281,8 @@ pub struct Scan {
     start: Option<ScanStart>,
     /// The merge of the delta and every run, made at the first read
     merge: Option<MergeCursor>,
+    /// A walk page's read ahead, shared by its cursors, made with the merge (item 392)
+    ahead: Option<Rc<ReadAhead>>,
     /// The delta's entries the scan copied when it began
     delta_entries: usize,
     /// The runs it took when it began, each read by a cursor of its own
@@ -297,30 +321,52 @@ impl Scan {
     fn merge(&mut self) -> &mut MergeCursor {
         if self.merge.is_none() {
             // a scan holds its start until its first read, and its merge from then on
-            let ScanStart { delta, runs, ranges } =
+            let ScanStart { delta, runs, ranges, ahead } =
                 self.start.take().expect("a scan holds its start until it is merged");
             // every run's cursor over one shared copy of the ranges
             let shared: Rc<[(u64, u64)]> = match ranges {
                 ScanRanges::One(low, high) => Rc::from([(low, high)]),
                 ScanRanges::Many(ranges) => Rc::from(ranges),
             };
+            // a walk page's cursors read ahead together, made here off the loop (item 392)
+            self.ahead = ahead.map(|(cache, to)| Rc::new(ReadAhead::new(cache, to)));
             let mut sources = Vec::with_capacity(1 + runs.len());
             sources.push(Source::Delta(delta));
-            sources.extend(
-                runs.iter()
-                    .map(|run| Source::Run(RunCursor::new(run.clone(), shared.clone()))),
-            );
+            sources.extend(runs.iter().map(|run| {
+                let cursor = RunCursor::new(run.clone(), shared.clone());
+                Source::Run(match &self.ahead {
+                    Some(ahead) => cursor.reading_ahead(ahead.clone()),
+                    None => cursor,
+                })
+            }));
             self.merge = Some(MergeCursor::new(sources));
         }
         self.merge.as_mut().expect("the merge was just made")
     }
 
-    /// The next live partition in key order and its chain
+    /// What a walk page's cursors read of the device and took from the scans' cache so far, none
+    /// for any other scan or before its first read (item 392)
+    #[must_use]
+    pub fn reads(&self) -> Option<&CursorReads> {
+        self.ahead.as_deref().map(|ahead| &ahead.counts)
+    }
+
+    /// The next live partition in key order and its chain, its reads waiting for nothing
     pub async fn next(&mut self) -> Result<Option<(u64, ChainEntry)>, ServerError> {
+        self.next_with(&mut Unpaced).await
+    }
+
+    /// The next live partition in key order and its chain, each read of the device admitted by its
+    /// reader first: a scan page's take from its device's pace and its scan budget (item 392)
+    ///
+    /// # Arguments
+    ///
+    /// * `reads` - What each read of the device waits for and holds
+    pub async fn next_with<R: RunReads>(&mut self, reads: &mut R) -> Result<Option<(u64, ChainEntry)>, ServerError> {
         let merge = self.merge();
         // a removal shadows what an older run holds and is never handed out
         loop {
-            match merge.next().await? {
+            match merge.next_with(reads).await? {
                 Some((key, Change::Set(chain))) => return Ok(Some((key, chain))),
                 Some((_, Change::Removed)) => continue,
                 None => return Ok(None),
@@ -388,6 +434,10 @@ pub struct PagedIndex {
     next_run: Cell<u64>,
     /// The pages point lookups have read
     cache: RefCell<PageCache>,
+    /// The pages walks' cursors read ahead of their ranges, apart from the point lookups' so a scan
+    /// never evicts what they cached, shared by every walk's scan of the map
+    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    scan_cache: Rc<RefCell<PageCache>>,
     /// How many pages lookups have read from disk, for a test of what a lookup costs
     pub page_reads: Cell<u64>,
 }
@@ -440,6 +490,7 @@ impl PagedIndex {
             runs: RefCell::new(Rc::new(runs)),
             next_run: Cell::new(highest),
             cache: RefCell::new(PageCache::new(conf.page_cache_bytes)),
+            scan_cache: Rc::new(RefCell::new(PageCache::new(conf.scan_cache_bytes))),
             page_reads: Cell::new(0),
         };
         Ok((index, manifest.state))
@@ -642,6 +693,20 @@ impl PagedIndex {
         self.runs.borrow().len()
     }
 
+    /// How many pages the runs hold together
+    #[must_use]
+    pub fn run_pages(&self) -> u64 {
+        self.runs.borrow().iter().map(|run| u64::from(run.pages())).sum()
+    }
+
+    /// How many reads of the runs' pages their cursors have made of the device, which a test of what
+    /// a walk costs its map counts
+    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    #[must_use]
+    pub fn run_reads(&self) -> u64 {
+        self.runs.borrow().iter().map(|run| run.cursor_reads.get()).sum()
+    }
+
     /// How many entries the runs hold, removals and entries an older run still holds included
     #[must_use]
     pub fn run_entries(&self) -> u64 {
@@ -660,6 +725,28 @@ impl PagedIndex {
     pub fn scan(&self, ranges: Vec<(u64, u64)>) -> Scan {
         let began = Instant::now();
         self.scan_from(began, ScanRanges::Many(normalize(ranges)))
+    }
+
+    /// A walk page's view of its range, whose cursors may read ahead up to `to`, the last key the
+    /// walk's next pages will ask for
+    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `low` - The range's first key
+    /// * `high` - Its last key, inclusive
+    /// * `to` - The last key the walk will ask for, at or past `high`
+    #[must_use]
+    pub fn scan_walk(&self, low: u64, high: u64, to: u64) -> Scan {
+        let began = Instant::now();
+        // a range that holds no key is no range, as `normalize` has it
+        let ranges = if low <= high {
+            ScanRanges::One(low, high)
+        } else {
+            ScanRanges::Many(Vec::new())
+        };
+        // read ahead no further than the walk will ask, and never behind its own range
+        self.scan_ahead_from(began, ranges, Some(to.max(high)))
     }
 
     /// The live chains of one key range in key order, as the index stands now
@@ -692,6 +779,18 @@ impl PagedIndex {
     /// * `began` - When the scan was asked for
     /// * `ranges` - Its ranges, each inclusive, sorted and disjoint
     fn scan_from(&self, began: Instant, ranges: ScanRanges) -> Scan {
+        self.scan_ahead_from(began, ranges, None)
+    }
+
+    /// A scan of some ranges as the index stands now, its cursors reading ahead through the scans'
+    /// cache up to a last key if one is given (item 392)
+    ///
+    /// # Arguments
+    ///
+    /// * `began` - When the scan began, which its parts are timed from
+    /// * `ranges` - The ranges
+    /// * `to` - The last key a walk's cursors may read ahead to, none for no read ahead
+    fn scan_ahead_from(&self, began: Instant, ranges: ScanRanges, to: Option<u64>) -> Scan {
         // each part of the scan's start timed by the wall, so a walk page's capture can say which
         // held its view (item 353): a read through the vDSO a part
         let delta = self.delta.borrow();
@@ -718,13 +817,21 @@ impl PagedIndex {
         let runs = self.runs.borrow().clone();
         let run_count = runs.len();
         let taken = Instant::now();
+        // a walk counts what it reads of the runs, and reads ahead only where the scans' cache holds
+        // a page, since a read ahead it could not keep would be a read thrown away (item 392)
+        let ahead = to.map(|to| {
+            let cache = self.scan_cache.borrow().holds_a_page().then(|| self.scan_cache.clone());
+            (cache, to)
+        });
         Scan {
             start: Some(ScanStart {
                 delta: copy,
                 runs,
                 ranges,
+                ahead,
             }),
             merge: None,
+            ahead: None,
             delta_entries,
             runs: run_count,
             delta_ns: nanos_between(began, copied),
@@ -872,6 +979,7 @@ impl PagedIndex {
         // it holds its handle, which outlives the unlink
         for run in retired {
             self.cache.borrow_mut().forget(run.id);
+            self.scan_cache.borrow_mut().forget(run.id);
             glommio::io::remove(&run.path).await?;
             if let Ok(run) = Rc::try_unwrap(run) {
                 run.close().await?;
@@ -905,13 +1013,19 @@ impl PagedIndex {
             .iter()
             .map(|run| run.resident_bytes())
             .sum();
-        delta.len() * per_entry + fragments + runs + self.cache.borrow().bytes()
+        delta.len() * per_entry + fragments + runs + self.cache.borrow().bytes() + self.scan_cache.borrow().bytes()
     }
 
     /// How many pages are cached
     #[must_use]
     pub fn cached_pages(&self) -> usize {
         self.cache.borrow().len()
+    }
+
+    /// How many pages the walks' read ahead keeps in the scans' cache (item 392)
+    #[must_use]
+    pub fn scan_cached_pages(&self) -> usize {
+        self.scan_cache.borrow().len()
     }
 
     /// Close every run's handle
@@ -993,6 +1107,256 @@ mod tests {
     /// * `at` - The counter
     fn key(at: u64) -> u64 {
         super::bloom::mix(at)
+    }
+
+    /// Commit one run of partitions to an index, and return their keys in key order
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index
+    /// * `counters` - The counters the partitions' keys are spread from
+    async fn one_run(index: &PagedIndex, counters: std::ops::Range<u64>) -> Vec<u64> {
+        let archive = Uuid::new_v4();
+        for at in counters.clone() {
+            index.apply(key(at), Change::Set(chain(key(at), archive, at)));
+        }
+        index.commit(MapState::default()).await.expect("a commit");
+        let mut keys: Vec<u64> = counters.map(key).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Walk some keys in pages of fifty, each page's view ending where it ends and the next beginning
+    /// after it, its cursors reading ahead to `to`, through a reader of the map's runs
+    ///
+    /// Returns how many partitions the pages handed out, and what their cursors read of the device
+    /// and took from the scans' cache: reads, bytes, pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index
+    /// * `keys` - The keys, in key order
+    /// * `to` - The last key the walk will ask for
+    /// * `reads` - What each read of the device waits for and holds
+    async fn walk<R: super::RunReads>(index: &PagedIndex, keys: &[u64], to: u64, reads: &mut R) -> (usize, u64, u64, u64) {
+        let (mut walked, mut device, mut bytes, mut cached) = (0usize, 0u64, 0u64, 0u64);
+        for page in keys.chunks(50) {
+            let (low, high) = (page[0], page[page.len() - 1]);
+            let mut scan = index.scan_walk(low, high, to);
+            while let Some((found, _)) = scan.next_with(reads).await.expect("a read") {
+                assert!(found >= low && found <= high, "{found} outside {low}..={high}");
+                walked += 1;
+            }
+            if let Some(counts) = scan.reads() {
+                device += counts.reads.get();
+                bytes += counts.bytes.get();
+                cached += counts.cached.get();
+            }
+        }
+        (walked, device, bytes, cached)
+    }
+
+    /// A reader of the map's runs that counts what it admits, or refuses every read
+    #[derive(Default)]
+    struct Counting {
+        /// The bytes of each read admitted
+        admitted: Vec<u64>,
+        /// How many reads were done
+        done: u64,
+        /// Whether every read is refused
+        refuse: bool,
+    }
+
+    impl super::RunReads for Counting {
+        /// Count a read, or refuse it
+        ///
+        /// # Arguments
+        ///
+        /// * `bytes` - What the read reads
+        async fn admit(&mut self, bytes: u64) -> Result<(), ServerError> {
+            if self.refuse {
+                return Err(ServerError::GlommioGeneric("the read was refused".into()));
+            }
+            self.admitted.push(bytes);
+            Ok(())
+        }
+
+        /// Count a read done
+        ///
+        /// # Arguments
+        ///
+        /// * `_bytes` - What it read
+        fn done(&mut self, _bytes: u64) {
+            self.done += 1;
+        }
+    }
+
+    /// A walk's cursors read ahead no further than the last key its walk goes to, and keep nothing
+    /// past it: a walk over the first quarter of a run reads about a quarter of its pages
+    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    #[test]
+    fn a_walks_read_ahead_reads_no_further_than_its_walk_goes() {
+        LocalExecutor::default().run(async {
+            let dir = test_dir();
+            let index = open(dir.path(), &ArchiveMapConf::builder()).await;
+            let keys = one_run(&index, 0..6_000).await;
+            let pages = index.run_pages();
+            // a walk of the first 1,500 keys, its last the last it will ask for
+            let to = keys[1_499];
+            let (walked, reads, bytes, cached) = walk(&index, &keys[..1_500], to, &mut super::Unpaced).await;
+            assert_eq!(walked, 1_500);
+            // no more read than the pages its keys lie on, and two at its ends
+            let bound = (pages * 1_500 / 6_000 + 2) * super::page::PAGE_SIZE as u64;
+            assert!(bytes <= bound, "{bytes} bytes read in {reads} reads of a run of {pages} pages, at most {bound}");
+            assert!(index.scan_cached_pages() as u64 * super::page::PAGE_SIZE as u64 <= bound);
+            assert!(cached > 0, "no page was taken from the scans' cache");
+            index.close().await.expect("a close");
+        });
+    }
+
+    /// A walk's read ahead keeps its pages apart from the point lookups' cache, which holds what it
+    /// held and answers its lookups without a read after a walk of the whole map (item 392)
+    #[test]
+    fn a_walks_read_ahead_leaves_the_point_lookups_cache() {
+        LocalExecutor::default().run(async {
+            let dir = test_dir();
+            let index = open(dir.path(), &ArchiveMapConf::builder()).await;
+            let keys = one_run(&index, 0..6_000).await;
+            // some lookups, whose pages the lookups' cache keeps
+            for found in keys.iter().step_by(300) {
+                assert!(index.lookup(*found).await.expect("a lookup").is_some());
+            }
+            let (cached_before, read_before) = (index.cached_pages(), index.page_reads.get());
+            assert!(cached_before > 0);
+            // a walk of the whole map
+            let (walked, _, _, _) = walk(&index, &keys, u64::MAX, &mut super::Unpaced).await;
+            assert_eq!(walked, 6_000);
+            assert!(index.scan_cached_pages() > 0);
+            // the lookups' cache is as it was, and its lookups read nothing again
+            assert_eq!(index.cached_pages(), cached_before);
+            for found in keys.iter().step_by(300) {
+                assert!(index.lookup(*found).await.expect("a lookup").is_some());
+            }
+            assert_eq!(index.page_reads.get(), read_before);
+            index.close().await.expect("a close");
+        });
+    }
+
+    /// A run a merge retires leaves the scans' cache with it, so its pages are never kept past it
+    /// (item 392)
+    #[test]
+    fn a_merged_away_run_leaves_the_scans_cache() {
+        LocalExecutor::default().run(async {
+            let dir = test_dir();
+            let index = open(dir.path(), &ArchiveMapConf::builder().merge_ratio(2)).await;
+            let keys = one_run(&index, 0..3_000).await;
+            let (walked, _, _, _) = walk(&index, &keys, u64::MAX, &mut super::Unpaced).await;
+            assert_eq!(walked, 3_000);
+            assert!(index.scan_cached_pages() > 0);
+            // a second run as large, which a ratio of two merges into the first
+            one_run(&index, 3_000..6_000).await;
+            assert_eq!(index.run_count(), 1);
+            assert_eq!(index.scan_cached_pages(), 0, "a retired run's pages were kept");
+            index.close().await.expect("a close");
+        });
+    }
+
+    /// Every read a walk's cursors make of the device is admitted by its reader first and let go
+    /// once done, a page taken from the scans' cache asks nothing, and a read its reader refuses is
+    /// never made (item 392)
+    #[test]
+    fn a_walks_reads_of_the_device_are_admitted_by_its_reader() {
+        LocalExecutor::default().run(async {
+            let dir = test_dir();
+            let index = open(dir.path(), &ArchiveMapConf::builder()).await;
+            let keys = one_run(&index, 0..6_000).await;
+            let mut counting = Counting::default();
+            let (walked, reads, bytes, cached) = walk(&index, &keys, u64::MAX, &mut counting).await;
+            assert_eq!(walked, 6_000);
+            // a read admitted and done for each read made, its bytes the reads' bytes
+            assert_eq!(counting.admitted.len() as u64, reads);
+            assert_eq!(counting.done, reads);
+            assert_eq!(counting.admitted.iter().sum::<u64>(), bytes);
+            assert!(cached > reads, "{cached} pages from the cache beside {reads} reads");
+            // and a reader that refuses has its walk refused, the device read not at all
+            let other_dir = test_dir();
+            let other = open(other_dir.path(), &ArchiveMapConf::builder()).await;
+            let other_keys = one_run(&other, 0..6_000).await;
+            let mut refusing = Counting {
+                refuse: true,
+                ..Counting::default()
+            };
+            let mut scan = other.scan_walk(other_keys[0], other_keys[49], u64::MAX);
+            assert!(scan.next_with(&mut refusing).await.is_err());
+            assert_eq!((other.run_reads(), refusing.done), (0, 0));
+            index.close().await.expect("a close");
+            other.close().await.expect("a close");
+        });
+    }
+
+    /// With no room for a page in the scans' cache there is no read ahead, and every page of a walk
+    /// reads its own range, as before item 392, its reads still counted
+    #[test]
+    fn no_room_for_the_scans_cache_reads_nothing_ahead() {
+        LocalExecutor::default().run(async {
+            let dir = test_dir();
+            let index = open(dir.path(), &ArchiveMapConf::builder().scan_cache_bytes(0)).await;
+            let keys = one_run(&index, 0..6_000).await;
+            let before = index.run_reads();
+            let (walked, counted, _, cached) = walk(&index, &keys, u64::MAX, &mut super::Unpaced).await;
+            assert_eq!(walked, 6_000);
+            // a read a page, every one counted, and nothing kept
+            let reads = index.run_reads() - before;
+            assert!(reads >= 120, "{reads} reads");
+            assert_eq!((counted, cached, index.scan_cached_pages()), (reads, 0, 0));
+            index.close().await.expect("a close");
+        });
+    }
+
+    /// A walk's pages read each page of the map's runs from the device once, sixteen at a time, however
+    /// many walk pages each index page holds the keys of: every page read its range's index pages and
+    /// the next read its boundary page again, a few hundred small reads a second beside a scan of
+    /// resident rows that lengthened the intent logs' fdatasyncs
+    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    #[test]
+    fn a_walks_pages_read_each_index_page_once() {
+        LocalExecutor::default().run(async {
+            let conf = ArchiveMapConf::builder();
+            let dir = test_dir();
+            let index = open(dir.path(), &conf).await;
+            let archive = Uuid::new_v4();
+            // one run of 6,000 partitions, about forty index pages
+            for at in 0..6_000 {
+                index.apply(key(at), Change::Set(chain(key(at), archive, at)));
+            }
+            index.commit(MapState::default()).await.expect("a commit");
+            assert_eq!(index.run_count(), 1);
+            let pages = index.run_pages();
+            // a walk of the whole key space in pages of fifty partitions, each page's view ending
+            // where the page ends and the next beginning after it, as a scan's stream asks them
+            let mut keys: Vec<u64> = (0..6_000).map(key).collect();
+            keys.sort_unstable();
+            let before = index.run_reads();
+            let mut walked = 0usize;
+            for page in keys.chunks(50) {
+                let (low, high) = (page[0], page[page.len() - 1]);
+                let mut scan = index.scan_walk(low, high, u64::MAX);
+                while let Some((found, _)) = scan.next().await.expect("a read") {
+                    assert!(found >= low && found <= high, "{found} outside {low}..={high}");
+                    walked += 1;
+                }
+            }
+            assert_eq!(walked, 6_000);
+            // each of the run's pages read once, sixteen at a time, and the first page's read once more
+            let reads = index.run_reads() - before;
+            let bound = pages.div_ceil(16) + 2;
+            assert!(
+                reads <= bound,
+                "{reads} reads of the run's {pages} pages by {} walk pages, at most {bound}",
+                keys.len() / 50
+            );
+            index.close().await.expect("a close");
+        });
     }
 
     /// A scan's start asks the allocator for nothing once its thread has scanned before, whatever the

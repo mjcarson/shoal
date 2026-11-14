@@ -373,7 +373,7 @@ page cache, and the page after it reads the boundary page again. Every partition
 so a page over resident rows reads them too; none of it draws on the scan's device pace or budget, and no figure counts
 it. The node's own figures predict the rate: 5,090 pages in 33 s at 1.4 runs a page is about 214 run cursors started a
 second, against about 230 reads more than the cell alone's. Filed as
-[item 392](../../appendix/known-issues.md#392-a-scans-walk-reads-its-tables-archive-map-from-the-device-on-every-page-unpaced-and-uncounted-even-over-resident-rows),
+[item 392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md),
 the cause of item 391's insert part: the faster a scan walks, the more it reads, the fewer fdatasyncs the intent logs
 get through, and the higher the cell's inserts.
 
@@ -405,6 +405,16 @@ from the device. Each arm traced; the switch decided with the user to be built o
 - **The drive's faster pattern is the drive's**: windows where the cell ran 1,600 to 2,000 operations a second, its
   fdatasyncs shorter and more frequent, came in a control and in a scan reading its map as well, so no arm here is
   judged on one window alone.
+
+### The fix
+
+Decided with the user (2026-11-13 and 2026-11-14): item 392 is cured by pacing and counting a scan's reads of its map
+and by reading each of the map's pages once a walk, through a scans' cache of the map's own rather than cursors kept
+between pages ([Resolved #392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)). A walk's cursors read
+sixteen pages at once past their range, and past their tablet, and keep them for the walk's next pages; every read a
+scan's page makes of its map is drawn from its budget and paced by its device, and counted. Through a node in process a
+walk of 8,000 partitions in 4,096 pages read its map 4 times, where every page had read it. Whether item 391's insert
+part holds W7's budget with it is the next rounds', on the lab.
 
 ## The confirmation
 

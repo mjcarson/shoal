@@ -51,11 +51,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{event, Level};
 
-use super::{aligned, chain_bytes, chain_need, misaligned_copy, ArchivedWalk, PageDraws, PendingWalk, WalkRows};
+use super::{
+    aligned, chain_bytes, chain_need, misaligned_copy, ArchivedWalk, PageDraws, PageMapReads, PendingWalk, WalkRows,
+};
 use crate::server::budget::Shed;
+use crate::server::errors::ShoalError;
 use crate::server::faults;
 use crate::server::scans::{PageWatch, PagePace};
 use crate::server::tables::partitions::RecordBytes;
+use crate::server::tables::storage::fs::index::RunReads;
 use crate::server::tables::storage::fs::map::{run_ranges, ArchiveEntry};
 use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
 use crate::server::ServerError;
@@ -265,14 +269,22 @@ impl PageReads {
     /// # Arguments
     ///
     /// * `archived` - The page's view of its archive
+    /// * `reads` - What a read of the map's runs waits for and holds
     ///
     /// # Errors
     ///
-    /// Fails if the archive map's pages cannot be read.
-    pub(super) async fn head(&mut self, archived: &mut ArchivedWalk) -> Result<Option<u64>, ServerError> {
-        // the merge's next archived partition, read from the view only once it is needed
+    /// Fails if the archive map's pages cannot be read, or the page's budget or its waiter refuses
+    /// a read of them.
+    pub(super) async fn head<R: RunReads>(
+        &mut self,
+        archived: &mut ArchivedWalk,
+        reads: &mut R,
+    ) -> Result<Option<u64>, ServerError> {
+        // the merge's next archived partition, read from the view only once it is needed, any read
+        // of the map's runs it makes admitted by the page first
+        // ([item 392](../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
         if self.ahead.is_empty() {
-            if let Some((key, chain)) = archived.next().await? {
+            if let Some((key, chain)) = archived.next_with(reads).await? {
                 self.ahead.push_back(Ahead {
                     key,
                     chain,
@@ -446,8 +458,8 @@ impl PendingWalk {
     pub(super) async fn plan_reads(
         &mut self,
         page: &WalkRows,
-        draws: Option<&mut PageDraws>,
-        pace: Option<&PagePace>,
+        mut draws: Option<&mut PageDraws>,
+        mut pace: Option<&mut PagePace>,
     ) -> Result<Result<(), Shed>, ServerError> {
         // nothing is archived without a map, so there is nothing to read ahead of the merge
         let Some(map) = self.archived.inner.as_ref().map(|(map, _)| map.clone()) else {
@@ -473,13 +485,22 @@ impl PendingWalk {
         let mut planned_need = 0u64;
         // a wave holds at most what its device gives its scans in a second, so a page its device
         // holds back reads no further ahead than it can hand out soon (F128)
-        let second = pace.map(|pace| pace.device().second_bytes());
+        let second = pace.as_deref().map(|pace| pace.device().second_bytes());
         let (mut planned, mut planned_bytes) = (0usize, 0u64);
         let mut at = 0usize;
         loop {
             // the next partition looked ahead to, looked further for once every one is
             if at == self.reads.ahead.len() {
-                match self.archived.next().await? {
+                // a read of the map's runs it makes drawn and paced as the page's reads are (item 392)
+                let mut map_reads = PageMapReads::new(pace.as_deref_mut(), draws.as_deref_mut());
+                let next = match self.archived.next_with(&mut map_reads).await {
+                    // and one its budget has no room for is the wave's shed (item 392)
+                    Err(ServerError::Shoal(ShoalError::ScanBudget { needed, limit, .. })) => {
+                        return Ok(Err(Shed { needed, limit }));
+                    }
+                    next => next?,
+                };
+                match next {
                     Some((key, chain)) => self.reads.ahead.push_back(Ahead {
                         key,
                         chain,
@@ -624,7 +645,7 @@ impl PendingWalk {
             map,
             entries.into(),
             issue.into_iter().map(|(_, issue)| issue).collect(),
-            pace.map(PagePace::beside),
+            pace.as_deref().map(PagePace::beside),
             answers,
             // made with the page's first wave (O154)
             self.reads.figures.get_or_insert_with(Rc::default).clone(),
@@ -873,7 +894,7 @@ mod tests {
     use crate::server::tables::storage::fs::map::write_record;
     use crate::server::tables::storage::fs::ArchiveMap;
     use crate::server::tables::walk::{
-        ArchivedWalk, Folded, PageDraws, PendingWalk, WalkBounds, WalkRows, PACED_BOUND,
+        ArchivedWalk, Captured, Folded, PageDraws, PendingWalk, WalkBounds, WalkRows, PACED_BOUND,
     };
     use crate::server::ServerError;
     use crate::shared::identity::TableId;
@@ -1021,7 +1042,8 @@ mod tests {
             cut: false,
             resume: None,
         };
-        let archived = ArchivedWalk::new(map.clone(), map.scan_range(low, high));
+        // the view a table's walk takes, its cursors reading the map ahead to the page's high end
+        let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high));
         PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
     }
 
@@ -1110,6 +1132,97 @@ mod tests {
                 .expect("a driver's page");
             assert_eq!(keys_of(&driver, |_| 1), vec![10, 20, 30, 50, 80, 90]);
             assert_eq!(driver.reads, 6);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A scan's page reads its archive map's runs as it reads records: each read's buffer drawn from
+    /// its budget, its bytes taken from its device's pace and its place held among the device's scan
+    /// reads, and counted as the page's own, even where every partition it walks is resident and
+    /// none of its records is read; a driver's page reads its map unpaced, and counts it too
+    /// ([item 392](../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    #[test]
+    fn a_scan_pages_reads_of_its_map_are_drawn_paced_and_counted() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // 3,000 records, their entries committed into a run of the map
+            let records: Vec<(Option<u64>, usize)> = (1..=3_000u64).map(|key| (Some(key * 10), 64)).collect();
+            write(&map, &records, 1).await;
+            map.commit().await.unwrap();
+            // a page over every key, each resident with no live row, so no record of it is read and
+            // the page walks them all to its range's end
+            let page_over = |scan: bool| {
+                let bounds = WalkBounds {
+                    tablet: 0,
+                    start: 0,
+                    high: u64::MAX,
+                    limit: 1000,
+                    max_bytes: 1 << 20,
+                    plan: scan,
+                    cut: false,
+                    resume: None,
+                };
+                let resident: VecDeque<(u64, Captured)> =
+                    (1..=3_000u64).map(|key| (key * 10, Captured::Shadow)).collect();
+                let archived = ArchivedWalk::new(map.clone(), map.scan_walk(0, u64::MAX, u64::MAX));
+                PendingWalk::new(bounds, u64::MAX, resident, archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
+            };
+            // a scan's page, with a budget and a device of its own
+            let budget = Budget::new("a test's scan budget", 64 << 20);
+            let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
+            let page = page_over(true)
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .await
+                .expect("a scan's page");
+            assert!(page.partitions.is_empty() && page.reads == 0, "the page read {} records", page.reads);
+            // it read its map, sixteen pages a read, and counted every read
+            assert!(page.map_reads > 0, "the page counted no read of its map");
+            assert!(page.map_bytes >= page.map_reads * 4096 && page.map_bytes <= page.map_reads * 16 * 4096);
+            // every byte of them taken from its device's pace, each read held among its device's scan
+            // reads, and its buffers drawn from its budget and given back
+            assert_eq!(device.idle_bytes(), page.map_bytes, "the page's map reads were not paced by their device");
+            assert!(device.peak_reads() >= 1 && device.busy_time() > Duration::ZERO);
+            assert!(budget.peak() >= 4096, "the page drew {} for its map reads", budget.peak());
+            drop(page);
+            assert_eq!(budget.used(), 0);
+            // a driver's page over the same keys reads the map unpaced, and counts it too
+            let paced = device.idle_bytes();
+            let driver = page_over(false).finish(Steps::yielding(), None, None).await.expect("a driver's page");
+            assert!(driver.map_reads > 0 || driver.map_cached > 0, "the driver's page counted no read of its map");
+            assert_eq!(device.idle_bytes(), paced);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A scan's page whose budget has no room for a read of its archive map reads none of it: a page
+    /// that covered no key is refused by its budget, its device untouched and nothing left drawn
+    /// ([item 392](../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    #[test]
+    fn a_scan_page_with_no_room_for_a_read_of_its_map_reads_none() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // 3,000 records, their entries committed into a run of the map
+            let records: Vec<(Option<u64>, usize)> = (1..=3_000u64).map(|key| (Some(key * 10), 64)).collect();
+            write(&map, &records, 1).await;
+            map.commit().await.unwrap();
+            // a budget smaller than one read of the map's pages, and a device of the page's own
+            let budget = Budget::new("a test's scan budget", 8 << 10);
+            let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
+            let refused = page_of(&map, 0, u64::MAX, true)
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .await
+                .expect_err("a page with no room for its map read was answered");
+            assert!(
+                matches!(refused, ServerError::Shoal(ShoalError::ScanBudget { needed, limit: 8192, .. }) if needed > 8192),
+                "the page was refused {refused:?}"
+            );
+            // its device gave it nothing, and it holds nothing of its budget
+            assert_eq!(device.idle_bytes(), 0);
+            assert_eq!(budget.used(), 0);
             map.close_all().await.unwrap();
         });
     }
