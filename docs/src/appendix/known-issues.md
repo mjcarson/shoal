@@ -921,7 +921,11 @@ fsyncs (0.80 times as many beside a 75% scan) and the higher the cell's insert p
 
 **Established by measuring it on the lab and reading the source** (an Explore agent's reading of the walk, the map's
 index and the paces, 2026-11-13;
-[the record](../future-work/scans/link-pace.md#a-scans-walk-reads-the-map-from-the-device)). No test reproduces it yet.
+[the record](../future-work/scans/link-pace.md#a-scans-walk-reads-the-map-from-the-device)), **and shown the cause by a
+spike** that served the map's runs from memory: beside the same scan titan's NVMe read 28 times a second against 246,
+the kernel's fdatasync p99 held at 22.8 ms against 34.1, and the cell's inserts rose 0.90 [0.87, 0.95] times against
+1.30 [1.12, 1.42], three rounds each ([the spike](../future-work/scans/link-pace.md#the-map-in-memory-the-cause-shown)).
+No test reproduces it yet.
 
 **Fix direction**, for the user to choose; the first two do not exclude each other:
 

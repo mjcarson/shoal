@@ -262,3 +262,14 @@ with the switch, the 25% scan without it, and the untraced control, three rounds
 
 If 26 is wrong, with the reads gone and the inserts still raised, the scan's work on the shards is part of the insert
 part, and O179's slice is measured beside the spike.
+
+## The spike's result (2026-11-14)
+
+Three rounds had 26 and 27 right and 28 wrong in part. With the map's runs in memory titan's NVMe read 28 times a second
+beside the 25% scan against 246 when the scan read its map, the kernel's fdatasync p99 held at 22.8 ms against its
+before's 23.5 (34.1 beside the scan that read), the fsyncs a second 1.03 times their before, and the cell's insert p99
+0.90 [0.87, 0.95] times its before against 1.30 [1.12, 1.42] (26). The cell alone with the switch was the cell alone,
+1.00 (27). The scan's read rise was not unchanged: 2.38 [2.09, 2.67] times with the map in memory against 1.92
+[1.89, 1.98], disjoint, the node's own get p99 rising the same in both (373 and 377 µs), so the difference is outside
+the node's threads (28). The io-wq workers' long waits stayed beside the scan with its map in memory (8.7 a second) and
+cost the fdatasyncs nothing, so O179 is not the insert part.

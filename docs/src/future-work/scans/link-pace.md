@@ -377,6 +377,35 @@ second, against about 230 reads more than the cell alone's. Filed as
 the cause of item 391's insert part: the faster a scan walks, the more it reads, the fewer fdatasyncs the intent logs
 get through, and the higher the cell's inserts.
 
+### The map in memory: the cause shown
+
+**Run 2026-11-13, 23:35, to 2026-11-14, 00:43 UTC**, three rounds of a spike build (branch `i392-spike`, `05d92122`,
+never merged) whose runs read every page into memory at open when the node's environment names
+`SHOAL_SPIKE_RUNS_IN_MEMORY=1`, and whose cursors read from there: a scan does all its work and reads none of its map
+from the device. Each arm traced; the switch decided with the user to be built only as a test of the cause, before item
+392's cure ([the predictions](../../../../shoal-spike-scan/results/item-391/predictions.md)).
+
+| Arm, three rounds | Cell's insert p99 ratio | titan's NVMe reads a second, during | Fdatasync in the kernel, p99 ms: before, during | `synced`, p99 ms: before, during | Workers' waits past 1 ms a second | Cell's read p99 ratio |
+| --- | --- | --- | --- | --- | --- | --- |
+| The cell alone | 0.97 [0.96, 0.98] | 29 | - | 23.6, 23.0 | - | 1.01 |
+| The cell alone, the map in memory | 1.00 [0.98, 1.03] | 18 | 23.7, 23.4 | 24.0, 23.6 | 0.7 | 0.97 |
+| The 25% scan | 1.30 [1.12, 1.42] | 246 | 23.5, **34.1** | 23.7, **34.8** | 12.8 | 1.92 |
+| The 25% scan, the map in memory | **0.90 [0.87, 0.95]** | **28** | 23.5, **22.8** | 23.9, **23.2** | 8.7 | **2.38** |
+
+- **Without its map's reads the scan costs the inserts nothing**: their p99 beside it 0.90 times its before, the ranges
+  disjoint from the scan that reads, the kernel's fdatasync and a write's `synced` stage as short as before the scan,
+  and the fsyncs a second 1.03 times as many. Item 392 is item 391's insert part.
+- **The workers' long waits are not it**: beside the scan with its map in memory the io-wq workers still waited past a
+  millisecond 8.7 times a second, 81% of them straight after a shard's executor, and the fdatasyncs did not lengthen.
+  O179's slice takes away waits that do not cost the inserts.
+- **The cell's reads rose more beside the scan that read nothing**: 2.38 [2.09, 2.67] times against 1.92 [1.89, 1.98],
+  the ranges disjoint, where the node's own get p99 rose the same in both (317 to 373 µs, and 316 to 377). The difference
+  is outside the node's threads, item 391's read part; the scan sent the same bytes a second in both (32.2 and 32.0 MiB
+  of titan's), and why its answers cost the reads more once nothing on the node waits for a device is not known.
+- **The drive's faster pattern is the drive's**: windows where the cell ran 1,600 to 2,000 operations a second, its
+  fdatasyncs shorter and more frequent, came in a control and in a scan reading its map as well, so no arm here is
+  judged on one window alone.
+
 ## The confirmation
 
 Not run: it judges M24's exit at the default, and no share holds the budget while item 391 stands. It runs once 391 is cured, as M24's exit again.
