@@ -127,6 +127,13 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   held against a twin of its arm, whose scan read almost nothing and whose cell rose as far. M23 closed.
   Six rounds attributed them on 2026-11-02: they are the steps' own work, the shard on the NIC's cpu
   passing no more often than the rest and passing as often once the NIC moved off it. Fixed in M23 on 2026-11-02 ([Resolved #353](../../appendix/resolved/capture-allocations.md)): timed by its parts, no part of a capture held them but the allocator inside its allocations, so every node's unit purges freed memory at 100 ms and a capture allocates each collection once; six rounds took the Zen1 hosts' long `Big` captures from 21.8 to 11.4 a 10,000, and the rest is [O154](../../appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop), optional, after M23.
+  At M24, beside a client's scan over the wire ([its exit](m24-exit.md)), a resident scan filled the link until
+  [F147](../../features/scan-link-pace.md) paced it. [Its confirmation](link-pace.md#the-confirmation) (2026-11-14) held
+  the insert clause at the median beside every resident scan, and the read clause against a twin of its arm, a paced
+  bulk flow of the scan's rate ([Resolved #391](../../appendix/resolved/paced-scan-reads-and-inserts.md)). The step
+  clause was met with its remainder apart
+  ([O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety)),
+  as decided with the user.
 - **A scan's own rate**, idle: at least half of what its devices read sequentially, up to the ceiling.
   Set by X18; judged at M23, decided 2026-10-29 ([W42](scan-speed.md)): on the lab's SSDs the ceiling,
   100,800 of X16's `Big` partitions a second a node, where the walk reads 33,900. Since

@@ -1,6 +1,6 @@
 # A scan paced by its link, on the lab
 
-**Run 2026-11-13.** This is the record of [item 390](../../appendix/resolved/resident-scan-fills-the-link.md)'s
+**Run 2026-11-13 and 2026-11-14.** This is the record of [item 390](../../appendix/resolved/resident-scan-fills-the-link.md)'s
 cure on the lab, [F147](../../features/scan-link-pace.md): a node paces a scan's answers to a share
 of the link they leave by. It has two runs:
 
@@ -128,10 +128,12 @@ Notes on the columns:
 - **The read rise beside a paced scan is steady, not spikes.** Second by second the cell's read p99
   is about 860 µs through the whole 12.5% scan and its median does not move: about one read in a
   hundred waits about 0.4 ms longer, every second. A cause that steady at a shard load that small
-  is not the steps' share of the cpu. The candidates are listed in item 391.
+  is not the steps' share of the cpu. ~~The candidates are listed in item 391.~~ Item 391 placed it in titan's
+  network path, [below](#item-391-placed).
 - **Long steps rise with the pace.** A paced scan in rows passes 100 µs in 88 to 115 of its steps
   in 10,000, where the unpaced and the repeated scans pass it in 32 to 35. A slower scan's steps
-  find the shard idler and colder. It is the step clause's to read, beside item 391.
+  find the shard idler and colder. It is the step clause's to read, beside item 391: the confirmation read it with its
+  remainder apart, as [O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety).
 
 ### Against the predictions
 
@@ -154,10 +156,10 @@ Three questions went to the user after the sweep, and were settled the same day.
 
 1. **Item 390 is resolved as the link's part**, which the pace cures
    ([its page](../../appendix/resolved/resident-scan-fills-the-link.md)). **~~The node's own cost~~ What is left is
-   [item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)**,
+   [item 391](../../appendix/resolved/paced-scan-reads-and-inserts.md)**,
    chased next: a lab diagnostic places it before anything is built for it.
 2. **M24 stays open behind item 391**: the budget does not hold beside a resident scan at any share
-   while it stands.
+   while it stands. Item 391 was resolved by [the confirmation](#the-confirmation) on 2026-11-14, and M24 was delivered.
 3. **The default share is 25%.** 12.5% and 25% cost the cell's inserts the same, 1.16 times. 25%
    costs its reads 0.09 ms more at p99, the ranges disjoint, for a scan twice as fast, 29.8 MiB a
    second against 14.9.
@@ -472,10 +474,70 @@ with the user.
 
 ## The confirmation
 
-Not run: it judges M24's exit at the default, and no share holds the budget while item 391 stands. It runs once 391 is cured, as M24's exit again.
+~~Not run: it judges M24's exit at the default, and no share holds the budget while item 391 stands. It runs once 391 is
+cured, as M24's exit again.~~
+
+**Run 2026-11-14, 04:36 to 08:38 UTC**: eight rounds and 64 arms (`CONFIRM=1`).
+
+- **What ran:** M24's exit's resident half again, at the default share, a quarter of titan's gigabit.
+- **The node:** item 392's fix (`fad49b35`), built as the product is, with no profiling feature.
+- **Every round**, its arms' order alternating by round:
+  - the cell beside a resident scan in rows, and in partitions;
+  - the control;
+  - a resident scan alone;
+  - another client's cell, driven from hyperion beside a scan from europa;
+  - **the twin**: the cell alone beside a bulk flow of 31.25 MB a second from titan, with no Shoal in it, paced as a
+    scan's answers are (`CONFIRM_BULK`).
+- **Rounds 1 to 4** ran the archived control and the cell beside an archived scan in rows too.
+
+The predictions were written before any round
+([predictions.md](../../../../shoal-spike-scan/results/link-pace/confirm/predictions.md), where each is marked). The
+whole output is [report.md](../../../../shoal-spike-scan/results/link-pace/confirm/report.md). Every scan handed out every
+row once (36 of 36), no cell operation failed, and all three hosts matched their snapshots after.
+
+| Arm, eight rounds | Read p99 ratio | Its p99 a second | Against the twin | Insert p99 ratio | Against the control |
+| --- | --- | --- | --- | --- | --- |
+| The cell alone (the control) | 1.02 [0.96, 1.04] | 1.00 [0.98, 1.01] | - | 0.99 [0.90, 1.11] | - |
+| Beside a resident scan in rows | 2.20 [2.02, 2.69] | 2.19 [2.12, 2.26] | overlap | **1.00 [0.91, 1.07]** | overlap |
+| In partitions | 2.22 [1.85, 3.05] | 2.13 [2.05, 2.28] | overlap | **1.01 [0.88, 1.10]** | overlap |
+| Another client's cell (hyperion) | 2.27 [2.00, 2.56] | 2.15 [2.05, 2.50] | overlap | **1.04 [0.92, 1.07]** | overlap |
+| The twin: a paced bulk flow, no Shoal | 2.35 [1.83, 2.77] | 2.07 [1.85, 2.81] | - | 0.99 [0.95, 1.03] | overlap |
+
+| Archived, four rounds | Read p99 ratio | Insert p99 ratio | The scan |
+| --- | --- | --- | --- |
+| The cell alone (the archived control) | 0.85 [0.78, 0.98] | 1.00 [0.95, 1.02] | - |
+| Beside a scan of archived rows | 0.69 [0.66, 1.03] | 1.05 [0.97, 1.11] | 300.4 [294.5, 307.7] s |
+
+- **The insert clause holds beside every resident scan.**
+  - At the median the inserts rose 1.00, 1.01 and 1.04 times, each range overlapping the control's. Before item 392's
+    fix the 25% scan raised them 1.16 times in the sweep and 1.27 in the diagnostic.
+  - titan's NVMe read 14 to 43 times a second beside the scans, against the control's 22.
+- **The read clause holds against the twin.**
+  - Every resident arm's range overlaps the twin's, over the window and second by second.
+  - The medians' quotients are 0.94 to 0.96 over the window and 1.03 to 1.06 second by second.
+  - Against the bare budget every arm is over, the twin as well: any steady quarter of titan's link costs the reads
+    about twice, with Shoal in it or not.
+- **The archived half holds as at the exit**, with a scan's map reads paced as its records are: reads 0.69 and inserts
+  1.05 against the archived control.
+- **A resident scan alone** takes 33.3 s every round, at 29.8 MiB a second of bodies, 95% of its share.
+- **The step clause**, read as M23 read it with its remainder apart:
+  - 100 to 139 of a resident scan's steps in 10,000 pass 100 µs by the wall;
+  - 92 to 96% of those that pass on their own cpu are encode steps;
+  - none passes 10 ms, and the longest is 4.3 ms.
+
+  That is more than at the exit (34 and 77) or in the sweep (88 to 115). The remainder is filed as
+  [O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety),
+  after M24.
+
+So the conditions decided with the user hold: the inserts within the budget at the median, the reads overlapping the
+twin, and the archived arms within. Item 391 is resolved
+([its page](../../appendix/resolved/paced-scan-reads-and-inserts.md)), and
+[M24](milestones.md#m24-scans-on-one-node) is delivered.
 
 ## Related
 
 - [F147](../../features/scan-link-pace.md), what is measured.
 - [M24's exit](m24-exit.md), the miss this cures.
+- [Resolved #391](../../appendix/resolved/paced-scan-reads-and-inserts.md) and
+  [Resolved #392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md), what the rounds after the sweep found and cured.
 - [W7](isolation.md#network), the rules on the wire.

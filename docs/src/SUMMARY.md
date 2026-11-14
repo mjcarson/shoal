@@ -666,6 +666,7 @@
   - [384. A scan's patience counted the time its caller took between pages](appendix/resolved/scan-patience-counts-its-own-wait.md)
   - [385. A page looking for its position read a whole partition outside its work](appendix/resolved/position-search-bounded.md)
   - [390. A scan of resident rows filled its client's link, and the client's own foreground waited behind it](appendix/resolved/resident-scan-fills-the-link.md)
+  - [391. Beside a paced scan of resident rows the foreground's reads waited in its host's network path, and its inserts on the node](appendix/resolved/paced-scan-reads-and-inserts.md)
   - [392. A scan's walk read its table's archive map from the device on every page, unpaced and uncounted, even over resident rows](appendix/resolved/scan-map-reads-paced-and-read-ahead.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)

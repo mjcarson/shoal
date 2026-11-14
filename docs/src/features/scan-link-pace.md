@@ -150,7 +150,8 @@ the scans get a pool of their own.
   thousandth, and their pages may give up. The bound holds under abuse instead.
 - **The pace bounds what the link adds, not what is left beside it.** Beside a paced scan of
   resident rows the reads on the node still wait about 0.4 ms longer at p99
-  ([item 391](../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)).
+  ([item 391](../appendix/resolved/paced-scan-reads-and-inserts.md)). That wait is in titan's network path: a paced
+  flow of the same rate with no Shoal in it costs as much, and W7's read clause is judged against that flow.
 - **Only a client's scan answers are paced.** A driver's walk over the peer lanes, an operator's walk
   on the admin verb, and an object read are not.
 - **A connection that carries an object and a scan at once** paces the object while the scan streams.
@@ -195,9 +196,16 @@ was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit
   titan's NIC's softirq falls from 38% of its cpu to 10%.
 - **No share holds W7's budget.** The rest of the rise is ~~the node's own cost~~, for reads, titan's network
   path, which a paced flow with no Shoal in it costs as much, and for inserts the scan's own, beside another
-  client's cell too ([item 391](../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)).
+  client's cell too ([item 391](../appendix/resolved/paced-scan-reads-and-inserts.md)). The insert part was a scan's
+  unpaced reads of its map ([Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)). With that
+  fixed, M24's confirmation (2026-11-14,
+  [the record](../future-work/scans/link-pace.md#the-confirmation)) held the budget at this default over eight rounds:
+  - the inserts within it at the median beside every resident scan, at 1.00 to 1.04;
+  - the reads overlapping their twin's, the cell beside a paced bulk flow of the scan's rate.
 - **A paced scan passes 100 µs in three times the share of its steps the unpaced scan does**: 88
-  to 115 in 10,000 against 32. Its steps find the shard idler.
+  to 115 in 10,000 against 32. Its steps find the shard idler. In the confirmation, with item 392's fix, it was 100 to
+  139, kept apart from M24's step clause as
+  [O180](../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety).
 - **The default is a quarter**, chosen with the user. It cost the inserts what an eighth did and
   the read p99 0.09 ms more, for a scan twice as fast.
 

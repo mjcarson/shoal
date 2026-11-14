@@ -68,7 +68,9 @@ them. **X19 reported on 2026-11-07** ([its record](the-edges.md)), and its box i
 ([the decisions](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) that no partition may fail or
 go missing from a scan: M24 splits a sorted partition too large for a page across pages, and three pieces of work
 land before it, on [the work beside the gates](#the-work-beside-the-gates). A listing's fields kept apart is
-required before M26.
+required before M26. **M24 was delivered on 2026-11-14**, once
+[the confirmation](link-pace.md#the-confirmation) held its exit's resident half at the default share on item 392's fix,
+with the scan's twin in every round. Every box of [Finishing M24](#finishing-m24) is green, and M25 is next.
 
 **How to read them.**
 
@@ -145,7 +147,7 @@ flowchart TB
     X21["X21 Declared order,<br>priced"]
     X22["X22 The ordered listing,<br>two ways"]
     M23["✅ M23 The walk rebuilt<br>for load"]:::done
-    M24["M24 Scans on<br>one node"]
+    M24["✅ M24 Scans on<br>one node"]:::done
     M25["M25 Scans across<br>a cluster"]
     M26["M26 Listing a<br>bucket's objects"]
     M27["M27 Ordered scans<br>by declared order"]
@@ -432,7 +434,7 @@ on the exit's resident arm found the pace taking off what the link added: at a q
 the cell's read median is its own, its read p99 falls from 3.33 to about 2 times, and its insert p99 from 1.59 to
 1.16. No share holds the budget, though. A resident scan costs the reads beside it ~~on its node~~ about 0.4 ms at p99 at
 any rate, beside another client's cell too, and more beside scans that send almost nothing:
-[item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node),
+[item 391](../../appendix/resolved/paced-scan-reads-and-inserts.md),
 drawn before the gate. **Decided with the user the same day**: item 390 is resolved as the link's part, its box green,
 item 391 is chased next and M24 waits on it, and the share stays at 25%
 ([the decisions](link-pace.md#decided-with-the-user-2026-11-13)). F147's fourteen tests take the count to 3,224, every one passing in a workspace run.
@@ -450,7 +452,15 @@ beside the 25% scan, and its reads, set beside the scan's twin in the same round
 rate with no Shoal in it raises them, within its spread ([the twin](link-pace.md#the-read-part-beside-its-twin)). What is
 left before the gate is [the confirmation](link-pace.md#the-confirmation): M24's exit's resident half again at the default
 on the fix's node, eight rounds with the twin in each, which item 391 is resolved or kept open on. O179 is measured again
-after it.
+after it. **The confirmation ran on 2026-11-14** ([its record](link-pace.md#the-confirmation)), and its box is green:
+eight rounds, every scan whole. Beside every resident scan the cell's inserts held the budget at the median, 1.00 to
+1.04 times, and its reads overlapped the twin's. The archived half held as at the exit. So
+[item 391](../../appendix/resolved/paced-scan-reads-and-inserts.md) is resolved, its box green, and **M24 is
+delivered** (2026-11-14), its box green, as decided with the user: the read clause against the twin, and the step clause
+with its remainder apart. That remainder is
+[O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety):
+a paced resident scan's encode steps pass 100 µs on their own cpu about once in ninety. It is optional, drawn after
+M24, and the confirmation adds no tests.
 
 ```mermaid
 flowchart LR
@@ -468,10 +478,10 @@ flowchart LR
     I390["✅ Item 390: a resident scan fills<br>its client\'s link"]:::done
     Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
     Sweep["✅ The share's sweep<br>on the lab"]:::done
-    I391["Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]
+    I391["✅ Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]:::done
     I392["✅ Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]:::done
-    Confirm24["The confirmation: the exit's resident<br>half again, beside its twin"]
-    M24["M24 Scans on<br>one node"]
+    Confirm24["✅ The confirmation: the exit's resident<br>half again, beside its twin"]:::done
+    M24["✅ M24 Scans on<br>one node"]:::done
     S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
     S6 --> Run24 --> AB24 --> Exit24 --> I390
     I390 --> Pace --> Sweep --> I391 --> Confirm24 --> M24
@@ -490,7 +500,7 @@ flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
     classDef optional stroke-dasharray: 5 5
     M23["✅ M23 The walk rebuilt<br>for load"]:::done
-    M24["M24 Scans on<br>one node"]
+    M24["✅ M24 Scans on<br>one node"]:::done
     M25["M25 Scans across<br>a cluster"]
     M26["M26 Listing a<br>bucket's objects"]
     X19["✅ X19 The edges"]:::done
@@ -610,6 +620,7 @@ flowchart LR
         O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
         O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
         O179["O179 A shard holds its cpu through its<br>slice while its fsync waits (optional)"]:::optional
+        O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
     end
 ```
 
@@ -1013,11 +1024,11 @@ flowchart TB
         I390["✅ Item 390: a resident scan fills<br>its client\'s link"]:::done
         Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
         Sweep["✅ The share's sweep<br>on the lab"]:::done
-        I391["Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]
+        I391["✅ Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]:::done
         I392["✅ Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]:::done
-        Confirm24["The confirmation: the exit's resident<br>half again, beside its twin"]
+        Confirm24["✅ The confirmation: the exit's resident<br>half again, beside its twin"]:::done
     end
-    M24["M24 Scans on<br>one node"]
+    M24["✅ M24 Scans on<br>one node"]:::done
     subgraph after24["After M24"]
         direction LR
         Cursor["The next cursor sent<br>ahead of a page's rows"]
@@ -1101,6 +1112,7 @@ flowchart TB
         O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
         O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
         O179["O179 A shard holds its cpu through its<br>slice while its fsync waits (optional)"]:::optional
+        O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR

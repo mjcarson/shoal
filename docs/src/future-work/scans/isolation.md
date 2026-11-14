@@ -66,6 +66,18 @@ ask for. The numbers are a hypothesis until [X16](spikes.md#x16-the-walk-beside-
 [X18](spikes.md#x18-table-reads-paced-by-idle-time) set them, and [Q34](contract.md#questions-to-answer)
 records what they set.
 
+**Where a rise is not the scan's, a twin judges the read clause**, decided with the user at M23 (2026-11-04) and again
+for M24 (2026-11-13). A twin is the arm run in the same rounds with the scan's own part taken out:
+
+- at M23, the scan paced to almost nothing, since the cell read faster alone than before
+  ([Resolved #359](../../appendix/resolved/the-cells-own-climb.md));
+- at M24, the cell alone beside a paced bulk flow of the scan's rate from the node's host, since any steady quarter
+  of the lab's gigabit costs the reads about twice
+  ([Resolved #391](../../appendix/resolved/paced-scan-reads-and-inserts.md)).
+
+The read clause then holds where the arm's range overlaps its twin's. The insert clause is always read against the
+cell alone.
+
 ### CPU
 
 **A scan's work runs in a queue of its own on every table shard**: `Shares::Static(100)`,
@@ -244,13 +256,23 @@ cannot take every shard's class, is a later addition that changes no frame.
 - **Paced by its link, measured on 2026-11-13** ([the sweep](link-pace.md#the-sweep)). At a quarter of the link
   the cell's read median is its own again, its read p99 2.07 times and its insert p99 1.16, from 3.33 and 1.59
   unpaced. That cured the link's part, [item 390](../../appendix/resolved/resident-scan-fills-the-link.md). What is left
-  is ~~the node's own~~ two things ([item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node),
+  is ~~the node's own~~ two things ([item 391](../../appendix/resolved/paced-scan-reads-and-inserts.md),
   [placed on the lab](link-pace.md#item-391-placed)):
   - the reads beside a paced scan still wait about 0.4 ms at p99 in the node's host's network path. Two paced TCP
     flows from titan with no Shoal in them, at the same rate, cost them as much, and a ping answered in titan's
     kernel rises with them;
-  - its inserts rise 1.27 times, which the same bulk flow does not cost them: that part is the scan's own, from its
-    sends on the shards' cpus or its work there.
+  - its inserts rise 1.27 times, which the same bulk flow does not cost them: that part is the scan's own, ~~from its
+    sends on the shards' cpus or its work there~~ from its walk's unpaced reads of its archive map, which lengthened
+    the intent logs' fdatasyncs ([Resolved #392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)).
+- **Held at M24's confirmation, 2026-11-14** ([the record](link-pace.md#the-confirmation)): eight rounds at the default
+  share on item 392's fix.
+  - The cell's inserts beside a resident scan are within the budget at the median, at 1.00 to 1.04 times in rows, in
+    partitions and on another client.
+  - Its reads rise about 2.2 times, against the bare budget as its twin's do: the cell beside a paced bulk flow of the
+    scan's rate from titan with no Shoal in it, in the same rounds. Every arm's range overlaps the twin's.
+  - **Beside a resident scan, the read clause is judged against that twin**, decided with the user on 2026-11-13, as
+    M23's was judged against a twin of its arm. A rise is the scan's only where its range is disjoint from the twin's
+    and above it. Item 391 is resolved.
 
 ### Leaders and followers
 
@@ -345,7 +367,7 @@ the Optane and a disk.
 | Test | Gate | Proves |
 | --- | --- | --- |
 | `a_scan_beside_the_reference_cell_holds_its_budget` | M23 | The lab's run: the cell's p99s within the budget, by the rule above. An exit, not a unit test. **Lab exit**, recorded in [M23's exit](m23-exit.md#the-rounds-again) ([Resolved #360](../../appendix/resolved/lab-exit-rows.md)) |
-| `a_clients_scan_beside_the_reference_cell_holds_its_budget` | M24 | The lab's run of a client's scan over the wire to a standalone node, the cell on the scan's own client and link: within the budget beside a scan of archived rows, **over it beside a scan of resident rows, which fills the link** ([item 390](../../appendix/resolved/resident-scan-fills-the-link.md), ~~the user's to decide~~ its link's part cured by [F147](../../features/scan-link-pace.md); still over on the node's own cost, [item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)). An exit, not a unit test. **Lab exit**, recorded in [M24's exit](m24-exit.md) |
+| `a_clients_scan_beside_the_reference_cell_holds_its_budget` | M24 | The lab's run of a client's scan over the wire to a standalone node, the cell on the scan's own client and link: within the budget beside a scan of archived rows, ~~**over it beside a scan of resident rows, which fills the link**~~ and since 2026-11-14 beside a scan of resident rows too, its reads judged against their twin ([item 390](../../appendix/resolved/resident-scan-fills-the-link.md), ~~the user's to decide~~ its link's part cured by [F147](../../features/scan-link-pace.md); ~~still over on the node's own cost~~ the rest resolved as [item 391](../../appendix/resolved/paced-scan-reads-and-inserts.md)). An exit, not a unit test. **Lab exit**, recorded in [M24's exit](m24-exit.md) and held at [its confirmation](link-pace.md#the-confirmation) |
 | `a_scan_never_causes_a_resident_eviction` | M23 | A scan of a table larger than memory moves no `Resident` counter |
 | `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` | M23 | A page that cannot draw within 250 ms is refused `Shedding`, and nothing is allocated past the budget |
 | `a_scan_reads_only_in_idle_time_or_its_trickle` | M23 | With a foreground read always in flight, a scan reads at its trickle and no faster |

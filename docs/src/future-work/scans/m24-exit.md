@@ -18,7 +18,9 @@ once, no cell operation failed, both hosts identical to their snapshots after.
   shards were each under a quarter of a core meanwhile. It is filed as
   [item 390](../../appendix/resolved/resident-scan-fills-the-link.md),
   and **whether M24 is delivered with it is [the user's to decide](#for-the-user-to-decide)**: M24
-  is not marked delivered by this record.
+  is not marked delivered by this record. Decided since: the node paces a scan's answers by a share
+  of its link ([F147](../../features/scan-link-pace.md)). M24 was delivered on 2026-11-14, after
+  [the confirmation](link-pace.md#the-confirmation) ran this resident half again on the cure.
 - **The step clause misses in the resident arms alone**: 34 and 77 of 10,000 scan steps passed
   100 µs there, nine in ten of them encode steps on their own cpu, the longest 0.8 ms.
 - **What a body costs**, a scan alone: a row costs the client 0.69 µs in rows and 0.77 in
@@ -284,13 +286,25 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
    **Decided with the user on 2026-11-13: the first**, as a share of the link's speed
    ([F147](../../features/scan-link-pace.md)). Its sweep ([the record](link-pace.md)) cured the link's
    part, item 390, and found ~~the node's own cost~~ what is left beneath it,
-   [item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node),
-   which M24 now waits on.
+   [item 391](../../appendix/resolved/paced-scan-reads-and-inserts.md),
+   which M24 ~~now waits~~ waited on. **Resolved by [the confirmation](link-pace.md#the-confirmation)**
+   (2026-11-14): the exit's resident half was run again over eight rounds at the default share, on
+   [item 392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)'s fix, with the scan's twin in every
+   round.
+   - The cell's inserts held the budget at the median, at 1.00 to 1.04 times.
+   - Its reads overlapped the twin's, a paced bulk flow of the scan's rate, against which the user decided the
+     read clause is judged.
+   - M24 is delivered.
 2. **The step clause in the resident arms**: 34 and 77 steps in 10,000 past 100 µs, encode steps on
    their own cpu. M23 read this clause with its remainders apart
    ([Resolved #350](../../appendix/resolved/encode-copy-deadline.md)'s Still open is the same kind);
    whether these are that remainder or a cost of the link being full was not separated here.
-3. **Item 386's cure**, priced above.
+   **Decided with the user on 2026-11-13**: the clause is read as M23 read it, with its remainder kept apart. At the
+   confirmation 100 to 139 steps in 10,000 passed, 92 to 96% of them encode steps on their own cpu, and the remainder
+   is filed as
+   [O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety),
+   after M24.
+3. **Item 386's cure**, priced above. **Decided with the user on 2026-11-13**: it stays open after M24.
 
 ## Limitations
 

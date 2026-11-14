@@ -35,7 +35,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | Before M22 | ✅ The contract agreed, 2026-10-29 | P20–P26 | — |
 | M22 | ✅ The harness and the facts: the bench's scan, the fixture's oracle, the baseline, delivered 2026-10-30 (F122) | — | The bench's scan kind and `scan` event |
 | M23 | ✅ The walk rebuilt for load, the drivers moved onto it, judged by the budget and, since W42, by a scan's own rate and cost, delivered 2026-11-04 (F123 to F130) | Q33, Q34, Q37's default, Q62 | The scan class, the budget, device pacing, an admission class; one operation a record read, merges written in key order |
-| M24 | Scans on one node: the frames, the client, SHQL, the grant | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
+| M24 | ✅ Scans on one node: the frames, the client, SHQL, the grant, delivered 2026-11-14 (F140 to F147) | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | Q38, ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | A listing's fields kept apart from inline bytes (X19's decision) |
 | M27 | Ordered scans by declared order | Q40 | — |
@@ -213,6 +213,26 @@ design.
 
 ### M24. Scans on one node
 
+**Delivered** (2026-11-14), as [F140](../../features/scan-frames.md) to [F146](../../features/shql-scan.md), with
+[F147](../../features/scan-link-pace.md)'s pace. It brought:
+
+- a scan's frames, token and grant;
+- its pages over a shard's tablets, a sorted partition split across them, and its answer in rows;
+- the page on the wire, the client's driver and SHQL's `SCAN`;
+- a scan's answers paced by a share of their link.
+
+Its exit was run on the lab ([the record](m24-exit.md)). It was run again at the default share on
+[item 392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)'s fix, with a twin of the scan in every round
+([the confirmation](link-pace.md#the-confirmation)).
+
+It closed on the decisions taken with the user ([2026-11-13](link-pace.md#decided-with-the-user-2026-11-13)):
+
+- the read clause beside a resident scan is judged against that twin, and its arms overlapped it;
+- the insert clause held at the median, at 1.00 to 1.04 times;
+- the step clause is met with its remainder apart, after M24
+  ([O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety));
+- [item 386](../../appendix/known-issues.md#386-a-scan-asks-more-pages-of-a-connection-than-its-node-serves-on-a-node-of-more-than-a-few-executors) stays open after it.
+
 **Closed before it.** Q35, what an answer carries, ✅ settled 2026-11-06 with the user
 ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)); Q36, the cursor and the frames,
 ✅ settled the same day by design ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06));
@@ -283,8 +303,13 @@ asks of the link is [the user's to decide](m24-exit.md#for-the-user-to-decide).
 ([F147](../../features/scan-link-pace.md), 25% unless set). [Its sweep](link-pace.md#the-sweep) cured the link's
 part: at a quarter the cell's read median is its own and its p99s fall from 3.33 and 1.59 times to 2.07 and
 1.16. No share holds the budget: a resident scan costs the reads beside it ~~on its node~~ about 0.4 ms at p99 at any
-rate ([item 391](../../appendix/known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)).
-**M24 stays open behind item 391**, and its exit's resident half is run again once 391 is cured.
+rate ([item 391](../../appendix/resolved/paced-scan-reads-and-inserts.md)).
+~~**M24 stays open behind item 391**, and its exit's resident half is run again once 391 is cured.~~
+Item 391's insert part was a scan's unpaced reads of its map, cured by
+[Resolved #392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md), and its read part is titan's network
+path, judged against a twin. [The confirmation](link-pace.md#the-confirmation) ran the exit's resident half again over
+eight rounds on 2026-11-14 and held both, and **M24 is delivered**
+([Resolved #391](../../appendix/resolved/paced-scan-reads-and-inserts.md)).
 
 *Not at this gate*: a cluster, a listing, an ordered scan.
 

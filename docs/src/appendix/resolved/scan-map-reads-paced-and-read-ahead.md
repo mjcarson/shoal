@@ -2,7 +2,7 @@
 
 ## Symptom
 
-Chasing [item 391](../known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node)'s
+Chasing [item 391](paced-scan-reads-and-inserts.md)'s
 insert part on the lab (2026-11-13), titan's NVMe counters said what the scan's own figures did not. Beside a scan of a
 million resident rows, which its figures said read no archive (`reads` and `archived` 0 on every shard), the node read
 its drive hundreds of times a second, in reads of 7 to 14 KB. The rate followed the scan's own:
@@ -117,13 +117,16 @@ Through a node in process, a walk of 8,000 partitions in 4,096 pages read the ma
 ## Still open
 
 - ~~Whether item 391's insert part holds W7's budget with the fix, which the lab's rounds measure next~~ It does
-  ([the rounds](../../future-work/scans/link-pace.md#the-fix-on-the-lab)); O179's slice is measured again after it, as
-  decided with the user.
+  ([the rounds](../../future-work/scans/link-pace.md#the-fix-on-the-lab)), and M24's confirmation held it over eight rounds:
+  1.00 to 1.04 at the median beside every resident scan, titan's NVMe at 14 to 43 reads a second
+  ([the confirmation](../../future-work/scans/link-pace.md#the-confirmation), [Resolved #391](paced-scan-reads-and-inserts.md)).
+  O179's slice is measured again after it, as decided with the user.
 - ~~Beside a scan that no longer reads its drive the cell's reads rise more than before, 2.2 times second by second against
   1.9, outside the node's threads: item 391's read part.~~ Set beside its twin in the same rounds, the rise is a paced bulk
   flow's of the scan's rate within its spread, 2.07 [2.03, 2.25] second by second against the twin's 1.88 [1.83, 2.58]
   ([the read part beside its twin](../../future-work/scans/link-pace.md#the-read-part-beside-its-twin)): item 391's read
-  part, titan's network path under a steady quarter of its link.
+  part, titan's network path under a steady quarter of its link. The confirmation's eight rounds held it beside the twin,
+  and item 391 is resolved.
 - The cache fills only when walks run, but holds up to `scan_cache_bytes` a table a shard: on a node of many tables and
   shards that is map memory a node's floor counts ([item 338](resident-floor-reserve.md)).
 - A walk of a single tablet reads ahead past it into pages it may never use, one 64 KiB read where it read 8 to 12 KiB;
@@ -146,7 +149,7 @@ Through a node in process, a walk of 8,000 partitions in 4,096 pages read the ma
 
 ## Related
 
-- [Item 391](../known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node),
+- [Item 391](paced-scan-reads-and-inserts.md),
   whose insert part this is, and [the record](../../future-work/scans/link-pace.md#item-391-placed) that placed it.
 - [F76](../../features/paged-archive-map.md), the paged map whose runs the walk reads.
 - [F118](../../features/scan-budget.md), [F119](../../features/scan-pacing.md) and

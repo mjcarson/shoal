@@ -1564,6 +1564,12 @@ cargo test -p shoal --test scans a_scan_takes_connections_of_its_own
 # (item 391's diagnostic). The record is docs/src/future-work/scans/link-pace.md
 PACE_ONLY=1 ROUNDS=4 LAB=target/lab/link-pace-sweep OUT=shoal-spike-scan/results/link-pace/sweep BUILD=$PWD/target/lab/m24-exit/wt \
     sh shoal-spike-scan/results/m24-exit-lab.sh start
+# and M24's confirmation (2026-11-14, Resolved #391): CONFIRM=1 runs the exit's resident half again at the default share,
+# eight rounds, another client's cell from OTHER_HOST and in every round the scan's twin, the cell alone beside CONFIRM_BULK
+# bytes a second from titan with no Shoal in it, which W7's read clause beside a resident scan is judged against; rounds 1 to
+# 4 run the archived arms too, and the report sets each resident arm beside the twin
+CONFIRM=1 LAB=target/lab/link-pace-confirm OUT=shoal-spike-scan/results/link-pace/confirm BUILD=$PWD/target/lab/m24-exit/wt \
+    sh shoal-spike-scan/results/m24-exit-lab.sh start
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

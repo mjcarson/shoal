@@ -60,7 +60,8 @@ added. The link no longer holds the cell's median, and its read p99 is two third
 p99 is back to within a sixth of its own, and titan's NIC's softirq is down from 38% of its cpu to
 10%. What is left does not move with the share, and another client's cell shows it as the scanner's
 own does: ~~the node's own cost~~ placed since by a diagnostic: the reads' part titan's network path, any paced flow
-out of its NIC costing as much, and the inserts' part the scan's own, item 391 below.
+out of its NIC costing as much, and the inserts' part the scan's own, item 391 below, resolved since
+([Resolved #391](paced-scan-reads-and-inserts.md)).
 
 ## The fix
 
@@ -69,7 +70,8 @@ scan's answers to a share of the link they leave by, 25% unless set, the share c
 user from the sweep.
 
 The item is resolved as the link's part, also decided with the user once the sweep had run. The
-node's part is item 391, which M24 now waits on.
+node's part is item 391, which M24 ~~now waits~~ waited on. M24 was delivered once item 391 was resolved on
+2026-11-14.
 
 - A node reads its interfaces' speeds at its start.
 - Every connection writing a scan's answer is paced by its own write relay. Its part is
@@ -102,10 +104,14 @@ F147's page says more of each.
 
 ## Still open
 
-- **What a paced resident scan still costs the foreground**, which no share removes: about 0.4 ms on the cell's
+- ~~**What a paced resident scan still costs the foreground**, which no share removes: about 0.4 ms on the cell's
   read p99, which any paced flow out of the lab's NICs costs as much, and its inserts at 1.27 times, the scan's own,
-  [item 391](../known-issues.md#391-beside-a-paced-scan-of-resident-rows-the-foregrounds-reads-wait-in-its-hosts-network-path-and-its-inserts-on-the-node).
-  So W7's budget is still not held beside a resident scan, and M24 waits on it.
+  [item 391](paced-scan-reads-and-inserts.md).
+  So W7's budget is still not held beside a resident scan, and M24 waits on it.~~ Resolved as
+  [item 391](paced-scan-reads-and-inserts.md) on 2026-11-14:
+  - The inserts' part was a scan's unpaced reads of its map, cured by Resolved #392.
+  - The reads' part is titan's network path, judged against a paced flow of the scan's rate.
+  - M24's confirmation held both beside a resident scan, and M24 is delivered.
 - **A client on a slower link than its node's** is not protected by a share of the node's link, and
   M25's many nodes answering one client add up on the client's: a client's own asked pace is in
   [the todos](../todos.md#a-clients-own-asked-pace-for-its-scans).

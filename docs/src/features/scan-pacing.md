@@ -173,7 +173,7 @@ The two are kept apart, and the limitation is recorded.
   every read of its archive map's runs takes its bytes from its device's pace and a place among its
   scan reads, as its reads of records do, and reads sixteen pages ahead for its walk's next pages.
   Unpaced, they were a resident scan's every read of its device, a few hundred a second beside the
-  intent logs' fdatasyncs, and item 391's insert part.
+  intent logs' fdatasyncs, and [item 391](../appendix/resolved/paced-scan-reads-and-inserts.md)'s insert part.
 - **A record looked up again after its archive moved** is read on what its first ~~credit~~ take was
   for.
 - ~~**A page's last credit's unused part is not given back**: at most 64 KiB a page, and since
