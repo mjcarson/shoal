@@ -31,9 +31,20 @@ side:
    half to five times a 970 EVO's bytes ([F128](../../../docs/src/features/device-time-pace.md): 0.65 ms of
    its time a MiB against 2.3, and up to the byte ceiling of 100 MiB a second against the 19.8 a 970 EVO read
    at M23's exit), so 60 to 70% is where it would stop.
+
+   *Noted after the QUICK pass, before any full round:* europa answered 84% of the pages on both sides at a
+   tenth of `Big`, past where 1 said it would stop; its whole scan beside the cell took 5.8 and 6.0 s. The
+   prediction stands as written, to be read on the full rounds.
 2. **Option 1 reads leaders' copies only at the end.** Under `followers` a copy that leads answers under a
    quarter of the pages beside the cell, all of them tablets europa took once it had read every tablet it
    follows; under `voters` 30 to 50%, from the deal on.
+
+   *Amended after the QUICK pass (2026-11-14, one round a side, `Big` at a tenth), before any full round:*
+   europa answered 84 and 85% of the pages, so once nothing it follows waited it took the tablets it leads
+   from the others' lanes, and a leading copy answered 48% of the pages beside the cell under `followers`
+   (55% alone) against 60% under `voters` (70% alone). So option 1 reads leaders' copies where a faster
+   member runs out of followers' work, not only at the end: under `followers` 35 to 60% of the pages
+   beside the cell, under `voters` 10 to 15 points more, the ranges disjoint. Nothing else is changed.
 3. **The two sides read as fast.** Both are bound by the same devices' shares, and europa may take a tablet it
    leads under `followers` as soon as nothing it follows waits: the scan's time beside the cell and Big alone's
    rate overlap between the sides.

@@ -624,6 +624,7 @@ flowchart LR
         I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
         I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
         I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
+        I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
         O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
         O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
         O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
@@ -1117,6 +1118,7 @@ flowchart TB
         I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
         I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
         I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
+        I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
         O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
         O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
         O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional

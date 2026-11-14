@@ -45,7 +45,8 @@ while let Some(summary) = rows.next().await {
 
 | On `client.scan(...)` | Means |
 | --- | --- |
-| `.level(ReadLevel)` | `One` or `Quorum`, the table's read policy unless named ([C6](../../distributed/reads.md)) |
+| `.level(ReadLevel)` | `One` or `Quorum`, the table's read policy unless named ([C6](../../distributed/reads.md)). Since [Q38](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14) a policy is resolved once, from the route table at the scan's start, and the scan reads every page at it |
+| `.after(token)` | Since Q38, for M25: a session token a write answered with, at most sixteen, each the floor of its group from the scan's first page, so the scan reads that write at either level; a token of another cluster or table is refused before any page is sent, and one whose tablet an answer puts in another group ends the scan `UnknownLineage` ([W6](distribution.md#floors-and-barriers)) |
 | `.page(rows, bytes, work)` | A page's bounds ([W4](cursor-and-pages.md#bounds-and-short-pages)) |
 | `.streams_per_shard(n)` | Up to two unless named; a shard's admission has the last word ([W6](distribution.md#streams)) |
 | `.partitions()` | An unfiltered, unprojected scan answered in partitions as the walk hands them out, the client decoding them into the same rows: the shard spends less and the client more, and a filter or a projection refuses it by name ([W4](cursor-and-pages.md#the-body-rows-or-partitions-on-request), [Q35](contract.md#q35-what-a-scans-answer-carries-2026-11-06)). The body it is answered in is built since [F132](../../features/whole-partitions-in-answers.md); the option and its refusals are M24's |

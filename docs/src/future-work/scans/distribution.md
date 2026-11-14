@@ -27,7 +27,13 @@ refusal makes the driver do.
   `Quorum` is the same copy after a `ReadIndex` barrier from its group's leader and its own apply
   through it, so every write acknowledged before the read began is visible; a follower serves it.
 - **The walk refuses a copy that is not whole by name**, `StaleTopology`, `Unavailable` or
-  `Quarantined`, and admits a learner's copy (`shoal-core/src/server/shard/walk.rs:715-729`).
+  `Quarantined`, and admits a learner's copy (`walk_host` and `walk_copy`,
+  `shoal-core/src/server/shard/walk.rs:1908-2013`, which this page cited at `:715-729` until the code
+  moved). A copy behind a page's floor is refused at once, and no walk takes a read barrier: only a get
+  does (`await_read_barrier`, `shoal-core/src/server/shard/reads.rs:224-352`).
+- **The route table names no learner.** A tablet's replicas are a move's published configuration or the
+  rule's (`RouteTable::from_frame`, `shoal-proto/src/shared/routes.rs:143-165`); a move's destination is
+  named nowhere until the move is published, and `frame.moves` is never read.
 - **Peers do not stream.** A forward's answer between nodes is one peer frame
   ([F73](../../features/bodies-across-frames.md)).
 
@@ -98,7 +104,15 @@ flowchart TD
 ```
 
 - **Voters only.** A learner's copy is a copy being brought current. The walk reads one for a move's
-  copier, which knows it; a client's scan does not.
+  copier, which knows it; a client's scan does not. Since [Q38](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)
+  (2026-11-14, by design) both ends hold it: the client asks only copies its route table names, which
+  never names a learner, and the node refuses a client's page a tablet whose copy is not a voter,
+  `Unavailable` by name, so a client with a stale map asks another. A copy is not a voter when its
+  map's spec marks it a learner (`GroupSpec::learner`, `shoal-core/src/server/map.rs:135-140`) or when
+  its membership as last applied (`MachineState.membership`) names its node no voter: between a move's
+  change of membership and its publication the destination is a voter in its group and a learner in the
+  map, and the source the other way round, so the two checks together refuse both. A driver's walk keeps
+  admitting a learner's copy.
 - **Followers first.** A group's leader carries its writes and its strong reads; a follower carries
   neither, so a scan on a follower leaves the leader's queue alone. The shard a follower is on still
   leads other groups, which is why the scan class exists on every shard ([W7](isolation.md)).
@@ -108,8 +122,11 @@ flowchart TD
 - **What followers first costs, measured.** X16's bench driver asked followers first, and europa,
   which leads most groups at `lead_weight: 2`, answered about a quarter of the pages with its Optane
   idle 84% of the time: a scan about 1.18 times slower than one its members shared alike
-  ([W42](scan-speed.md#the-gap-factor-by-factor)). A driver that weighs a leader's spare device
-  against its queue is M25's choice to make with that figure beside it.
+  ([W42](scan-speed.md#the-gap-factor-by-factor)). ~~A driver that weighs a leader's spare device
+  against its queue is M25's choice to make with that figure beside it.~~ The user asked for the choice
+  measured (2026-11-14): [X38](copies-two-ways.md) sets followers then leaders against every voter
+  alike, both dealing every tablet once to a lane a member and letting a member take what the others
+  have not begun, which is what removes the idle device whichever copies are preferred.
 - **Quarantined copies are skipped** by the route table's own bits, as a read at `One` skips them.
 
 ### Streams
@@ -154,12 +171,42 @@ the scan reached it is visible to every page of it: a barrier on every page woul
 promise ([W13](contract.md#the-contract)). A caller's session tokens are honoured as a read honours
 them: a page of a token's group waits for its index.
 
+**How each is served, settled by Q38** ([the record](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14), 2026-11-14, by design):
+
+- **The level** is the caller's, else the table's read policy, resolved once by the client at the scan's
+  start from its route table (`strong_reads`), sent on every page and kept in its token, so a policy
+  changed mid-scan cannot read some groups at `One` after others at `Quorum`. A page that names none
+  (its level byte 0, another client's) is resolved by the node from the committed policy, as a get's
+  level is (`read_plan`, `shoal-core/src/server/shard/reads.rs:143-208`).
+- **At `One`** a page reads its copy's committed, applied state at or above each group's floor, with no
+  barrier. A copy behind a floor waits for its apply to reach it for at most 250 ms (`FLOOR_WAIT`) on
+  the page's task, never its shard's loop, and then refuses the group's tablets `Unavailable` with its
+  applied index: a lag of a few entries after a page moved copies is waited out, and a copy restarted
+  far behind its floor sends the driver to another copy at once rather than a deadline later. A copy
+  whose writes a full disk froze cannot apply, so it refuses at once, as a get does.
+- **At `Quorum`** a group's barrier is the one a get takes (`read_barrier`, `reads.rs:965-1125`): the
+  copy's own handle when it leads, `ReplicateKind::ReadBarrier` to the leader when it follows, and a
+  lease only where `lease_reads` holds one ([F100](../../features/lease-reads.md)). The barriers of the
+  groups one page reads are taken together on its task, where a get takes its groups' one after another,
+  so a page waits one round, not one a group. A barrier that cannot be taken, `QuorumUnavailable`,
+  `Timeout`, or no leader found past its hint, refuses that group's tablets `Unavailable`, which the
+  driver asks again; `ScanAnswer`'s refusals stay F140's four.
+- **A session token is a floor the scan begins with** (`.after(token)`, at most sixteen, a read's own
+  bound): a group and an index, sixteen bytes in `ScanPage` as any floor is, at either level. The
+  client refuses a token of another cluster `WrongCluster` and one of another table `InvalidRequest`
+  before any page is sent, and ends the scan `UnknownLineage` once an answer puts a token's tablet in a
+  group other than the token's, as a read refuses a token of another lineage. A token's floor rides the
+  resume token like any other floor.
+- **A floor comes from an answer or a caller's token, never from the route table's group ids**, which
+  choose a leader and nothing else: a frame lags a move.
+
 ### When a page is refused
 
 | A page or a tablet answered | The driver |
 | --- | --- |
 | `StaleTopology`: this node holds no copy of the tablet | Waits for the next pushed map, chooses again, and asks the tablet's new copy from its cursor and its group's floor |
-| `Unavailable`: the copy is starting, down, installing, or behind the floor | Asks another copy of the tablet from its cursor and floor; if none is left, waits and asks again, and ends the scan by name once every copy has refused the tablet past its patience, a minute unless the caller names one |
+| `Unavailable`: the copy is starting, down, installing, behind the floor past its 250 ms wait, not a voter, or its group's barrier could not be taken | Asks another copy of the tablet from its cursor and floor; if none is left, waits and asks again, and ends the scan by name once every copy has refused the tablet past its patience, a minute unless the caller names one |
+| An answer puts a caller's session token's tablet in another group | Ends the scan `UnknownLineage`, as a read refuses a token of another lineage |
 | `HostedElsewhere`: another shard of the node hosts the tablet | Asks the node for it in a stream of its own, from its cursor and its group's floor: a stale map on a cluster, and how a standalone node's shards are found |
 | A page with a group's boundary below the floor the driver holds for it | Drops the page whole, none of its rows handed on, and asks it again with the floor |
 | `Quarantined` | Asks another copy |
@@ -227,10 +274,17 @@ Nothing. A client that never scans holds the same route table it holds today.
 
 ## Invariants to uphold
 
-- **A page goes only to a copy the client's map names, and only to a voter.**
+- **A page goes only to a copy the client's map names, and only to a voter**, and a node answers a
+  client's page only from a copy that is a voter by its map and by its own applied membership.
 - **A group's floor never lowers**, and a page of a group is read at or above it, on any copy.
 - **A refused tablet is asked again from its cursor and its group's floor**, never from its start.
-- **One barrier a group at `Quorum`**, before the group's first page is read.
+- **One barrier a group at `Quorum`**, before the group's first page is read, taken as a get's is,
+  never on a shard's loop, and never a lease the leader does not hold (`Lease::holds_for_reads`).
+- **A floor is waited for briefly, and never on a shard's loop**: a copy behind one waits at most
+  `FLOOR_WAIT`, then refuses.
+- **A scan's level is resolved once**, at its start, and every page and its token carry it.
+- **A caller's token is a floor, never ignored**: refused before any page for another cluster or table,
+  and ending the scan by name for another lineage.
 - **No server holds a scan between pages.**
 
 ## Prerequisites
@@ -254,6 +308,9 @@ node by the fixture, which checks every partition is handed out once.
 | `a_scan_never_reads_below_its_groups_floor` | M25 | A copy restarted behind the floor is refused, and the scan carries on |
 | `a_quorum_scan_takes_one_barrier_a_group` | M25 | One barrier before a group's first page, none after; since [Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06) a group read by a stream before the driver learned its tablets' group takes at most one more, and none once it is learned |
 | `a_scan_never_reads_a_learner` | M25 | A learner's copy is never asked |
+| `a_learners_copy_refuses_a_scan_page` | M25 | Since Q38: a node refuses a client's page a tablet whose copy its map marks a learner, or its applied membership names no voter, `Unavailable` by name, while a driver's walk still reads it |
+| `a_page_waits_briefly_for_its_floor_then_refuses` | M25 | Since Q38: a copy a few entries behind a floor answers once it has applied them; one behind it past 250 ms refuses `Unavailable` with its applied index, and a frozen one refuses at once |
+| `a_failed_barrier_refuses_its_groups_tablets_for_now` | M25 | Since Q38: at `Quorum` a group whose leader cannot confirm a barrier has its tablets refused `Unavailable`, and the page's other groups are answered |
 | `a_scan_resumes_from_its_token_after_the_client_restarts` | M25 | A fresh client with the token finishes the scan, nothing twice and nothing missed |
 
 ## Related

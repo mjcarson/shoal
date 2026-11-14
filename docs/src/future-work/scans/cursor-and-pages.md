@@ -124,7 +124,7 @@ byte.
 | 40..48 | Fingerprint | The table's own (`table_fingerprint_of`), or the bucket's; one that is not the node's is refused `WrongFingerprint` |
 | 48..56 | Layout | The `PARTITION_LAYOUT` the client reads, when it asks for partitions, and zero otherwise; a layout the node does not write is refused `UnknownLayout` before anything is read |
 | 56 | Target kind | 1 a table, 2 a bucket's listing, refused by name before [M26](milestones.md#m26-listing-a-buckets-objects) |
-| 57 | Level | `ReadLevel::from_byte`: 0 the table's policy, 1 `One`, 2 `Quorum` ([C6](../../distributed/reads.md)) |
+| 57 | Level | `ReadLevel::from_byte`: 0 the table's policy, 1 `One`, 2 `Quorum` ([C6](../../distributed/reads.md)). Since [Q38](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14) the client resolves the policy once, at the scan's start, and sends 1 or 2 on every page; a node resolves a 0 from its committed policy, as it resolves a get's |
 | 58 | Body | 0 rows, 1 partitions ([below](#the-body-rows-or-partitions-on-request)) |
 | 59 | Tablet bits | `TABLET_BITS`, 12. A node whose tablets are cut otherwise refuses the page by name, so a later split of tablets is a value here and not a frame; since F140 such a page is read no further than its head, since the bitmap's length follows the bits |
 | 60..62 | Flags | Bit 0 `GROUPS`: answer with each requested tablet's group ([below](#which-group-a-tablet-is-in)). Every other bit zero |
@@ -144,7 +144,7 @@ Then, in this order, each length known from the head before any section is read:
 | --- | --- | --- |
 | Tablets | 2<sup>bits</sup> / 8, 512 | A bitmap of the tablets the page may read, at least one |
 | Cursors | 16 each | A key (8), its position's length (2), its flags (2) and four reserved bytes: the last key covered in a tablet the scan left part way, ascending, at most one a tablet, each in a requested tablet. The position's length and the flags are zero at M24 ([the cursor](#the-cursor-and-the-resume-token)) |
-| Floors | 16 each | A group (8) and the highest boundary the scan has seen in it (8), each group once, ascending by group since F140, which is how once is held |
+| Floors | 16 each | A group (8) and the highest boundary the scan has seen in it (8), each group once, ascending by group since F140, which is how once is held. Since Q38 a caller's session token is a floor too, its group and index, before any page has read the group |
 | Positions | The cursors' positions' lengths, padded to 16 | ~~Empty at M24~~ Each cursor's position, one after another, since X19: the last sort key handed out of the partition at the cursor's key, in its table's archived form, at most 1,024 bytes (`SCAN_MAX_POSITION_BYTES`); a page never stops after a row whose sort key encodes past that |
 | Spec | Spec length, at an offset of the body that is a multiple of 16 | The table's archived `{Table}Scan`: its `R::Filters` and its `R::Projection`, the shapes a get carries ([Query Execution](../../tables/query-execution.md)), validated with bytecheck as that table's type in a buffer aligned to 16. The derive generates it ([W10](api.md#the-client)), so its layout moves with `CLIENT_WIRE_VERSION`, as a get's does |
 
@@ -377,6 +377,20 @@ floors of its tablets' groups, at most 255, and a shard applies each only to the
 on its copy, setting aside a floor of a group none of them is in. **At `Quorum`, a group the page names
 no floor for takes the barrier** ([W6](distribution.md#floors-and-barriers)), and its boundary becomes
 the floor; ~~a bit asking for a barrier~~ no bit asks for one.
+
+Since [Q38](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14) (2026-11-14, by design):
+
+- **A copy behind a floor waits briefly**, for its apply to reach it, at most 250 ms (`FLOOR_WAIT`) on
+  the page's task, then refuses the group's tablets `Unavailable` with its applied index; a copy a full
+  disk froze refuses at once.
+- **A group's barrier is a get's** (`read_barrier`): taken through the copy's own handle when it leads,
+  through `ReplicateKind::ReadBarrier` when it follows, the page's groups' barriers together, and the
+  copy's apply waited for through it within the page's deadline. One that cannot be taken refuses the
+  group's tablets `Unavailable`.
+- **A copy that is not a voter refuses the page's tablets of its group `Unavailable`**: its map's spec
+  marks it a learner, or its membership as last applied names no voter of its node.
+- **A caller's session token is a floor the request carries from the scan's first page**, so the first
+  page of its group reads at or above its index and, at `Quorum`, still takes the group's barrier.
 
 #### Which group a tablet is in
 
@@ -686,6 +700,9 @@ a page puts on the wire against the rows it hands out are counted in every run (
 | `a_pages_answer_holds_its_draw_until_written` | M24 | A client that reads nothing: its page's answer stays drawn from its shard's scan budget until written, and the shard's other scan pages shed rather than its memory grow |
 | `a_cluster_answers_no_scan_before_its_activation` | M25 | Below the activated version every page is refused by name |
 | `a_page_below_a_known_floor_is_dropped_and_asked_again` | M25 | A tablet whose group the client had not learned, read on a copy behind the group's floor: the page is dropped whole, none of it handed out, and asked again with the floor |
+| `a_scans_level_is_resolved_once_at_its_start` | M25 | Since Q38: a scan naming no level reads at its table's policy as the route table had it at its start, every page and its token carrying it, though the policy changes under it; a page naming none is read at the node's committed policy |
+| `a_session_token_is_its_groups_floor` | M25 | Since Q38: a scan given a token after a write reads that write at `One` on a copy that had not applied it when the page arrived, the page waiting for it; a token of another cluster or table is refused before any page is sent |
+| `a_token_of_another_lineage_ends_a_scan_by_name` | M25 | Since Q38: an answer placing a token's tablet in another group ends the scan `UnknownLineage`, none of the page handed on |
 
 ## Related
 
