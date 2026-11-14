@@ -61,3 +61,34 @@ If 3, 4 and 5 hold, the rule reads a tie and takes option 1, W6's direction, sin
 measured cost. If option 3 is faster by disjoint ranges with every cell and paced figure overlapping, option 3
 is taken. If option 3 is faster and some figure is worse by disjoint ranges, the result goes to the user. If 1
 fails, the lanes and their taking are what to look at first, before either side's copies.
+
+## The control at the commit, written after the rounds and before it ran (2026-11-14)
+
+X38's sixteen side-rounds read Big beside the cell in 28.2 and 28.4 s and Keyword in 4.95 and 4.8, at the
+median, the sides overlapping. The rule reads a tie, so option 1 is taken; nothing below changes that. But
+the guides are from other builds:
+
+- M23's rounds again (2026-11-03) took 223 s beside the cell;
+- O147's side A (2026-11-10, the product's defaults then) took 82.7 s [73.8, 88.5], with Big alone at 65,910 a
+  second and europa answering 0.24 of the pages;
+- O152 (2026-11-09) scanned Keyword beside the cell in 141 s.
+
+M24's work and item 392 landed after all three. So the run cannot say how much of the change is the driver's
+dealing and taking and how much the build. W42's factor B ("member shares, 1.18 at least") needs a number at
+one commit.
+
+The control: the same worktree, cluster and harness, `BIG_ONLY=1` then `KEYWORD_ONLY=1`, `AB_SIDES=1`,
+`AB_ORDER="A B B A"`, side A `--scan-copies rotated` (today's default, one shared queue and a follower rotated by
+the tablet) and side B `--scan-copies followers`, four side-rounds a leg.
+
+6. **The rotated driver finishes at the slowest device's pace.** Europa answers 0.2 to 0.3 of Big's pages beside
+   the cell on side A, as at O147. Each 970 EVO then reads about three eighths of `Big`, some 1.1 GiB, at 20 to 26
+   MiB a second, about what X38 measured a Zen1 device reading. Side A's whole scan beside the cell takes 65 to 100
+   s and Big alone reads 50,000 to 75,000 partitions a second, disjoint from side B's, which repeats X38's side A
+   within its ranges.
+7. **The cell sees both alike.** Its read and insert p99 beside `Big` overlap between the sides, as O147's own did
+   with X38's: the pace binds each device's scan reads the same way under either driver.
+8. **Keyword says whether O152's 141 s was the driver.** Side A beside the cell takes at least three times side
+   B's 4.8 to 5.1 s, with europa answering 0.2 to 0.3. Near 141 s means the rotated driver was the cost. Near 15 s
+   means a Zen1 host's loops reading its three eighths of the tablets are the cost, and the build did the rest.
+   Below 15 s refutes this prediction.
