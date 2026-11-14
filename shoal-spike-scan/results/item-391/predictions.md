@@ -301,3 +301,25 @@ the kernel's fdatasync p99 rose 23.4 to 24.2 ms and the cell's inserts held 1.01
 pages read the map once in about twelve, not one in twenty, and took about 27 pages from the cache for each read (30).
 The cell's reads rose 2.78 [2.26, 2.79] times over the window and 2.16 to 2.21 second by second, more than before the fix
 and more than the twin's 1.93, the node's own get p99 rising alike (31). The cell alone was the cell alone (32).
+
+## The read part's predictions (2026-11-14, before any of its rounds)
+
+Decided with the user: the read part is chased next. Beside the scan with the fix the cell's reads rose 2.16 to 2.21 times
+second by second, where before it they rose 1.90 to 1.98 and beside the paced bulk flow with no Shoal in it 1.93 over the
+window, the node's own get wait rising alike. Two places can hold the difference: the scanning client, whose one process
+on cpus 12-15 and 28-31 receives the scan's pages and decodes each whole beside the cell's own work, where the bulk flow's
+sink was a process of its own on cpu 1; or titan's network path, if the scan's flow leaves titan otherwise than the bulk
+flow does. The node is the fix's build. Arms: the 25% scan beside the cell (`p25`); the cell driven from hyperion beside
+the same scan from europa (`other25`); the cell beside two TCP connections from titan to a sink on europa paced together to
+31.25 MB a second, as the scan's are (`bulk25`); and the control, three rounds, none traced. A smaller send was to be a
+third arm, a cap on titan's NIC's largest segment, but titan's r8169 runs with segmentation offload off and generic
+segmentation off with it, so the kernel hands it single packets already and there is no burst for the cap to shorten.
+
+33. **The scan's own client's reads rise as they did with the fix**, 2.1 to 2.3 times second by second.
+34. **Another client's cell rises as the bulk flow costs**, 1.8 to 2.0 times second by second: the difference beside the
+    scan is the scanning client's own work, its pages decoded beside the cell on its cpus.
+35. **The bulk flow costs 1.8 to 2.0 times second by second**, as it did (1.93 over the window).
+36. **The control is flat.**
+
+If 34 is wrong and another client's cell rises as much as the scanning client's, the scan's flow leaves titan otherwise
+than the bulk flow does, and the next arm samples titan's NIC queue, pinned, beside each.
