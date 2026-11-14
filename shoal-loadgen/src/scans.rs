@@ -9,6 +9,12 @@
 //! ([W6](../../docs/src/future-work/scans/distribution.md)), with as many pages in flight as it has
 //! streams. A node alone, whose topology places nothing, holds every tablet.
 //!
+//! Which copies it reads is a choice of the spec's (`--scan-copies`, [`ScanCopies`]), measured by
+//! [X38](../../docs/src/future-work/scans/copies-two-ways.md): every stream taking the next tablet of
+//! one queue and reading it from a follower rotated by the tablet, as every scan before X38 did; or
+//! every tablet dealt once to a member, a follower's copy or any copy, each member's streams reading
+//! its own share and then taking what another member has still to begin.
+//!
 //! This is not the scan of a dataset's file ([`crate::feed::TableScan`]), which reads a table's
 //! rows off the disk the driver runs on; this one reads a table's partitions off the cluster.
 //!
@@ -28,6 +34,9 @@
 //!   refused, never one it was answered, and never below its floor.
 //! - **A scan ends only once no tablet waits and no stream holds one**, since a stream holding a
 //!   tablet may yet put it back.
+//! - **A dealt tablet is taken only by a member holding a copy of it**, once dealt, and under
+//!   [`ScanCopies::Followers`] a member takes one it leads only once none it follows waits anywhere;
+//!   wherever a tablet moves, its cursor and its floor move with it.
 //! - **Nothing here names a table's rows**: a scan names its table by the name the schema spells.
 
 use std::collections::VecDeque;
@@ -118,6 +127,55 @@ pub struct ScanArm {
     pub streams: Option<usize>,
 }
 
+/// Which copies a whole scan reads its tablets from, and how it shares them out over the members
+/// ([X38](../../docs/src/future-work/scans/copies-two-ways.md))
+///
+/// Both dealt choices give each member a lane of its own and streams of its own, its shards' share
+/// of them, so a member whose device reads faster reads more by taking from the others what they
+/// have not begun: they differ only in the copies they prefer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanCopies {
+    /// Every stream takes the next tablet of one queue they share, and reads it from a follower
+    /// rotated by the tablet, its leader last: every scan before X38
+    #[default]
+    Rotated,
+    /// Every tablet dealt to a follower so each member reads an even share, its leader only when
+    /// no follower can be asked; a member that has read its own takes a tablet it follows from
+    /// another's lane, and one it leads only once none it follows waits anywhere
+    Followers,
+    /// Every tablet dealt to any copy so each member reads an even share, its leader as much as a
+    /// follower; a member that has read its own takes any tablet it holds a copy of
+    Voters,
+}
+
+impl ScanCopies {
+    /// Whether this is what every scan before X38 read, which a written spec leaves out so its
+    /// digest is what it was
+    #[must_use]
+    pub fn is_rotated(&self) -> bool {
+        *self == ScanCopies::Rotated
+    }
+}
+
+impl std::str::FromStr for ScanCopies {
+    type Err = String;
+
+    /// A choice by the name `--scan-copies` spells it
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - The name
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "rotated" => Ok(ScanCopies::Rotated),
+            "followers" => Ok(ScanCopies::Followers),
+            "voters" => Ok(ScanCopies::Voters),
+            other => Err(format!("{other:?} is not rotated, followers or voters")),
+        }
+    }
+}
+
 /// One member a scan asks its pages of
 pub struct ScanMember<S: QuerySupport> {
     /// Its name, as the inventory names it, which its figures are kept under
@@ -166,6 +224,8 @@ enum Routes {
 pub struct ScanDriver<S: QuerySupport> {
     /// The members, each with an admin client
     members: Vec<ScanMember<S>>,
+    /// Which copies its scans read, and how they share the tablets out (X38)
+    copies: ScanCopies,
 }
 
 /// What one tablet's walk came to
@@ -178,6 +238,8 @@ enum TabletEnd {
         walk: TabletWalk,
         /// Whether a page of it was answered before the shed, which ends a stream's run of sheds
         answered: bool,
+        /// The member that shed it, by its index here, whose lane a dealt scan puts it back in
+        asked: usize,
     },
     /// The scan was stopped before it was
     Stopped,
@@ -304,6 +366,294 @@ impl TabletQueue {
     }
 }
 
+/// One copy of a tablet a dealt scan may read: the member holding it, by its index among the
+/// driver's, and whether it follows, so is not the leader its routes prefer for the table
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holder {
+    /// The member, by its index here
+    member: usize,
+    /// Whether its copy follows
+    follows: bool,
+}
+
+/// A tablet dealt to a member's lane: its walk as far as it went, and the copies by which any
+/// member may take it up (X38)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Dealt {
+    /// The tablet's walk
+    walk: TabletWalk,
+    /// Its copies this driver can ask, as its routes were at the deal; none when it can ask none,
+    /// so any member may take it and its refusal says why
+    holders: Vec<Holder>,
+}
+
+impl Dealt {
+    /// Whether a member may take this tablet up: it holds a copy, one that follows or leads as
+    /// `follows` asks when it names one; any member, when the tablet has no copy it can ask
+    ///
+    /// # Arguments
+    ///
+    /// * `member` - The member, by its index here
+    /// * `follows` - Whether its copy must follow, lead, or either
+    fn takeable_by(&self, member: usize, follows: Option<bool>) -> bool {
+        self.holders.is_empty()
+            || self
+                .holders
+                .iter()
+                .any(|holder| holder.member == member && follows.is_none_or(|follows| holder.follows == follows))
+    }
+}
+
+/// Deal every tablet once to the lane of a member holding a copy of it, in the order given, so
+/// each member's lane holds an even share (X38)
+///
+/// A tablet goes to the eligible member dealt the fewest so far, ties broken by a draw of the seed,
+/// the tablet and the member. Under [`ScanCopies::Followers`] its followers are eligible, and its
+/// leader only when it has none this driver can ask; under [`ScanCopies::Voters`] every copy is. A
+/// tablet with no copy this driver can ask goes to whichever member was dealt the fewest.
+///
+/// # Arguments
+///
+/// * `order` - The tablets, in the order they are dealt
+/// * `holders` - Each tablet's copies this driver can ask
+/// * `members` - How many members there are
+/// * `copies` - Which copies are eligible
+/// * `seed` - What ties are broken by
+fn deal(
+    order: &[u16],
+    holders: impl Fn(u16) -> Vec<Holder>,
+    members: usize,
+    copies: ScanCopies,
+    seed: u64,
+) -> Vec<VecDeque<Dealt>> {
+    let mut lanes: Vec<VecDeque<Dealt>> = (0..members).map(|_| VecDeque::new()).collect();
+    let mut dealt = vec![0usize; members];
+    for &tablet in order {
+        let holders = holders(tablet);
+        // the members it may be dealt to: its followers first under Followers, every copy else
+        let mut eligible: Vec<usize> = match copies {
+            ScanCopies::Followers => holders
+                .iter()
+                .filter(|holder| holder.follows)
+                .map(|holder| holder.member)
+                .collect(),
+            ScanCopies::Rotated | ScanCopies::Voters => Vec::new(),
+        };
+        if eligible.is_empty() {
+            eligible = holders.iter().map(|holder| holder.member).collect();
+        }
+        if eligible.is_empty() {
+            eligible = (0..members).collect();
+        }
+        // the one dealt the fewest so far, a draw breaking a tie
+        let tie = |member: usize| Seeded::at(seed, (u64::from(tablet) << 16) | member as u64).next_u64();
+        let Some(to) = eligible.into_iter().min_by_key(|member| (dealt[*member], tie(*member))) else {
+            continue;
+        };
+        dealt[to] += 1;
+        lanes[to].push_back(Dealt {
+            walk: TabletWalk::new(tablet),
+            holders,
+        });
+    }
+    lanes
+}
+
+/// The next tablet a member's stream reads: the front of its own lane, else one it may take from
+/// the back of the longest other lane holding one, and whether it was another's (X38)
+///
+/// Under [`ScanCopies::Followers`] a member takes a tablet it follows before any it leads, looking
+/// through every lane for one it follows first; under [`ScanCopies::Voters`] it takes any it holds a
+/// copy of. The back of a lane is what its own streams would reach last.
+///
+/// # Arguments
+///
+/// * `lanes` - Every member's lane
+/// * `member` - The member, by its index here
+/// * `copies` - Which copies it prefers
+fn take_from_lanes(lanes: &mut [VecDeque<Dealt>], member: usize, copies: ScanCopies) -> Option<(Dealt, bool)> {
+    // its own share first
+    if let Some(dealt) = lanes.get_mut(member).and_then(VecDeque::pop_front) {
+        return Some((dealt, false));
+    }
+    // then the others, the longest first, the lowest index breaking a tie
+    let mut others: Vec<usize> = (0..lanes.len())
+        .filter(|other| *other != member && !lanes[*other].is_empty())
+        .collect();
+    others.sort_by_key(|other| (std::cmp::Reverse(lanes[*other].len()), *other));
+    let passes: &[Option<bool>] = match copies {
+        ScanCopies::Followers => &[Some(true), Some(false)],
+        ScanCopies::Rotated | ScanCopies::Voters => &[None],
+    };
+    for follows in passes {
+        for other in &others {
+            if let Some(at) = lanes[*other].iter().rposition(|dealt| dealt.takeable_by(member, *follows)) {
+                return lanes[*other].remove(at).map(|dealt| (dealt, true));
+            }
+        }
+    }
+    None
+}
+
+/// Every tablet once, in an order drawn from the seed and the table, so a scan starts every shard
+/// working and the same seed walks the same order
+///
+/// # Arguments
+///
+/// * `table` - The table, by name
+/// * `seed` - What the order is drawn from
+fn tablet_order(table: &str, seed: u64) -> Vec<u16> {
+    // a Fisher-Yates shuffle, its swaps drawn from the scan's own stream of the seed
+    let mut tablets: Vec<u16> = (0..TABLET_COUNT as u16).collect();
+    let mut draw = Seeded::stream(seed, &format!("scan/{table}"));
+    for at in (1..tablets.len()).rev() {
+        let swap = draw.below(at as u64 + 1) as usize;
+        tablets.swap(at, swap);
+    }
+    tablets
+}
+
+/// How many of a dealt scan's streams each member gets: `streams` shared out by its shards, rounded
+/// to the nearest, at least one a member (X38)
+///
+/// # Arguments
+///
+/// * `streams` - How many pages the scan keeps in flight
+/// * `shards` - Each member's shards
+fn share_streams(streams: usize, shards: &[usize]) -> Vec<usize> {
+    let total = shards.iter().sum::<usize>().max(1);
+    shards
+        .iter()
+        .map(|mine| ((streams * mine + total / 2) / total).max(1))
+        .collect()
+}
+
+/// What a dealt scan's lanes hold
+struct LanesState {
+    /// Each member's lane, by its index here: taken from the front, put back at the end
+    lanes: Vec<VecDeque<Dealt>>,
+    /// How many walks streams hold now, any of which may yet be put back
+    held: usize,
+}
+
+/// The tablets a dealt scan has still to walk, a lane a member (X38)
+struct Lanes {
+    /// What waits and how much is held
+    state: Mutex<LanesState>,
+    /// Woken when a walk is put back or one a stream held is over
+    changed: tokio::sync::Notify,
+    /// Which copies its members prefer when they take from another's lane
+    copies: ScanCopies,
+}
+
+/// Where a scan's streams take their tablets from
+enum Queue {
+    /// One queue every stream shares, its tablets read from a follower rotated by the tablet
+    Shared(TabletQueue),
+    /// A lane a member, each tablet dealt to one (X38)
+    Lanes(Lanes),
+}
+
+/// A tablet a stream took up
+struct Taken {
+    /// Its walk, as far as it went
+    walk: TabletWalk,
+    /// Its copies, which go back with it to a dealt scan's lane; none from a shared queue
+    holders: Vec<Holder>,
+    /// Whether it was taken from another member's lane
+    from_another: bool,
+}
+
+impl Queue {
+    /// The next tablet for a stream, waiting while nothing it may take waits but a stream holds a
+    /// walk it may put back; none once nothing waits and nothing is held, or once `live` says the
+    /// scan is over
+    ///
+    /// # Arguments
+    ///
+    /// * `home` - The member the stream reads for, by its index here, or none for a shared queue
+    /// * `live` - Whether the scan still runs, asked between waits
+    async fn take(&self, home: Option<usize>, live: impl Fn() -> bool) -> Option<Taken> {
+        let lanes = match self {
+            Queue::Shared(queue) => {
+                return queue.take(live).await.map(|walk| Taken {
+                    walk,
+                    holders: Vec::new(),
+                    from_another: false,
+                });
+            }
+            Queue::Lanes(lanes) => lanes,
+        };
+        let member = home.unwrap_or(0);
+        loop {
+            // made before the state is read, so a put back between the two still wakes it
+            let changed = lanes.changed.notified();
+            {
+                let mut state = lanes.state.lock().expect("the scan's lanes");
+                if let Some((dealt, from_another)) = take_from_lanes(&mut state.lanes, member, lanes.copies) {
+                    state.held += 1;
+                    // asked of the member taking it first, wherever its walk stood before
+                    let mut walk = dealt.walk;
+                    walk.at = 0;
+                    return Some(Taken {
+                        walk,
+                        holders: dealt.holders,
+                        from_another,
+                    });
+                }
+                // nothing waits anywhere and nothing can be put back: every tablet's walk is over
+                if state.held == 0 && state.lanes.iter().all(VecDeque::is_empty) {
+                    return None;
+                }
+            }
+            if !live() {
+                return None;
+            }
+            // bounded, so a stopped scan is seen even if nothing is put back
+            let _ = tokio::time::timeout(QUEUE_WAIT, changed).await;
+        }
+    }
+
+    /// Put a held walk back for whichever stream is free next: at the end of a shared queue, or of
+    /// the lane of the member that shed it
+    ///
+    /// # Arguments
+    ///
+    /// * `asked` - The member that shed it, by its index here
+    /// * `walk` - The walk, as far as it went
+    /// * `holders` - Its copies, from when it was taken
+    fn put_back(&self, asked: usize, walk: TabletWalk, holders: Vec<Holder>) {
+        match self {
+            Queue::Shared(queue) => queue.put_back(walk),
+            Queue::Lanes(lanes) => {
+                {
+                    let mut state = lanes.state.lock().expect("the scan's lanes");
+                    let at = asked.min(state.lanes.len().saturating_sub(1));
+                    if let Some(lane) = state.lanes.get_mut(at) {
+                        lane.push_back(Dealt { walk, holders });
+                    }
+                    state.held = state.held.saturating_sub(1);
+                }
+                lanes.changed.notify_waiters();
+            }
+        }
+    }
+
+    /// A held walk is over: walked to its end, failed or stopped
+    fn done(&self) {
+        match self {
+            Queue::Shared(queue) => queue.done(),
+            Queue::Lanes(lanes) => {
+                {
+                    let mut state = lanes.state.lock().expect("the scan's lanes");
+                    state.held = state.held.saturating_sub(1);
+                }
+                lanes.changed.notify_waiters();
+            }
+        }
+    }
+}
+
 /// How a page's ask ended
 enum Asked {
     /// It was answered
@@ -329,13 +679,33 @@ where
     /// * `members` - The members, each with an admin client
     #[must_use]
     pub fn new(members: Vec<ScanMember<S>>) -> Self {
-        ScanDriver { members }
+        ScanDriver {
+            members,
+            copies: ScanCopies::Rotated,
+        }
+    }
+
+    /// This driver, its scans reading the copies a choice prefers (X38)
+    ///
+    /// # Arguments
+    ///
+    /// * `copies` - Which copies its scans read, and how they share the tablets out
+    #[must_use]
+    pub fn with_copies(mut self, copies: ScanCopies) -> Self {
+        self.copies = copies;
+        self
     }
 
     /// The members this driver asks
     #[must_use]
     pub fn members(&self) -> &[ScanMember<S>] {
         &self.members
+    }
+
+    /// Which copies this driver's scans read
+    #[must_use]
+    pub fn copies(&self) -> ScanCopies {
+        self.copies
     }
 
     /// Why a scan cannot be driven through these members, if it cannot: a cluster member whose build
@@ -423,21 +793,16 @@ where
             Routes::Alone => return (0..self.members.len()).collect(),
         };
         // the holders this driver has a client of, by their index here
-        let leader = routes.leader(table, usize::from(tablet)).map(|addr| addr.node);
-        let mine = |member: u16| {
-            let node = routes.members.get(usize::from(member))?.node;
-            self.members.iter().position(|ours| ours.node == Some(node)).map(|at| (at, node))
-        };
-        let holders: Vec<(usize, NodeId)> = routes.holders(usize::from(tablet)).filter_map(mine).collect();
+        let holders = self.holders_of(routes, table, tablet);
         let mut followers: Vec<usize> = holders
             .iter()
-            .filter(|(_, node)| Some(*node) != leader)
-            .map(|(at, _)| *at)
+            .filter(|holder| holder.follows)
+            .map(|holder| holder.member)
             .collect();
         let leaders: Vec<usize> = holders
             .iter()
-            .filter(|(_, node)| Some(*node) == leader)
-            .map(|(at, _)| *at)
+            .filter(|holder| !holder.follows)
+            .map(|holder| holder.member)
             .collect();
         // each tablet starts at another follower, so the tablets spread over them
         if !followers.is_empty() {
@@ -451,6 +816,80 @@ where
             return (0..self.members.len()).collect();
         }
         followers
+    }
+
+    /// The members a tablet's page may be asked of, `first` first when it is among them and the
+    /// rest in the order [`Self::candidates`] tries them: a dealt scan asks the member whose stream
+    /// took the tablet up before any other (X38)
+    ///
+    /// # Arguments
+    ///
+    /// * `routes` - The routes
+    /// * `table` - The table's identity
+    /// * `tablet` - The tablet
+    /// * `first` - The member to ask first, by its index here, if any
+    fn candidates_from(&self, routes: &Routes, table: TableId, tablet: u16, first: Option<usize>) -> Vec<usize> {
+        let mut candidates = self.candidates(routes, table, tablet);
+        // moved to the front, never added: a member that holds no copy any more is asked nothing
+        if let Some(at) = first.and_then(|first| candidates.iter().position(|member| *member == first)) {
+            let member = candidates.remove(at);
+            candidates.insert(0, member);
+        }
+        candidates
+    }
+
+    /// A tablet's copies this driver has a client of, in the routes' order, each with whether it
+    /// follows, so is not the leader the routes prefer for the table
+    ///
+    /// # Arguments
+    ///
+    /// * `routes` - The route table
+    /// * `table` - The table's identity
+    /// * `tablet` - The tablet
+    fn holders_of(&self, routes: &RouteTable, table: TableId, tablet: u16) -> Vec<Holder> {
+        let leader = routes.leader(table, usize::from(tablet)).map(|addr| addr.node);
+        routes
+            .holders(usize::from(tablet))
+            .filter_map(|member| {
+                // a holder this driver has a client of, by its index here
+                let node: NodeId = routes.members.get(usize::from(member))?.node;
+                let at = self.members.iter().position(|ours| ours.node == Some(node))?;
+                Some(Holder {
+                    member: at,
+                    follows: Some(node) != leader,
+                })
+            })
+            .collect()
+    }
+
+    /// Which member each of a dealt scan's streams reads for: `streams` shared out over the members
+    /// by their shards, as the topology lists them, at least one a member (X38)
+    ///
+    /// A scan's default streams, two a shard of every member, give each member two a shard of its
+    /// own.
+    ///
+    /// # Arguments
+    ///
+    /// * `streams` - How many pages the scan keeps in flight
+    fn lane_streams(&self, streams: usize) -> Vec<Option<usize>> {
+        // each member's shards, one for a member the topology does not list
+        let frame = self.members.iter().find_map(|member| member.client.topology());
+        let shards: Vec<usize> = self
+            .members
+            .iter()
+            .map(|ours| {
+                frame
+                    .as_ref()
+                    .and_then(|frame| frame.members.iter().find(|member| Some(member.node) == ours.node))
+                    .map_or(1, |member| usize::from(member.shards).max(1))
+            })
+            .collect();
+        // each member's share, a stream a home
+        share_streams(streams, &shards)
+            .into_iter()
+            .enumerate()
+            .flat_map(|(member, share)| std::iter::repeat_n(Some(member), share))
+            .collect()
     }
 
     /// Scan a table whole once: every tablet walked, `streams` pages in flight, every page
@@ -474,27 +913,44 @@ where
         seconds: &Arc<Mutex<Vec<Window>>>,
     ) -> ScanEnd {
         let started = Instant::now();
-        let routes = Arc::new(Mutex::new(Arc::new(self.routes().await)));
+        let routes = self.routes().await;
         // every tablet once, in an order drawn from the seed, so every shard starts working
-        let mut tablets: Vec<u16> = (0..TABLET_COUNT as u16).collect();
-        let mut draw = Seeded::stream(seed, &format!("scan/{table}"));
-        for at in (1..tablets.len()).rev() {
-            let swap = draw.below(at as u64 + 1) as usize;
-            tablets.swap(at, swap);
-        }
-        let queue = Arc::new(TabletQueue::new(&tablets));
+        let tablets = tablet_order(table, seed);
+        let table_id = TableId::of(table);
+        // one queue every stream shares, or every tablet dealt to a member's lane and each member's
+        // streams its own (X38); a node alone holds every tablet, so nothing is dealt to it
+        let (queue, homes) = match (&routes, self.copies) {
+            (Routes::Table(table_routes), ScanCopies::Followers | ScanCopies::Voters) => {
+                let lanes = deal(
+                    &tablets,
+                    |tablet| self.holders_of(table_routes, table_id, tablet),
+                    self.members.len(),
+                    self.copies,
+                    seed,
+                );
+                let lanes = Lanes {
+                    state: Mutex::new(LanesState { lanes, held: 0 }),
+                    changed: tokio::sync::Notify::new(),
+                    copies: self.copies,
+                };
+                (Queue::Lanes(lanes), self.lane_streams(streams))
+            }
+            _ => (Queue::Shared(TabletQueue::new(&tablets)), vec![None; streams.max(1)]),
+        };
+        let queue = Arc::new(queue);
+        let routes = Arc::new(Mutex::new(Arc::new(routes)));
         let walked = Arc::new(AtomicUsize::new(0));
         let first = Arc::new(AtomicBool::new(false));
         let pages = Arc::new(AtomicUsize::new(0));
         let partitions = Arc::new(AtomicUsize::new(0));
         let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
-        let table_id = TableId::of(table);
-        let mut handles = Vec::with_capacity(streams.max(1));
-        for stream in 0..streams.max(1) {
+        let mut handles = Vec::with_capacity(homes.len());
+        for (stream, home) in homes.into_iter().enumerate() {
             // each stream a driver of its own over the same members, their clients shared
             let driver = ScanDriver {
                 members: self.members.clone(),
+                copies: self.copies,
             };
             let table = table.to_string();
             let routes = routes.clone();
@@ -517,12 +973,21 @@ where
                         return;
                     }
                     let live = || clock.live() && !stopped.load(Ordering::Acquire);
-                    let Some(walk) = queue.take(live).await else {
+                    let Some(Taken {
+                        walk,
+                        holders,
+                        from_another,
+                    }) = queue.take(home, live).await
+                    else {
                         return;
                     };
+                    // a tablet another member's lane held, counted as its member's (X38)
+                    if let (true, Some(member)) = (from_another, home.and_then(|home| driver.members.get(home))) {
+                        record(&seconds, &clock, |window| window.scan_mut().taken(&member.name));
+                    }
                     let walked_tablet = driver
                         .walk_tablet(
-                            &table, table_id, walk, &routes, &clock, &seconds, &first, started, &pages,
+                            &table, table_id, walk, home, &routes, &clock, &seconds, &first, started, &pages,
                             &partitions,
                         )
                         .await;
@@ -532,10 +997,10 @@ where
                             queue.done();
                             sheds_in_a_row = 0;
                         }
-                        TabletEnd::Shed { walk, answered } => {
+                        TabletEnd::Shed { walk, answered, asked } => {
                             // back for another stream, taken up where it stood, while this one
                             // moves on to a tablet another shard may answer
-                            queue.put_back(walk);
+                            queue.put_back(asked, walk, holders);
                             sheds_in_a_row = if answered { 1 } else { sheds_in_a_row.saturating_add(1) };
                             // shed again with nothing answered between: its members are likely
                             // full, so it waits before it asks them anything more, longer the
@@ -665,6 +1130,7 @@ where
     /// * `table` - The table, by name
     /// * `table_id` - Its identity, for its leader's route
     /// * `walk` - The tablet's walk, as far as it went
+    /// * `home` - The member the stream reads for, asked first, or none for a shared queue's
     /// * `routes` - The routes, read again when a member holds no copy any more
     /// * `clock` - The arm's clock
     /// * `seconds` - Where each page is recorded
@@ -678,6 +1144,7 @@ where
         table: &str,
         table_id: TableId,
         mut walk: TabletWalk,
+        home: Option<usize>,
         routes: &Arc<Mutex<Arc<Routes>>>,
         clock: &Arc<ArmClock>,
         seconds: &Arc<Mutex<Vec<Window>>>,
@@ -690,7 +1157,7 @@ where
         let tablet = walk.tablet;
         // its holders as the routes are now, whichever stream asked it before
         let current = routes.lock().expect("the routes").clone();
-        let mut candidates = self.candidates(&current, table_id, tablet);
+        let mut candidates = self.candidates_from(&current, table_id, tablet, home);
         // its time unanswered counts only while a stream asks it, never while it waits in the queue
         let mut asking_since = Instant::now();
         let mut answered = false;
@@ -750,7 +1217,8 @@ where
                     let unanswered = walk.unanswered + asking_since.elapsed();
                     if unanswered <= GIVE_UP {
                         walk.unanswered = unanswered;
-                        return TabletEnd::Shed { walk, answered };
+                        let asked = candidates[walk.at % candidates.len()];
+                        return TabletEnd::Shed { walk, answered, asked };
                     }
                 }
                 Asked::Wait(code, message) => {
@@ -770,7 +1238,7 @@ where
                     });
                     let fresh = Arc::new(self.routes().await);
                     *routes.lock().expect("the routes") = fresh.clone();
-                    candidates = self.candidates(&fresh, table_id, tablet);
+                    candidates = self.candidates_from(&fresh, table_id, tablet, home);
                     walk.at = 0;
                     tokio::time::sleep(RETRY_AFTER).await;
                 }
@@ -916,6 +1384,7 @@ fn figures_of(answer: &WalkAnswer) -> PageFigures {
         read_us: answer.read_us,
         queued_us: answer.queued_us,
         paced_us: answer.paced_us,
+        led: answer.led == Some(true),
     }
 }
 
@@ -1107,5 +1576,182 @@ mod tests {
         assert_eq!((taken.tablet, taken.after), (9, Some(3)));
         queue.done();
         assert!(queue.take(|| true).await.is_none());
+    }
+
+    /// The leader of a tablet in a cluster of three members, each holding every tablet, as the
+    /// lab's europa at a lead weight of two leads most groups: member 0 leads half the tablets,
+    /// members 1 and 2 a quarter each
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    fn leader_of(tablet: u16) -> usize {
+        match tablet % 4 {
+            0 | 2 => 0,
+            1 => 1,
+            _ => 2,
+        }
+    }
+
+    /// A tablet's three copies, each following unless it is the tablet's leader
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    fn three_copies(tablet: u16) -> Vec<Holder> {
+        (0..3)
+            .map(|member| Holder {
+                member,
+                follows: member != leader_of(tablet),
+            })
+            .collect()
+    }
+
+    /// A tablet dealt to a lane, its copies as the test names them
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    /// * `holders` - Its copies, as `(member, follows)`
+    fn dealt(tablet: u16, holders: &[(usize, bool)]) -> Dealt {
+        Dealt {
+            walk: TabletWalk::new(tablet),
+            holders: holders
+                .iter()
+                .map(|(member, follows)| Holder {
+                    member: *member,
+                    follows: *follows,
+                })
+                .collect(),
+        }
+    }
+
+    /// Under followers every tablet is dealt to one of its followers, the members' lanes even to a
+    /// tablet however unevenly the leads fall; a tablet only its leader can be asked for goes to its
+    /// leader, and one with no copy the driver can ask to the member dealt the fewest (X38)
+    #[test]
+    fn a_scan_deals_its_tablets_evenly_over_followers() {
+        let order = tablet_order("Big", 7);
+        // the last tablet's followers are out of reach, and the one before has no copy in reach
+        let holders = |tablet: u16| match tablet {
+            4095 => vec![Holder { member: 2, follows: false }],
+            4094 => Vec::new(),
+            tablet => three_copies(tablet),
+        };
+        let lanes = deal(&order, holders, 3, ScanCopies::Followers, 7);
+        let lens: Vec<usize> = lanes.iter().map(VecDeque::len).collect();
+        assert_eq!(lens.iter().sum::<usize>(), TABLET_COUNT);
+        assert!(lens.iter().max().unwrap() - lens.iter().min().unwrap() <= 1, "{lens:?}");
+        // no tablet is dealt to a copy that leads while a follower can be asked
+        for (member, lane) in lanes.iter().enumerate() {
+            for dealt in lane {
+                let mine = dealt.holders.iter().find(|holder| holder.member == member);
+                match dealt.walk.tablet {
+                    4095 => assert_eq!(member, 2, "the tablet only its leader can be asked for"),
+                    4094 => assert!(dealt.holders.is_empty()),
+                    tablet => assert!(mine.is_some_and(|holder| holder.follows), "tablet {tablet} dealt to its leader {member}"),
+                }
+            }
+        }
+        // and the same seed deals the same lanes
+        assert_eq!(lanes, deal(&order, holders, 3, ScanCopies::Followers, 7));
+    }
+
+    /// Under voters every tablet is dealt to any of its copies, the lanes even, and a share of them
+    /// to the copy that leads, near the third the copies' count makes it (X38)
+    #[test]
+    fn voters_deal_over_every_copy() {
+        let order = tablet_order("Big", 7);
+        let lanes = deal(&order, three_copies, 3, ScanCopies::Voters, 7);
+        let lens: Vec<usize> = lanes.iter().map(VecDeque::len).collect();
+        assert!(lens.iter().max().unwrap() - lens.iter().min().unwrap() <= 1, "{lens:?}");
+        let led: usize = lanes
+            .iter()
+            .enumerate()
+            .map(|(member, lane)| lane.iter().filter(|dealt| leader_of(dealt.walk.tablet) == member).count())
+            .sum();
+        assert!((TABLET_COUNT / 5..TABLET_COUNT / 2).contains(&led), "{led} of {TABLET_COUNT} dealt to their leader");
+    }
+
+    /// A member takes its own lane's front first; once its lane is empty it takes, from the back of
+    /// the longest other lane, a tablet it holds a copy of, and never one it holds none of (X38)
+    #[test]
+    fn a_member_out_of_tablets_takes_one_it_holds_a_copy_of() {
+        let mut lanes = vec![
+            VecDeque::from([dealt(1, &[(0, true)])]),
+            VecDeque::from([dealt(10, &[(1, true), (2, false)]), dealt(11, &[(0, true), (1, false)]), dealt(13, &[(1, true)])]),
+            VecDeque::from([dealt(12, &[(0, true), (2, false)])]),
+        ];
+        // its own share first, never another's
+        let (own, from_another) = take_from_lanes(&mut lanes, 0, ScanCopies::Voters).expect("its own");
+        assert_eq!((own.walk.tablet, from_another), (1, false));
+        // then the longest lane's last tablet it holds a copy of, past one it holds none of
+        let (taken, from_another) = take_from_lanes(&mut lanes, 0, ScanCopies::Voters).expect("another's");
+        assert_eq!((taken.walk.tablet, from_another), (11, true));
+        // the longest lane holds nothing it has a copy of, so the next longest's
+        let (taken, _) = take_from_lanes(&mut lanes, 0, ScanCopies::Voters).expect("another's");
+        assert_eq!(taken.walk.tablet, 12);
+        // and what is left it holds no copy of
+        assert!(take_from_lanes(&mut lanes, 0, ScanCopies::Voters).is_none());
+        assert_eq!(lanes[1].len(), 2);
+    }
+
+    /// Under followers a member that has read its own share takes a tablet it follows from anywhere
+    /// before one it leads, where voters take whatever is last in the longest lane (X38)
+    #[test]
+    fn followers_take_a_led_tablet_only_once_none_followed_is_left() {
+        let lanes = || {
+            vec![
+                VecDeque::new(),
+                VecDeque::from([dealt(21, &[(0, true), (1, false)]), dealt(20, &[(0, false), (1, true)])]),
+                VecDeque::from([dealt(22, &[(0, false), (2, true)])]),
+            ]
+        };
+        // followers: the one it follows, then the ones it leads
+        let mut followed = lanes();
+        let order: Vec<u16> = std::iter::from_fn(|| take_from_lanes(&mut followed, 0, ScanCopies::Followers))
+            .map(|(dealt, _)| dealt.walk.tablet)
+            .collect();
+        assert_eq!(order, vec![21, 20, 22]);
+        // voters: the back of the longest lane, led or not
+        let mut voted = lanes();
+        let (first, _) = take_from_lanes(&mut voted, 0, ScanCopies::Voters).expect("a tablet");
+        assert_eq!(first.walk.tablet, 20);
+    }
+
+    /// A tablet a member's stream took from another lane and was shed goes back to the lane of the
+    /// member that shed it, cursor and floor with it, its own stream then taking it as its own; and
+    /// the lanes end once nothing waits and nothing is held (X38)
+    #[tokio::test]
+    async fn a_shed_dealt_tablet_goes_back_to_the_lane_that_shed_it() {
+        let queue = Queue::Lanes(Lanes {
+            state: Mutex::new(LanesState {
+                lanes: vec![VecDeque::from([dealt(5, &[(0, true), (1, true)])]), VecDeque::new()],
+                held: 0,
+            }),
+            changed: tokio::sync::Notify::new(),
+            copies: ScanCopies::Followers,
+        });
+        let taken = queue.take(Some(1), || true).await.expect("member 1 takes member 0's tablet");
+        assert!(taken.from_another);
+        let mut walk = taken.walk;
+        walk.after = Some(77);
+        walk.floor = Some(9);
+        queue.put_back(1, walk, taken.holders);
+        // back in member 1's lane, where its own streams take it, asked of it first again
+        let again = queue.take(Some(1), || true).await.expect("its lane holds it");
+        assert!(!again.from_another);
+        assert_eq!((again.walk.tablet, again.walk.after, again.walk.floor, again.walk.at), (5, Some(77), Some(9), 0));
+        queue.done();
+        assert!(queue.take(Some(0), || true).await.is_none());
+    }
+
+    /// A dealt scan's streams are shared out by the members' shards, two a shard by default, and a
+    /// member gets at least one however few streams there are (X38)
+    #[test]
+    fn streams_are_shared_out_by_shards() {
+        assert_eq!(share_streams(32, &[6, 5, 5]), vec![12, 10, 10]);
+        assert_eq!(share_streams(3, &[6, 5, 5]), vec![1, 1, 1]);
+        assert_eq!(share_streams(1, &[1, 1]), vec![1, 1]);
     }
 }

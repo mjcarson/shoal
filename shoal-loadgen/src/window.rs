@@ -124,6 +124,9 @@ pub struct PageFigures {
     /// How long its reads waited for their device's idle time or its trickle, in microseconds, a
     /// part of `read_us`; zero from a build before [F119](../../docs/src/features/scan-pacing.md)
     pub paced_us: u64,
+    /// Whether the copy that answered it led its group when the page began
+    /// ([X38](../../docs/src/future-work/scans/copies-two-ways.md)); never on a standalone node
+    pub led: bool,
 }
 
 /// What one member's answers to a scan's pages held
@@ -131,6 +134,10 @@ pub struct PageFigures {
 pub struct MemberScanWindow {
     /// How many pages it answered
     pub pages: u64,
+    /// How many of them a copy that led its group answered (X38)
+    pub led: u64,
+    /// How many tablets its streams took up from another member's lane (X38)
+    pub taken: u64,
     /// The partitions they handed out
     pub partitions: u64,
     /// Their live rows
@@ -152,6 +159,8 @@ impl Default for MemberScanWindow {
     fn default() -> Self {
         MemberScanWindow {
             pages: 0,
+            led: 0,
+            taken: 0,
             partitions: 0,
             rows: 0,
             bytes: 0,
@@ -172,6 +181,8 @@ impl MemberScanWindow {
     fn add(&mut self, other: &MemberScanWindow) {
         // the counts, and histograms that share their bounds
         self.pages += other.pages;
+        self.led += other.led;
+        self.taken += other.taken;
         self.partitions += other.partitions;
         self.rows += other.rows;
         self.bytes += other.bytes;
@@ -237,9 +248,10 @@ impl ScanWindow {
         self.resident += page.resident;
         self.archived += page.archived;
         self.reprobed += page.reprobed;
-        // and the member's, with how long the page held and read
+        // and the member's, with whether its copy led and how long the page held and read
         let mine = self.members.entry(member.to_string()).or_default();
         mine.pages += 1;
+        mine.led += u64::from(page.led);
         mine.partitions += page.partitions;
         mine.rows += page.rows;
         mine.bytes += page.bytes;
@@ -247,6 +259,16 @@ impl ScanWindow {
         mine.read.saturating_record(page.read_us.max(1));
         mine.queued.saturating_record(page.queued_us.max(1));
         mine.paced.saturating_record(page.paced_us.max(1));
+    }
+
+    /// Count a tablet a member's streams took up from another member's lane
+    /// ([X38](../../docs/src/future-work/scans/copies-two-ways.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `member` - The member whose stream took it, by name
+    pub fn taken(&mut self, member: &str) {
+        self.members.entry(member.to_string()).or_default().taken += 1;
     }
 
     /// Count a page asked again because its copy could not answer yet
@@ -358,6 +380,8 @@ impl ScanWindow {
                 .map(|(name, mine)| {
                     let summary = MemberScanSummary {
                         pages: mine.pages,
+                        led: mine.led,
+                        taken: mine.taken,
                         partitions: mine.partitions,
                         partitions_per_sec: mine.partitions as f64 / secs,
                         rows: mine.rows,
@@ -743,6 +767,14 @@ impl KindSummary {
 pub struct MemberScanSummary {
     /// How many pages it answered
     pub pages: u64,
+    /// How many of them a copy that led its group answered
+    /// ([X38](../../docs/src/future-work/scans/copies-two-ways.md)); zero in a capture from before it
+    #[serde(default)]
+    pub led: u64,
+    /// How many tablets its streams took up from another member's lane (X38); zero in a capture
+    /// from before it, and in any scan that shared one queue
+    #[serde(default)]
+    pub taken: u64,
     /// The partitions they handed out
     pub partitions: u64,
     /// The partitions they handed out, a second
@@ -1068,6 +1100,7 @@ mod tests {
             read_us,
             queued_us: 30,
             paced_us: 400,
+            led: false,
         };
         let mut first = Window::default();
         let mut second = Window::default();
@@ -1075,7 +1108,15 @@ mod tests {
             first.record(&scan, Outcome::Ok(Duration::from_millis(2)));
             first.scan_mut().page("titan", &page(held * 10, 1_000));
         }
-        second.scan_mut().page("europa", &page(5, 500));
+        // a page a leader's copy answered, and a tablet taken from another member's lane (X38)
+        second.scan_mut().page(
+            "europa",
+            &PageFigures {
+                led: true,
+                ..page(5, 500)
+            },
+        );
+        second.scan_mut().taken("europa");
         second.scan_mut().shed += 3;
         second.scan_mut().wait("Unavailable", "titan: installing".to_string());
         second.scan_mut().wait("Unavailable", "titan: still installing".to_string());
@@ -1096,6 +1137,9 @@ mod tests {
         assert_eq!(scanned.wait_samples["Unavailable"], "titan: installing");
         assert_eq!(scanned.members["titan"].pages, 10);
         assert_eq!(scanned.members["europa"].partitions, 100);
+        // the pages a leader's copy answered and the tablets taken from another's lane, by member
+        assert_eq!((scanned.members["europa"].led, scanned.members["europa"].taken), (1, 1));
+        assert_eq!((scanned.members["titan"].led, scanned.members["titan"].taken), (0, 0));
         // a scan's hold is every member's, read to two figures, and so is its wait for its capture
         assert!((scanned.held.max_ms - 0.1).abs() < 0.01, "{:?}", scanned.held);
         assert_eq!(scanned.queued.count, 11);

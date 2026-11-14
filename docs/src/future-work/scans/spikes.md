@@ -44,6 +44,7 @@ filesystem.
 | X21 | Declared order, priced | Q40 | M25 | A week |
 | X22 | The ordered listing, two ways | Q41 | M27 | A week |
 | ✅ X37 | A tablet's records together, priced, [reported](tablet-records-together.md) | Q62 | X16 | ~~Days~~ Done 2026-10-30 |
+| X38 | Which copies a scan reads, two ways, [its record](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | An afternoon to build, a day on the lab |
 
 ## The spikes
 
@@ -177,6 +178,23 @@ timeout. Recorded on W13 as [evidence for Q33, Q34 and Q37](contract.md#x20-run-
 | **Records** | By layout: a merge's time and memory, stretches a tablet and their records, reads a page, device bytes a partition, a get's p99, a cut's time |
 | **Depends on** | X16 |
 | **Cost** | Days |
+
+### X38. Which copies a scan reads, two ways
+
+Filed 2026-11-14, when Q38 was taken up before M25. The rest of Q38, which copies may be read at all and how
+a level is served, follows from the code and the contract and is settled by design; which of a tablet's
+voter copies a scan prefers is the user's, who asked for it measured: two options, side against side
+([its record](copies-two-ways.md)).
+
+| Field | |
+| --- | --- |
+| **Question** | Does a scan that reads followers and takes a leader's copy only of what no follower waits for (option 1) cost the foreground less, or read slower, than one that reads every voter copy alike, its leader as much as a follower (option 3)? Q38 |
+| **What would change the design** | Option 3 is taken only if its scan is faster by a disjoint range, beside the cell or alone, its cell figures hold [W7](isolation.md#the-budget)'s budget wherever option 1's do, and no cell or paced figure is worse by a disjoint range; otherwise option 1, a tie included, since it spares leaders at no measured cost. A result the rule cannot read goes to the user. W6's preferred direction, followers first, stands under option 1 |
+| **Method** | The bench's scan driver reads either (`--scan-copies followers` and `voters`, F115's driver), both dealing every tablet once to a lane a member, evenly, each member's streams reading its own lane and then taking from the others' what they hold a copy of, so the two differ only in the copies they prefer. M23's harness's `BIG_ONLY` and `KEYWORD_ONLY` rounds, one worktree for both sides (`AB_A_BENCH`, `AB_B_BENCH`), eight side-rounds each, ABBA |
+| **Where** | The lab's three hosts as M23's side cluster `m23`: europa on the Optane at `lead_weight: 2`, so it leads most groups, titan and hyperion on their 970 EVOs; `performance` governor |
+| **Records** | By side: the whole scan's time beside the cell and the scan of `Big` alone's rate; each member's share of the pages and the share a copy that led its group answered; the cell's inserts a second and read and insert p99 beside the scan and alone; the paced stream's insert p99, which for `Keyword` writes into the groups the scan reads |
+| **Depends on** | M24, done; nothing of M25, since the bench's driver reads a cluster through the admin walk |
+| **Cost** | An afternoon to build, a day on the lab. A guess |
 
 ## What has to be on the record before each gate
 

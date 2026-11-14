@@ -71,6 +71,10 @@ land before it, on [the work beside the gates](#the-work-beside-the-gates). A li
 required before M26. **M24 was delivered on 2026-11-14**, once
 [the confirmation](link-pace.md#the-confirmation) held its exit's resident half at the default share on item 392's fix,
 with the scan's twin in every round. Every box of [Finishing M24](#finishing-m24) is green, and M25 is next.
+Q38, which copies a scan reads and how its levels are served, is the one question left before it. Its
+levels and which copies may be read at all are settled by design; which of a tablet's voter copies a scan
+prefers the user asked to have measured, followers then leaders against every voter alike, which is spike
+[X38](spikes.md#x38-which-copies-a-scan-reads-two-ways), drawn before Q38 on the gates' diagram.
 
 **How to read them.**
 
@@ -144,6 +148,8 @@ flowchart TB
     X18["✅ X18 Table reads paced<br>by idle time"]:::done
     X19["✅ X19 The edges"]:::done
     Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
+    X38["X38 Which copies a scan<br>reads, two ways"]
+    Q38["Q38 Which copies a scan<br>reads, and its levels"]
     X21["X21 Declared order,<br>priced"]
     X22["X22 The ordered listing,<br>two ways"]
     M23["✅ M23 The walk rebuilt<br>for load"]:::done
@@ -163,6 +169,7 @@ flowchart TB
     X19 --> M26
     Q39 --> M24
     Q39 --> M25
+    M24 --> X38 --> Q38 --> M25
     M25 --> M26
     M25 --> X21 --> M27
     M26 --> M28
@@ -1041,6 +1048,7 @@ flowchart TB
         Helper["A helper stepping through<br>keys a caller names"]
         Principal["A count of scans<br>a principal"]
     end
+    X38["X38 Which copies a scan<br>reads, two ways"]
     Q38["Q38 Which copies a scan<br>reads, and its levels"]
     Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
     M25["M25 Scans across<br>a cluster"]
@@ -1172,7 +1180,7 @@ flowchart TB
     I392 --> I391
     m24steps --> M24
     M24 --> after24
-    Q38 --> M25
+    M24 --> X38 --> Q38 --> M25
     Q39 --> M25
     I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
     I387 --> M25

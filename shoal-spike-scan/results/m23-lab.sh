@@ -30,6 +30,8 @@
 #   BIG_ONLY=1 AB_SIDES=1 AB_A_SEGMENT=10MiB AB_B_SEGMENT=40MiB sh shoal-spike-scan/results/m23-lab.sh start   # O149's Big rounds
 #   CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_ORDER="A B C C B A A B C C B A" AB_A_IOWQ=own AB_B_IOWQ=control AB_C_IOWQ=spare \
 #       sh shoal-spike-scan/results/m23-lab.sh start   # O147's cell, three sides
+#   BIG_ONLY=1 AB_SIDES=1 AB_A_BENCH="--scan-copies followers" AB_B_BENCH="--scan-copies voters" \
+#       sh shoal-spike-scan/results/m23-lab.sh start   # X38's Big rounds, one worktree, the driver's copies A against B
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -270,6 +272,13 @@ AB_A_IOWQ=${AB_A_IOWQ:-}
 AB_B_IOWQ=${AB_B_IOWQ:-}
 AB_C_IOWQ=${AB_C_IOWQ:-}
 IOWQ=${IOWQ:-}
+# flags of the bench's own each side's Big and Keyword captures add (X38, 2026-11-14: `--scan-copies followers`
+# against `--scan-copies voters`), so two sides of one worktree differ in how their driver scans and in
+# nothing else; none where a side names none
+AB_A_BENCH=${AB_A_BENCH:-}
+AB_B_BENCH=${AB_B_BENCH:-}
+AB_C_BENCH=${AB_C_BENCH:-}
+BENCH_FLAGS=${BENCH_FLAGS:-}
 # KEYWORD_ONLY's and BIG_ONLY's rounds one side against another (AB_SIDES=1, 2026-11-08, the scans plan's
 # After M23 optional box): round n is the nth side of AB_ORDER, its build AB_A's or AB_B's and its
 # environment AB_A_ENV's or AB_B_ENV's, as a cell side-round's are; the side is written beside the round's
@@ -1061,14 +1070,14 @@ ab_side() {
     [ -n "${AB_SIDES:-}${REWRITE_ONLY:-}" ] || return 0
     as_side=$(echo "$AB_ORDER" | awk -v n="$1" '{ print $n }')
     case $as_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ ;;
-        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ; BENCH_FLAGS=$AB_A_BENCH ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ; BENCH_FLAGS=$AB_B_BENCH ;;
+        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ; BENCH_FLAGS=$AB_C_BENCH ;;
         *) die "AB_ORDER names no side A, B or C for round $1" ;;
     esac
     build_ok
     mkdir -p "$LAB/captures"
-    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]" \
+    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; bench [$BENCH_FLAGS]" \
         > "$LAB/captures/m23-r$1-side.txt"
 }
 
@@ -1123,7 +1132,7 @@ keyword_round() {
     capture "$kr_prefix-load" "$LOAD" "$PRELOAD"
     restart_settled
     node_env_read "$LAB/captures/$kr_prefix-env.txt"
-    capture "$kr_prefix-keyword" "$COMMON $TIMES $KEYWORD" "$PRELOAD"
+    capture "$kr_prefix-keyword" "$COMMON $TIMES $KEYWORD $BENCH_FLAGS" "$PRELOAD"
     teardown
     node_env_gone
 }
@@ -1190,7 +1199,7 @@ big_round() {
     m23_cmd stats -i "$LAB/inventories/m23.yml" --json --watch 1 > "$br_dir/stats.json" 2> "$br_dir/stats.err" &
     # kept with the samplers, so a way out that stops them stops it too
     SAMPLERS="$SAMPLERS $!"
-    capture "$br_prefix-big" "$br_common $TIMES $BIG" "$PRELOAD"
+    capture "$br_prefix-big" "$br_common $TIMES $BIG $BENCH_FLAGS" "$PRELOAD"
     samplers_stop
     gzip -f "$br_dir"/samples-*.log "$br_dir/stats.json"
     teardown
@@ -1785,6 +1794,8 @@ cmd_start() {
         --setenv=MIXED_LIMIT="$MIXED_LIMIT" \
         --setenv=AB_C="$AB_C" --setenv=AB_C_ENV="$AB_C_ENV" --setenv=AB_C_WAL="$AB_C_WAL" --setenv=AB_C_SEGMENT="$AB_C_SEGMENT" \
         --setenv=AB_A_IOWQ="$AB_A_IOWQ" --setenv=AB_B_IOWQ="$AB_B_IOWQ" --setenv=AB_C_IOWQ="$AB_C_IOWQ" --setenv=IOWQ="$IOWQ" \
+        --setenv=AB_A_BENCH="$AB_A_BENCH" --setenv=AB_B_BENCH="$AB_B_BENCH" --setenv=AB_C_BENCH="$AB_C_BENCH" \
+        --setenv=BENCH_FLAGS="$BENCH_FLAGS" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"
 }

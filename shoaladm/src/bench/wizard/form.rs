@@ -150,10 +150,10 @@ pub fn event_help(event: EventKind) -> &'static str {
         }
         EventKind::Scan => {
             "A table (--event-table, else the dataset's first) is scanned whole at --event-at, \
-             every tablet walked from a holder, followers first, with --scan-streams pages in \
-             flight (two a shard of every member if not given): what a scan costs the \
-             foreground. Done at its last page. Table arms only. An attached cluster needs \
-             --yes-events."
+             every tablet walked from a holder, followers first unless --scan-copies says \
+             otherwise, with --scan-streams pages in flight (two a shard of every member if \
+             not given): what a scan costs the foreground. Done at its last page. Table arms \
+             only. An attached cluster needs --yes-events."
         }
     }
 }

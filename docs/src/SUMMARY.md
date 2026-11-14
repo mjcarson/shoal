@@ -330,6 +330,7 @@
       - [X19. The edges](future-work/scans/the-edges.md)
       - [X20. ScyllaDB's scan path, read at the source](future-work/scans/scylladb-scan-sources.md)
       - [X37. A tablet's records together, priced](future-work/scans/tablet-records-together.md)
+      - [X38. Which copies a scan reads, two ways](future-work/scans/copies-two-ways.md)
     - [Milestones](future-work/scans/milestones.md)
       - [M23's exit on the lab](future-work/scans/m23-exit.md)
       - [M24's exit on the lab](future-work/scans/m24-exit.md)

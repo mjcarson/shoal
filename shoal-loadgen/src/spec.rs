@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use crate::feed::Preload;
 use crate::keys::KeyDistribution;
 use crate::objects::{size_label, ObjectArm, ObjectMix};
-use crate::scans::ScanArm;
+use crate::scans::{ScanArm, ScanCopies};
 use shoal::shared::pools::ByteSize;
 
 /// A workload: what share of an arm's operations are reads, inserts and each supplied kind, by weight
@@ -651,6 +651,11 @@ pub struct BenchSpec {
     /// `scan` event's; two a shard of every member when none is named, and left out then
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scan_streams: Vec<usize>,
+    /// Which copies a scan reads, and how it shares the tablets out over the members
+    /// ([X38](../../docs/src/future-work/scans/copies-two-ways.md)); rotated, as every scan before
+    /// X38 read, when none is named, and left out then, so no earlier spec's digest moves
+    #[serde(skip_serializing_if = "ScanCopies::is_rotated")]
+    pub scan_copies: ScanCopies,
 }
 
 /// What is done between an arm that wrote and the next ([F94](../../docs/src/features/bench-object-endpoints.md))
@@ -738,6 +743,7 @@ impl Default for BenchSpec {
             drop_caches: false,
             scan_tables: Vec::new(),
             scan_streams: Vec::new(),
+            scan_copies: ScanCopies::Rotated,
         }
     }
 }
@@ -1133,6 +1139,7 @@ impl BenchSpec {
 #[cfg(test)]
 mod tests {
     use super::{ArmPlan, BenchSpec, EventKind, Mode, Override, Paced, Routing, Workload};
+    use crate::scans::ScanCopies;
     use std::collections::BTreeMap;
 
     /// The named workloads and custom weights parse, and nonsense does not
@@ -1278,6 +1285,54 @@ mod tests {
             ..arms
         };
         assert!(zero.problems().iter().any(|problem| problem.contains("streams")));
+    }
+
+    /// A spec that names no copies for its scans reads them as every scan before X38 did and keeps
+    /// its digest, and one that names a dealt choice measures something else and says so
+    /// ([X38](../../docs/src/future-work/scans/copies-two-ways.md))
+    ///
+    /// The digest is `table_arm_ids_are_unchanged`'s, pinned on the tree before F69, so a capture
+    /// taken before X38 still joins one taken after it that names no copies.
+    #[test]
+    fn a_spec_naming_no_copies_keeps_its_digest() {
+        let spec = BenchSpec {
+            dataset: "data".into(),
+            workloads: ["read100", "insert100", "rw50", "read90", "read:7,insert:3"]
+                .into_iter()
+                .map(|name| name.parse().unwrap())
+                .collect(),
+            bundles: vec![1, 16],
+            overrides: vec![Override {
+                name: "fast".to_string(),
+                set: BTreeMap::new(),
+            }],
+            events: vec![EventKind::None, EventKind::Stop],
+            runs: 1,
+            routing: Routing::Endpoints,
+            ..BenchSpec::default()
+        };
+        // rotated, named or not, is left out of the written spec and its digest
+        assert_eq!(spec.scan_copies, ScanCopies::Rotated);
+        assert_eq!(spec.digest(), "95b060505630a0d20ebe958212e654470e9209fe42a349267e67fccee777d74f");
+        let written = serde_yaml::to_string(&spec).expect("a spec writes");
+        assert!(!written.contains("scan_copies"), "{written}");
+        // a dealt choice is written, read back, and moves the digest
+        for copies in [ScanCopies::Followers, ScanCopies::Voters] {
+            let dealt = BenchSpec {
+                scan_copies: copies,
+                ..spec.clone()
+            };
+            assert_ne!(dealt.digest(), spec.digest());
+            let written = serde_yaml::to_string(&dealt).expect("a spec writes");
+            let back: BenchSpec = serde_yaml::from_str(&written).expect("a written spec reads back");
+            assert_eq!(back.scan_copies, copies, "{written}");
+            assert_eq!(dealt.arms().len(), spec.arms().len());
+        }
+        // and the names `--scan-copies` spells
+        assert_eq!("followers".parse::<ScanCopies>(), Ok(ScanCopies::Followers));
+        assert_eq!("voters".parse::<ScanCopies>(), Ok(ScanCopies::Voters));
+        assert_eq!("rotated".parse::<ScanCopies>(), Ok(ScanCopies::Rotated));
+        assert!("leaders".parse::<ScanCopies>().is_err());
     }
 
     /// An object arm's id is the key every comparison of it joins on, so the ids and the digest

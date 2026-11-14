@@ -9,6 +9,7 @@ use color_eyre::eyre::eyre;
 use shoal_loadgen::feed::Preload;
 use shoal_loadgen::keys::KeyDistribution;
 use shoal_loadgen::objects::ObjectMix;
+use shoal_loadgen::scans::ScanCopies;
 use shoal::shared::pools::ByteSize;
 use shoal_loadgen::spec::{
     BenchSpec, BetweenArms, EventKind, Mode, OnExhaust, Paced, ReadLevel, Reads, Routing, Workload,
@@ -249,6 +250,15 @@ fn routing(raw: &str) -> Result<Routing, String> {
     serde_yaml::from_str(raw).map_err(|_| format!("{raw:?} is not topology or endpoints"))
 }
 
+/// Parse which copies a scan reads (X38)
+///
+/// # Arguments
+///
+/// * `raw` - The name: rotated, followers or voters
+fn scan_copies(raw: &str) -> Result<ScanCopies, String> {
+    raw.parse()
+}
+
 /// Parse whether reads are warm or cold
 ///
 /// # Arguments
@@ -311,6 +321,12 @@ pub struct BenchRunArgs {
     /// and the first the `scan` event's; two a shard of every member if not given
     #[clap(long, value_parser = list::<usize>)]
     pub scan_streams: Option<List<usize>>,
+    /// Which copies a scan reads (X38): rotated, every stream taking the next tablet of one queue
+    /// and reading it from a follower rotated by the tablet, its leader last; followers, every
+    /// tablet dealt to a follower so each member reads an even share, and a leader's copy only of
+    /// what no follower waits for; voters, every tablet dealt to any copy; rotated if not given
+    #[clap(long, value_parser = scan_copies)]
+    pub scan_copies: Option<ScanCopies>,
     /// The bundle sizes, comma separated
     #[clap(long, value_parser = list::<usize>)]
     pub bundles: Option<List<usize>>,
@@ -553,7 +569,7 @@ impl BenchRunArgs {
         take!(
             workers, duration, warmup, runs, seed, distribution, retries,
             read_keys, read_level, reads, preload, on_exhaust, max_parse_errors, tables,
-            event_at, restart_at, event_timeout, routing
+            event_at, restart_at, event_timeout, routing, scan_copies
         );
         if self.in_flight.is_some() {
             spec.in_flight = self.in_flight;
@@ -948,5 +964,25 @@ mod tests {
         assert!(line("=100%").is_err());
         assert!(line("Movie").is_err());
         assert!(line("Movie=lots").is_err());
+    }
+
+    /// `--scan-copies` names which copies a scan reads, rotated when it is not given, and a name it
+    /// does not know is refused at the line ([X38](../../docs/src/future-work/scans/copies-two-ways.md))
+    #[test]
+    fn a_scan_reads_the_copies_its_flag_names() {
+        use shoal_loadgen::scans::ScanCopies;
+        let spec = |extra: &[&str]| {
+            let mut line = vec!["run", "--dataset", "d", "--scan-tables", "Big"];
+            line.extend_from_slice(extra);
+            match parse(&line) {
+                BenchCommand::Run(args) => args.spec().unwrap(),
+                other => panic!("not a run: {other:?}"),
+            }
+        };
+        assert_eq!(spec(&[]).scan_copies, ScanCopies::Rotated);
+        assert_eq!(spec(&["--scan-copies", "followers"]).scan_copies, ScanCopies::Followers);
+        assert_eq!(spec(&["--scan-copies", "voters"]).scan_copies, ScanCopies::Voters);
+        let words = ["shoaladm", "bench", "run", "--dataset", "d", "--scan-copies", "leaders"];
+        assert!(Cli::try_parse_from(words).is_err());
     }
 }

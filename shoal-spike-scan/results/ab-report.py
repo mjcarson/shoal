@@ -32,6 +32,13 @@ What each reads:
   the scan of Big alone's MiB a second and the Zen1 hosts' partitions a device read over its run, and how
   long the round's restart before the capture took, from the `restart.txt` beside its samples
   (`<results>/samples/m23-r<round>-samples/`) where the round timed it.
+
+Since X38 (2026-11-14) `big` and `keyword` also read who answered a scan's pages, each side a choice of the
+driver's copies (`--scan-copies`): each member's share of the pages, the share a copy that led its group
+answered and the tablets a member's streams took from another member's lane, beside the cell and, for Big,
+alone; how long the whole scan beside the cell took, from its event's `done` mark; and the paced stream's
+insert p99, the median second before the scan and while it ran, which for Keyword writes to the groups the
+scan reads.
 """
 
 import json
@@ -77,6 +84,79 @@ def arm(capture, wanted):
         if entry.get("id") == wanted and entry.get("runs"):
             return entry["runs"][0]
     return None
+
+
+def event_marks(run):
+    """A run's event marks by kind, the first of each
+
+    Arguments:
+        run: the run
+    """
+    marks = {}
+    for mark in ((run.get("event") or {}).get("marks")) or []:
+        marks.setdefault(mark.get("kind"), mark)
+    return marks
+
+
+def whole_scan_secs(run):
+    """How long a run's scan event took, from its `done` mark's note, or None if it never finished
+
+    Arguments:
+        run: the run
+    """
+    note = (event_marks(run).get("done") or {}).get("note") or ""
+    matched = re.search(r"in ([0-9.]+)s", note)
+    return float(matched.group(1)) if matched else None
+
+
+def copies_figures(scan, label, out):
+    """Who answered a scan's pages (X38): each member's share of them, the share a copy that led its group
+    answered, and the tablets a member's streams took from another member's lane
+
+    Arguments:
+        scan: a window's scan summary
+        label: what the window was, for the figures' names
+        out: where the figures go
+    """
+    members = (scan or {}).get("members") or {}
+    pages = sum(member.get("pages", 0) for member in members.values())
+    if not pages:
+        return
+    for name in sorted(members):
+        out[f"{name} share of pages, {label}"] = members[name].get("pages", 0) / pages
+    out[f"pages a leader's copy answered, {label}"] = sum(member.get("led", 0) for member in members.values()) / pages
+    out[f"tablets taken from another lane, {label}"] = sum(member.get("taken", 0) for member in members.values())
+
+
+def paced_figures(run, out):
+    """The paced stream's insert p99 beside a scan event (X38): the median second of the measured seconds
+    before the event was asked, and of the seconds from then until the scan was done
+
+    Arguments:
+        run: the run
+        out: where the figures go
+    """
+    series = (run.get("paced") or {}).get("series") or []
+    marks = event_marks(run)
+    start = (marks.get("requested") or {}).get("at_ms")
+    if start is None or not series:
+        return
+    end = (marks.get("done") or {}).get("at_ms", float("inf"))
+    before, during = [], []
+    for second in series:
+        insert = ((second.get("summary") or {}).get("insert")) or {}
+        if not insert.get("ok"):
+            continue
+        p99 = (insert.get("latency") or {}).get("p99_ms")
+        at_ms = second.get("at", 0) * 1000
+        if second.get("phase") == "measure" and at_ms + 1000 <= start:
+            before.append(p99)
+        elif start <= at_ms and at_ms + 1000 <= end:
+            during.append(p99)
+    if before:
+        out["paced insert p99 ms, median second before"] = statistics.median(before)
+    if during:
+        out["paced insert p99 ms, median second during"] = statistics.median(during)
 
 
 def kind_figure(window, kind, field):
@@ -216,7 +296,12 @@ def keyword_figures(capture):
         "scan partitions/s": (during.get("scan") or {}).get("partitions_per_sec"),
         "cell read p99 ms": kind_figure(during, "read", "p99_ms"),
         "cell inserts/s": kind_figure(during, "insert", "per_sec"),
+        "cell insert p99 ms": kind_figure(during, "insert", "p99_ms"),
+        "whole scan beside the cell s": whole_scan_secs(run),
     }
+    # who answered its pages, and the paced stream writing into the groups it reads (X38)
+    copies_figures(during.get("scan"), "beside the cell", out)
+    paced_figures(run, out)
     resident, _ = scan_delta(run, ("scan", "resident"))
     steps, _ = scan_delta(run, ("scan", "encodes", "all", "steps"))
     wall, _ = scan_delta(run, ("scan", "encodes", "all", "wall_ns"))
@@ -244,6 +329,10 @@ def big_figures(capture):
         out["cell inserts/s"] = kind_figure(during, "insert", "per_sec")
         out["cell read p99 ms"] = kind_figure(during, "read", "p99_ms")
         out["cell insert p99 ms"] = kind_figure(during, "insert", "p99_ms")
+        # how long the whole scan took beside the cell, who answered its pages, and the paced stream (X38)
+        out["whole scan beside the cell s"] = whole_scan_secs(beside)
+        copies_figures(during.get("scan"), "beside the cell", out)
+        paced_figures(beside, out)
     # the cell alone after the restart, every row of Big on disk beside it (O149)
     cell = arm(capture, "rw50/b1/none")
     if cell is not None:
@@ -257,6 +346,7 @@ def big_figures(capture):
         scan = measured.get("scan") or {}
         out["Big alone partitions/s"] = scan.get("partitions_per_sec")
         out["Big alone MiB/s"] = (scan.get("bytes_per_sec") or 0) / (1 << 20) or None
+        copies_figures(scan, "Big alone", out)
         # the Zen1 members' partitions, warmup and measure, over their hosts' device reads, which the
         # counters span the same way (M23's exit's figure, m23-report.py's `scan_alone`)
         warm = (alone.get("warmup") or {}).get("scan") or {}

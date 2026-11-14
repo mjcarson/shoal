@@ -46,6 +46,15 @@ so every shard starts working, on `streams` tasks that each take the next tablet
   (`RouteTable::from_frame`) names the tablet's holders that are up and not quarantined; the driver
   asks its followers first, the one a tablet starts at rotated by the tablet so the tablets spread
   over them, then its leader. A node alone, whose topology places nothing, holds every tablet.
+  Since [X38](../future-work/scans/copies-two-ways.md) (2026-11-14) that is `--scan-copies rotated`,
+  the default, and two other choices deal every tablet once to a lane of its own a member
+  (`ScanCopies`, `deal`): `followers` to one of its followers, its leader only when no follower can
+  be asked, and `voters` to any copy, each tablet to the eligible member dealt the fewest so far. Each
+  member's streams, its shards' share of them (two a shard by default), read its own lane first, then
+  take from the back of the longest other lane a tablet their member holds a copy of, under `followers`
+  one it follows before any it leads (`take_from_lanes`). So a member on a faster device reads more,
+  where one shared queue read from a fixed follower finishes at its slowest device's pace: in O155's
+  rounds europa read its whole share of `Big` inside a 100 s warmup and the Zen1 hosts read on past it.
 - **A tablet's pages.** Each asks `after` the key the last page ended at and `at_least` the highest
   boundary any earlier page of the tablet was read at, whichever copy answered it, the walk's own
   rule and P21's; the walk is done when a page names no next key.
@@ -105,7 +114,7 @@ A window summary that saw a scan's pages carries a `scan` section:
 | `held`, `read` | How long each page held its shard's loop capturing it, and read off it, as the answers said, every member's |
 | `queued`, `paced` | How long each page waited for its capture, from its admission ([F117](scan-class.md)), and how long its reads waited for their device, a part of `read` ([F119](scan-pacing.md)); zero from a node before each |
 | `scans`, `whole`, `first_page` | Whole scans that ended, how long each took, and how long each took to its first page |
-| `members` | The same pages, partitions, rows, bytes, holds and reads, by the member that answered |
+| `members` | The same pages, partitions, rows, bytes, holds and reads, by the member that answered; since X38 also `led`, the pages a copy that led its group answered (`WalkAnswer::led`), and `taken`, the tablets the member's streams took from another member's lane, each zero in a capture from before it |
 
 The page latency is the `scan` kind's, in `kinds`, as any kind's is. A window that saw no scan
 writes no `scan` section, so a capture of reads and inserts is byte for byte what it was.
@@ -122,6 +131,12 @@ alone.
 **Followers first, spread by tablet.** It is how [W6](../future-work/scans/distribution.md#choosing-copies)
 has a client's scan choose its copies, so a group's leader keeps its writes and its strong reads to
 itself; and X16 is to measure the walk as a client's scan would drive it.
+
+**Two dealt choices beside it, the default unchanged** (X38). Q38's copy choice is a lab A/B, so the
+driver reads both options and the rotated scan every capture before X38 measured stays the default,
+left out of a written spec (`ScanCopies::is_rotated`) so no digest moves. Both dealt choices share their
+lanes, streams and taking, so a difference between them is the copies they prefer and nothing else: a
+deal with no taking would finish at the pace of the slowest device whichever copies it chose.
 
 **Every tablet in a seeded order.** Tablets in key order land on a node's shards in whatever order
 the placement rule gives them; drawn from the seed, every shard starts working at once, as
@@ -208,6 +223,9 @@ same way.
   `an_arm_beside_a_scan_keeps_its_id` hold every earlier id and digest to it.
 - **A window that saw no scan writes no `scan` section**, so a capture of reads and inserts is what
   it was before this feature.
+- **A dealt tablet is taken only by a member holding a copy of it**, and under `followers` one it
+  leads only once none it follows waits in any lane; wherever it moves its cursor and floor go with
+  it, and a shed one goes back to the lane of the member that shed it (X38).
 - **The foreground's ratio is taken over kinds present before and during an event**, so a scan's own
   pages never move it.
 
@@ -237,6 +255,9 @@ The driver, pinned to eight of europa's cpus, peaked at half a core in every mea
 | `everything_offered_is_explained` (`shoaladm/src/bench/wizard/form.rs`) | The wizard explains the new event |
 | `a_shed_scan_moves_on_and_hands_out_every_partition_once` (`examples/bench_dataset/tests/scans.rs`) | With every scan read of a table held, the streams past each shard's two pages are shed again and again, put their tablets back and take others, and once the hold lifts every partition is handed out once, every shed counted as a page asked again (O139) |
 | `a_tablet_put_back_resumes_at_its_cursor`, `the_queue_ends_once_no_walk_is_held`, `a_stream_waits_for_a_walk_another_puts_back` (`shoal-loadgen/src/scans.rs`) | A walk put back is taken again after those that waited, at its cursor, floor and holder; the queue ends only once nothing waits and nothing is held; a stream with nothing to take waits for a walk another puts back (O139) |
+| `a_scan_deals_its_tablets_evenly_over_followers`, `voters_deal_over_every_copy` (`shoal-loadgen/src/scans.rs`) | Over three members leading a half, a quarter and a quarter of the tablets, `followers` deals every tablet to a follower and `voters` a share near a third to its leader, each member's lane within a tablet of the others'; a tablet only its leader can be asked for goes to its leader, one with no copy in reach to whoever was dealt the fewest (X38) |
+| `a_member_out_of_tablets_takes_one_it_holds_a_copy_of`, `followers_take_a_led_tablet_only_once_none_followed_is_left`, `a_shed_dealt_tablet_goes_back_to_the_lane_that_shed_it`, `streams_are_shared_out_by_shards` (`shoal-loadgen/src/scans.rs`) | A member reads its own lane first, then the back of the longest other lane it holds a copy in; under `followers` it takes what it follows anywhere before what it leads; a shed dealt tablet goes back to its shedder's lane with its cursor and floor; streams are shared out by shards, at least one a member (X38) |
+| `a_spec_naming_no_copies_keeps_its_digest` (`shoal-loadgen/src/spec.rs`), `a_scan_reads_the_copies_its_flag_names` (`shoaladm/src/bench/args.rs`) | A spec naming no copies keeps the digest pinned before F69 and writes no `scan_copies`; a dealt choice reads back and moves it; the flag names the three and refuses any other (X38) |
 
 W12's three M22 rows are the first, the third and the fourth.
 
