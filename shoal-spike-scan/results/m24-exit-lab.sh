@@ -37,7 +37,10 @@
 #     and the cell driven from OTHER_HOST (hyperion) beside a resident scan from europa, started
 #     together by the wall's clock; in the rounds up to EXTRA_ROUNDS the archived control and the
 #     cell beside an archived scan in rows too. OTHER_HOST is held, snapshotted and put back as the
-#     other hosts are, and its stage removed on every way out.
+#     other hosts are, and its stage removed on every way out. Since item 391 a round runs the
+#     scan's twin too, the cell alone beside a paced bulk flow of CONFIRM_BULK bytes a second (the
+#     default share's quarter of the gigabit) from the node's host, which W7's read clause is
+#     judged against (docs/src/future-work/scans/link-pace.md).
 #
 #   sh shoal-spike-scan/results/m24-exit-lab.sh snapshot    # both hosts' state, before anything
 #   sh shoal-spike-scan/results/m24-exit-lab.sh build       # the worktree at HEAD, znver1
@@ -88,6 +91,8 @@ DRIVER_NIC=${DRIVER_NIC:-br0}
 # the driver's address, which a bulk arm's flow is sent to, and the port its sink listens on (item 391)
 DRIVER_ADDR=${DRIVER_ADDR:-172.16.2.10}
 BULK_PORT=${BULK_PORT:-12700}
+# the confirmation's twin, a bulk flow at the default share of titan's gigabit, 25% of 125 MB a second
+CONFIRM_BULK=${CONFIRM_BULK:-31250000}
 PORT=${PORT:-12600}
 # the node's storage, removed whole on every way out, and where its program and files go
 ROOT=${ROOT:-/xfs/shoal-m24-exit}
@@ -756,7 +761,8 @@ other_arm() {
 
 # a round of the confirmation: the exit's resident arms again at the node's default share, the
 # control beside them, a resident scan alone, and another client's cell; the archived control and
-# an archived scan in the rounds up to EXTRA_ROUNDS
+# an archived scan in the rounds up to EXTRA_ROUNDS; and the scan's twin, the cell alone beside a
+# paced bulk flow at the scan's rate (item 391)
 round_confirm() {
     rd=$1
     echo "== $(date -u +%FT%TZ) round $rd, the confirmation"
@@ -765,7 +771,7 @@ round_confirm() {
     fresh_node "r$rd-fresh"
     # the load's capture where the report looks for a round's
     cp "$CAPS/r$rd-fresh-load.json" "$CAPS/r$rd-load.json"
-    if [ $((rd % 2)) -eq 1 ]; then rc_res="alone rows partitions ctl other"; else rc_res="other ctl partitions rows alone"; fi
+    if [ $((rd % 2)) -eq 1 ]; then rc_res="alone rows partitions ctl other bulk"; else rc_res="bulk other ctl partitions rows alone"; fi
     for rc_way in $rc_res; do
         case $rc_way in
             alone)
@@ -773,6 +779,7 @@ round_confirm() {
                 rc_secs=$(alone_secs "$rd"); [ -n "$rc_secs" ] && OTHER_DURING=$rc_secs ;;
             ctl) arm "r$rd-res-ctl" cell resident ;;
             other) other_arm "r$rd-res-other" "r$rd-res-otherscan" ;;
+            bulk) bulk_arm "r$rd-res-bulk" "$CONFIRM_BULK" ;;
             *) arm "r$rd-res-$rc_way" "$rc_way" resident ;;
         esac
     done
@@ -798,7 +805,7 @@ cmd_run() {
         if [ -n "${PACE_ONLY:-}" ]; then
             echo "mode the pace sweep, shares $SHARES${OTHER_HOST:+, other client $OTHER_HOST cpus $OTHER_CPUS}"
         elif [ -n "${CONFIRM:-}" ]; then
-            echo "mode the confirmation, scans '${CONFIRM_SCANS:-defaults}', other client $OTHER_HOST cpus $OTHER_CPUS"
+            echo "mode the confirmation, scans '${CONFIRM_SCANS:-defaults}', other client $OTHER_HOST cpus $OTHER_CPUS, twin $CONFIRM_BULK bytes a second"
         else
             echo "mode the exit"
         fi
@@ -851,7 +858,7 @@ cmd_start() {
         --setenv=SETTLE="$SETTLE" --setenv=NODE_MEMORY="$NODE_MEMORY" --setenv=CORES="$CORES" \
         --setenv=ROOT="$ROOT" --setenv=PORT="$PORT" --setenv=DRIVER_CPUS="$DRIVER_CPUS" --setenv=SAMPLER_CPU="$SAMPLER_CPU" \
         --setenv=PACE_ONLY="${PACE_ONLY:-}" --setenv=SHARES="$SHARES" --setenv=CONFIRM="${CONFIRM:-}" \
-        --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
+        --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=CONFIRM_BULK="$CONFIRM_BULK" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
         --setenv=NODE_HOST="$NODE_HOST" --setenv=STAGES="$STAGES" --setenv=STAGE_SAMPLE="$STAGE_SAMPLE" \
         --setenv=STAGE_FLUSH_AT="$STAGE_FLUSH_AT" \
         sh -c "exec sh $LAB/run/m24-exit-lab.sh run >> $LAB/run/m24-exit.log 2>&1"

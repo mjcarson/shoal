@@ -33,7 +33,11 @@ KINDS = [
     ("res-rows", "resident, rows"),
     ("res-partitions", "resident, partitions"),
     ("res-other", "another client's cell beside a resident scan"),
+    ("res-bulk", "the cell alone beside a paced bulk flow at the scan's rate (the twin)"),
 ]
+# the arms judged against the twin as well as the control (item 391): a resident scan's cost to the
+# reads is the scan's own only where its range is disjoint from a bulk flow's of its rate
+TWINNED = ["res-rows", "res-partitions", "res-other"]
 ALONE = [
     ("alone-rows", "rows"),
     ("alone-partitions", "partitions"),
@@ -746,6 +750,31 @@ def report(data):
             cells.append("-" if kind in ("arc-cell", "res-ctl") else disjoint(mine, theirs))
         print(f"| {title} | " + " | ".join(cells) + " |")
     print()
+    twin = pick(arms, "res-bulk")
+    if twin:
+        print("### Against the twin\n")
+        print("A resident scan's ratios beside the twin's, the cell alone beside a paced bulk flow of the scan's rate "
+              "with no Shoal in it: W7's read clause is judged here (item 391), a rise the scan's own only where its "
+              "range is disjoint from the twin's. The medians' quotient is the scan's median over the twin's.\n")
+        print("| Arm | Read ratio | Twin's | Quotient | vs twin | Read p99 a second, ratio | Twin's | Quotient | vs twin | "
+              "Insert p99 a second, ratio | Twin's | vs twin |")
+        print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for kind in TWINNED:
+            rows = pick(arms, kind)
+            if not rows:
+                continue
+            cells = []
+            for key in ("read_ratio", "read_ratio_sec"):
+                mine = [a[key] for a in rows if a[key] is not None]
+                theirs = [a[key] for a in twin if a[key] is not None]
+                cells += [spread(mine), spread(theirs),
+                          f"{statistics.median(mine) / statistics.median(theirs):.2f}" if mine and theirs else "-",
+                          disjoint(span(mine), span(theirs))]
+            mine = [a["insert_ratio_sec"] for a in rows]
+            theirs = [a["insert_ratio_sec"] for a in twin]
+            cells += [spread(mine), spread(theirs), disjoint(span(mine), span(theirs))]
+            print(f"| {dict(KINDS)[kind]} | " + " | ".join(cells) + " |")
+        print()
 
     print("## The scans\n")
     print("| Arm | Scan, s | Rows/s handed out | Rows/s read | MiB/s of bodies | Node: partitions/s | Node: MiB/s | "
