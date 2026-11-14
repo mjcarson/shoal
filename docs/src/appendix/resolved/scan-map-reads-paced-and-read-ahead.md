@@ -119,8 +119,11 @@ Through a node in process, a walk of 8,000 partitions in 4,096 pages read the ma
 - ~~Whether item 391's insert part holds W7's budget with the fix, which the lab's rounds measure next~~ It does
   ([the rounds](../../future-work/scans/link-pace.md#the-fix-on-the-lab)); O179's slice is measured again after it, as
   decided with the user.
-- Beside a scan that no longer reads its drive the cell's reads rise more than before, 2.2 times second by second against
-  1.9, outside the node's threads: item 391's read part.
+- ~~Beside a scan that no longer reads its drive the cell's reads rise more than before, 2.2 times second by second against
+  1.9, outside the node's threads: item 391's read part.~~ Set beside its twin in the same rounds, the rise is a paced bulk
+  flow's of the scan's rate within its spread, 2.07 [2.03, 2.25] second by second against the twin's 1.88 [1.83, 2.58]
+  ([the read part beside its twin](../../future-work/scans/link-pace.md#the-read-part-beside-its-twin)): item 391's read
+  part, titan's network path under a steady quarter of its link.
 - The cache fills only when walks run, but holds up to `scan_cache_bytes` a table a shard: on a node of many tables and
   shards that is map memory a node's floor counts ([item 338](resident-floor-reserve.md)).
 - A walk of a single tablet reads ahead past it into pages it may never use, one 64 KiB read where it read 8 to 12 KiB;

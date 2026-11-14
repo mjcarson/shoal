@@ -443,8 +443,14 @@ before item 391; and [O179](../../appendix/optimizations.md#o179-a-shard-holds-i
 a shard holding its cpu through its scheduler slice while the worker running its fdatasync waits, optional and drawn
 under *Found on the way*. **Item 392 is fixed** (2026-11-14), its box green: a spike that served the map from memory showed
 it the insert part, and decided with the user a walk's cursors now read the map sixteen pages ahead into a scans' cache of
-its own, each read of a scan's page drawn from its budget and paced by its device. Item 391 waits on the lab's rounds
-with the fix, and O179 is measured again after them.
+its own, each read of a scan's page drawn from its budget and paced by its device. ~~Item 391 waits on the lab's rounds
+with the fix, and O179 is measured again after them.~~ **The lab's rounds with the fix** (2026-11-14,
+[the record](link-pace.md#the-fix-on-the-lab)) held the cell's inserts at 1.01 to 1.04 times their own second by second
+beside the 25% scan, and its reads, set beside the scan's twin in the same rounds, rose as a paced bulk flow of the scan's
+rate with no Shoal in it raises them, within its spread ([the twin](link-pace.md#the-read-part-beside-its-twin)). What is
+left before the gate is [the confirmation](link-pace.md#the-confirmation): M24's exit's resident half again at the default
+on the fix's node, eight rounds with the twin in each, which item 391 is resolved or kept open on. O179 is measured again
+after it.
 
 ```mermaid
 flowchart LR
@@ -464,10 +470,11 @@ flowchart LR
     Sweep["✅ The share's sweep<br>on the lab"]:::done
     I391["Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]
     I392["✅ Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]:::done
+    Confirm24["The confirmation: the exit's resident<br>half again, beside its twin"]
     M24["M24 Scans on<br>one node"]
     S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
     S6 --> Run24 --> AB24 --> Exit24 --> I390
-    I390 --> Pace --> Sweep --> I391 --> M24
+    I390 --> Pace --> Sweep --> I391 --> Confirm24 --> M24
     I392 --> I391
 ```
 
@@ -1008,6 +1015,7 @@ flowchart TB
         Sweep["✅ The share's sweep<br>on the lab"]:::done
         I391["Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]
         I392["✅ Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]:::done
+        Confirm24["The confirmation: the exit's resident<br>half again, beside its twin"]
     end
     M24["M24 Scans on<br>one node"]
     subgraph after24["After M24"]
@@ -1144,7 +1152,7 @@ flowchart TB
     X19 --> Floor --> m24steps
     S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
     S6 --> Run24 --> AB24 --> Exit24 --> I390
-    I390 --> Pace --> Sweep --> I391
+    I390 --> Pace --> Sweep --> I391 --> Confirm24
     I392 --> I391
     m24steps --> M24
     M24 --> after24
