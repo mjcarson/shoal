@@ -273,3 +273,22 @@ before's 23.5 (34.1 beside the scan that read), the fsyncs a second 1.03 times t
 [1.89, 1.98], disjoint, the node's own get p99 rising the same in both (373 and 377 µs), so the difference is outside
 the node's threads (28). The io-wq workers' long waits stayed beside the scan with its map in memory (8.7 a second) and
 cost the fdatasyncs nothing, so O179 is not the insert part.
+
+## The fix's predictions (2026-11-14, before any of its rounds)
+
+Decided with the user: item 392 is fixed by reading the map ahead through a scans' cache of its own and by pacing and
+counting every read a scan's page makes of it (`fad49b35`, [Resolved #392](../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md)).
+Arms on the stage-profile node built at the fix: the 25% scan and the cell alone, each traced, and the round's untraced
+control, three rounds.
+
+29. **The insert part is cured**: beside the 25% scan titan's NVMe reads under 60 a second (the cell alone's 20 and a few
+    dozen 64 KiB reads of the map), the kernel's fdatasync p99 within 2 ms of its before, and the cell's insert p99 within
+    1.10 times its before, as the spike had it (0.90 [0.87, 0.95]).
+30. **The scan's figures count its map**: its walk class's `map_reads` beside the scan fewer than a twentieth of its
+    pages, and `map_cached` more than ten times `map_reads`.
+31. **The scan's read rise is the network path's**, 1.8 to 2.6 times, the spike's 2.38 [2.09, 2.67] or the sweep's
+    1.92 [1.89, 1.98]: no longer waiting on the drive, the scan's answers leave as they did beside the spike.
+32. **The cell alone is the cell alone**, within the control's range.
+
+If 29 is wrong while the reads are gone, something of the scan's work beyond its reads costs the inserts, and O179's
+slice is measured next beside the fix, as decided.
