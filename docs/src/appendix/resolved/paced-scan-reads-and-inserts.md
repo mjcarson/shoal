@@ -131,8 +131,10 @@ rounds 1 to 4 the archived half held as at the exit: reads 0.69 and inserts 1.05
 - **A shard polling its ring while scan work runs.** The glommio fork's diagnostic switch left the rise: 1.27 times
   against 1.40, the ranges overlapping.
 - **A shorter scheduler slice for the node's threads** (O179). It took away the io-wq workers' waits, but not the
-  rise in every round. The spike then showed those waits cost the fdatasyncs nothing, so O179 stays optional and is
-  measured again after item 392.
+  rise in every round. The spike then showed those waits cost the fdatasyncs nothing, so O179 stays optional ~~and is
+  measured again after item 392~~. Measured again with item 392 fixed (2026-11-14), it bought the inserts nothing: 0.95
+  [0.94, 1.10] times at 100 µs against 0.99 [0.93, 1.05] at the default, and it is not taken
+  ([the record](../../future-work/scans/link-pace.md#the-slice-again-after-item-392)).
 - **Reading W7's read clause against the bare budget here.** No paced flow out of the lab's NICs at a quarter of
   their link holds it, Shoal's or not. Read that way, the clause would judge titan's NIC and not the scan.
 - **The scans reading their map through the point lookups' cache**, or skipping the map over resident tablets.
@@ -155,7 +157,9 @@ rounds 1 to 4 the archived half held as at the exit: reads 0.69 and inserts 1.05
 - **The read part is titan's**, not cured. On a NIC with segmentation offload, or a faster link, the twin may cost
   less. The clause is judged against the twin wherever it runs. A node on 2.5 GbE, with gigabit clients, is in
   [the todos](../todos.md#a-clients-own-asked-pace-for-its-scans).
-- **O179**, the slice, is measured again after item 392, as decided with the user.
+- ~~**O179**, the slice, is measured again after item 392, as decided with the user.~~ Measured (2026-11-14) and not
+  taken: the waits it removes cost the inserts nothing with item 392 fixed
+  ([the record](../../future-work/scans/link-pace.md#the-slice-again-after-item-392)).
 - **Rare clusters of 130 to 210 ms on the node's own insert wait** come in a few arms of every run, scans and controls
   alike. They line up with titan's crash-looping kubelet and etcd more often than not, and they are not the scan's.
 - **The step clause's remainder beside the same scans** is M24's, not this item's. Encode steps pass 100 µs on their

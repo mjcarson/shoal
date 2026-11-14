@@ -8,6 +8,8 @@ of the link they leave by. It has two runs:
 - **the confirmation**, which judges [M24](milestones.md#m24-scans-on-one-node)'s exit again at that
   default.
 
+Between them it records item 391's chase, and after them [O179's slice measured again](#the-slice-again-after-item-392).
+
 ## The question
 
 [M24's exit](m24-exit.md) found a scan of resident rows filling the client's 1 GbE link. The
@@ -347,7 +349,8 @@ untraced control. The trace names the thread that ran on a cpu just before each 
 - **The cell alone is the same at 100 µs**, its reads too (1.03), and the scan's read rise is unchanged (1.85).
 
 Filed as [O179](../../appendix/optimizations.md#o179-a-shard-holds-its-cpu-through-its-eevdf-slice-while-the-io-wq-worker-running-its-fdatasync-waits),
-optional and unsettled: what the slice is worth is measured again once the scan's reads of its map below are fixed.
+optional and ~~unsettled: what the slice is worth is measured again once the scan's reads of its map below are fixed~~
+not taken: measured again with them fixed, it bought the inserts nothing ([the slice again](#the-slice-again-after-item-392)).
 
 ### A scan's walk reads the map from the device
 
@@ -533,6 +536,43 @@ So the conditions decided with the user hold: the inserts within the budget at t
 twin, and the archived arms within. Item 391 is resolved
 ([its page](../../appendix/resolved/paced-scan-reads-and-inserts.md)), and
 [M24](milestones.md#m24-scans-on-one-node) is delivered.
+
+## The slice again, after item 392
+
+**Run 2026-11-14, 08:50 to 10:21 UTC**: four rounds and 16 arms (`PACE_ONLY=1`), on the confirmation's build (`f01ab412`).
+The user decided that [O179](../../appendix/optimizations.md#o179-a-shard-holds-its-cpu-through-its-eevdf-slice-while-the-io-wq-worker-running-its-fdatasync-waits)'s
+slice is measured again once item 392 is fixed, since the first test ran with the scan still reading its map from the
+device. Each arm was a node made fresh and loaded, every arm but the control traced as the slice test's were:
+
+- the cell beside a 25% scan of resident rows, at the default slice;
+- the same with every thread of the node at a slice of 100 µs;
+- the cell alone at 100 µs;
+- the round's control, the cell alone at the default slice, untraced.
+
+The predictions were written before any round
+([predictions.md](../../../../shoal-spike-scan/results/o179/predictions.md), where each is marked), and the whole output
+is [report.md](../../../../shoal-spike-scan/results/o179/slice/report.md). Every scan handed out every row once (8 of 8),
+no cell operation failed, and both hosts matched their snapshots after.
+
+| Arm, four rounds | Cell's insert p99 ratio | Read p99 ratio | Fdatasync in the kernel, p99 ms: before, during | Workers' waits past 1 ms a second: before, during | titan's NVMe flushes a second, during | Steps past 100 µs a 10,000 |
+| --- | --- | --- | --- | --- | --- | --- |
+| The cell alone | 1.01 [0.94, 1.05] | 0.99 [0.96, 1.02] | - | - | 374 | - |
+| The cell alone, 100 µs | 0.99 [0.94, 1.03] | 0.99 [0.98, 1.00] | 23.2, 22.9 | 0.2, 0.2 | 376 | - |
+| The 25% scan | 0.99 [0.93, 1.05] | 1.97 [1.94, 2.56] | 23.2, 23.3 | 0.9, **9.8** | 378 | 133.4 [124.7, 141.3] |
+| The 25% scan, 100 µs | 0.95 [0.94, 1.10] | 2.00 [1.99, 2.29] | 23.9, 22.8 | 0.2, **0.2** | 364 | 135.4 [125.9, 150.1] |
+
+- **The slice still takes the workers' long waits away**: beside the scan at the default slice they waited past a
+  millisecond 9.8 times a second, 84% of those waits straight after a shard's executor ran, and at 100 µs 0.2 times.
+- **They cost the inserts nothing**: with the scan's map reads paced and read once, the inserts held at either slice, the
+  ranges overlapping, and the kernel's fdatasync p99 and the drive's flushes were what they were before the scan. This
+  is what the spike with the map in memory showed, now on the product's build.
+- **Nor does the slice cost a scan's steps**: as many passed 100 µs by the wall at 100 µs as at the default, and on their
+  own cpu 1,914 over the rounds against 1,888, 91% of them encodes at either. A worker's preemption of its shard is short.
+- **The reads rose about twice at either slice**, as any steady quarter of titan's link raises them.
+
+So O179 stays optional and is not taken: it removes waits a run has not shown to cost anything. The tracing raised every
+traced arm's read p99 before its scan to 506 to 519 µs, against the untraced control's 463, so a traced arm is judged
+against its own before window and never against an untraced arm's reads.
 
 ## Related
 

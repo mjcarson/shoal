@@ -120,7 +120,9 @@ Through a node in process, a walk of 8,000 partitions in 4,096 pages read the ma
   ([the rounds](../../future-work/scans/link-pace.md#the-fix-on-the-lab)), and M24's confirmation held it over eight rounds:
   1.00 to 1.04 at the median beside every resident scan, titan's NVMe at 14 to 43 reads a second
   ([the confirmation](../../future-work/scans/link-pace.md#the-confirmation), [Resolved #391](paced-scan-reads-and-inserts.md)).
-  O179's slice is measured again after it, as decided with the user.
+  ~~O179's slice is measured again after it, as decided with the user.~~ O179's slice was measured again after it
+  and not taken: with the map's reads paced and read once, the workers' waits it removes cost the inserts nothing
+  ([the record](../../future-work/scans/link-pace.md#the-slice-again-after-item-392)).
 - ~~Beside a scan that no longer reads its drive the cell's reads rise more than before, 2.2 times second by second against
   1.9, outside the node's threads: item 391's read part.~~ Set beside its twin in the same rounds, the rise is a paced bulk
   flow's of the scan's rate within its spread, 2.07 [2.03, 2.25] second by second against the twin's 1.88 [1.83, 2.58]

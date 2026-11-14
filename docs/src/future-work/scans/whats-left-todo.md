@@ -451,8 +451,8 @@ with the fix, and O179 is measured again after them.~~ **The lab's rounds with t
 beside the 25% scan, and its reads, set beside the scan's twin in the same rounds, rose as a paced bulk flow of the scan's
 rate with no Shoal in it raises them, within its spread ([the twin](link-pace.md#the-read-part-beside-its-twin)). What is
 left before the gate is [the confirmation](link-pace.md#the-confirmation): M24's exit's resident half again at the default
-on the fix's node, eight rounds with the twin in each, which item 391 is resolved or kept open on. O179 is measured again
-after it. **The confirmation ran on 2026-11-14** ([its record](link-pace.md#the-confirmation)), and its box is green:
+on the fix's node, eight rounds with the twin in each, which item 391 is resolved or kept open on. ~~O179 is measured again
+after it.~~ **The confirmation ran on 2026-11-14** ([its record](link-pace.md#the-confirmation)), and its box is green:
 eight rounds, every scan whole. Beside every resident scan the cell's inserts held the budget at the median, 1.00 to
 1.04 times, and its reads overlapped the twin's. The archived half held as at the exit. So
 [item 391](../../appendix/resolved/paced-scan-reads-and-inserts.md) is resolved, its box green, and **M24 is
@@ -461,6 +461,10 @@ with its remainder apart. That remainder is
 [O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety):
 a paced resident scan's encode steps pass 100 µs on their own cpu about once in ninety. It is optional, drawn after
 M24, and the confirmation adds no tests.
+O179's slice was measured again after the confirmation (2026-11-14, [the record](link-pace.md#the-slice-again-after-item-392)),
+four rounds as decided with the user: with item 392 fixed it still took the io-wq workers' long waits away, 9.8 a second
+to 0.2, but the cell's inserts held at either slice, the ranges overlapping, and a scan's steps were as many. It is
+measured and not taken, and its box is green.
 
 ```mermaid
 flowchart LR
@@ -619,7 +623,7 @@ flowchart LR
         O176["O176 A scan's spec copied a page<br>and read again a tablet (optional)"]:::optional
         O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
         O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
-        O179["O179 A shard holds its cpu through its<br>slice while its fsync waits (optional)"]:::optional
+        O179["✅ O179 A shard holds its cpu through its<br>slice while its fsync waits, not taken (optional)"]:::done
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
     end
 ```
@@ -1111,7 +1115,7 @@ flowchart TB
         O176["O176 A scan's spec copied a page<br>and read again a tablet (optional)"]:::optional
         O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
         O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
-        O179["O179 A shard holds its cpu through its<br>slice while its fsync waits (optional)"]:::optional
+        O179["✅ O179 A shard holds its cpu through its<br>slice while its fsync waits, not taken (optional)"]:::done
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
