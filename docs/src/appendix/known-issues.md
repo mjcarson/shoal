@@ -948,7 +948,11 @@ It has two parts, and only one is Shoal's.
   its walk reading the archive map's index on every page, ~~item 392~~
   [Resolved #392](resolved/scan-map-reads-paced-and-read-ahead.md): a spike that served the map from memory took them
   away and the insert rise with them (0.90 times against 1.30), and the fix reads the map ahead once a walk, each read
-  of a scan's page drawn and paced. Whether the insert part holds W7's budget with it is the lab's rounds again.
+  of a scan's page drawn and paced. ~~Whether the insert part holds W7's budget with it is the lab's rounds again.~~
+  **It does**: three rounds with the fix held the cell's inserts at 1.01 to 1.04 times second by second, 1.06 [0.95,
+  1.18] over the window ([the rounds](../future-work/scans/link-pace.md#the-fix-on-the-lab)). **What is left is the read
+  part**, and with the fix it is larger: 2.16 to 2.21 times second by second against 1.90 to 1.98 before it, more than
+  the paced bulk flow it is judged against (1.93), the node's own get wait rising alike, so outside the node's threads.
 
 **Fix direction:** the read part is judged against a flow of the same rate as its twin, decided with the user on
 2026-11-13, as M23's read clause was judged against a twin of its arm. The insert part's cure is the user's to choose:

@@ -413,8 +413,36 @@ and by reading each of the map's pages once a walk, through a scans' cache of th
 between pages ([Resolved #392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)). A walk's cursors read
 sixteen pages at once past their range, and past their tablet, and keep them for the walk's next pages; every read a
 scan's page makes of its map is drawn from its budget and paced by its device, and counted. Through a node in process a
-walk of 8,000 partitions in 4,096 pages read its map 4 times, where every page had read it. Whether item 391's insert
-part holds W7's budget with it is the next rounds', on the lab.
+walk of 8,000 partitions in 4,096 pages read its map 4 times, where every page had read it. ~~Whether item 391's insert
+part holds W7's budget with it is the next rounds', on the lab.~~
+
+### The fix on the lab
+
+**Run 2026-11-14, 01:31 to 02:24 UTC**, three rounds of the stage-profile node built at the fix (`fad49b35`): the 25% scan
+and the cell alone, each traced, and the untraced control
+([the predictions](../../../../shoal-spike-scan/results/item-391/predictions.md)).
+
+| The 25% scan, three rounds | Before the fix (the trace's run) | With the fix |
+| --- | --- | --- |
+| Cell's insert p99 ratio | 1.38 [1.28, 1.39] | **1.06 [0.95, 1.18]** |
+| Its p99 a second, the median's ratio | 1.22, 1.28, 1.25 | **1.04, 1.02, 1.01** |
+| Node's own insert p99, ms: before, during | 40.6, 55.7 | 40.7, 42.4 |
+| `synced`, p99 ms: before, during | 23.8, 34.9 | 23.6, 24.7 |
+| Fdatasync in the kernel, p99 ms: before, during | 23.4, 34.7 | 23.4, 24.2 |
+| titan's NVMe reads a second, during | 246 | 42 |
+| Fsyncs a second: before, during | 364, 329 | 363, 364 |
+| Cell's read p99 ratio | 1.97 [1.91, 1.98] | **2.78 [2.26, 2.79]** |
+| Its p99 a second, the median's ratio | 1.98, 1.92, 1.90 | **2.16, 2.15, 2.21** |
+
+- **Item 391's insert part is cured**: second by second the cell's inserts beside the scan are within 1.04 times their
+  own, and the window's p99 within W7's 1.10 at its median. Round 2's 1.18 is six seconds of 130 to 210 ms on the node's
+  own insert wait, the population a few arms of every run have had, scans and controls alike, which lines up with titan's
+  crash-looping kubelet and etcd more often than not and is not the scan's; every other second of that arm held 34 to 56 ms.
+- **The scan's figures count its map**: each shard's about 1,018 pages read the map 83 to 85 times, 64 KiB each, and took
+  2,200 to 3,300 pages from the scans' cache.
+- **The read part is larger than before the fix**: 2.16 to 2.21 times second by second, against 1.90 to 1.98, the node's
+  own get p99 rising alike in both (312 to 373 µs with the fix). The difference is outside the node's threads, as the
+  spike's was. It is item 391's read part, and now more than its twin, the paced bulk flow with no Shoal in it (1.93).
 
 ## The confirmation
 

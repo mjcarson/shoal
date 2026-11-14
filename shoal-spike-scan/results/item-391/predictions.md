@@ -292,3 +292,12 @@ control, three rounds.
 
 If 29 is wrong while the reads are gone, something of the scan's work beyond its reads costs the inserts, and O179's
 slice is measured next beside the fix, as decided.
+
+## The fix's result (2026-11-14)
+
+Three rounds had 29 and 32 right, 30 right in part and 31 wrong. Beside the 25% scan titan's NVMe read 42 times a second,
+the kernel's fdatasync p99 rose 23.4 to 24.2 ms and the cell's inserts held 1.01 to 1.04 times second by second, 1.06
+[0.95, 1.18] over the window, round 2's 1.18 six stall seconds on the node of the kind other arms have had (29). The scan's
+pages read the map once in about twelve, not one in twenty, and took about 27 pages from the cache for each read (30).
+The cell's reads rose 2.78 [2.26, 2.79] times over the window and 2.16 to 2.21 second by second, more than before the fix
+and more than the twin's 1.93, the node's own get p99 rising alike (31). The cell alone was the cell alone (32).

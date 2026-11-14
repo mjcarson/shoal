@@ -50,6 +50,10 @@ scan would not evict what point lookups cached.
   `i392-spike`, never merged) served the runs' pages from memory, three rounds each. Beside the 25% scan titan's NVMe
   read 28 times a second against 246, the kernel's fdatasync p99 held at 22.8 ms against 34.1, and the cell's inserts
   rose 0.90 [0.87, 0.95] times against 1.30 [1.12, 1.42].
+- **The fix on the lab** ([its record](../../future-work/scans/link-pace.md#the-fix-on-the-lab)), three rounds: titan's NVMe
+  read 42 times a second beside the 25% scan, the kernel's fdatasync p99 rose 23.4 to 24.2 ms, and the cell's inserts held
+  1.01 to 1.04 times their own second by second, 1.06 [0.95, 1.18] over the window, where without the fix they rose 1.22 to
+  1.28 and 1.38.
 - **The test**, `a_walks_pages_read_each_index_page_once`, written first: a run of 6,000 partitions walked in pages of
   fifty, as a scan's stream asks them. Against the unfixed tree:
 
@@ -112,8 +116,11 @@ Through a node in process, a walk of 8,000 partitions in 4,096 pages read the ma
 
 ## Still open
 
-- Whether item 391's insert part holds W7's budget with the fix, which the lab's rounds measure next; and O179's slice,
-  measured again after it, as decided with the user.
+- ~~Whether item 391's insert part holds W7's budget with the fix, which the lab's rounds measure next~~ It does
+  ([the rounds](../../future-work/scans/link-pace.md#the-fix-on-the-lab)); O179's slice is measured again after it, as
+  decided with the user.
+- Beside a scan that no longer reads its drive the cell's reads rise more than before, 2.2 times second by second against
+  1.9, outside the node's threads: item 391's read part.
 - The cache fills only when walks run, but holds up to `scan_cache_bytes` a table a shard: on a node of many tables and
   shards that is map memory a node's floor counts ([item 338](resident-floor-reserve.md)).
 - A walk of a single tablet reads ahead past it into pages it may never use, one 64 KiB read where it read 8 to 12 KiB;
