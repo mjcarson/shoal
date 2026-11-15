@@ -45,6 +45,9 @@ filesystem.
 | X22 | The ordered listing, two ways | Q41 | M27 | A week |
 | ✅ X37 | A tablet's records together, priced, [reported](tablet-records-together.md) | Q62 | X16 | ~~Days~~ Done 2026-10-30 |
 | ✅ X38 | Which copies a scan reads, two ways, [reported](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | ~~An afternoon to build, a day on the lab~~ Done 2026-11-14 |
+| X39 | The next cursor sent ahead, priced | Whether W4's later gain is kept, by the user's decision of 2026-11-15 | Items 386 and 388 | A day to build, half a day on the lab |
+| X40 | Saved positions between pages, priced | Whether W5's optional row is built | M24 | An afternoon |
+| X41 | A scan answer's hop between shards, priced | Whether W6's hand-off is built | M24 | An afternoon to build, half a day on the lab |
 
 ## The spikes
 
@@ -202,6 +205,61 @@ put that at 5.1 times beside the cell and 2.66 alone on `Big`, and 17.8 times on
 | **Records** | By side: the whole scan's time beside the cell and the scan of `Big` alone's rate; each member's share of the pages and the share a copy that led its group answered; the cell's inserts a second and read and insert p99 beside the scan and alone; the paced stream's insert p99, which for `Keyword` writes into the groups the scan reads |
 | **Depends on** | M24, done; nothing of M25, since the bench's driver reads a cluster through the admin walk |
 | **Cost** | An afternoon to build, a day on the lab. A guess |
+
+### X39. The next cursor sent ahead, priced
+
+Filed 2026-11-15, when the *After M24* box was taken up ([Finishing After M24](whats-left-todo.md#finishing-after-m24)).
+W4 left sending a stream's next page before its rows are read as a later gain "priced on M24's streams"
+([W4](cursor-and-pages.md#alternatives-rejected)); the user decided it is measured before it is kept.
+
+| Field | |
+| --- | --- |
+| **Question** | Does a stream that asks its next page as soon as its last page's head arrives, before that page's body, read a scan faster, or let one stream a shard read as fast as two do today? |
+| **What would change the design** | It is kept, on by default, if a scan of resident rows or of archived rows at the client's default streams is faster by a disjoint range, or one stream a shard with it reads as fast as two without (the ranges overlapping), and the cell's read and insert p99 beside it are no worse by a disjoint range; in the second case the client's default may drop to one stream a shard, which asks half its node's scan class. Otherwise it is reverted and recorded as measured, not taken |
+| **Method** | The client's driver built with the ahead behind a builder setting, off and on in one build, so a side is a flag. M24's exit harness: titan's standalone node of five shards, europa's client. A scan alone of resident rows and of archived rows after a restart, each at one and two streams a shard, the ahead off and on; and the cell beside a resident scan at the default streams, both ways. Four rounds, the sides alternating |
+| **Where** | titan (the node, its 970 EVO) and europa (the client), over 1 GbE, `performance` governor |
+| **Records** | By side: the scan's time and rate, its pages and those asked again, the node's scan figures and sheds, and beside the cell its read and insert p99 |
+| **Depends on** | Items 386 and 388, which hold a stream's second page to its node's bound and its body to its page's |
+| **Cost** | A day to build, half a day on the lab. A guess |
+
+### X40. Saved positions between pages, priced
+
+Filed 2026-11-15 with X39. [X17](page-rebuilt.md#a-page-captured-against-planned) found nothing to save on the lab's
+tables, every tablet one page, and left W5's saved positions optional, to be priced on a table whose tablets take
+many pages ([W5](tablet-reader.md#saved-positions-optional)). Since [Resolved #392](../../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)
+a page's reads of its map are served by a read-ahead cache, the user's choice over cursors kept between pages, so
+what a saved position could still save is a page's pass over its tablet's resident keys and its search inside a
+partition cut across pages.
+
+| Field | |
+| --- | --- |
+| **Question** | What does a page cost to find its place again in a tablet many pages deep: its pass over the tablet's resident keys and its selection, its view of the map, and its search inside a cut partition? |
+| **What would change the design** | Saved positions are built if, on a tablet a node of the lab's size (6 GiB) holds resident, a page's capture holds its loop past W7's 100 µs, or a tablet's last pages cost its shard 1.5 times what its first did. Otherwise measured, not taken, and the row stays optional |
+| **Method** | An ignored timing in release on a standalone node in process, pinned to one core, as `the_readers_cost_a_row` is: one tablet filled to 10,000 to 200,000 resident partitions, the same tablet read from its archives after a restart, and one sorted partition of many records cut across pages; every page's capture parts (its keys, its plan and its view), its longest step and its time on the shard, by the page's place in its tablet |
+| **Where** | europa, one pinned core; a Zen1 host's run of the same binary if the result lies near the rule's line |
+| **Records** | By a tablet's resident partitions and a page's place: the capture's parts, the longest step, the page's time on its shard |
+| **Depends on** | M24, done |
+| **Cost** | An afternoon. A guess |
+
+### X41. A scan answer's hop between shards, priced
+
+Filed 2026-11-15 with X39. A connection lands on whichever shard accepted it, so a page's answer is written by a
+shard that did not read it, unless the connection landed on the one that did; W6 left handing a scan's connection to
+the executor it reads as a later gain, measured first ([W6](distribution.md#streams)). The hop moves buffers and
+copies nothing ([F134](../../features/walked-records-uncopied.md)); what it can cost is a wake across cores and a core
+writing bytes another core read. X11 priced a hop of an inbound stream at 1.30 to 1.72 times the cpu a gibibyte in
+plaintext, and in its noise under kTLS ([X11](../../object-storage/streamed-bodies.md#4-a-connection-handed-over-and-bytes-that-hop));
+nothing has priced a scan's.
+
+| Field | |
+| --- | --- |
+| **Question** | What does a page's answer cost its node when it is written by a shard that did not read it, against the same bytes written by the shard that did? |
+| **What would change the design** | The hand-off is built only if hopped answers cost at least 1.25 times the cpu a gibibyte of answers written where they were read, and the difference is at least 2% of a Zen1 core at the default link share, or a scan's rate on europa's loopback, unpaced, is bound by the shard writing its answers. Otherwise measured, not taken |
+| **Method** | A spike build, never merged, that counts each shard's own cpu writing a scan's frames and their bytes, by whether the page was read on that shard or on another. A scan of resident rows alone on titan's standalone node from europa at the default share and with `link_share: null`, and the same on europa's loopback, unpaced. Four rounds |
+| **Where** | titan (the node) and europa (the client, and the loopback leg), `performance` governor |
+| **Records** | By kind of write: the cpu a gibibyte, its share of a core at the scan's rate, and the scan's rate |
+| **Depends on** | M24, done |
+| **Cost** | An afternoon to build, half a day on the lab. A guess |
 
 ## What has to be on the record before each gate
 

@@ -471,6 +471,13 @@ were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, 
 - **A count of scans a principal**, so one tenant cannot take every shard's class
   ([W7](isolation.md#admission)).
 
+**Taken up on 2026-11-15**, the user asking for every row ([Finishing After M24](whats-left-todo.md#finishing-after-m24)
+draws the steps). The cursor sent ahead, saved positions and the hand-off are each measured first, by
+[X39](spikes.md#x39-the-next-cursor-sent-ahead-priced), [X40](spikes.md#x40-saved-positions-between-pages-priced) and
+[X41](spikes.md#x41-a-scan-answers-hop-between-shards-priced), and kept only where a rule written before the run says
+so. A count a principal is a fair share of each shard's scan class when principals contend, and half the scan budget
+at most for one principal's unwritten answers. Items 380, 386, 387, 388 and 389 are fixed with the rows they lie on.
+
 **After M25**, once scans run across a cluster:
 
 - **Aggregates pushed to the shards**, a count or a sum answered by each page as a partial, as

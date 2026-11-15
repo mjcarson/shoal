@@ -504,6 +504,56 @@ flowchart LR
     I392 --> I391
 ```
 
+## Finishing After M24
+
+The *After M24* box was taken up on 2026-11-15, the user asking for every row of it, each marked done and committed as
+it lands. Four things were decided with its plan:
+
+- **Three rows are measured before they are kept**: the next cursor sent ahead, which W4 left "priced on M24's
+  streams"; saved positions, W5's optional row; and a scan's connection handed to its executor, which W6 left
+  "measured first". Each has a rule written before its run, on [the spikes page](spikes.md) as
+  [X39](spikes.md#x39-the-next-cursor-sent-ahead-priced), [X40](spikes.md#x40-saved-positions-between-pages-priced)
+  and [X41](spikes.md#x41-a-scan-answers-hop-between-shards-priced). A row that does not pay is recorded as measured
+  and not taken, its change reverted and its box green, as O152, O153 and O179 were.
+- **Item 386's cure is the client's**: it holds its pages in flight on a connection to what its node serves there,
+  and opens more connections for a scan that wants more.
+- **A count of scans a principal is a fair share when contended.** A shard holds each principal to an equal share of
+  its scan class only while another principal was shed there, so a lone tenant keeps the whole class; and one
+  principal's answered and unwritten pages may hold at most half its node's scan budget. A node that authenticates
+  nobody has one principal.
+- **The found items on these paths are fixed with them**: items 380, 386, 387, 388 and 389, each reproduced by a test
+  first. Items 386 and 388 come before the cursor sent ahead, which raises a stream's pages in flight, and item 380
+  lands with the count a principal, the larger half of its cure.
+
+The steps are drawn in the order they are built. Only these arrows are needs: the cursor sent ahead needs items 386
+and 388, each measured row needs its spike, and item 380's cure needs the count a principal. Items 380, 386, 388 and
+389 leave *Found on the way* for their places among these steps, on this page's diagrams and the whole plan's; item
+387 is drawn before M25 too, which it was filed against. The exit is a workspace run and its counts, a security
+review of the changes, and the reference cell before and after on a Zen1 host, since items 380 and 386 touch a
+connection's write relay.
+
+```mermaid
+flowchart LR
+    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
+    M24["✅ M24 Scans on<br>one node"]:::done
+    I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
+    I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
+    I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
+    I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
+    Principal["A count of scans<br>a principal"]
+    I380["Item 380: a client that never reads<br>holds its scans' draws"]
+    Helper["A helper stepping through<br>keys a caller names"]
+    X39["X39 The next cursor<br>sent ahead, priced"]
+    Cursor["The next cursor sent<br>ahead of a page's rows"]
+    X40["X40 Saved positions<br>between pages, priced"]
+    Saved["Saved positions<br>between pages"]
+    X41["X41 A scan answer's hop<br>between shards, priced"]
+    Handoff["A scan connection<br>handed to its slot"]
+    Close24["The workspace run, a review,<br>the cell before and after"]
+    M24 --> I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
+    Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> Close24
+```
+
 ## The work beside the gates
 
 None of this is needed by a gate. ~~Every piece of it is planned~~ Every piece of it but the optional
@@ -544,6 +594,13 @@ flowchart LR
     Saved["Saved positions<br>between pages"]
     Helper["A helper stepping through<br>keys a caller names"]
     Principal["A count of scans<br>a principal"]
+    X39["X39 The next cursor<br>sent ahead, priced"]
+    X40["X40 Saved positions<br>between pages, priced"]
+    X41["X41 A scan answer's hop<br>between shards, priced"]
+    I380["Item 380: a client that never reads<br>holds its scans' draws"]
+    I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
+    I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
+    I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
     Agg["Aggregates pushed<br>to the shards"]
     Coord["A scan coordinated by a<br>node, for thin clients"]
     Exec["Scan work on executors<br>of its own"]
@@ -567,11 +624,14 @@ flowchart LR
     X19 --> Bounded --> I373 --> M24
     X19 --> O162 --> M24
     X19 --> Floor --> M24
-    M24 --> Cursor
-    M24 --> Handoff
-    M24 --> Saved
+    M24 --> X39 --> Cursor
+    M24 --> X41 --> Handoff
+    M24 --> X40 --> Saved
     M24 --> Helper
-    M24 --> Principal
+    M24 --> Principal --> I380
+    I386 --> X39
+    I388 --> X39
+    M24 --> I389
     M25 --> Agg
     M25 --> Coord
     M25 --> Exec
@@ -620,15 +680,11 @@ flowchart LR
         I377["Item 377: a resident row past half<br>the scan budget refused"]
         I378["Item 378: a row past its node's<br>body bound refusable"]
         I379["Item 379: a bench's restart<br>timed on a survivor"]
-        I380["Item 380: a client that never reads<br>holds its scans' draws"]
         I381["✅ Item 381: a get that named<br>no key was never answered"]:::done
         I382["✅ Item 382: a scan in rows held its<br>shard for the rows it dropped"]:::done
         I383["✅ Item 383: a page given up for no<br>progress was never answered"]:::done
         I384["✅ Item 384: a scan's patience counted<br>its caller's own pauses"]:::done
         I385["✅ Item 385: a page looking for its<br>position read past its work"]:::done
-        I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
-        I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
-        I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
         I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
         O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
         O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
@@ -940,7 +996,7 @@ filed before W1 was written and fixed the same day: one bucket a node. The rest 
 Every piece of work above in one diagram, from the contract to the ordered listing: W1's rows,
 including the optional ones its own page lists, every spike, every question a gate is closed by, each
 gate, M23's steps and its exit, M24's steps and its exit, [W42](scan-speed.md#the-order)'s levers, the work beside the gates,
-and everything found on the way. W1's optional counters of walks are F123, M23's first step, and its
+the steps the *After M24* box is built in, and everything found on the way. W1's optional counters of walks are F123, M23's first step, and its
 optional sort keys of any `Ord` type are Resolved #42, #207 and F131 (2026-11-05). It reads
 top to bottom. A column with a title is a set of boxes with no order among them, and an arrow to its
 title reaches every box in it.
@@ -1047,13 +1103,21 @@ flowchart TB
         Confirm24["✅ The confirmation: the exit's resident<br>half again, beside its twin"]:::done
     end
     M24["✅ M24 Scans on<br>one node"]:::done
-    subgraph after24["After M24"]
-        direction LR
-        Cursor["The next cursor sent<br>ahead of a page's rows"]
-        Handoff["A scan connection<br>handed to its slot"]
-        Saved["Saved positions<br>between pages"]
-        Helper["A helper stepping through<br>keys a caller names"]
+    subgraph after24["After M24, its steps and its exit"]
+        I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
+        I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
+        I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
+        I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
         Principal["A count of scans<br>a principal"]
+        I380["Item 380: a client that never reads<br>holds its scans' draws"]
+        Helper["A helper stepping through<br>keys a caller names"]
+        X39["X39 The next cursor<br>sent ahead, priced"]
+        Cursor["The next cursor sent<br>ahead of a page's rows"]
+        X40["X40 Saved positions<br>between pages, priced"]
+        Saved["Saved positions<br>between pages"]
+        X41["X41 A scan answer's hop<br>between shards, priced"]
+        Handoff["A scan connection<br>handed to its slot"]
+        Close24["The workspace run, a review,<br>the cell before and after"]
     end
     X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
     Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
@@ -1115,15 +1179,11 @@ flowchart TB
         I377["Item 377: a resident row past half<br>the scan budget refused"]
         I378["Item 378: a row past its node's<br>body bound refusable"]
         I379["Item 379: a bench's restart<br>timed on a survivor"]
-        I380["Item 380: a client that never reads<br>holds its scans' draws"]
         I381["✅ Item 381: a get that named<br>no key was never answered"]:::done
         I382["✅ Item 382: a scan in rows held its<br>shard for the rows it dropped"]:::done
         I383["✅ Item 383: a page given up for no<br>progress was never answered"]:::done
         I384["✅ Item 384: a scan's patience counted<br>its caller's own pauses"]:::done
         I385["✅ Item 385: a page looking for its<br>position read past its work"]:::done
-        I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
-        I388["Item 388: a client allocates a body<br>before its answer is held to its page"]
-        I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
         I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
         O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
         O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
@@ -1189,9 +1249,10 @@ flowchart TB
     I392 --> I391
     m24steps --> M24
     M24 --> after24
+    I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
+    Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> Close24
     M24 --> X38 --> Q38 --> M25
     Q39 --> M25
-    I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
     I387 --> M25
     M25 --> after25
     X19 --> Apart --> M26
