@@ -330,7 +330,7 @@ where
                 )
                 .await
                 {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(error) => {
                         outcome = Err(error);
                         break;
@@ -591,7 +591,7 @@ where
     /// # Arguments
     ///
     /// * `table` - The table
-    fn policy_level(&self, table: D::TableNames) -> ReadLevel {
+    pub(super) fn policy_level(&self, table: D::TableNames) -> ReadLevel {
         // the table's own level from the committed state, else the cluster's default
         match self.map.get().read_level_of(table.table_id()) {
             crate::server::conf::cluster::Consistency::Quorum
@@ -842,6 +842,10 @@ where
 
 /// Wait on one group for a read: its barrier under `Quorum`, and its lower bound under a token
 ///
+/// Returns the index the copy applied through before it answered: the barrier's under `Quorum`,
+/// and at least the bound. A scan's page waits the same way, its floor its bound
+/// ([F152](../../../../docs/src/features/cluster-scan-pages.md)).
+///
 /// # Arguments
 ///
 /// * `raft` - This shard's handle on the group
@@ -854,7 +858,7 @@ where
 /// * `frozen` - Whether this copy takes no entries, being on a node under the append reserve
 /// * `waits` - Where what the waits cost is added up
 #[allow(clippy::too_many_arguments)]
-async fn wait_on_group<D: ShoalDatabase>(
+pub(super) async fn wait_on_group<D: ShoalDatabase>(
     raft: &Raft<DataConfig, GroupMachine<D>>,
     network: &ShardNetwork,
     group: GroupId,
@@ -864,7 +868,7 @@ async fn wait_on_group<D: ShoalDatabase>(
     deadline: Stamp,
     frozen: bool,
     waits: &mut ReadWaits,
-) -> Result<(), ResponseError> {
+) -> Result<u64, ResponseError> {
     // the index this replica has to have applied before the read is served
     let mut need = bound;
     // a strong read establishes current authority first: a barrier from the group's leader
@@ -912,7 +916,7 @@ async fn wait_on_group<D: ShoalDatabase>(
             return Err(timeout(group, need));
         }
     }
-    Ok(())
+    Ok(need)
 }
 
 /// A read's linearizer from this shard's handle on a group: inside the leader's lease where

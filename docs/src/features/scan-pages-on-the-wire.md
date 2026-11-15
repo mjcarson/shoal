@@ -144,7 +144,9 @@ table's missing grant would end the scans beside it.
 
 - **Standalone nodes only.** A cluster node grants no connection scans and answers none; floors,
   groups, read levels and routing by copy are M25's. A page's read level and floors are read and set
-  aside.
+  aside. Since [F151](scan-wire-version.md) and [F152](cluster-scan-pages.md) a cluster's node grants scans
+  once its scans' wire version is activated and holds a page to voters, floors and barriers, reading its
+  level and floors.
 - **No client sends a page yet.**
 - ~~**An answer queued to a connection that does not read holds its draw** until the connection's read
   side ends too, which a silent client keeps open until its keepalive~~ Since

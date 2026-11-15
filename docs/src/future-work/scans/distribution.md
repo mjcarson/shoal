@@ -27,7 +27,9 @@ refusal makes the driver do.
   `Quorum` is the same copy after a `ReadIndex` barrier from its group's leader and its own apply
   through it, so every write acknowledged before the read began is visible; a follower serves it.
 - **The walk refuses a copy that is not whole by name**, `StaleTopology`, `Unavailable` or
-  `Quarantined`, and admits a learner's copy (`walk_host` and `walk_copy`,
+  `Quarantined`, and admits a learner's copy, ~~for every walk~~ a driver's walk's alone since
+  [F152](../../features/cluster-scan-pages.md), which holds a client's page to voters' copies, its floors and its
+  barriers (`walk_host` and `walk_copy`,
   `shoal-core/src/server/shard/walk.rs:1908-2013`, which this page cited at `:715-729` until the code
   moved). A copy behind a page's floor is refused at once, and no walk takes a read barrier: only a get
   does (`await_read_barrier`, `shoal-core/src/server/shard/reads.rs:224-352`).
@@ -235,7 +237,7 @@ them: a page of a token's group waits for its index.
   user's choice at M25's plan): a lag of a few entries after a page moved copies is waited out, and a copy restarted
   far behind its floor sends the driver to another copy at once rather than a deadline later. A copy
   whose writes a full disk froze cannot apply, so it refuses at once, as a get does, and so does one whose
-  log does not reach the floor at all. A group's boundary is its copy's applied index once its waits are
+  log is far short of the floor, by more than 4,096 entries ([F152](../../features/cluster-scan-pages.md)). A group's boundary is its copy's applied index once its waits are
   done, at the page's admission, so a group whose tablets were all empty still has one.
 - **At `Quorum`** a group's barrier is the one a get takes (`read_barrier`, `reads.rs:965-1125`): the
   copy's own handle when it leads, `ReplicateKind::ReadBarrier` to the leader when it follows, and a

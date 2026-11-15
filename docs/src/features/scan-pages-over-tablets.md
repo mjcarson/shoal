@@ -150,7 +150,8 @@ reads. Giving the excess back after each tablet keeps one budget honest instead 
 - **A tablet emptied by deletes is read until a merge rewrites it**, since its counts still hold its
   dead partitions.
 - **No page reads a cluster's tablets yet.** A cluster node's tablets are refused or read as its map
-  says, with no floors: floors and groups are M25's.
+  says, with no floors: floors and groups are M25's. Since [F152](cluster-scan-pages.md) a cluster's page is
+  held to voters' copies, its groups' floors and barriers, and names each group's boundary.
 - **Nothing a client sends reaches this.** The frames' server half is M24's later step.
 
 ## Invariants to uphold

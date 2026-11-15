@@ -1887,6 +1887,29 @@ pub struct ScanPageFigures {
     /// Of the pages shed, those whose principal's answered and unwritten pages held its share of the
     /// node's scan budget (F148)
     pub shed_held: u64,
+    /// The read barriers a cluster's pages took, one a group a page named no floor for at `Quorum`
+    /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
+    pub barriers: u64,
+    /// Of them, those asked of a leader on another node
+    pub barrier_hops: u64,
+    /// Of them, those that could not be taken, their groups' tablets refused `Unavailable`
+    pub barriers_failed: u64,
+    /// Microseconds the pages' barriers took
+    pub barrier_us: u64,
+    /// The waits for a copy's apply to reach a floor a page named, at most `FLOOR_WAIT` each
+    pub floor_waits: u64,
+    /// Of them, those that ran out, their groups' tablets refused `Unavailable`
+    pub floor_waits_given_up: u64,
+    /// Microseconds the pages waited for their copies' applies, past floors and barriers both
+    pub floor_wait_us: u64,
+    /// The groups of pages refused at once: a copy whose writes a full disk froze, or one whose log
+    /// is far short of the floor a page named
+    pub floors_refused: u64,
+    /// The tablets refused because their copy here is not a voter, by its map or its applied
+    /// membership, which a client's page never reads
+    pub not_voter: u64,
+    /// The pages shed because their shard held as many waiting on floors and barriers as it holds
+    pub shed_waiting: u64,
 }
 
 impl ScanPageFigures {
@@ -1912,6 +1935,16 @@ impl ScanPageFigures {
         self.stalled += other.stalled;
         self.shed_share += other.shed_share;
         self.shed_held += other.shed_held;
+        self.barriers += other.barriers;
+        self.barrier_hops += other.barrier_hops;
+        self.barriers_failed += other.barriers_failed;
+        self.barrier_us += other.barrier_us;
+        self.floor_waits += other.floor_waits;
+        self.floor_waits_given_up += other.floor_waits_given_up;
+        self.floor_wait_us += other.floor_wait_us;
+        self.floors_refused += other.floors_refused;
+        self.not_voter += other.not_voter;
+        self.shed_waiting += other.shed_waiting;
     }
 }
 

@@ -679,11 +679,18 @@ at its accept, and refuses a page below it by name; `scan` is committed in a gra
 at every replica's apply, and a bootstrap's seeded grants are held to the same, `shoaladm`'s bootstrap granting again
 what it held out. Every node paces a scan's answers to its link's share. Its five tests take the count to 3,290.
 
+**F152 is built** (2026-11-15), its box green ([F152](../../features/cluster-scan-pages.md)): a cluster's node judges
+every tablet of a client's page by its group before an empty one is finished, a voter's copy alone by its map and its
+applied membership, reads each group at or past its floor and, at `Quorum`, past a barrier, and names each group and its
+boundary. What has to be waited for is waited for off the loop before the page takes a place, every group at once, a
+floor at most 250 ms, a floor far past the copy's log or a frozen copy refused at once, and the waiting pages bounded a
+shard. Its five tests take the count to 3,295.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
 judged before an empty one is called finished; a caller's token is held back at `Quorum` until its group is named; at
-`Quorum` one page a route set until its group is named; and a floor past a copy's log refuses at once, the pages
+`Quorum` one page a route set until its group is named; and a floor far past a copy's log refuses at once, the pages
 waiting on floors bounded a shard.
 
 The steps are drawn in the order they are built. Only these arrows are needs: the node's page needs the wire
@@ -700,7 +707,7 @@ flowchart LR
     I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
     F151["✅ F151 The scans' wire<br>version and grant"]:::done
     I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
-    F152["F152 A cluster node's page:<br>voters, floors, barriers"]
+    F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
     I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
     Deal["The lanes dealt and taken,<br>shared with the bench"]
     F153a["F153 The client knows<br>its cluster"]
@@ -1300,7 +1307,7 @@ flowchart TB
         I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
         F151["✅ F151 The scans' wire<br>version and grant"]:::done
         I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
-        F152["F152 A cluster node's page:<br>voters, floors, barriers"]
+        F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
         I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
         Deal["The lanes dealt and taken,<br>shared with the bench"]
         F153a["F153 The client knows<br>its cluster"]

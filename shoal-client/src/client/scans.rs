@@ -634,6 +634,26 @@ impl Drop for CancelOnDrop {
 }
 
 impl<S: QuerySupport> Shoal<S> {
+    /// Ask one page of a scan exactly as it is written, and wait for its answer and its body
+    ///
+    /// For tests and tools that hold a node to the frames themselves
+    /// ([F152](../../../../docs/src/features/cluster-scan-pages.md)): no stream, cursor or floor is kept,
+    /// and the answer is checked only as its connection's reader checks it. A scan reads a table
+    /// through [`Shoal::scan`].
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page, whose id has to be fresh
+    ///
+    /// # Errors
+    ///
+    /// The page's refusal by name, or a connection that failed.
+    #[doc(hidden)]
+    pub async fn ask_scan_page(&self, page: &ScanPage) -> Result<(ScanAnswer, AlignedVec), Errors> {
+        let (answer, body, _) = ask(self, page).await?;
+        Ok((answer, body))
+    }
+
     /// Scan a table: every row its filter keeps, as its projection, in no order across tablets
     ///
     /// # Arguments

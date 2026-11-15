@@ -31760,6 +31760,439 @@ async fn a_scan_beside_writes_is_held_to_the_oracle() -> Result<(), FixtureError
     Ok(())
 }
 
+/// The archived spec of a scan of every `Note` row, whole
+fn plain_note_spec() -> Vec<u8> {
+    use shoal::shared::traits::RkyvSupport;
+    RkyvSupport::serialize(&cluster::schema::NoteScan::new().spec())
+        .expect("a spec archives")
+        .to_vec()
+}
+
+/// A client's page of a scan of `Note` over some tablets, in partitions, at a level and floors,
+/// asking each tablet's group ([F152](../../docs/src/features/cluster-scan-pages.md))
+///
+/// # Arguments
+///
+/// * `tablets` - The tablets, or every one when none
+/// * `level` - The level, the table's policy when none
+/// * `floors` - The floors, ascending by group
+/// * `deadline_ms` - How long the page may take on its shard, the node's when zero
+fn note_page(
+    tablets: &[u16],
+    level: Option<shoal::shared::protocol::read::ReadLevel>,
+    floors: Vec<shoal::shared::protocol::scan::ScanFloor>,
+    deadline_ms: u32,
+) -> shoal::shared::protocol::scan::ScanPage {
+    use shoal::shared::identity::TableId;
+    use shoal::shared::partitions::PARTITION_LAYOUT;
+    use shoal::shared::protocol::scan::{ScanBody, ScanPage, ScanTarget, TabletSet};
+    use shoal::shared::traits::QuerySupport;
+    // the tablets named, or all of them
+    let set = match tablets.is_empty() {
+        true => TabletSet::all(),
+        false => {
+            let mut set = TabletSet::new();
+            for tablet in tablets {
+                set.insert(*tablet);
+            }
+            set
+        }
+    };
+    ScanPage {
+        page: uuid::Uuid::now_v7(),
+        scan: uuid::Uuid::now_v7(),
+        target: TableId::of("Note").0,
+        fingerprint: TestDbClient::table_fingerprint_of(TableId::of("Note")).expect("the table's fingerprint"),
+        layout: PARTITION_LAYOUT,
+        kind: ScanTarget::Table,
+        level,
+        body: ScanBody::Partitions,
+        tablet_bits: 12,
+        groups: true,
+        rows: 0,
+        answer_bytes: 0,
+        work: 0,
+        deadline_ms,
+        tablets: set,
+        cursors: Vec::new(),
+        floors,
+        spec: plain_note_spec(),
+    }
+}
+
+/// The boundary a page's answer names for a group, if it names the group
+///
+/// # Arguments
+///
+/// * `answer` - The page's answer
+/// * `group` - The group, in hex
+fn boundary_of(answer: &shoal::shared::protocol::scan::ScanAnswer, group: &str) -> Option<u64> {
+    let group = u64::from_str_radix(group, 16).expect("a group in hex");
+    answer
+        .groups
+        .iter()
+        .find(|floor| floor.group == group)
+        .map(|floor| floor.boundary)
+}
+
+/// The boundary a node's copy names for a group, asked by a page at `One` over one of its tablets
+///
+/// # Arguments
+///
+/// * `client` - A connection to the node
+/// * `tablet` - A tablet of the group
+/// * `group` - The group, in hex
+async fn boundary_at(client: &Shoal<TestDbClient>, tablet: u16, group: &str) -> Result<u64, FixtureError> {
+    use shoal::shared::protocol::read::ReadLevel;
+    let page = note_page(&[tablet], Some(ReadLevel::One), Vec::new(), 0);
+    let (answer, _) = client
+        .ask_scan_page(&page)
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+    boundary_of(&answer, group).ok_or_else(|| FixtureError::NotReady(format!("the page named no group {group}: {answer:?}")))
+}
+
+/// The code a page's answer refused a tablet with, if it refused it
+///
+/// # Arguments
+///
+/// * `answer` - The page's answer
+/// * `tablet` - The tablet
+fn refusal_of(
+    answer: &shoal::shared::protocol::scan::ScanAnswer,
+    tablet: u16,
+) -> Option<shoal::shared::protocol::error::ErrorCode> {
+    answer
+        .refusals
+        .iter()
+        .find(|refusal| refusal.tablet == tablet)
+        .map(|refusal| refusal.code)
+}
+
+/// The scan page figures a node's members report, node by node
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `via` - The node asked
+fn client_scan_figures(cluster: &mut Cluster, via: usize) -> Result<Vec<serde_json::Value>, FixtureError> {
+    let view = stats_via(cluster, via, None)?;
+    Ok(view["members"]
+        .as_array()
+        .map(|members| {
+            members
+                .iter()
+                .map(|member| member["stats"]["scans"]["client"].clone())
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Wait until the scan page figures a node's members report, summed, hold a field at a count or more
+///
+/// A member's figures reach a node with its reports, so they are read until they say so.
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `via` - The node asked
+/// * `field` - The figure
+/// * `at_least` - The count it has to reach
+/// * `within` - How long to wait
+fn wait_client_figure(
+    cluster: &mut Cluster,
+    via: usize,
+    field: &str,
+    at_least: u64,
+    within: Duration,
+) -> Result<u64, FixtureError> {
+    let deadline = Instant::now() + within;
+    loop {
+        let figures = client_scan_figures(cluster, via)?;
+        let sum: u64 = figures
+            .iter()
+            .map(|client| client[field].as_u64().unwrap_or(0))
+            .sum();
+        if sum >= at_least {
+            return Ok(sum);
+        }
+        if Instant::now() > deadline {
+            return Err(FixtureError::NotReady(format!(
+                "the members' {field} never reached {at_least}: {figures:?}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A cluster answers no client's scan before its scans' wire version is activated, and answers one
+/// once it is ([F151](../../docs/src/features/scan-wire-version.md),
+/// [F152](../../docs/src/features/cluster-scan-pages.md))
+///
+/// One node at a factor of one, twenty notes written. Below the version a scan of them, and a page
+/// asked raw, are refused `WireVersion` by name, the connections the client opened before then
+/// granted no scans; once it is activated the same client retires them and its scan reads every note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_answers_no_scan_before_its_activation() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    let mut cluster = Cluster::builder().cluster(1, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    for key in 0..20u64 {
+        write_note(&addr, key, &format!("note-{key}")).await.map_err(ok)?;
+    }
+    let client = pinned(&addr).await.map_err(ok)?;
+    // below the version: refused by name, the scan and a page asked raw alike
+    let mut scan = client.scan(cluster::schema::NoteScan::new()).start().await.map_err(ok)?;
+    let below = scan.next_page().await;
+    assert!(
+        matches!(&below, Some(Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. }))),
+        "a scan of a cluster below its scans' wire version was answered {below:?}"
+    );
+    let raw = client.ask_scan_page(&note_page(&[], None, Vec::new(), 0)).await;
+    assert!(
+        matches!(&raw, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })),
+        "a page below the version was answered {raw:?}"
+    );
+    // once it is activated the same client reads every note, its old connections retired
+    activate_newest(&mut cluster)?;
+    let mut scan = client.scan(cluster::schema::NoteScan::new()).start().await.map_err(ok)?;
+    let mut keys = std::collections::BTreeSet::new();
+    while let Some(page) = scan.next_page().await {
+        for note in page.map_err(ok)? {
+            keys.insert(note.key);
+        }
+    }
+    assert_eq!(keys, (0..20).collect(), "the scan read every note once the version was activated");
+    Ok(())
+}
+
+/// A node refuses a client's page a tablet whose copy is a learner's, while a driver's walk still
+/// reads it, and calls none of its tablets finished, an empty one neither
+/// ([F152](../../docs/src/features/cluster-scan-pages.md))
+///
+/// Three nodes placed and a spare, the scans' wire version activated, four notes in a set node zero
+/// leads, which moves from node two to node three. While the move's destination is held a learner
+/// (the old quorum short by one, as `learner_never_counts_before_configuration_commit` holds it), a
+/// page asked of node three over every tablet refuses each of the moving set's tablets it hosts
+/// `Unavailable`, those holding nothing among them, reaches no key, and is counted as refusing a copy
+/// that is not a voter; a driver's walk of the same tablet on node three is still answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_learners_copy_refuses_a_scan_page() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::read::ReadLevel;
+    let mut cluster = three_placed_one_spare(
+        Cluster::builder()
+            .write_timeout(Duration::from_secs(2))
+            .query_deadline(Duration::from_secs(3))
+            .retire_after(Duration::from_secs(1))
+            .catchup_lag(0)
+            .migration_timeout(Duration::from_secs(300))
+            .detector_interval_ms(200),
+    )
+    .await?;
+    activate_newest(&mut cluster)?;
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let addr3 = cluster.node(3).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // a set node zero leads, moving from node two to node three
+    let (key, group) = key_led_by(&mut cluster, "Note", 0, 9100)?;
+    let keys = note_keys_in_group(&mut cluster, &group, 9100, 4)?;
+    for key in &keys {
+        write_note(&addr0, *key, &format!("base-{key}")).await.map_err(ok)?;
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
+    wait_move_phase(&mut cluster, 0, op, 3, Duration::from_secs(60))?;
+    // the destination held a learner: the old quorum short by one, so no configuration commits
+    cluster.node(1).pause()?;
+    cluster.data_link(0, 2).cut();
+    cluster.data_link(2, 0).cut();
+    let tablet = tablet_of(key) as u16;
+    let client3 = pinned(&addr3).await.map_err(ok)?;
+    let (answer, _) = client3
+        .ask_scan_page(&note_page(&[], Some(ReadLevel::One), Vec::new(), 0))
+        .await
+        .map_err(ok)?;
+    // every tablet node three hosts is the moving set's learner copy, refused as not a voter's
+    let refused_here: Vec<_> = answer
+        .refusals
+        .iter()
+        .filter(|refusal| refusal.code != ErrorCode::StaleTopology)
+        .collect();
+    assert_eq!(refusal_of(&answer, tablet), Some(ErrorCode::Unavailable), "{answer:?}");
+    assert!(
+        refused_here.iter().all(|refusal| refusal.code == ErrorCode::Unavailable),
+        "a learner's tablet refused otherwise: {refused_here:?}"
+    );
+    assert!(
+        refused_here.len() > keys.len(),
+        "the moving set's empty tablets were not refused too: {refused_here:?}"
+    );
+    assert_eq!(answer.reached, None, "a page on a learner's copy reached a key: {answer:?}");
+    assert!(answer.groups.is_empty(), "a learner's group was named: {answer:?}");
+    // counted as not a voter's
+    wait_client_figure(&mut cluster, 3, "not_voter", 1, Duration::from_secs(20))?;
+    // while a driver's walk of the same tablet on node three is answered
+    let walked = cluster.node_mut(3).command(&format!("WALK Note {tablet}"))?;
+    assert!(walked.get("ok").is_some(), "a driver's walk of the learner's copy was refused: {walked}");
+    // healed, the move finishes
+    cluster.node(1).resume()?;
+    cluster.data_link(0, 2).heal();
+    cluster.data_link(2, 0).heal();
+    let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
+    assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
+    Ok(())
+}
+
+/// A copy a few entries behind a page's floor answers once it applied them; one behind it past
+/// `FLOOR_WAIT` refuses its group's tablets `Unavailable`; and a frozen one, or one whose log is far
+/// short of the floor, refuses at once ([F152](../../docs/src/features/cluster-scan-pages.md))
+///
+/// Three nodes at a factor of three, the scans' wire version activated, a key in a group node zero
+/// leads and node one follows. A page asked of node one at a floor one past its copy's boundary,
+/// a write through node zero sent 30 ms after it, waits for the write's entry and answers at or past
+/// the floor. One at a floor a thousand entries past waits `FLOOR_WAIT` and refuses the tablet; one
+/// far past its log refuses at once; and with node one under its append reserve, so its copy takes no
+/// entries, one at a floor one past refuses at once. Each is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_waits_briefly_for_its_floor_then_refuses() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::protocol::scan::ScanFloor;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let addr1 = cluster.node(1).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let (key, group) = key_led_by(&mut cluster, "Note", 0, 31_000)?;
+    let tablet = tablet_of(key) as u16;
+    let group_id = u64::from_str_radix(&group, 16).expect("a group in hex");
+    write_note(&addr0, key, "first").await.map_err(ok)?;
+    wait_note(&addr1, key, Some("first"), Duration::from_secs(10)).await?;
+    let client1 = std::sync::Arc::new(pinned(&addr1).await.map_err(ok)?);
+    // a page of the tablet at a floor some entries past node one's copy
+    let at_floor = |floor: u64| {
+        note_page(
+            &[tablet],
+            Some(ReadLevel::One),
+            vec![ScanFloor {
+                group: group_id,
+                boundary: floor,
+            }],
+            0,
+        )
+    };
+    // one entry past: the page waits for the write sent after it, and answers at or past its floor
+    let here = boundary_at(&client1, tablet, &group).await?;
+    let asked = {
+        let client1 = client1.clone();
+        let page = at_floor(here + 1);
+        tokio::spawn(async move { client1.ask_scan_page(&page).await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    write_note(&addr0, key, "second").await.map_err(ok)?;
+    let (waited, _) = asked.await.expect("the page's task").map_err(ok)?;
+    assert_eq!(refusal_of(&waited, tablet), None, "a copy an entry behind refused: {waited:?}");
+    let boundary = boundary_of(&waited, &group).expect("the group is named");
+    assert!(boundary > here, "a page was read at {boundary}, below its floor of {}", here + 1);
+    wait_client_figure(&mut cluster, 1, "floor_waits", 1, Duration::from_secs(20))?;
+    // a thousand past: refused once FLOOR_WAIT is out, and counted as given up
+    let here = boundary_at(&client1, tablet, &group).await?;
+    let started = Instant::now();
+    let (refused, _) = client1.ask_scan_page(&at_floor(here + 1_000)).await.map_err(ok)?;
+    let took = started.elapsed();
+    assert_eq!(refusal_of(&refused, tablet), Some(ErrorCode::Unavailable), "{refused:?}");
+    assert!(boundary_of(&refused, &group).is_none(), "{refused:?}");
+    assert!(
+        took >= Duration::from_millis(250) && took < Duration::from_secs(5),
+        "a copy behind its floor refused after {took:?}"
+    );
+    wait_client_figure(&mut cluster, 1, "floor_waits_given_up", 1, Duration::from_secs(20))?;
+    // far past its log: refused at once
+    let started = Instant::now();
+    let (far, _) = client1.ask_scan_page(&at_floor(here + 1_000_000)).await.map_err(ok)?;
+    assert_eq!(refusal_of(&far, tablet), Some(ErrorCode::Unavailable), "{far:?}");
+    assert!(started.elapsed() < Duration::from_millis(250), "a floor far past the log was waited for");
+    // a copy that takes no entries, its node under the append reserve, refuses at once; the node
+    // reads its free bytes once a second, so the page is asked until it has read them, and every
+    // answer before then is a wait given up
+    let low = cluster.node_mut(1).command("FREE_BYTES 104857600")?;
+    assert!(low.get("ok").is_some(), "{low}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let started = Instant::now();
+        let (frozen, _) = client1.ask_scan_page(&at_floor(here + 1)).await.map_err(ok)?;
+        let took = started.elapsed();
+        assert_eq!(refusal_of(&frozen, tablet), Some(ErrorCode::Unavailable), "{frozen:?}");
+        if took < Duration::from_millis(250) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "a frozen copy still waited {took:?} before it refused");
+    }
+    cluster.node_mut(1).command("FREE_BYTES none")?;
+    wait_client_figure(&mut cluster, 1, "floors_refused", 2, Duration::from_secs(20))?;
+    Ok(())
+}
+
+/// At `Quorum`, a group whose leader cannot confirm a barrier has its tablets refused `Unavailable`,
+/// and the page's other groups are answered ([F152](../../docs/src/features/cluster-scan-pages.md))
+///
+/// Three nodes at a factor of three, one shard each, the scans' wire version activated: a tablet of a
+/// group node zero leads and one of a group node two leads. Node zero's group held from electing
+/// another leader and node zero cut off, a `Quorum` page asked of node one over both tablets refuses
+/// the first once its barrier gives up, inside its deadline, names the second's group with its
+/// boundary, and is counted as a barrier failed beside a barrier taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_barrier_refuses_its_groups_tablets_for_now() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::read::ReadLevel;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let addr1 = cluster.node(1).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let (cut_key, cut_group) = key_led_by(&mut cluster, "Note", 0, 32_000)?;
+    let (kept_key, kept_group) = key_led_by(&mut cluster, "Note", 2, 32_000)?;
+    let (cut, kept) = (tablet_of(cut_key) as u16, tablet_of(kept_key) as u16);
+    // node zero's group stays leaderless once node zero is cut off
+    for node in [1, 2] {
+        cluster.node_mut(node).command(&format!("ELECT {cut_group} off"))?;
+    }
+    cluster.isolate(0);
+    let client1 = pinned(&addr1).await.map_err(ok)?;
+    let started = Instant::now();
+    let (answer, _) = client1
+        .ask_scan_page(&note_page(&[cut, kept], Some(ReadLevel::Quorum), Vec::new(), 1_500))
+        .await
+        .map_err(ok)?;
+    let took = started.elapsed();
+    assert_eq!(refusal_of(&answer, cut), Some(ErrorCode::Unavailable), "{answer:?}");
+    assert_eq!(refusal_of(&answer, kept), None, "{answer:?}");
+    assert!(boundary_of(&answer, &cut_group).is_none(), "{answer:?}");
+    assert!(boundary_of(&answer, &kept_group).is_some(), "{answer:?}");
+    assert!(took < Duration::from_secs(10), "the page took {took:?}");
+    wait_client_figure(&mut cluster, 1, "barriers_failed", 1, Duration::from_secs(20))?;
+    wait_client_figure(&mut cluster, 1, "barriers", 1, Duration::from_secs(20))?;
+    // healed, the group elects again
+    cluster.heal(0);
+    for node in [1, 2] {
+        cluster.node_mut(node).command(&format!("ELECT {cut_group} on"))?;
+    }
+    Ok(())
+}
+
 /// A page asked at a floor its copy has not reached is refused, saying where the copy is (F87)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_walk_behind_its_floor_is_refused() -> Result<(), FixtureError> {

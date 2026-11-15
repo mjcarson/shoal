@@ -1143,6 +1143,8 @@ where
             progress: None,
             // asked by this node of itself, in process (F148)
             principal: scan_shares::ScanPrincipal::Internal,
+            // and waiting on nothing yet (F152)
+            waited: None,
         })))
         .map_err(|_| ServerError::ShardFailed {
             shard: 0,

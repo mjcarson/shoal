@@ -766,7 +766,14 @@ pub(super) struct Walks {
     /// report carries, so a long step can be read beside that cpu's interrupts
     /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
     cpu: Option<u32>,
+    /// How many of a cluster's scan pages this shard holds waiting on their floors and barriers,
+    /// which hold no place in the scan class while they wait and so are bounded on their own
+    /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
+    pub(super) waiting: std::rc::Rc<std::cell::Cell<usize>>,
 }
+
+/// How many pages waiting on floors and barriers a shard holds for each place in its scan class
+const WAITING_PER_PLACE: usize = 4;
 
 impl Walks {
     /// No page being read yet, under this node's settings for scans
@@ -791,7 +798,15 @@ impl Walks {
             encodes: EncodeCosts::default(),
             shard,
             cpu,
+            waiting: std::rc::Rc::new(std::cell::Cell::new(0)),
         }
+    }
+
+    /// Whether this shard holds as many scan pages waiting on floors and barriers as it may: four
+    /// for each place in its scan class, so a floor raised by hand costs its pages, never the class
+    /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
+    pub(super) fn waiting_full(&self) -> bool {
+        self.waiting.get() >= WAITING_PER_PLACE * self.scans.pages_in_flight.max(1)
     }
 
     /// The cpu this shard's executor is pinned to, if one
@@ -1466,8 +1481,9 @@ where
             .detach();
             return Ok(());
         }
-        // the copy, checked against its group before anything is captured
-        let (group, boundary, led) = self.walk_copy(&ask)?;
+        // the copy, checked against its group before anything is captured, a voter's alone for a
+        // client's page (F152)
+        let (group, boundary, led) = self.walk_copy(&ask, paged)?;
         // a cursor at the range's last key leaves nothing to walk
         let Some(bounds) = bounds else {
             let _ = reply.try_send(Ok(WalkPage {
@@ -1720,8 +1736,9 @@ where
                 ),
             ));
         }
-        // the copy as it is now: an install or a quarantine begun since admission refuses it
-        let copy = self.walk_copy(&ask)?;
+        // the copy as it is now: an install or a quarantine begun since admission refuses it, and so
+        // does a client's page's copy no longer a voter (F152)
+        let copy = self.walk_copy(&ask, paged)?;
         let Some(bounds) = bounds else {
             // admission answers a page with nothing to walk, so none waits, but say so if one did
             return Err(WalkRefusal::new(
@@ -2004,10 +2021,14 @@ where
     /// # Arguments
     ///
     /// * `ask` - What the page asks for
+    /// * `voters_only` - Whether only a voter's copy is read: a client's scan page's, never a
+    ///   driver's walk, which reads a learner's copy for a move's copier
+    ///   ([F152](../../../../docs/src/features/cluster-scan-pages.md))
     #[allow(clippy::type_complexity)]
     fn walk_copy(
         &self,
         ask: &WalkAsk,
+        voters_only: bool,
     ) -> Result<(Option<(GroupId, u64)>, Option<u64>, Option<bool>), WalkRefusal> {
         // a copy a test refuses where it stands, as a cluster's may be (item 387)
         if let Some(code) = crate::server::faults::walk_tablet_refused(ask.table.0, ask.tablet) {
@@ -2061,6 +2082,17 @@ where
                 ErrorCode::Quarantined,
                 format!("the copy of group {group_id} is quarantined: {quarantine:?}"),
             ));
+        }
+        // a client's page reads a voter's copy alone: one its map marks a learner, or whose applied
+        // membership names it no voter, as either is between a move's change and its publication,
+        // is refused by name, and its client asks another (F152)
+        if voters_only {
+            if let Some(why) = not_a_voter(slot.spec.learner, &state.membership, slot.spec.me(node)) {
+                return Err(WalkRefusal::new(
+                    ErrorCode::Unavailable,
+                    format!("the copy of group {group_id} here {why}, and a client's scan reads voters alone"),
+                ));
+            }
         }
         // a copy behind the walk's floor would step back past what a page already saw
         let applied = state.applied_index();
@@ -2429,6 +2461,35 @@ pub(super) async fn answered_while_moving<T: Send + 'static>(
     }
 }
 
+
+/// Why a copy is not a voter of its group, if it is not: its map's spec marks it a learner, or
+/// the membership it last applied names it no voter
+///
+/// Between a move's change of membership and its publication a destination is a voter in its group
+/// and a learner in the map, and its source the other way round, so the two together refuse both
+/// ([Q38](../../../../docs/src/future-work/scans/contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)).
+///
+/// # Arguments
+///
+/// * `learner` - Whether the map's spec marks the copy a learner
+/// * `membership` - The membership the copy last applied
+/// * `me` - The copy's address in its group
+pub(super) fn not_a_voter(
+    learner: bool,
+    membership: &openraft::type_config::alias::StoredMembershipOf<crate::server::replication::DataConfig>,
+    me: crate::shared::identity::ShardAddr,
+) -> Option<&'static str> {
+    // the map's word first, which a move publishes
+    if learner {
+        return Some("is a learner by its map");
+    }
+    // then the group's own, as this copy last applied it
+    if !membership.membership().voter_ids().any(|voter| voter == me) {
+        return Some("is no voter by the membership it applied");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2654,5 +2715,30 @@ mod tests {
         assert_eq!(bare, WalkAsk::tablet(TableId::of("Item"), 3));
         let scan = WalkAsk::of_admin(&walk(Some(WalkClass::Scan))).expect("a walk names a page");
         assert_eq!(scan, WalkAsk::tablet(TableId::of("Item"), 3).as_scan());
+    }
+
+    /// A copy is a voter only where its map's spec and the membership it applied both say so: a learner
+    /// by its map, or a voter the membership names not, is refused for a client's page
+    /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
+    #[test]
+    fn a_copy_is_a_voter_only_by_its_map_and_its_applied_membership() {
+        use crate::shared::identity::ShardAddr;
+        use std::collections::BTreeSet;
+        // a group of voters one and two, with three a learner
+        let membership = openraft::StoredMembership::new(
+            None,
+            openraft::Membership::<ShardAddr, ShardAddr>::new_with_defaults(
+                vec![BTreeSet::from([ShardAddr::from(1), ShardAddr::from(2)])],
+                [ShardAddr::from(3)],
+            ),
+        );
+        // a voter by both is read
+        assert_eq!(super::not_a_voter(false, &membership, ShardAddr::from(1)), None);
+        // one the map calls a learner is refused, whatever the membership says, as a move's source
+        // is between its change and its publication
+        assert!(super::not_a_voter(true, &membership, ShardAddr::from(2)).is_some());
+        // and one the membership names no voter, as a move's destination is then, or a learner of it
+        assert!(super::not_a_voter(false, &membership, ShardAddr::from(3)).is_some());
+        assert!(super::not_a_voter(false, &membership, ShardAddr::from(4)).is_some());
     }
 }

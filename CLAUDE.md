@@ -1632,6 +1632,14 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 scan_is_grantable
     a_bootstraps_seeded_grants_hold_no_scan_before_activation
 cargo test -p shoal-core --lib a_scan_grant_is_refused_at_apply_below_its_wire_version
 cargo test -p shoal-proto --lib scan_held_out_of_a_catalog_names_every_grant_it_changed
+# a cluster node's page (F152): every tablet's copy judged by its group before an empty one is finished, a voter's alone
+# by its map and its applied membership, each group read at or past its floor and at Quorum past a barrier, the waits
+# off the loop before the page takes a place (FLOOR_WAIT 250 ms; frozen or far short refused at once), the groups and
+# their boundaries in the answer; `Shoal::ask_scan_page`, hidden, asks one page as written
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_cluster_answers_no_scan_before_its_activation \
+    a_learners_copy_refuses_a_scan_page a_page_waits_briefly_for_its_floor_then_refuses \
+    a_failed_barrier_refuses_its_groups_tablets_for_now
+cargo test -p shoal-core --lib a_copy_is_a_voter_only_by_its_map_and_its_applied_membership
 # and its reference cell before and after on a Zen1 host, as M24's was (m24-ab-host.sh as host.sh beside both znver1
 # builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
 ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'
@@ -2256,7 +2264,12 @@ go through `shoal`.**
     table, an uncommitted one, the `scan` grant, the fingerprint, the layout, the bounds), **a page is answered once**
     (its answer, one error frame, or its cancel's), every root of its body holds its draw, and at most
     `SCAN_PAGES_A_CONNECTION` (8) are in flight a connection. **Only a cancel and an ended connection
-    `PageWatch::unask` a page**: one its waiter gave up is abandoned and still answered `Timeout` (Resolved #383)
+    `PageWatch::unask` a page**: one its waiter gave up is abandoned and still answered `Timeout` (Resolved #383).
+    On a cluster ([F152](docs/src/features/cluster-scan-pages.md)) **every tablet's copy is judged by its group before an
+    empty one is finished, a client's page reads a voter's copy alone** (`not_a_voter`: its map's spec and its applied
+    membership; a driver's walk still reads a learner's), each group at or past its floor and at `Quorum` past a barrier
+    (`page_copies`), and **what is waited for is waited for off the loop before the page takes a place**, every group at
+    once and never twice (`wait_for_copies`, `Waited`), four pages waiting a place at most
   - `pub use shoal_proto::shared` - so the whole of `server/` names the protocol unchanged.
     Depends on `shoal-proto`, and **never** on `shoal-client`
 - **shoal-derive** - Procedural macros. Emits `::shoal::` paths only and depends on no shoal crate

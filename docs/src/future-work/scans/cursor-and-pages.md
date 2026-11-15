@@ -383,8 +383,8 @@ Since [Q38](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)
 - **A copy behind a floor waits briefly**, for its apply to reach it, at most 250 ms (`FLOOR_WAIT`) on
   the page's task, then refuses the group's tablets `Unavailable` ~~with its applied index~~ (since M25's
   plan, 2026-11-15, the index is counted and logged: a refusal has no field for it,
-  [the amendments](contract.md#amended-at-m25s-plan-2026-11-15)); a copy a full disk froze, or whose log does
-  not reach the floor, refuses at once.
+  [the amendments](contract.md#amended-at-m25s-plan-2026-11-15)); a copy a full disk froze, or whose log is
+  more than 4,096 entries short of the floor, refuses at once ([F152](../../features/cluster-scan-pages.md)).
 - **A group's barrier is a get's** (`read_barrier`): taken through the copy's own handle when it leads,
   through `ReplicateKind::ReadBarrier` when it follows, the page's groups' barriers together, and the
   copy's apply waited for through it within the page's deadline. One that cannot be taken refuses the
