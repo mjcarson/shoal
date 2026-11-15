@@ -724,6 +724,17 @@ cancels leaves an abandoned page's place to its reader, given back as its answer
 node gives back its own ([Resolved #402](../../appendix/resolved/uncancelled-page-place.md)). Their tests take the count
 to 3,320.
 
+**F153's review is done** (2026-11-15). A fresh reader of the driver found eight defects, filed and fixed together as four
+items, their boxes green, each reproduced by a test on the driver's state first: the scan's loop spun once a member's
+suspension or a stream's wait had passed ([Resolved #408](../../appendix/resolved/cluster-scan-spin.md)); a tablet
+refused `StaleTopology` or refused alone again was asked without end, refusals counted as progress, and a tablet put back
+with no copy left was stranded ([#409](../../appendix/resolved/cluster-scan-refusals-end.md)); a tablet's group was never
+learned again after a placement change or a drop, an answer could raise any group's floor, and a lone tablet skipped its
+group's barrier ([#410](../../appendix/resolved/cluster-scan-groups.md)); and a page was timed later than its floors were
+held, a scan's streams an executor unbounded ([#411](../../appendix/resolved/cluster-scan-facts-and-streams.md)). The
+reviewer found no way for a tablet to be in two places or read twice, and P21 held on every path. Eight tests take the
+count to 3,328.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -758,13 +769,20 @@ flowchart LR
     F153b["✅ F153 The driver over<br>a cluster"]:::done
     I401["✅ Item 401: with no authentication, one<br>slow reader sheds every client's scans"]:::done
     I402["✅ Item 402: a client sending no cancels<br>gives a page's place back early"]:::done
+    subgraph review153["Found by F153's review"]
+        direction TB
+        I408["✅ Item 408: a cluster scan spun<br>once a wait had passed"]:::done
+        I409["✅ Item 409: a refused tablet asked<br>again without end, or stranded"]:::done
+        I410["✅ Item 410: a group never learned again,<br>an answer's groups trusted"]:::done
+        I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
+    end
     Fail["A kill, a move, a restart,<br>held to the oracle"]
     F154["F154 The bench on<br>client pages"]
     Close25["The workspace run, a review,<br>the cell before and after"]
     Exit25["The exit's rounds<br>on the lab"]
     M25["M25 Scans across<br>a cluster"]
     M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> review152 --> F153a --> F153b
-    F153b --> I401 --> I402 --> Fail --> F154 --> Close25 --> Exit25 --> M25
+    F153b --> I401 --> I402 --> review153 --> Fail --> F154 --> Close25 --> Exit25 --> M25
 ```
 
 ## The work beside the gates
@@ -1361,6 +1379,10 @@ flowchart TB
         F153b["✅ F153 The driver over<br>a cluster"]:::done
         I401["✅ Item 401: with no authentication, one<br>slow reader sheds every client's scans"]:::done
         I402["✅ Item 402: a client sending no cancels<br>gives a page's place back early"]:::done
+        I408["✅ Item 408: a cluster scan spun<br>once a wait had passed"]:::done
+        I409["✅ Item 409: a refused tablet asked<br>again without end, or stranded"]:::done
+        I410["✅ Item 410: a group never learned again,<br>an answer's groups trusted"]:::done
+        I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
         Fail["A kill, a move, a restart,<br>held to the oracle"]
         F154["F154 The bench on<br>client pages"]
         Close25["The workspace run, a review,<br>the cell before and after"]
@@ -1500,7 +1522,7 @@ flowchart TB
     Q39 --> m25steps
     I387 --> m25steps
     Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> I405 --> I406 --> I407 --> F153a --> F153b
-    F153b --> I401 --> I402 --> Fail --> F154 --> Close25 --> Exit25
+    F153b --> I401 --> I402 --> I408 --> I409 --> I410 --> I411 --> Fail --> F154 --> Close25 --> Exit25
     m25steps --> M25
     M25 --> after25
     X19 --> Apart --> M26

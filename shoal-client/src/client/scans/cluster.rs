@@ -41,7 +41,9 @@ use shoal_proto::client::Errors;
 use shoal_proto::shared::identity::{NodeId, TableId};
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
-use shoal_proto::shared::protocol::scan::{ScanAnswer, ScanFloor, ScanPage, TabletSet, SCAN_MAP_REFUSED};
+use shoal_proto::shared::protocol::scan::{
+    ScanAnswer, ScanFloor, ScanPage, TabletSet, SCAN_MAP_REFUSED, SCAN_PAGES_A_CONNECTION,
+};
 use shoal_proto::shared::routes::RouteTable;
 use shoal_proto::shared::scan_lanes::{self, Dealt, Holder, Prefer};
 
@@ -61,6 +63,10 @@ const STREAM_WAIT_MIN: Duration = Duration::from_millis(2);
 
 /// The longest it waits, each time after that doubling it
 const STREAM_WAIT_MAX: Duration = Duration::from_millis(250);
+
+/// The most streams a scan gives one member's executor: as many pages as a connection to it holds, past
+/// which a stream only waits for a place ([Resolved #411](../../../../../docs/src/appendix/resolved/cluster-scan-facts-and-streams.md))
+const MAX_STREAMS_PER_SHARD: usize = SCAN_PAGES_A_CONNECTION;
 
 /// How long a member none of whose connections could be had, or that did not answer a page, is
 /// asked nothing: long enough for its map to say it is down, short enough that one lost connection
@@ -139,8 +145,9 @@ struct Stream {
 pub(super) struct ClusterAsk {
     /// The stream, by its index
     stream: usize,
-    /// The route table's version it was asked under
-    version: u64,
+    /// When it was asked: when the floors it is judged against were held, which its facts carry, so an
+    /// oracle reads the floor it was held to (Resolved #411)
+    pub(super) asked: Instant,
     /// The node the page is asked of
     pub(super) node: NodeId,
     /// The slot whose copies it reads
@@ -311,7 +318,7 @@ impl ClusterState {
             level,
             prefer,
             seed,
-            per_shard: per_shard.max(1),
+            per_shard: per_shard.clamp(1, MAX_STREAMS_PER_SHARD),
             patience,
             members: Vec::new(),
             lanes: Vec::new(),
@@ -546,7 +553,15 @@ impl ClusterState {
         if routes.version <= self.routes.version {
             return Ok(());
         }
-        self.routes = routes;
+        let old = std::mem::replace(&mut self.routes, routes);
+        // a tablet the new map puts in another group, as a member placed or one taken out does, is
+        // asked its group again, so its floor is sent under the one it is in (Resolved #410)
+        let (table, routes) = (self.table, self.routes.clone());
+        for (tablet, state) in &mut self.tablets {
+            if state.group.is_some() && old.group(table, usize::from(*tablet)) != routes.group(table, usize::from(*tablet)) {
+                state.group = None;
+            }
+        }
         // what rested for a refusal or for want of a copy is dealt by the new map now
         let resting = std::mem::take(&mut self.resting);
         for tablet in resting.into_values().flatten() {
@@ -679,6 +694,18 @@ impl ClusterState {
     ///
     /// A tablet past its patience with no copy that can be asked.
     pub(super) fn next_asks(&mut self, room: usize, now: Instant) -> Result<Vec<ClusterAsk>, Errors> {
+        // what waited only until now waits no more, a member's suspension or a stream's wait, so
+        // nothing past wakes the scan, which would spin its loop ([Resolved #408](../../../../../docs/src/appendix/resolved/cluster-scan-spin.md))
+        for until in &mut self.suspended {
+            if until.is_some_and(|until| until <= now) {
+                *until = None;
+            }
+        }
+        for stream in &mut self.streams {
+            if stream.wait_until.is_some_and(|until| until <= now) {
+                stream.wait_until = None;
+            }
+        }
         // what rested long enough is dealt again
         let rested: Vec<Instant> = self.resting.range(..=now).map(|(at, _)| *at).collect();
         for at in rested {
@@ -718,7 +745,7 @@ impl ClusterState {
                 }
                 self.streams[*at].wait_until = None;
                 self.fill(*at, steal);
-                if let Some(ask) = self.ask_of(*at) {
+                if let Some(ask) = self.ask_of(*at, now) {
                     busy[self.streams[*at].member] += 1;
                     asks.push(ask);
                 }
@@ -765,15 +792,8 @@ impl ClusterState {
                 if state.refused_by.contains(&member) {
                     return false;
                 }
-                // a tablet another executor hosts is asked alone, wherever its node lands it
-                if state.alone {
-                    return empty;
-                }
-                if dealt.slot_of(member) != Some(slot) {
-                    return false;
-                }
                 // at `Quorum` a group with no floor takes one barrier: its tablets wait for the page
-                // taking it, unless this page is that one
+                // taking it, unless this page is that one, a tablet asked alone too (Resolved #410)
                 if quorum {
                     if let Some(group) = group_key(dealt.tablet) {
                         if !floors.contains_key(&group) && barriers.contains_key(&group) && !mine.contains(&group) {
@@ -781,7 +801,11 @@ impl ClusterState {
                         }
                     }
                 }
-                true
+                // a tablet another executor hosts is asked alone, wherever its node lands it
+                if state.alone {
+                    return empty;
+                }
+                dealt.slot_of(member) == Some(slot)
             };
             // its own lane alone, as the only lane of a slice of one, unless it may steal
             let taken = if steal {
@@ -816,7 +840,8 @@ impl ClusterState {
     /// # Arguments
     ///
     /// * `at` - The stream, by its index
-    fn ask_of(&mut self, at: usize) -> Option<ClusterAsk> {
+    /// * `now` - The time, when its floors are held
+    fn ask_of(&mut self, at: usize, now: Instant) -> Option<ClusterAsk> {
         if self.streams[at].batch.is_empty() {
             return None;
         }
@@ -857,7 +882,7 @@ impl ClusterState {
         stream.busy = true;
         Some(ClusterAsk {
             stream: at,
-            version: self.routes.version,
+            asked: now,
             node: self.members[stream.member],
             slot: stream.slot,
             tablets,
@@ -891,7 +916,11 @@ impl ClusterState {
     /// # Arguments
     ///
     /// * `at` - The stream, by its index
-    fn put_back(&mut self, at: usize) {
+    ///
+    /// # Errors
+    ///
+    /// A tablet past its patience with no copy that can be asked.
+    fn put_back(&mut self, at: usize, now: Instant) -> Result<(), Errors> {
         let member = self.streams[at].member;
         let batch = std::mem::take(&mut self.streams[at].batch);
         // its lowest tablet at the very front, as it was asked
@@ -899,10 +928,17 @@ impl ClusterState {
             if !self.tablets.contains_key(&tablet) {
                 continue;
             }
+            // a tablet the map no longer lets this member be asked for is dealt by the map, or rests,
+            // never left in a lane no stream may take it from (Resolved #409)
             let lane = self.lane_tablet(tablet);
-            self.lanes[member].push_front(lane);
+            if lane.slot_of(member).is_some() {
+                self.lanes[member].push_front(lane);
+            } else {
+                self.redeal(tablet, now)?;
+            }
         }
         self.streams_wanted = true;
+        Ok(())
     }
 
     /// Make a stream wait before it asks again, each time in a row longer and jittered by the scan's
@@ -928,12 +964,19 @@ impl ClusterState {
     /// * `ask` - The page as it was asked
     /// * `page` - Its frame
     /// * `answer` - Its answer, already held to its frame
+    /// * `now` - The time
     ///
     /// # Errors
     ///
     /// An answer placing a caller's token's tablet in another group than the token names, which ends
     /// the scan `UnknownLineage` by name, as a get refuses a token of another lineage.
-    pub(super) fn judge(&mut self, ask: &ClusterAsk, page: &ScanPage, answer: &ScanAnswer) -> Result<Judged, Errors> {
+    pub(super) fn judge(
+        &mut self,
+        ask: &ClusterAsk,
+        page: &ScanPage,
+        answer: &ScanAnswer,
+        now: Instant,
+    ) -> Result<Judged, Errors> {
         self.release(ask);
         // each requested tablet's group, as its map names it
         if let Some(map) = &answer.map {
@@ -951,7 +994,7 @@ impl ClusterState {
                     .find(|token| token.tablet == tablet && token.group.0 != group)
                 {
                     let named = token.group.0;
-                    self.put_back(ask.stream);
+                    let _ = self.put_back(ask.stream, now);
                     return Err(Errors::Server {
                         query_id: Some(page.page),
                         index: None,
@@ -966,12 +1009,18 @@ impl ClusterState {
                 }
             }
         }
+        // the groups this page's tablets are in, or guessed to be in: no other group's floor is the
+        // answer's to raise (Resolved #410)
+        let ours = self.groups_of(&ask.tablets);
         // a group's boundary below the floor held when the page was asked, or below a caller's token,
         // drops the page whole: the floor rides its next ask
         let mut dropped = false;
         for floor in &answer.groups {
             if floor.boundary < ask.held.get(&floor.group).copied().unwrap_or(0) {
                 dropped = true;
+            }
+            if !ours.contains(&floor.group) {
+                continue;
             }
             // at `Quorum` a token's floor joins the floors once an answer names its group
             let token = self
@@ -990,21 +1039,39 @@ impl ClusterState {
             }
         }
         if dropped {
-            self.put_back(ask.stream);
+            // its tablets asked their groups again, since a page dropped read a group its floor was not
+            // sent under, and its stream held off before it asks the copy behind again (Resolved #410)
+            for tablet in ask.tablets.iter() {
+                if let Some(state) = self.tablets.get_mut(&tablet) {
+                    state.group = None;
+                }
+            }
+            self.put_back(ask.stream, now)?;
+            self.hold_off(ask.stream, now);
             return Ok(Judged::Dropped);
         }
         Ok(Judged::Take)
     }
 
-    /// Take a page whose body was read: raise each group's floor, send each refused tablet where its
-    /// refusal sends it, and put what it did not finish back
+    /// The groups some tablets are in as the scan knows them, or as the route table guesses
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets
+    fn groups_of(&self, tablets: &TabletSet) -> BTreeSet<u64> {
+        tablets.iter().filter_map(|tablet| self.group_key(tablet)).collect()
+    }
+
+    /// Take a page whose body was read: raise each of its groups' floors, send each refused tablet where
+    /// its refusal sends it, and put what it did not finish back
     ///
     /// # Arguments
     ///
     /// * `ask` - The page as it was asked
     /// * `answer` - Its answer
     /// * `finished` - The tablets it finished
-    /// * `moved` - Whether it moved the scan on: finished a tablet, refused one, or moved a cursor
+    /// * `moved` - Whether it moved the scan on: finished a tablet or moved a cursor, a refusal being
+    ///   no progress (Resolved #409)
     /// * `now` - The time
     ///
     /// # Errors
@@ -1018,16 +1085,20 @@ impl ClusterState {
         moved: bool,
         now: Instant,
     ) -> Result<(), Errors> {
-        // each group's floor raised to the boundary the page read it at, never lowered
-        if answer
+        // each of its groups' floors raised to the boundary the page read it at, never lowered, and no
+        // group's its page's tablets are not in (Resolved #410)
+        let ours = self.groups_of(&ask.tablets);
+        let raised: Vec<ScanFloor> = answer
             .groups
             .iter()
-            .any(|floor| self.floors.get(&floor.group).is_none_or(|at| *at < floor.boundary))
-        {
+            .filter(|floor| ours.contains(&floor.group))
+            .filter(|floor| self.floors.get(&floor.group).is_none_or(|at| *at < floor.boundary))
+            .copied()
+            .collect();
+        if !raised.is_empty() {
             let floors = Arc::make_mut(&mut self.floors);
-            for floor in &answer.groups {
-                let at = floors.entry(floor.group).or_default();
-                *at = (*at).max(floor.boundary);
+            for floor in raised {
+                floors.insert(floor.group, floor.boundary);
             }
         }
         let at = ask.stream;
@@ -1040,7 +1111,7 @@ impl ClusterState {
         for refusal in &answer.refusals {
             self.streams[at].batch.retain(|tablet| *tablet != refusal.tablet);
             let why = format!("tablet {} of this scan was refused {:?}", refusal.tablet, refusal.code);
-            self.refused(refusal.tablet, member, refusal.code, why, ask.version, now)?;
+            self.refused(refusal.tablet, member, refusal.code, why, now)?;
         }
         // what it answered and did not finish is answered: its refusals forgotten, back in its lane
         for tablet in &self.streams[at].batch {
@@ -1051,8 +1122,9 @@ impl ClusterState {
                 state.last = None;
             }
         }
-        self.put_back(at);
-        // a page that moved nothing, its work or deadline spent first, waits before its stream asks
+        self.put_back(at, now)?;
+        // a page that moved nothing, its work or deadline spent first or its tablets refused, waits
+        // before its stream asks again
         if moved {
             self.streams[at].idle_rounds = 0;
         } else {
@@ -1061,8 +1133,8 @@ impl ClusterState {
         Ok(())
     }
 
-    /// Send a tablet a member refused where its refusal sends it: a page of its own on the same node,
-    /// a newer map, or another copy
+    /// Send a tablet a member refused where its refusal sends it: a page of its own on the same node
+    /// the first time, else another copy, every refusal counted against its patience
     ///
     /// # Arguments
     ///
@@ -1070,51 +1142,49 @@ impl ClusterState {
     /// * `member` - The member that refused it
     /// * `code` - Why
     /// * `why` - What was said
-    /// * `version` - The route table's version its page was asked under
     /// * `now` - The time
     ///
     /// # Errors
     ///
-    /// A tablet past its patience, by the refusal it last met.
-    fn refused(
-        &mut self,
-        tablet: u16,
-        member: usize,
-        code: ErrorCode,
-        why: String,
-        version: u64,
-        now: Instant,
-    ) -> Result<(), Errors> {
-        let newer = self.routes.version > version;
+    /// A tablet refused for the scan's patience since it was last answered, by the refusal it met
+    /// (Resolved #409).
+    fn refused(&mut self, tablet: u16, member: usize, code: ErrorCode, why: String, now: Instant) -> Result<(), Errors> {
+        let patience = self.patience;
         let Some(state) = self.tablets.get_mut(&tablet) else {
             return Ok(());
         };
-        state.refused_since.get_or_insert(now);
+        let since = *state.refused_since.get_or_insert(now);
+        // refused, by whichever copy, for as long as the scan waits for a tablet: it ends by name
+        if now.saturating_duration_since(since) >= patience {
+            return Err(Errors::Server {
+                query_id: None,
+                index: None,
+                code,
+                msg: format!("{why}, and no copy answered it for {patience:?}"),
+            });
+        }
         state.last = Some((code, why));
         match code {
             // another executor of the same node hosts it: asked of that node alone, where the page
-            // lands on the executor hosting its one tablet
-            ErrorCode::HostedElsewhere => {
+            // lands on the executor hosting its one tablet, once; refused so alone, another copy
+            ErrorCode::HostedElsewhere if !state.alone => {
                 state.alone = true;
                 let lane = self.lane_tablet(tablet);
-                self.lanes[member].push_front(lane);
-                self.streams_wanted = true;
-                Ok(())
-            }
-            // the node holds no copy of it now: dealt by the newer map the scan already holds, or
-            // resting until one comes, since the node may only be behind the map the scan has
-            ErrorCode::StaleTopology => {
-                state.refused_by.insert(member);
-                if newer {
-                    self.redeal(tablet, now)
-                } else {
-                    let why = state.last.clone();
-                    self.rest(tablet, why, now);
+                if lane.slot_of(member).is_some() {
+                    self.lanes[member].push_front(lane);
+                    self.streams_wanted = true;
                     Ok(())
+                } else {
+                    self.redeal(tablet, now)
                 }
             }
-            // that copy cannot be read now: another is asked, or it rests once every one refused it
+            // the node holds no copy of it now, or that copy cannot be read now: another is asked, or
+            // it rests once every one refused it; a node that holds none may hold another group of it
+            // now, so it is asked its group again
             _ => {
+                if code == ErrorCode::StaleTopology {
+                    state.group = None;
+                }
                 state.refused_by.insert(member);
                 state.alone = false;
                 self.redeal(tablet, now)
@@ -1148,7 +1218,7 @@ impl ClusterState {
             // held off once it is shed again with nothing answered between (O139, O148)
             Some(ErrorCode::Shedding) => {
                 let shed_before = self.streams[at].idle_rounds > 0;
-                self.put_back(at);
+                self.put_back(at, now)?;
                 if shed_before {
                     self.hold_off(at, now);
                 } else {
@@ -1171,7 +1241,7 @@ impl ClusterState {
             ) => {
                 let why = format!("a page of this scan failed: {error}");
                 for tablet in std::mem::take(&mut self.streams[at].batch) {
-                    self.refused(tablet, member, code, why.clone(), ask.version, now)?;
+                    self.refused(tablet, member, code, why.clone(), now)?;
                 }
                 // a node no connection could be had to, or that answered nothing, is asked nothing for
                 // a while, so its other streams do not each wait out a page before their tablets move
@@ -1182,7 +1252,7 @@ impl ClusterState {
             }
             // anything else is answered the same however often it is asked
             _ => {
-                self.put_back(at);
+                let _ = self.put_back(at, now);
                 Err(error)
             }
         }

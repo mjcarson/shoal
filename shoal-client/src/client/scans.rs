@@ -1736,7 +1736,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         let Asked { origin, page, at, outcome } = asked;
         match origin {
             Origin::Stream(stream) => self.settle_stream(stream, page, at, outcome),
-            Origin::Cluster(ask) => self.settle_cluster(&ask, page, at, outcome),
+            Origin::Cluster(ask) => self.settle_cluster(&ask, page, outcome),
         }
     }
 
@@ -1787,9 +1787,8 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     ///
     /// # Arguments
     ///
-    /// * `ask` - What the scan's state asked
+    /// * `ask` - What the scan's state asked, and when, its floors held then
     /// * `page` - The page
-    /// * `at` - When it was asked
     /// * `outcome` - Its answer, its body and the longest data frame the body came in, or its failure
     ///
     /// # Errors
@@ -1801,7 +1800,6 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         &mut self,
         ask: &ClusterAsk,
         page: ScanPage,
-        at: Instant,
         outcome: Result<(ScanAnswer, AlignedVec, u32), Errors>,
     ) -> Result<(), Errors> {
         let now = Instant::now();
@@ -1823,7 +1821,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             .check_against(&page, page_body_bound(&page))
             .map_err(|why| Errors::Protocol(ProtocolError::MalformedScan(why)))?;
         // a group read below the floor the scan held when it asked drops the page whole (P21)
-        if state.judge(ask, &page, &answer)? == Judged::Dropped {
+        if state.judge(ask, &page, &answer, now)? == Judged::Dropped {
             self.stats.dropped += 1;
             self.stats.asked_again += 1;
             return self.patient(&page);
@@ -1840,13 +1838,15 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         // where the scan stands in this page's tablets after it
         let finished = answer.finished(&page);
         let cursor = answer.cursor();
+        // a refusal moves the scan on no further: a tablet refused again and again is held to its
+        // patience, never counted as progress (Resolved #409)
         let moved = !finished.is_empty()
-            || !answer.refusals.is_empty()
             || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
         for tablet in finished.iter() {
             self.cursors.remove(&tablet);
         }
-        let facts = facts_of(&page, &answer, at, now, Some((ask.node, ask.slot)), |tablet| {
+        // asked when its floors were held, which an oracle reads its floor by (Resolved #411)
+        let facts = facts_of(&page, &answer, ask.asked, now, Some((ask.node, ask.slot)), |tablet| {
             groups.get(&tablet).copied()
         });
         if let Some(cursor) = cursor {

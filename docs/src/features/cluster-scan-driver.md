@@ -29,7 +29,8 @@ F145's, and a scan of a standalone node takes F145's path unchanged.
   quarantined; no route names a learner), followers first unless the scan names leaders or any copy
   (`.copies(Prefer)`), the member dealt the fewest so far, its order and its ties drawn from the scan's id. A tablet
   with no copy to ask rests until a map gives it one.
-- **Each member's executors are read by streams of their own**, `streams_per_shard` (two) a slot it holds copies on,
+- **Each member's executors are read by streams of their own**, `streams_per_shard` (two, at most eight since
+  [Resolved #411](../appendix/resolved/cluster-scan-facts-and-streams.md)) a slot it holds copies on,
   each asking one page at a time of that member's node over at most 64 tablets (`BATCH`, as many as a page carries
   cursors): **every stream takes from its own lane before any stream takes from another's**, and a stream left with
   nothing then takes from the back of the longest other lane, a tablet it follows before one it leads. Whatever a page
@@ -42,7 +43,10 @@ F145's, and a scan of a standalone node takes F145's path unchanged.
   page's tablets has none; until then the route table's group is its guess. A page carries the floor of each group its
   tablets are in or guessed to be in; each answer raises its groups' floors to the boundaries it read them at, and **a
   page with a group read below the floor the scan held when it asked it is dropped whole**, none of its rows handed
-  on, and its tablets asked again with the floor (`ScanStats::dropped`).
+  on, and its tablets asked again with the floor (`ScanStats::dropped`), their groups asked again and their stream held
+  off first. **An answer raises only its page's groups' floors**, and a tablet is asked its group again once a newer map
+  gives it another, as a member placed does (a move keeps its group's id), or its node refuses it `StaleTopology`
+  ([Resolved #410](../appendix/resolved/cluster-scan-groups.md)).
 - **At `Quorum`, one barrier a group.** A page takes the barrier of each of its groups the scan holds no floor of, and
   at most one page in flight takes a group's: its group's other tablets wait for its answer, whose boundary is their
   floor from then.
@@ -51,19 +55,26 @@ F145's, and a scan of a standalone node takes F145's path unchanged.
   answer below it is dropped. An answer that reads a token's tablet in another group ends the scan `UnknownLineage` by
   name.
 - **Refusals routed around.** A tablet another executor of its node hosts (`HostedElsewhere`) is asked there in a page
-  of its own; one its node holds no copy of (`StaleTopology`) is dealt by a newer map the scan already holds, else rests
-  until one comes or its rest is over, since the node may be the one behind; one a copy refuses (`Unavailable`,
-  `Quarantined`) is asked of a copy that has not refused it since it was last answered, and rests, 20 ms doubling to a
-  second, once every copy has. A tablet no copy answers for the scan's patience ends it by the refusal it last met.
+  of its own, once, and of another copy if its node refuses it so alone; ~~one its node holds no copy of
+  (`StaleTopology`) is dealt by a newer map the scan already holds, else rests until one comes or its rest is over,
+  since the node may be the one behind;~~ one a copy refuses (`StaleTopology`, `Unavailable`, `Quarantined`) is asked of
+  a copy that has not refused it since it was last answered, and rests, 20 ms doubling to a second, once every copy has
+  ([Resolved #409](../appendix/resolved/cluster-scan-refusals-end.md)). **Every refusal is held to the tablet's
+  patience**, the scan's, from its first refusal since it was last answered, and past it ends the scan by that refusal;
+  **a refusal is no progress**, so a page that only refused holds its stream off and counts against the scan's own
+  patience too.
 - **Whole pages that fail.** A shed page's tablets go back to its member's lane, and its stream holds off once it is
   shed twice in a row, 2 ms doubling to 250 ms, jittered by the scan's draw; a page whose connection was lost, that was
   not answered, or that found no connection to its node sends its tablets to other copies and **suspends its member for
-  two seconds**, its lane dealt at once to the copies left, so its other streams do not each wait a page out. A newer map
-  deals every resting tablet again at once, and every tablet waiting in a lane whose member no longer holds a copy.
+  two seconds**, its lane dealt at once to the copies left, so its other streams do not each wait a page out; a
+  suspension and a stream's wait are cleared once they pass, so nothing past wakes the scan
+  ([Resolved #408](../appendix/resolved/cluster-scan-spin.md)). A newer map deals every resting tablet again at once, and
+  every tablet waiting in a lane whose member no longer holds a copy; a tablet put back to a member that no longer holds
+  one is dealt again too.
 - **A checkpoint carries every floor**, a resumed scan begins from them, and `split(n)`'s parts are held to the same
   floors and writes.
 - **`next_page_with_facts()`** hands each page out with what it was (`PageFacts`): the node and slot it was asked of,
-  when it was asked and answered, the floors it carried, each group's boundary, and each tablet it read with its group,
+  when it was asked, which is when its floors were held (Resolved #411), and when answered, the floors it carried, each group's boundary, and each tablet it read with its group,
   the key it began after and the key its next page begins after, which is what [M22's oracle](../future-work/scans/contract.md#the-contract)
   is fed. `ScanStats` counts the pages dropped and the tablets refused.
 
@@ -132,7 +143,10 @@ and some at the other, and a token resumed elsewhere at whatever the policy is t
 - **Every tablet the scan has not finished is in exactly one place**: a lane, one stream's page in flight, or resting.
 - **A page is judged against the floors the scan held when it asked it**, and a dropped page hands out none of its rows.
 - **A group's floor never lowers**, and comes from an answer's boundary or a caller's token alone.
-- **At `Quorum` at most one page in flight takes a group's barrier.**
+- **At `Quorum` at most one page in flight takes a group's barrier**, a page of a tablet asked alone included.
+- **A floor is raised only for a group its page's tablets are in**, as the scan knows or guesses it.
+- **Nothing a scan waits for is in the past once it has asked**, and **no tablet is refused past the scan's patience
+  without the scan ending by name.**
 - **Every stream takes from its own lane before any takes from another's.**
 - **A client pinned to its endpoints never scans a cluster.**
 - **A scan's level, once resolved, is every page's and its token's.**
@@ -155,7 +169,7 @@ cluster's scan costs beside the reference cell is measured by M25's exit.
 | `a_quorum_scan_takes_one_barrier_a_group` (`scans::cluster`) | Two pages in flight take one group's barrier, or a group takes one twice |
 | `a_refused_tablet_is_asked_of_another_copy` (`scans::cluster`) | A copy that refused a tablet is asked again before the others, or a tablet every copy refused is asked at once |
 | `a_tablet_refused_past_its_patience_ends_the_scan_by_its_refusal` (`scans::cluster`) | A tablet no copy answers is asked for ever, or the scan ends by another code |
-| `a_stale_topology_waits_for_a_newer_map` (`scans::cluster`) | A tablet its node no longer holds is asked of it again at once, or a newer map leaves it resting |
+| ~~`a_stale_topology_waits_for_a_newer_map`~~ `a_stale_topology_asks_another_copy_and_a_newer_map_deals_it_again` (`scans::cluster`, since Resolved #409) | A tablet its node no longer holds waits for a map while another copy could be asked, is asked of the refusing copy again, or a newer map leaves it resting |
 | `a_token_of_another_lineage_ends_a_scan_by_name` (`scans::cluster`) | A token whose tablet an answer reads in another group is taken |
 | `a_session_token_is_its_groups_floor` (`scans::cluster`) | At `One` a token rides no page, or at `Quorum` it spares its group's barrier or is not held to its first answer |
 | `a_shed_stream_holds_off_only_once_shed_again` (`scans::cluster`) | A shed scan spins, or its first shed waits |
@@ -167,6 +181,9 @@ cluster's scan costs beside the reference cell is measured by M25's exit.
 | `a_scan_at_one_never_shows_an_uncommitted_write` (`cluster_fixture.rs`) | A scan from any copy hands out a write its group never committed |
 | `a_scans_level_is_resolved_once_at_its_start` (`cluster_fixture.rs`) | A policy changed under a scan, or before its resume, moves its pages' level, or its token forgets it |
 | `a_cluster_answers_no_scan_before_its_activation` (`cluster_fixture.rs`, through a routed client since F153) | A cluster's scan is answered below its scans' wire version |
+
+The eight tests of F153's review are on [Resolved #408](../appendix/resolved/cluster-scan-spin.md) to
+[#411](../appendix/resolved/cluster-scan-facts-and-streams.md).
 
 ## Related
 

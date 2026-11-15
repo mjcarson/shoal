@@ -1665,6 +1665,10 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_scan_reads_ever
 # reader (Resolved #402); F148's share rows run as one named principal across raw SCRAM connections (`raw_with`)
 cargo test -p shoal --test scan_frames -- a_slow_reader_on_a_node_that_authenticates_nobody a_principals_
 cargo test -p shoal --test scans a_client_sending_no_cancels_keeps_a_pages_place_until_its_answer
+# F153's review (Resolved #408 to #411), its rows in `scans::cluster` above: nothing past wakes a cluster's scan, every
+# refusal held to its tablet's patience and none counted as progress, a tablet's group asked again after a placement
+# change, a stale refusal or a drop, an answer raising only its page's groups' floors, a lone tablet held to its group's
+# barrier, a page timed where its floors are held, and at most eight streams an executor
 # and its reference cell before and after on a Zen1 host, as M24's was (m24-ab-host.sh as host.sh beside both znver1
 # builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
 ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'
