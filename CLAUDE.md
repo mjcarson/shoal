@@ -1583,6 +1583,48 @@ cargo test -p shoaladm --lib a_scan_reads_the_copies_its_flag_names
 BIG_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> AB_A_BENCH="--scan-copies followers" AB_B_BENCH="--scan-copies voters" \
     LAB=target/lab/x38-big OUT=shoal-spike-scan/results/x38/big BUILD=<wt> sh shoal-spike-scan/results/m23-lab.sh start
 python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/x38/big/m23
+# After M24 (2026-11-15): a scan's body held to its page's bound before it is allocated and an answer of another kind
+# under a page's id refused unassembled (Resolved #388), a client's scan pages held to its node's eight a connection
+# (Resolved #386), a page's progress never landing in a tablet it refused (Resolved #387), a page in rows shed at a chunk
+# answering what it covered (Resolved #389), a connection owing at most eight pages until their answers are written, a
+# stalled one ended at `scans.stall_after` and an ended one holding nothing (Resolved #380), and a scan's share a principal
+# (F148); `faults::refuse_walk_tablet` and `faults::shed_row_chunk` arm two of them
+cargo test -p shoal --test scans -- a_body_past_its_pages_bound an_answer_of_another_kind a_scan_asks_no_more_pages \
+    a_paused_scan_holds_no_places a_page_that_refuses_a_tablet a_page_in_rows_shed_at_a_chunk two_principals_share
+cargo test -p shoal --test scan_frames -- a_connection_owes_no_more_than_eight a_cancelled_unwritten_page \
+    a_client_that_reads_nothing a_connection_its_node_ended a_stalled_connection a_principals_unwritten_answers
+cargo test -p shoal-core --lib -- scan_shares a_pages_progress_never_lands
+cargo test -p shoal-client --lib page_reader_tests
+# keys a caller names stepped through as pipelined gets (F149), the helper in a build with no engine, and its timing
+cargo test -p shoal --test key_steps
+cargo test -p shoal-client --lib steps::
+cargo test -p shoal-client-check --test client_half a_client_steps_through_keys
+cargo test --release -p shoal --test key_steps -- --ignored --nocapture the_helpers_cost
+# saved positions between a scan's pages of one tablet (F150, X40): a deep tablet passed over once and a key added mid
+# scan moving its tablet's stamp; X40's timing in release, K_max measured from a shard's own count of its rows
+cargo test -p shoal --test scan_depth
+cargo test -p shoal-core --lib tables::saved
+cargo test --release -p shoal --test scan_depth -- --ignored --nocapture
+# X39, the next cursor sent ahead, measured, not taken (75e1eeb8): its pre-check, a scan alone at one and two streams a
+# shard on M24's exit harness, and its A/B (AHEAD_ONLY=1), which runs only on a build of 147c6f68, its client half reverted
+STREAMS_ONLY=1 ROUNDS=6 LAB=target/lab/x39 OUT=shoal-spike-scan/results/x39 sh shoal-spike-scan/results/m24-exit-lab.sh start
+python3 -I shoal-spike-scan/results/x39-report.py shoal-spike-scan/results/x39/precheck
+python3 -I shoal-spike-scan/results/x39-report.py ab shoal-spike-scan/results/x39/ab
+# X41, a scan answer's hop between shards, measured, not taken: two pinned executors in process, and the same built for
+# znver1 on a Zen1 host, its node stopped and its governor at performance for the run
+cargo run -p shoal-spike --release -- hop --host 10 --writer 11 --sink 14
+ssh titan sh -s < shoal-spike/results/x41-host.sh > shoal-spike/results/x41/titan.md
+# the After M24 exit's review (Resolved #394 to #400): a paused scan holding no other's places, its page's whole front a
+# task of its own, a far start on a saved position found at once, a principal's burst held to its share, a connection blocked on another frame or trickling held
+# to the stall bound, a body grown no further than its length, and a reused channel drained
+cargo test -p shoal --test scans a_paused_scan_holds_no_other
+cargo test -p shoal --test scan_frames -- a_principals_burst a_connection_blocked_on_another_kind a_client_that_trickles
+cargo test -p shoal-core --lib a_far_start_on_a_deep_tablet
+cargo test -p shoal-client --lib -- a_pages_body_grows reused_pair
+# and its reference cell before and after on a Zen1 host, as M24's was (m24-ab-host.sh as host.sh beside both znver1
+# builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
+ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'
+python3 -I shoal-spike-scan/results/m24-ab-report.py shoal-spike-scan/results/after24-ab/b07a2b9d/runs
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
