@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use kanal::AsyncSender;
 use rkyv::util::AlignedVec;
 use shoal_channel::KeptReceiver;
-use tracing::{instrument, Span};
+use tracing::{event, instrument, Level, Span};
 use uuid::Uuid;
 
 use super::walk::{WalkAsk, WalkCall, WalkPage, WalkRefusal};
@@ -388,6 +388,20 @@ struct PageTask<D: ShoalDatabase> {
     table: D::TableNames,
     /// The steps a page answered in rows takes as its chunks are written
     steps: Steps,
+    /// The tablets of `mine` the page refused where they stood, ascending and a few at most, kept
+    /// apart from admission's refusals, which name every tablet another executor hosts (item 387)
+    refused: Vec<u16>,
+}
+
+/// What reading one of a page's tablets came to
+enum TabletRead {
+    /// Read to its end
+    Done,
+    /// Left part way, at this key
+    Left(u64),
+    /// Refused where it stood, which the page's answer names and its progress never lands in
+    /// ([item 387](../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md))
+    Refused,
 }
 
 /// Why a page stopped reading its tablets
@@ -396,6 +410,23 @@ enum Stop {
     Ended(ScanEnded),
     /// The page covered nothing and is refused
     Refused(WalkRefusal),
+}
+
+/// The last key of the highest of some tablets that is not among those refused, which is as far as
+/// a page's progress may go: an answer whose progress lands in a tablet it refused is one its client
+/// must refuse ([item 387](../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md))
+///
+/// # Arguments
+///
+/// * `tablets` - The tablets, ascending
+/// * `refused` - The tablets refused, ascending
+fn last_not_refused(tablets: &[u16], refused: &[u16]) -> Option<u64> {
+    // from the top down, the first not refused: one look a refused tablet at most
+    tablets
+        .iter()
+        .rev()
+        .find(|tablet| refused.binary_search(tablet).is_err())
+        .map(|tablet| tablet_range(*tablet).1)
 }
 
 impl<D: ShoalDatabase> PageTask<D> {
@@ -427,8 +458,8 @@ impl<D: ShoalDatabase> PageTask<D> {
         let mut stopped = None;
         for tablet in self.read.clone() {
             // every tablet of the page below this one is finished: read to its end, or holding
-            // nothing, which is the page moving whatever stops it next
-            page.reached = self.done_before(tablet).or(page.reached);
+            // nothing, which is the page moving whatever stops it next; never into one it refused
+            page.reached = page.reached.max(self.done_before(tablet));
             // a bound met between tablets ends the page before the next
             if let Some(ended) = self.bound_met(&page, deadline) {
                 stopped = Some(Stop::Ended(ended));
@@ -436,9 +467,12 @@ impl<D: ShoalDatabase> PageTask<D> {
             }
             match self.read_tablet(tablet, &mut page).await {
                 // read to its end: covered to its last key, and on to the next
-                Ok(None) => page.reached = Some(tablet_range(tablet).1),
+                Ok(TabletRead::Done) => page.reached = Some(tablet_range(tablet).1),
+                // refused where it stood: named among the refusals, and the page's progress never
+                // lands in it, since its client could not hold the answer to its page (item 387)
+                Ok(TabletRead::Refused) => {}
                 // left part way: the page ends where its tablet's page did
-                Ok(Some(key)) => {
+                Ok(TabletRead::Left(key)) => {
                     page.reached = Some(key);
                     // by the bound it met, by its bytes when its next partition did not fit them,
                     // or short, its device having held it back
@@ -457,12 +491,11 @@ impl<D: ShoalDatabase> PageTask<D> {
             }
         }
         match stopped {
-            // every tablet read to its end: the page covered its last tablet's last key
+            // every tablet read to its end: the page covered its last tablet's last key, or the last
+            // key of the last it did not refuse
             None => {
                 page.ended = ScanEnded::Tablets;
-                if let Some(last) = self.mine.last() {
-                    page.reached = Some(tablet_range(*last).1);
-                }
+                page.reached = page.reached.max(self.covered_to());
             }
             Some(Stop::Ended(ended)) => page.ended = ended,
             Some(Stop::Refused(refusal)) => return Err(refusal),
@@ -493,22 +526,37 @@ impl<D: ShoalDatabase> PageTask<D> {
     }
 
     /// The last key of the tablet of this page just below one, which the page covered once it
-    /// reached that one: every tablet between two it reads holds nothing
+    /// reached that one: every tablet between two it reads holds nothing; the last below it that
+    /// the page did not refuse, since an answer's progress never lands in a refused tablet
+    /// ([item 387](../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md))
     ///
     /// # Arguments
     ///
     /// * `tablet` - The tablet the page stopped before
     fn done_before(&self, tablet: u16) -> Option<u64> {
-        // the tablets are ascending, so the one before it is the last below it
+        // the tablets are ascending, so the ones before it are those below it
         let below = self.mine.partition_point(|mine| *mine < tablet);
-        below
-            .checked_sub(1)
-            .map(|index| tablet_range(self.mine[index]).1)
+        self.last_not_refused(&self.mine[..below])
+    }
+
+    /// The last key of the last of this page's tablets it did not refuse, which a page that read
+    /// every tablet it had covered
+    fn covered_to(&self) -> Option<u64> {
+        self.last_not_refused(&self.mine)
+    }
+
+    /// The last key of the highest of some of this page's tablets that it did not refuse
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets, ascending
+    fn last_not_refused(&self, tablets: &[u16]) -> Option<u64> {
+        last_not_refused(tablets, &self.refused)
     }
 
     /// Read one tablet's page into the page, within what the page has left
     ///
-    /// Returns the key the tablet was left at, or none once it was read to its end.
+    /// Returns whether the tablet was read to its end, left at a key, or refused where it stood.
     ///
     /// # Arguments
     ///
@@ -518,7 +566,7 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// # Errors
     ///
     /// Why the page stops here: ended short where it stands if it covered a key, or refused.
-    async fn read_tablet(&mut self, tablet: u16, page: &mut ScanRead) -> Result<Option<u64>, Stop> {
+    async fn read_tablet(&mut self, tablet: u16, page: &mut ScanRead) -> Result<TabletRead, Stop> {
         // what the page has left of its rows, and of its answer and its work together
         let rows_left = u64::from(self.ask.rows).saturating_sub(page.rows).max(1);
         let bytes_left = (self.ask.answer_bytes.saturating_sub(page.bytes))
@@ -615,7 +663,11 @@ impl<D: ShoalDatabase> PageTask<D> {
                     };
                     self.full = true;
                 }
-                self.take(page, read).await
+                // read to its end, or left at a key
+                Ok(match self.take(page, read).await? {
+                    None => TabletRead::Done,
+                    Some(key) => TabletRead::Left(key),
+                })
             }
             // a tablet whose copy cannot be read now is refused alone, and the page goes on
             Err(refusal)
@@ -628,7 +680,9 @@ impl<D: ShoalDatabase> PageTask<D> {
                     tablet,
                     code: refusal.code,
                 });
-                Ok(None)
+                // tablets are read in ascending order, so this keeps them so
+                self.refused.push(tablet);
+                Ok(TabletRead::Refused)
             }
             // the scan budget or the scan class had no room for it
             Err(refusal) if refusal.code == ErrorCode::Shedding => Err(stop(refusal, ScanEnded::Budget)),
@@ -832,6 +886,7 @@ where
             full: false,
             table,
             steps: Steps::yielding(),
+            refused: Vec::new(),
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();
@@ -973,6 +1028,19 @@ fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span) -
             (answer, body.into_range())
         }
     };
+    // held to the page as its client will hold it, so no answer its own client must refuse is sent:
+    // one that cannot be right is this node's defect, refused by name and never put on the wire
+    // ([item 387](../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md))
+    if let Err(why) = answer.check_against(asked, asked.body_bound()) {
+        event!(
+            Level::ERROR,
+            msg = "a scan's page was answered with what its client must refuse",
+            page = %asked.page,
+            why,
+        );
+        let why = format!("the page's answer could not be right: {why}");
+        return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+    }
     let body = match answer.encode_body() {
         Ok(body) => body,
         Err(error) => {
@@ -1251,5 +1319,28 @@ where
                 figures.shed += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_not_refused;
+    use crate::shared::placement::tablet_range;
+
+    /// A page's progress goes as far as the last of its tablets it did not refuse, past a refused
+    /// one and never into it ([item 387](../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md))
+    #[test]
+    fn a_pages_progress_never_lands_in_a_tablet_it_refused() {
+        let tablets = [1u16, 2, 3, 5];
+        // nothing refused: the last tablet's last key
+        assert_eq!(last_not_refused(&tablets, &[]), Some(tablet_range(5).1));
+        // the last refused: the one below it, and past one refused below that
+        assert_eq!(last_not_refused(&tablets, &[5]), Some(tablet_range(3).1));
+        assert_eq!(last_not_refused(&tablets, &[3, 5]), Some(tablet_range(2).1));
+        // one refused in the middle moves nothing
+        assert_eq!(last_not_refused(&tablets, &[2]), Some(tablet_range(5).1));
+        // every one refused: the page covered nothing
+        assert_eq!(last_not_refused(&tablets, &[1, 2, 3, 5]), None);
+        assert_eq!(last_not_refused(&[], &[]), None);
     }
 }

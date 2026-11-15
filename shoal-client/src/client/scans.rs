@@ -45,7 +45,6 @@ use shoal_proto::client::Errors;
 use shoal_proto::shared::checksum::crc64;
 use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow, PARTITION_LAYOUT};
 use shoal_proto::shared::placement::{TABLET_BITS, TABLET_COUNT};
-use shoal_proto::shared::protocol::scan::SCAN_BODY_BOUND;
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::shared::protocol::read::ReadLevel;
 use shoal_proto::shared::protocol::scan::{
@@ -1173,8 +1172,8 @@ fn share(stream: ScanStream, parts: usize) -> Vec<ScanStream> {
 ///
 /// * `page` - The page
 fn page_body_bound(page: &ScanPage) -> u64 {
-    // a row's 64 MiB past twice the answer, the most a node's frame admits of one
-    (u64::from(page.answer_bound()) * 2 + 64 * 1024 * 1024).min(SCAN_BODY_BOUND)
+    // the protocol's, which the node holds its own answers to as well
+    page.body_bound()
 }
 
 /// The most of a page's body its reader reserves before the body's bytes arrive: twice the answer

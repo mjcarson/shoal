@@ -14,7 +14,9 @@ use shoal::client::{Errors, Shoal};
 use shoal::server::conf::Auth;
 use shoal::shared::auth::Credentials;
 use shoal::shared::grants::Privileges;
-use shoal::shared::placement::tablet_of;
+use shoal::server::faults;
+use shoal::shared::identity::TableId;
+use shoal::shared::placement::{tablet_of, TABLET_COUNT};
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::scan::{ScanToken, TabletSet, TokenError, SCAN_DATA_FRAME_BYTES};
 use shoal::shared::protocol::stats::ScanFigures;
@@ -562,6 +564,65 @@ async fn a_body_past_its_pages_bound_is_refused_before_it_is_allocated() -> Resu
     assert!(!matches!(error, Errors::Server { .. }), "{error:?}");
     assert!(error.to_string().contains("longer than the page allows"), "{error}");
     assert!(scan.is_done());
+    drop(pool);
+    Ok(())
+}
+
+/// Stops a test's refusal of a tablet however the test ends
+struct Unrefuse {
+    /// The table, by its identity
+    table: u64,
+    /// The tablet
+    tablet: u16,
+}
+
+impl Drop for Unrefuse {
+    /// Stop refusing the tablet
+    fn drop(&mut self) {
+        faults::refuse_walk_tablet(self.table, self.tablet, None);
+    }
+}
+
+/// A page that refuses a tablet where it stands answers how far it got without landing in that
+/// tablet, and its scan ends by the refusal's own code
+/// ([item 387](../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md))
+///
+/// A node of one executor, so every tablet is one page's. A test refuses the walk of the last
+/// tablet `Quarantined`, a film in it, as a cluster's copy may be refused where it stands. The page
+/// reads every other tablet and refuses that one, and its scan ends by `Quarantined`, never by an
+/// answer its own client cannot hold to its page.
+#[tokio::test]
+async fn a_page_that_refuses_a_tablet_ends_its_scan_by_that_refusal() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.cores = Some(1);
+    let (client, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
+    // films small enough for one page, and one in the last tablet, which is the one refused
+    let last_tablet = (TABLET_COUNT - 1) as u16;
+    let in_last = (1_000u64..)
+        .find(|id| tablet_of(Film::get_partition_key_from_values(id)) as u16 == last_tablet)
+        .expect("some film falls in the last tablet");
+    let mut rows: Vec<Film> = (0..200).map(|id| film(id, 100)).collect();
+    rows.push(film(in_last, 100));
+    load(&client, &rows).await?;
+    let table = TableId::of("Film").0;
+    let _unrefuse = Unrefuse { table, tablet: last_tablet };
+    faults::refuse_walk_tablet(table, last_tablet, Some(ErrorCode::Quarantined));
+    // the scan ends by the tablet's refusal, by name
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    let mut ended = None;
+    while let Some(row) = scan.next().await {
+        if let Err(error) = row {
+            ended = Some(error);
+            break;
+        }
+    }
+    let error = ended.expect("the scan ended by an error");
+    assert!(
+        matches!(error, Errors::Server { code: ErrorCode::Quarantined, .. }),
+        "the scan ended by {error:?}, not by its tablet's refusal"
+    );
     drop(pool);
     Ok(())
 }

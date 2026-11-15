@@ -409,7 +409,7 @@ the way*:
 
 Four more are filed and drawn, none of them before M24: [item 386](../../appendix/resolved/scan-pages-held-to-the-bound.md), a
 scan asking more pages of a connection than its node serves there, on a node of more than a few
-executors, whose cure is a choice of what that bound means and is the user's; item 387, a page that
+executors, whose cure is a choice of what that bound means and is the user's; [item 387](../../appendix/resolved/reached-never-in-a-refused-tablet.md), a page that
 refuses a tablet part way answering a key its own client refuses, which no standalone node produces
 and which is drawn before M25; [item 388](../../appendix/resolved/scan-body-held-to-its-page.md), a
 client allocating a page's body before its answer is held to the page that asked it; and item 389, a page in rows shed at a chunk refused whole. Five
@@ -546,13 +546,19 @@ place on a connection with room before it is written, the reader gives the place
 paused scan holds none its answers have left, and a scan's pages have connections of their own, eight unless set. A lone
 scan on six executors that had 48 pages shed in 350 now has none. Its two tests took the count to 3,246.
 
+**Item 387 is fixed** (2026-11-15), its box green ([Resolved #387](../../appendix/resolved/reached-never-in-a-refused-tablet.md)):
+a page's progress goes no further than the last of its tablets it did not refuse, and a node holds every answer to its
+page as its client will before it sends it, so a cluster's copy that refuses a tablet where it stands, from M25, ends its
+scan by that refusal's own code. A test fault that refuses a hosted tablet reproduced it on a standalone node. Its two
+tests take the count to 3,250.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
     M24["✅ M24 Scans on<br>one node"]:::done
     I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
     I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
-    I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
+    I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
     I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
     Principal["A count of scans<br>a principal"]
     I380["Item 380: a client that never reads<br>holds its scans' draws"]
@@ -620,7 +626,7 @@ flowchart LR
     Exec["Scan work on executors<br>of its own"]
     Apart["A listing's fields kept<br>apart from inline bytes"]
     M23 --> M24 --> M25 --> M26
-    I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
+    I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
     I387 --> M25
     M23 --> O149 --> Rate
     M23 --> O147 --> O170
@@ -1120,7 +1126,7 @@ flowchart TB
     subgraph after24["After M24, its steps and its exit"]
         I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
         I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
-        I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
+        I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
         I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
         Principal["A count of scans<br>a principal"]
         I380["Item 380: a client that never reads<br>holds its scans' draws"]

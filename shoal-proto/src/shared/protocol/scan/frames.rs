@@ -741,6 +741,25 @@ impl ScanPage {
         }
     }
 
+    /// The most the page's answer may carry of a body: twice the answer bytes it asked, since a
+    /// page may pass its bound by the partition it was reading, and the largest row a node admits
+    /// past that, never more than any page's body may be
+    ///
+    /// The client holds a declared body to this before it allocates a byte of it, and the node
+    /// holds its own answer to it before it sends one, so the two never disagree
+    /// ([item 388](../../../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md),
+    /// [item 387](../../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md)).
+    #[must_use]
+    pub const fn body_bound(&self) -> u64 {
+        // a row's 64 MiB past twice the answer, the most a node's frame admits of one
+        let bound = self.answer_bound() as u64 * 2 + 64 * 1024 * 1024;
+        if bound < SCAN_BODY_BOUND {
+            bound
+        } else {
+            SCAN_BODY_BOUND
+        }
+    }
+
     /// The bytes the page may read
     #[must_use]
     pub const fn work_bound(&self) -> u32 {

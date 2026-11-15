@@ -1940,6 +1940,10 @@ where
         &self,
         ask: &WalkAsk,
     ) -> Result<(Option<(GroupId, u64)>, Option<u64>, Option<bool>), WalkRefusal> {
+        // a copy a test refuses where it stands, as a cluster's may be (item 387)
+        if let Some(code) = crate::server::faults::walk_tablet_refused(ask.table.0, ask.tablet) {
+            return Err(WalkRefusal::new(code, format!("a test refuses tablet {}", ask.tablet)));
+        }
         // a standalone node has no groups, and its tables are the whole of its state
         let Some(replication) = &self.replication else {
             return Ok((None, None, None));

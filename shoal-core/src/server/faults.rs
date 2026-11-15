@@ -536,6 +536,56 @@ pub fn walk_reads_waiting() -> u64 {
     WALK_READS_WAITING.load(Ordering::Acquire)
 }
 
+/// Whether any tablet's walk pages are refused, so the check costs one load until a test refuses one
+static WALK_TABLETS_REFUSED_ANY: AtomicBool = AtomicBool::new(false);
+
+/// The tablets whose walk pages a test refuses, by table identity and tablet, with the code each is
+/// refused with
+static WALK_TABLETS_REFUSED: Mutex<Vec<(u64, u16, crate::shared::protocol::error::ErrorCode)>> = Mutex::new(Vec::new());
+
+/// Refuse every walk page of one tablet of a table by a code, or stop refusing them
+///
+/// A cluster's copy refuses a page where it stands (`StaleTopology`, `Quarantined`, `Unavailable`),
+/// which no standalone node's copy does, so a test refuses one this way to see what a scan's page
+/// that refuses a tablet part way answers
+/// ([item 387](../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md)). Keyed by
+/// table, since every test of a binary shares these statics.
+///
+/// # Arguments
+///
+/// * `table` - The table, by its identity
+/// * `tablet` - The tablet
+/// * `code` - What its pages are refused with, or none to stop refusing them
+pub fn refuse_walk_tablet(table: u64, tablet: u16, code: Option<crate::shared::protocol::error::ErrorCode>) {
+    let mut entries = WALK_TABLETS_REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    // at most one entry a table and tablet, there while it is refused
+    entries.retain(|(held_table, held_tablet, _)| (*held_table, *held_tablet) != (table, tablet));
+    if let Some(code) = code {
+        entries.push((table, tablet, code));
+    }
+    WALK_TABLETS_REFUSED_ANY.store(!entries.is_empty(), Ordering::Release);
+}
+
+/// What a tablet's walk pages are refused with, if a test refuses them
+///
+/// # Arguments
+///
+/// * `table` - The table, by its identity
+/// * `tablet` - The tablet
+#[must_use]
+pub fn walk_tablet_refused(table: u64, tablet: u16) -> Option<crate::shared::protocol::error::ErrorCode> {
+    // nothing refused: one load
+    if !WALK_TABLETS_REFUSED_ANY.load(Ordering::Acquire) {
+        return None;
+    }
+    WALK_TABLETS_REFUSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(held_table, held_tablet, _)| (*held_table, *held_tablet) == (table, tablet))
+        .map(|(_, _, code)| *code)
+}
+
 /// Whether any table's partition reads are held, so the check costs one load until a test holds one
 static PARTITION_READS_HELD_ANY: AtomicBool = AtomicBool::new(false);
 
