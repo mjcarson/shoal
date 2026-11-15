@@ -178,6 +178,25 @@ async fn start_tuned(
 /// * `caps` - The capabilities to ask for
 /// * `bufs` - The socket's buffers, if they are to be small
 async fn raw(addr: &str, caps: u8, bufs: Option<u32>) -> Result<(TcpStream, handshake::HelloAck), TestError> {
+    raw_with(addr, caps, bufs, None).await
+}
+
+/// Open a raw connection, shake hands asking for some capabilities, and prove a principal by SCRAM
+///
+/// # Arguments
+///
+/// * `addr` - The node
+/// * `caps` - The capabilities to ask for
+/// * `bufs` - The socket's buffers, if they are to be small
+/// * `who` - The principal's name and password, or none on a node that authenticates nobody
+async fn raw_with(
+    addr: &str,
+    caps: u8,
+    bufs: Option<u32>,
+    who: Option<(&str, &str)>,
+) -> Result<(TcpStream, handshake::HelloAck), TestError> {
+    use shoal::shared::auth::scram::{ClientStep, ScramClient};
+    use shoal::shared::protocol::auth::{self as proto_auth, AuthMechanism, AuthStatus};
     // small buffers have to be set before the connection opens to stick
     let socket = tokio::net::TcpSocket::new_v4()?;
     if let Some(bytes) = bufs {
@@ -189,7 +208,7 @@ async fn raw(addr: &str, caps: u8, bufs: Option<u32>) -> Result<(TcpStream, hand
     let hello = handshake::Hello {
         schema_fingerprint: WireDbClient::SCHEMA_FINGERPRINT,
         max_frame_bytes: protocol::DEFAULT_MAX_FRAME_BYTES,
-        mechanisms: AuthMechanisms::NONE,
+        mechanisms: if who.is_some() { AuthMechanisms::SCRAM_SHA_256 } else { AuthMechanisms::NONE },
         caps,
         max_body_log2: 30,
     };
@@ -201,7 +220,80 @@ async fn raw(addr: &str, caps: u8, bufs: Option<u32>) -> Result<(TcpStream, hand
     body.copy_from_slice(&frame[protocol::HEADER_LEN..]);
     let ack = handshake::HelloAck::decode(&body);
     assert!(ack.reason.is_accepted());
+    // the principal proved as a client proves it, each challenge answered until the node accepts
+    if let Some((name, password)) = who {
+        assert_eq!(ack.mechanism, Some(AuthMechanism::ScramSha256), "the node asked no proof");
+        let mut scram = ScramClient::new(name, password);
+        let mut payload = scram.first().expect("a first message");
+        loop {
+            let frame = proto_auth::encode_auth(AuthMechanism::ScramSha256, &payload, ack.max_frame_bytes)
+                .expect("an auth frame");
+            sock.write_all(&frame).await?;
+            let mut header = [0u8; protocol::HEADER_LEN];
+            sock.read_exact(&mut header).await?;
+            let header = protocol::Header::decode(&header, proto_auth::MAX_AUTH_FRAME_BODY)
+                .expect("an auth answer's header")
+                .expect(MessageType::AuthResponse)
+                .expect("an auth answer");
+            let mut body = vec![0u8; header.body_len()];
+            sock.read_exact(&mut body).await?;
+            let (status, answer) = proto_auth::decode_auth_response_body(&body).expect("an auth answer's body");
+            match status {
+                AuthStatus::Challenge => {
+                    let ClientStep::Send(next) = scram.step(answer).expect("a challenge answered");
+                    payload = next;
+                }
+                AuthStatus::Success => {
+                    scram.finish(answer).expect("the node proved itself");
+                    break;
+                }
+                AuthStatus::Failed => panic!("{name} was refused: {}", String::from_utf8_lossy(answer)),
+            }
+        }
+    }
     Ok((sock, ack))
+}
+
+/// The one principal of a node that authenticates, granted every privilege on `Film`
+const ALICE: (&str, &str) = ("alice", "correct horse battery staple");
+
+/// Start a node of one shard that authenticates alice alone, and write some films to it as her
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage directory
+/// * `films` - How many films
+/// * `body` - How long each one's body is
+/// * `tune` - What the test changes of the node's config
+async fn start_as_alice(
+    temp_dir: &tempfile::TempDir,
+    films: u64,
+    body: usize,
+    tune: impl FnOnce(Conf) -> Conf,
+) -> Result<(Shoal<WireDbClient>, ShoalPool<WireDb>, String, Vec<Film>), TestError> {
+    use shoal::server::conf::Auth;
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::grants::Privileges;
+    let auth = Auth::default()
+        .required(true)
+        .user(ALICE.0, ALICE.1)
+        .grant(ALICE.0, "Film", Privileges::ALL);
+    let conf = tune(utils::build_single_shard_config(temp_dir).auth(auth));
+    let mut pool = ShoalPool::<WireDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = Shoal::<WireDbClient>::with_credentials(&addr, Credentials::scram(ALICE.0, ALICE.1)).await?;
+    let rows: Vec<Film> = (0..films).map(|id| film(id, body)).collect();
+    for chunk in rows.chunks(200) {
+        let mut bundle = client.query();
+        for row in chunk {
+            bundle = bundle.add(row.clone());
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write failed");
+        }
+    }
+    Ok((client, pool, addr, rows))
 }
 
 /// A page of the films, over every tablet, in a body, by a spec
@@ -1172,17 +1264,18 @@ async fn a_principals_burst_of_pages_is_held_to_its_share() -> Result<(), TestEr
     let _turn = turn();
     let temp_dir = utils::test_dir();
     // a scan class wide enough to read the whole burst at once, as a node of many shards' classes do
-    // together
-    let (client, pool, addr, _) = start_tuned(&temp_dir, 3000, 2000, |mut conf| {
+    // together, on a node that tells its principals apart (Resolved #401)
+    let (client, pool, addr, _) = start_as_alice(&temp_dir, 3000, 2000, |mut conf| {
         conf.scans = conf.scans.pages_in_flight(32);
         conf
     })
     .await?;
     let limit = pool.scan_budget().limit();
-    // four connections that read nothing, each asking eight pages of the most answer at once
+    // four connections of one principal that read nothing, each asking eight pages of the most answer
+    // at once
     let mut socks = Vec::new();
     for _ in 0..4 {
-        let (mut sock, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+        let (mut sock, _) = raw_with(&addr, SCAN_CAPS, Some(4096), Some(ALICE)).await?;
         for _ in 0..8 {
             let mut page = page_of(ScanBody::Rows, plain());
             page.answer_bytes = SCAN_MAX_ANSWER_BYTES;
@@ -1224,18 +1317,19 @@ async fn a_principals_burst_of_pages_is_held_to_its_share() -> Result<(), TestEr
 /// running dry, and once its answers go its pages are served again
 /// ([F148](../../docs/src/features/scan-shares.md))
 ///
-/// A node that authenticates nobody has one principal, so every raw connection here is the same one.
+/// Every raw connection here is alice's, on a node that authenticates her: a node that authenticates
+/// nobody counts each connection apart since [Resolved #401](../../docs/src/appendix/resolved/anonymous-scan-share.md).
 #[tokio::test]
 async fn a_principals_unwritten_answers_hold_at_most_its_share_of_the_budget() -> Result<(), TestError> {
     let _turn = turn();
     let temp_dir = utils::test_dir();
-    let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
+    let (client, pool, addr, _) = start_as_alice(&temp_dir, 3000, 2000, |conf| conf).await?;
     // clients with small buffers owe pages of the most answer, none written, until the principal's
     // next page is shed for its share: once its answers and the page it asks would pass half the
     // budget, as two connections ask (since item 396 a page being read counts as an answer does)
-    let (mut first, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    let (mut first, _) = raw_with(&addr, SCAN_CAPS, Some(4096), Some(ALICE)).await?;
     owe_pages(&pool, &mut first, 6, 0).await?;
-    let (mut second, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    let (mut second, _) = raw_with(&addr, SCAN_CAPS, Some(4096), Some(ALICE)).await?;
     let mut answered = 6;
     for _ in 0..8 {
         let mut page = page_of(ScanBody::Rows, plain());
@@ -1261,7 +1355,7 @@ async fn a_principals_unwritten_answers_hold_at_most_its_share_of_the_budget() -
     assert_eq!(figures_now.budget_shed, 0, "the budget ran dry before the principal's share was held to");
     // a page of the most answer on a connection that reads is refused by the same name: the share is
     // of bytes, so a page that would pass it is refused whatever connection asks it
-    let (mut quick, _) = raw(&addr, SCAN_CAPS, None).await?;
+    let (mut quick, _) = raw_with(&addr, SCAN_CAPS, None, Some(ALICE)).await?;
     let mut most = page_of(ScanBody::Rows, plain());
     most.answer_bytes = SCAN_MAX_ANSWER_BYTES;
     most.rows = 10_000;
@@ -1278,6 +1372,55 @@ async fn a_principals_unwritten_answers_hold_at_most_its_share_of_the_budget() -
     }
     let served = ask(&mut quick, &page_of(ScanBody::Rows, plain())).await?;
     assert!(served.answer.is_some(), "{:?}", served.refused);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// On a node that authenticates nobody, a connection whose answers wait unwritten holds its own share
+/// of the scan budget and no other connection's: another client's page of the most answer beside it is
+/// read, not shed for the slow one's share ([Resolved #401](../../docs/src/appendix/resolved/anonymous-scan-share.md))
+#[tokio::test]
+async fn a_slow_reader_on_a_node_that_authenticates_nobody_holds_only_its_own_share() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
+    // a client that reads nothing owes pages of the most answer, none written, until its next is shed
+    // for what its answers hold
+    let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    let mut answered = 0;
+    for _ in 0..shoal::shared::protocol::scan::SCAN_PAGES_A_CONNECTION {
+        let mut page = page_of(ScanBody::Rows, plain());
+        page.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+        page.rows = 10_000;
+        slow.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let figures = figures(&pool);
+            if figures.client.shed_held > 0 || figures.client.answered > answered {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a page was neither answered nor shed: {:?}", figures.client);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if figures(&pool).client.shed_held > 0 {
+            break;
+        }
+        answered += 1;
+    }
+    assert_eq!(figures(&pool).client.shed_held, 1, "the slow connection was never held to its share");
+    // another client's page of the most answer is read beside it, the budget's other half its own
+    let (mut quick, _) = raw(&addr, SCAN_CAPS, None).await?;
+    let mut most = page_of(ScanBody::Rows, plain());
+    most.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+    most.rows = 10_000;
+    let beside = ask(&mut quick, &most).await?;
+    assert!(
+        beside.answer.is_some(),
+        "another client's page was refused for the slow reader's share: {:?}",
+        beside.refused
+    );
+    drop(slow);
     pool.exit()?;
     drop(client);
     Ok(())

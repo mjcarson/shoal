@@ -917,6 +917,73 @@ async fn a_scan_asks_no_more_pages_of_a_connection_than_its_node_serves() -> Res
     Ok(())
 }
 
+/// A client that sends no cancels keeps an abandoned page's place until its answer comes, as its node
+/// keeps it, so the next page it places there is never shed for the connection's bound
+/// ([Resolved #402](../../docs/src/appendix/resolved/uncancelled-page-place.md))
+///
+/// A node of one executor, its scan pages held before their reads, and a client built to send no
+/// cancels with one connection for its scans. A scan's page reaches its reads and the scan is dropped:
+/// the node still owes the page, and so the client still counts its place, until the reads are let go
+/// and the page's answer gives it back.
+#[tokio::test]
+async fn a_client_sending_no_cancels_keeps_a_pages_place_until_its_answer() -> Result<(), TestError> {
+    use shoal::shared::protocol::admin::WalkClass;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.cores = Some(1);
+    let (direct, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
+    let rows: Vec<Film> = (0..500).map(|id| film(id, 1_000)).collect();
+    load(&direct, &rows).await?;
+    let addr = pool.bound_addr().to_string();
+    let streams = shoal::client::StreamConfig {
+        scan_connections: 1,
+        ..shoal::client::StreamConfig::default()
+    };
+    let client = Shoal::<DriveDbClient>::builder()
+        .endpoint(&addr)
+        .streams(streams)
+        .cancel_abandoned(false)
+        .build()
+        .await?;
+    // a page held before its reads, its scan polled until it is there
+    let table = TableId::of("Film").0;
+    faults::hold_walk_reads(table, WalkClass::Scan, true);
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    let polled = tokio::time::timeout(Duration::from_millis(300), scan.next_page()).await;
+    assert!(polled.is_err(), "a held page was answered");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while faults::walk_reads_waiting() == 0 {
+        assert!(Instant::now() < deadline, "the page never reached its reads");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(client.scan_pages_owed(), 1);
+    // abandoned with no cancel sent, the node owes it still, and the client keeps its place
+    drop(scan);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        client.scan_pages_owed(),
+        1,
+        "a client that sends no cancels gave a page's place back while its node still owed the page"
+    );
+    // its reads let go, its answer comes and gives the place back
+    faults::hold_walk_reads(table, WalkClass::Scan, false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.scan_pages_owed() > 0 {
+        assert!(Instant::now() < deadline, "the abandoned page's answer never gave its place back");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // and the client scans on the connection as before
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert_eq!(ids_once(&got), rows.iter().map(|row| row.id).collect::<BTreeSet<u64>>());
+    drop(pool);
+    Ok(())
+}
+
 /// A scan whose caller pauses holds no place on a connection its answers have left
 /// ([item 386](../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
 ///

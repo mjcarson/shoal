@@ -48,9 +48,10 @@ dips under what the page holds. A page refused is shed by name as before.
 
 ## Still open
 
-Nothing of this item. On a node that authenticates nobody every connection is one principal, so one client's answers
+Nothing of this item. ~~On a node that authenticates nobody every connection is one principal, so one client's answers
 can hold the share every other client's pages are held to:
-[item 401](../known-issues.md#401-on-a-node-that-authenticates-nobody-one-slow-reader-sheds-every-clients-scans).
+[item 401](../known-issues.md#401-on-a-node-that-authenticates-nobody-one-slow-reader-sheds-every-clients-scans).~~
+Such a node counts what each connection holds by the connection since [Resolved #401](anonymous-scan-share.md).
 
 ## Tests
 

@@ -188,6 +188,11 @@ fn track_slot_in(
             // the caller's own span, since this runs inside the send that is registering
             // the query rather than in a task of its own, and what a page's slot holds with it
             let mut waiter = Waiter::unwritten(tx.clone());
+            // a page's slot may be left to its reader, closed, by a client that sends no cancels,
+            // which drops the answer as it arrives (Resolved #402)
+            if page.is_some() {
+                waiter.open = Some(Arc::new(AtomicBool::new(true)));
+            }
             waiter.page = page;
             channel_map.pin().insert(*query_id, waiter);
             // we found a unique query id so stop trying to find a new id

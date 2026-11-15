@@ -691,6 +691,8 @@
   - [398. Saved positions cost more than their bound said, and one table's could keep every other's out](appendix/resolved/saved-position-costs.md)
   - [399. A scan's body grown past its reservation was rounded up to a power of two](appendix/resolved/scan-body-grows-to-its-length.md)
   - [400. A reused response channel could hand its next query its last query's failure](appendix/resolved/reused-channel-drained.md)
+  - [401. On a node that authenticates nobody, one slow reader shed every client's scans](appendix/resolved/anonymous-scan-share.md)
+  - [402. A client that did not cancel abandoned pages gave a page's place back before its node did](appendix/resolved/uncancelled-page-place.md)
   - [403. A client's write dropped part way through a frame left the rest of it to the next frame on its connection](appendix/resolved/torn-client-write.md)
   - [404. A bootstrap's seeded grants committed `scan` before the scans' wire version was activated](appendix/resolved/seeded-scan-grants.md)
   - [405. One principal's scan pages waiting on their floors took every waiting place of a shard, and a cancelled page's wait held its place](appendix/resolved/scan-waits-shared.md)

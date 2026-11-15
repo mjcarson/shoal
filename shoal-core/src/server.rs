@@ -1141,8 +1141,9 @@ where
             // caller waits with no deadline of the node's (F128)
             permit: None,
             progress: None,
-            // asked by this node of itself, in process (F148)
+            // asked by this node of itself, in process (F148), which holds its own
             principal: scan_shares::ScanPrincipal::Internal,
+            holder: scan_shares::ScanPrincipal::Internal,
             // and waiting on nothing yet (F152)
             waited: None,
         })))

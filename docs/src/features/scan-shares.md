@@ -24,7 +24,9 @@ Two things showed what the gap costs:
 
 Decided with the user on 2026-11-15, with the *After M24* box: **a count a principal is a fair share when
 contended**, so a lone tenant keeps the whole class, and **one principal's answered and unwritten pages may
-hold at most half the node's scan budget**. A node that authenticates nobody has one principal.
+hold at most half the node's scan budget**. A node that authenticates nobody has one principal, ~~and that principal
+holds its share~~ though since [Resolved #401](../appendix/resolved/anonymous-scan-share.md) what its connections' pages
+hold is counted by connection.
 
 ## What it does
 
@@ -89,8 +91,11 @@ hold at most half the node's scan budget**. A node that authenticates nobody has
 
 ## Limitations
 
-- **On a node that authenticates nobody, one slow reader sheds every client's scans** for up to the stall bound, since
-  every connection is the one anonymous principal ([item 401](../appendix/known-issues.md#401-on-a-node-that-authenticates-nobody-one-slow-reader-sheds-every-clients-scans)).
+- ~~**On a node that authenticates nobody, one slow reader sheds every client's scans** for up to the stall bound, since
+  every connection is the one anonymous principal ([item 401](../appendix/known-issues.md#401-on-a-node-that-authenticates-nobody-one-slow-reader-sheds-every-clients-scans)).~~
+  Since [Resolved #401](../appendix/resolved/anonymous-scan-share.md) **such a node counts what each connection's pages
+  hold of the budget, and of a shard's waiting places, by the connection**: one slow reader holds its own share. Many
+  slow connections there may still hold the whole budget between them until the stall bound ends them.
 - **An operator's walk of the scan class is attributed to nobody.** An admin walk asked as a scan's page (the
   bench's cluster driver) takes a place in its shard's class and carries no principal past its connection's
   start; it neither yields nor is yielded to. It is an admin's.

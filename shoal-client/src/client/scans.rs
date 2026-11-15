@@ -157,12 +157,23 @@ impl ScanPlaces {
 
 /// Gives an ask's place back when the ask ends, however it ends: its answer's reader gives it back
 /// too, and whichever is first gives it back once
-struct PlaceHeld(Arc<ScanPlace>);
+///
+/// A page its client abandoned without a cancel is still owed its answer by its node, which keeps its
+/// place until it writes it: its place is then left to the reader, which gives it back as the answer
+/// arrives or its connection ends ([Resolved #402](../../../../docs/src/appendix/resolved/uncancelled-page-place.md)).
+struct PlaceHeld {
+    /// The place
+    place: Arc<ScanPlace>,
+    /// Whether the place was left to the page's reader to give back
+    left: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl Drop for PlaceHeld {
-    /// Give the place back
+    /// Give the place back, unless its reader gives it back with the page's answer
     fn drop(&mut self) {
-        self.0.release();
+        if !self.left.load(std::sync::atomic::Ordering::Acquire) {
+            self.place.release();
+        }
     }
 }
 
@@ -308,8 +319,13 @@ impl AskFront {
             drop(conn);
             retired += 1;
         };
-        // the place is given back however the ask ends, as the reader delivering its answer does
-        let held = PlaceHeld(place.clone());
+        // the place is given back however the ask ends, as the reader delivering its answer does, or
+        // left to the reader when the page is abandoned with no cancel its node would read (#402)
+        let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = PlaceHeld {
+            place: place.clone(),
+            left: left.clone(),
+        };
         // its slot, with the most its body may be, which its reader holds the body to (item 388), and
         // its place, which its reader gives back as it delivers the answer (item 386)
         let slot = super::PageSlot {
@@ -325,6 +341,7 @@ impl AskFront {
             canceller: self.canceller.clone(),
             id,
             armed: true,
+            left,
         };
         let head = page.encode(self.peer_max_frame_bytes.load(std::sync::atomic::Ordering::Relaxed))?;
         match tokio::time::timeout(wait, conn.shared.write(&mut [IoSlice::new(&head)])).await {
@@ -340,8 +357,12 @@ impl AskFront {
         // answer by the page's id
         let conn_id = conn.id;
         drop(conn);
-        // a connection whose reader already stopped will never answer
+        // a connection whose reader already stopped will never answer, and nothing of this page is
+        // left to it: its slot goes and its place with the ask
         if self.dead_conns.pin().contains_key(&conn_id) {
+            let mut guard = guard;
+            guard.armed = false;
+            self.channel_map.pin().remove(&id);
             return Err(Errors::Server {
                 query_id: Some(id),
                 index: None,
@@ -735,14 +756,50 @@ struct CancelOnDrop {
     id: Uuid,
     /// Whether the page is still owed an answer
     armed: bool,
+    /// Set when the page's place is left to its reader, which its ask's place guard then keeps
+    left: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for CancelOnDrop {
-    /// Cancel the page on the connection that owes it, and forget its slot
+    /// Cancel the page on the connection that owes it, and forget its slot; or, for a client that
+    /// sends no cancels, leave its slot to the reader, which drops its answer and gives its place back
+    /// as it arrives ([Resolved #402](../../../../docs/src/appendix/resolved/uncancelled-page-place.md))
     fn drop(&mut self) {
-        if self.armed {
-            cancel_owed(&self.channel_map, self.canceller.as_ref(), self.id, None);
+        if !self.armed {
+            return;
         }
+        // its node owes the page whatever this client does, and keeps its place until it answers
+        if self.canceller.is_none() && leave_to_reader(&self.channel_map, self.id) {
+            self.left.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        cancel_owed(&self.channel_map, self.canceller.as_ref(), self.id, None);
+    }
+}
+
+/// Leave an abandoned page's slot to its connection's reader, closed, so its answer is dropped as it
+/// arrives and its place given back then or when its connection ends, as its node gives back its own;
+/// whether there was a page a connection owes to leave
+///
+/// # Arguments
+///
+/// * `channel_map` - Every query in flight, by id
+/// * `id` - The page's id
+fn leave_to_reader(channel_map: &papaya::HashMap<Uuid, Waiter>, id: Uuid) -> bool {
+    let map = channel_map.pin();
+    let Some(waiter) = map.get(&id) else {
+        return false;
+    };
+    // a page no connection owes is answered by nobody, and its place is the ask's to give back
+    if waiter.page.is_none() || waiter.owed.settled() {
+        return false;
+    }
+    match &waiter.open {
+        Some(open) => {
+            open.store(false, std::sync::atomic::Ordering::Release);
+            true
+        }
+        None => false,
     }
 }
 

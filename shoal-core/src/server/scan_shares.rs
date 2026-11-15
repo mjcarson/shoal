@@ -15,7 +15,10 @@
 //!   counted, and its next page is shed while that is half the budget or more.
 //!
 //! A node that authenticates nobody has one principal, [`ScanPrincipal::Anonymous`], since nothing
-//! tells its connections' tenants apart.
+//! tells its connections' tenants apart. ~~It is the one holder of the budget's half too~~ What its
+//! pages hold and wait for is counted by connection ([`ScanPrincipal::holder`]), so one slow reader
+//! holds its own share and no other client's ([Resolved #401](../../../docs/src/appendix/resolved/anonymous-scan-share.md));
+//! its pages still share the class as one principal, which contends with nobody.
 //!
 //! # Invariants
 //!
@@ -34,6 +37,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use uuid::Uuid;
+
 /// Who a scan's page is for, which its share of a node's scans is counted by
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ScanPrincipal {
@@ -43,6 +48,9 @@ pub enum ScanPrincipal {
     Named(Arc<str>),
     /// A page the node asked of itself, in process, which no connection carries
     Internal,
+    /// One connection of a node that authenticates nobody, as what its pages hold of the budget and of
+    /// a shard's waiting places is counted ([Resolved #401](../../../docs/src/appendix/resolved/anonymous-scan-share.md))
+    Connection(Uuid),
 }
 
 impl ScanPrincipal {
@@ -54,6 +62,22 @@ impl ScanPrincipal {
     #[must_use]
     pub fn of(name: Option<&str>) -> Self {
         name.map_or(ScanPrincipal::Anonymous, |name| ScanPrincipal::Named(Arc::from(name)))
+    }
+
+    /// Who what a connection's pages hold of the scan budget, and of a shard's waiting places, is
+    /// counted against: its principal, or on a node that authenticates nobody the connection itself,
+    /// since every connection there is one principal and one slow reader would hold every other
+    /// client's share ([Resolved #401](../../../docs/src/appendix/resolved/anonymous-scan-share.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `connection` - The connection the page came on
+    #[must_use]
+    pub fn holder(&self, connection: Uuid) -> Self {
+        match self {
+            ScanPrincipal::Anonymous => ScanPrincipal::Connection(connection),
+            other => other.clone(),
+        }
     }
 }
 
@@ -68,6 +92,7 @@ impl std::fmt::Display for ScanPrincipal {
             ScanPrincipal::Anonymous => f.write_str("an unauthenticated client"),
             ScanPrincipal::Named(name) => write!(f, "principal {name}"),
             ScanPrincipal::Internal => f.write_str("this node"),
+            ScanPrincipal::Connection(_) => f.write_str("this unauthenticated connection"),
         }
     }
 }

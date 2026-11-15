@@ -435,6 +435,9 @@ pub struct ScanCall {
     /// Who the page is for, whose share of its host's scan class it takes
     /// ([F148](../../../../docs/src/features/scan-shares.md))
     pub principal: ScanPrincipal,
+    /// Who the page's waiting place is counted against: its principal, or on a node that
+    /// authenticates nobody its connection ([Resolved #401](../../../../docs/src/appendix/resolved/anonymous-scan-share.md))
+    pub holder: ScanPrincipal,
     /// What a cluster's page waited for before its tablets were read, once it has: posted back to
     /// its host by the task that waited, so a page waits once at most
     /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
@@ -1590,8 +1593,9 @@ where
             ));
         }
         // and so is one past what the shard holds waiting, which a floor raised by hand would fill, or
-        // past its principal's half of them, so one tenant never takes every waiting place (#405)
-        if let Some(full) = self.walks.waiting_full(&call.principal) {
+        // past its principal's half of them, so one tenant never takes every waiting place (#405), a
+        // connection the tenant on a node that authenticates nobody (#401)
+        if let Some(full) = self.walks.waiting_full(&call.holder) {
             self.walks.client.shed_waiting += 1;
             let (why, cause) = match full {
                 super::walk::WaitingFull::Shard => (
@@ -1601,7 +1605,7 @@ where
                 super::walk::WaitingFull::Principal => (
                     format!(
                         "{} holds its share of this shard's scan pages waiting on their floors and barriers",
-                        call.principal
+                        call.holder
                     ),
                     super::walk::ShedCause::Share,
                 ),
@@ -1611,8 +1615,8 @@ where
         let Some(network) = self.replication.as_ref().map(|replication| replication.network.clone()) else {
             return Err(WalkRefusal::new(ErrorCode::Internal, "a standalone node's page waited on a group"));
         };
-        // counted waiting until its task ends, however it ends, in all and by its principal
-        let waiting = Waiting::hold(self.walks.waiting.clone(), call.principal.clone());
+        // counted waiting until its task ends, however it ends, in all and by its holder
+        let waiting = Waiting::hold(self.walks.waiting.clone(), call.holder.clone());
         let budget = self.scans.budget.clone();
         let loop_tx = self.shard_local_tx.clone();
         // its first draw goes back while it waits, and is drawn again in its turn once it is done
@@ -2019,7 +2023,10 @@ where
         // scan budget at most, so one tenant's connections that read nothing leave the rest to every
         // other's ([F148](../../../../docs/src/features/scan-shares.md))
         let principal = ScanPrincipal::of(self.principals.get(&client).map(String::as_str));
-        let held = self.walks.held_by(client, &principal, &self.scans.principals);
+        // and who holds what it holds: the principal, or on a node that authenticates nobody this
+        // connection, so one slow reader never holds every other client's share (Resolved #401)
+        let holder = principal.holder(client);
+        let held = self.walks.held_by(client, &holder, &self.scans.principals);
         let most = self.scans.budget.limit() / PRINCIPAL_HELD_SHARE;
         // what the page will draw first, counted against its principal before it draws, so the
         // principal's pages being read count as its answers waiting to be written do (item 396)
@@ -2030,7 +2037,7 @@ where
             self.walks.client.shed += 1;
             self.walks.client.shed_held += 1;
             let why = format!(
-                "{principal}'s scan answers waiting to be written hold its share of this node's scan budget already"
+                "{holder}'s scan answers waiting to be written hold its share of this node's scan budget already"
             );
             let _ = reply_tx
                 .send(objects::failure_reply(id, ErrorCode::Shedding, &why, attempt, &span))
@@ -2101,6 +2108,7 @@ where
                         permit: Some(permit),
                         progress: Some(watch.clone()),
                         principal,
+                        holder,
                         waited: None,
                     };
                     if loop_tx.send(ServerMsg::Scan(Box::new(call))).await.is_err() {

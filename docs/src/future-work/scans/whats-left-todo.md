@@ -604,8 +604,8 @@ fixed ([Resolved #394](../../appendix/resolved/scan-place-search-on-its-own.md) 
 place, a crafted page made a saved position's search quadratic on its loop, a principal's burst passed its share of
 the budget, a connection escaped the stall bound by blocking on another frame or by trickling, saved positions cost more
 than their bound said, a body past its reservation grew to a power of two, and a reused channel could hand on its last
-query's failure. It filed [item 401](../../appendix/known-issues.md#401-on-a-node-that-authenticates-nobody-one-slow-reader-sheds-every-clients-scans),
-[item 402](../../appendix/known-issues.md#402-a-client-that-does-not-cancel-abandoned-pages-gives-a-pages-place-back-before-its-node-does)
+query's failure. It filed [item 401](../../appendix/resolved/anonymous-scan-share.md),
+[item 402](../../appendix/resolved/uncancelled-page-place.md)
 and [O183](../../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs), under
 *Found on the way* (items 401 and 402 among [M25's steps](#finishing-m25) since 2026-11-15). The workspace run found item 394's first fix wanting, a place found for a paused scan held by a
 page never written, and a page's whole front is a task of its own since; finishing it filed
@@ -716,6 +716,14 @@ driver's state and five through the fixture, take the count to 3,318. Its fixtur
 before it was committed: a stream looked at first took a small scan's every tablet from the lanes they were dealt to,
 so a stream now takes from its own lane before any stream steals.
 
+**Items 401 and 402 are fixed** (2026-11-15), their boxes green, each reproduced first: on a node that authenticates
+nobody, what a connection's pages hold of the scan budget and of a shard's waiting places is counted by the connection,
+so one slow reader holds its own share and no other client's ([Resolved #401](../../appendix/resolved/anonymous-scan-share.md)),
+F148's two rows of a principal's share now run as one named principal across connections; and a client that sends no
+cancels leaves an abandoned page's place to its reader, given back as its answer arrives or its connection ends, as its
+node gives back its own ([Resolved #402](../../appendix/resolved/uncancelled-page-place.md)). Their tests take the count
+to 3,320.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -748,8 +756,8 @@ flowchart LR
     end
     F153a["✅ F153 The client knows<br>its cluster"]:::done
     F153b["✅ F153 The driver over<br>a cluster"]:::done
-    I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
-    I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
+    I401["✅ Item 401: with no authentication, one<br>slow reader sheds every client's scans"]:::done
+    I402["✅ Item 402: a client sending no cancels<br>gives a page's place back early"]:::done
     Fail["A kill, a move, a restart,<br>held to the oracle"]
     F154["F154 The bench on<br>client pages"]
     Close25["The workspace run, a review,<br>the cell before and after"]
@@ -1351,8 +1359,8 @@ flowchart TB
         I407["✅ Item 407: a waited page lost its<br>boundary, figures and deadline"]:::done
         F153a["✅ F153 The client knows<br>its cluster"]:::done
         F153b["✅ F153 The driver over<br>a cluster"]:::done
-        I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
-        I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
+        I401["✅ Item 401: with no authentication, one<br>slow reader sheds every client's scans"]:::done
+        I402["✅ Item 402: a client sending no cancels<br>gives a page's place back early"]:::done
         Fail["A kill, a move, a restart,<br>held to the oracle"]
         F154["F154 The bench on<br>client pages"]
         Close25["The workspace run, a review,<br>the cell before and after"]
