@@ -30,7 +30,7 @@ use shoal_model::scan::{check, ScanHistory, ScanPage as ModelPage, ScanWrite};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -740,12 +740,45 @@ async fn scan_whole(client: &Shoal<DriveDbClient>) -> Result<Vec<Film>, TestErro
     Ok(got)
 }
 
+/// Read a table whole as [`scan_whole`] does at some streams a shard, saying when its first and its
+/// last rows came
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `streams` - The pages it asks of each executor at once
+async fn scan_whole_timed(
+    client: &Shoal<DriveDbClient>,
+    streams: usize,
+) -> Result<(Vec<Film>, Instant, Instant), TestError> {
+    let mut scan = client
+        .scan(FilmScan::new())
+        .page(1_000, 64 << 10, 4 << 20)
+        .streams_per_shard(streams)
+        .start()
+        .await?;
+    let mut got = Vec::new();
+    let (mut first, mut last) = (None, Instant::now());
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+        // a page's rows are handed out together, so these are when its first and last pages came
+        last = Instant::now();
+        first.get_or_insert(last);
+    }
+    Ok((got, first.unwrap_or(last), last))
+}
+
 /// Two principals scanning one shard at once share its scan class, and a lone one keeps it whole
 /// ([F148](../../docs/src/features/scan-shares.md))
 ///
-/// A node of one executor, whose scan class reads two pages at once, and two principals whose scans
-/// each ask two pages a shard. Alone, a principal's scan is never shed for its share; side by side,
-/// pages are shed for a principal's share as they take turns, and each scan hands out every film once.
+/// A node of one executor, whose scan class reads two pages at once. Alone, a principal's scan is never
+/// shed for its share. Side by side, one principal asks eight pages at once and the other one, so the
+/// first holds the class but for the other's one place, and asks again while the other waits: its pages
+/// are shed for its share, each scan's pages come while the other's still come, and each hands out every
+/// film once. Two principals asking two pages each proved nothing under load (the After M24 exit's
+/// workspace run): a class's two pages ending together passed to the waiting principal whole, in turns,
+/// and the share shed nothing because nobody asked while another waited; and they took turns as well
+/// with the share turned off, since each was as likely to ask first.
 #[tokio::test]
 async fn two_principals_share_a_shards_scan_class() -> Result<(), TestError> {
     let _turn = turn();
@@ -780,13 +813,25 @@ async fn two_principals_share_a_shards_scan_class() -> Result<(), TestError> {
     };
     // alone, a principal keeps the whole class
     assert_eq!(ids_once(&scan_whole(&left).await?), expected);
-    assert_eq!(client_figures(&pool).shed_share, 0, "a lone principal was shed for its share");
-    // side by side, they take turns, and each reads the table whole
-    let (got_left, got_right) = tokio::join!(scan_whole(&left), scan_whole(&right));
-    assert_eq!(ids_once(&got_left?), expected);
-    assert_eq!(ids_once(&got_right?), expected);
+    let alone = client_figures(&pool);
+    assert_eq!(alone.shed_share, 0, "a lone principal was shed for its share");
+    // side by side, one asking eight pages at once and the other one, and each reads the table whole
+    let (timed_left, timed_right) = tokio::join!(scan_whole_timed(&left, 8), scan_whole_timed(&right, 1));
+    let (got_left, first_left, last_left) = timed_left?;
+    let (got_right, first_right, last_right) = timed_right?;
+    assert_eq!(ids_once(&got_left), expected);
+    assert_eq!(ids_once(&got_right), expected);
     let figures = client_figures(&pool);
-    assert!(figures.shed_share > 0, "two principals contended and neither was held to a share: {figures:?}");
+    // the principal asking eight pages at once gave places way to the one waiting
+    assert!(
+        figures.shed_share > alone.shed_share,
+        "a principal asking eight pages at once beside one asking one was never held to its share: {figures:?}"
+    );
+    // and neither waited for the other's scan to end before its own pages came
+    assert!(
+        first_right < last_left && first_left < last_right,
+        "one principal's scan kept the class until it ended: {figures:?}"
+    );
     drop(pool);
     Ok(())
 }

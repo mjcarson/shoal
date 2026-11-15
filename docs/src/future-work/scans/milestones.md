@@ -483,6 +483,15 @@ draws the steps). The cursor sent ahead, saved positions and the hand-off are ea
 so. A count a principal is a fair share of each shard's scan class when principals contend, and half the scan budget
 at most for one principal's unwritten answers. Items 380, 386, 387, 388 and 389 are fixed with the rows they lie on.
 
+**Done on 2026-11-15**, every row green: the count a principal, the helper and saved positions are built
+([F148](../../features/scan-shares.md), [F149](../../features/key-steps.md), [F150](../../features/saved-positions.md)),
+the cursor sent ahead and the hand-off are measured and not taken, and items 380 and 386 to 389 are fixed. The exit's
+review found seven more, items 394 to 400, all fixed, and filed items 401 and 402 and O183; its workspace runs found
+item 394's first fix wanting, finished, and a row of F148's asserting what its premise did not need, changed, and
+item 403 was filed while finishing the first. The reference cell before and after
+on titan was within on every figure ([Finishing After M24](whats-left-todo.md#finishing-after-m24) says what each
+found).
+
 **After M25**, once scans run across a cluster:
 
 - **Aggregates pushed to the shards**, a count or a sum answered by each page as a partial, as

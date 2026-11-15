@@ -596,6 +596,27 @@ boxes green. Priced in process first, as the plan's review asked: a 4 MiB answer
 executor cost 1.06 times the cpu a gibibyte of one written where it was filled on europa and 1.07 times on titan,
 0.07% of a Zen1 core at the default link share. The lab's spike build was not made.
 
+**The exit is done** (2026-11-15), its box green, and with it the *After M24* box. A review of the changes by two
+fresh readers, one of the client half and one of the node's, found seven defects, each reproduced by a test first and
+fixed ([Resolved #394](../../appendix/resolved/scan-place-search-on-its-own.md) to
+[#400](../../appendix/resolved/reused-channel-drained.md)): a paused scan held every other scan of its client from a
+place, a crafted page made a saved position's search quadratic on its loop, a principal's burst passed its share of
+the budget, a connection escaped the stall bound by blocking on another frame or by trickling, saved positions cost more
+than their bound said, a body past its reservation grew to a power of two, and a reused channel could hand on its last
+query's failure. It filed [item 401](../../appendix/known-issues.md#401-on-a-node-that-authenticates-nobody-one-slow-reader-sheds-every-clients-scans),
+[item 402](../../appendix/known-issues.md#402-a-client-that-does-not-cancel-abandoned-pages-gives-a-pages-place-back-before-its-node-does)
+and [O183](../../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs), under
+*Found on the way*. The workspace run found item 394's first fix wanting, a place found for a paused scan held by a
+page never written, and a page's whole front is a task of its own since; finishing it filed
+[item 403](../../appendix/known-issues.md#403-a-clients-write-dropped-part-way-through-a-frame-leaves-the-rest-of-it-to-the-next-frame-on-its-connection).
+The run again found F148's row asserting a share shed its premise did not need, which it changed, and F148's page
+corrected its claim that a lone tenant's default scan holds a class against another: two asking as many pages take
+turns without the share. Each run passed 3,283 of 3,284 ([Tests That Fail Under Load](../../appendix/flaky-tests.md#runs),
+ws25 and ws26). The reference cell before and after on titan, `160742fc` against `b07a2b9d`, eight rounds of it, its
+read-only twin and the ephemeral get, was within on every figure, the cell's operations 0.999 times
+(`shoal-spike-scan/results/after24-ab/b07a2b9d/`). What came after it changes the client's scan pages, which none of
+those arms asks, a test, and moves two of the client's bookkeeping steps into functions of their own, unchanged.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -613,7 +634,7 @@ flowchart LR
     Saved["✅ F150 Saved positions<br>between pages"]:::done
     X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
     Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
-    Close24["The workspace run, a review,<br>the cell before and after"]
+    Close24["✅ The workspace run, a review,<br>the cell before and after"]:::done
     subgraph review24["Found by the exit's review"]
         direction TB
         I394["✅ Item 394: a paused scan held every<br>other scan's search for a place"]:::done
@@ -1206,7 +1227,7 @@ flowchart TB
             I399["✅ Item 399: a body past its reservation<br>grew to a power of two"]:::done
             I400["✅ Item 400: a reused channel handed on<br>its last query's failure"]:::done
         end
-        Close24["The workspace run, a review,<br>the cell before and after"]
+        Close24["✅ The workspace run, a review,<br>the cell before and after"]:::done
     end
     X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
     Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done

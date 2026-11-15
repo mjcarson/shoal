@@ -12,8 +12,12 @@ later addition that changes no frame", and placed it after M24, once a client sc
 Two things showed what the gap costs:
 
 - **One client's scan fills a shard's class by default.** A scan asks two pages an executor and a shard admits
-  two, so a second tenant's scan is shed at every shard for as long as the first runs, its streams backing off
-  up to a quarter second and asking again.
+  two, so a second tenant's scan is shed at every shard ~~for as long as the first runs~~, its streams backing off
+  up to a quarter second and asking again. *Measured since* (2026-11-15, the *After M24* exit): two tenants asking
+  two pages at once each took turns at a class of two without the share, each as likely to ask first when a place
+  freed, the second 91% to 99% of the way through the table when the first ended. What one takes is in proportion to
+  the pages it asks at once: beside a tenant asking eight, a tenant asking one was 6% to 71% of the way through when
+  the other ended, and with the share 62% to 100%, 35% to 100% on a loaded host.
 - **One tenant's connections that read nothing can hold the whole scan budget**
   ([item 380](../appendix/resolved/unread-scan-answers-bounded.md)): every page they ask is read and its answer
   holds its draw until written, so every other tenant's pages are shed for the budget until they go.
@@ -54,6 +58,9 @@ hold at most half the node's scan budget**. A node that authenticates nobody has
   a round trip, where a shed one waits up to a quarter second before it asks again; a freed place left to whoever
   asked first would go back to its holder almost every time, and a third tenant on a class of two would never
   get in. Giving way to the one waiting with fewer, ties to the one waiting longest, makes the tenants take turns.
+  ~~Almost every time~~: measured at the exit, a freed place went to whichever principal asked first, which beside
+  another asking as many pages at once is either about as often; the share is what holds a principal asking more
+  pages at once to its half.
 - **Half a second's wait.** Past the longest a client waits before it asks a shed page again and a round trip, so
   a principal still asking is still counted as waiting, and one that stopped is forgotten within half a second;
   a place may idle that long for a principal that went away.
@@ -88,6 +95,10 @@ hold at most half the node's scan budget**. A node that authenticates nobody has
   bench's cluster driver) takes a place in its shard's class and carries no principal past its connection's
   start; it neither yields nor is yielded to. It is an admin's.
 - **A place may idle up to half a second** for a principal that was shed and then stopped asking.
+- **A principal is waiting only once it was shed**, so a class whose pages end together can pass to the principal
+  that asks first, whole, and back again: on a loaded host two principals asking two pages each held the class in
+  turns, both places at a time, and nothing was shed for a share. The turns are fair over time, since each is as
+  likely to ask first; it is a principal asking more pages at once that the share holds back.
 - **A split scan's parts are one principal's**, sharing its share, as they should.
 - **No weights.** Every principal's share is equal.
 - **A cluster answers no client's scan before M25**, so a share across a cluster's nodes is M25's: each node shares
@@ -113,16 +124,17 @@ hold at most half the node's scan budget**. A node that authenticates nobody has
 
 A scan's page takes a hash lookup of its connection's principal and an atomic load at its coordinator, and a
 hash lookup and an insert at its host's admission; its answer an atomic add and, when written, a subtract. A get
-and a write take nothing of it. Two principals' scans of one shard side by side each hand out every row and take
-turns at its class, which `two_principals_share_a_shards_scan_class` counts; what it costs a scan's rate beside
-another tenant's is the share it gives up, by design.
+and a write take nothing of it. Two principals' scans of one shard side by side, one asking eight pages at once and
+the other one, each hand out every row, the first's pages shed for its share 24 to 76 times in a scan of about sixty
+pages each, which `two_principals_share_a_shards_scan_class` counts; what it costs a scan's rate beside another
+tenant's is the share it gives up, by design.
 
 ## Tests
 
 | Test | What breaks if the feature is reverted |
 | --- | --- |
 | `a_principals_unwritten_answers_hold_at_most_its_share_of_the_budget` (`shoal/tests/scan_frames.rs`) | One principal's unread answers run the scan budget dry, and its next page is shed for the budget, not its share |
-| `two_principals_share_a_shards_scan_class` (`shoal/tests/scans.rs`) | Two principals contending for one shard's class are never held to a share; a lone one is still never shed for it |
+| `two_principals_share_a_shards_scan_class` (`shoal/tests/scans.rs`) | A principal asking eight pages at once beside one asking one is never held to its share, five runs of five with the yield turned off; a lone one is still never shed for it |
 | `a_lone_principal_takes_every_place` (`shoal-core`'s `server::scan_shares`) | A lone principal is held back by its own sheds |
 | `a_holder_gives_way_to_a_principal_waiting_with_fewer` (`server::scan_shares`) | A freed place goes back to its holder while another principal waits |
 | `three_principals_on_a_class_of_two_take_turns` (`server::scan_shares`) | A third principal on a class of two starves |
