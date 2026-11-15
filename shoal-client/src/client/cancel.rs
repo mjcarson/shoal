@@ -30,15 +30,17 @@
 use papaya::HashMap;
 use std::collections::{HashSet, VecDeque};
 use std::io::{ErrorKind, IoSlice};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
+use tokio::sync::Notify;
 use tracing::{event, Level};
 use uuid::Uuid;
 
 use super::Errors;
 use shoal_proto::shared::protocol::cancel::{cancel_frame, CLIENT_CAP_CANCEL};
+use shoal_proto::shared::protocol::scan::SCAN_PAGES_A_CONNECTION;
 
 /// How many cancelled bundles are remembered, so their late frames are expected
 const RECENT_CANCELS: usize = 4096;
@@ -67,6 +69,49 @@ pub(crate) struct ConnShared {
     any_queued: AtomicBool,
     /// Where the connection is found by its id, which it leaves when it is dropped
     writers: Writers,
+    /// How many of this client's scan pages the connection has in flight, never more than its
+    /// node serves a connection ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
+    scan_pages: AtomicUsize,
+}
+
+/// One scan page's place on a connection, given back once the page's answer is in or its ask has
+/// ended, whichever is first
+///
+/// A node serves at most [`SCAN_PAGES_A_CONNECTION`] pages of scans a connection and sheds the
+/// rest, so a page is written only on a connection where it has taken a place
+/// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)). The place
+/// is shared by the page's ask and its slot, and given back by whichever is first: the reader that
+/// delivers its answer, the sweep of a connection that died, or the ask's own end. It is given back
+/// explicitly rather than when the last holder drops it, since the map of slots drops what it
+/// removes only later, and a scan whose caller pauses is not polled.
+#[derive(Debug)]
+pub(crate) struct ScanPlace {
+    /// The connection whose place this is
+    shared: Arc<ConnShared>,
+    /// What is told when a place is given back, which an ask that found none waits on
+    freed: Arc<Notify>,
+    /// Whether it has been given back
+    released: AtomicBool,
+}
+
+impl ScanPlace {
+    /// Give the place back, once however many times it is asked to
+    pub(crate) fn release(&self) {
+        // only the first call gives it back
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.shared.scan_pages.fetch_sub(1, Ordering::AcqRel);
+        // every ask waiting for a place looks again
+        self.freed.notify_waiters();
+    }
+}
+
+impl Drop for ScanPlace {
+    /// Give the place back if nothing did
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl ConnShared {
@@ -91,9 +136,43 @@ impl ConnShared {
             queued: Mutex::new(Vec::new()),
             any_queued: AtomicBool::new(false),
             writers: writers.clone(),
+            scan_pages: AtomicUsize::new(0),
         });
         writers.pin().insert(id, Arc::downgrade(&shared));
         shared
+    }
+
+    /// How many of this client's scan pages hold a place on this connection
+    pub(crate) fn scan_pages(&self) -> usize {
+        self.scan_pages.load(Ordering::Acquire)
+    }
+
+    /// Take a place for one more scan page on this connection, if it has fewer of this client's
+    /// pages in flight than its node serves a connection
+    ///
+    /// # Arguments
+    ///
+    /// * `freed` - What is told when the place is given back
+    pub(crate) fn take_scan_place(self: &Arc<Self>, freed: &Arc<Notify>) -> Option<Arc<ScanPlace>> {
+        // never past the node's bound, however many asks race for its last place
+        let mut pages = self.scan_pages.load(Ordering::Acquire);
+        loop {
+            if pages >= SCAN_PAGES_A_CONNECTION {
+                return None;
+            }
+            match self
+                .scan_pages
+                .compare_exchange_weak(pages, pages + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(now) => pages = now,
+            }
+        }
+        Some(Arc::new(ScanPlace {
+            shared: self.clone(),
+            freed: freed.clone(),
+            released: AtomicBool::new(false),
+        }))
     }
 
     /// Run this connection under the congestion control named for objects, the first time it carries

@@ -177,9 +177,13 @@ executor finishes every tablet its counters call empty.
   [Resolved #388](../appendix/resolved/scan-body-held-to-its-page.md) **the reader holds a body to its own
   page's bound** before it allocates, the bound a page's slot carries (`Shoal::track_page`); a body past
   it is dropped unassembled and the scan ends by name.
-- **A scan asks two pages an executor, and a node serves eight a connection**: on a node of more
+- ~~**A scan asks two pages an executor, and a node serves eight a connection**: on a node of more
   than a few executors the pages past eight are shed and asked again
-  ([item 386](../appendix/known-issues.md)).
+  ([item 386](../appendix/known-issues.md)).~~ Since [Resolved #386](../appendix/resolved/scan-pages-held-to-the-bound.md)
+  **a scan holds each connection to the node's eight**: a page takes a place on a connection with room before
+  it is written, the reader gives it back as it delivers the answer, and a scan's pages have connections of
+  their own, `StreamConfig::scan_connections`, eight unless set. **Every scan of a client shares the places**,
+  and an ask with none waits for one.
 - **A scan ended by its limit has a token that covers its whole last page**, the rows past the limit
   with it. A limit ends a scan; it is not a place to resume from.
 - **`rows` is a soft bound**, as the node's is: a page may pass it by a partition.
@@ -212,8 +216,8 @@ no figure is claimed here.~~ [M24's lab exit](../future-work/scans/m24-exit.md) 
 archived kibibyte rows took 59.4 s alone, 16.7 MiB a second, its device's share, and 270 s beside the
 reference cell on the same client; of resident rows 9 s, 110.6 MiB a second, the link. The driver's
 cpu was 0.69 µs a row. At its default of two streams a shard on a node of five shards a page was shed
-for nearly every page answered ([item 386](../appendix/known-issues.md)), which cost the node cpu and
-the scan no time.
+for nearly every page answered ([item 386](../appendix/resolved/scan-pages-held-to-the-bound.md), resolved
+since by the client holding its pages to the node's bound), which cost the node cpu and the scan no time.
 
 ## Tests
 

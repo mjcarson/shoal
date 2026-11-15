@@ -305,6 +305,8 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
    [O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety),
    after M24.
 3. **Item 386's cure**, priced above. **Decided with the user on 2026-11-13**: it stays open after M24.
+   **Resolved on 2026-11-15** ([Resolved #386](../../appendix/resolved/scan-pages-held-to-the-bound.md)), the user's
+   choice: the client holds its pages on each connection to its node's bound.
 
 ## Limitations
 

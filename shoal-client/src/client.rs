@@ -57,7 +57,7 @@ pub mod scans;
 pub mod tls;
 
 pub use builder::{Deadlines, PoolConfig, ShoalBuilder, StreamConfig};
-use cancel::{Canceller, ConnShared, RecentCancels, Writers};
+use cancel::{Canceller, ConnShared, RecentCancels, ScanPlace, Writers};
 pub use routing::Routing;
 use routing::{LeaderHints, NodePools, Router, Suspects};
 use shoal_proto::shared::identity::NodeId;
@@ -410,11 +410,21 @@ struct Waiter {
     /// would notice - every response span silently starts a **new trace**. This is the client's
     /// half of the trap `QueryMetadata.span` documents on the server's side.
     span: Span,
-    /// The most a scan page's answer may carry of a body, for a page's slot, which the reader
-    /// holds a declared body to before it allocates a byte of it; none for any other query, whose
-    /// slot is answered no body of a scan's at all
-    /// ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
-    page_body: Option<u64>,
+    /// What a scan page's slot holds, none for any other query's, whose slot is answered no body
+    /// of a scan's at all ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
+    page: Option<PageSlot>,
+}
+
+/// What a scan page's slot holds beside every slot's
+#[derive(Clone, Debug)]
+struct PageSlot {
+    /// The most the page's answer may carry of a body, which the reader holds a declared body to
+    /// before it allocates a byte of it ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
+    body: u64,
+    /// The page's place on the connection it was written to, which the reader gives back as it
+    /// delivers the answer, so a scan whose caller pauses holds no place its answers left
+    /// ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
+    place: Arc<ScanPlace>,
 }
 
 impl Waiter {
@@ -430,7 +440,7 @@ impl Waiter {
             open: None,
             tx,
             span: Span::current(),
-            page_body: None,
+            page: None,
         }
     }
 
@@ -1155,10 +1165,16 @@ pub struct Shoal<S: QuerySupport> {
     /// never ahead of small answers on a connection other bundles share
     /// ([F73](../../../docs/src/features/bodies-across-frames.md)).
     bulk_pool: Option<bb8::Pool<ShoalConnectionManager>>,
-    /// The connections a scan's pages go on, as many as are set apart for long streams and apart
-    /// from them, so an object's answer is never on a connection its node paces to a scan's share
-    /// of its link ([F147](../../../docs/src/features/scan-link-pace.md))
+    /// The connections a scan's pages go on, apart from those set apart for long streams, so an
+    /// object's answer is never on a connection its node paces to a scan's share of its link
+    /// ([F147](../../../docs/src/features/scan-link-pace.md)), up to `scan_connections` of them
     scan_pool: Option<bb8::Pool<ShoalConnectionManager>>,
+    /// Where this client's scan pages find a place on a connection, never past what its node
+    /// serves a connection ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
+    scan_places: scans::ScanPlaces,
+    /// Every open connection's shared half, by connection id, which this client's figures of its
+    /// connections are read from
+    writers: Writers,
     /// A concurrent map of what channel to send streaming results too
     channel_map: Arc<HashMap<Uuid, Waiter>>,
     /// The channel to add unused response streams too
@@ -1518,21 +1534,22 @@ impl<S: QuerySupport> Shoal<S> {
         // the connections set apart for long streams, opened only when one is needed, sharing
         // the manager's ids, proxy and dead connections with the pool every other send uses
         // ([F73](../../../docs/src/features/bodies-across-frames.md))
-        let set_apart = || {
-            (streams.dedicated_connections > 0).then(|| {
+        let set_apart = |size: u32| {
+            (size > 0).then(|| {
                 bb8::Pool::builder()
                     .min_idle(0)
-                    .max_size(streams.dedicated_connections)
+                    .max_size(size)
                     .connection_timeout(pool_config.connection_timeout)
                     .idle_timeout(pool_config.idle_timeout)
                     .max_lifetime(pool_config.max_lifetime)
                     .build_unchecked(manager.clone())
             })
         };
-        let bulk_pool = set_apart();
-        // and as many again for a scan's pages, which a node paces to its scans' share of the
-        // link they leave by, so no object's answer shares one (F147)
-        let scan_pool = set_apart();
+        let bulk_pool = set_apart(streams.dedicated_connections);
+        // and connections of their own for a scan's pages, which a node paces to its scans' share
+        // of the link they leave by, so no object's answer shares one (F147), as many as hold a
+        // scan's pages at its node's eight a connection (item 386)
+        let scan_pool = set_apart(streams.scan_connections);
         // the template every node's pool is made from, before the endpoint pool takes the manager
         let template = manager.clone();
         // build our connection pool
@@ -1589,6 +1606,8 @@ impl<S: QuerySupport> Shoal<S> {
             pool,
             bulk_pool,
             scan_pool,
+            // a place a page on every connection its scans may open, eight a connection (item 386)
+            scan_places: scans::ScanPlaces::new(streams.scan_connections, pool_config.max_size),
             channel_map,
             channel_queue_tx,
             channel_queue_rx,
@@ -1602,6 +1621,7 @@ impl<S: QuerySupport> Shoal<S> {
             read_options,
             router,
             canceller: cancel_abandoned.then(|| Canceller::new(&writers, &recent)),
+            writers,
             presented,
             // the bound an object attempt's progress is held to (item 308)
             object_attempt: deadlines.object_attempt,
@@ -1649,6 +1669,20 @@ impl<S: QuerySupport> Shoal<S> {
     #[must_use]
     pub fn scan_connections(&self) -> u32 {
         self.scan_pool.as_ref().map_or(0, |pool| pool.state().connections)
+    }
+
+    /// How many of this client's scan pages are asked and not yet answered, each holding a place
+    /// on the connection it was written to, eight a connection at most
+    /// ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
+    #[must_use]
+    pub fn scan_pages_owed(&self) -> usize {
+        // every open connection's count, a connection being dropped counting nothing
+        self.writers
+            .pin()
+            .values()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|shared| shared.scan_pages())
+            .sum()
     }
 
     /// Where this client sends its queries
@@ -1836,38 +1870,47 @@ impl<S: QuerySupport> Shoal<S> {
         self.track_slot(query_id, pinned, None)
     }
 
-    /// Add a scan page's slot to our channel map, with the most its answer's body may be
+    /// Add a scan page's slot to our channel map, with the most its answer's body may be and its
+    /// place on the connection it is written to
     ///
-    /// The reader holds the body an answer declares to this before it allocates a byte of it, so
-    /// a node is never able to make a client reserve more for a page than that page could have
-    /// been answered with ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md)).
-    /// A page's id is the scan's own, minted for every ask, and is never re-minted.
+    /// The reader holds the body an answer declares to the bound before it allocates a byte of it,
+    /// so a node is never able to make a client reserve more for a page than that page could have
+    /// been answered with ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md)),
+    /// and gives the place back as it delivers the answer
+    /// ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)). A page's
+    /// id is the scan's own, minted for every ask, and is never re-minted.
     ///
     /// # Arguments
     ///
     /// * `page_id` - The page's id
     /// * `body_bound` - The most its answer's body may be
+    /// * `place` - Its place on the connection it is written to
     pub(crate) fn track_page(
         &self,
         page_id: &mut Uuid,
         body_bound: u64,
+        place: Arc<ScanPlace>,
     ) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
         // pinned, as every ask's id is the page's own
-        self.track_slot(page_id, true, Some(body_bound))
+        let page = PageSlot {
+            body: body_bound,
+            place,
+        };
+        self.track_slot(page_id, true, Some(page))
     }
 
-    /// Add a slot to our channel map, a scan page's with the most its body may be
+    /// Add a slot to our channel map, a scan page's with what its page holds
     ///
     /// # Arguments
     ///
     /// * `query_id` - The bundle or page id, re-minted on a collision unless pinned
     /// * `pinned` - Whether the id is the caller's and must stay what it is
-    /// * `page_body` - The most a scan page's answer's body may be, for a page's slot
+    /// * `page` - What a scan page's slot holds, for a page's slot
     fn track_slot(
         &self,
         query_id: &mut Uuid,
         pinned: bool,
-        page_body: Option<u64>,
+        page: Option<PageSlot>,
     ) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
         // get the next available response channel or create a new one
         let (tx, rx) = match self.channel_queue_rx.try_recv().map_err(receive_failed)? {
@@ -1880,9 +1923,9 @@ impl<S: QuerySupport> Shoal<S> {
             if self.channel_map.pin().get(&*query_id).is_none() {
                 // insert this id, with no connection yet since nothing has been written
                 // the caller's own span, since this runs inside the send that is registering
-                // the query rather than in a task of its own, and a page's body bound with it
+                // the query rather than in a task of its own, and what a page's slot holds with it
                 let mut waiter = Waiter::unwritten(tx.clone());
-                waiter.page_body = page_body;
+                waiter.page = page;
                 self.channel_map.pin().insert(*query_id, waiter);
                 // we found a unique query id so stop trying to find a new id
                 break;
@@ -3725,7 +3768,7 @@ impl TcpProxy {
                     .channel_map
                     .pin()
                     .get(&frame.query_id)
-                    .map(|waiter| waiter.page_body);
+                    .map(|waiter| waiter.page.as_ref().map(|page| page.body));
                 // a body nobody waits for any more is read and dropped, not assembled
                 let Some(page_body) = page_body else {
                     self.inbound
@@ -3869,6 +3912,12 @@ impl TcpProxy {
                 .filter(|(_, waiter)| waiter.owed.owes(self.conn_id))
                 .map(|(id, waiter)| (*id, waiter))
                 .collect();
+            // a scan page this connection owes gives its place back with it (item 386)
+            for (_, waiter) in &owing {
+                if let Some(page) = &waiter.page {
+                    page.place.release();
+                }
+            }
             (
                 owing
                     .iter()
@@ -3961,6 +4010,11 @@ impl TcpProxy {
     /// * `waiter` - The stream waiting for it
     /// * `msg` - What to hand it
     async fn deliver(&self, query_id: Uuid, waiter: &Waiter, msg: ClientMsg) {
+        // a scan page is answered once, so its place on its connection is given back as its
+        // answer is delivered, whether or not its scan is polled again soon (item 386)
+        if let Some(page) = &waiter.page {
+            page.place.release();
+        }
         // a late answer for a stream that has ended goes nowhere: its channel may belong to
         // another stream by now ([Resolved #141](../../../docs/src/appendix/resolved/recycled-stream-channels.md))
         if waiter
@@ -5370,7 +5424,7 @@ impl<Q: QuerySupport> ShoalQueryStream<Q> {
                 tx: self.response_tx.clone(),
                 span: Span::current(),
                 // a bundle asks no scan page, so no body of a scan's is assembled for it
-                page_body: None,
+                page: None,
             },
         );
         // write each connection's runs in the bundle's order, counting what each took

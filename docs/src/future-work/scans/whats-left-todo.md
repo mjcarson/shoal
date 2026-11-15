@@ -407,7 +407,7 @@ the way*:
 - [Item 385](../../appendix/resolved/position-search-bounded.md): a page looking for its position
   after a merge, or from a position a client changed, read the whole partition outside its work.
 
-Four more are filed and drawn, none of them before M24: [item 386](../../appendix/known-issues.md), a
+Four more are filed and drawn, none of them before M24: [item 386](../../appendix/resolved/scan-pages-held-to-the-bound.md), a
 scan asking more pages of a connection than its node serves there, on a node of more than a few
 executors, whose cure is a choice of what that bound means and is the user's; item 387, a page that
 refuses a tablet part way answering a key its own client refuses, which no standalone node produces
@@ -434,7 +434,7 @@ missed**: nothing paces a resident row, the scan filled the gigabit link, and th
 3.5 times and its insert p99 1.63 times.
 [Item 390](../../appendix/resolved/resident-scan-fills-the-link.md) is that
 miss, drawn between the exit and the gate: **M24 is not marked delivered until the user decides what
-the budget asks of a link**. The exit also priced [item 386](../../appendix/known-issues.md), a page shed
+the budget asks of a link**. The exit also priced [item 386](../../appendix/resolved/scan-pages-held-to-the-bound.md), a page shed
 for nearly every page answered at the client's defaults on five shards, and found
 [O178](../../appendix/optimizations.md#o178-a-clients-connection-probes-three-in-a-hundred-of-its-small-answers-for-a-loss-that-did-not-happen),
 a client's connection probing its small answers for a loss that did not happen, optional and drawn under
@@ -528,21 +528,27 @@ it lands. Four things were decided with its plan:
 The steps are drawn in the order they are built. Only these arrows are needs: the cursor sent ahead needs items 386
 and 388, each measured row needs its spike, and item 380's cure needs the count a principal. Items 380, 386, 388 and
 389 leave *Found on the way* for their places among these steps, on this page's diagrams and the whole plan's; item
-387 is drawn before M25 too, which it was filed against.
+387 is drawn before M25 too, which it was filed against. The exit is a workspace run and its counts, a security
+review of the changes, and the reference cell before and after on a Zen1 host, since items 380 and 386 touch a
+connection's write relay.
 
 **Item 388 is fixed** (2026-11-15), its box green ([Resolved #388](../../appendix/resolved/scan-body-held-to-its-page.md)):
 a page's slot carries its page's body bound, which the client's reader holds a declared body to before it allocates
 a byte of it, so a node can no longer make a client reserve more for a page than the page could have been answered
-with. Its reproduction is the count's one more test. The exit is a workspace run and its counts, a security
-review of the changes, and the reference cell before and after on a Zen1 host, since items 380 and 386 touch a
-connection's write relay.
+with. Its reproduction is the count's one more test.
+
+**Item 386 is fixed** (2026-11-15), its box green ([Resolved #386](../../appendix/resolved/scan-pages-held-to-the-bound.md)),
+the user's choice of cure: the client holds its pages in flight on each connection to its node's eight. A page takes a
+place on a connection with room before it is written, the reader gives the place back as it delivers the answer, so a
+paused scan holds none its answers have left, and a scan's pages have connections of their own, eight unless set. A lone
+scan on six executors that had 48 pages shed in 350 now has none. Its two tests take the count to 3,246.
 
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
     M24["✅ M24 Scans on<br>one node"]:::done
     I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
-    I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
+    I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
     I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
     I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
     Principal["A count of scans<br>a principal"]
@@ -603,7 +609,7 @@ flowchart LR
     X40["X40 Saved positions<br>between pages, priced"]
     X41["X41 A scan answer's hop<br>between shards, priced"]
     I380["Item 380: a client that never reads<br>holds its scans' draws"]
-    I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
+    I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
     I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
     I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
     Agg["Aggregates pushed<br>to the shards"]
@@ -1110,7 +1116,7 @@ flowchart TB
     M24["✅ M24 Scans on<br>one node"]:::done
     subgraph after24["After M24, its steps and its exit"]
         I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
-        I386["Item 386: a scan asks more pages of a<br>connection than its node serves"]
+        I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
         I387["Item 387: a page that refuses a tablet<br>answers a key its client refuses"]
         I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
         Principal["A count of scans<br>a principal"]

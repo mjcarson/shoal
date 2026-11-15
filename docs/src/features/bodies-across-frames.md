@@ -118,7 +118,7 @@ is `Shedding`.
 | `networking` | `stream_frame_bytes`: payload bytes of a streamed answer's data frames | 1 MiB, X11's frame, cut to what `max_frame_bytes` leaves after a data head |
 | `networking` | `max_request_body_bytes`: the longest bundle assembled, a power of two | `max_frame_bytes`; a cluster node refuses more (item 208) |
 | `networking` | `max_assembling_bytes`: bytes one shard's connections may hold in bundles being assembled | four bundles of the longest |
-| `StreamConfig` | `max_frame_bytes`, `max_body_bytes`, `request_frame_bytes`, `dedicated_connections` | 64 MiB, 1 GiB, 1 MiB, 2 |
+| `StreamConfig` | `max_frame_bytes`, `max_body_bytes`, `request_frame_bytes`, `dedicated_connections`, and since [Resolved #386](../appendix/resolved/scan-pages-held-to-the-bound.md) `scan_connections`, a scan's pages' own | 64 MiB, 1 GiB, 1 MiB, 2, 8 |
 
 None of the server's appears in `shoal.yml`, and every default keeps the ceiling that existed:
 the benchmark configuration does not change.

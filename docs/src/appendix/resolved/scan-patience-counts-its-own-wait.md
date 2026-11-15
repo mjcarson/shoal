@@ -54,7 +54,9 @@ caller did not ask for; a task that settles for it would hold more, and would ou
 
 A page in flight through a caller's long pause is still given up at its own 45 second wait when it
 is next polled, and asked again; that costs a round trip, never the scan.
-[Item 386](../known-issues.md) is what makes sheds routine on a node of many executors.
+~~[Item 386](../known-issues.md) is what makes sheds routine on a node of many executors.~~ Item 386 made
+sheds routine on a node of many executors until [it was resolved](scan-pages-held-to-the-bound.md): a client now
+holds its pages on each connection to its node's bound.
 
 ## Tests
 

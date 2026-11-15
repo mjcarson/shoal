@@ -105,6 +105,16 @@ pub const SCAN_MAX_WORK_BYTES: u32 = 4 * 1024 * 1024;
 /// connection's writer can turn to another answer between a page's frames.
 pub const SCAN_DATA_FRAME_BYTES: usize = 256 * 1024;
 
+/// The most pages of scans one connection may have in flight on its node
+///
+/// A node sheds a page past this `Shedding`, so one connection cannot queue pages without bound
+/// ahead of its shards' scan classes, nor hold more than this many pages' answers of its node's
+/// scan budget. A client holds its pages on each connection to it and opens another connection
+/// for a scan that wants more, so a scan alone is never shed by it
+/// ([item 386](../../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)). Both
+/// peers read it here, so they never disagree.
+pub const SCAN_PAGES_A_CONNECTION: usize = 8;
+
 /// The most bytes of any page's body, which a client holds an answer to before it allocates for
 /// one and before it knows which page the answer is: a page's answer bytes at their most, and the
 /// largest row a node admits past them at its default

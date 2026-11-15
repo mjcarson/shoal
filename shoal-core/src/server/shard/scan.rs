@@ -910,11 +910,10 @@ where
     }
 }
 
-/// How many pages one connection may have in flight on the shard coordinating it
-///
-/// A driver runs a stream or two an executor; past this a page is shed by name, so one
-/// connection cannot queue pages without bound ahead of the scan class's own count.
-pub const SCAN_PAGES_A_CONNECTION: usize = 8;
+/// How many pages one connection may have in flight on the shard coordinating it, which both
+/// peers read from the protocol so a client never asks a connection for more
+/// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
+pub use crate::shared::protocol::scan::SCAN_PAGES_A_CONNECTION;
 
 /// A page of a scan a shard coordinated, answered or given up, as its task tells the shard
 #[derive(Debug)]

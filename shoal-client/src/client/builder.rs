@@ -188,16 +188,27 @@ pub struct StreamConfig {
     /// long streams travel apart ([X11](../../../../docs/src/object-storage/streamed-bodies.md)).
     /// These are opened when first needed, and zero sends everything on the shared pool.
     pub dedicated_connections: u32,
+    /// The most connections a node's scans' pages go on, apart from every other connection
+    ///
+    /// A node serves at most `SCAN_PAGES_A_CONNECTION` (eight) pages of scans a connection and
+    /// sheds the rest, so a client holds each connection to that and opens another for a scan that
+    /// wants more, up to this many, then waits for a page to end
+    /// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)). These
+    /// are opened when first needed. Eight hold the 64 pages a scan has in flight at most; zero
+    /// sends a scan's pages on the shared pool, eight a connection all the same.
+    pub scan_connections: u32,
 }
 
 impl Default for StreamConfig {
-    /// The frame bound every client offered before, a gibibyte of answer, and X11's frame
+    /// The frame bound every client offered before, a gibibyte of answer, X11's frame, and room
+    /// for a scan's whole flight of pages
     fn default() -> Self {
         StreamConfig {
             max_frame_bytes: shoal_proto::shared::protocol::DEFAULT_MAX_FRAME_BYTES,
             max_body_bytes: 1 << 30,
             request_frame_bytes: 1 << 20,
             dedicated_connections: 2,
+            scan_connections: 8,
         }
     }
 }

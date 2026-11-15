@@ -666,6 +666,7 @@
   - [383. A scan's page given up for making no progress was never answered](appendix/resolved/stalled-page-answered.md)
   - [384. A scan's patience counted the time its caller took between pages](appendix/resolved/scan-patience-counts-its-own-wait.md)
   - [385. A page looking for its position read a whole partition outside its work](appendix/resolved/position-search-bounded.md)
+  - [386. A scan asked more pages of a connection than its node serves, on a node of more than a few executors](appendix/resolved/scan-pages-held-to-the-bound.md)
   - [388. A client allocated for a page's body before its answer was held to the page that asked it](appendix/resolved/scan-body-held-to-its-page.md)
   - [390. A scan of resident rows filled its client's link, and the client's own foreground waited behind it](appendix/resolved/resident-scan-fills-the-link.md)
   - [391. Beside a paced scan of resident rows the foreground's reads waited in its host's network path, and its inserts on the node](appendix/resolved/paced-scan-reads-and-inserts.md)

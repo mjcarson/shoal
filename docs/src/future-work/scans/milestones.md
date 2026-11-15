@@ -231,7 +231,8 @@ It closed on the decisions taken with the user ([2026-11-13](link-pace.md#decide
 - the insert clause held at the median, at 1.00 to 1.04 times;
 - the step clause is met with its remainder apart, after M24
   ([O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety));
-- [item 386](../../appendix/known-issues.md#386-a-scan-asks-more-pages-of-a-connection-than-its-node-serves-on-a-node-of-more-than-a-few-executors) stays open after it.
+- [item 386](../../appendix/resolved/scan-pages-held-to-the-bound.md) stays open after it (resolved since, on
+  2026-11-15, with the *After M24* box).
 
 **Closed before it.** Q35, what an answer carries, ✅ settled 2026-11-06 with the user
 ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)); Q36, the cursor and the frames,
