@@ -354,6 +354,10 @@ pub enum ClientMsg {
         AlignedVec,
         u32,
     ),
+    /// The head of a page's answer, as it arrives and before its body, for a scan that sends its
+    /// next page ahead of a page's rows ([X39](../../../../docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced));
+    /// the whole answer follows as [`ClientMsg::Scan`]
+    ScanHead(Box<shoal_proto::shared::protocol::scan::ScanAnswer>),
     /// A client side message to mark the end of a stream
     End(usize),
 }

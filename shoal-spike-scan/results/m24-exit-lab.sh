@@ -48,6 +48,11 @@
 #     default scan settings and loaded, then a scan of its resident rows at each count, their order
 #     alternating by round, and a scan of its archived rows at each, the node restarted before each,
 #     in the other order. Nothing of the cell runs.
+#   - AHEAD_ONLY=1 is X39's A/B, the next cursor sent ahead off and on: a node made fresh and loaded,
+#     then a scan of its resident rows alone at one and two streams a shard each way, the cell beside
+#     a resident scan as the client is today (two streams, off), at two streams with the ahead and at
+#     one with it, and a scan of its archived rows alone at each count each way, the node restarted
+#     before each. The sides' order reverses by round.
 #
 #   sh shoal-spike-scan/results/m24-exit-lab.sh snapshot    # both hosts' state, before anything
 #   sh shoal-spike-scan/results/m24-exit-lab.sh build       # the worktree at HEAD, znver1
@@ -542,6 +547,41 @@ round_streams() {
     round_figures "$rs"
 }
 
+# X39's A/B: the next cursor sent ahead off and on, alone and beside the cell
+round_ahead() {
+    ra=$1
+    echo "== $(date -u +%FT%TZ) round $ra"
+    samplers_start "$ra"
+    fresh_node "r$ra-fresh"
+    if [ $((ra % 2)) -eq 1 ]; then ra_sides="off on"; ra_cells="s2-off s2-on s1-on"
+    else ra_sides="on off"; ra_cells="s1-on s2-on s2-off"; fi
+    # resident, with no restart, so the rows are still in memory
+    for ra_n in 1 2; do
+        for ra_side in $ra_sides; do
+            ra_flag=""; [ "$ra_side" = on ] && ra_flag=ahead
+            # shellcheck disable=SC2086
+            arm "r$ra-res-s$ra_n-$ra_side" rows alone resident "streams=$ra_n" $ra_flag
+        done
+    done
+    # the cell beside a resident scan: as today, at two streams with the ahead, at one with it
+    for ra_cell in $ra_cells; do
+        ra_n=${ra_cell%-*}; ra_flag=""; [ "${ra_cell#*-}" = on ] && ra_flag=ahead
+        # shellcheck disable=SC2086
+        arm "r$ra-cell-$ra_cell" rows resident "streams=${ra_n#s}" $ra_flag
+    done
+    # archived, the node restarted before each
+    for ra_n in 2 1; do
+        for ra_side in $ra_sides; do
+            ra_flag=""; [ "$ra_side" = on ] && ra_flag=ahead
+            restarted "r$ra-arc-s$ra_n-$ra_side"
+            # shellcheck disable=SC2086
+            arm "r$ra-arc-s$ra_n-$ra_side" rows alone "streams=$ra_n" $ra_flag
+        done
+    done
+    samplers_stop
+    round_figures "$ra"
+}
+
 # a node made fresh with the scan settings SCANS names now, and loaded; its figures under a label
 fresh_node() {
     fn_label=$1
@@ -833,6 +873,8 @@ cmd_run() {
             echo "mode the pace sweep, shares $SHARES${OTHER_HOST:+, other client $OTHER_HOST cpus $OTHER_CPUS}"
         elif [ -n "${STREAMS_ONLY:-}" ]; then
             echo "mode X39's pre-check, a scan alone at one and two streams a shard"
+        elif [ -n "${AHEAD_ONLY:-}" ]; then
+            echo "mode X39's A/B, the next cursor sent ahead off and on"
         elif [ -n "${CONFIRM:-}" ]; then
             echo "mode the confirmation, scans '${CONFIRM_SCANS:-defaults}', other client $OTHER_HOST cpus $OTHER_CPUS, twin $CONFIRM_BULK bytes a second"
         else
@@ -863,6 +905,8 @@ cmd_run() {
             round_pace "$rn"
         elif [ -n "${STREAMS_ONLY:-}" ]; then
             round_streams "$rn"
+        elif [ -n "${AHEAD_ONLY:-}" ]; then
+            round_ahead "$rn"
         elif [ -n "${CONFIRM:-}" ]; then
             round_confirm "$rn"
         else
@@ -889,7 +933,7 @@ cmd_start() {
         --setenv=SETTLE="$SETTLE" --setenv=NODE_MEMORY="$NODE_MEMORY" --setenv=CORES="$CORES" \
         --setenv=ROOT="$ROOT" --setenv=PORT="$PORT" --setenv=DRIVER_CPUS="$DRIVER_CPUS" --setenv=SAMPLER_CPU="$SAMPLER_CPU" \
         --setenv=PACE_ONLY="${PACE_ONLY:-}" --setenv=SHARES="$SHARES" --setenv=CONFIRM="${CONFIRM:-}" \
-        --setenv=STREAMS_ONLY="${STREAMS_ONLY:-}" \
+        --setenv=STREAMS_ONLY="${STREAMS_ONLY:-}" --setenv=AHEAD_ONLY="${AHEAD_ONLY:-}" \
         --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=CONFIRM_BULK="$CONFIRM_BULK" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
         --setenv=NODE_HOST="$NODE_HOST" --setenv=STAGES="$STAGES" --setenv=STAGE_SAMPLE="$STAGE_SAMPLE" \
         --setenv=STAGE_FLUSH_AT="$STAGE_FLUSH_AT" \

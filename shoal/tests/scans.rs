@@ -173,6 +173,8 @@ fn ids_once(rows: &[Film]) -> BTreeSet<u64> {
 enum Meddle {
     /// Write half of it and end the connection
     Cut,
+    /// Pass on this many data frames, then write half of the next and end its connection
+    CutAt(usize),
     /// Change the length its first chunk's head declares
     Damage,
     /// Raise the body length the first streamed answer declares past its page's bound and under
@@ -197,6 +199,9 @@ struct Meddler {
     /// The loop accepting connections
     acceptor: JoinHandle<()>,
 }
+
+/// The data frames a forwarder has passed on, every connection's together
+static DATA_FRAMES_SEEN: AtomicU64 = AtomicU64::new(0);
 
 impl Meddler {
     /// Start a forwarder to a node
@@ -306,13 +311,21 @@ async fn relay(
             withheld = Some(frame.query_id);
             continue;
         }
+        // the data frames a cut later passes on first, every connection's counted together
+        let early = match meddle {
+            Meddle::CutAt(pass) if frame.header.kind == MessageType::Data => {
+                DATA_FRAMES_SEEN.fetch_add(1, Ordering::SeqCst) < pass as u64
+            }
+            _ => false,
+        };
         // the first data frame any connection carries, once
         if !matches!(meddle, Meddle::Inflate | Meddle::Disguise)
+            && !early
             && frame.header.kind == MessageType::Data
             && !done.swap(true, Ordering::SeqCst)
         {
             match meddle {
-                Meddle::Cut => {
+                Meddle::Cut | Meddle::CutAt(_) => {
                     // half of the frame, then nothing: both sockets close as this returns
                     to.write_all(&preamble).await?;
                     to.write_all(&rest[..rest.len() / 2]).await?;
@@ -455,6 +468,89 @@ async fn a_page_cut_off_mid_answer_is_asked_again_and_hands_out_nothing_twice() 
     assert!(scan.stats().asked_again >= 1, "the cut page was not asked again");
     let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
     assert_eq!(ids_once(&got), expected);
+    assert_eq!(got.len(), rows.len());
+    drop(pool);
+    Ok(())
+}
+
+/// A scan that asks each stream's next page ahead of its page's rows hands out every film once, in
+/// the pages it asked ahead too, and its checkpoint covers exactly the pages it handed out, so a
+/// scan resumed from it hands out the rest; a scan dropped with pages asked ahead cancels them all
+/// ([X39](../../docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced))
+#[tokio::test]
+async fn a_scan_asked_ahead_hands_out_every_row_once_and_resumes_exactly() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 2_000, 2_000).await?;
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    // one stream a shard, pages of 64 KiB of answer: tens of pages a stream, each settled stream
+    // asking its next page as each page's head arrives
+    /// A scan asking ahead, at one stream a shard and pages of 64 KiB of answer
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The scan
+    fn ahead(
+        scan: shoal::client::scans::ScanBuilder<'_, DriveDbClient, Film>,
+    ) -> shoal::client::scans::ScanBuilder<'_, DriveDbClient, Film> {
+        scan.ahead(true).streams_per_shard(1).page(0, 64 << 10, 0)
+    }
+    let mut scan = ahead(client.scan(FilmScan::new())).start().await?;
+    let mut got = Vec::new();
+    while got.len() < rows.len() / 2 {
+        match scan.next_page().await {
+            Some(page) => got.extend(page?),
+            None => panic!("the scan ended before half its rows"),
+        }
+    }
+    let token = scan.checkpoint();
+    assert!(scan.stats().asked_ahead > 0, "no page was asked ahead: {:?}", scan.stats());
+    // dropped with its pages asked ahead in flight, every one of them cancelled
+    drop(scan);
+    let started = std::time::Instant::now();
+    while client.tracked() != 0 {
+        assert!(started.elapsed() < Duration::from_secs(5), "a dropped scan's pages were still tracked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // resumed, asking ahead again: the rest, each film once
+    let mut resumed = ahead(client.resume(&token, FilmScan::new())?).start().await?;
+    while let Some(page) = resumed.next_page().await {
+        got.extend(page?);
+    }
+    assert_eq!(ids_once(&got), expected);
+    assert_eq!(got.len(), rows.len());
+    drop(pool);
+    Ok(())
+}
+
+/// A page asked ahead of a page that is cut off mid answer is given up with it: the cut page is asked
+/// again from where it began, the page asked ahead from where it would have stopped is dropped, and
+/// every film is handed out once ([X39](../../docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced))
+#[tokio::test]
+async fn a_page_asked_ahead_is_given_up_when_its_predecessor_is_asked_again() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (_direct, pool, addr, rows) = start(&temp_dir, 600, 8_000).await?;
+    // past the first page, which learns the executors and asks nothing ahead, a settled stream's page
+    DATA_FRAMES_SEEN.store(0, Ordering::SeqCst);
+    let meddler = Meddler::start(&addr, Meddle::CutAt(6)).await?;
+    let client = Shoal::<DriveDbClient>::new(&meddler.addr).await?;
+    let mut scan = client
+        .scan(FilmScan::new())
+        .ahead(true)
+        .streams_per_shard(1)
+        .page(0, 64 << 10, 0)
+        .start()
+        .await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert!(meddler.meddled(), "no data frame was cut");
+    let stats = scan.stats();
+    assert!(stats.asked_again >= 1, "the cut page was not asked again: {stats:?}");
+    assert!(stats.ahead_given_up >= 1, "no page asked ahead was given up with its predecessor: {stats:?}");
+    assert_eq!(ids_once(&got), rows.iter().map(|row| row.id).collect::<BTreeSet<u64>>());
     assert_eq!(got.len(), rows.len());
     drop(pool);
     Ok(())

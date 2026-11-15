@@ -30,3 +30,27 @@ drop to one stream a shard, which asks half its node's scan class and leaves the
 no cost to a scan alone. That is filed apart as an optimization, not taken by this spike.
 
 If 2 fails, one stream a shard disjointly slower than two, the ahead is built and run as the method says.
+
+## The pre-check's result (2026-11-15), and the A/B it calls for
+
+Six rounds on titan from europa (`precheck/report.md`): archived, one stream a shard 62.6 s [62.0, 63.0] against two's
+62.7 [61.7, 65.4], overlapping, as predicted; resident, one stream 33.3 [33.33, 33.34] against two's 33.2 [33.15, 33.30],
+**0.5% slower and disjoint**, by 23 ms at the ranges' edges. Prediction 2 held in size (within 3%) and failed by the rule's
+letter, the ranges disjoint, so the ahead is built and run as X39's method says. No page was asked again at either count.
+
+## Predictions for the A/B
+
+Written 2026-11-15, before any round of it ran, on the build that adds the ahead behind `ScanBuilder::ahead`.
+
+1. **Resident, one stream a shard with the ahead: as fast as two without**, about 33.2 s, the ranges overlapping. The
+   0.5% one stream loses is its gaps between pages, each about 0.8 ms of a 170 ms cycle, which the ahead fills.
+2. **Resident, two streams a shard with the ahead: no faster, and pages asked again.** Four pages a shard asked of a
+   class of two, so about half of what is asked ahead is shed; the link share binds either way. Slower by a few
+   percent or the same, never faster by a disjoint range.
+3. **Archived, every side the same**, about 62.5 s: the device's share binds.
+4. **The cell beside a resident scan**: its read and insert p99 the same at one stream with the ahead as today, the
+   ranges overlapping; at two streams with it, perhaps higher by the sheds' work, within the ranges.
+
+If 1 and 4 hold, the first clause fails (no side is disjointly faster at the default streams) and the second holds:
+the ahead is kept, on by default, and the client's default may drop to one stream a shard. If 1 fails, measured, not
+taken, and the change reverted.
