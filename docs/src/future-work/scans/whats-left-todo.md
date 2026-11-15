@@ -741,6 +741,12 @@ on a client made afresh, each handing every note out once and each history held 
 driver's page facts (`scan_history`, `cluster_fixture.rs`: one page a tablet each read, its group, boundary, cursors
 and values). They passed at once and four times in a row, and take the count to 3,333.
 
+**F154 is built** (2026-11-15), its box green ([F154](../../features/bench-client-scans.md)): `shoaladm bench` scans
+through a client's pages unless `--scan-path walk` names the admin walk, a cluster's through a client routed by topology,
+and a spec from before reads back as the walk, its digest where it was; `--scan-copies leaders` joins followers and
+voters, and each page is recorded under the member that answered it and whether it led, as X38's report reads them. Its
+three tests take the count to 3,336.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -783,7 +789,7 @@ flowchart LR
         I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
     end
     Fail["✅ A kill, a move, a restart,<br>held to the oracle"]:::done
-    F154["F154 The bench on<br>client pages"]
+    F154["✅ F154 The bench on<br>client pages"]:::done
     Close25["The workspace run, a review,<br>the cell before and after"]
     Exit25["The exit's rounds<br>on the lab"]
     M25["M25 Scans across<br>a cluster"]
@@ -1390,7 +1396,7 @@ flowchart TB
         I410["✅ Item 410: a group never learned again,<br>an answer's groups trusted"]:::done
         I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
         Fail["✅ A kill, a move, a restart,<br>held to the oracle"]:::done
-        F154["F154 The bench on<br>client pages"]
+        F154["✅ F154 The bench on<br>client pages"]:::done
         Close25["The workspace run, a review,<br>the cell before and after"]
         Exit25["The exit's rounds<br>on the lab"]
     end

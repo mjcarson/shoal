@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use crate::feed::Preload;
 use crate::keys::KeyDistribution;
 use crate::objects::{size_label, ObjectArm, ObjectMix};
-use crate::scans::{ScanArm, ScanCopies};
+use crate::scans::{ScanArm, ScanCopies, ScanPath};
 use shoal::shared::pools::ByteSize;
 
 /// A workload: what share of an arm's operations are reads, inserts and each supplied kind, by weight
@@ -656,6 +656,12 @@ pub struct BenchSpec {
     /// X38 read, when none is named, and left out then, so no earlier spec's digest moves
     #[serde(skip_serializing_if = "ScanCopies::is_rotated")]
     pub scan_copies: ScanCopies,
+    /// Which way a scan reads a table: a client's scan pages for a new spec, and the admin walk for
+    /// one that names none, which is what every spec before
+    /// [F154](../../docs/src/features/bench-client-scans.md) measured. Left out when it is the walk, so
+    /// such a spec's digest is what it was
+    #[serde(default = "ScanPath::recorded_default", skip_serializing_if = "ScanPath::is_walk")]
+    pub scan_path: ScanPath,
 }
 
 /// What is done between an arm that wrote and the next ([F94](../../docs/src/features/bench-object-endpoints.md))
@@ -744,6 +750,7 @@ impl Default for BenchSpec {
             scan_tables: Vec::new(),
             scan_streams: Vec::new(),
             scan_copies: ScanCopies::Rotated,
+            scan_path: ScanPath::Pages,
         }
     }
 }
@@ -1139,7 +1146,7 @@ impl BenchSpec {
 #[cfg(test)]
 mod tests {
     use super::{ArmPlan, BenchSpec, EventKind, Mode, Override, Paced, Routing, Workload};
-    use crate::scans::ScanCopies;
+    use crate::scans::{ScanCopies, ScanPath};
     use std::collections::BTreeMap;
 
     /// The named workloads and custom weights parse, and nonsense does not
@@ -1190,6 +1197,8 @@ mod tests {
             runs: 1,
             // what every spec measured before F74, so its digest is the one pinned below
             routing: Routing::Endpoints,
+            // and walked, as every spec before F154
+            scan_path: ScanPath::Walk,
             ..BenchSpec::default()
         };
         let ids: Vec<String> = spec.arms().into_iter().map(|arm| arm.id.0).collect();
@@ -1235,6 +1244,8 @@ mod tests {
             events: vec![EventKind::None, EventKind::Stop],
             runs: 1,
             routing: Routing::Endpoints,
+            // and walked, as every spec before F154
+            scan_path: ScanPath::Walk,
             ..BenchSpec::default()
         };
         let with_scan = BenchSpec {
@@ -1309,6 +1320,8 @@ mod tests {
             events: vec![EventKind::None, EventKind::Stop],
             runs: 1,
             routing: Routing::Endpoints,
+            // and walked, as every spec before F154
+            scan_path: ScanPath::Walk,
             ..BenchSpec::default()
         };
         // rotated, named or not, is left out of the written spec and its digest
@@ -1332,7 +1345,40 @@ mod tests {
         assert_eq!("followers".parse::<ScanCopies>(), Ok(ScanCopies::Followers));
         assert_eq!("voters".parse::<ScanCopies>(), Ok(ScanCopies::Voters));
         assert_eq!("rotated".parse::<ScanCopies>(), Ok(ScanCopies::Rotated));
-        assert!("leaders".parse::<ScanCopies>().is_err());
+        assert_eq!("leaders".parse::<ScanCopies>(), Ok(ScanCopies::Leaders));
+        assert!("everyone".parse::<ScanCopies>().is_err());
+    }
+
+    /// A spec that names no scan path reads back as the admin walk, as every spec before F154
+    /// measured, its digest where it was; one written now names client pages, and moves it
+    /// ([F154](../../docs/src/features/bench-client-scans.md))
+    #[test]
+    fn a_spec_naming_no_scan_path_reads_as_the_walk() {
+        let old = BenchSpec {
+            dataset: "data".into(),
+            workloads: vec!["rw50".parse().unwrap()],
+            routing: Routing::Endpoints,
+            scan_path: ScanPath::Walk,
+            ..BenchSpec::default()
+        };
+        // the walk is left out of a written spec, and a spec that names no path reads back as it
+        let written = serde_yaml::to_string(&old).expect("a spec writes");
+        assert!(!written.contains("scan_path"), "{written}");
+        let back: BenchSpec = serde_yaml::from_str(&written).expect("a written spec reads back");
+        assert_eq!(back.scan_path, ScanPath::Walk);
+        assert_eq!(back.digest(), old.digest());
+        // a new spec scans through client pages, says so and measures something else
+        assert_eq!(BenchSpec::default().scan_path, ScanPath::Pages);
+        let pages = BenchSpec {
+            scan_path: ScanPath::Pages,
+            ..old.clone()
+        };
+        let written = serde_yaml::to_string(&pages).expect("a spec writes");
+        assert!(written.contains("scan_path: pages"), "{written}");
+        assert_ne!(pages.digest(), old.digest());
+        assert_eq!("pages".parse::<ScanPath>(), Ok(ScanPath::Pages));
+        assert_eq!("walk".parse::<ScanPath>(), Ok(ScanPath::Walk));
+        assert!("both".parse::<ScanPath>().is_err());
     }
 
     /// An object arm's id is the key every comparison of it joins on, so the ids and the digest
@@ -1359,6 +1405,8 @@ mod tests {
             events: vec![EventKind::None],
             runs: 1,
             routing: Routing::Topology,
+            // walked, as every spec before F154, so the digest pinned below holds
+            scan_path: ScanPath::Walk,
             ..BenchSpec::default()
         };
         let arms = spec.arms();

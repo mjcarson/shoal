@@ -31,7 +31,7 @@ use shoal_loadgen::feed::{prepare, ScanOptions, TableScan, TableSource};
 use shoal_loadgen::objects::{ObjectDriver, ObjectPreload};
 use shoal_loadgen::pick::Picker;
 use shoal_loadgen::progress::{BenchEvent, Control, Phase, Progress};
-use shoal_loadgen::scans::{ScanDriver, ScanMember};
+use shoal_loadgen::scans::{ScanDriver, ScanMember, ScanPath};
 use shoal_loadgen::results::{
     Capture, CodeFacts, DatasetFacts, DeviceShape, EventFacts, MemberMemory, NodeFacts, PacedResult, PoolShape, Provenance,
     RunResult, SchemaFacts, SecondPhase, SecondSample, ServerSample, VerifyFacts, FORMAT,
@@ -299,6 +299,56 @@ impl Cluster {
             bail!("no member answered a scan's admin: {}", errors.join("; "));
         }
         Ok(members)
+    }
+
+    /// The client a scan's pages go through ([F154](../../../docs/src/features/bench-client-scans.md)):
+    /// routed by topology, so a cluster's scan asks each member's executors for the copies it dealt
+    /// them, as a caller does: a deployed cluster's connected as the driver's principal, or the one
+    /// address's with no credentials, which a standalone node's scan reads as its one node
+    ///
+    /// # Errors
+    ///
+    /// When no node answers.
+    async fn scan_client<S>(&self) -> color_eyre::Result<Option<Arc<Shoal<S>>>>
+    where
+        S: QuerySupport + Send + Sync + 'static,
+        for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+                rkyv::rancor::Strategy<
+                    rkyv::validation::Validator<
+                        rkyv::validation::archive::ArchiveValidator<'a>,
+                        rkyv::validation::shared::SharedValidator,
+                    >,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        let deployment = match self {
+            Cluster::Addr { addr } => {
+                let client = Shoal::<S>::builder()
+                    .endpoint(addr)
+                    .routing(shoal::client::Routing::Topology)
+                    .build()
+                    .await
+                    .map_err(|error| eyre!("could not connect to {addr}: {error:?}"))?;
+                return Ok(Some(Arc::new(client)));
+            }
+            Cluster::Owned { deployment, .. } | Cluster::Attach { deployment } => deployment,
+        };
+        // the first deployed node that answers, as the client it seeds learns every member from it
+        let record = deployment.state.record()?;
+        let mut errors = Vec::new();
+        for (name, node) in &record.nodes {
+            let address: std::net::IpAddr = node.address.parse()?;
+            let addr = crate::deploy::inventory::socket(address, deployment.inventory.ports.client);
+            match deployment
+                .connect_with::<S>(&addr, Instant::now() + CONNECT_TIMEOUT, shoal::client::Routing::Topology)
+                .await
+            {
+                Ok(client) => return Ok(Some(client)),
+                Err(error) => errors.push(format!("{name}: {error}")),
+            }
+        }
+        bail!("no member answered a scan's client: {}", errors.join("; "))
     }
 
     /// The name each deployed node was given, by its id
@@ -1951,10 +2001,18 @@ where
     // copies the spec names (X38)
     let scans = if arm.scan.is_some() || arm.event == EventKind::Scan {
         let scans = ScanDriver::new(cluster.scan_members::<S>().await?).with_copies(spec.scan_copies);
-        // a member whose build would take a scan's pages as its drivers' is refused (F116)
-        if let Some(why) = scans.refuses().await {
-            bail!("{} cannot scan: {why}", arm.id);
-        }
+        let scans = match spec.scan_path {
+            // a client's pages, a cluster's through a client routed by topology (F154)
+            ScanPath::Pages => scans.with_path(ScanPath::Pages, cluster.scan_client::<S>().await?),
+            // the admin walk: a member whose build would take a scan's pages as its drivers' is
+            // refused (F116)
+            ScanPath::Walk => {
+                if let Some(why) = scans.refuses().await {
+                    bail!("{} cannot scan: {why}", arm.id);
+                }
+                scans
+            }
+        };
         Some(Arc::new(scans))
     } else {
         None

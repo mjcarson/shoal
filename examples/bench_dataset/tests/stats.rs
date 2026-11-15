@@ -273,3 +273,88 @@ async fn every_metric_that_should_move_does() {
     assert!(flat.is_empty(), "metrics that should move read zero throughout: {flat:#?}");
     drop(pool);
 }
+
+/// A cluster's table scanned through client pages, as the bench scans one by default since
+/// [F154](../../../docs/src/features/bench-client-scans.md): every item once, through a client routed by
+/// topology, and every page recorded under the member that answered it
+///
+/// The cluster of one, its scans' wire version activated as a deployment's bootstrap activates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clusters_scan_is_read_through_client_pages() {
+    use shoal::shared::protocol::PROTOCOL_VERSION;
+    use shoal_loadgen::dataset::Dataset;
+    use shoal_loadgen::driver::{send_options, ArmClock, Driver};
+    use shoal_loadgen::feed::{prepare, ScanOptions};
+    use shoal_loadgen::progress::Progress;
+    use shoal_loadgen::scans::{ScanDriver, ScanMember, ScanPath};
+    use shoal_loadgen::spec::ReadLevel;
+    use shoal_loadgen::window::Window;
+    use std::sync::Mutex;
+    let storage = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let ports = (PEER_PORTS.0 + 20, PEER_PORTS.1 + 20);
+    let mut pool = ShoalPool::<Catalog>::start(conf(&storage, ports)).expect("the node starts");
+    let addr = pool.ready(Duration::from_secs(60)).expect("the node is ready").to_string();
+    initialize(&pool, &addr).await;
+    // the scans' wire version activated, as a bootstrap activates the newest
+    let response = tokio::task::block_in_place(|| {
+        let version = pool.topology().expect("a topology").version;
+        pool.admin(AdminRequest {
+            op: shoal::uuid::Uuid::new_v4(),
+            expected_version: version,
+            kind: AdminKind::Activate { wire: PROTOCOL_VERSION },
+        })
+    })
+    .expect("an admin answer");
+    assert!(matches!(response.outcome, Ok(AdminOutcome::Applied { .. })), "{:?}", response.outcome);
+    // the catalog's preload, through the driver
+    let client = Arc::new(Shoal::<CatalogClient>::new(&addr).await.expect("the client connects"));
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dataset");
+    let dataset = Dataset::open::<CatalogClient>(&root).expect("the dataset is usable");
+    let tables: Vec<_> = dataset
+        .files
+        .iter()
+        .map(|file| prepare::<CatalogClient>(file, &ScanOptions::default()).expect("the file scans"))
+        .collect();
+    let driver = Driver::new(vec![client.clone()], tables, send_options(ReadLevel::Default), 4);
+    let (preloaded, _) = driver.preload(64, 256, &Progress::none()).await;
+    assert_eq!(Window::sum(&preloaded).insert.failed(), 0);
+    // a scan through a client routed by topology, under the one member's name
+    let routed = Arc::new(
+        Shoal::<CatalogClient>::builder()
+            .endpoint(&addr)
+            .routing(shoal::client::Routing::Topology)
+            .build()
+            .await
+            .expect("a routed client"),
+    );
+    let scans = ScanDriver::new(vec![ScanMember {
+        name: "one".to_string(),
+        node: Some(pool.identity().node),
+        client: client.clone(),
+    }])
+    .with_path(ScanPath::Pages, Some(routed));
+    // asked until the activation reaches the node's map, which a page below it is refused by name
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (end, seconds) = loop {
+        let seconds = Arc::new(Mutex::new(Vec::new()));
+        let clock = ArmClock::start(Duration::from_secs(120));
+        let end = scans.scan_whole("Item", 4, 7, &clock, &seconds).await;
+        if end.finished || Instant::now() > deadline {
+            break (end, seconds);
+        }
+        assert!(
+            end.failure.as_deref().is_some_and(|why| why.contains("WireVersion")),
+            "a cluster's scan failed otherwise: {end:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(end.finished, "{end:?}");
+    assert_eq!(end.partitions, 1000, "{end:?}");
+    let total = Window::sum(seconds.lock().expect("the seconds").iter());
+    let summary = total.summary(end.took);
+    let scan = summary.scan.as_ref().expect("the windows saw the scan's pages");
+    assert_eq!(scan.members.get("one").map(|member| member.pages), Some(scan.pages), "{:?}", scan.members);
+    // the one member leads every group, so every page is a leading copy's
+    assert_eq!(scan.members["one"].led, scan.pages);
+    pool.exit().expect("the node stops");
+}

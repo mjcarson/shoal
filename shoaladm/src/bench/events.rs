@@ -383,7 +383,7 @@ where
     // the scan on a task of its own, while this keeps the arm running under it
     let task = {
         let (scans, table, clock, seconds, seed) = (scans.clone(), table.clone(), clock.clone(), seconds.clone(), plan.seed);
-        tokio::spawn(async move { scans.scan_once(&table, streams, seed, &clock, &seconds).await })
+        tokio::spawn(async move { scans.scan_whole(&table, streams, seed, &clock, &seconds).await })
     };
     let cap = clock.started().elapsed() + plan.timeout;
     while !task.is_finished() {

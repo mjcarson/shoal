@@ -1520,7 +1520,8 @@ cargo test -p shoal --test scan_admission a_scans_buffers_are_drawn_from_its_bud
 # one executor's tablets, its bounds and a sorted partition split across pages, in process; the answer in rows; the page
 # on the wire against raw sockets; the client's driver; SHQL's `SCAN`; and the client half with no engine. scan_pages,
 # scan_frames and scans hold process-wide faults behind a lock of their own. A standalone node alone grants
-# `CLIENT_CAP_SCANS`; a cluster node grants none before M25, and `shoaladm bench` on a cluster stays on the admin walk
+# `CLIENT_CAP_SCANS`; a cluster node grants none before M25, ~~and `shoaladm bench` on a cluster stays on the admin walk~~
+# and `shoaladm bench` scans through client pages since F154 (`--scan-path walk` for the admin walk)
 cargo test -p shoal-proto --lib -- protocol::scan grants queries::scan
 cargo test -p shoal --test scan_pages --test scan_rows --test scan_frames --test scans
 cargo test -p shoal --test shql scan
@@ -1675,6 +1676,12 @@ cargo test -p shoal --test scans a_client_sending_no_cancels_keeps_a_pages_place
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_scan_survives_a_copy_killed_under_a_page \
     a_scan_survives_a_move_of_its_tablets a_scan_never_reads_below_its_groups_floor a_scan_never_reads_a_learner \
     a_scan_resumes_from_its_token_after_the_client_restarts
+# the bench scans through client pages (F154) unless `--scan-path walk` names the admin walk, a cluster's through a
+# client routed by topology, a spec naming no path read back as the walk; `--scan-copies leaders` beside followers and
+# voters; every page recorded under the member that answered it and whether it led
+cargo test -p shoal-loadgen --lib a_spec_naming_no_scan_path_reads_as_the_walk
+cargo test -p shoaladm --lib -- a_scan_reads_through_client_pages_unless_named a_scan_reads_the_copies_its_flag_names
+cargo test -p bench-dataset --test scans --test stats
 # and its reference cell before and after on a Zen1 host, as M24's was (m24-ab-host.sh as host.sh beside both znver1
 # builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
 ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'

@@ -25,7 +25,7 @@ use shoal_loadgen::dataset::Dataset;
 use shoal_loadgen::driver::{send_options, ArmClock, Driver};
 use shoal_loadgen::feed::{prepare, ScanOptions};
 use shoal_loadgen::progress::Progress;
-use shoal_loadgen::scans::{ScanArm, ScanDriver, ScanMember, SCAN_KIND};
+use shoal_loadgen::scans::{ScanArm, ScanDriver, ScanMember, ScanPath, SCAN_KIND};
 use shoal_loadgen::spec::ReadLevel;
 use shoal_loadgen::window::Window;
 
@@ -266,6 +266,18 @@ async fn a_clients_scan_is_driven_and_recorded_a_page_at_a_time() {
     assert!(scan.bytes > 0, "{scan:?}");
     assert_eq!(summary.kinds[SCAN_KIND].ok, scan.pages);
     assert_eq!(scan.first_page.count, 1);
+    // every page under the member that answered it, a standalone node's one member (F154)
+    assert_eq!(scan.members.get("alone").map(|member| member.pages), Some(scan.pages), "{:?}", scan.members);
+    // and the same scan through the driver's path, as a scan arm and the scan event ask it
+    let pages = ScanDriver::new(vec![ScanMember {
+        name: "alone".to_string(),
+        node: None,
+        client: client.clone(),
+    }])
+    .with_path(ScanPath::Pages, None);
+    let whole = pages.scan_whole("Item", 2, 7, &clock, &Arc::new(Mutex::new(Vec::new()))).await;
+    assert!(whole.finished, "{whole:?}");
+    assert_eq!(whole.partitions, 1000, "{whole:?}");
     // a table the schema does not have is refused before anything is asked
     let none = scans.scan_once_client("Nope", 2, &clock, &seconds).await;
     assert!(!none.finished);

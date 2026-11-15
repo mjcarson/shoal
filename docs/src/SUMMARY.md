@@ -218,6 +218,7 @@
   - [F151. The scans' wire version and the `scan` grant on a cluster](features/scan-wire-version.md)
   - [F152. A cluster node's scan page: voters, floors and barriers](features/cluster-scan-pages.md)
   - [F153. A client's scan of a cluster: lanes, streams and floors](features/cluster-scan-driver.md)
+  - [F154. The bench scans through client pages](features/bench-client-scans.md)
 
 # Direction
 

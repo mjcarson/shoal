@@ -84,9 +84,11 @@ A scan that is refused keeps the rows it handed out and shows the refusal under 
 `ScanDriver::scan_once_client` (`shoal-loadgen/src/scans.rs`) reads a table whole through
 `SCAN <table>` on its first member's client, and records each page in the second it was handed out:
 the time the driver waited for it, its rows and its body's bytes. It is the way a standalone node is
-scanned as a client scans it. `scan_once`, the admin walk, is unchanged and is what `shoaladm bench`
+scanned as a client scans it. ~~`scan_once`, the admin walk, is unchanged and is what `shoaladm bench`
 drives on a cluster, which answers no client's scan before
-[M25](../future-work/scans/milestones.md).
+[M25](../future-work/scans/milestones.md).~~ Since [F154](bench-client-scans.md) it is what `shoaladm bench`
+scans by unless `--scan-path walk` names the admin walk, a cluster's through a client routed by topology, each
+page recorded under the member that answered it.
 
 ### The example
 

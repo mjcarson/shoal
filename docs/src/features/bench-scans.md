@@ -194,13 +194,14 @@ same way.
 
 ## Limitations
 
-- **No row reaches the wire.** An admin walk answers keys and counts, so a scan here costs a
+- ~~**No row reaches the wire.** An admin walk answers keys and counts, so a scan here costs a
   server what a page costs it and a client nothing like what a scan's rows will. M24's frames are
-  that half.
+  that half.~~ Since [F154](bench-client-scans.md) the bench scans through a client's pages unless
+  `--scan-path walk` names the walk, which is what is below.
 - **A page is one tablet.** Today's walk crosses no tablet ([F87](tablet-walk.md#limitations)), so a
   scan of an empty table is 4096 pages, where W4's page carries many tablets of one shard.
-- **Admin only.** A walk on a cluster is a `cluster.admins` principal's; the `scan` privilege is
-  M24's.
+- **Admin only.** A walk on a cluster is a `cluster.admins` principal's; ~~the `scan` privilege is
+  M24's~~ a client's pages are the driver's principal's, which holds `scan` on the table (F154).
 - ~~**The pages are the drivers'**: a scan's pages share a shard's two pages with backfill, copies,
   scrubs and reclamation, and can shed them, until the admission class apart from the drivers'
   ([W1](../future-work/scans/prerequisites.md#an-admission-class-apart-from-the-internal-drivers))

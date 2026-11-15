@@ -182,8 +182,10 @@ An event runs beside an arm's workers on the arm's own clock, leaving marks:
 - **rebalance** and **decommission** move onto `--spare`, a node of the inventory left out of the
   copy's bootstrap set and joined before the arm.
 - **repair** (verify) and **backup** act on `--event-table`.
-- **scan** ([F115](bench-scans.md)) scans `--event-table` whole, through every member's admin walk,
-  with `--scan-streams` pages in flight, from the copies `--scan-copies` names (rotated unless named,
+- **scan** ([F115](bench-scans.md)) scans `--event-table` whole, ~~through every member's admin walk,~~
+  through a client's scan pages since [F154](bench-client-scans.md), or every member's admin walk where
+  `--scan-path walk` names it, with `--scan-streams` pages in flight, from the copies `--scan-copies` names
+  (rotated unless named, read as followers on client pages; followers, leaders or voters,
   [X38](../future-work/scans/copies-two-ways.md)); done at its last page, the arm cut at its marks.
 
 Each admin operation is the cluster tab's own line, followed through the record it writes. The

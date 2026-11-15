@@ -39,7 +39,7 @@
 //!   wherever a tablet moves, its cursor and its floor move with it.
 //! - **Nothing here names a table's rows**: a scan names its table by the name the schema spells.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -147,6 +147,10 @@ pub enum ScanCopies {
     /// Every tablet dealt to any copy so each member reads an even share, its leader as much as a
     /// follower; a member that has read its own takes any tablet it holds a copy of
     Voters,
+    /// Every tablet dealt to its leader, a follower only where its leader cannot be asked: what
+    /// preferring followers is worth is measured beside this
+    /// ([F154](../../docs/src/features/bench-client-scans.md))
+    Leaders,
 }
 
 impl ScanCopies {
@@ -171,7 +175,8 @@ impl std::str::FromStr for ScanCopies {
             "rotated" => Ok(ScanCopies::Rotated),
             "followers" => Ok(ScanCopies::Followers),
             "voters" => Ok(ScanCopies::Voters),
-            other => Err(format!("{other:?} is not rotated, followers or voters")),
+            "leaders" => Ok(ScanCopies::Leaders),
+            other => Err(format!("{other:?} is not rotated, followers, leaders or voters")),
         }
     }
 }
@@ -220,12 +225,17 @@ enum Routes {
     Alone,
 }
 
-/// Drives whole scans of a table through every member's admin walk
+/// Drives whole scans of a table through every member's admin walk, or through a client's scan pages
 pub struct ScanDriver<S: QuerySupport> {
     /// The members, each with an admin client
     members: Vec<ScanMember<S>>,
     /// Which copies its scans read, and how they share the tablets out (X38)
     copies: ScanCopies,
+    /// Which way its scans read a table (F154)
+    path: ScanPath,
+    /// The client a scan's pages go through: a cluster's routed by topology, or none for the first
+    /// member's own (F154)
+    pages: Option<Arc<Shoal<S>>>,
 }
 
 /// What one tablet's walk came to
@@ -395,7 +405,64 @@ impl ScanCopies {
     fn prefer(self) -> shoal::shared::scan_lanes::Prefer {
         match self {
             ScanCopies::Followers => shoal::shared::scan_lanes::Prefer::Followers,
+            ScanCopies::Leaders => shoal::shared::scan_lanes::Prefer::Leaders,
             ScanCopies::Rotated | ScanCopies::Voters => shoal::shared::scan_lanes::Prefer::Voters,
+        }
+    }
+
+    /// The copies a client's scan reads first: the walk's rotated choice is a walk's alone, so a
+    /// scan naming none reads followers first, the client's own default (F154)
+    #[must_use]
+    pub fn client_prefer(self) -> shoal::shared::scan_lanes::Prefer {
+        match self {
+            ScanCopies::Rotated | ScanCopies::Followers => shoal::shared::scan_lanes::Prefer::Followers,
+            ScanCopies::Leaders => shoal::shared::scan_lanes::Prefer::Leaders,
+            ScanCopies::Voters => shoal::shared::scan_lanes::Prefer::Voters,
+        }
+    }
+}
+
+/// Which way a scan reads a table: every member's admin walk, as every scan before
+/// [F154](../../docs/src/features/bench-client-scans.md) read it, or a client's scan pages, as a caller
+/// that is not an administrator reads it
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanPath {
+    /// Every tablet walked through its members' admin walks, a driver's pages of the scan class
+    #[default]
+    Walk,
+    /// A client's scan, its pages asked of each member's executors on connections of their own
+    Pages,
+}
+
+impl ScanPath {
+    /// What a spec that names no path measured: written before F154, it walked
+    #[must_use]
+    pub fn recorded_default() -> Self {
+        ScanPath::Walk
+    }
+
+    /// Whether this is the path a spec from before F154 measured, which is left out of a written
+    /// spec so its digest is what it was
+    #[must_use]
+    pub fn is_walk(&self) -> bool {
+        *self == ScanPath::Walk
+    }
+}
+
+impl std::str::FromStr for ScanPath {
+    type Err = String;
+
+    /// A path by the name `--scan-path` spells it
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - The name
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "walk" => Ok(ScanPath::Walk),
+            "pages" => Ok(ScanPath::Pages),
+            other => Err(format!("{other:?} is not walk or pages")),
         }
     }
 }
@@ -632,6 +699,54 @@ where
         ScanDriver {
             members,
             copies: ScanCopies::Rotated,
+            path: ScanPath::Walk,
+            pages: None,
+        }
+    }
+
+    /// This driver, its scans reading a table by a path: through a client's pages, the client
+    /// given or else the first member's (F154)
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Which way its scans read
+    /// * `pages` - The client a scan's pages go through, routed by topology on a cluster
+    #[must_use]
+    pub fn with_path(mut self, path: ScanPath, pages: Option<Arc<Shoal<S>>>) -> Self {
+        self.path = path;
+        self.pages = pages;
+        self
+    }
+
+    /// Which way this driver's scans read a table
+    #[must_use]
+    pub fn path(&self) -> ScanPath {
+        self.path
+    }
+
+    /// Scan a table whole once by this driver's path: its members' admin walks, or a client's pages
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table, by the name the schema spells it
+    /// * `streams` - How many pages are in flight
+    /// * `seed` - What a walk's tablets' order is drawn from; a client's scan draws its own
+    /// * `clock` - The arm's clock
+    /// * `seconds` - The windows a page is recorded in, one a second of the clock
+    pub async fn scan_whole(
+        &self,
+        table: &str,
+        streams: usize,
+        seed: u64,
+        clock: &Arc<ArmClock>,
+        seconds: &Arc<Mutex<Vec<Window>>>,
+    ) -> ScanEnd
+    where
+        S: Sync,
+    {
+        match self.path {
+            ScanPath::Walk => self.scan_once(table, streams, seed, clock, seconds).await,
+            ScanPath::Pages => self.scan_once_client(table, streams, clock, seconds).await,
         }
     }
 
@@ -870,7 +985,7 @@ where
         // one queue every stream shares, or every tablet dealt to a member's lane and each member's
         // streams its own (X38); a node alone holds every tablet, so nothing is dealt to it
         let (queue, homes) = match (&routes, self.copies) {
-            (Routes::Table(table_routes), ScanCopies::Followers | ScanCopies::Voters) => {
+            (Routes::Table(table_routes), ScanCopies::Followers | ScanCopies::Leaders | ScanCopies::Voters) => {
                 let lanes = deal(
                     &tablets,
                     |tablet| self.holders_of(table_routes, table_id, tablet),
@@ -901,6 +1016,8 @@ where
             let driver = ScanDriver {
                 members: self.members.clone(),
                 copies: self.copies,
+                path: self.path,
+                pages: self.pages.clone(),
             };
             let table = table.to_string();
             let routes = routes.clone();
@@ -990,20 +1107,23 @@ where
     }
 
     /// Scan a table whole once through the client's own scan, as a caller that is not an
-    /// administrator reads it ([F146](../../docs/src/features/shql-scan.md))
+    /// administrator reads it ([F146](../../docs/src/features/shql-scan.md),
+    /// [F154](../../docs/src/features/bench-client-scans.md))
     ///
-    /// The first member's client asks `SCAN <table>` and is handed its rows a page at a time; a
-    /// standalone node answers it, and a cluster's node, which grants no scans before M25, refuses
-    /// it by name. Every page is recorded in the second it was handed out, with the time the
-    /// driver waited for it, its rows and its body's bytes. The end's `partitions` counts rows,
-    /// since rows are what a client's scan hands out.
+    /// The driver's client asks `SCAN <table>` and is handed its rows a page at a time: a cluster's
+    /// client, routed by topology, asks each member's executors for the copies it dealt them, and a
+    /// standalone node's its one node. Every page is recorded in the second it was handed out, with
+    /// the time the driver waited for it, its rows and its body's bytes, under the member that answered
+    /// it and whether that member led most of its tablets; the pages its scan asked again and the
+    /// tablets a copy refused are counted beside. The end's `partitions` counts rows, since rows are
+    /// what a client's scan hands out.
     ///
     /// Stops early, unfinished, once the clock does.
     ///
     /// # Arguments
     ///
     /// * `table` - The table, by the name the schema spells it
-    /// * `streams` - How many pages are asked at once of each executor
+    /// * `streams` - How many pages are in flight
     /// * `clock` - The arm's clock
     /// * `seconds` - The windows a page is recorded in, one a second of the clock
     pub async fn scan_once_client(
@@ -1026,43 +1146,100 @@ where
             took: started.elapsed(),
             failure,
         };
-        let Some(member) = self.members.first() else {
+        // the client its pages go through: a cluster's routed by topology, or the first member's
+        let Some(client) = self
+            .pages
+            .clone()
+            .or_else(|| self.members.first().map(|member| member.client.clone()))
+        else {
             return end(false, 0, 0, Some("a scan has no member to ask".to_string()));
         };
         let scan = match S::parse_scan(&format!("SCAN {table}")) {
             Ok(scan) => scan,
             Err(error) => return end(false, 0, 0, Some(format!("{table} cannot be scanned: {error}"))),
         };
-        let mut running = match member.client.scan_shql(scan).streams_per_shard(streams.max(1)).start().await {
+        // each member's name by its node, and the routes its leaders are judged by
+        let names: BTreeMap<NodeId, String> = self
+            .members
+            .iter()
+            .filter_map(|member| member.node.map(|node| (node, member.name.clone())))
+            .collect();
+        let alone = self.members.first().map_or_else(|| "alone".to_string(), |member| member.name.clone());
+        let table_id = TableId::of(table);
+        let mut running = match client
+            .scan_shql(scan)
+            .copies(self.copies.client_prefer())
+            .pages_in_flight(streams.max(1))
+            .start()
+            .await
+        {
             Ok(running) => running,
-            Err(error) => return end(false, 0, 0, Some(format!("{}: {error:?}", member.name))),
+            Err(error) => return end(false, 0, 0, Some(format!("{alone}: {error:?}"))),
         };
+        // the leaders a page is judged by, read once its start has heard the client's first map
+        let routes = client.topology().as_ref().and_then(RouteTable::from_frame);
         let (mut pages, mut rows, mut bytes) = (0u64, 0u64, 0u64);
+        let (mut refused, mut asked_again) = (0u64, 0u64);
         loop {
             // a scan stopped part way is dropped, which cancels the pages it has in flight
             if !clock.live() {
                 return end(false, pages, rows, None);
             }
             let asked = Instant::now();
-            match running.next_page().await {
+            match running.next_page_with_facts().await {
                 None => return end(true, pages, rows, None),
                 Some(Err(error)) => {
-                    return end(false, pages, rows, Some(format!("{} refused a page: {error:?}", member.name)));
+                    return end(false, pages, rows, Some(format!("a page of the scan was refused: {error:?}")));
                 }
-                Some(Ok(page)) => {
+                Some(Ok((page, facts))) => {
                     let waited = asked.elapsed();
                     let stats = running.stats();
+                    // the member that answered it, and whether it led most of the tablets it read
+                    let member = facts.node.map_or_else(
+                        || alone.clone(),
+                        |node| names.get(&node).cloned().unwrap_or_else(|| node.to_string()),
+                    );
+                    let led = match (&routes, facts.node) {
+                        (Some(routes), Some(node)) => {
+                            let leading = facts
+                                .tablets
+                                .iter()
+                                .filter(|read| {
+                                    routes
+                                        .leader(table_id, usize::from(read.tablet))
+                                        .is_some_and(|leader| leader.node == node)
+                                })
+                                .count();
+                            leading * 2 > facts.tablets.len()
+                        }
+                        _ => false,
+                    };
+                    // a client's scan hands out rows, which its partitions are counted as, as its end counts them
                     let figures = PageFigures {
+                        partitions: page.len() as u64,
                         rows: page.len() as u64,
                         bytes: stats.bytes.saturating_sub(bytes),
+                        led,
                         ..PageFigures::default()
                     };
-                    bytes = stats.bytes;
+                    // what the scan asked again and what its copies refused since the page before
+                    let again = stats.asked_again.saturating_sub(asked_again);
+                    let refusals = stats.refused.saturating_sub(refused);
+                    (bytes, asked_again, refused) = (stats.bytes, stats.asked_again, stats.refused);
                     record(seconds, clock, |window| {
                         window.record(&kind, Outcome::Ok(waited));
-                        window.scan_mut().page(&member.name, &figures);
+                        let scan = window.scan_mut();
+                        scan.page(&member, &figures);
+                        scan.shed += again;
+                        if refusals > 0 {
+                            scan.waited += refusals;
+                            *scan.waits.entry("Refused".to_string()).or_default() += refusals;
+                            scan.wait_samples
+                                .entry("Refused".to_string())
+                                .or_insert_with(|| "a copy refused a tablet, which was asked of another".to_string());
+                        }
                         if pages == 0 {
-                            window.scan_mut().first_page_us.push(micros(started.elapsed()));
+                            scan.first_page_us.push(micros(started.elapsed()));
                         }
                     });
                     pages += 1;
@@ -1255,7 +1432,7 @@ where
         let mut round = 0u64;
         while clock.live() {
             let draw = Seeded::stream(seed, &format!("{stream_name}/{round}")).next_u64();
-            let end = self.scan_once(&arm.table, streams, draw, &clock, &seconds).await;
+            let end = self.scan_whole(&arm.table, streams, draw, &clock, &seconds).await;
             round += 1;
             if end.finished {
                 record_whole(&seconds, &clock, end.took);
