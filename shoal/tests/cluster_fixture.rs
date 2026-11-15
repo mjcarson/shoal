@@ -32735,6 +32735,455 @@ async fn a_scans_level_is_resolved_once_at_its_start() -> Result<(), FixtureErro
     Ok(())
 }
 
+/// A page of a client's scan of `Note`, its rows beside what it was
+type FactsPage = (Vec<Note>, shoal::client::scans::PageFacts);
+
+/// Write notes into some tablets, a value each, every write keeping the group and index its session
+/// token named, as M22's oracle judges them
+///
+/// # Arguments
+///
+/// * `addr` - A node to write through
+/// * `walked` - The tablets
+/// * `per_tablet` - How many notes a tablet
+/// * `from` - The first key to try
+async fn write_walked(
+    addr: &str,
+    walked: &std::collections::BTreeSet<u16>,
+    per_tablet: usize,
+    from: u64,
+) -> Result<Vec<shoal_model::scan::ScanWrite>, FixtureError> {
+    let mut counts: std::collections::BTreeMap<u16, usize> = walked.iter().map(|tablet| (*tablet, 0)).collect();
+    let mut writes = Vec::new();
+    let mut key = from;
+    while counts.values().any(|count| *count < per_tablet) {
+        // truncation cannot happen: a tablet is twelve bits
+        #[allow(clippy::cast_possible_truncation)]
+        let tablet = tablet_of(key) as u16;
+        if let Some(count) = counts.get_mut(&tablet) {
+            if *count < per_tablet {
+                *count += 1;
+                writes.push(judged_write(addr, key, Some(key)).await?);
+            }
+        }
+        key += 1;
+    }
+    Ok(writes)
+}
+
+/// A scan's next pages with their facts, at most some of them, until it ends
+///
+/// # Arguments
+///
+/// * `scan` - The scan
+/// * `most` - How many pages at most
+async fn pages_of(
+    scan: &mut shoal::client::scans::Scan<'_, TestDbClient, Note>,
+    most: usize,
+) -> Result<Vec<FactsPage>, FixtureError> {
+    let mut pages = Vec::new();
+    while pages.len() < most {
+        match scan.next_page_with_facts().await {
+            Some(page) => pages.push(page.map_err(|error| FixtureError::NotReady(format!("{error:?}")))?),
+            None => break,
+        }
+    }
+    Ok(pages)
+}
+
+/// What a scan handed out and what was committed, as M22's oracle judges it: each cluster page split
+/// into a page a tablet it read, its rows' values read back out of their text
+/// ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// # Arguments
+///
+/// * `writes` - Every committed write, by its session token
+/// * `pages` - Every page the scan handed out
+/// * `base` - The instant the oracle's one clock counts from
+fn scan_history(
+    writes: &[shoal_model::scan::ScanWrite],
+    pages: &[FactsPage],
+    base: Instant,
+) -> shoal_model::scan::ScanHistory {
+    use shoal::shared::traits::PartitionKeySupport as _;
+    // nanoseconds from the base, one clock for every page
+    let nanos = |at: Instant| u64::try_from(at.saturating_duration_since(base).as_nanos()).unwrap_or(u64::MAX);
+    let mut history = shoal_model::scan::ScanHistory {
+        writes: writes.to_vec(),
+        ..Default::default()
+    };
+    for write in writes {
+        history.tablets.insert(write.tablet, write.group);
+    }
+    for (rows, facts) in pages {
+        for read in &facts.tablets {
+            let group = read.group.expect("a cluster's page names each tablet's group");
+            let boundary = facts
+                .groups
+                .iter()
+                .find(|floor| floor.group == group)
+                .map(|floor| floor.boundary)
+                .expect("a page names the boundary of each group it read");
+            // its partitions, each with the value its text carries
+            let mut partitions: Vec<(u64, u64)> = rows
+                .iter()
+                .filter(|note| tablet_of(note.key) as u16 == read.tablet)
+                .map(|note| {
+                    let value = note
+                        .text
+                        .strip_prefix("scan-v")
+                        .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+                        .unwrap_or_else(|| panic!("note {} carried no value: {}", note.key, note.text));
+                    (Note::get_partition_key_from_values(&note.key), value)
+                })
+                .collect();
+            partitions.sort_unstable();
+            history.pages.push(shoal_model::scan::ScanPage {
+                group,
+                tablet: read.tablet,
+                boundary,
+                asked: nanos(facts.asked),
+                answered: nanos(facts.answered),
+                after: read.after,
+                next: read.next,
+                partitions,
+            });
+        }
+    }
+    history
+}
+
+/// Hold a scan's history to the oracle, keeping it where a failure can be replayed from
+///
+/// # Arguments
+///
+/// * `history` - The history
+/// * `name` - What its file is called
+fn assert_oracle(history: &shoal_model::scan::ScanHistory, name: &str) {
+    if let Err(violation) = shoal_model::scan::check(history) {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.json"));
+        std::fs::write(&path, serde_json::to_vec(history).expect("a history serializes")).expect("the history");
+        panic!("{violation:?}, the history in {}", path.display());
+    }
+}
+
+/// The keys a scan handed out, each once
+///
+/// # Arguments
+///
+/// * `pages` - Its pages
+fn keys_once(pages: &[FactsPage]) -> std::collections::BTreeSet<u64> {
+    let mut keys = std::collections::BTreeSet::new();
+    for note in pages.iter().flat_map(|(rows, _)| rows) {
+        assert!(keys.insert(note.key), "note {} was handed out twice", note.key);
+    }
+    keys
+}
+
+/// A scan whose page was in flight on a copy that was killed reads its tablets from the other copies,
+/// every note once, held to the oracle ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes at a factor of three, one shard each, the scans' wire version activated, ten notes in
+/// each of twenty-four tablets. Node one holds every scan page it is asked before its reads; a scan of
+/// the tablets from any copy is read until one of its pages waits there, and node one is killed under
+/// it. The scan reads on from the other copies, hands every note out once, counts the refusal, has no
+/// page answered by node one, and its history passes the oracle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_survives_a_copy_killed_under_a_page() -> Result<(), FixtureError> {
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .detector_interval_ms(200)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let walked: std::collections::BTreeSet<u16> = (300..324).collect();
+    let writes = write_walked(&addr0, &walked, 10, 40_000).await?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    let victim = cluster.node_ids()[1].clone();
+    // node one holds every scan page before its reads
+    let held = cluster.node_mut(1).command("HOLD_WALK_READS Note scan on")?;
+    assert!(held.get("ok").is_some(), "{held}");
+    let client = routed(&addr0).await?;
+    let base = Instant::now();
+    let mut scan = client
+        .scan(cluster::schema::NoteScan::new())
+        .tablets(walked.iter().copied().collect())
+        .copies(Prefer::Voters)
+        .page(4, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    // read until a page of it waits on node one, then node one is killed under it
+    let mut pages = Vec::new();
+    loop {
+        let waiting = cluster.node_mut(1).command("HOLD_WALK_READS Note scan status")?["ok"]["waiting"]
+            .as_u64()
+            .unwrap_or(0);
+        if waiting > 0 {
+            break;
+        }
+        let next = pages_of(&mut scan, 1).await?;
+        assert!(!next.is_empty(), "the scan ended before any page of it reached node one");
+        pages.extend(next);
+    }
+    cluster.kill(1)?;
+    pages.extend(pages_of(&mut scan, usize::MAX).await?);
+    let stats = scan.stats();
+    // every note once, from the copies left
+    let keys = keys_once(&pages);
+    assert_eq!(keys.len(), writes.len(), "{stats:?}");
+    assert!(stats.refused > 0, "the killed copy's page was never asked again: {stats:?}");
+    assert!(
+        pages.iter().all(|(_, facts)| facts.node.map(|node| node.to_string()) != Some(victim.clone())),
+        "a page was answered by the killed copy"
+    );
+    assert_oracle(&scan_history(&writes, &pages, base), "scan-killed-copy");
+    Ok(())
+}
+
+/// A scan whose tablets' set moves to another member part way reads them on from the copies the move
+/// leaves, every note once, held to the oracle ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes placed and a spare, the scans' wire version activated, notes in the tablets of a group
+/// node zero leads. A scan of those tablets from any copy hands out some pages; the set then moves
+/// from node two to node three, and the scan, read on, deals what node two's lane held to the copies the
+/// newer map names, and hands every note out once with no page of node two's after the move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_survives_a_move_of_its_tablets() -> Result<(), FixtureError> {
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = three_placed_one_spare(
+        Cluster::builder()
+            .write_timeout(Duration::from_secs(2))
+            .query_deadline(Duration::from_secs(3))
+            .retire_after(Duration::from_secs(1))
+            .catchup_lag(0)
+            .migration_timeout(Duration::from_secs(300))
+            .detector_interval_ms(200),
+    )
+    .await?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    // the tablets of a group node zero leads, notes in each
+    let (key, group) = key_led_by(&mut cluster, "Note", 0, 41_000)?;
+    let keys = note_keys_in_group(&mut cluster, &group, 41_000, 120)?;
+    let mut writes = Vec::new();
+    for key in &keys {
+        writes.push(judged_write(&addr0, *key, Some(*key)).await?);
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    let walked: shoal::shared::protocol::scan::TabletSet = keys.iter().map(|key| tablet_of(*key) as u16).collect();
+    let client = routed(&addr0).await?;
+    let base = Instant::now();
+    let mut scan = client
+        .scan(cluster::schema::NoteScan::new())
+        .tablets(walked)
+        .copies(Prefer::Voters)
+        .page(4, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    // a few pages, then the set moves off node two and the scan reads on
+    let mut pages = pages_of(&mut scan, 4).await?;
+    let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
+    let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
+    assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
+    let moved_at = Instant::now();
+    pages.extend(pages_of(&mut scan, usize::MAX).await?);
+    let keys_read = keys_once(&pages);
+    assert_eq!(keys_read.len(), keys.len(), "{:?}", scan.stats());
+    // node two, its copy moved away, answered no page asked after the move
+    let gone = cluster.node_ids()[2].clone();
+    assert!(
+        pages
+            .iter()
+            .all(|(_, facts)| facts.asked < moved_at || facts.node.map(|node| node.to_string()) != Some(gone.clone())),
+        "a page asked after the move was answered by the copy it moved off"
+    );
+    assert_oracle(&scan_history(&writes, &pages, base), "scan-moved-set");
+    Ok(())
+}
+
+/// A scan never reads a group below its floor: a copy left behind by its leader is read only at or
+/// past the floors the scan holds, or refuses and another copy is asked, held to the oracle
+/// ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes at a factor of three, one shard each, through lane links, the scans' wire version
+/// activated, notes in the tablets of a group node zero leads. Node zero's appends to node one are cut
+/// and every note is written again, which node one never sees. Scans of the tablets from any copy, in
+/// small pages, read node one's copy where the scan holds no floor yet and refuse it past one, and every
+/// history passes the oracle; at least one of them is refused by node one for its floor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_never_reads_below_its_groups_floor() -> Result<(), FixtureError> {
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let (_, group) = key_led_by(&mut cluster, "Note", 0, 42_000)?;
+    let keys = note_keys_in_group(&mut cluster, &group, 42_000, 60)?;
+    let mut writes = Vec::new();
+    for key in &keys {
+        writes.push(judged_write(&addr0, *key, Some(*key)).await?);
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    // node one's copy left behind every note written again
+    cluster.data_link(0, 1).cut();
+    for key in &keys {
+        writes.push(judged_write(&addr0, *key, Some(key + 1_000_000)).await?);
+    }
+    let walked: shoal::shared::protocol::scan::TabletSet = keys.iter().map(|key| tablet_of(*key) as u16).collect();
+    let client = routed(&addr0).await?;
+    let mut refused = 0;
+    for round in 0..6 {
+        let base = Instant::now();
+        let mut scan = client
+            .scan(cluster::schema::NoteScan::new())
+            .tablets(walked.clone())
+            .copies(Prefer::Voters)
+            .page(2, 0, 0)
+            .start()
+            .await
+            .map_err(ok)?;
+        let pages = pages_of(&mut scan, usize::MAX).await?;
+        assert_eq!(keys_once(&pages).len(), keys.len(), "{:?}", scan.stats());
+        refused += scan.stats().refused + scan.stats().dropped;
+        assert_oracle(&scan_history(&writes, &pages, base), &format!("scan-below-floor-{round}"));
+    }
+    assert!(refused > 0, "no scan of six asked the copy left behind past its floor");
+    cluster.data_link(0, 1).heal();
+    Ok(())
+}
+
+/// A scan of tablets whose set is moving reads no learner's copy: no route names one, and every note is
+/// handed out once from the voters, held to the oracle ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes placed and a spare, the scans' wire version activated, notes in a set node zero leads,
+/// which moves from node two to node three; the destination held a learner (node one paused and node
+/// zero cut from node two, so no configuration commits), and the scan begun once node one is called
+/// down. It reads every note from nodes zero and two, and node three answers none of its pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_never_reads_a_learner() -> Result<(), FixtureError> {
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = three_placed_one_spare(
+        Cluster::builder()
+            .write_timeout(Duration::from_secs(2))
+            .query_deadline(Duration::from_secs(3))
+            .retire_after(Duration::from_secs(1))
+            .catchup_lag(0)
+            .migration_timeout(Duration::from_secs(300))
+            .detector_interval_ms(200),
+    )
+    .await?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let (key, group) = key_led_by(&mut cluster, "Note", 0, 43_000)?;
+    let keys = note_keys_in_group(&mut cluster, &group, 43_000, 40)?;
+    let mut writes = Vec::new();
+    for key in &keys {
+        writes.push(judged_write(&addr0, *key, Some(*key)).await?);
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
+    wait_move_phase(&mut cluster, 0, op, 3, Duration::from_secs(60))?;
+    // the destination held a learner, and node one called down before the scan's client is made
+    cluster.node(1).pause()?;
+    cluster.data_link(0, 2).cut();
+    cluster.data_link(2, 0).cut();
+    wait_member_state(&mut cluster, 0, 1, "down", Duration::from_secs(30))?;
+    let walked: shoal::shared::protocol::scan::TabletSet = keys.iter().map(|key| tablet_of(*key) as u16).collect();
+    let client = routed(&addr0).await?;
+    let base = Instant::now();
+    let mut scan = client
+        .scan(cluster::schema::NoteScan::new())
+        .tablets(walked)
+        .copies(Prefer::Voters)
+        .page(4, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    let pages = pages_of(&mut scan, usize::MAX).await?;
+    assert_eq!(keys_once(&pages).len(), keys.len(), "{:?}", scan.stats());
+    let learner = cluster.node_ids()[3].clone();
+    assert!(
+        pages.iter().all(|(_, facts)| facts.node.map(|node| node.to_string()) != Some(learner.clone())),
+        "a page was answered by the move's learner"
+    );
+    assert_oracle(&scan_history(&writes, &pages, base), "scan-learner");
+    // healed, the move finishes
+    cluster.node(1).resume()?;
+    cluster.data_link(0, 2).heal();
+    cluster.data_link(2, 0).heal();
+    let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
+    assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
+    Ok(())
+}
+
+/// A scan resumed from its token on a client made afresh hands out what the first had not, every note
+/// once between them, the two held to the oracle as one scan ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes at a factor of three, the scans' wire version activated, notes in twenty tablets. A
+/// scan in small pages hands out some, takes its checkpoint and is dropped with its client; a new
+/// client resumes it from the token and reads on. Between them every note is handed out once, the
+/// token keeps the cluster and the floors the first held, and their pages join end to end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_resumes_from_its_token_after_the_client_restarts() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::scan::ScanToken;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let walked: std::collections::BTreeSet<u16> = (500..520).collect();
+    let writes = write_walked(&addr0, &walked, 8, 44_000).await?;
+    let base = Instant::now();
+    // a scan that hands out some pages and is dropped with its client, its token kept
+    let (mut pages, token) = {
+        let client = routed(&addr0).await?;
+        let mut scan = client
+            .scan(cluster::schema::NoteScan::new())
+            .tablets(walked.iter().copied().collect())
+            .page(4, 0, 0)
+            .start()
+            .await
+            .map_err(ok)?;
+        let pages = pages_of(&mut scan, 6).await?;
+        (pages, scan.checkpoint())
+    };
+    let decoded = ScanToken::decode(&token).expect("a token");
+    assert!(!decoded.identity.cluster.is_nil(), "a cluster's token names no cluster");
+    assert!(!decoded.floors.is_empty(), "a cluster's token keeps no floor");
+    // a client made afresh goes on from it
+    let client = routed(&addr0).await?;
+    let mut scan = client
+        .scan(cluster::schema::NoteScan::new())
+        .resume_from(&token)
+        .map_err(ok)?
+        .start()
+        .await
+        .map_err(ok)?;
+    pages.extend(pages_of(&mut scan, usize::MAX).await?);
+    assert_eq!(keys_once(&pages).len(), writes.len());
+    assert_oracle(&scan_history(&writes, &pages, base), "scan-resumed");
+    Ok(())
+}
+
 /// A page asked at a floor its copy has not reached is refused, saying where the copy is (F87)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_walk_behind_its_floor_is_refused() -> Result<(), FixtureError> {

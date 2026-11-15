@@ -735,6 +735,12 @@ held, a scan's streams an executor unbounded ([#411](../../appendix/resolved/clu
 reviewer found no way for a tablet to be in two places or read twice, and P21 held on every path. Eight tests take the
 count to 3,328.
 
+**The failure rows are in** (2026-11-15), their box green: a client's scan of a cluster through a copy killed under its
+page, a move of its tablets' set part way, a copy left behind its floor, a move's learner, and a resume from its token
+on a client made afresh, each handing every note out once and each history held to M22's oracle, built from the
+driver's page facts (`scan_history`, `cluster_fixture.rs`: one page a tablet each read, its group, boundary, cursors
+and values). They passed at once and four times in a row, and take the count to 3,333.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -776,7 +782,7 @@ flowchart LR
         I410["✅ Item 410: a group never learned again,<br>an answer's groups trusted"]:::done
         I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
     end
-    Fail["A kill, a move, a restart,<br>held to the oracle"]
+    Fail["✅ A kill, a move, a restart,<br>held to the oracle"]:::done
     F154["F154 The bench on<br>client pages"]
     Close25["The workspace run, a review,<br>the cell before and after"]
     Exit25["The exit's rounds<br>on the lab"]
@@ -1383,7 +1389,7 @@ flowchart TB
         I409["✅ Item 409: a refused tablet asked<br>again without end, or stranded"]:::done
         I410["✅ Item 410: a group never learned again,<br>an answer's groups trusted"]:::done
         I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
-        Fail["A kill, a move, a restart,<br>held to the oracle"]
+        Fail["✅ A kill, a move, a restart,<br>held to the oracle"]:::done
         F154["F154 The bench on<br>client pages"]
         Close25["The workspace run, a review,<br>the cell before and after"]
         Exit25["The exit's rounds<br>on the lab"]

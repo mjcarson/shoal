@@ -181,6 +181,11 @@ cluster's scan costs beside the reference cell is measured by M25's exit.
 | `a_scan_at_one_never_shows_an_uncommitted_write` (`cluster_fixture.rs`) | A scan from any copy hands out a write its group never committed |
 | `a_scans_level_is_resolved_once_at_its_start` (`cluster_fixture.rs`) | A policy changed under a scan, or before its resume, moves its pages' level, or its token forgets it |
 | `a_cluster_answers_no_scan_before_its_activation` (`cluster_fixture.rs`, through a routed client since F153) | A cluster's scan is answered below its scans' wire version |
+| `a_scan_survives_a_copy_killed_under_a_page` (`cluster_fixture.rs`) | A page held on a copy killed under it loses or repeats its tablets, or the scan stops, P20 to P22 held by the oracle |
+| `a_scan_survives_a_move_of_its_tablets` (`cluster_fixture.rs`) | A scan across a move of its tablets' set misses or repeats a note, or reads the copy the move left after it |
+| `a_scan_never_reads_below_its_groups_floor` (`cluster_fixture.rs`) | A copy left behind its group's floor is read below it, as the oracle judges it |
+| `a_scan_never_reads_a_learner` (`cluster_fixture.rs`) | A move's learner answers a scan's page |
+| `a_scan_resumes_from_its_token_after_the_client_restarts` (`cluster_fixture.rs`) | A resumed scan on a fresh client repeats or misses a note, or its token keeps no cluster or floor |
 
 The eight tests of F153's review are on [Resolved #408](../appendix/resolved/cluster-scan-spin.md) to
 [#411](../appendix/resolved/cluster-scan-facts-and-streams.md).
