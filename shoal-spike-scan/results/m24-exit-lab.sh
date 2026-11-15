@@ -42,6 +42,13 @@
 #     default share's quarter of the gigabit) from the node's host, which W7's read clause is
 #     judged against (docs/src/future-work/scans/link-pace.md).
 #
+# And X39's pre-check (docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced):
+#
+#   - STREAMS_ONLY=1 runs a scan alone at one and two streams a shard: a node made fresh at the
+#     default scan settings and loaded, then a scan of its resident rows at each count, their order
+#     alternating by round, and a scan of its archived rows at each, the node restarted before each,
+#     in the other order. Nothing of the cell runs.
+#
 #   sh shoal-spike-scan/results/m24-exit-lab.sh snapshot    # both hosts' state, before anything
 #   sh shoal-spike-scan/results/m24-exit-lab.sh build       # the worktree at HEAD, znver1
 #   sh shoal-spike-scan/results/m24-exit-lab.sh check       # the build, the hosts, the clocks
@@ -515,6 +522,26 @@ round() {
     on "$NODE_HOST" "sudo rm -f $STAGE/figures/r$rd-*.jsonl; df --output=pcent / /xfs | tail -n 2 | tr '\n' ' '"; echo
 }
 
+# X39's pre-check: a scan alone at one and two streams a shard, resident and then archived
+round_streams() {
+    rs=$1
+    echo "== $(date -u +%FT%TZ) round $rs"
+    samplers_start "$rs"
+    fresh_node "r$rs-fresh"
+    # resident, with no restart, so the rows are still in memory; the order by round
+    if [ $((rs % 2)) -eq 1 ]; then rs_order="2 1"; rs_back="1 2"; else rs_order="1 2"; rs_back="2 1"; fi
+    for rs_n in $rs_order; do
+        arm "r$rs-res-s$rs_n" rows alone resident "streams=$rs_n"
+    done
+    # archived, the node restarted before each, in the other order
+    for rs_n in $rs_back; do
+        restarted "r$rs-arc-s$rs_n"
+        arm "r$rs-arc-s$rs_n" rows alone "streams=$rs_n"
+    done
+    samplers_stop
+    round_figures "$rs"
+}
+
 # a node made fresh with the scan settings SCANS names now, and loaded; its figures under a label
 fresh_node() {
     fn_label=$1
@@ -804,6 +831,8 @@ cmd_run() {
         echo "node $NODE_HOST $NODE_ADDR:$PORT cores $CORES node_memory $NODE_MEMORY root $ROOT scans '${SCANS:-defaults}'"
         if [ -n "${PACE_ONLY:-}" ]; then
             echo "mode the pace sweep, shares $SHARES${OTHER_HOST:+, other client $OTHER_HOST cpus $OTHER_CPUS}"
+        elif [ -n "${STREAMS_ONLY:-}" ]; then
+            echo "mode X39's pre-check, a scan alone at one and two streams a shard"
         elif [ -n "${CONFIRM:-}" ]; then
             echo "mode the confirmation, scans '${CONFIRM_SCANS:-defaults}', other client $OTHER_HOST cpus $OTHER_CPUS, twin $CONFIRM_BULK bytes a second"
         else
@@ -832,6 +861,8 @@ cmd_run() {
     while [ "$rn" -lt $((ROUND_FROM + ROUNDS)) ]; do
         if [ -n "${PACE_ONLY:-}" ]; then
             round_pace "$rn"
+        elif [ -n "${STREAMS_ONLY:-}" ]; then
+            round_streams "$rn"
         elif [ -n "${CONFIRM:-}" ]; then
             round_confirm "$rn"
         else
@@ -858,6 +889,7 @@ cmd_start() {
         --setenv=SETTLE="$SETTLE" --setenv=NODE_MEMORY="$NODE_MEMORY" --setenv=CORES="$CORES" \
         --setenv=ROOT="$ROOT" --setenv=PORT="$PORT" --setenv=DRIVER_CPUS="$DRIVER_CPUS" --setenv=SAMPLER_CPU="$SAMPLER_CPU" \
         --setenv=PACE_ONLY="${PACE_ONLY:-}" --setenv=SHARES="$SHARES" --setenv=CONFIRM="${CONFIRM:-}" \
+        --setenv=STREAMS_ONLY="${STREAMS_ONLY:-}" \
         --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=CONFIRM_BULK="$CONFIRM_BULK" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
         --setenv=NODE_HOST="$NODE_HOST" --setenv=STAGES="$STAGES" --setenv=STAGE_SAMPLE="$STAGE_SAMPLE" \
         --setenv=STAGE_FLUSH_AT="$STAGE_FLUSH_AT" \
