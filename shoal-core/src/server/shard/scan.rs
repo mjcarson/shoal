@@ -36,6 +36,7 @@
 //! with a draw of the bytes the page has left, and what it drew past what it came to hold goes
 //! back before the next tablet draws.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,7 @@ use crate::server::stage_profile::{StageStamps, Stamp};
 use crate::server::budget::{Budget, Permit, DRAW_WAIT};
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
+use crate::server::scan_shares::{ScanPrincipal, PRINCIPAL_HELD_SHARE};
 use crate::server::scans::{OwedPage, PageWatch};
 use crate::server::steps::Steps;
 use crate::server::tables::walk::rows::RowsBody;
@@ -336,6 +338,9 @@ pub struct ScanCall {
     /// What the page has done so far, where whoever waits for its answer watches it and says when
     /// it gave the page up (F128, item 355); none where nothing waits with a deadline
     pub progress: Option<Arc<PageWatch>>,
+    /// Who the page is for, whose share of its host's scan class it takes
+    /// ([F148](../../../../docs/src/features/scan-shares.md))
+    pub principal: ScanPrincipal,
 }
 
 impl std::fmt::Debug for ScanCall {
@@ -360,6 +365,8 @@ pub struct Scanned {
     pub outcome: Result<ScanRead, WalkRefusal>,
     /// Where its waiter says it gave the page up
     pub watch: Option<Arc<PageWatch>>,
+    /// Who the page was for, whose place in its shard's scan class goes back with the page's (F148)
+    pub principal: ScanPrincipal,
 }
 
 /// One admitted page, read by a task in the scan queue
@@ -873,12 +880,27 @@ where
                 }),
             }
         }
-        // a shard reads a few scan pages at once and sheds the rest (F116)
+        // a shard reads a few scan pages at once and sheds the rest (F116), the principal shed
+        // counted as waiting for a place (F148)
+        let now = Instant::now();
         if let Some(admits) = self.walks.full(WalkClass::Scan) {
+            self.walks.shares.shed(&call.principal, now);
             return Err(WalkRefusal::shed(
                 ErrorCode::Shedding,
                 format!("this shard is reading {admits} scan pages already"),
                 super::walk::ShedCause::Full,
+            ));
+        }
+        // a free place, which the page's principal gives way to another waiting here that holds no
+        // more places than it, so one tenant's scans never take every place others ask for (F148)
+        if !self.walks.shares.admit(&call.principal, now) {
+            return Err(WalkRefusal::shed(
+                ErrorCode::Shedding,
+                format!(
+                    "{} holds its share of this shard's scan class while another principal waits for a place",
+                    call.principal
+                ),
+                super::walk::ShedCause::Share,
             ));
         }
         // a tablet that holds nothing is finished here, by its table's counts, and read by no page
@@ -905,6 +927,7 @@ where
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();
         let (reply, watch) = (call.reply, call.progress);
+        let principal = call.principal.clone();
         let spawned = glommio::spawn_local_into(
             async move {
                 let outcome = task.run().await;
@@ -913,6 +936,7 @@ where
                         reply,
                         outcome,
                         watch,
+                        principal,
                     })))
                     .await;
             },
@@ -924,10 +948,14 @@ where
                 task.detach();
                 Ok(())
             }
-            Err(error) => Err(WalkRefusal::new(
-                ErrorCode::Internal,
-                format!("the page's reads could not be started: {error}"),
-            )),
+            // never begun: its principal's place goes back as it was taken
+            Err(error) => {
+                self.walks.shares.release(&call.principal);
+                Err(WalkRefusal::new(
+                    ErrorCode::Internal,
+                    format!("the page's reads could not be started: {error}"),
+                ))
+            }
         }
     }
 
@@ -967,6 +995,8 @@ where
     #[instrument(name = "Shard::handle_scanned", skip_all)]
     pub(super) fn handle_scanned(&mut self, scanned: Scanned) {
         self.walks.pages = self.walks.pages.saturating_sub(1);
+        // and its principal's place with it (F148)
+        self.walks.shares.release(&scanned.principal);
         // a page its waiter gave up answers nobody, its draws dropping with it here (item 355)
         if scanned.watch.as_deref().is_some_and(PageWatch::is_abandoned) {
             self.walks.count_abandoned(WalkClass::Scan);
@@ -1016,7 +1046,16 @@ pub struct Served {
 /// * `span` - The page's span
 /// * `owed` - The page's place among its connection's owed pages, which its body holds until its
 ///   last frame is written ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
-fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span, owed: Arc<OwedPage>) -> Reply {
+/// * `held` - Its principal's count of what its unwritten answers hold, which the body's draws are
+///   counted against until it is written ([F148](../../../../docs/src/features/scan-shares.md))
+fn scan_reply(
+    asked: &ScanPage,
+    mut read: ScanRead,
+    attempt: u64,
+    span: &Span,
+    owed: Arc<OwedPage>,
+    held: Arc<AtomicU64>,
+) -> Reply {
     // the body first, since the answer's head says what it holds
     let (answer, range) = match read.rows_body.take() {
         Some(rows) => {
@@ -1030,7 +1069,7 @@ fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span, o
                 answer,
                 read.rows_body
                     .take()
-                    .map(|rows| rows.into_range(Some(owed)))
+                    .map(|rows| rows.into_range(Some(owed), Some(held)))
                     .unwrap_or_default(),
             )
         }
@@ -1047,7 +1086,7 @@ fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span, o
             let mut answer = read.answer(asked, body.chunks(), body.len());
             answer.partitions_out = out;
             answer.partitions_read = out;
-            (answer, body.into_range(Some(owed)))
+            (answer, body.into_range(Some(owed), Some(held)))
         }
     };
     // held to the page as its client will hold it, so no answer its own client must refuse is sent:
@@ -1198,6 +1237,24 @@ where
             let _ = reply_tx.send(objects::failure_reply(id, code, &why, attempt, &span)).await;
             return;
         }
+        // who the page is for: its principal's answered and unwritten pages may hold its share of the
+        // scan budget at most, so one tenant's connections that read nothing leave the rest to every
+        // other's ([F148](../../../../docs/src/features/scan-shares.md))
+        let principal = ScanPrincipal::of(self.principals.get(&client).map(String::as_str));
+        let held = self.walks.held_by(client, &principal, &self.scans.principals);
+        let most = self.scans.budget.limit() / PRINCIPAL_HELD_SHARE;
+        if held.load(Ordering::Acquire) >= most {
+            self.walks.client.refused += 1;
+            self.walks.client.shed += 1;
+            self.walks.client.shed_held += 1;
+            let why = format!(
+                "{principal}'s scan answers waiting to be written hold its share of this node's scan budget already"
+            );
+            let _ = reply_tx
+                .send(objects::failure_reply(id, ErrorCode::Shedding, &why, attempt, &span))
+                .await;
+            return;
+        }
         // where the page is told its client cancelled it or left, and where its waiter watches it
         let watch = Arc::new(PageWatch::default());
         let owed = match self.walks.serve(client, id, watch.clone()) {
@@ -1263,6 +1320,7 @@ where
                         reply,
                         permit: Some(permit),
                         progress: Some(watch.clone()),
+                        principal,
                     };
                     if loop_tx.send(ServerMsg::Scan(Box::new(call))).await.is_err() {
                         Some(Err(WalkRefusal::new(ErrorCode::Unavailable, "the shard's loop is gone")))
@@ -1297,7 +1355,7 @@ where
                     served.rows = read.rows;
                     served.bytes = read.bytes;
                     served.tablets_refused = read.refusals.len() as u64;
-                    Some(scan_reply(&page, read, attempt, &span, owed))
+                    Some(scan_reply(&page, read, attempt, &span, owed, held))
                 }
                 Some(Err(refusal)) => {
                     served.refused = Some(refusal.code);

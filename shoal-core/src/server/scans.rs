@@ -993,6 +993,9 @@ pub struct ScanResources {
     /// read at its start; none on a node that answers no client's scan
     /// ([F147](../../../docs/src/features/scan-link-pace.md))
     pub links: Option<Arc<crate::server::link_pace::Links>>,
+    /// What every principal's answered and unwritten pages hold of the scan budget, a principal's
+    /// next page shed while its share is spent ([F148](../../../docs/src/features/scan-shares.md))
+    pub principals: crate::server::scan_shares::PrincipalHolds,
 }
 
 impl ScanResources {
@@ -1025,6 +1028,8 @@ impl ScanResources {
             links: (conf.scans.enabled && conf.cluster.is_none()).then(|| {
                 Arc::new(crate::server::link_pace::Links::read(conf.scans.link_share, conf.scans.link_speed))
             }),
+            // and no principal holding past its share of the budget unwritten (F148)
+            principals: crate::server::scan_shares::PrincipalHolds::default(),
         }
     }
 }

@@ -60,6 +60,30 @@ pub(crate) struct AnswerHolds {
     pub(crate) permits: Vec<Permit>,
     /// Its place among its connection's owed pages, for a client's page
     pub(crate) owed: Option<std::sync::Arc<OwedPage>>,
+    /// Its draws counted against its principal's share of the scan budget, for a client's page
+    /// ([F148](../../../../../docs/src/features/scan-shares.md))
+    pub(crate) held: Option<crate::server::scan_shares::HeldBytes>,
+}
+
+impl AnswerHolds {
+    /// What a page's answer holds: its draws, its place among its connection's pages, and its draws
+    /// counted against its principal
+    ///
+    /// # Arguments
+    ///
+    /// * `permits` - What the page drew from its node's scan budget
+    /// * `owed` - Its place among its connection's owed pages, for a client's page
+    /// * `held_by` - Its principal's count of what its unwritten answers hold, for a client's page
+    pub(crate) fn of(
+        permits: Vec<Permit>,
+        owed: Option<std::sync::Arc<OwedPage>>,
+        held_by: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
+        // the bytes its draws hold, counted against its principal until the answer goes
+        let bytes = permits.iter().map(Permit::bytes).sum();
+        let held = held_by.map(|by| crate::server::scan_shares::HeldBytes::new(by, bytes));
+        AnswerHolds { permits, owed, held }
+    }
 }
 
 /// One root of an answer's body as its connection's writer holds it: the root where it lies, and
@@ -115,17 +139,19 @@ impl PartitionBody {
     /// # Arguments
     ///
     /// * `owed` - The page's place among its connection's owed pages, for a client's page
+    /// * `held_by` - Its principal's count of what its unwritten answers hold, for a client's page
     #[must_use]
-    pub fn into_range(self, owed: Option<std::sync::Arc<OwedPage>>) -> crate::server::objects::RangeParts {
+    pub fn into_range(
+        self,
+        owed: Option<std::sync::Arc<OwedPage>>,
+        held_by: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> crate::server::objects::RangeParts {
         // every piece of every partition in order, each behind its head
         let roots = self
             .partitions
             .into_iter()
             .flat_map(|partition| std::iter::once(partition.bytes).chain(partition.more));
-        let held = AnswerHolds {
-            permits: self.drawn,
-            owed,
-        };
+        let held = AnswerHolds::of(self.drawn, owed, held_by);
         range_of(self.heads.into_iter().zip(roots), held)
     }
 

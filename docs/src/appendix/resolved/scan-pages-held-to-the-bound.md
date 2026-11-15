@@ -41,7 +41,7 @@ assertion `left == right` failed: the node shed pages of a lone scan: ScanPageFi
 
 **Decided with the user on 2026-11-15: the client holds to the node's bound.** The other way, a node's bound
 of its shards' scan classes, would have given up the bound on what one connection may hold of the scan
-budget ([item 380](../known-issues.md#380-a-client-that-never-reads-its-scans-answers-holds-their-draws-on-the-scan-budget)).
+budget ([item 380](unread-scan-answers-bounded.md)).
 
 - **The bound is the protocol's.** `SCAN_PAGES_A_CONNECTION` is in `shoal-proto`
   (`shared/protocol/scan/frames.rs`), and the engine and the client read it there.
@@ -70,7 +70,7 @@ budget ([item 380](../known-issues.md#380-a-client-that-never-reads-its-scans-an
 **The node's bound following its shards' scan classes**, `shards × scans.pages_in_flight`. A client would
 shed nothing and the node would bound nothing a connection holds of the scan budget: one connection could
 queue every shard's whole class, and a client that never reads would hold all of it
-([item 380](../known-issues.md#380-a-client-that-never-reads-its-scans-answers-holds-their-draws-on-the-scan-budget)).
+([item 380](unread-scan-answers-bounded.md)).
 The user chose the client's side.
 
 **One connection a stream.** A node of 32 executors would take 64 connections a scan, every one paced on its
@@ -103,7 +103,7 @@ gives the place back.
 - **A cancelled page's place is given back when its ask is dropped**, before its node has seen the cancel. The
   cancel goes ahead of the next frame on that connection, but the node counts the page until its task ends,
   so a page written straight after it can be shed. It is retriable, and the count of a page until its answer
-  is written, with a cancel releasing it at once, is [item 380](../known-issues.md#380-a-client-that-never-reads-its-scans-answers-holds-their-draws-on-the-scan-budget)'s,
+  is written, with a cancel releasing it at once, is [item 380](unread-scan-answers-bounded.md)'s,
   fixed with the count a principal.
 - **Every scan of a client shares its places**, `split(n)`'s parts among them, in the order they ask. A split
   scan's parts still ask more pages of a shard than its scan class admits, and those are shed by the class,

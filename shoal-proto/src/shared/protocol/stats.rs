@@ -1881,6 +1881,12 @@ pub struct ScanPageFigures {
     /// The connections ended because their clients took none of a scan's answer for the node's
     /// bound ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
     pub stalled: u64,
+    /// Of the pages shed, those whose principal held its share of its shard's scan class while
+    /// another principal waited ([F148](../../../../docs/src/features/scan-shares.md))
+    pub shed_share: u64,
+    /// Of the pages shed, those whose principal's answered and unwritten pages held its share of the
+    /// node's scan budget (F148)
+    pub shed_held: u64,
 }
 
 impl ScanPageFigures {
@@ -1904,6 +1910,8 @@ impl ScanPageFigures {
         self.shed += other.shed;
         self.cancelled += other.cancelled;
         self.stalled += other.stalled;
+        self.shed_share += other.shed_share;
+        self.shed_held += other.shed_held;
     }
 }
 

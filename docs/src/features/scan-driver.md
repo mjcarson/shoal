@@ -191,8 +191,10 @@ executor finishes every tablet its counters call empty.
   [M25](../future-work/scans/milestones.md)'s.
 - **A token names tablets by twelve bits.** A scan resumed after a change of the tablet count is
   M25's concern, and the frames carry the bits for it.
-- **A client that never reads holds its pages' draws** on the node (item 380), eight pages a
-  connection at most.
+- ~~**A client that never reads holds its pages' draws** on the node (item 380), eight pages a
+  connection at most.~~ Since [Resolved #380](../appendix/resolved/unread-scan-answers-bounded.md) it holds them
+  for `scans.stall_after` at most, and its principal at most half the node's scan budget
+  ([F148](scan-shares.md)).
 
 ## Invariants to uphold
 
@@ -243,4 +245,4 @@ since by the client holding its pages to the node's bound), which cost the node 
   scan struct and the node's half.
 - [F75](client-cancel.md): what a dropped page's cancel is.
 - [W4](../future-work/scans/cursor-and-pages.md), [W10](../future-work/scans/api.md): the design.
-- Item 380: a client that never reads.
+- [Resolved #380](../appendix/resolved/unread-scan-answers-bounded.md): a client that never reads.

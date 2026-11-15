@@ -47,6 +47,7 @@ pub mod replication;
 pub mod request_body;
 pub mod ring;
 pub mod routing;
+pub mod scan_shares;
 pub mod scans;
 pub mod shard;
 pub mod sheds;
@@ -1140,6 +1141,8 @@ where
             // caller waits with no deadline of the node's (F128)
             permit: None,
             progress: None,
+            // asked by this node of itself, in process (F148)
+            principal: scan_shares::ScanPrincipal::Internal,
         })))
         .map_err(|_| ServerError::ShardFailed {
             shard: 0,

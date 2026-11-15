@@ -681,6 +681,71 @@ async fn a_page_in_rows_shed_at_a_chunk_answers_what_it_covered() -> Result<(), 
     Ok(())
 }
 
+/// Read a table whole with a client's scan in small pages, every film once
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn scan_whole(client: &Shoal<DriveDbClient>) -> Result<Vec<Film>, TestError> {
+    let mut scan = client.scan(FilmScan::new()).page(1_000, 64 << 10, 4 << 20).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    Ok(got)
+}
+
+/// Two principals scanning one shard at once share its scan class, and a lone one keeps it whole
+/// ([F148](../../docs/src/features/scan-shares.md))
+///
+/// A node of one executor, whose scan class reads two pages at once, and two principals whose scans
+/// each ask two pages a shard. Alone, a principal's scan is never shed for its share; side by side,
+/// pages are shed for a principal's share as they take turns, and each scan hands out every film once.
+#[tokio::test]
+async fn two_principals_share_a_shards_scan_class() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("left", password)
+        .user("right", password)
+        .grant("left", "Film", Privileges::ALL)
+        .grant("right", "Film", Privileges::ALL);
+    let mut conf = utils::build_config(&temp_dir).auth(auth);
+    conf.resources.cores = Some(1);
+    let mut pool = ShoalPool::<DriveDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let left = Shoal::<DriveDbClient>::with_credentials(&addr, Credentials::scram("left", password)).await?;
+    let right = Shoal::<DriveDbClient>::with_credentials(&addr, Credentials::scram("right", password)).await?;
+    let rows: Vec<Film> = (0..2_000).map(|id| film(id, 2_000)).collect();
+    load(&left, &rows).await?;
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    // what a node's shards have counted of its clients' pages
+    let client_figures = |pool: &ShoalPool<DriveDb>| {
+        let mut figures = ScanFigures::default();
+        for answer in pool
+            .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+            .expect("the shards answered")
+        {
+            let shard: ScanFigures = serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+            figures.absorb(&shard);
+        }
+        figures.client
+    };
+    // alone, a principal keeps the whole class
+    assert_eq!(ids_once(&scan_whole(&left).await?), expected);
+    assert_eq!(client_figures(&pool).shed_share, 0, "a lone principal was shed for its share");
+    // side by side, they take turns, and each reads the table whole
+    let (got_left, got_right) = tokio::join!(scan_whole(&left), scan_whole(&right));
+    assert_eq!(ids_once(&got_left?), expected);
+    assert_eq!(ids_once(&got_right?), expected);
+    let figures = client_figures(&pool);
+    assert!(figures.shed_share > 0, "two principals contended and neither was held to a share: {figures:?}");
+    drop(pool);
+    Ok(())
+}
+
 /// An answer of another kind under a scan page's id is refused at its opener, before anything is
 /// allocated for its body ([item 388](../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
 ///

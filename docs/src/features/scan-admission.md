@@ -92,7 +92,8 @@ request naming a class and ignores it; what goes wrong is admission, not decodin
 `walk_class` admin read is how a client tells, as every other admin read is told.
 
 **A count a principal.** One tenant's scans could still take every shard's scan count; that is a
-later addition that changes no frame ([W7](../future-work/scans/isolation.md#admission)).
+later addition that changes no frame ([W7](../future-work/scans/isolation.md#admission)), built after M24 as
+[F148](scan-shares.md).
 
 **Admitting a scan's page on the executor that read the request.** The count belongs to the
 executor whose loop captures and reads the page, the one hosting its tablet, as the drivers'
@@ -113,7 +114,9 @@ always has.
   the `scan` privilege is M24's.
 - **No figure counts a class.** A shed is in the refusal and in the bench's windows
   ([F115](bench-scans.md)); a node's counters of walks and scans are M23's.
-- **No count a principal**, so one admin's scans take a shard's whole scan count.
+- ~~**No count a principal**, so one admin's scans take a shard's whole scan count.~~ Since
+  [F148](scan-shares.md) a client's scan pages share a shard's class fairly among their principals; an admin's walk
+  asked as a scan's page still carries none.
 
 ## Invariants to uphold
 

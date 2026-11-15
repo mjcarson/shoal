@@ -116,7 +116,7 @@ F147's page says more of each.
   M25's many nodes answering one client add up on the client's: a client's own asked pace is in
   [the todos](../todos.md#a-clients-own-asked-pace-for-its-scans).
 - **The share is a link's, never a principal's**, beside
-  [item 380](../known-issues.md#380-a-client-that-never-reads-its-scans-answers-holds-their-draws-on-the-scan-budget).
+  [item 380](unread-scan-answers-bounded.md).
 
 ## Tests
 

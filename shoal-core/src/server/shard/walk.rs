@@ -61,6 +61,7 @@ use crate::shared::placement::{tablet_range, TABLET_COUNT};
 use crate::server::budget::{Permit, Shed, DRAW_WAIT};
 use crate::server::conf::Scans;
 use crate::server::faults;
+use crate::server::scan_shares::{FairShare, PrincipalHolds, ScanPrincipal};
 use crate::server::scans::{OwedPage, PagePace, PageWatch};
 use crate::shared::protocol::scan::SCAN_PAGES_A_CONNECTION;
 use crate::server::step_clock::StepClock;
@@ -459,6 +460,9 @@ pub enum ShedCause {
     Full,
     /// The node's scan budget had no room for its bytes, which the budget counts itself
     Budget,
+    /// Its principal held its share of its shard's scan class while another waited
+    /// ([F148](../../../../docs/src/features/scan-shares.md))
+    Share,
 }
 
 impl WalkRefusal {
@@ -708,6 +712,9 @@ pub(super) struct ConnOwed {
     /// Each page it owes by id, which a cancel or the connection's end gives the place of back while
     /// its answer waits unwritten; held weakly, so a page whose answer was written or dropped is gone
     pages: Vec<(Uuid, std::sync::Weak<OwedPage>)>,
+    /// What its principal's answered and unwritten pages hold of the scan budget, taken once the
+    /// connection's first page asks (F148)
+    held: Option<Arc<AtomicU64>>,
 }
 
 /// Whether a shard begins answering a connection's page
@@ -740,6 +747,9 @@ pub(super) struct Walks {
     /// each with where its client's cancel or its leaving is said, and its place among the pages its
     /// connection owes ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
     served: HashMap<(Uuid, Uuid), Arc<PageWatch>>,
+    /// This shard's scan class shared out among the principals asking it pages
+    /// ([F148](../../../../docs/src/features/scan-shares.md))
+    pub(super) shares: FairShare,
     /// The pages of scans each of this shard's connections owes, a page from its admission until
     /// its answer is written ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
     owed: HashMap<Uuid, ConnOwed>,
@@ -774,6 +784,7 @@ impl Walks {
             queued: 0,
             pages: 0,
             served: HashMap::new(),
+            shares: FairShare::default(),
             owed: HashMap::new(),
             client: crate::shared::protocol::stats::ScanPageFigures::default(),
             figures: ScanFigures::default(),
@@ -810,10 +821,15 @@ impl Walks {
     /// * `refusal` - Why it was refused
     pub(super) fn count_refusal(&mut self, class: WalkClass, refusal: &WalkRefusal) {
         // by what refused it
+        // a page shed for its principal's share is a client's, counted beside its pages (F148)
+        if refusal.shed == Some(ShedCause::Share) {
+            self.client.shed_share += 1;
+            return;
+        }
         let figures = self.class_figures(class);
         match refusal.shed {
             Some(ShedCause::Full) => figures.shed_full += 1,
-            Some(ShedCause::Budget) => (),
+            Some(ShedCause::Budget | ShedCause::Share) => (),
             None => figures.refused += 1,
         }
     }
@@ -1021,6 +1037,20 @@ impl Walks {
     /// * `page` - The page's id
     pub(super) fn unserve(&mut self, client: Uuid, page: Uuid) {
         self.served.remove(&(client, page));
+    }
+
+    /// What a connection's principal's answered and unwritten pages hold of the scan budget, its
+    /// count taken from the node's once a connection, so a page takes no lock
+    /// ([F148](../../../../docs/src/features/scan-shares.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `principal` - Who it authenticated as
+    /// * `holds` - Every principal's count, the node's
+    pub(super) fn held_by(&mut self, client: Uuid, principal: &ScanPrincipal, holds: &PrincipalHolds) -> Arc<AtomicU64> {
+        let conn = self.owed.entry(client).or_default();
+        conn.held.get_or_insert_with(|| holds.of(principal)).clone()
     }
 
     /// Give up a page its client cancelled, so it stops at its next step; whether it was in flight

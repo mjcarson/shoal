@@ -144,8 +144,9 @@ the scans get a pool of their own.
 - **An interface that misreports**, as a container's veth reports 10 Gbit/s, is paced at that.
   `scans.link_speed` names the truth.
 - **A share a link, not a share a principal.** One client's scans may take a link's whole share
-  from another's. A count of scans a principal is W7's later addition, beside
-  [item 380](../appendix/known-issues.md#380-a-client-that-never-reads-its-scans-answers-holds-their-draws-on-the-scan-budget).
+  from another's. ~~A count of scans a principal is W7's later addition, beside
+  [item 380](../appendix/resolved/unread-scan-answers-bounded.md).~~ [F148](scan-shares.md) shares a shard's scan
+  class and the scan budget among principals, never a link: what a principal's pages read is paced as anyone's.
 - **No floor on a connection's part.** A thousand connections streaming at once each crawl at a
   thousandth, and their pages may give up. The bound holds under abuse instead.
 - **The pace bounds what the link adds, not what is left beside it.** Beside a paced scan of

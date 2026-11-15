@@ -145,12 +145,16 @@ table's missing grant would end the scans beside it.
   groups, read levels and routing by copy are M25's. A page's read level and floors are read and set
   aside.
 - **No client sends a page yet.**
-- **An answer queued to a connection that does not read holds its draw** until the connection's read
-  side ends too, which a silent client keeps open until its keepalive
-  ([item 380](../appendix/known-issues.md)).
+- ~~**An answer queued to a connection that does not read holds its draw** until the connection's read
+  side ends too, which a silent client keeps open until its keepalive~~ Since
+  [Resolved #380](../appendix/resolved/unread-scan-answers-bounded.md) a connection owes at most eight pages until
+  their answers are written, one whose client takes nothing for `scans.stall_after` is ended, and a write relay
+  that ends shuts its read side, so an unread answer holds its draw no longer than that.
 - **A page's bound of eight a connection is a constant.**
-- **A count of scans a principal is not kept**: one principal's connections can take every place of
-  the scan class ([W7](../future-work/scans/isolation.md)).
+- ~~**A count of scans a principal is not kept**: one principal's connections can take every place of
+  the scan class ([W7](../future-work/scans/isolation.md)).~~ Since [F148](scan-shares.md) a shard's scan class is
+  shared fairly among the principals contending for it, and one principal's unwritten answers hold at most half
+  the scan budget.
 - **A read level of `Quorum` is not refused on a standalone node**; it has one copy.
 - **A spec that is not its table's is refused by name**, where W4 would allow ending the connection.
 

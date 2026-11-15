@@ -846,6 +846,17 @@ async fn a_page_given_up_for_no_progress_is_answered_a_timeout() -> Result<(), T
     Ok(())
 }
 
+/// A node's config with a scan budget of 256 MiB, so a principal's share of it, half, is far past
+/// eight answers of the most a page holds and only a connection's own bound is met
+///
+/// # Arguments
+///
+/// * `conf` - The config
+fn room_for_eight_answers(mut conf: Conf) -> Conf {
+    conf.resources.scan_memory = Some(256 << 20);
+    conf
+}
+
 /// Send pages to a client that reads nothing, one at a time, each read and answered before the
 /// next, until a node has answered some of them; returns the pages sent
 ///
@@ -886,7 +897,7 @@ async fn owe_pages(
 async fn a_connection_owes_no_more_than_eight_pages_written_or_not() -> Result<(), TestError> {
     let _turn = turn();
     let temp_dir = utils::test_dir();
-    let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
+    let (client, pool, addr, _) = start_tuned(&temp_dir, 3000, 2000, room_for_eight_answers).await?;
     // a client with small buffers whose eight pages are read and answered, none of them written
     let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
     owe_pages(&pool, &mut slow, 8, 0).await?;
@@ -917,7 +928,7 @@ async fn a_connection_owes_no_more_than_eight_pages_written_or_not() -> Result<(
 async fn a_cancelled_unwritten_page_frees_its_place_before_the_next() -> Result<(), TestError> {
     let _turn = turn();
     let temp_dir = utils::test_dir();
-    let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
+    let (client, pool, addr, _) = start_tuned(&temp_dir, 3000, 2000, room_for_eight_answers).await?;
     // eight pages owed and unwritten
     let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
     let sent = owe_pages(&pool, &mut slow, 8, 0).await?;
@@ -1056,6 +1067,65 @@ async fn a_stalled_connection_takes_no_share_of_its_link() -> Result<(), TestErr
     assert_eq!(answered.id, sent[0].page);
     assert!(answered.answer.is_some_and(|answer| answer.body_len >= 3 << 20));
     assert!(figures(&pool).link_paced >= 1);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// One principal's scan answers waiting to be written hold at most its share of the scan budget,
+/// half of it: past that its next page is shed by name before it draws, never by the budget itself
+/// running dry, and once its answers go its pages are served again
+/// ([F148](../../docs/src/features/scan-shares.md))
+///
+/// A node that authenticates nobody has one principal, so every raw connection here is the same one.
+#[tokio::test]
+async fn a_principals_unwritten_answers_hold_at_most_its_share_of_the_budget() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
+    // clients with small buffers owe pages of the most answer, none written, until the principal's
+    // next page is shed for its share: within a few past half the budget, as two connections ask
+    let (mut first, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    owe_pages(&pool, &mut first, 8, 0).await?;
+    let (mut second, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    let mut answered = 8;
+    for _ in 0..8 {
+        let mut page = page_of(ScanBody::Rows, plain());
+        page.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+        page.rows = 10_000;
+        second.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let figures = figures(&pool);
+            if figures.client.shed_held > 0 || figures.client.answered > answered {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a page was neither answered nor shed: {:?}", figures.client);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if figures(&pool).client.shed_held > 0 {
+            break;
+        }
+        answered += 1;
+    }
+    let figures_now = figures(&pool);
+    assert_eq!(figures_now.client.shed_held, 1, "{:?}", figures_now.client);
+    assert_eq!(figures_now.budget_shed, 0, "the budget ran dry before the principal's share was held to");
+    // a page on a connection that reads is refused by the same name
+    let (mut quick, _) = raw(&addr, SCAN_CAPS, None).await?;
+    let refused = ask(&mut quick, &page_of(ScanBody::Rows, plain())).await?;
+    let (code, why) = refused.refused.expect("the principal's page was refused");
+    assert_eq!(code, ErrorCode::Shedding, "{why}");
+    assert!(why.contains("share of this node's scan budget"), "{why}");
+    // once the clients that read nothing go, their answers' draws go, and the principal is served
+    drop((first, second));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while figures(&pool).budget_used != 0 {
+        assert!(Instant::now() < deadline, "the answers of clients that left kept their draws");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let served = ask(&mut quick, &page_of(ScanBody::Rows, plain())).await?;
+    assert!(served.answer.is_some(), "{:?}", served.refused);
     pool.exit()?;
     drop(client);
     Ok(())

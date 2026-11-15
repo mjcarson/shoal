@@ -167,12 +167,15 @@ impl RowsBody {
     /// # Arguments
     ///
     /// * `owed` - The page's place among its connection's owed pages, for a client's page
+    /// * `held_by` - Its principal's count of what its unwritten answers hold, for a client's page
+    ///   ([F148](../../../../../docs/src/features/scan-shares.md))
     #[must_use]
-    pub fn into_range(self, owed: Option<Arc<crate::server::scans::OwedPage>>) -> crate::server::objects::RangeParts {
-        let held = super::body::AnswerHolds {
-            permits: self.drawn,
-            owed,
-        };
+    pub fn into_range(
+        self,
+        owed: Option<Arc<crate::server::scans::OwedPage>>,
+        held_by: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> crate::server::objects::RangeParts {
+        let held = super::body::AnswerHolds::of(self.drawn, owed, held_by);
         super::body::range_of(self.heads.into_iter().zip(self.roots), held)
     }
 

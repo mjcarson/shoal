@@ -557,6 +557,17 @@ a page in rows marks where its body holds each partition whole, and a chunk the 
 the last mark, its draws given back, the page ending short there by its budget, refused only if it covered nothing. Its
 test takes the count to 3,251.
 
+**The count a principal is built** (2026-11-15), [F148](../../features/scan-shares.md), its box green, and with it
+**item 380 is fixed** ([Resolved #380](../../appendix/resolved/unread-scan-answers-bounded.md)), its box green too.
+Item 380 came in three parts: a connection owes at most eight pages until their answers are written, a cancel or its
+end giving their places back; a write relay whose client takes nothing stands aside on its link after a second and
+ends its connection after `scans.stall_after` (30 s), and one that ends for any reason shuts its read side, so a
+connection its node ended holds nothing; and one principal's unwritten answers hold at most half the scan budget, a
+page past it shed by name before it draws. A shard's scan class is shared fairly among the principals that contend
+for it, a page giving its free place way to another principal waiting with no more places, the longest waiting
+first, so a lone tenant keeps the whole class and three on a class of two take turns. Every part was reproduced by a
+test first; the count is 3,263.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -565,8 +576,8 @@ flowchart LR
     I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
     I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
     I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
-    Principal["A count of scans<br>a principal"]
-    I380["Item 380: a client that never reads<br>holds its scans' draws"]
+    Principal["✅ F148 A scan's share<br>a principal"]:::done
+    I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
     Helper["A helper stepping through<br>keys a caller names"]
     X39["X39 The next cursor<br>sent ahead, priced"]
     Cursor["The next cursor sent<br>ahead of a page's rows"]
@@ -618,11 +629,11 @@ flowchart LR
     Handoff["A scan connection<br>handed to its slot"]
     Saved["Saved positions<br>between pages"]
     Helper["A helper stepping through<br>keys a caller names"]
-    Principal["A count of scans<br>a principal"]
+    Principal["✅ F148 A scan's share<br>a principal"]:::done
     X39["X39 The next cursor<br>sent ahead, priced"]
     X40["X40 Saved positions<br>between pages, priced"]
     X41["X41 A scan answer's hop<br>between shards, priced"]
-    I380["Item 380: a client that never reads<br>holds its scans' draws"]
+    I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
     I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
     I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
     I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
@@ -1133,8 +1144,8 @@ flowchart TB
         I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
         I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
         I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
-        Principal["A count of scans<br>a principal"]
-        I380["Item 380: a client that never reads<br>holds its scans' draws"]
+        Principal["✅ F148 A scan's share<br>a principal"]:::done
+        I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
         Helper["A helper stepping through<br>keys a caller names"]
         X39["X39 The next cursor<br>sent ahead, priced"]
         Cursor["The next cursor sent<br>ahead of a page's rows"]

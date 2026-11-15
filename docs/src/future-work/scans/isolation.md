@@ -218,7 +218,10 @@ flowchart TB
 reads for its drivers and an operator's walks. A client's export never sheds the backfill that
 brings a stale copy current. A page past the count is refused `Shedding`, as a page past the drivers'
 count is today, and the driver backs off with jitter. A count a principal, so one tenant's scans
-cannot take every shard's class, is a later addition that changes no frame.
+cannot take every shard's class, is a later addition that changes no frame. ✅ Built after M24 as
+[F148](../../features/scan-shares.md) (2026-11-15): a shard's class is shared fairly among the principals that
+contend for it, a lone tenant keeping all of it, and one principal's answers waiting to be written hold at most
+half the node's scan budget, each shed by name.
 
 ### Network
 
