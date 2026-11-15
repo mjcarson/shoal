@@ -773,7 +773,21 @@ Three older defects the readers met are filed under *Found on the way, any time*
 - [item 422](../../appendix/known-issues.md), F115's: the admin walk's refusal naming its admins.
 
 The exit's scan through a rebalance onto a spare, held to the oracle, is in beside the failure rows. With it the
-review's tests take the count to 3,343. The reference cell before and after on titan is left of the box.
+review's tests take the count to 3,343.
+
+**The reference cell before and after on titan is done** (2026-11-15), and with it the box. It compared `4c099d3e`, the
+commit before M25, against `4c4c34a5`, the review's, over eight rounds each of four arms:
+
+- the cell;
+- its read-only twin;
+- the ephemeral get;
+- the cluster overhead arm, `macro/cluster/overhead/nodes/1`, which takes the cluster's path through a connection's
+  accept and a get's learner check (item 393).
+
+Every figure was within on every arm. The cell's operations were 1.006 times, the cluster arm's 0.997, its read p99
+1.02 (`shoal-spike-scan/results/m25-ab/4c4c34a5/`). The cluster arm's control thread needs cpu 0, so it ran under
+`CPUS=0,1,6,7`, which `m24-ab-host.sh` takes since. A run the same day at `c5d6dcc7`, before the review, read the same
+on the three standalone arms.
 
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
@@ -829,7 +843,7 @@ flowchart LR
         I419["✅ Item 419: a failed activation<br>lost the scan grants"]:::done
         I420["✅ Item 420: every connection swept<br>every holder"]:::done
     end
-    Close25["The workspace run, a review,<br>the cell before and after"]
+    Close25["✅ The workspace run, a review,<br>the cell before and after"]:::done
     Exit25["The exit's rounds<br>on the lab"]
     M25["M25 Scans across<br>a cluster"]
     M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> review152 --> F153a --> F153b
@@ -1447,7 +1461,7 @@ flowchart TB
         I418["✅ Item 418: a page's barriers<br>uncapped"]:::done
         I419["✅ Item 419: a failed activation<br>lost the scan grants"]:::done
         I420["✅ Item 420: every connection swept<br>every holder"]:::done
-        Close25["The workspace run, a review,<br>the cell before and after"]
+        Close25["✅ The workspace run, a review,<br>the cell before and after"]:::done
         Exit25["The exit's rounds<br>on the lab"]
     end
     M25["M25 Scans across<br>a cluster"]

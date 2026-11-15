@@ -12,6 +12,8 @@ ROUNDS=${ROUNDS:-8}
 FROM=${FROM:-1}
 SCALE=${SCALE:-full}
 ARMS=${ARMS:-"macro/grid/unsorted/r50/1024 macro/grid/unsorted/r100/1024 macro/get_ephemeral"}
+# the cpus a run may use: a cluster arm's control thread needs cpu 0 too, so it runs with CPUS=0,1,6,7 (M25)
+CPUS=${CPUS:-6,7}
 mkdir -p "$DIR/runs"
 # say what this host was changed by and when
 note() {
@@ -49,7 +51,7 @@ while [ "$round" -le "$last" ]; do
             out="$DIR/runs/r$round-$side-$arm"
             sudo rm -rf /opt/shoal/*
             echo "== $(date -u +%FT%TZ) round $round $side $id"
-            taskset -c 6,7 "$DIR/$side" run --id "$id" --conf "$DIR/conf.yml" --scale "$SCALE" \
+            taskset -c "$CPUS" "$DIR/$side" run --id "$id" --conf "$DIR/conf.yml" --scale "$SCALE" \
                 --label "m24-ab-r$round" --json "$out.json" > "$out.log" 2>&1 &
             run=$!
             # once, where each of the run's threads is, to show the shards on cpus 2 and 4

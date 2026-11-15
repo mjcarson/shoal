@@ -1693,6 +1693,9 @@ cargo test -p bench-dataset --test scans --test stats
 # builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
 ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'
 python3 -I shoal-spike-scan/results/m24-ab-report.py shoal-spike-scan/results/after24-ab/b07a2b9d/runs
+# and M25's, with the cluster overhead arm after the three: its control thread needs cpu 0, so it runs under CPUS=0,1,6,7
+ssh titan 'sudo systemd-run --unit=m25-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/m25-ab sh -c "sh /var/tmp/m25-ab/host.sh > /var/tmp/m25-ab/host.log 2>&1; CPUS=0,1,6,7 ARMS=macro/cluster/overhead/nodes/1 sh /var/tmp/m25-ab/host.sh >> /var/tmp/m25-ab/host.log 2>&1"'
+python3 -I shoal-spike-scan/results/m24-ab-report.py shoal-spike-scan/results/m25-ab/4c4c34a5/runs
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
