@@ -173,7 +173,15 @@ enum Meddle {
     Cut,
     /// Change the length its first chunk's head declares
     Damage,
+    /// Raise the body length the first streamed answer declares past its page's bound and under
+    /// any page's, and pass on none of that page's data frames
+    Inflate,
 }
+
+/// The body length an inflated answer declares: past the bound of a page that asked 64 KiB of
+/// answer, which is twice that and a row's 64 MiB past it, and under `SCAN_BODY_BOUND`, the most
+/// any page's body may be (item 388)
+const INFLATED_BODY: u64 = 71 << 20;
 
 /// A forwarder between a client and a node that meddles once with a page's body
 struct Meddler {
@@ -251,14 +259,33 @@ async fn relay(
     let mut hello = [0u8; handshake::HANDSHAKE_FRAME_LEN];
     from.read_exact(&mut hello).await?;
     to.write_all(&hello).await?;
+    // the page whose answer was inflated, none of whose data frames is passed on
+    let mut withheld = None;
     loop {
         let mut preamble = [0u8; protocol::RESPONSE_PREAMBLE_LEN];
         from.read_exact(&mut preamble).await?;
         let frame = protocol::decode_server_frame(&preamble, protocol::DEFAULT_MAX_FRAME_BYTES)?;
         let mut rest = vec![0u8; frame.rest_len];
         from.read_exact(&mut rest).await?;
+        // an inflated answer's body never follows it
+        if frame.header.kind == MessageType::Data && withheld == Some(frame.query_id) {
+            continue;
+        }
+        // the first answer any connection streams, once: its declared body length, which sits
+        // 32 bytes past the page's id, raised past its page's bound
+        if meddle == Meddle::Inflate
+            && frame.header.kind == MessageType::ScanAnswer
+            && frame.header.flags.contains(protocol::Flags::STREAMED)
+            && !done.swap(true, Ordering::SeqCst)
+        {
+            rest[32..40].copy_from_slice(&INFLATED_BODY.to_le_bytes());
+            withheld = Some(frame.query_id);
+        }
         // the first data frame any connection carries, once
-        if frame.header.kind == MessageType::Data && !done.swap(true, Ordering::SeqCst) {
+        if meddle != Meddle::Inflate
+            && frame.header.kind == MessageType::Data
+            && !done.swap(true, Ordering::SeqCst)
+        {
             match meddle {
                 Meddle::Cut => {
                     // half of the frame, then nothing: both sockets close as this returns
@@ -269,6 +296,8 @@ async fn relay(
                 }
                 // past the frame's offset, its first chunk's head begins with its length
                 Meddle::Damage => rest[8] ^= 0x10,
+                // an answer's head is inflated above, never a data frame
+                Meddle::Inflate => (),
             }
         }
         to.write_all(&preamble).await?;
@@ -469,6 +498,47 @@ async fn an_answer_that_cannot_be_right_ends_its_scan_by_name() -> Result<(), Te
     }
     let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
     assert_eq!(ids_once(&got), expected);
+    drop(pool);
+    Ok(())
+}
+
+/// An answer whose body is longer than its page could ask is refused at its head, before anything
+/// is allocated for the body ([item 388](../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
+///
+/// A forwarder raises the body length the first streamed answer declares to 71 MiB, past the bound
+/// of a page that asked 64 KiB of answer and under the most any page's body may be, and passes on
+/// none of its data frames. The scan ends by name at once: it never reserves the body and waits
+/// for bytes that do not come.
+#[tokio::test]
+async fn a_body_past_its_pages_bound_is_refused_before_it_is_allocated() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (_direct, pool, addr, _rows) = start(&temp_dir, 300, 8_000).await?;
+    let meddler = Meddler::start(&addr, Meddle::Inflate).await?;
+    let client = Shoal::<DriveDbClient>::new(&meddler.addr).await?;
+    // pages of at most 64 KiB of answer, whose body may be twice that and a row past it
+    let mut scan = client
+        .scan(FilmScan::new())
+        .page(1_000, 64 << 10, 4 << 20)
+        .start()
+        .await?;
+    // the scan ends well inside the 45 s an ask waits for its answer
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(row) = scan.next().await {
+            if let Err(error) = row {
+                return Some(error);
+            }
+        }
+        None
+    })
+    .await
+    .expect("the scan waited for a body its page could never have asked");
+    assert!(meddler.meddled(), "no answer went through the forwarder streamed");
+    // refused by the client, by name, and not as a server's refusal
+    let error = ended.expect("the scan ended by an error");
+    assert!(!matches!(error, Errors::Server { .. }), "{error:?}");
+    assert!(error.to_string().contains("longer than the page allows"), "{error}");
+    assert!(scan.is_done());
     drop(pool);
     Ok(())
 }

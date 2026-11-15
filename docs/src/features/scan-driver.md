@@ -171,9 +171,12 @@ executor finishes every tablet its counters call empty.
 - **No order across tablets**, and none promised within one beyond ascending keys.
 - **A page is held whole in memory** before its rows are handed out: at most twice its bytes and a
   row, a megabyte or so by default, a stream.
-- **The reader bounds a body by `SCAN_BODY_BOUND`**, 72 MiB, before the scan can hold it to its page.
+- ~~**The reader bounds a body by `SCAN_BODY_BOUND`**, 72 MiB, before the scan can hold it to its page.
   A node that lied about a body's length could make a client allocate that much a page before the
-  scan refused it ([item 388](../appendix/known-issues.md)).
+  scan refused it ([item 388](../appendix/known-issues.md)).~~ Since
+  [Resolved #388](../appendix/resolved/scan-body-held-to-its-page.md) **the reader holds a body to its own
+  page's bound** before it allocates, the bound a page's slot carries (`Shoal::track_page`); a body past
+  it is dropped unassembled and the scan ends by name.
 - **A scan asks two pages an executor, and a node serves eight a connection**: on a node of more
   than a few executors the pages past eight are shed and asked again
   ([item 386](../appendix/known-issues.md)).

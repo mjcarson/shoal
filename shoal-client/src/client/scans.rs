@@ -946,8 +946,9 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             }
             Err(error) => return Err(error),
         };
-        // held to the page that asked it before anything of its body is read
-        let max_body = (u64::from(page.answer_bound()) * 2 + 64 * 1024 * 1024).min(SCAN_BODY_BOUND);
+        // held to the page that asked it before anything of its body is read, by the bound its
+        // reader held the body to before allocating it (item 388)
+        let max_body = page_body_bound(&page);
         answer
             .check_against(&page, max_body)
             .map_err(|why| Errors::Protocol(ProtocolError::MalformedScan(why)))?;
@@ -1060,6 +1061,22 @@ fn share(stream: ScanStream, parts: usize) -> Vec<ScanStream> {
     }
 }
 
+/// The most a page's answer may carry of a body: twice the answer bytes it asked, since a page
+/// may pass its bound by the partition it was reading, and the largest row a node admits past
+/// that, never more than any page's body may be
+///
+/// The reader holds a declared body to this before it allocates a byte of it, and the scan holds
+/// the answer to it again before it reads one, so the two never disagree
+/// ([item 388](../../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md)).
+///
+/// # Arguments
+///
+/// * `page` - The page
+fn page_body_bound(page: &ScanPage) -> u64 {
+    // a row's 64 MiB past twice the answer, the most a node's frame admits of one
+    (u64::from(page.answer_bound()) * 2 + 64 * 1024 * 1024).min(SCAN_BODY_BOUND)
+}
+
 /// Ask one page once and wait for its whole answer
 ///
 /// # Arguments
@@ -1073,7 +1090,8 @@ fn share(stream: ScanStream, parts: usize) -> Vec<ScanStream> {
 /// is cancelled on the connection that owes it.
 async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(ScanAnswer, AlignedVec, u32), Errors> {
     let mut id = page.page;
-    let (tx, rx) = client.track_response(&mut id, true)?;
+    // its slot, with the most its body may be, which its reader holds the body to (item 388)
+    let (tx, rx) = client.track_page(&mut id, page_body_bound(page))?;
     // from here the page is cancelled wherever this ask ends early: dropped with its scan, or
     // given up at its wait
     let mut guard = CancelOnDrop {
