@@ -55,7 +55,8 @@ deployment holds what it asked for ([F151](../../features/scan-wire-version.md))
 ## Still open
 
 A cluster bootstrapped by hand, not by `shoaladm`, has its seeded `scan` granted again only by its operator, told of
-it by the warning.
+it by the warning. ~~A `shoaladm` bootstrap whose activation failed loses them for good~~ since
+[Resolved #419](scan-regrant-on-activate.md) `upgrade --activate` grants them again once the scans' wire is active.
 
 ## Tests
 

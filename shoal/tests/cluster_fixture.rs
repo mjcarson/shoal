@@ -32110,16 +32110,18 @@ async fn a_get_at_one_never_reads_a_learners_copy() -> Result<(), FixtureError> 
     Ok(())
 }
 
-/// A copy a few entries behind a page's floor answers once it applied them; one behind it past
-/// `FLOOR_WAIT` refuses its group's tablets `Unavailable`; and a frozen one, or one whose log is far
-/// short of the floor, refuses at once ([F152](../../docs/src/features/cluster-scan-pages.md))
+/// A copy a few entries behind a page's floor answers once it applied them; one behind a floor it has
+/// heard of nothing near refuses its group's tablets `Unavailable` within a replication round; and a
+/// frozen one, or one whose log is far short of the floor, refuses at once
+/// ([F152](../../docs/src/features/cluster-scan-pages.md), [Resolved #417](../../docs/src/appendix/resolved/floor-wait-held-to-what-is-heard.md))
 ///
 /// Three nodes at a factor of three, the scans' wire version activated, a key in a group node zero
 /// leads and node one follows. A page asked of node one at a floor one past its copy's boundary,
-/// a write through node zero sent 30 ms after it, waits for the write's entry and answers at or past
-/// the floor. One at a floor a thousand entries past waits `FLOOR_WAIT` and refuses the tablet; one
-/// far past its log refuses at once; and with node one under its append reserve, so its copy takes no
-/// entries, one at a floor one past refuses at once. Each is counted.
+/// a write through node zero sent 10 ms after it, waits for the write's entry and answers at or past
+/// the floor. One at a floor a thousand entries past anything its copy has heard of waits no longer
+/// than `FLOOR_UNHEARD_WAIT` and refuses the tablet; one far past its log refuses at once; and with
+/// node one under its append reserve, so its copy takes no entries, one at a floor one past refuses
+/// at once. Each is counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_waits_briefly_for_its_floor_then_refuses() -> Result<(), FixtureError> {
     use shoal::shared::protocol::error::ErrorCode;
@@ -32160,14 +32162,16 @@ async fn a_page_waits_briefly_for_its_floor_then_refuses() -> Result<(), Fixture
         let page = at_floor(here + 1);
         tokio::spawn(async move { client1.ask_scan_page(&page).await })
     };
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
     write_note(&addr0, key, "second").await.map_err(ok)?;
     let (waited, _) = asked.await.expect("the page's task").map_err(ok)?;
     assert_eq!(refusal_of(&waited, tablet), None, "a copy an entry behind refused: {waited:?}");
     let boundary = boundary_of(&waited, &group).expect("the group is named");
     assert!(boundary > here, "a page was read at {boundary}, below its floor of {}", here + 1);
     wait_client_figure(&mut cluster, 1, "floor_waits", 1, Duration::from_secs(20))?;
-    // a thousand past: refused once FLOOR_WAIT is out, and counted as given up
+    // a thousand past anything its copy has heard of: refused within a replication round, not the
+    // 250 ms a floor it has heard of is waited for, so such a page holds a waiting place briefly
+    // (Resolved #417), and counted as given up
     let here = boundary_at(&client1, tablet, &group).await?;
     let started = Instant::now();
     let (refused, _) = client1.ask_scan_page(&at_floor(here + 1_000)).await.map_err(ok)?;
@@ -32175,8 +32179,8 @@ async fn a_page_waits_briefly_for_its_floor_then_refuses() -> Result<(), Fixture
     assert_eq!(refusal_of(&refused, tablet), Some(ErrorCode::Unavailable), "{refused:?}");
     assert!(boundary_of(&refused, &group).is_none(), "{refused:?}");
     assert!(
-        took >= Duration::from_millis(250) && took < Duration::from_secs(5),
-        "a copy behind its floor refused after {took:?}"
+        took < Duration::from_millis(200),
+        "a copy behind a floor it has heard of nothing near refused after {took:?}"
     );
     wait_client_figure(&mut cluster, 1, "floor_waits_given_up", 1, Duration::from_secs(20))?;
     // far past its log: refused at once
@@ -32186,7 +32190,8 @@ async fn a_page_waits_briefly_for_its_floor_then_refuses() -> Result<(), Fixture
     assert!(started.elapsed() < Duration::from_millis(250), "a floor far past the log was waited for");
     // a copy that takes no entries, its node under the append reserve, refuses at once; the node
     // reads its free bytes once a second, so the page is asked until it has read them, and every
-    // answer before then is a wait given up
+    // answer before then is a wait given up, a floor it has heard of nothing near waited for a
+    // replication round (Resolved #417), so only an answer quicker than half of that is the refusal
     let low = cluster.node_mut(1).command("FREE_BYTES 104857600")?;
     assert!(low.get("ok").is_some(), "{low}");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -32195,7 +32200,7 @@ async fn a_page_waits_briefly_for_its_floor_then_refuses() -> Result<(), Fixture
         let (frozen, _) = client1.ask_scan_page(&at_floor(here + 1)).await.map_err(ok)?;
         let took = started.elapsed();
         assert_eq!(refusal_of(&frozen, tablet), Some(ErrorCode::Unavailable), "{frozen:?}");
-        if took < Duration::from_millis(250) {
+        if took < shoal::server::shard::scan::FLOOR_UNHEARD_WAIT / 2 {
             break;
         }
         assert!(Instant::now() < deadline, "a frozen copy still waited {took:?} before it refused");
@@ -33181,6 +33186,64 @@ async fn a_scan_resumes_from_its_token_after_the_client_restarts() -> Result<(),
     pages.extend(pages_of(&mut scan, usize::MAX).await?);
     assert_eq!(keys_once(&pages).len(), writes.len());
     assert_oracle(&scan_history(&writes, &pages, base), "scan-resumed");
+    Ok(())
+}
+
+/// A scan read while a rebalance moves sets onto a spare hands every note out once, its tablets
+/// followed to the copies each move leaves, and its history passes the oracle: M25's exit's scan
+/// through a rebalance with P20 checked ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes placed and a spare at equal weights, the scans' wire version activated, ten notes in
+/// each of twenty-four tablets. A scan of them from any copy, in small pages, is read a page at a time
+/// while a rebalance plan moves sets onto the spare, and the rest once the plan is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_survives_a_rebalance() -> Result<(), FixtureError> {
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = three_placed_one_spare(
+        Cluster::builder()
+            .write_timeout(Duration::from_secs(3))
+            .query_deadline(Duration::from_secs(3))
+            .retire_after(Duration::from_secs(1))
+            .catchup_lag(0)
+            .detector_interval_ms(200)
+            .plan_interval(Duration::from_millis(500))
+            .moves_per_node(3),
+    )
+    .await?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let walked: std::collections::BTreeSet<u16> = (700..724).collect();
+    let writes = write_walked(&addr0, &walked, 10, 45_000).await?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    let client = routed(&addr0).await?;
+    let base = Instant::now();
+    let mut scan = client
+        .scan(cluster::schema::NoteScan::new())
+        .tablets(walked.iter().copied().collect())
+        .copies(Prefer::Voters)
+        .page(2, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    let mut pages = pages_of(&mut scan, 4).await?;
+    // the rebalance, the scan read a page at a time while it moves sets onto the spare
+    let plan = plan_as_process(&mut cluster, 0, "REBALANCE")?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let record = plan_record_via(&mut cluster, 0, plan)?;
+        if record["phase"] == "Done" {
+            assert!(record["outcome"]["Completed"].is_object(), "{record}");
+            assert!(record["outcome"]["Completed"]["moved"].as_u64().unwrap_or(0) > 0, "{record}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the rebalance never finished: {record}");
+        pages.extend(pages_of(&mut scan, 1).await?);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pages.extend(pages_of(&mut scan, usize::MAX).await?);
+    assert_eq!(keys_once(&pages).len(), writes.len(), "{:?}", scan.stats());
+    assert_oracle(&scan_history(&writes, &pages, base), "scan-rebalanced");
     Ok(())
 }
 

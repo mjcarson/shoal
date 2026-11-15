@@ -747,6 +747,34 @@ and a spec from before reads back as the walk, its digest where it was; `--scan-
 voters, and each page is recorded under the member that answered it and whether it led, as X38's report reads them. Its
 three tests take the count to 3,336.
 
+**The workspace run and the security review are done** (2026-11-15). The run passed whole, 3,336 tests and none
+failing. Two fresh readers then reviewed the gate's changes, one the client half and one the node's. They found eight
+defects, now fixed and green, each reproduced by a test first where a test can reach it:
+
+- a client that sends no cancels kept a page left to a connection that ended, with its socket
+  ([Resolved #412](../../appendix/resolved/left-page-slot-forgotten.md));
+- a page's ask read its connection's stopped reader only after the pool's return had cleared it
+  ([#413](../../appendix/resolved/stopped-reader-checked-before-return.md));
+- a scan took a map of another cluster, and counted a member's copy as often as a frame named it
+  ([#414](../../appendix/resolved/cluster-scan-held-to-its-cluster.md));
+- a page was judged only by the groups its answer named, and one member's older build ended the scan
+  ([#415](../../appendix/resolved/cluster-scan-answers-judged-whole.md));
+- a floor nothing had committed held a shard's waiting place for 250 ms
+  ([#417](../../appendix/resolved/floor-wait-held-to-what-is-heard.md));
+- a page could ask 255 barriers ([#418](../../appendix/resolved/page-barriers-capped.md));
+- a failed activation lost a bootstrap's `scan` grants for good ([#419](../../appendix/resolved/scan-regrant-on-activate.md));
+- every new connection of a node that authenticates nobody swept every holder's count
+  ([#420](../../appendix/resolved/holders-swept-in-batches.md)).
+
+Three older defects the readers met are filed under *Found on the way, any time*:
+
+- [item 416](../../appendix/known-issues.md), F74's: a member whose name failed to resolve once;
+- [item 421](../../appendix/known-issues.md), F45's: a node naming users that requires none;
+- [item 422](../../appendix/known-issues.md), F115's: the admin walk's refusal naming its admins.
+
+The exit's scan through a rebalance onto a spare, held to the oracle, is in beside the failure rows. With it the
+review's tests take the count to 3,343. The reference cell before and after on titan is left of the box.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -790,11 +818,22 @@ flowchart LR
     end
     Fail["✅ A kill, a move, a restart,<br>held to the oracle"]:::done
     F154["✅ F154 The bench on<br>client pages"]:::done
+    subgraph review25["Found by M25's security review"]
+        direction TB
+        I412["✅ Item 412: a page left to a connection<br>that ended kept its slot"]:::done
+        I413["✅ Item 413: a stopped reader<br>read too late"]:::done
+        I414["✅ Item 414: a scan took another<br>cluster's map"]:::done
+        I415["✅ Item 415: an answer judged by<br>the groups it named"]:::done
+        I417["✅ Item 417: a floor nothing committed<br>held a waiting place"]:::done
+        I418["✅ Item 418: a page's barriers<br>uncapped"]:::done
+        I419["✅ Item 419: a failed activation<br>lost the scan grants"]:::done
+        I420["✅ Item 420: every connection swept<br>every holder"]:::done
+    end
     Close25["The workspace run, a review,<br>the cell before and after"]
     Exit25["The exit's rounds<br>on the lab"]
     M25["M25 Scans across<br>a cluster"]
     M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> review152 --> F153a --> F153b
-    F153b --> I401 --> I402 --> review153 --> Fail --> F154 --> Close25 --> Exit25 --> M25
+    F153b --> I401 --> I402 --> review153 --> Fail --> F154 --> review25 --> Close25 --> Exit25 --> M25
 ```
 
 ## The work beside the gates
@@ -939,6 +978,9 @@ flowchart LR
         O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
         O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
         O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
+        I416["Item 416: a member whose name failed<br>to resolve once routed by endpoints"]
+        I421["Item 421: users named, none required:<br>an unauthenticated connection holds all"]
+        I422["Item 422: the admin walk's refusal<br>names the admins"]
     end
 ```
 
@@ -1397,6 +1439,14 @@ flowchart TB
         I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
         Fail["✅ A kill, a move, a restart,<br>held to the oracle"]:::done
         F154["✅ F154 The bench on<br>client pages"]:::done
+        I412["✅ Item 412: a page left to a connection<br>that ended kept its slot"]:::done
+        I413["✅ Item 413: a stopped reader<br>read too late"]:::done
+        I414["✅ Item 414: a scan took another<br>cluster's map"]:::done
+        I415["✅ Item 415: an answer judged by<br>the groups it named"]:::done
+        I417["✅ Item 417: a floor nothing committed<br>held a waiting place"]:::done
+        I418["✅ Item 418: a page's barriers<br>uncapped"]:::done
+        I419["✅ Item 419: a failed activation<br>lost the scan grants"]:::done
+        I420["✅ Item 420: every connection swept<br>every holder"]:::done
         Close25["The workspace run, a review,<br>the cell before and after"]
         Exit25["The exit's rounds<br>on the lab"]
     end
@@ -1473,6 +1523,9 @@ flowchart TB
         O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
         O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
         O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
+        I416["Item 416: a member whose name failed<br>to resolve once routed by endpoints"]
+        I421["Item 421: users named, none required:<br>an unauthenticated connection holds all"]
+        I422["Item 422: the admin walk's refusal<br>names the admins"]
     end
     subgraph anytime["Optional, any time"]
         direction LR
@@ -1534,7 +1587,8 @@ flowchart TB
     Q39 --> m25steps
     I387 --> m25steps
     Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> I405 --> I406 --> I407 --> F153a --> F153b
-    F153b --> I401 --> I402 --> I408 --> I409 --> I410 --> I411 --> Fail --> F154 --> Close25 --> Exit25
+    F153b --> I401 --> I402 --> I408 --> I409 --> I410 --> I411 --> Fail --> F154 --> I412 --> I413 --> I414
+    I414 --> I415 --> I417 --> I418 --> I419 --> I420 --> Close25 --> Exit25
     m25steps --> M25
     M25 --> after25
     X19 --> Apart --> M26

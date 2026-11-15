@@ -21,7 +21,8 @@ F145's, and a scan of a standalone node takes F145's path unchanged.
 - **At its start it knows what it reads.** It waits for the first map the client's node pushes (`ROUTES_WAIT`, five
   seconds, at once when the client is connected): a map that places nothing is a standalone node's, and a route table is
   a cluster's. A client of a cluster pinned to its endpoints is refused by name, since its endpoints hold some of the
-  copies. A resumed token is held to the cluster it was taken in (`WrongCluster`), and the session tokens it is held
+  copies. A resumed token is held to the cluster it was taken in (`WrongCluster`), as every map the scan is pushed is
+  ([Resolved #414](../appendix/resolved/cluster-scan-held-to-its-cluster.md)), and the session tokens it is held
   after to at most sixteen, its table and its cluster. Its level is resolved once: the one it names, else the table's
   policy as the map has it, `Quorum` where the table's reads go to its leaders and `One` else; its token keeps it, so
   a policy changed under the scan, or before its resume, moves none of its pages.
@@ -148,7 +149,10 @@ and some at the other, and a token resumed elsewhere at whatever the policy is t
 - **Nothing a scan waits for is in the past once it has asked**, and **no tablet is refused past the scan's patience
   without the scan ending by name.**
 - **Every stream takes from its own lane before any takes from another's.**
-- **A client pinned to its endpoints never scans a cluster.**
+- **A client pinned to its endpoints never scans a cluster**, and **a scan reads one cluster's copies**, ending by name
+  when its client is pushed another's (Resolved #414).
+- **Every group a page read is judged against its floor**, named in its answer or the page dropped, and **a member on a
+  build that cannot answer a scan is routed around** ([Resolved #415](../appendix/resolved/cluster-scan-answers-judged-whole.md)).
 - **A scan's level, once resolved, is every page's and its token's.**
 
 ## Performance
@@ -186,9 +190,11 @@ cluster's scan costs beside the reference cell is measured by M25's exit.
 | `a_scan_never_reads_below_its_groups_floor` (`cluster_fixture.rs`) | A copy left behind its group's floor is read below it, as the oracle judges it |
 | `a_scan_never_reads_a_learner` (`cluster_fixture.rs`) | A move's learner answers a scan's page |
 | `a_scan_resumes_from_its_token_after_the_client_restarts` (`cluster_fixture.rs`) | A resumed scan on a fresh client repeats or misses a note, or its token keeps no cluster or floor |
+| `a_scan_survives_a_rebalance` (`cluster_fixture.rs`) | A scan read while a rebalance moves sets onto a spare misses or repeats a note, or its history fails the oracle: the exit's scan through a rebalance with P20 checked |
 
 The eight tests of F153's review are on [Resolved #408](../appendix/resolved/cluster-scan-spin.md) to
-[#411](../appendix/resolved/cluster-scan-facts-and-streams.md).
+[#411](../appendix/resolved/cluster-scan-facts-and-streams.md), and the security review's four on
+[#414](../appendix/resolved/cluster-scan-held-to-its-cluster.md) and [#415](../appendix/resolved/cluster-scan-answers-judged-whole.md).
 
 ## Related
 

@@ -1808,6 +1808,15 @@ impl<S: QuerySupport> Shoal<S> {
             .sum()
     }
 
+    /// How many slots this client keeps for answers it is owed or waits for, every query's and every
+    /// scan page's, for the tests that hold a client to forgetting what nothing will answer
+    /// ([Resolved #412](../../../docs/src/appendix/resolved/left-page-slot-forgotten.md))
+    #[doc(hidden)]
+    #[must_use]
+    pub fn channel_slots(&self) -> usize {
+        self.channel_map.pin().len()
+    }
+
     /// Where this client sends its queries
     /// ([F74](../../../docs/src/features/client-routing.md))
     #[must_use]
@@ -4073,10 +4082,19 @@ impl TcpProxy {
                     })
                     .map(|(_, waiter)| waiter.tx.clone())
                     .collect(),
-                // a stream bundle's slot is released by nobody else, so it goes with the failure
+                // a stream bundle's slot is released by nobody else, so it goes with the failure, as
+                // does a scan page's its client left to this reader without a cancel, which nothing
+                // will answer now (Resolved #412)
                 owing
                     .iter()
-                    .filter(|(_, waiter)| waiter.bundle)
+                    .filter(|(_, waiter)| {
+                        waiter.bundle
+                            || (waiter.page.is_some()
+                                && waiter
+                                    .open
+                                    .as_ref()
+                                    .is_some_and(|open| !open.load(Ordering::Acquire)))
+                    })
                     .map(|(id, _)| *id)
                     .collect(),
             )

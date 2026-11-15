@@ -49,7 +49,8 @@ its place, since nothing will answer it.
 
 ## Still open
 
-Nothing.
+~~Nothing.~~ A left slot outlived a connection that ended before its answer came, until
+[Resolved #412](left-page-slot-forgotten.md).
 
 ## Tests
 

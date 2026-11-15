@@ -39,7 +39,11 @@ On the executor hosting a page's tablets, before the page takes a place in its s
   through a get's barrier (its own handle when it leads, `ReplicateKind::ReadBarrier` to its leader when it follows, a
   lease only where `lease_reads` holds one), then its copy's apply through its need, a barrier's or a floor's, at most
   `FLOOR_WAIT` (250 ms), a frozen copy or one far short refused at once
-  ([Resolved #406](../appendix/resolved/scan-barrier-apply-bounded.md)). The waits end the moment the page's waiter
+  ([Resolved #406](../appendix/resolved/scan-barrier-apply-bounded.md)); a floor past everything the copy has heard of, its
+  last log entry and the commit its leader last reported, at most `FLOOR_UNHEARD_WAIT` (50 ms), and one far past that
+  refused at once ([Resolved #417](../appendix/resolved/floor-wait-held-to-what-is-heard.md)). A page takes at most
+  `MAX_PAGE_BARRIERS` (64) barriers, a group past them refused for now
+  ([Resolved #418](../appendix/resolved/page-barriers-capped.md)). The waits end the moment the page's waiter
   gives it up or its client cancels it. The task tells the waiter it moved, draws again in its turn, and posts the page
   back to its host with what each group came to (`Waited`), which reads it without waiting again, its deadline still
   counted from its first admission: a group whose wait failed, or a copy that went back under its need meanwhile,
@@ -112,7 +116,9 @@ capture of the group in the page is at or past.
 - **Nothing awaits on a shard's loop**: every wait is a task's, the page holding no place in its class meanwhile.
 - **A group's boundary is at or past its need**, and every capture of it in the page at or past its boundary.
 - **No principal holds more than half of a shard's waiting places, and a page that is gone holds none.**
-- **A page's copy is waited for at most `FLOOR_WAIT` once its need is known**, a barrier's or a floor's.
+- **A page's copy is waited for at most `FLOOR_WAIT` once its need is known**, a barrier's or a floor's, and **a floor
+  past what its copy has heard of no longer than a replication round** (Resolved #417).
+- **No page asks more barriers than a client's own page would** (Resolved #418).
 
 ## Performance
 

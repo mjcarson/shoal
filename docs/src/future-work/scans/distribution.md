@@ -387,6 +387,7 @@ node by the fixture, which checks every partition is handed out once.
 | `a_page_waits_briefly_for_its_floor_then_refuses` | M25 | Since Q38: a copy a few entries behind a floor answers once it has applied them; one behind it past 250 ms refuses `Unavailable` ~~with its applied index~~ (the index logged and counted on the node since [M25's amendments](contract.md#amended-at-m25s-plan-2026-11-15)), and a frozen one refuses at once |
 | `a_failed_barrier_refuses_its_groups_tablets_for_now` | M25 | Since Q38: at `Quorum` a group whose leader cannot confirm a barrier has its tablets refused `Unavailable`, and the page's other groups are answered |
 | `a_scan_resumes_from_its_token_after_the_client_restarts` | M25 | A fresh client with the token finishes the scan, nothing twice and nothing missed |
+| `a_scan_survives_a_rebalance` | M25 | Since M25's plan: a scan read while a rebalance moves sets onto a spare hands every note out once, its history held to the oracle (the exit's scan through a rebalance with P20 checked) |
 
 ## Related
 

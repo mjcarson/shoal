@@ -984,6 +984,120 @@ async fn a_client_sending_no_cancels_keeps_a_pages_place_until_its_answer() -> R
     Ok(())
 }
 
+/// A forwarder between a client and a node that passes everything on until it is told to cut every
+/// connection it carries, as a lost link ends them
+struct Cutter {
+    /// The address a client dials
+    addr: String,
+    /// Told once every connection is to end
+    cut: Arc<tokio::sync::Notify>,
+    /// The loop accepting connections
+    acceptor: JoinHandle<()>,
+}
+
+impl Cutter {
+    /// Start a forwarder to a node
+    ///
+    /// # Arguments
+    ///
+    /// * `server` - The node every connection is joined to
+    async fn start(server: &str) -> Result<Self, TestError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let cut = Arc::new(tokio::sync::Notify::new());
+        let (server, told) = (server.to_owned(), cut.clone());
+        let acceptor = tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                let (server, told) = (server.clone(), told.clone());
+                tokio::spawn(async move {
+                    let Ok(outbound) = TcpStream::connect(&server).await else {
+                        return;
+                    };
+                    let (mut from_client, mut to_server) = (inbound, outbound);
+                    // both ways until either ends or the cut comes, which drops both sockets
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut from_client, &mut to_server) => {}
+                        () = told.notified() => {}
+                    }
+                });
+            }
+        });
+        Ok(Cutter { addr, cut, acceptor })
+    }
+
+    /// End every connection it carries now
+    fn cut(&self) {
+        self.cut.notify_waiters();
+    }
+}
+
+impl Drop for Cutter {
+    /// Stop accepting
+    fn drop(&mut self) {
+        self.acceptor.abort();
+    }
+}
+
+/// A client that sends no cancels forgets a page it left to its connection's reader once that
+/// connection ends, its slot and the connection with it, though the answer never came
+/// ([Resolved #412](../../docs/src/appendix/resolved/left-page-slot-forgotten.md))
+///
+/// A node of one executor, its scan pages held before their reads, and a client built to send no
+/// cancels, through a forwarder. A scan's page reaches its reads and the scan is dropped, its slot left
+/// to the reader; the forwarder then cuts the connection, and the client holds no slot and no place.
+#[tokio::test]
+async fn a_client_sending_no_cancels_forgets_a_left_page_when_its_connection_ends() -> Result<(), TestError> {
+    use shoal::shared::protocol::admin::WalkClass;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.cores = Some(1);
+    let (direct, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
+    let rows: Vec<Film> = (0..200).map(|id| film(id, 1_000)).collect();
+    load(&direct, &rows).await?;
+    drop(direct);
+    let cutter = Cutter::start(&pool.bound_addr().to_string()).await?;
+    let streams = shoal::client::StreamConfig {
+        scan_connections: 1,
+        ..shoal::client::StreamConfig::default()
+    };
+    let client = Shoal::<DriveDbClient>::builder()
+        .endpoint(&cutter.addr)
+        .streams(streams)
+        .cancel_abandoned(false)
+        .build()
+        .await?;
+    // a page held before its reads, its scan polled until it is there, then abandoned
+    let table = TableId::of("Film").0;
+    faults::hold_walk_reads(table, WalkClass::Scan, true);
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    let polled = tokio::time::timeout(Duration::from_millis(300), scan.next_page()).await;
+    assert!(polled.is_err(), "a held page was answered");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while faults::walk_reads_waiting() == 0 {
+        assert!(Instant::now() < deadline, "the page never reached its reads");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(scan);
+    assert_eq!(client.scan_pages_owed(), 1, "the left page's place was given back before its node");
+    // the connection that owed it ends, its page still held on the node
+    cutter.cut();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut forgotten = false;
+    while Instant::now() < deadline {
+        if client.channel_slots() == 0 && client.scan_pages_owed() == 0 {
+            forgotten = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (slots, places) = (client.channel_slots(), client.scan_pages_owed());
+    faults::hold_walk_reads(table, WalkClass::Scan, false);
+    assert!(forgotten, "a page left to a connection that ended kept {slots} slots and {places} places");
+    drop(pool);
+    Ok(())
+}
+
 /// A scan whose caller pauses holds no place on a connection its answers have left
 /// ([item 386](../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
 ///

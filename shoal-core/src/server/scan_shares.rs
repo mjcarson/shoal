@@ -193,6 +193,9 @@ impl FairShare {
     }
 }
 
+/// The fewest counts the map of principals' holds keeps before it forgets those nothing holds
+const SWEEP_FLOOR: usize = 64;
+
 /// The most of a node's scan budget one principal's answered and unwritten pages may hold, as a part
 /// of the budget: a half, so the pages of every other principal always have the rest
 pub const PRINCIPAL_HELD_SHARE: u64 = 2;
@@ -206,6 +209,10 @@ pub const PRINCIPAL_HELD_SHARE: u64 = 2;
 pub struct PrincipalHolds {
     /// Each principal's count, held weakly
     by: Mutex<HashMap<ScanPrincipal, Weak<AtomicU64>>>,
+    /// How many counts the map held after it last forgot those nothing holds, which the next sweep
+    /// waits for it to double past, so a new connection's count costs every shard no walk of them all
+    /// ([Resolved #420](../../../docs/src/appendix/resolved/holders-swept-in-batches.md))
+    swept: std::sync::atomic::AtomicUsize,
 }
 
 impl PrincipalHolds {
@@ -223,11 +230,21 @@ impl PrincipalHolds {
         if let Some(count) = by.get(who).and_then(Weak::upgrade) {
             return count;
         }
-        // otherwise a new one, and every count nothing holds forgotten
-        by.retain(|_, count| count.strong_count() > 0);
+        // otherwise a new one, and every count nothing holds forgotten once the map has doubled since
+        // that was last done, a walk of them all amortized over the counts made between
+        if by.len() >= (2 * self.swept.load(Ordering::Relaxed)).max(SWEEP_FLOOR) {
+            by.retain(|_, count| count.strong_count() > 0);
+            self.swept.store(by.len(), Ordering::Relaxed);
+        }
         let count = Arc::new(AtomicU64::new(0));
         by.insert(who.clone(), Arc::downgrade(&count));
         count
+    }
+
+    /// How many counts the map holds, those nothing holds included, which a test reads
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        self.by.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// How many principals have a count, which a test reads
@@ -415,11 +432,31 @@ mod tests {
         assert_eq!(second.load(Ordering::Acquire), 4 << 20);
         drop(answer);
         assert_eq!(second.load(Ordering::Acquire), 0);
-        // another principal's is its own, and one nothing holds is forgotten at the next count made
+        // another principal's is its own, and one nothing holds is counted no more
         let other = holds.of(&ScanPrincipal::Anonymous);
         assert!(!std::sync::Arc::ptr_eq(&first, &other));
         drop((first, second));
         let _again = holds.of(&ScanPrincipal::Internal);
         assert_eq!(holds.principals(), 2);
+    }
+
+    /// Connections that come and go, each a holder of its own on a node that authenticates nobody,
+    /// leave the map of holds bounded, swept only once it doubles, and a live holder's count kept
+    /// ([Resolved #420](../../../docs/src/appendix/resolved/holders-swept-in-batches.md))
+    #[test]
+    fn holders_that_come_and_go_are_swept_as_the_map_doubles() {
+        let holds = PrincipalHolds::default();
+        let kept = holds.of(&ScanPrincipal::Connection(uuid::Uuid::new_v4()));
+        let mut most = 0;
+        for _ in 0..1_000 {
+            let gone = holds.of(&ScanPrincipal::Connection(uuid::Uuid::new_v4()));
+            drop(gone);
+            most = most.max(holds.entries());
+        }
+        // never past twice the floor the map is swept at
+        assert!(most <= 2 * super::SWEEP_FLOOR, "the map held {most} counts");
+        // and the live one is the one it hands out again
+        assert_eq!(holds.principals(), 1);
+        drop(kept);
     }
 }

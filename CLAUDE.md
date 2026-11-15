@@ -1672,10 +1672,17 @@ cargo test -p shoal --test scans a_client_sending_no_cancels_keeps_a_pages_place
 # barrier, a page timed where its floors are held, and at most eight streams an executor
 # and M25's failure rows, each held to M22's oracle from the driver's page facts (`scan_history`): a copy killed under a
 # page (`HOLD_WALK_READS` holds it there), a move of the tablets' set, a copy left behind its floor, a move's learner, and
-# a resume on a fresh client
+# a resume on a fresh client; and the exit's scan through a rebalance onto a spare
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_scan_survives_a_copy_killed_under_a_page \
     a_scan_survives_a_move_of_its_tablets a_scan_never_reads_below_its_groups_floor a_scan_never_reads_a_learner \
-    a_scan_resumes_from_its_token_after_the_client_restarts
+    a_scan_resumes_from_its_token_after_the_client_restarts a_scan_survives_a_rebalance
+# M25's security review (Resolved #412 to #415, #417 to #420): a page left to a connection that ended forgotten with it, a
+# scan ended by another cluster's map and judged by every group it read, a member on an older wire routed around (their
+# rows in `scans::cluster` above), a floor past what its copy has heard of waited a round (`FLOOR_UNHEARD_WAIT`, F152's
+# floor row), a page's barriers capped at 64, `upgrade --activate` granting the inventory's `scan` again, and the holds
+# swept as their map doubles
+cargo test -p shoal --test scans a_client_sending_no_cancels_forgets_a_left_page_when_its_connection_ends
+cargo test -p shoal-core --lib holders_that_come_and_go_are_swept_as_the_map_doubles
 # the bench scans through client pages (F154) unless `--scan-path walk` names the admin walk, a cluster's through a
 # client routed by topology, a spec naming no path read back as the walk; `--scan-copies leaders` beside followers and
 # voters; every page recorded under the member that answered it and whether it led

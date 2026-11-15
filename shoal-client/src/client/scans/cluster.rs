@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use shoal_proto::client::Errors;
 use shoal_proto::shared::identity::{NodeId, TableId};
+use shoal_proto::shared::placement::tablet_of;
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::protocol::scan::{
@@ -436,6 +437,10 @@ impl ClusterState {
         for (member, addr) in routes.copies(usize::from(tablet)) {
             let node = routes.members[usize::from(member)].node;
             let at = self.member_index(node);
+            // a member a frame names twice holds one copy of the tablet (Resolved #414)
+            if slots.iter().any(|(held, _): &(usize, u16)| *held == at) {
+                continue;
+            }
             holders.push(Holder {
                 member: at,
                 follows: Some(node) != leader,
@@ -443,6 +448,16 @@ impl ClusterState {
             slots.push((at, addr.shard));
         }
         LaneTablet { tablet, holders, slots }
+    }
+
+    /// A tablet's copies as this scan would deal it now, for a test
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[cfg(test)]
+    pub(super) fn holders_for_tests(&mut self, tablet: u16) -> Vec<Holder> {
+        self.lane_tablet(tablet).holders
     }
 
     /// Give every member's executor that a lane holds a copy on the streams it has none of yet
@@ -553,6 +568,19 @@ impl ClusterState {
         if routes.version <= self.routes.version {
             return Ok(());
         }
+        // a map of another cluster, as a cluster made again on the same addresses pushes, reads
+        // another cluster's copies under this one's floors: the scan ends by name (Resolved #414)
+        if routes.cluster != self.routes.cluster {
+            return Err(Errors::Server {
+                query_id: None,
+                index: None,
+                code: ErrorCode::WrongCluster,
+                msg: format!(
+                    "a scan of cluster {} was pushed the map of cluster {}",
+                    self.routes.cluster.0, routes.cluster.0
+                ),
+            });
+        }
         let old = std::mem::replace(&mut self.routes, routes);
         // a tablet the new map puts in another group, as a member placed or one taken out does, is
         // asked its group again, so its floor is sent under the one it is in (Resolved #410)
@@ -662,6 +690,18 @@ impl ClusterState {
             self.lanes[member].push_front(lane);
             self.streams_wanted = true;
             return Ok(());
+        }
+        // every copy on a build before the scans' wire version: nothing will answer it, so the scan
+        // ends by that at once rather than at its patience (Resolved #415)
+        let every_copy_refused = lane.holders.iter().all(|holder| state.refused_by.contains(&holder.member));
+        if every_copy_refused && state.last.as_ref().is_some_and(|(code, _)| *code == ErrorCode::WireVersion) {
+            let (code, msg) = state.last.clone().unwrap_or((ErrorCode::WireVersion, String::new()));
+            return Err(Errors::Server {
+                query_id: None,
+                index: None,
+                code,
+                msg: format!("{msg}, by every copy of tablet {tablet}"),
+            });
         }
         // no copy can be asked now: past its patience the scan ends by what it last met
         if let Some(since) = state.refused_since {
@@ -1038,6 +1078,23 @@ impl ClusterState {
                 }
             }
         }
+        // a page that asked no groups names every group of the tablets it read, or it read one this
+        // scan cannot hold to its floor: dropped, its groups asked again (Resolved #415)
+        if !page.groups {
+            let named: BTreeSet<u64> = answer.groups.iter().map(|floor| floor.group).collect();
+            if let Some(reached) = answer.reached {
+                // truncation cannot happen: a tablet is below the count
+                #[allow(clippy::cast_possible_truncation)]
+                let stopped = tablet_of(reached) as u16;
+                dropped |= page
+                    .tablets
+                    .iter()
+                    .take_while(|tablet| *tablet <= stopped)
+                    .filter(|tablet| !answer.refused(*tablet))
+                    .filter_map(|tablet| self.group_of(tablet))
+                    .any(|group| !named.contains(&group));
+            }
+        }
         if dropped {
             // its tablets asked their groups again, since a page dropped read a group its floor was not
             // sent under, and its stream held off before it asks the copy behind again (Resolved #410)
@@ -1237,7 +1294,8 @@ impl ClusterState {
                 | ErrorCode::ConnectionLost
                 | ErrorCode::QuorumUnavailable
                 | ErrorCode::NotLeader
-                | ErrorCode::OutcomeUnknown),
+                | ErrorCode::OutcomeUnknown
+                | ErrorCode::WireVersion),
             ) => {
                 let why = format!("a page of this scan failed: {error}");
                 for tablet in std::mem::take(&mut self.streams[at].batch) {
@@ -1245,7 +1303,12 @@ impl ClusterState {
                 }
                 // a node no connection could be had to, or that answered nothing, is asked nothing for
                 // a while, so its other streams do not each wait out a page before their tablets move
-                if matches!(code, ErrorCode::ConnectionLost | ErrorCode::Timeout | ErrorCode::Unavailable) {
+                // a member on a build before the scans' wire version, as part way through a rolling
+                // upgrade, is asked nothing for a while too (Resolved #415)
+                if matches!(
+                    code,
+                    ErrorCode::ConnectionLost | ErrorCode::Timeout | ErrorCode::Unavailable | ErrorCode::WireVersion
+                ) {
                     self.suspend(member, now)?;
                 }
                 Ok(())

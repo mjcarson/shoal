@@ -360,6 +360,18 @@ impl Deployment {
                 }
             }
         }
+        // the inventory's grants of `scan`, which a bootstrap below the scans' wire version, or one
+        // whose activation or grants failed part way, committed without it, made whole once that wire
+        // is active: a grant of what is held changes nothing, so this is safe again and again
+        // (Resolved #419)
+        if activate {
+            let model = crate::cluster::poll(&shoal)
+                .await
+                .map_err(|error| eyre!(error))?;
+            if model.activated_wire >= u64::from(shoal::shared::protocol::SCAN_WIRE_VERSION) {
+                self.grant_seeded_scans(&shoal).await?;
+            }
+        }
         // and the schema, when this build's appends to the one the cluster committed and every
         // member runs it: an extension is the same boundary as an activation, so it is asked
         // for by the same flag (F93)

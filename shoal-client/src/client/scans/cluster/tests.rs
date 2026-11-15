@@ -866,3 +866,110 @@ fn a_pages_ask_is_timed_where_its_floors_are_held_and_its_streams_are_bounded() 
     // three members of two slots, at most eight streams each
     assert!(state.streams() <= 3 * 2 * 8, "{} streams", state.streams());
 }
+
+/// A map of another cluster, as a redeployed cluster's node on the same address pushes, ends the scan
+/// `WrongCluster` by name rather than reading another cluster's copies under this one's floors
+/// ([Resolved #414](../../../../../../docs/src/appendix/resolved/cluster-scan-held-to-its-cluster.md))
+#[test]
+fn a_map_of_another_cluster_ends_the_scan_by_name() {
+    let frame = frame();
+    let first = routes(&frame);
+    let tablets: TabletSet = (0..16u16).collect();
+    let mut state = scan(&first, ReadLevel::One, &tablets, Vec::new());
+    let mut other = frame.clone();
+    other.cluster = ClusterId::mint();
+    other.version += 1;
+    let Err(Errors::Server { code, .. }) = state.refresh(routes(&other), Instant::now()) else {
+        panic!("a scan took another cluster's map");
+    };
+    assert_eq!(code, ErrorCode::WrongCluster);
+}
+
+/// A frame naming one member's copy of a set twice deals the tablet to it once, its copies counted a
+/// member each ([Resolved #414](../../../../../../docs/src/appendix/resolved/cluster-scan-held-to-its-cluster.md))
+#[test]
+fn a_frame_naming_a_copy_twice_counts_it_once() {
+    use shoal_proto::shared::protocol::admin::ConfiguredSet;
+    let mut frame = frame();
+    let first = routes(&frame);
+    let tablet = 40u16;
+    // the set's first member named three times beside the others
+    let mut members: Vec<_> = first.replicas(usize::from(tablet)).to_vec();
+    members.insert(0, members[0]);
+    members.insert(0, members[0]);
+    frame.configurations = vec![ConfiguredSet {
+        tablets: vec![tablet],
+        members,
+        published_at: frame.version,
+    }];
+    let routes = routes(&frame);
+    let tablets: TabletSet = [tablet].into_iter().collect();
+    let mut state = scan(&routes, ReadLevel::One, &tablets, Vec::new());
+    let holders = state.holders_for_tests(tablet);
+    let members: BTreeSet<usize> = holders.iter().map(|holder| holder.member).collect();
+    assert_eq!(members.len(), holders.len(), "a member's copy was counted twice: {holders:?}");
+}
+
+/// A page that asked no groups, every one learned, whose answer leaves out a group it read is dropped
+/// and its groups asked again, never taken unjudged against that group's floor
+/// ([Resolved #415](../../../../../../docs/src/appendix/resolved/cluster-scan-answers-judged-whole.md))
+#[test]
+fn an_answer_leaving_out_a_group_it_read_is_dropped() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablet = 26u16;
+    let tablets: TabletSet = [tablet].into_iter().collect();
+    let mut state = scan(&routes, ReadLevel::One, &tablets, Vec::new());
+    let now = Instant::now();
+    // a first page learns the group and stops inside the tablet
+    let asks = state.next_asks(64, now).expect("patient");
+    let page = page_of(&asks[0]);
+    let mut answer = whole(&routes, &page, 10);
+    answer.reached = Some(tablet_range(tablet).0 + 1);
+    state.judge(&asks[0], &page, &answer, now).expect("no token");
+    state.take(&asks[0], &answer, &TabletSet::new(), true, now).expect("patient");
+    // the next asks no groups, and its answer reads the tablet naming no group
+    let asks = state.next_asks(64, now).expect("patient");
+    assert!(!asks[0].groups);
+    let page = page_of(&asks[0]);
+    let mut silent = whole(&routes, &page, 20);
+    silent.groups.clear();
+    assert_eq!(
+        state.judge(&asks[0], &page, &silent, now).expect("no token"),
+        Judged::Dropped,
+        "an answer that named no group of a tablet it read was taken"
+    );
+    // and the next page asks for its groups again
+    let later = now + Duration::from_secs(1);
+    assert!(state.next_asks(64, later).expect("patient")[0].groups);
+}
+
+/// A member whose build predates the scans' wire version, as one is part way through a rolling upgrade,
+/// is routed around: its page's tablets are asked of another copy, never ending the scan
+/// ([Resolved #415](../../../../../../docs/src/appendix/resolved/cluster-scan-answers-judged-whole.md))
+#[test]
+fn a_member_on_an_older_wire_is_routed_around() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = [27u16].into_iter().collect();
+    let mut state = scan(&routes, ReadLevel::One, &tablets, Vec::new());
+    let now = Instant::now();
+    let asks = state.next_asks(64, now).expect("patient");
+    let old = asks[0].node;
+    state
+        .failed(&asks[0], failure(ErrorCode::WireVersion), now)
+        .expect("a member on an older wire ends no scan");
+    let asks = state.next_asks(64, now).expect("patient");
+    assert_eq!(asks.len(), 1);
+    assert_ne!(asks[0].node, old, "the member on an older wire was asked again");
+    // and once every copy is on one, the scan ends by it at once, not at its patience
+    state
+        .failed(&asks[0], failure(ErrorCode::WireVersion), now)
+        .expect("another copy is left");
+    let asks = state.next_asks(64, now).expect("patient");
+    let ended = state.failed(&asks[0], failure(ErrorCode::WireVersion), now);
+    assert!(
+        matches!(ended, Err(Errors::Server { code: ErrorCode::WireVersion, .. })),
+        "a scan no copy can answer went on: {ended:?}"
+    );
+}

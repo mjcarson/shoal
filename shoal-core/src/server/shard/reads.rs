@@ -968,13 +968,17 @@ pub(super) async fn scan_wait_on_group<D: ShoalDatabase>(
         waits.barrier_ns += started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         need = need.max(index);
     }
-    // where the copy stands now
-    let (applied, last_log) = {
+    // where the copy stands now, and the furthest it has heard of: its last log entry, or the commit
+    // its leader last reported
+    let (applied, last_log, heard) = {
         let metrics = raft.metrics();
         let metrics = metrics.borrow_watched();
+        let last_log = metrics.last_log_index.unwrap_or(0);
+        let committed = metrics.cluster_committed.as_ref().map_or(0, |log_id| log_id.index);
         (
             metrics.last_applied.as_ref().map_or(0, |log_id| log_id.index),
-            metrics.last_log_index.unwrap_or(0),
+            last_log,
+            last_log.max(committed),
         )
     };
     if applied >= need {
@@ -987,14 +991,21 @@ pub(super) async fn scan_wait_on_group<D: ShoalDatabase>(
             format!("this copy of group {group} has applied {applied} of the {need} the page needs, and takes no entries while its node's storage is under the append reserve"),
         ));
     }
-    if need > last_log.saturating_add(super::scan::FLOOR_LOG_SLACK) {
+    if need > heard.saturating_add(super::scan::FLOOR_LOG_SLACK) {
         return Err(ResponseError::new(
             ErrorCode::Unavailable,
             format!("this copy of group {group} holds entries to {last_log}, far short of the {need} the page needs"),
         ));
     }
-    // the rest waited for briefly, and no longer than the page's deadline
-    let left = remaining(deadline).min(apply_within);
+    // the rest waited for briefly, and no longer than the page's deadline; a floor the page names past
+    // everything this copy has heard of no longer than a replication round, in which one a voter
+    // reached is heard of, so a floor nothing committed holds its waiting place briefly (Resolved #417)
+    let within = if floor > heard {
+        apply_within.min(super::scan::FLOOR_UNHEARD_WAIT)
+    } else {
+        apply_within
+    };
+    let left = remaining(deadline).min(within);
     if left.is_zero() {
         return Err(timeout(group, need));
     }

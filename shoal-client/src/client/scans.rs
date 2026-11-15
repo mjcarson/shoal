@@ -353,13 +353,14 @@ impl AskFront {
             }
         }
         super::owe_in(&self.channel_map, &id, &conn, 1, &tx);
+        // a connection whose reader already stopped will never answer, and nothing of this page is
+        // left to it: its slot goes and its place with the ask. Asked before the connection goes back
+        // to its pool, whose return asks `has_broken`, which takes the mark (Resolved #413)
+        let stopped = self.dead_conns.pin().contains_key(&conn.id);
         // the connection goes back to its pool once the frame is written: its reader routes the
         // answer by the page's id
-        let conn_id = conn.id;
         drop(conn);
-        // a connection whose reader already stopped will never answer, and nothing of this page is
-        // left to it: its slot goes and its place with the ask
-        if self.dead_conns.pin().contains_key(&conn_id) {
+        if stopped {
             let mut guard = guard;
             guard.armed = false;
             self.channel_map.pin().remove(&id);

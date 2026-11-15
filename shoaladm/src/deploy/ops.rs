@@ -1710,7 +1710,7 @@ impl Deployment {
     /// # Errors
     ///
     /// A grant the cluster refused, or never answered while it elected.
-    async fn grant_seeded_scans<S>(&self, shoal: &Arc<Shoal<S>>) -> color_eyre::Result<()>
+    pub(super) async fn grant_seeded_scans<S>(&self, shoal: &Arc<Shoal<S>>) -> color_eyre::Result<()>
     where
         S: QuerySupport + Send + Sync + 'static,
     {

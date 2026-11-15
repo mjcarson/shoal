@@ -59,7 +59,8 @@ socket), which is what they meant.
 
 Many slow connections of a node that authenticates nobody can between them hold the whole budget, each its own half
 at most, until the stall bound ends them: such a node cannot tell its tenants apart, and its pages past the budget are
-shed by the budget itself.
+shed by the budget itself. Each connection's count is made and forgotten in batches since
+[Resolved #420](holders-swept-in-batches.md), which found the sweep at every count a walk of them all.
 
 ## Tests
 

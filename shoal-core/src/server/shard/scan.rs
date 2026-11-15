@@ -89,10 +89,22 @@ pub const SCAN_PAGE_TIME_MAX: Duration = Duration::from_secs(30);
 /// ([Q38](../../../../docs/src/future-work/scans/contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14))
 pub const FLOOR_WAIT: Duration = Duration::from_millis(250);
 
-/// How far past a copy's last log entry a page's floor may be and still be waited for: a floor is
-/// a boundary some voter's copy reached, so one this far past a copy's log is refused at once and
-/// costs its page nothing more ([F152](../../../../docs/src/features/cluster-scan-pages.md))
+/// How far past what a copy has heard of a page's floor may be and still be waited for: a floor is
+/// a boundary some voter's copy reached, so one this far past a copy's log and the commit its leader
+/// last reported is refused at once and costs its page nothing more
+/// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
 pub const FLOOR_LOG_SLACK: u64 = 4096;
+
+/// How long a page's floor past everything its copy has heard of, its last log entry and the commit
+/// its leader last reported, is waited for: a replication round, in which a floor some voter reached
+/// is heard of, so a floor nothing committed holds a shard's waiting place no longer
+/// ([Resolved #417](../../../../docs/src/appendix/resolved/floor-wait-held-to-what-is-heard.md))
+pub const FLOOR_UNHEARD_WAIT: Duration = Duration::from_millis(50);
+
+/// The most groups' barriers one page takes: as many as a client's driver asks tablets of a page, so
+/// one small frame asks a leader no more rounds than a scan's own page does; a group past them is
+/// refused for now and asked again ([Resolved #418](../../../../docs/src/appendix/resolved/page-barriers-capped.md))
+pub const MAX_PAGE_BARRIERS: usize = 64;
 
 /// What one page of a scan asks a node for
 #[derive(Debug, Clone)]
@@ -619,6 +631,8 @@ struct GroupCopy<D: ShoalDatabase> {
     applied: u64,
     /// The index of its last log entry
     last_log: u64,
+    /// The furthest index it has heard of: its last log entry, or the commit its leader last reported
+    heard: u64,
     /// Whether it takes no entries, its node being under the append reserve
     frozen: bool,
     /// This shard's handle on the group
@@ -685,14 +699,18 @@ fn judge_group<D: ShoalDatabase>(
     }
     // where it stands, and whether it can move: a durable copy under the append reserve cannot
     // (Resolved #156)
-    let last_log = raft
-        .metrics()
-        .borrow_watched()
-        .last_log_index
-        .unwrap_or(0);
+    let (last_log, heard) = {
+        let metrics = raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let last_log = metrics.last_log_index.unwrap_or(0);
+        // what its leader last said the group committed, which a floor some voter reached is under
+        let committed = metrics.cluster_committed.as_ref().map_or(0, |log_id| log_id.index);
+        (last_log, last_log.max(committed))
+    };
     Ok(GroupCopy {
         applied: state.applied_index(),
         last_log,
+        heard,
         frozen: replication.disk_low.is_some() && !slot.store.is_volatile(),
         raft,
         me,
@@ -1482,17 +1500,25 @@ where
                     needs.insert(*group, need);
                 }
                 None => match (level, floor) {
-                    // at `Quorum` a group the page names no floor for takes the group's barrier
-                    (ReadLevel::Quorum, None) => waits.push(copy.wait(*group, 0, true)),
+                    // at `Quorum` a group the page names no floor for takes the group's barrier, up
+                    // to as many as a scan's own page asks; one past them is refused and asked again
+                    (ReadLevel::Quorum, None) => {
+                        if waits.iter().filter(|wait: &&GroupWait<D>| wait.barrier).count() < MAX_PAGE_BARRIERS {
+                            waits.push(copy.wait(*group, 0, true));
+                        } else {
+                            failed.insert(*group);
+                        }
+                    }
                     // a copy behind a floor is waited on briefly, unless it cannot reach it soon
                     (_, Some(floor)) if copy.applied < floor => {
-                        if copy.frozen || floor > copy.last_log.saturating_add(FLOOR_LOG_SLACK) {
+                        if copy.frozen || floor > copy.heard.saturating_add(FLOOR_LOG_SLACK) {
                             event!(
                                 Level::DEBUG,
                                 msg = "a scan's page refused a group whose copy cannot reach its floor soon",
                                 %group,
                                 applied = copy.applied,
                                 last_log = copy.last_log,
+                                heard = copy.heard,
                                 floor,
                                 frozen = copy.frozen,
                             );
