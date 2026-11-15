@@ -36,7 +36,7 @@
 //! with a draw of the bytes the page has left, and what it drew past what it came to hold goes
 //! back before the next tablet draws.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

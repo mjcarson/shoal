@@ -2197,18 +2197,6 @@ fn answered<S: ShoalDatabase>(reply: Reply, bytes: usize, client: Uuid, meter: &
     stage_profile::emit(id, stamps);
 }
 
-/// Write every byte of some buffers to a client, or say the connection is over
-///
-/// # Arguments
-///
-/// * `tcp_tx` - The write half of the client's connection
-/// * `bufs` - What to write
-/// * `query_id` - The query the bytes belong to, for the log
-async fn write_all_slices(tcp_tx: &mut WriteHalf<TcpStream>, bufs: &mut [IoSlice<'_>], query_id: &Uuid) -> Wrote {
-    // what was taken is counted for nobody
-    write_all_slices_taken(tcp_tx, bufs, query_id, &Cell::new(0)).await
-}
-
 /// Write every byte of some buffers to a client, counting what the socket takes as it takes it, or
 /// say the connection is over
 ///

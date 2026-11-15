@@ -252,12 +252,17 @@ impl HeldBytes {
     /// * `most` - The principal's share
     #[must_use]
     pub fn reserve(by: Arc<AtomicU64>, bytes: u64, most: u64) -> Option<Self> {
-        // one compare and swap, so two shards admitting the principal's pages at once never pass it
-        by.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-            (held == 0 || held.saturating_add(bytes) <= most).then(|| held.saturating_add(bytes))
-        })
-        .ok()?;
-        Some(HeldBytes { by, bytes })
+        // a compare and swap, so two shards admitting the principal's pages at once never pass it
+        let mut held = by.load(Ordering::Acquire);
+        loop {
+            if held != 0 && held.saturating_add(bytes) > most {
+                return None;
+            }
+            match by.compare_exchange_weak(held, held.saturating_add(bytes), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(HeldBytes { by, bytes }),
+                Err(now) => held = now,
+            }
+        }
     }
 }
 
