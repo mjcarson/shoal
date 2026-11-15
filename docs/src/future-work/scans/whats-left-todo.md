@@ -79,7 +79,8 @@ gates' diagram. It read the two as alike, and the rule gave the tie to followers
 ([its record](copies-two-ways.md)). Its control ran the bench's rotated driver at the same commit and found what both
 options share, dealing and taking, worth 5.1 times beside the cell. It also found that walks of one tablet at a time,
 asked in no key order, read their map ahead for nothing: [O181](../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss),
-which is optional and drawn under *Found on the way*. Nothing is left open before M25.
+which is optional and drawn under *Found on the way*. Nothing is left open before M25. **M25 is under way since
+2026-11-15**, drawn down to its steps under [Finishing M25](#finishing-m25).
 
 **How to read them.**
 
@@ -606,10 +607,10 @@ than their bound said, a body past its reservation grew to a power of two, and a
 query's failure. It filed [item 401](../../appendix/known-issues.md#401-on-a-node-that-authenticates-nobody-one-slow-reader-sheds-every-clients-scans),
 [item 402](../../appendix/known-issues.md#402-a-client-that-does-not-cancel-abandoned-pages-gives-a-pages-place-back-before-its-node-does)
 and [O183](../../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs), under
-*Found on the way*. The workspace run found item 394's first fix wanting, a place found for a paused scan held by a
+*Found on the way* (items 401 and 402 among [M25's steps](#finishing-m25) since 2026-11-15). The workspace run found item 394's first fix wanting, a place found for a paused scan held by a
 page never written, and a page's whole front is a task of its own since; finishing it filed
-[item 403](../../appendix/known-issues.md#403-a-clients-write-dropped-part-way-through-a-frame-leaves-the-rest-of-it-to-the-next-frame-on-its-connection).
-The run again found F148's row asserting a share shed its premise did not need, which it changed, and F148's page
+[item 403](../../appendix/known-issues.md#403-a-clients-write-dropped-part-way-through-a-frame-leaves-the-rest-of-it-to-the-next-frame-on-its-connection),
+drawn among M25's steps since 2026-11-15. The run again found F148's row asserting a share shed its premise did not need, which it changed, and F148's page
 corrected its claim that a lone tenant's default scan holds a class against another: two asking as many pages take
 turns without the share. Each run passed 3,283 of 3,284 ([Tests That Fail Under Load](../../appendix/flaky-tests.md#runs),
 ws25 and ws26). The reference cell before and after on titan, `160742fc` against `b07a2b9d`, eight rounds of it, its
@@ -647,6 +648,60 @@ flowchart LR
     end
     M24 --> I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
     Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> review24 --> Close24
+```
+
+## Finishing M25
+
+M25 was taken up on 2026-11-15, its plan approved the same day, the user asking for it built, marked done and
+committed. Four things were decided with its plan:
+
+- **A refusal carries no applied index.** Q38 had a copy behind a floor refuse "with its applied index", which no
+  frame has a field for: the node counts the floor waits it gave up and logs the index, and no frame moves
+  ([the amendments](contract.md#amended-at-m25s-plan-2026-11-15)).
+- **The bench scans through client pages by default** on a cluster that activated the scans' wire version, its
+  copies named by `--scan-copies followers|leaders|voters`, and a spec from before reads back as the admin walk, as a
+  spec from before F74 reads back as routing by endpoints, so every capture taken before stays comparable.
+- **The found items on M25's paths are fixed with it**, each reproduced by a test first: items 393 and 401 to 403,
+  and item 404, filed by the plan: a bootstrap's seeded grants commit `scan` before the activation every other grant
+  waits for.
+- **M25 is delivered only once its lab exit is run**, as M24 was: the fixture's rows, a workspace run and a review,
+  then the budget on the lab's three nodes and its record.
+
+A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
+beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
+when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
+judged before an empty one is called finished; a caller's token is held back at `Quorum` until its group is named; at
+`Quorum` one page a route set until its group is named; and a floor past a copy's log refuses at once, the pages
+waiting on floors bounded a shard.
+
+The steps are drawn in the order they are built. Only these arrows are needs: the node's page needs the wire
+version; item 393 shares the page's voter rule; the driver needs the node's page, the dealing, its cluster's pools and
+item 403; the failure rows and the bench need the driver; the exit needs every step. Items 393 and 401 to 403 leave
+*Found on the way* for their places among these steps, on this page's diagrams and the whole plan's.
+
+```mermaid
+flowchart LR
+    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
+    M24["✅ M24 Scans on<br>one node"]:::done
+    Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
+    Amend["The plan's amendments<br>to Q38, drawn"]
+    I403["Item 403: a write dropped part way<br>leaves a frame's rest to the next"]
+    F151["F151 The scans' wire<br>version and grant"]
+    I404["Item 404: a bootstrap's grants<br>commit scan before activation"]
+    F152["F152 A cluster node's page:<br>voters, floors, barriers"]
+    I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
+    Deal["The lanes dealt and taken,<br>shared with the bench"]
+    F153a["F153 The client knows<br>its cluster"]
+    F153b["F153 The driver over<br>a cluster"]
+    I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
+    I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
+    Fail["A kill, a move, a restart,<br>held to the oracle"]
+    F154["F154 The bench on<br>client pages"]
+    Close25["The workspace run, a review,<br>the cell before and after"]
+    Exit25["The exit's rounds<br>on the lab"]
+    M25["M25 Scans across<br>a cluster"]
+    M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> F153a --> F153b
+    F153b --> I401 --> I402 --> Fail --> F154 --> Close25 --> Exit25 --> M25
 ```
 
 ## The work beside the gates
@@ -780,7 +835,6 @@ flowchart LR
         I383["✅ Item 383: a page given up for no<br>progress was never answered"]:::done
         I384["✅ Item 384: a scan's patience counted<br>its caller's own pauses"]:::done
         I385["✅ Item 385: a page looking for its<br>position read past its work"]:::done
-        I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
         O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
         O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
         O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
@@ -791,9 +845,6 @@ flowchart LR
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
         O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
         O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
-        I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
-        I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
-        I403["Item 403: a write dropped part way<br>leaves a frame's rest to the next"]
         O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
     end
 ```
@@ -1096,7 +1147,7 @@ filed before W1 was written and fixed the same day: one bucket a node. The rest 
 Every piece of work above in one diagram, from the contract to the ordered listing: W1's rows,
 including the optional ones its own page lists, every spike, every question a gate is closed by, each
 gate, M23's steps and its exit, M24's steps and its exit, [W42](scan-speed.md#the-order)'s levers, the work beside the gates,
-the steps the *After M24* box is built in, and everything found on the way. W1's optional counters of walks are F123, M23's first step, and its
+the steps the *After M24* box is built in, M25's steps and its exit, and everything found on the way. W1's optional counters of walks are F123, M23's first step, and its
 optional sort keys of any `Ord` type are Resolved #42, #207 and F131 (2026-11-05). It reads
 top to bottom. A column with a title is a set of boxes with no order among them, and an arrow to its
 title reaches every box in it.
@@ -1232,6 +1283,23 @@ flowchart TB
     X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
     Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
     Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
+    subgraph m25steps["M25's steps and its exit"]
+        Amend["The plan's amendments<br>to Q38, drawn"]
+        I403["Item 403: a write dropped part way<br>leaves a frame's rest to the next"]
+        F151["F151 The scans' wire<br>version and grant"]
+        I404["Item 404: a bootstrap's grants<br>commit scan before activation"]
+        F152["F152 A cluster node's page:<br>voters, floors, barriers"]
+        I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
+        Deal["The lanes dealt and taken,<br>shared with the bench"]
+        F153a["F153 The client knows<br>its cluster"]
+        F153b["F153 The driver over<br>a cluster"]
+        I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
+        I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
+        Fail["A kill, a move, a restart,<br>held to the oracle"]
+        F154["F154 The bench on<br>client pages"]
+        Close25["The workspace run, a review,<br>the cell before and after"]
+        Exit25["The exit's rounds<br>on the lab"]
+    end
     M25["M25 Scans across<br>a cluster"]
     subgraph after25["After M25"]
         direction LR
@@ -1294,7 +1362,6 @@ flowchart TB
         I383["✅ Item 383: a page given up for no<br>progress was never answered"]:::done
         I384["✅ Item 384: a scan's patience counted<br>its caller's own pauses"]:::done
         I385["✅ Item 385: a page looking for its<br>position read past its work"]:::done
-        I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
         O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
         O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
         O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
@@ -1305,9 +1372,6 @@ flowchart TB
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
         O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
         O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
-        I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
-        I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
-        I403["Item 403: a write dropped part way<br>leaves a frame's rest to the next"]
         O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
@@ -1349,7 +1413,7 @@ flowchart TB
     M23 --> after23
     M23 -.-> after23opt
     M23 --> m24steps
-    M24 --> M25 --> M26 --> M28
+    M25 --> M26 --> M28
     Q35 --> m24steps
     Q36 --> m24steps
     Q39 --> m24steps
@@ -1366,9 +1430,12 @@ flowchart TB
     M24 --> after24
     I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
     Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> review24 --> Close24
-    M24 --> X38 --> Q38 --> M25
-    Q39 --> M25
-    I387 --> M25
+    M24 --> X38 --> Q38 --> m25steps
+    Q39 --> m25steps
+    I387 --> m25steps
+    Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> F153a --> F153b
+    F153b --> I401 --> I402 --> Fail --> F154 --> Close25 --> Exit25
+    m25steps --> M25
     M25 --> after25
     X19 --> Apart --> M26
     M25 --> X21 --> M27 --> X22 --> M28

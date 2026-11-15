@@ -208,7 +208,10 @@ work it out ([W4](cursor-and-pages.md#which-group-a-tablet-is-in), [Q36](contrac
 A page asks for the map while any of its tablets' groups is unknown, and the answer names each
 requested tablet's group. A tablet whose group the driver had not learned can still be read on a copy
 behind a floor it holds, by a stream that asked it before any answer named its group; the driver drops
-such a page whole, before any of its rows is handed on, and asks it again with the floor.
+such a page whole, before any of its rows is handed on, and asks it again with the floor. ~~The floor it
+holds~~ Since M25's plan (2026-11-15, [the amendments](contract.md#amended-at-m25s-plan-2026-11-15)) the
+floor a page is judged against is **the one the driver held when it asked the page**, as P21 has it: judged
+at the answer, two streams reading one group under writes would drop each other's pages for ever.
 
 **At `Quorum`, one barrier a group, on its first page.** The first page of a group ~~asks the shard for
 a barrier~~ names no floor for it, so the shard takes a barrier; the shard takes it from the group's leader, waits for its own apply through it, and reads
@@ -227,19 +230,27 @@ them: a page of a token's group waits for its index.
   level is (`read_plan`, `shoal-core/src/server/shard/reads.rs:143-208`).
 - **At `One`** a page reads its copy's committed, applied state at or above each group's floor, with no
   barrier. A copy behind a floor waits for its apply to reach it for at most 250 ms (`FLOOR_WAIT`) on
-  the page's task, never its shard's loop, and then refuses the group's tablets `Unavailable` with its
-  applied index: a lag of a few entries after a page moved copies is waited out, and a copy restarted
+  the page's task, never its shard's loop, and then refuses the group's tablets `Unavailable` ~~with its
+  applied index~~, the index counted and logged rather than sent, which no frame has a field for (the
+  user's choice at M25's plan): a lag of a few entries after a page moved copies is waited out, and a copy restarted
   far behind its floor sends the driver to another copy at once rather than a deadline later. A copy
-  whose writes a full disk froze cannot apply, so it refuses at once, as a get does.
+  whose writes a full disk froze cannot apply, so it refuses at once, as a get does, and so does one whose
+  log does not reach the floor at all. A group's boundary is its copy's applied index once its waits are
+  done, at the page's admission, so a group whose tablets were all empty still has one.
 - **At `Quorum`** a group's barrier is the one a get takes (`read_barrier`, `reads.rs:965-1125`): the
   copy's own handle when it leads, `ReplicateKind::ReadBarrier` to the leader when it follows, and a
   lease only where `lease_reads` holds one ([F100](../../features/lease-reads.md)). The barriers of the
   groups one page reads are taken together on its task, where a get takes its groups' one after another,
   so a page waits one round, not one a group. A barrier that cannot be taken, `QuorumUnavailable`,
   `Timeout`, or no leader found past its hint, refuses that group's tablets `Unavailable`, which the
-  driver asks again; `ScanAnswer`'s refusals stay F140's four.
+  driver asks again; `ScanAnswer`'s refusals stay F140's four. Since M25's plan the driver asks at most one
+  page a route set until an answer names its group, so streams that start together take one barrier between
+  them, not one each; and a page waiting on its barriers holds no place in its shard's class, a shard holding
+  at most four times its class's pages waiting.
 - **A session token is a floor the scan begins with** (`.after(token)`, at most sixteen, a read's own
-  bound): a group and an index, sixteen bytes in `ScanPage` as any floor is, at either level. The
+  bound): a group and an index, sixteen bytes in `ScanPage` as any floor is, at either level. At `Quorum`
+  it is held back until an answer names its group, since a page naming a floor takes no barrier, and a page
+  whose boundary there is below the token's index is dropped and asked again with it (M25's plan). The
   client refuses a token of another cluster `WrongCluster` and one of another table `InvalidRequest`
   before any page is sent, and ends the scan `UnknownLineage` once an answer puts a token's tablet in a
   group other than the token's, as a read refuses a token of another lineage. A token's floor rides the
@@ -255,7 +266,7 @@ them: a page of a token's group waits for its index.
 | `Unavailable`: the copy is starting, down, installing, behind the floor past its 250 ms wait, not a voter, or its group's barrier could not be taken | Asks another copy of the tablet from its cursor and floor; if none is left, waits and asks again, and ends the scan by name once every copy has refused the tablet past its patience, a minute unless the caller names one |
 | An answer puts a caller's session token's tablet in another group | Ends the scan `UnknownLineage`, as a read refuses a token of another lineage |
 | `HostedElsewhere`: another shard of the node hosts the tablet | Asks the node for it in a stream of its own, from its cursor and its group's floor: a stale map on a cluster, and how a standalone node's shards are found |
-| A page with a group's boundary below the floor the driver holds for it | Drops the page whole, none of its rows handed on, and asks it again with the floor |
+| A page with a group's boundary below the floor the driver held for it when it asked the page | Drops the page whole, none of its rows handed on, and asks it again with the floor |
 | `Quarantined` | Asks another copy |
 | `Shedding`: the shard's scan class is full, or its budget could not be drawn in time | ~~Backs off with jitter and asks the same shard again~~ Puts the tablet back with its cursor and floors and asks another the stream holds, backing off with jitter only once it is shed again with nothing answered between: the bench's driver does so since [O139](../../appendix/optimizations.md#o139-a-scan-driver-asks-a-shed-tablet-again-where-another-tablet-would-be-answered) (2026-10-30), where asking the same shard again took some thirty sheds a page in X16 |
 | The connection failed, or the answer was cut part way | Drops the part received, asks again with the same cursor and floors, on a new connection or another copy |
@@ -335,7 +346,9 @@ Nothing. A client that never scans holds the same route table it holds today.
 - **Every tablet is dealt once and held by one stream at a time**, and a member takes a tablet it leads
   only once none it follows waits in any lane ([X38](copies-two-ways.md)). A scan with no taking finishes
   at its slowest device's pace, whichever copies it prefers.
-- **A group's floor never lowers**, and a page of a group is read at or above it, on any copy.
+- **A group's floor never lowers**, and a page of a group is read at or above it, on any copy: the floor the
+  driver held when it asked the page.
+- **Every tablet a page names has its copy judged**, an empty one too, before the page calls it finished.
 - **A refused tablet is asked again from its cursor and its group's floor**, never from its start.
 - **One barrier a group at `Quorum`**, before the group's first page is read, taken as a get's is,
   never on a shard's loop, and never a lease the leader does not hold (`Lease::holds_for_reads`).

@@ -838,6 +838,27 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
+### 404. A bootstrap's seeded grants commit `scan` before the scans' wire version is activated
+
+`shoal-core/src/server/control/plane.rs`, the startup policy's `with_grants(conf.auth.grants.clone())`;
+`shoal-core/src/server/conf/cluster.rs`, `BootstrapPolicy::with_grants`
+
+**Low, and latent until a member built before scans reads the cluster's state.** A cluster commits no `scan` before its
+scans' wire version is activated ([F140](../features/scan-frames.md)): the control leader takes it out of every grant
+and revoke before it proposes one, and refuses one that names nothing else. The grants a node's `auth` section seeds are
+committed with the cluster's policy by its initialization, never through that path, so a configuration that grants
+`[read, scan]` commits `scan` below every activation. A committed grant is read by every member, and a member built
+before scans refuses a privilege's name it does not know (`Privileges::parse_one`), so such a member joining, or one
+already a voter, cannot read the policy it is sent. A seeded `all` is written `all`, which every build reads, and is
+unaffected.
+
+**Established by reading the source**, while [M25](../future-work/scans/milestones.md#m25-scans-across-a-cluster) was
+planned (2026-11-15). Not reproduced.
+
+**Fix direction:** hold the seed's `scan` out at the initialization as a grant's is, `all` committed as reading and
+writing as a grant of it is, and warn by name; and have shoaladm's bootstrap grant again what its inventory names with
+`scan` once it has activated the scans' wire version, so a deployment loses nothing it asked for.
+
 ### 403. A client's write dropped part way through a frame leaves the rest of it to the next frame on its connection
 
 `shoal-client/src/client/cancel.rs`, `ConnShared::write`; `shoal-client/src/client.rs`, `ShoalConnectionManager::has_broken`

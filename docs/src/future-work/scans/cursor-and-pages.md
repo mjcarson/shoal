@@ -188,7 +188,7 @@ Then, in this order:
 
 | Section | Bytes | Holds |
 | --- | --- | --- |
-| Groups | 16 each | A group (8) and its boundary (8): the copy's applied index at the page's first capture of the group, which every later capture of it in the page is at or past. Empty on a standalone node, which has no groups |
+| Groups | 16 each | A group (8) and its boundary (8): the copy's applied index ~~at the page's first capture of the group~~ at the page's admission once its waits are done (M25's plan, 2026-11-15), which every capture of it in the page is at or past. Empty on a standalone node, which has no groups |
 | Refusals | 4 each | A requested tablet (2) and its code (2), ascending: `StaleTopology`, `Unavailable`, `Quarantined` or `HostedElsewhere` |
 | Map | 1 each, padded to 8 | With `MAP`, each requested tablet's group as its index in the groups section, ascending by tablet, or 255 for a tablet refused |
 | Position | Position length | ~~Empty at M24~~ Since X19, how far into the partition at `reached` the page got when it handed that partition out part way: the last sort key handed out, at most 1,024 bytes |
@@ -381,8 +381,10 @@ the floor; ~~a bit asking for a barrier~~ no bit asks for one.
 Since [Q38](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14) (2026-11-14, by design):
 
 - **A copy behind a floor waits briefly**, for its apply to reach it, at most 250 ms (`FLOOR_WAIT`) on
-  the page's task, then refuses the group's tablets `Unavailable` with its applied index; a copy a full
-  disk froze refuses at once.
+  the page's task, then refuses the group's tablets `Unavailable` ~~with its applied index~~ (since M25's
+  plan, 2026-11-15, the index is counted and logged: a refusal has no field for it,
+  [the amendments](contract.md#amended-at-m25s-plan-2026-11-15)); a copy a full disk froze, or whose log does
+  not reach the floor, refuses at once.
 - **A group's barrier is a get's** (`read_barrier`): taken through the copy's own handle when it leads,
   through `ReplicateKind::ReadBarrier` when it follows, the page's groups' barriers together, and the
   copy's apply waited for through it within the page's deadline. One that cannot be taken refuses the
@@ -400,7 +402,10 @@ client, and the answer's map names the group of every tablet it was asked; after
 the client knows its tablets' groups, and sends their floors. A page can still be read below a floor
 the client holds: on a tablet whose group it had not learned, asked of another copy before any answer
 named it. So **the client drops a page whole, before any of its rows is handed on, when any group's
-boundary in it is below the floor it holds for that group**, and asks again with that floor. The page
+boundary in it is below the floor it ~~holds~~ held for that group when it asked the page**, and asks again
+with that floor. Judged at the answer instead, two streams of one group under writes would drop each other's
+pages for ever (M25's plan). A group's boundary is its copy's applied index at the page's admission, once its
+waits are done, so a group whose tablets the page found empty is named too. The page
 was never handed on, so nothing is handed out twice, and every page of the group it hands on was read
 at or above its floor, which is [P21](contract.md#the-contract). A standalone node has no groups: its
 answers name none, and its requests carry no floors.

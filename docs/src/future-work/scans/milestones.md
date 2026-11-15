@@ -322,6 +322,11 @@ the copy a scan prefers ~~left to~~ by [X38](copies-two-ways.md) the same day, t
 leaders; Q39, whether `all` includes `scan`, with the user: ✅ settled 2026-11-10, ahead of M24's grant, `all`
 includes `scan` ([the questions](contract.md#questions-to-answer)). Nothing is left open before it.
 
+**Under way since 2026-11-15**, its plan approved with the user and drawn down to its steps under
+[Finishing M25](whats-left-todo.md#finishing-m25): a refusal carries no applied index, the bench scans through
+client pages by default, items 393 and 401 to 404 are fixed with it, and it is delivered once its lab exit is run.
+Six rules of Q38's record were restated by the plan's review ([the amendments](contract.md#amended-at-m25s-plan-2026-11-15)).
+
 **Delivers.**
 - The driver over a cluster: voters only, ~~followers first and spread~~ followers then leaders since X38, every
   tablet dealt once to a lane a member and a member out of tablets taking one it follows, then one it leads,
@@ -333,7 +338,9 @@ includes `scan` ([the questions](contract.md#questions-to-answer)). Nothing is l
   tablets; a caller's session tokens the floors a scan begins with (`.after(token)`); and a node's figures
   counting a scan's barriers and floor waits ([W4](cursor-and-pages.md#the-cursor-and-the-resume-token), W6).
 - The scans' wire version, activated as every addition since F48 is, and `scan` grantable in the
-  committed grants only behind it ([W10](api.md#grants)).
+  committed grants only behind it ([W10](api.md#grants)), a bootstrap's seeded grants held to it too (item 404).
+- `shoaladm bench` scanning a cluster through the client's pages, followers or leaders as a spec names them (the
+  user's decision with the plan).
 
 **Acceptance.** The M25 rows of [W4](cursor-and-pages.md#acceptance-tests),
 [W6](distribution.md#acceptance-tests), [W10](api.md#acceptance-tests) and [W13](contract.md#acceptance-tests).
