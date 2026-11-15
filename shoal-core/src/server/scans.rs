@@ -147,6 +147,70 @@ impl PageWatch {
     }
 }
 
+/// One page's place among the pages of scans its connection has owed: from its admission until its
+/// answer's last frame is written, its answer dropped, its client's cancel of it read, or its
+/// connection gone, whichever is first
+///
+/// A connection may owe at most [`SCAN_PAGES_A_CONNECTION`](crate::shared::protocol::scan::SCAN_PAGES_A_CONNECTION)
+/// pages, so it can hold no more than that many pages' answers of the scan budget unwritten
+/// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md)). The place rides
+/// the page's answer beside its draws and is given back once, explicitly by a cancel or a connection's
+/// end, or as the last holder drops it.
+#[derive(Debug)]
+pub struct OwedPage {
+    /// The connection's count of the pages it owes
+    count: Arc<AtomicU64>,
+    /// Whether this page's place was given back
+    released: AtomicBool,
+}
+
+impl OwedPage {
+    /// Take a place among a connection's owed pages, if it owes fewer than it may
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The connection's count of the pages it owes
+    /// * `most` - The most it may owe
+    #[must_use]
+    pub fn take(count: &Arc<AtomicU64>, most: u64) -> Option<Arc<Self>> {
+        // never past the bound, however its pages race for the last place
+        let mut owed = count.load(Ordering::Acquire);
+        loop {
+            if owed >= most {
+                return None;
+            }
+            match count.compare_exchange_weak(owed, owed + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => owed = now,
+            }
+        }
+        Some(Arc::new(OwedPage {
+            count: count.clone(),
+            released: AtomicBool::new(false),
+        }))
+    }
+
+    /// Whether the place was given back
+    #[must_use]
+    pub fn is_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+
+    /// Give the place back, once however many times it is asked to
+    pub fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for OwedPage {
+    /// Give the place back if nothing did
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// One shard's foreground reads in flight on a device, on a cache line of its own, so a read is
 /// counted without touching any other shard's line
 #[derive(Debug, Default)]

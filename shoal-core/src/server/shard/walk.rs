@@ -42,6 +42,7 @@ use glommio::TaskQueueHandle;
 use kanal::AsyncSender;
 use openraft_rt::WatchReceiver as _;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{event, instrument, Level};
@@ -60,7 +61,8 @@ use crate::shared::placement::{tablet_range, TABLET_COUNT};
 use crate::server::budget::{Permit, Shed, DRAW_WAIT};
 use crate::server::conf::Scans;
 use crate::server::faults;
-use crate::server::scans::{PagePace, PageWatch};
+use crate::server::scans::{OwedPage, PagePace, PageWatch};
+use crate::shared::protocol::scan::SCAN_PAGES_A_CONNECTION;
 use crate::server::step_clock::StepClock;
 use crate::server::steps::{Steps, STEP};
 use crate::shared::protocol::admin::{
@@ -698,6 +700,26 @@ impl EncodeCosts {
     }
 }
 
+/// The pages of scans one connection owes on the shard coordinating it, answers written or not
+#[derive(Default)]
+pub(super) struct ConnOwed {
+    /// How many it owes
+    count: Arc<AtomicU64>,
+    /// Each page it owes by id, which a cancel or the connection's end gives the place of back while
+    /// its answer waits unwritten; held weakly, so a page whose answer was written or dropped is gone
+    pages: Vec<(Uuid, std::sync::Weak<OwedPage>)>,
+}
+
+/// Whether a shard begins answering a connection's page
+pub(super) enum Serve {
+    /// The connection has a page of its id in flight already: a frame that cannot be right
+    Duplicate,
+    /// The connection owes as many pages as it may, and the page is shed
+    Full,
+    /// Begun, with its place among the pages the connection owes
+    Admitted(Arc<OwedPage>),
+}
+
 /// The pages this shard is reading
 #[derive(Default)]
 pub(super) struct Walks {
@@ -715,9 +737,12 @@ pub(super) struct Walks {
     /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md))
     pub(super) pages: usize,
     /// The pages of a scan this shard is answering for its connections, by connection and page,
-    /// each with where its client's cancel or its leaving is said
-    /// ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
+    /// each with where its client's cancel or its leaving is said, and its place among the pages its
+    /// connection owes ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
     served: HashMap<(Uuid, Uuid), Arc<PageWatch>>,
+    /// The pages of scans each of this shard's connections owes, a page from its admission until
+    /// its answer is written ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    owed: HashMap<Uuid, ConnOwed>,
     /// What this shard's connections' pages came to, which its report carries beside its classes
     pub(super) client: crate::shared::protocol::stats::ScanPageFigures,
     /// What this shard's pages did since it started, a class each, which its report carries to
@@ -749,6 +774,7 @@ impl Walks {
             queued: 0,
             pages: 0,
             served: HashMap::new(),
+            owed: HashMap::new(),
             client: crate::shared::protocol::stats::ScanPageFigures::default(),
             figures: ScanFigures::default(),
             encodes: EncodeCosts::default(),
@@ -961,30 +987,30 @@ impl Walks {
                 .count()
     }
 
-    /// Begin answering a page for a connection, unless the connection has one of its id in
-    /// flight already; returns how many it then has in flight
+    /// Begin answering a page for a connection: refused if the connection has one of its id in
+    /// flight already, shed if it owes as many pages as it may, and otherwise its place among the
+    /// pages the connection owes, which its answer holds until it is written
+    /// ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
     ///
     /// # Arguments
     ///
     /// * `client` - The connection
     /// * `page` - The page's id
     /// * `watch` - Where the page is told it was given up
-    pub(super) fn serve(&mut self, client: Uuid, page: Uuid, watch: Arc<PageWatch>) -> Option<usize> {
+    pub(super) fn serve(&mut self, client: Uuid, page: Uuid, watch: Arc<PageWatch>) -> Serve {
         if self.served.contains_key(&(client, page)) {
-            return None;
+            return Serve::Duplicate;
         }
+        // what the connection owes, answers written or not, those written or dropped forgotten
+        let conn = self.owed.entry(client).or_default();
+        conn.pages
+            .retain(|(_, owed)| owed.upgrade().is_some_and(|owed| !owed.is_released()));
+        let Some(owed) = OwedPage::take(&conn.count, SCAN_PAGES_A_CONNECTION as u64) else {
+            return Serve::Full;
+        };
+        conn.pages.push((page, Arc::downgrade(&owed)));
         self.served.insert((client, page), watch);
-        Some(self.serving(client))
-    }
-
-    /// How many pages a connection has in flight on this shard
-    ///
-    /// # Arguments
-    ///
-    /// * `client` - The connection
-    pub(super) fn serving(&self, client: Uuid) -> usize {
-        // a connection has a handful at most
-        self.served.keys().filter(|(owner, _)| *owner == client).count()
+        Serve::Admitted(owed)
     }
 
     /// Forget a page that was answered or given up
@@ -1004,14 +1030,21 @@ impl Walks {
     /// * `client` - The connection
     /// * `page` - The id the cancel named
     pub(super) fn cancel_served(&mut self, client: Uuid, page: Uuid) -> bool {
-        match self.served.get(&(client, page)) {
-            Some(watch) => {
-                watch.unask();
-                self.client.cancelled += 1;
-                true
-            }
-            None => false,
+        // a page still read stops at its next step
+        let reading = self.served.get(&(client, page)).inspect(|watch| watch.unask()).is_some();
+        // and its place goes back as its cancel is read, its answer read and waiting unwritten or not,
+        // before the next frame its connection sent behind the cancel is judged (item 380)
+        let owed = self
+            .owed
+            .get(&client)
+            .and_then(|conn| conn.pages.iter().find(|(owed, _)| *owed == page))
+            .and_then(|(_, owed)| owed.upgrade())
+            .inspect(|owed| owed.release())
+            .is_some();
+        if reading || owed {
+            self.client.cancelled += 1;
         }
+        reading || owed
     }
 
     /// Give up every page of a connection that has gone
@@ -1026,6 +1059,12 @@ impl Walks {
             }
             *owner != client
         });
+        // and every place it held, its count with them, which nothing asks of again
+        if let Some(conn) = self.owed.remove(&client) {
+            for owed in conn.pages.iter().filter_map(|(_, owed)| owed.upgrade()) {
+                owed.release();
+            }
+        }
     }
 
     /// Whether this node answers a scan's pages at all (F116)

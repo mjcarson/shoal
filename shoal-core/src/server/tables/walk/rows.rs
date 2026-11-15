@@ -159,12 +159,21 @@ impl RowsBody {
         })
     }
 
-    /// The body as the range a connection's writer streams, holding what its chunks drew until
-    /// its last frame is written or it is dropped
-    /// ([F144](../../../../../docs/src/features/scan-pages-on-the-wire.md))
+    /// The body as the range a connection's writer streams, holding what its chunks drew and the
+    /// page's place among its connection's pages until its last frame is written or it is dropped
+    /// ([F144](../../../../../docs/src/features/scan-pages-on-the-wire.md),
+    /// [item 380](../../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `owed` - The page's place among its connection's owed pages, for a client's page
     #[must_use]
-    pub fn into_range(self) -> crate::server::objects::RangeParts {
-        super::body::range_of(self.heads.into_iter().zip(self.roots), self.drawn)
+    pub fn into_range(self, owed: Option<Arc<crate::server::scans::OwedPage>>) -> crate::server::objects::RangeParts {
+        let held = super::body::AnswerHolds {
+            permits: self.drawn,
+            owed,
+        };
+        super::body::range_of(self.heads.into_iter().zip(self.roots), held)
     }
 
     /// Mark the body as it stands as holding every row of every partition so far

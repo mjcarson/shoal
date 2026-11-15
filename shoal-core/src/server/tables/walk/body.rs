@@ -24,6 +24,7 @@
 use rkyv::util::AlignedVec;
 
 use crate::server::budget::Permit;
+use crate::server::scans::OwedPage;
 use crate::server::tables::walk::WalkedPartition;
 use crate::server::ServerError;
 use crate::shared::partitions::PARTITION_LAYOUT;
@@ -47,14 +48,28 @@ pub struct PartitionBody {
     drawn: Vec<Permit>,
 }
 
+/// What a page's answer holds until every root of its body is written or dropped: its draws on the
+/// scan budget ([F144](../../../../../docs/src/features/scan-pages-on-the-wire.md)), and its place
+/// among the pages its connection owes, so a connection holds no more answers unwritten than it may
+/// have pages in flight ([item 380](../../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+#[derive(Debug, Default)]
+// held for what dropping them gives back, never read
+#[allow(dead_code)]
+pub(crate) struct AnswerHolds {
+    /// What the page drew from its node's scan budget
+    pub(crate) permits: Vec<Permit>,
+    /// Its place among its connection's owed pages, for a client's page
+    pub(crate) owed: Option<std::sync::Arc<OwedPage>>,
+}
+
 /// One root of an answer's body as its connection's writer holds it: the root where it lies, and
-/// the page's draw, which goes back only once every root of the body is written or dropped
+/// what the page's answer holds, which goes only once every root of the body is written or dropped
 /// ([F144](../../../../../docs/src/features/scan-pages-on-the-wire.md))
 pub(crate) struct HeldRoot<B> {
     /// The root's bytes
     pub(crate) bytes: B,
-    /// What the page drew from its node's scan budget
-    pub(crate) _drawn: std::sync::Arc<Vec<Permit>>,
+    /// What the page's answer holds: its draws and its place among its connection's pages
+    pub(crate) _held: std::sync::Arc<AnswerHolds>,
 }
 
 impl<B: std::ops::Deref<Target = [u8]>> AsRef<[u8]> for HeldRoot<B> {
@@ -70,23 +85,23 @@ impl<B: std::ops::Deref<Target = [u8]>> AsRef<[u8]> for HeldRoot<B> {
 /// # Arguments
 ///
 /// * `chunks` - Each chunk's encoded head and its root, in order
-/// * `drawn` - What the page drew, held by every root until the last is written or dropped
+/// * `held` - What the page's answer holds, held by every root until the last is written or dropped
 pub(crate) fn range_of<B>(
     chunks: impl Iterator<Item = ([u8; CHUNK_HEAD_LEN], B)>,
-    drawn: Vec<Permit>,
+    held: AnswerHolds,
 ) -> crate::server::objects::RangeParts
 where
     B: std::ops::Deref<Target = [u8]> + Send + 'static,
 {
     use crate::shared::protocol::peer::chunk::ChunkBytes;
-    let drawn = std::sync::Arc::new(drawn);
+    let held = std::sync::Arc::new(held);
     let mut range = crate::server::objects::RangeParts::new();
     for (head, root) in chunks {
         let padding = padding_of(root.len()) as u64;
         range.push_bytes(ChunkBytes::Owned(head.to_vec()));
         range.push_bytes(ChunkBytes::Shared(bytes::Bytes::from_owner(HeldRoot {
             bytes: root,
-            _drawn: drawn.clone(),
+            _held: held.clone(),
         })));
         range.push_zeros(padding);
     }
@@ -94,16 +109,24 @@ where
 }
 
 impl PartitionBody {
-    /// The body as the range a connection's writer streams, holding the page's draw until its
-    /// last frame is written or it is dropped (F144)
+    /// The body as the range a connection's writer streams, holding the page's draw and its place
+    /// among its connection's pages until its last frame is written or it is dropped (F144, item 380)
+    ///
+    /// # Arguments
+    ///
+    /// * `owed` - The page's place among its connection's owed pages, for a client's page
     #[must_use]
-    pub fn into_range(self) -> crate::server::objects::RangeParts {
+    pub fn into_range(self, owed: Option<std::sync::Arc<OwedPage>>) -> crate::server::objects::RangeParts {
         // every piece of every partition in order, each behind its head
         let roots = self
             .partitions
             .into_iter()
             .flat_map(|partition| std::iter::once(partition.bytes).chain(partition.more));
-        range_of(self.heads.into_iter().zip(roots), self.drawn)
+        let held = AnswerHolds {
+            permits: self.drawn,
+            owed,
+        };
+        range_of(self.heads.into_iter().zip(roots), held)
     }
 
     /// Write a page's partitions as an answer's body

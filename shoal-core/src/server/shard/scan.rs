@@ -45,7 +45,7 @@ use shoal_channel::KeptReceiver;
 use tracing::{event, instrument, Level, Span};
 use uuid::Uuid;
 
-use super::walk::{WalkAsk, WalkCall, WalkPage, WalkRefusal};
+use super::walk::{Serve, WalkAsk, WalkCall, WalkPage, WalkRefusal};
 use super::{objects, Shard, ShardContact};
 use crate::server::messages::{Reply, ReplyKind};
 use crate::shared::grants::Privileges;
@@ -56,7 +56,7 @@ use crate::server::stage_profile::{StageStamps, Stamp};
 use crate::server::budget::{Budget, Permit, DRAW_WAIT};
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
-use crate::server::scans::PageWatch;
+use crate::server::scans::{OwedPage, PageWatch};
 use crate::server::steps::Steps;
 use crate::server::tables::walk::rows::RowsBody;
 use crate::server::tables::walk::{PartitionBody, WalkedPartition};
@@ -1014,7 +1014,9 @@ pub struct Served {
 /// * `read` - What the node read
 /// * `attempt` - The shard's attempt at the page, which a cancel of it is bounded by
 /// * `span` - The page's span
-fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span) -> Reply {
+/// * `owed` - The page's place among its connection's owed pages, which its body holds until its
+///   last frame is written ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span, owed: Arc<OwedPage>) -> Reply {
     // the body first, since the answer's head says what it holds
     let (answer, range) = match read.rows_body.take() {
         Some(rows) => {
@@ -1024,7 +1026,13 @@ fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span) -
                 .as_ref()
                 .map_or((0, 0), |rows| (rows.chunks(), rows.len()));
             let answer = read.answer(asked, chunks, len);
-            (answer, read.rows_body.take().map(RowsBody::into_range).unwrap_or_default())
+            (
+                answer,
+                read.rows_body
+                    .take()
+                    .map(|rows| rows.into_range(Some(owed)))
+                    .unwrap_or_default(),
+            )
         }
         None => {
             // the partitions handed out, counted before the body takes them
@@ -1039,7 +1047,7 @@ fn scan_reply(asked: &ScanPage, mut read: ScanRead, attempt: u64, span: &Span) -
             let mut answer = read.answer(asked, body.chunks(), body.len());
             answer.partitions_out = out;
             answer.partitions_read = out;
-            (answer, body.into_range())
+            (answer, body.into_range(Some(owed)))
         }
     };
     // held to the page as its client will hold it, so no answer its own client must refuse is sent:
@@ -1192,9 +1200,9 @@ where
         }
         // where the page is told its client cancelled it or left, and where its waiter watches it
         let watch = Arc::new(PageWatch::default());
-        match self.walks.serve(client, id, watch.clone()) {
+        let owed = match self.walks.serve(client, id, watch.clone()) {
             // a page under an id its connection has in flight is a frame that cannot be right
-            None => {
+            Serve::Duplicate => {
                 let mut archived = AlignedVec::new();
                 archived.extend_from_slice(b"a scan's page was sent under an id already in flight");
                 let reply = Reply {
@@ -1217,19 +1225,20 @@ where
                 let _ = reply_tx.send(reply).await;
                 return;
             }
-            // one connection's pages are bounded, and the next is shed
-            Some(serving) if serving > SCAN_PAGES_A_CONNECTION => {
-                self.walks.unserve(client, id);
+            // one connection's pages are bounded, answers unwritten among them, and the next is shed
+            Serve::Full => {
                 self.walks.client.refused += 1;
                 self.walks.client.shed += 1;
-                let why = format!("this connection has {SCAN_PAGES_A_CONNECTION} pages of scans in flight already");
+                let why = format!(
+                    "this connection owes {SCAN_PAGES_A_CONNECTION} pages of scans already, their answers written or not"
+                );
                 let _ = reply_tx
                     .send(objects::failure_reply(id, ErrorCode::Shedding, &why, attempt, &span))
                     .await;
                 return;
             }
-            Some(_) => {}
-        }
+            Serve::Admitted(owed) => owed,
+        };
         let ask = ScanAsk::of_page(&page);
         let in_rows = ask.body == ScanBody::Rows;
         let budget = self.scans.budget.clone();
@@ -1288,7 +1297,7 @@ where
                     served.rows = read.rows;
                     served.bytes = read.bytes;
                     served.tablets_refused = read.refusals.len() as u64;
-                    Some(scan_reply(&page, read, attempt, &span))
+                    Some(scan_reply(&page, read, attempt, &span, owed))
                 }
                 Some(Err(refusal)) => {
                     served.refused = Some(refusal.code);

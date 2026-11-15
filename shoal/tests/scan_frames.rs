@@ -813,3 +813,90 @@ async fn a_page_given_up_for_no_progress_is_answered_a_timeout() -> Result<(), T
     drop(client);
     Ok(())
 }
+
+/// Send pages to a client that reads nothing, one at a time, each read and answered before the
+/// next, until a node has answered some of them; returns the pages sent
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `slow` - The client's connection
+/// * `pages` - How many pages to have answered
+/// * `answered` - How many pages the node had answered before
+async fn owe_pages(
+    pool: &ShoalPool<WireDb>,
+    slow: &mut TcpStream,
+    pages: u64,
+    answered: u64,
+) -> Result<Vec<ScanPage>, TestError> {
+    let mut sent = Vec::new();
+    for at in 1..=pages {
+        // a page of the most answer a page may hold, which no kernel's buffers between a node and a
+        // client with 4 KiB of its own take whole
+        let mut page = page_of(ScanBody::Rows, plain());
+        page.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+        page.rows = 10_000;
+        slow.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+        sent.push(page);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while figures(pool).client.answered < answered + at {
+            assert!(Instant::now() < deadline, "page {at} was never answered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    Ok(sent)
+}
+
+/// A connection owes at most eight pages of scans, their answers written or not: a client that reads
+/// nothing has its ninth page shed, so it holds no more than eight answers' draws of the scan budget
+/// ([item 380](../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+#[tokio::test]
+async fn a_connection_owes_no_more_than_eight_pages_written_or_not() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
+    // a client with small buffers whose eight pages are read and answered, none of them written
+    let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    owe_pages(&pool, &mut slow, 8, 0).await?;
+    // its ninth is shed by name, not read
+    let mut ninth = page_of(ScanBody::Rows, plain());
+    ninth.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+    ninth.rows = 10_000;
+    slow.write_all(&ninth.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let client = figures(&pool).client;
+        if client.answered + client.shed >= 9 {
+            assert_eq!((client.answered, client.shed), (8, 1), "{client:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the ninth page was neither answered nor shed: {client:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A page cancelled while its answer waits unwritten gives its place back as its cancel is read, so
+/// the page its client sends behind the cancel is not shed
+/// ([item 380](../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+#[tokio::test]
+async fn a_cancelled_unwritten_page_frees_its_place_before_the_next() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
+    // eight pages owed and unwritten
+    let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    let sent = owe_pages(&pool, &mut slow, 8, 0).await?;
+    // the last cancelled, then a ninth behind it
+    let last = sent.last().expect("eight pages were sent");
+    slow.write_all(&cancel::cancel_frame(&last.page, protocol::DEFAULT_MAX_FRAME_BYTES).expect("a cancel frames"))
+        .await?;
+    owe_pages(&pool, &mut slow, 1, 8).await?;
+    let client_figures = figures(&pool).client;
+    assert_eq!((client_figures.shed, client_figures.cancelled), (0, 1), "{client_figures:?}");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
