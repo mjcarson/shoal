@@ -214,7 +214,9 @@ does not exist.
 the caller's order and fetches them as pipelined gets is cheap, needs no server change and keeps any
 order the caller likes. It is efficient only while most stepped keys exist, and it cannot find keys
 it was not told about. It stays an alternative, not a milestone, by the decision of 2026-10-25, and
-a get naming the keys in bundles already serves its best case.
+a get naming the keys in bundles already serves its best case. ✅ Built after M24 as a helper beside the declared order, never its
+mechanism: [F149](../../features/key-steps.md) (2026-11-15), steps of 64 keys, four in flight, each key
+handed back in the caller's order with its own rows.
 
 **A merge of every tablet, as the mechanism.** With an ordered index in every tablet, a whole table
 could be handed out in key order by merging 4096 streams. Every page would touch every tablet, a

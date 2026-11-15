@@ -761,6 +761,12 @@ pub enum ProtocolError {
         /// The bound
         max: u64,
     },
+    /// A get's answer names rows its index does not describe, or partitions its get did not ask for
+    /// ([F149](../../../docs/src/features/key-steps.md))
+    ///
+    /// A sentence for a person, like [`ProtocolError::MalformedScan`]: a client that hands each key
+    /// its own rows refuses an answer it cannot divide between them.
+    MalformedGet(&'static str),
     /// A snapshot chunk's bytes do not hash to what its header says
     SnapshotChecksum {
         /// What the chunk said it hashed to
@@ -873,6 +879,9 @@ impl std::fmt::Display for ProtocolError {
                 f,
                 "a body of {len} bytes is past the {max} bytes the peer assembles"
             ),
+            ProtocolError::MalformedGet(what) => {
+                write!(f, "the peer sent a malformed get answer: {what}")
+            }
         }
     }
 }

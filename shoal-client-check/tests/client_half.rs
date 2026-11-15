@@ -576,3 +576,30 @@ fn a_client_scans_its_tables_without_an_engine() {
     // naming it is what compiles it
     let _ = drive;
 }
+
+/// A client steps through keys a caller names in a build with no engine
+/// ([F149](../../docs/src/features/key-steps.md))
+///
+/// The helper is the client's alone: that a schema's own get drives it here, with no `ShoalPool`
+/// in the build, is the check, and its defaults are the ones its page names.
+#[test]
+fn a_client_steps_through_keys_without_an_engine() {
+    use shoal_client_check::MovieGet;
+    // never called, since no server can start here: that it compiles against the client is the check
+    #[allow(dead_code)]
+    async fn steps(client: &shoal::client::Shoal<CheckDbClient>) -> Result<Vec<u64>, shoal::Errors> {
+        let mut steps = client
+            .step_keys::<Movie>(vec![3u64, 1, 2], |keys| MovieGet::new(keys).into())
+            .chunk(2)
+            .window(2);
+        let mut found = Vec::new();
+        while let Some(rows) = steps.next().await {
+            let rows = rows?;
+            assert!(rows.rows().iter().all(|movie| movie.id == *rows.key()));
+            found.push(rows.into_key());
+        }
+        Ok(found)
+    }
+    assert_eq!(shoal::client::KEY_STEP_CHUNK, 64);
+    assert_eq!(shoal::client::KEY_STEP_WINDOW, 4);
+}

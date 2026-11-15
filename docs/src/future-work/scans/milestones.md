@@ -468,7 +468,8 @@ were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, 
 - **Saved positions between pages** ([W5](tablet-reader.md#saved-positions-optional)), priced on a
   table whose tablets take many pages. X17 (2026-10-30) found nothing to save on the lab's tables,
   every tablet one page.
-- **A client helper that steps through keys a caller names**, as pipelined gets ([W2](ordering.md#alternatives-rejected)).
+- ✅ **A client helper that steps through keys a caller names**, as pipelined gets ([W2](ordering.md#alternatives-rejected)),
+  built as [F149](../../features/key-steps.md) on 2026-11-15.
 - ✅ **A count of scans a principal**, so one tenant cannot take every shard's class
   ([W7](isolation.md#admission)), built as [F148](../../features/scan-shares.md) on 2026-11-15.
 

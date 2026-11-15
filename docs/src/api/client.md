@@ -596,6 +596,31 @@ is not a scan**: it is refused `InvalidRequest`
 Only a standalone node answers scans today. A cluster's are
 [M25](../future-work/scans/milestones.md)'s.
 
+## Keys a caller names
+
+`client.step_keys` reads a list of keys the caller already has, in the caller's order
+([F149](../features/key-steps.md)). The keys are cut into steps of 64, each one get its closure makes,
+and four steps are in flight at once; each key comes back with the rows its step's get found for it,
+read in place from the answer.
+
+```rust
+let mut steps = client.step_keys::<Movie>(ids, |keys| MovieGet::new(keys).into());
+while let Some(found) = steps.next().await {
+    let found = found?;
+    println!("{:?}: {} rows", found.key(), found.len());
+}
+```
+
+A key named twice comes back twice, and a key that found nothing comes back with no rows. The closure's
+get keeps its filter, projection and limit, a limit holding each step; a projection's rows are read with
+`step_keys_as::<Movie, MovieTitle>`. `.chunk(n)`, `.window(n)` and `.options(SendOptions)` set the
+step, the window and how each step is served and retried. A step the node refuses ends the helper by
+its refusal, after every key before it, and dropping the helper cancels its steps.
+
+Beside a get a key it saves a round trip a key; beside one get naming every key it holds a window of
+answers rather than all of them, and hands out the first keys sooner. It cannot find keys it was not
+told about: a table read whole is a scan.
+
 ## Shutdown
 
 ```rust

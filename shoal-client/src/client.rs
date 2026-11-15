@@ -54,6 +54,7 @@ pub mod messages;
 pub mod objects;
 pub mod routing;
 pub mod scans;
+pub mod steps;
 pub mod tls;
 
 pub use builder::{Deadlines, PoolConfig, ShoalBuilder, StreamConfig};
@@ -66,6 +67,7 @@ use shoal_proto::shared::routes::RouteTable;
 // the error types are protocol, not transport - `QuerySupport` and `shared::responses` both name
 // them, so they cannot live above the crate that defines those
 pub use messages::SendOptions;
+pub use steps::{KeyRows, KeySteps, KEY_STEP_CHUNK, KEY_STEP_WINDOW};
 pub use objects::{BucketHandle, ObjectFile, ObjectInfo, Objects, PutOptions, DEFAULT_OBJECT_RETRY};
 use messages::{BatchStamps, ClientMsg, ClientStamps, Framing};
 pub use shoal_proto::client::{

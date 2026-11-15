@@ -213,6 +213,7 @@
   - [F146. SHQL's SCAN, shoalctl's paging and the bench's client scan](features/shql-scan.md)
   - [F147. A scan's answers paced by a share of their link](features/scan-link-pace.md)
   - [F148. A scan's share a principal](features/scan-shares.md)
+  - [F149. Keys a caller names, stepped through as pipelined gets](features/key-steps.md)
 
 # Direction
 

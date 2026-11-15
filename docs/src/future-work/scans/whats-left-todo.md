@@ -568,6 +568,12 @@ for it, a page giving its free place way to another principal waiting with no mo
 first, so a lone tenant keeps the whole class and three on a class of two take turns. Every part was reproduced by a
 test first; the count is 3,263.
 
+**The helper stepping through keys is built** (2026-11-15), [F149](../../features/key-steps.md), its box
+green: `client.step_keys` cuts a caller's keys into steps of 64, each one get its closure makes, four in flight,
+and hands each key back in the caller's order with its own rows, read in place from its step's answer. An answer
+whose index does not describe its rows is refused, a refused step ends it by name, and dropping it cancels its
+steps. It reads about eighty times a get a key's rate on a node in process. The count is 3,271.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -578,7 +584,7 @@ flowchart LR
     I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
     Principal["✅ F148 A scan's share<br>a principal"]:::done
     I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
-    Helper["A helper stepping through<br>keys a caller names"]
+    Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
     X39["X39 The next cursor<br>sent ahead, priced"]
     Cursor["The next cursor sent<br>ahead of a page's rows"]
     X40["X40 Saved positions<br>between pages, priced"]
@@ -628,7 +634,7 @@ flowchart LR
     Cursor["The next cursor sent<br>ahead of a page's rows"]
     Handoff["A scan connection<br>handed to its slot"]
     Saved["Saved positions<br>between pages"]
-    Helper["A helper stepping through<br>keys a caller names"]
+    Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
     Principal["✅ F148 A scan's share<br>a principal"]:::done
     X39["X39 The next cursor<br>sent ahead, priced"]
     X40["X40 Saved positions<br>between pages, priced"]
@@ -1146,7 +1152,7 @@ flowchart TB
         I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
         Principal["✅ F148 A scan's share<br>a principal"]:::done
         I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
-        Helper["A helper stepping through<br>keys a caller names"]
+        Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
         X39["X39 The next cursor<br>sent ahead, priced"]
         Cursor["The next cursor sent<br>ahead of a page's rows"]
         X40["X40 Saved positions<br>between pages, priced"]
