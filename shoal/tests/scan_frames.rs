@@ -12,6 +12,7 @@ use deepsize2::DeepSizeOf;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
+use shoal::server::conf::{Conf, LinkSpeed, Share};
 use shoal::server::faults;
 use shoal::shared::identity::TableId;
 use shoal::shared::partitions::PARTITION_LAYOUT;
@@ -122,6 +123,37 @@ async fn start(
     body: usize,
 ) -> Result<(Shoal<WireDbClient>, ShoalPool<WireDb>, String, Vec<Film>), TestError> {
     let conf = utils::build_single_shard_config(temp_dir);
+    let (client, pool) = utils::start_with_conf::<WireDb>(conf).await?;
+    let rows: Vec<Film> = (0..films).map(|id| film(id, body)).collect();
+    for chunk in rows.chunks(200) {
+        let mut bundle = client.query();
+        for row in chunk {
+            bundle = bundle.add(row.clone());
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write failed");
+        }
+    }
+    let addr = pool.bound_addr().to_string();
+    Ok((client, pool, addr, rows))
+}
+
+/// Start a node of one shard, its config tuned, and write some films to it
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage directory
+/// * `films` - How many films
+/// * `body` - How long each one's body is
+/// * `tune` - What the test changes of the node's config
+async fn start_tuned(
+    temp_dir: &tempfile::TempDir,
+    films: u64,
+    body: usize,
+    tune: impl FnOnce(Conf) -> Conf,
+) -> Result<(Shoal<WireDbClient>, ShoalPool<WireDb>, String, Vec<Film>), TestError> {
+    let conf = tune(utils::build_single_shard_config(temp_dir));
     let (client, pool) = utils::start_with_conf::<WireDb>(conf).await?;
     let rows: Vec<Film> = (0..films).map(|id| film(id, body)).collect();
     for chunk in rows.chunks(200) {
@@ -896,6 +928,134 @@ async fn a_cancelled_unwritten_page_frees_its_place_before_the_next() -> Result<
     owe_pages(&pool, &mut slow, 1, 8).await?;
     let client_figures = figures(&pool).client;
     assert_eq!((client_figures.shed, client_figures.cancelled), (0, 1), "{client_figures:?}");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A client that reads none of a scan's answer for the node's bound has its connection ended, and
+/// its answer's draw let go, though it keeps its socket open
+/// ([item 380](../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+#[tokio::test]
+async fn a_client_that_reads_nothing_is_ended_at_the_stall_bound() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // a node that ends a connection whose scan's answer waits a second with none of it taken
+    let (client, pool, addr, _) = start_tuned(&temp_dir, 3000, 2000, |conf| {
+        let scans = conf.scans.clone().stall_after(Duration::from_secs(1));
+        conf.scans(scans)
+    })
+    .await?;
+    // a client with small buffers whose page is answered and which reads none of it
+    let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    owe_pages(&pool, &mut slow, 1, 0).await?;
+    assert!(figures(&pool).budget_used >= 3 << 20, "the unwritten answer held no draw");
+    // let go at the bound, its connection ended and counted, while the client still holds its socket
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while figures(&pool).budget_used != 0 {
+        assert!(Instant::now() < deadline, "an answer its client took none of kept its draw past the bound");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(figures(&pool).client.stalled, 1);
+    // and the client finds its connection ended, after what it was sent
+    let mut sink = vec![0u8; 1 << 20];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), slow.read(&mut sink)).await {
+            Ok(Ok(0) | Err(_)) => break,
+            Ok(Ok(_)) => assert!(Instant::now() < deadline, "the connection was never ended"),
+            Err(_) => panic!("the connection was never ended"),
+        }
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A connection whose node ended it by writing a refusal, its client keeping the socket open and
+/// sending nothing more, holds no draw of a scan's page that was in flight: its read relay ends with
+/// its write relay ([item 380](../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+#[tokio::test]
+async fn a_connection_its_node_ended_holds_no_draw_while_its_client_stays() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
+    let table = TableId::of("Film").0;
+    // a page of the most answer, its reads held so it is still in flight below
+    faults::hold_walk_reads(table, WalkClass::Scan, true);
+    let (mut sock, _) = raw(&addr, SCAN_CAPS, None).await?;
+    let mut page = page_of(ScanBody::Rows, plain());
+    page.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+    page.rows = 10_000;
+    sock.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while faults::walk_reads_waiting() == 0 {
+        assert!(Instant::now() < deadline, "the page never reached its reads");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // then a bundle no archive can be, which the node refuses by name and ends the connection for
+    let garbage = [0xFFu8; 64];
+    let preamble = protocol::request_preamble(garbage.len(), protocol::DEFAULT_MAX_FRAME_BYTES)
+        .expect("failed to build a request preamble");
+    sock.write_all(&preamble).await?;
+    sock.write_all(&garbage).await?;
+    sock.flush().await?;
+    let refused = read_answer(&mut sock).await?;
+    assert_eq!(refused.refused.map(|(code, _)| code), Some(ErrorCode::InvalidRequest));
+    // the page in flight holds its draw, and goes on once its reads are let go, its answer having
+    // nobody to be written to; the client stays, sending nothing
+    assert!(figures(&pool).budget_used > 0, "the page in flight held no draw");
+    faults::hold_walk_reads(table, WalkClass::Scan, false);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while figures(&pool).budget_used != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "a page of a connection its node ended held {} bytes while its client stayed",
+            figures(&pool).budget_used
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(sock);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A connection whose client takes none of a scan's answer for a second stops counting among its
+/// link's streaming connections, so it takes no share of the link from those reading, and counts
+/// again once its client reads ([item 380](../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+#[tokio::test]
+async fn a_stalled_connection_takes_no_share_of_its_link() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // loopback paced as a link of 80 Mbit at half of it, the fault read as the node reads its links
+    faults::pace_loopback(true);
+    let started = start_tuned(&temp_dir, 3000, 2000, |conf| {
+        let scans = conf
+            .scans
+            .clone()
+            .link_share(Some(Share::parse("50%").expect("a share")))
+            .link_speed(Some(LinkSpeed::parse("80Mbit").expect("a speed")));
+        conf.scans(scans)
+    })
+    .await;
+    faults::pace_loopback(false);
+    let (client, pool, addr, _) = started?;
+    // a client with small buffers whose page is answered and which reads none of it
+    let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    let sent = owe_pages(&pool, &mut slow, 1, 0).await?;
+    // counted on its link while its frames are taken, and not once none of it is for a while
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while figures(&pool).link_streaming != 0 {
+        assert!(Instant::now() < deadline, "a connection whose client takes nothing kept its share of its link");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(figures(&pool).client.stalled, 0, "the connection was ended, not stood aside");
+    // its client reads the whole answer, which the connection counts on its link for again
+    let answered = read_answer(&mut slow).await?;
+    assert_eq!(answered.id, sent[0].page);
+    assert!(answered.answer.is_some_and(|answer| answer.body_len >= 3 << 20));
+    assert!(figures(&pool).link_paced >= 1);
     pool.exit()?;
     drop(client);
     Ok(())

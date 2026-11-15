@@ -514,6 +514,9 @@ pub struct ConnPace<S: PaceSocket> {
     kernels_unsent: Option<u32>,
     /// Whether it was counted among its link's paced connections
     counted: bool,
+    /// Whether it stood aside on its link, a scan's answer still owed, since its client took none of
+    /// it for a while ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    aside: bool,
 }
 
 impl<S: PaceSocket> ConnPace<S> {
@@ -533,6 +536,7 @@ impl<S: PaceSocket> ConnPace<S> {
             set: None,
             kernels_unsent: None,
             counted: false,
+            aside: false,
         }
     }
 
@@ -633,6 +637,8 @@ impl<S: PaceSocket> ConnPace<S> {
     pub fn scans_owed(&mut self, owed: bool) {
         if !owed {
             self.streaming = None;
+            // nothing owed is nothing to rejoin for
+            self.aside = false;
         }
     }
 
@@ -640,6 +646,28 @@ impl<S: PaceSocket> ConnPace<S> {
     #[must_use]
     pub fn is_streaming(&self) -> bool {
         self.streaming.is_some()
+    }
+
+    /// Stop counting among its link's streaming connections while its client takes none of a scan's
+    /// answer, so a connection that stopped reading takes no share of its link from those reading
+    /// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    pub fn stand_aside(&mut self) {
+        if self.streaming.take().is_some() {
+            self.aside = true;
+        }
+    }
+
+    /// Count among its link's streaming connections again once its client takes a scan's answer again
+    pub fn rejoin(&mut self) {
+        if !self.aside {
+            return;
+        }
+        self.aside = false;
+        if self.streaming.is_none() {
+            if let Some(link) = self.resolve() {
+                self.streaming = Some(link.stream());
+            }
+        }
     }
 }
 

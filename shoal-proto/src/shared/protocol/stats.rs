@@ -1878,6 +1878,9 @@ pub struct ScanPageFigures {
     pub shed: u64,
     /// The pages their clients cancelled while they were in flight
     pub cancelled: u64,
+    /// The connections ended because their clients took none of a scan's answer for the node's
+    /// bound ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    pub stalled: u64,
 }
 
 impl ScanPageFigures {
@@ -1900,6 +1903,7 @@ impl ScanPageFigures {
         self.unauthorized += other.unauthorized;
         self.shed += other.shed;
         self.cancelled += other.cancelled;
+        self.stalled += other.stalled;
     }
 }
 

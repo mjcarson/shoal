@@ -493,6 +493,11 @@ struct StreamSettings {
     /// The node's links, whose share a scan's answers leaving by each are paced to; none on a node
     /// that answers no scan ([F147](../../../docs/src/features/scan-link-pace.md))
     links: Option<Arc<crate::server::link_pace::Links>>,
+    /// How long a scan's answer may wait with none of it taken before its connection is ended
+    /// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    stall_after: Duration,
+    /// Where this shard counts the connections it ended for it
+    stalls: Rc<Cell<u64>>,
 }
 
 /// A future that resolves once a client connection owes fewer answers than its bound
@@ -1637,11 +1642,14 @@ async fn client_tx_relay<S: ShoalDatabase>(
     meter: Rc<QueryMeter>,
     cancels: Arc<CancelBoard>,
     mut pace: crate::server::link_pace::ConnPace<crate::server::link_pace::FdSocket>,
+    scan_stalls: ScanStalls,
 ) {
-    // write until the client or the channel goes away
+    // write until the client or the channel goes away, the write half kept here so the socket stays
+    // open until the read relay is told
+    let mut tcp_tx = tcp_tx;
     write_replies::<S>(
         &client_rx,
-        tcp_tx,
+        &mut tcp_tx,
         peer_max_frame_bytes,
         caps,
         streams,
@@ -1650,10 +1658,30 @@ async fn client_tx_relay<S: ShoalDatabase>(
         &meter,
         &cancels,
         &mut pace,
+        &scan_stalls,
     )
     .await;
     // then tell the read relay, which may be waiting on this one for room that will never come
     backlog.close();
+    // and end its read, which may be waiting on a client that sends nothing more, so a connection
+    // this relay can no longer write to holds nothing its client left behind (item 380); the write
+    // half held here keeps the descriptor this one's until it is done
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(scan_stalls.fd) };
+    let _ = socket2::SockRef::from(&fd).shutdown(std::net::Shutdown::Read);
+    drop(tcp_tx);
+}
+
+/// What a connection's write relay watches a scan's frames by: how long one may wait with none of
+/// it taken, where the node counts the connections it ended for it, and the descriptor to end
+/// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+#[derive(Clone)]
+struct ScanStalls {
+    /// How long a scan's answer may wait with none of it taken before its connection is ended
+    after: Duration,
+    /// The connections this shard ended for it
+    ended: Rc<Cell<u64>>,
+    /// The connection's descriptor, good for as long as its write half is held
+    fd: std::os::fd::RawFd,
 }
 
 /// What became of one write to a client's socket
@@ -1665,6 +1693,72 @@ enum Wrote {
     /// It was written, and was the server's refusal of the connection itself, which ends it
     /// ([Resolved #362](../../../docs/src/appendix/resolved/unreadable-bundle-ends-its-connection.md))
     Ended,
+    /// A scan's frame waited with none of it taken by its client for the node's bound, so the
+    /// connection is ended and its answers' draws let go
+    /// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    Stalled,
+}
+
+/// How often a scan's frame being written is looked at for what its client has taken of it
+const SCAN_WATCH_TICK: Duration = Duration::from_millis(250);
+
+/// How long a scan's frame may wait with none of it taken before its connection stops counting
+/// among its link's streaming connections, so one that stopped reading takes no share of the link
+/// from those reading ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+const SCAN_ASIDE_AFTER: Duration = Duration::from_secs(1);
+
+/// Write a scan's frame, watching what its client takes of it: a connection whose client takes none
+/// of it for a second stands aside on its link until it takes some, and one that takes none for the
+/// node's bound is stalled ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+///
+/// A stalled frame's write is dropped part way, which only the connection's end follows: a glommio
+/// socket's write is a send and a poll, so nothing of it is left on the ring.
+///
+/// # Arguments
+///
+/// * `write` - The frame's write
+/// * `taken` - What the socket has taken of it so far
+/// * `pace` - The connection's pace on its link
+/// * `stall_after` - How long it may take none before the connection is ended
+async fn watch_scan_write(
+    write: impl Future<Output = Wrote>,
+    taken: &Cell<u64>,
+    pace: &mut crate::server::link_pace::ConnPace<crate::server::link_pace::FdSocket>,
+    stall_after: Duration,
+) -> Wrote {
+    let mut write = std::pin::pin!(write);
+    // the bytes taken when last looked at, and since when none more were
+    let mut seen = taken.get();
+    let mut since = std::time::Instant::now();
+    loop {
+        let tick = std::pin::pin!(glommio::timer::sleep(SCAN_WATCH_TICK));
+        match futures::future::select(write.as_mut(), tick).await {
+            // written: a connection that stood aside counts on its link again
+            futures::future::Either::Left((wrote, _)) => {
+                pace.rejoin();
+                return wrote;
+            }
+            futures::future::Either::Right(((), _)) => {
+                // some taken: counted on its link again, and watched from here
+                let now = taken.get();
+                if now != seen {
+                    seen = now;
+                    since = std::time::Instant::now();
+                    pace.rejoin();
+                    continue;
+                }
+                // none taken for the bound: the connection is over
+                let still = since.elapsed();
+                if still >= stall_after {
+                    return Wrote::Stalled;
+                }
+                // none for a while: its share of its link goes to those reading
+                if still >= SCAN_ASIDE_AFTER {
+                    pace.stand_aside();
+                }
+            }
+        }
+    }
 }
 
 /// Write the replies queued to one client until its socket or its channel fails
@@ -1688,10 +1782,12 @@ enum Wrote {
 /// * `pace` - The connection's pace on its link: a scan's frames paced to its share, every other
 ///   stream's let go once no scan's answer is owed, a whole frame never asked about
 ///   ([F147](../../../docs/src/features/scan-link-pace.md))
+/// * `scan_stalls` - What a scan's frames are watched by, and where a connection ended for one is
+///   counted ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
 #[allow(clippy::too_many_arguments)]
 async fn write_replies<S: ShoalDatabase>(
     client_rx: &AsyncReceiver<Reply>,
-    mut tcp_tx: WriteHalf<TcpStream>,
+    tcp_tx: &mut WriteHalf<TcpStream>,
     peer_max_frame_bytes: u32,
     caps: u8,
     streams: Option<StreamOut>,
@@ -1700,6 +1796,7 @@ async fn write_replies<S: ShoalDatabase>(
     meter: &QueryMeter,
     cancels: &CancelBoard,
     pace: &mut crate::server::link_pace::ConnPace<crate::server::link_pace::FdSocket>,
+    scan_stalls: &ScanStalls,
 ) {
     // whether an answer owed is a scan's, which its link's pace is counted by
     let is_scan = |reply: &Reply| matches!(reply.kind, ReplyKind::Scan);
@@ -1751,7 +1848,7 @@ async fn write_replies<S: ShoalDatabase>(
                 }
                 backlog.set_unstarted(outbox.unstarted());
                 if !write_error_frame(
-                    &mut tcp_tx,
+                    tcp_tx,
                     &id,
                     ErrorCode::Cancelled,
                     "the bundle was cancelled",
@@ -1821,7 +1918,7 @@ async fn write_replies<S: ShoalDatabase>(
         let wrote = match next {
             Next::Whole(reply) => {
                 write_whole::<S>(
-                    &mut tcp_tx,
+                    tcp_tx,
                     reply,
                     peer_max_frame_bytes,
                     caps,
@@ -1834,20 +1931,28 @@ async fn write_replies<S: ShoalDatabase>(
             Next::Stream(mut stream) => {
                 // a scan's frame leaves at its part of its link's share; any other stream's at the
                 // link's speed once the connection owes no scan's answer (F147)
-                if is_scan(&stream.item) {
+                let scan = is_scan(&stream.item);
+                if scan {
                     pace.before_scan_frame();
                 } else {
                     pace.before_other_frame();
                 }
-                let wrote = write_stream_frame::<S>(
-                    &mut tcp_tx,
+                // what the socket takes of the frame, which a scan's frame is watched by (item 380)
+                let taken = Cell::new(0);
+                let write = write_stream_frame::<S>(
+                    tcp_tx,
                     &mut stream,
                     peer_max_frame_bytes,
                     caps,
                     client,
                     meter,
-                )
-                .await;
+                    &taken,
+                );
+                let wrote = if scan {
+                    watch_scan_write(write, &taken, pace, scan_stalls.after).await
+                } else {
+                    write.await
+                };
                 outbox.put_back(stream);
                 // and a connection whose last scan's answer is written is uncounted on its link
                 if pace.is_streaming() {
@@ -1869,6 +1974,19 @@ async fn write_replies<S: ShoalDatabase>(
         // the client reads its end at once, and the read relay ends with the backlog closed behind
         // this (Resolved #362)
         if matches!(wrote, Wrote::Ended) {
+            let _ = tcp_tx.close().await;
+            break;
+        }
+        // or one whose client took none of a scan's answer for the bound: said once and counted, the
+        // connection ended and every answer it owes, and their draws, let go with it (item 380)
+        if matches!(wrote, Wrote::Stalled) {
+            event!(
+                Level::WARN,
+                msg = "a client took none of a scan's answer for the node's bound, so its connection is ended",
+                %client,
+                after = ?scan_stalls.after,
+            );
+            scan_stalls.ended.set(scan_stalls.ended.get() + 1);
             let _ = tcp_tx.close().await;
             break;
         }
@@ -2014,10 +2132,29 @@ fn answered<S: ShoalDatabase>(reply: Reply, bytes: usize, client: Uuid, meter: &
 /// * `tcp_tx` - The write half of the client's connection
 /// * `bufs` - What to write
 /// * `query_id` - The query the bytes belong to, for the log
-async fn write_all_slices(
+async fn write_all_slices(tcp_tx: &mut WriteHalf<TcpStream>, bufs: &mut [IoSlice<'_>], query_id: &Uuid) -> Wrote {
+    // what was taken is counted for nobody
+    write_all_slices_taken(tcp_tx, bufs, query_id, &Cell::new(0)).await
+}
+
+/// Write every byte of some buffers to a client, counting what the socket takes as it takes it, or
+/// say the connection is over
+///
+/// The count is what a scan's answer is watched by, so a client that has stopped reading is told
+/// apart from one its link's share writes to slowly
+/// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md)).
+///
+/// # Arguments
+///
+/// * `tcp_tx` - The write half of the client's connection
+/// * `bufs` - What to write
+/// * `query_id` - The query the bytes belong to, for the log
+/// * `taken` - The bytes the socket has taken so far, added to as it takes them
+async fn write_all_slices_taken(
     tcp_tx: &mut WriteHalf<TcpStream>,
     mut bufs: &mut [IoSlice<'_>],
     query_id: &Uuid,
+    taken: &Cell<u64>,
 ) -> Wrote {
     // keep sending until every byte has been sent
     //
@@ -2028,7 +2165,10 @@ async fn write_all_slices(
                 event!(Level::ERROR, msg = "wrote no bytes to a client", %query_id);
                 return Wrote::Dead;
             }
-            Ok(n) => IoSlice::advance_slices(&mut bufs, n),
+            Ok(n) => {
+                taken.set(taken.get() + n as u64);
+                IoSlice::advance_slices(&mut bufs, n);
+            }
             Err(error) => {
                 event!(Level::ERROR, msg = "failed to write a response", %query_id, ?error);
                 return Wrote::Dead;
@@ -2206,6 +2346,8 @@ async fn write_whole<S: ShoalDatabase>(
 /// * `caps` - The optional sections the client asked for
 /// * `client` - The client
 /// * `meter` - Where this shard counts what its clients were answered
+/// * `taken` - The bytes the socket has taken of the frame so far, which a scan's answer is watched by
+#[allow(clippy::too_many_arguments)]
 async fn write_stream_frame<S: ShoalDatabase>(
     tcp_tx: &mut WriteHalf<TcpStream>,
     stream: &mut OutStream<Reply>,
@@ -2213,6 +2355,7 @@ async fn write_stream_frame<S: ShoalDatabase>(
     caps: u8,
     client: Uuid,
     meter: &QueryMeter,
+    taken: &Cell<u64>,
 ) -> Wrote {
     let query_id = stream.id;
     // every frame of an answer is written under its span, for the reason a whole one is
@@ -2241,7 +2384,7 @@ async fn write_stream_frame<S: ShoalDatabase>(
         };
         stream.opened = true;
         let mut bufs = [IoSlice::new(&preamble), IoSlice::new(&stream.item.archived)];
-        return write_all_slices(tcp_tx, &mut bufs[..], &query_id).await;
+        return write_all_slices_taken(tcp_tx, &mut bufs[..], &query_id, taken).await;
     }
     // the opener: the query id, the token if there is one, and the answer's length
     if !stream.opened {
@@ -2281,7 +2424,7 @@ async fn write_stream_frame<S: ShoalDatabase>(
             IoSlice::new(hint_slice),
             IoSlice::new(&declared),
         ];
-        return write_all_slices(tcp_tx, &mut bufs[..], &query_id).await;
+        return write_all_slices_taken(tcp_tx, &mut bufs[..], &query_id, taken).await;
     }
     // a data frame: the next piece of the answer, which is written straight from where it is
     let Some(piece) = stream.next_piece() else {
@@ -2307,12 +2450,12 @@ async fn write_stream_frame<S: ShoalDatabase>(
         let mut bufs: Vec<IoSlice<'_>> = std::iter::once(IoSlice::new(&preamble))
             .chain(window.map(IoSlice::new))
             .collect();
-        write_all_slices(tcp_tx, &mut bufs[..], &query_id).await
+        write_all_slices_taken(tcp_tx, &mut bufs[..], &query_id, taken).await
     } else {
         let start = piece.offset as usize;
         let payload = &stream.item.archived[start..start + piece.len];
         let mut bufs = [IoSlice::new(&preamble), IoSlice::new(payload)];
-        write_all_slices(tcp_tx, &mut bufs[..], &query_id).await
+        write_all_slices_taken(tcp_tx, &mut bufs[..], &query_id, taken).await
     };
     if let Wrote::Dead = wrote {
         return Wrote::Dead;
@@ -2953,10 +3096,17 @@ async fn client_acceptor<S: ShoalDatabase>(
             }
             // the connection's pace on its link, which only its write relay touches, so its
             // descriptor is never paced once another socket may hold the number (F147)
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
             let pace = crate::server::link_pace::ConnPace::new(
-                crate::server::link_pace::FdSocket(std::os::fd::AsRawFd::as_raw_fd(&stream)),
+                crate::server::link_pace::FdSocket(fd),
                 streams.links.clone(),
             );
+            // and what its scans' frames are watched by, which the same relay alone ends it for (item 380)
+            let scan_stalls = ScanStalls {
+                after: streams.stall_after,
+                ended: streams.stalls.clone(),
+                fd,
+            };
             // break this stream up into a writer and a reader
             let (tcp_rx, tcp_tx) = stream.split();
             // create a channel for all of our shards to give data to send back to clients
@@ -3011,6 +3161,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                 meter.clone(),
                 comms.cancels().clone(),
                 pace,
+                scan_stalls,
             ));
             // read this clients bundles until it goes away, sends something we refuse, or can no
             // longer be written to; its principal rides along, since an admin request on this
@@ -3211,6 +3362,9 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// Empty on a server that requires no authentication, which is what keeps the check below
     /// one length load for every bundle there ([F77](../../../docs/src/features/authorization.md)).
     principals: HashMap<Uuid, String>,
+    /// The connections this shard ended because their clients took none of a scan's answer for the
+    /// node's bound ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    scan_stalls: Rc<Cell<u64>>,
     /// The clients whose connection this shard refused a bundle that did not validate, until their
     /// connection is gone: what else they send is dropped unread, and said nothing of
     /// ([Resolved #362](../../../docs/src/appendix/resolved/unreadable-bundle-ends-its-connection.md))
@@ -3606,6 +3760,7 @@ where
             table_map,
             client_map: HashMap::with_capacity(500),
             principals: HashMap::new(),
+            scan_stalls: Rc::new(Cell::new(0)),
             refused_clients: HashSet::new(),
             refused_forwards: (None, 0),
             #[cfg(feature = "loop-profile")]
@@ -4229,6 +4384,9 @@ where
                     scans: self.local.is_none(),
                     // and a scan's answers leave by their link at its share, paced (F147)
                     links: self.local.is_none().then(|| self.scans.links.clone()).flatten(),
+                    // and a connection whose client takes none of a scan's answer for long is ended
+                    stall_after: self.conf.scans.stall_after.duration(),
+                    stalls: self.scan_stalls.clone(),
                 },
             ),
             self.high_priority,

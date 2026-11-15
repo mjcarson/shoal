@@ -2266,6 +2266,13 @@ pub const DEFAULT_SCAN_TRICKLE: u64 = 2 << 20;
 /// disk ([F128](../../../docs/src/features/device-time-pace.md))
 pub const DEFAULT_SCAN_DEVICE_TIME: std::time::Duration = std::time::Duration::from_millis(75);
 
+/// How long a scan's answer may wait with none of it taken by its client before its node ends the
+/// connection, when the config says nothing
+/// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md)): far past what a
+/// frame takes at any link's share among many connections, so only a client that has stopped reading
+/// meets it
+pub const DEFAULT_SCAN_STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The reads every shard's scans keep in flight on one device together when the config says
 /// nothing, so a foreground read finds at most these of a scan's ahead of it (F128): a page's
 /// sixteen runs, since at four a 970 EVO's share bought a scan alone a third less and cost each of
@@ -2536,6 +2543,10 @@ pub struct Scans {
     /// The speed every link but loopback is taken to have, in place of what its interface reports;
     /// none unless set, an interface that reports none then taken at [`ASSUMED_LINK_SPEED`] (F147)
     pub link_speed: Option<LinkSpeed>,
+    /// How long a scan's answer may wait with none of it taken by its client before the connection
+    /// is ended, its answers' draws let go; [`DEFAULT_SCAN_STALL_AFTER`] unless set
+    /// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    pub stall_after: DurationSpec,
 }
 
 impl Default for Scans {
@@ -2552,6 +2563,7 @@ impl Default for Scans {
             device_reads: DEFAULT_SCAN_DEVICE_READS,
             link_share: Some(DEFAULT_SCAN_LINK_SHARE),
             link_speed: None,
+            stall_after: DurationSpec::from(DEFAULT_SCAN_STALL_AFTER),
         }
     }
 }
@@ -2645,6 +2657,17 @@ impl Scans {
         self
     }
 
+    /// Set how long a scan's answer may wait with none of it taken before its connection is ended
+    ///
+    /// # Arguments
+    ///
+    /// * `after` - How long
+    #[must_use]
+    pub fn stall_after(mut self, after: std::time::Duration) -> Self {
+        self.stall_after = DurationSpec::from(after);
+        self
+    }
+
     /// Refuse a setting no node can serve by
     ///
     /// # Errors
@@ -2691,6 +2714,13 @@ impl Scans {
                  flight",
                 self.device_reads
             ));
+        }
+        // a bound of none would end every connection writing a scan's answer at its first frame
+        if self.stall_after.0.is_zero() {
+            return Err(
+                "scans.stall_after is 0, which would end every connection at its first scan frame; set how long                  a scan's answer may wait with none of it taken, 30s unless set"
+                    .to_string(),
+            );
         }
         // a share of none would never send a scan's answer, and past all of it is no share (F147)
         if let Some(share) = self.link_share {

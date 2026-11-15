@@ -1316,6 +1316,14 @@ where
         .detach();
     }
 
+    /// This shard's walk and scan figures, the connections it ended for a stalled scan's answer
+    /// among its clients' ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+    pub(super) fn scan_figures(&self) -> crate::shared::protocol::stats::ScanFigures {
+        let mut figures = self.walks.figures(&self.scans);
+        figures.client.stalled = self.scan_stalls.get();
+        figures
+    }
+
     /// Forget a page this shard coordinated, and count what it came to
     ///
     /// # Arguments

@@ -756,7 +756,7 @@ where
             // the writes this shard shed, by what shed each, read on its own thread (item 357)
             ReadVerb::WriteSheds => Ok(serde_json::to_value(crate::server::sheds::figures()).unwrap_or_default()),
             // what this shard's walk pages did, the node's scan budget and pace as it reads them (F130)
-            ReadVerb::Walks => Ok(serde_json::to_value(self.walks.figures(&self.scans)).unwrap_or_default()),
+            ReadVerb::Walks => Ok(serde_json::to_value(self.scan_figures()).unwrap_or_default()),
             // what this shard's clients were answered and how long each waited on the node (item 391)
             ReadVerb::Queries => Ok(serde_json::to_value(self.meter.counters()).unwrap_or_default()),
             // what is resident, and what the reads have cost and dropped

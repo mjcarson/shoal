@@ -143,6 +143,7 @@ scans:                               # optional; what this node does for a scan'
   device_reads: 16                   # default; scan reads in flight on a device at once (F128, O146)
   link_share: 25%                    # default; of each link's speed, every scan answer leaving by it together (F147)
   # link_speed: 2.5Gbit              # read from each interface unless set; a gigabit where one reports none (F147)
+  # stall_after: 30s                 # a scan's answer its client takes none of for this ends the connection (item 380)
 ```
 
 ### resources
@@ -1015,6 +1016,7 @@ waits on.
 | `device_reads` | ~~`4`~~ `16` | The most scan reads in flight on one device at once, every shard's together; `0` refuses the node's start while scans are answered, and a number under `4` is raised to it with one warning at the start, since so few reads in flight slow a scan far more than they spare the device ([O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)) |
 | `link_share` | `25%` | The share of each link's speed every scan answer leaving by it takes together, shared out among the connections writing one and paced on each by the kernel ([F147](../features/scan-link-pace.md)); `null` paces none, and one at `0%` or past `100%` refuses the node's start. A loopback connection is never paced. A quarter, chosen from [the lab's sweep](../future-work/scans/link-pace.md#the-sweep) (2026-11-13), where it cost the foreground's inserts what an eighth did for a scan twice as fast |
 | `link_speed` | none | The speed every link but loopback is taken to have, `"1Gbit"`, `"2.5Gbit"` or `"2500Mbit"`, in place of what each interface reports at the node's start; unset, an interface that reports none (`-1`) is taken at a gigabit. Set it where an interface misreports, as a container's does, or where the narrowest link is beyond the node's own |
+| `stall_after` | 30s | How long a scan's answer may wait with none of it taken by its client before the node ends the connection, every answer it owes and their draws on the scan budget let go with it. Far past what a frame takes at any link's share among many connections, so only a client that has stopped reading meets it; a connection whose client takes none for a second meanwhile takes no share of its link ([item 380](../appendix/resolved/unread-scan-answers-bounded.md)) |
 
 A scan's archived reads are paced by the device their table's archives are on: as fast as the
 ceiling ~~allows~~ and the device's share of time allow while no get or write is reading the device,

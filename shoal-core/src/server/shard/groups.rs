@@ -3762,7 +3762,7 @@ where
                 // and the writes it shed, by cause, as its thread counted them (item 357)
                 write_sheds: crate::server::sheds::figures(),
                 // and what its walk pages did, by class (M23)
-                scans: self.walks.figures(&self.scans),
+                scans: self.scan_figures(),
                 cpu: self.walks.cpu(),
                 // and what held its loop, in a `loop-profile` build (O140)
                 loop_profile: self.loop_figures(),
@@ -3931,7 +3931,7 @@ where
             // and the writes it shed, by cause, as its thread counted them (item 357)
             write_sheds: crate::server::sheds::figures(),
             // and what its walk pages did, by class (M23)
-            scans: self.walks.figures(&self.scans),
+            scans: self.scan_figures(),
             cpu: self.walks.cpu(),
             object_cache: self
                 .object_store

@@ -304,6 +304,7 @@ is a device, which the ceiling bounds.
 | `scans.device_reads` | Scan reads in flight on a device at once, every shard's together | ~~4~~ 16; ✅ built by F128, sixteen since O146, never under four since O155 |
 | `scans.link_share` | The share of each link's speed every scan answer leaving by it takes together, paced by the kernel on each connection writing one; `null` for none ~~25%, provisional until the lab's sweep~~ 25%, chosen with the user from the lab's sweep on 2026-11-13 ([the record](link-pace.md#the-sweep)); ✅ built by [F147](../../features/scan-link-pace.md), the cure of [item 390](../../appendix/resolved/resident-scan-fills-the-link.md) |
 | `scans.link_speed` | The speed every link but loopback is taken to have, in place of what its interface reports | Read from each interface, a gigabit where one reports none; ✅ built by F147 |
+| `scans.stall_after` | How long a scan's answer may wait with none of it taken before its connection is ended, its answers' draws let go | 30 s; ✅ built with [item 380](../../appendix/resolved/unread-scan-answers-bounded.md), which a connection taking none for a second stands aside on its link by too |
 
 A node refuses at start a scan budget that, with the object budget and the rows', exceeds
 `node_memory`, as it refuses an object budget that does.
