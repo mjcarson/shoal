@@ -48,7 +48,8 @@ budget ([item 380](unread-scan-answers-bounded.md)).
 - **A connection counts this client's scan pages on it.** A connection's shared half
   (`ConnShared::scan_pages`, `client/cancel.rs`) is taken a place in by `take_scan_place`, which never goes past
   the bound however many asks race for its last place.
-- **A page takes its place before its slot is made.** `place_a_page` (`client/scans.rs`) looks at the pool's
+- **A page takes its place before its slot is made.** `search_for_a_place` (`client/scans.rs`), ~~`place_a_page`~~
+  since [Resolved #394](scan-place-search-on-its-own.md) inside the page's front, a task of its own, looks at the pool's
   connections one by one, holding each full one while it looks at the next, so the pool hands out another or
   opens one, up to every connection it may open. Only one ask looks at a time (`ScanPlaces::choosing`), so two
   asks never hold each other's connections and a burst of asks opens connections one at a time. When every
@@ -101,7 +102,8 @@ gives the place back.
 ## Still open
 
 - ~~**A page's search for a place held its client's placement lock while its scan's caller paused**~~ fixed by
-  [Resolved #394](scan-place-search-on-its-own.md): the search is a task of its own. And a client that sends no
+  [Resolved #394](scan-place-search-on-its-own.md): a page's whole front, its search and its frame written, is a
+  task of its own. And a client that sends no
   cancels gives a page's place back before its node does
   ([item 402](../known-issues.md#402-a-client-that-does-not-cancel-abandoned-pages-gives-a-pages-place-back-before-its-node-does)).
 - **A cancelled page's place is given back when its ask is dropped**, before its node has seen the cancel. The

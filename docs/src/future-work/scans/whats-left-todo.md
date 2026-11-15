@@ -772,6 +772,7 @@ flowchart LR
         O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
         I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
         I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
+        I403["Item 403: a write dropped part way<br>leaves a frame's rest to the next"]
         O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
     end
 ```
@@ -1285,6 +1286,7 @@ flowchart TB
         O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
         I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
         I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
+        I403["Item 403: a write dropped part way<br>leaves a frame's rest to the next"]
         O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]

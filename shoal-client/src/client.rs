@@ -120,6 +120,94 @@ fn send_failed(error: kanal::SendError) -> Errors {
 /// # Arguments
 ///
 /// * `error` - The receive failure to describe
+/// Record that a tracked id's bundle was written to a connection and is owed answers there
+///
+/// [`Shoal::owe`]'s body, which a scan page's front written on a task of its own calls with the
+/// client's map (item 394).
+///
+/// # Arguments
+///
+/// * `channel_map` - The client's slots
+/// * `id` - The tracked id
+/// * `conn` - The connection the bundle was written to
+/// * `queries` - How many answers it is owed
+/// * `tx` - The id's channel, to register it again if its slot is gone
+fn owe_in(
+    channel_map: &HashMap<Uuid, Waiter>,
+    id: &Uuid,
+    conn: &ShoalConnection,
+    queries: usize,
+    tx: &AsyncSender<ClientMsg>,
+) {
+    let map = channel_map.pin();
+    match map.get(id) {
+        // the usual case: the waiter `track_response` registered
+        Some(waiter) => waiter.owed.written(conn.id, queries, Some(&conn.shared)),
+        // a slot that went already is registered again, so what it is owed can fail it
+        None => {
+            let waiter = Waiter::unwritten(tx.clone());
+            waiter.owed.written(conn.id, queries, Some(&conn.shared));
+            map.insert(*id, waiter);
+        }
+    }
+}
+
+/// Add a slot to a client's map of slots, a scan page's with what its page holds
+///
+/// [`Shoal::track_slot`]'s body, which a scan page's front written on a task of its own calls with
+/// the client's map and queue (item 394). A page's slot carries the most its answer's body may be,
+/// which the reader holds a declared body to before it allocates a byte of it
+/// ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md)), and its place on
+/// its connection, which the reader gives back as it delivers the answer
+/// ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)).
+///
+/// # Arguments
+///
+/// * `channel_map` - The client's slots
+/// * `queue_rx` - The channel pairs given back
+/// * `queue_tx` - Where a pair is given back
+/// * `query_id` - The bundle or page id, re-minted on a collision unless pinned
+/// * `pinned` - Whether the id is the caller's and must stay what it is
+/// * `page` - What a scan page's slot holds, for a page's slot
+#[allow(clippy::type_complexity)]
+fn track_slot_in(
+    channel_map: &HashMap<Uuid, Waiter>,
+    queue_rx: &AsyncReceiver<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>)>,
+    queue_tx: &AsyncSender<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>)>,
+    query_id: &mut Uuid,
+    pinned: bool,
+    page: Option<PageSlot>,
+) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
+    // get the next available response channel or create a new one
+    let (tx, rx) = reused_pair(queue_rx)?;
+    // keep trying new query ids until we don't hit a collision
+    loop {
+        // check if this id already exists in our channel map
+        if channel_map.pin().get(&*query_id).is_none() {
+            // insert this id, with no connection yet since nothing has been written
+            // the caller's own span, since this runs inside the send that is registering
+            // the query rather than in a task of its own, and what a page's slot holds with it
+            let mut waiter = Waiter::unwritten(tx.clone());
+            waiter.page = page;
+            channel_map.pin().insert(*query_id, waiter);
+            // we found a unique query id so stop trying to find a new id
+            break;
+        }
+        // a pinned id that collides is the same bundle still in flight: refused, and the
+        // channel pair goes back to the queue
+        if pinned {
+            let _ = queue_tx.try_send((tx, rx));
+            return Err(Errors::Config(format!(
+                "bundle {query_id} is still in flight on this client; a retry waits for its last try to end"
+            )));
+        }
+        // try to generate a unique query id, time-ordered like every bundle identity
+        *query_id = Uuid::now_v7();
+    }
+    // return our channels
+    Ok((tx, rx))
+}
+
 /// A response channel pair from the queue of those given back, or a new one
 ///
 /// # Arguments
@@ -1866,17 +1954,8 @@ impl<S: QuerySupport> Shoal<S> {
     /// * `queries` - How many answers it is owed
     /// * `tx` - The id's channel, to register it again if its slot is gone
     fn owe(&self, id: &Uuid, conn: &ShoalConnection, queries: usize, tx: &AsyncSender<ClientMsg>) {
-        let map = self.channel_map.pin();
-        match map.get(id) {
-            // the usual case: the waiter `track_response` registered
-            Some(waiter) => waiter.owed.written(conn.id, queries, Some(&conn.shared)),
-            // a slot that went already is registered again, so what it is owed can fail it
-            None => {
-                let waiter = Waiter::unwritten(tx.clone());
-                waiter.owed.written(conn.id, queries, Some(&conn.shared));
-                map.insert(*id, waiter);
-            }
-        }
+        // the client's map of slots, as a scan page's front written off its scan's task says it too
+        owe_in(&self.channel_map, id, conn, queries, tx);
     }
 
     /// Add a response stream to our channel map
@@ -1899,38 +1978,6 @@ impl<S: QuerySupport> Shoal<S> {
         self.track_slot(query_id, pinned, None)
     }
 
-    /// Add a scan page's slot to our channel map, with the most its answer's body may be and its
-    /// place on the connection it is written to
-    ///
-    /// The reader holds the body an answer declares to the bound before it allocates a byte of it,
-    /// so a node is never able to make a client reserve more for a page than that page could have
-    /// been answered with ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md)),
-    /// and gives the place back as it delivers the answer
-    /// ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)). A page's
-    /// id is the scan's own, minted for every ask, and is never re-minted.
-    ///
-    /// # Arguments
-    ///
-    /// * `page_id` - The page's id
-    /// * `body_bound` - The most its answer's body may be
-    /// * `reserve` - The most of its body reserved before its bytes arrive
-    /// * `place` - Its place on the connection it is written to
-    pub(crate) fn track_page(
-        &self,
-        page_id: &mut Uuid,
-        body_bound: u64,
-        reserve: u64,
-        place: Arc<ScanPlace>,
-    ) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
-        // pinned, as every ask's id is the page's own
-        let page = PageSlot {
-            body: body_bound,
-            reserve: reserve.min(body_bound),
-            place,
-        };
-        self.track_slot(page_id, true, Some(page))
-    }
-
     /// Add a slot to our channel map, a scan page's with what its page holds
     ///
     /// # Arguments
@@ -1944,34 +1991,9 @@ impl<S: QuerySupport> Shoal<S> {
         pinned: bool,
         page: Option<PageSlot>,
     ) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
-        // get the next available response channel or create a new one
-        let (tx, rx) = reused_pair(&self.channel_queue_rx)?;
-        // keep trying new query ids until we don't hit a collision
-        loop {
-            // check if this id already exists in our channel map
-            if self.channel_map.pin().get(&*query_id).is_none() {
-                // insert this id, with no connection yet since nothing has been written
-                // the caller's own span, since this runs inside the send that is registering
-                // the query rather than in a task of its own, and what a page's slot holds with it
-                let mut waiter = Waiter::unwritten(tx.clone());
-                waiter.page = page;
-                self.channel_map.pin().insert(*query_id, waiter);
-                // we found a unique query id so stop trying to find a new id
-                break;
-            }
-            // a pinned id that collides is the same bundle still in flight: refused, and the
-            // channel pair goes back to the queue
-            if pinned {
-                let _ = self.channel_queue_tx.try_send((tx, rx));
-                return Err(Errors::Config(format!(
-                    "bundle {query_id} is still in flight on this client; a retry waits for its last try to end"
-                )));
-            }
-            // try to generate a unique query id, time-ordered like every bundle identity
-            *query_id = Uuid::now_v7();
-        }
-        // return our channels
-        Ok((tx, rx))
+        // the client's map of slots and its queue of channel pairs, as a scan page's front written
+        // off its scan's task tracks its slot too (item 394)
+        track_slot_in(&self.channel_map, &self.channel_queue_rx, &self.channel_queue_tx, query_id, pinned, page)
     }
 
     /// Send a query to our server

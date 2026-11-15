@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
+use kanal::{AsyncReceiver, AsyncSender};
 use rkyv::bytecheck::CheckBytes;
 use rkyv::util::AlignedVec;
 use rkyv::Archive;
@@ -134,41 +135,146 @@ impl Drop for PlaceHeld {
     }
 }
 
-/// A connection with room for one more of its node's scan pages, and the page's place on it
-///
-/// The pool hands its idle connections out in turn: one full of this client's pages is held while
-/// the next is looked at, so the pool hands out another or opens one, up to every connection it
-/// may open. With none to be had the ask waits for a page of this client's to give its place back,
-/// so it never writes a page its node would shed for the connection's bound
-/// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)).
-///
-/// The looking is a task of its own, aborted if its ask is dropped first: the ask lives in its scan's
-/// flight, polled only while the scan's caller waits for rows, and a search held there while the
-/// caller paused would hold every other scan's search behind the lock it holds, and the full
-/// connections it holds from them ([item 394](../../../../docs/src/appendix/resolved/scan-place-search-on-its-own.md)).
-///
-/// # Arguments
-///
-/// * `client` - The client
-///
-/// # Errors
-///
-/// A pool that could hand out no connection.
-async fn place_a_page<S: QuerySupport>(
-    client: &Shoal<S>,
-) -> Result<(bb8::PooledConnection<'static, ShoalConnectionManager>, Arc<ScanPlace>), Errors> {
-    // a connection set apart for scans, so a page's data frames are ahead of no small answer and
-    // its node's pace on the link holds back no object's answer (F147)
-    let pool = client.scan_pool.as_ref().unwrap_or(&client.pool).clone();
-    let places = &client.scan_places;
-    let (freed, choosing, looked_at) = (places.freed.clone(), places.choosing.clone(), places.looked_at);
-    // the search on a task of its own, which ends whoever polls this ask (item 394)
-    let search = tokio::spawn(search_for_a_place(pool, freed, choosing, looked_at));
-    // a dropped ask stops its search: its lock, its full connections and any place it found given back
-    let _abort = AbortOnDrop(search.abort_handle());
-    match search.await {
-        Ok(found) => found,
-        Err(ended) => Err(Errors::ConnectionPool(format!("a scan page's search for a place ended: {ended}"))),
+/// A page placed on a connection and written there, owed its answer
+struct Written {
+    /// The page's id
+    id: Uuid,
+    /// Its slot's channel
+    tx: AsyncSender<ClientMsg>,
+    /// The channel's other half, where its answer comes
+    rx: AsyncReceiver<ClientMsg>,
+    /// Its place on its connection, given back however its ask ends
+    held: PlaceHeld,
+    /// What cancels it where it is owed, armed until it is answered
+    guard: CancelOnDrop,
+}
+
+/// What a scan page's front needs of its client, so it is placed and written on a task of its own
+/// whatever its scan's caller does ([item 394](../../../../docs/src/appendix/resolved/scan-place-search-on-its-own.md))
+struct AskFront {
+    /// The pool the page's connection comes from
+    pool: bb8::Pool<ShoalConnectionManager>,
+    /// Told whenever a page gives its place back
+    freed: Arc<tokio::sync::Notify>,
+    /// Held by the one search looking at connections
+    choosing: Arc<tokio::sync::Mutex<()>>,
+    /// How many connections a search looks at before it waits
+    looked_at: usize,
+    /// The client's slots
+    channel_map: Arc<papaya::HashMap<Uuid, Waiter>>,
+    /// The channel pairs given back
+    queue_rx: AsyncReceiver<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>)>,
+    /// Where a pair is given back
+    queue_tx: AsyncSender<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>)>,
+    /// The connections whose reader stopped
+    dead_conns: Arc<papaya::HashMap<u64, ()>>,
+    /// What cancels a page where it is owed
+    canceller: Option<Canceller>,
+    /// The largest frame the node accepts
+    peer_max_frame_bytes: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl AskFront {
+    /// What a page's front needs of its client
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The client
+    fn of<S: QuerySupport>(client: &Shoal<S>) -> Self {
+        // a connection set apart for scans, so a page's data frames are ahead of no small answer and
+        // its node's pace on the link holds back no object's answer (F147)
+        let pool = client.scan_pool.as_ref().unwrap_or(&client.pool).clone();
+        let places = &client.scan_places;
+        AskFront {
+            pool,
+            freed: places.freed.clone(),
+            choosing: places.choosing.clone(),
+            looked_at: places.looked_at,
+            channel_map: client.channel_map.clone(),
+            queue_rx: client.channel_queue_rx.clone(),
+            queue_tx: client.channel_queue_tx.clone(),
+            dead_conns: client.dead_conns.clone(),
+            canceller: client.canceller.clone(),
+            peer_max_frame_bytes: client.peer_max_frame_bytes.clone(),
+        }
+    }
+
+    /// Place a page on a connection with room for it and write it there
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page
+    ///
+    /// # Errors
+    ///
+    /// No connection with room within the page's wait, a connection not granted scans, or a frame
+    /// that could not be written.
+    async fn write(self, page: ScanPage) -> Result<Written, Errors> {
+        let mut id = page.page;
+        // what an ask given up at its wait is refused as: nothing of it was handed on
+        let stalled = |during: &str| Errors::Server {
+            query_id: Some(page.page),
+            index: None,
+            code: ErrorCode::Timeout,
+            msg: format!("a scan's page made no progress for {PAGE_WAIT:?} {during}"),
+        };
+        // a connection with room for the page, since its node serves a connection no more than its
+        // bound of pages and sheds the rest (item 386)
+        let search = search_for_a_place(self.pool, self.freed, self.choosing, self.looked_at);
+        let Ok(placed) = tokio::time::timeout(PAGE_WAIT, search).await else {
+            return Err(stalled("waiting for a connection with room for it"));
+        };
+        let (conn, place) = placed?;
+        // the place is given back however the ask ends, as the reader delivering its answer does
+        let held = PlaceHeld(place.clone());
+        // a connection not granted scans is sent no scan frame: its server would close it
+        if conn.caps & CLIENT_CAP_SCANS == 0 {
+            return Err(Errors::Config(
+                "the server did not grant scans on this connection: it predates them, is a cluster's \
+                 node, or this client takes no streams or cancels"
+                    .to_owned(),
+            ));
+        }
+        // its slot, with the most its body may be, which its reader holds the body to (item 388), and
+        // its place, which its reader gives back as it delivers the answer (item 386)
+        let slot = super::PageSlot {
+            body: page_body_bound(&page),
+            reserve: page_body_reserve(&page).min(page_body_bound(&page)),
+            place,
+        };
+        let (tx, rx) = super::track_slot_in(&self.channel_map, &self.queue_rx, &self.queue_tx, &mut id, true, Some(slot))?;
+        // from here the page is cancelled wherever its ask ends early: dropped with its scan, or
+        // given up at its wait
+        let guard = CancelOnDrop {
+            channel_map: self.channel_map.clone(),
+            canceller: self.canceller.clone(),
+            id,
+            armed: true,
+        };
+        let head = page.encode(self.peer_max_frame_bytes.load(std::sync::atomic::Ordering::Relaxed))?;
+        match tokio::time::timeout(PAGE_WAIT, conn.shared.write(&mut [IoSlice::new(&head)])).await {
+            Ok(written) => written?,
+            Err(_) => {
+                // a server that stopped reading holds every page on the connection
+                self.dead_conns.pin().insert(conn.id, ());
+                return Err(stalled("writing its frame"));
+            }
+        }
+        super::owe_in(&self.channel_map, &id, &conn, 1, &tx);
+        // the connection goes back to its pool once the frame is written: its reader routes the
+        // answer by the page's id
+        let conn_id = conn.id;
+        drop(conn);
+        // a connection whose reader already stopped will never answer
+        if self.dead_conns.pin().contains_key(&conn_id) {
+            return Err(Errors::Server {
+                query_id: Some(id),
+                index: None,
+                code: ErrorCode::ConnectionLost,
+                msg: "the connection this page was written to had already stopped".to_owned(),
+            });
+        }
+        Ok(Written { id, tx, rx, held, guard })
     }
 }
 
@@ -182,7 +288,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Look for a connection with room for a page, as [`place_a_page`] says, on a task of its own
+/// A connection with room for one more of its node's scan pages, and the page's place on it
+///
+/// The pool hands its idle connections out in turn: one full of this client's pages is held while
+/// the next is looked at, so the pool hands out another or opens one, up to every connection it
+/// may open. With none to be had the search waits for a page of this client's to give its place
+/// back, so it never writes a page its node would shed for the connection's bound
+/// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)). It runs
+/// inside a page's front, a task of its own (item 394).
 ///
 /// # Arguments
 ///
@@ -1249,64 +1362,29 @@ fn page_body_reserve(page: &ScanPage) -> u64 {
 /// A page that could not be sent, was refused whole, or was not answered within its wait, which
 /// is cancelled on the connection that owes it.
 async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(ScanAnswer, AlignedVec, u32), Errors> {
-    let mut id = page.page;
+    // the page placed and written on a task of its own, which ends whoever polls this ask: a scan
+    // whose caller paused holds no other scan's search behind it, and a page it placed is written,
+    // so its answer comes and its reader gives its place back (items 386, 394)
+    let front = AskFront::of(client);
+    let written = tokio::spawn(front.write(page.clone()));
+    // a dropped ask stops its front: its lock, its connections, and its place or page given back
+    let abort = AbortOnDrop(written.abort_handle());
+    let Written { id, tx, rx, held, guard } = match written.await {
+        Ok(written) => written?,
+        Err(ended) => return Err(Errors::ConnectionPool(format!("a scan page's front ended: {ended}"))),
+    };
+    drop(abort);
+    // the place is given back however this ask ends, as the reader delivering its answer does; the
+    // cancel goes first, declared after it (item 386)
+    let _held = held;
+    let mut guard = guard;
     // what an ask given up at its wait is refused as: nothing of it was handed on
     let stalled = |during: &str| Errors::Server {
-        query_id: Some(page.page),
+        query_id: Some(id),
         index: None,
         code: ErrorCode::Timeout,
         msg: format!("a scan's page made no progress for {PAGE_WAIT:?} {during}"),
     };
-    // a connection with room for the page, since its node serves a connection no more than its
-    // bound of pages and sheds the rest (item 386)
-    let Ok(placed) = tokio::time::timeout(PAGE_WAIT, place_a_page(client)).await else {
-        return Err(stalled("waiting for a connection with room for it"));
-    };
-    let (conn, place) = placed?;
-    // the place is given back however this ask ends, as the reader delivering its answer does
-    let _held = PlaceHeld(place.clone());
-    // a connection not granted scans is sent no scan frame: its server would close it
-    if conn.caps & CLIENT_CAP_SCANS == 0 {
-        return Err(Errors::Config(
-            "the server did not grant scans on this connection: it predates them, is a cluster's \
-             node, or this client takes no streams or cancels"
-                .to_owned(),
-        ));
-    }
-    // its slot, with the most its body may be, which its reader holds the body to (item 388), and
-    // its place, which its reader gives back as it delivers the answer (item 386)
-    let (tx, rx) = client.track_page(&mut id, page_body_bound(page), page_body_reserve(page), place)?;
-    // from here the page is cancelled wherever this ask ends early: dropped with its scan, or
-    // given up at its wait
-    let mut guard = CancelOnDrop {
-        channel_map: client.channel_map.clone(),
-        canceller: client.canceller.clone(),
-        id,
-        armed: true,
-    };
-    let head = page.encode(client.peer_max_frame_bytes())?;
-    match tokio::time::timeout(PAGE_WAIT, conn.shared.write(&mut [IoSlice::new(&head)])).await {
-        Ok(written) => written?,
-        Err(_) => {
-            // a server that stopped reading holds every page on the connection
-            client.dead_conns.pin().insert(conn.id, ());
-            return Err(stalled("writing its frame"));
-        }
-    }
-    client.owe(&id, &conn, 1, &tx);
-    // the connection goes back to its pool once the frame is written: its reader routes the
-    // answer by the page's id
-    let conn_id = conn.id;
-    drop(conn);
-    // a connection whose reader already stopped will never answer
-    if client.dead_conns.pin().contains_key(&conn_id) {
-        return Err(Errors::Server {
-            query_id: Some(id),
-            index: None,
-            code: ErrorCode::ConnectionLost,
-            msg: "the connection this page was written to had already stopped".to_owned(),
-        });
-    }
     // its answer, the receive kept since it is raced with the wait
     let mut answer = KeptReceiver::new(rx.clone());
     let Ok(received) = tokio::time::timeout(PAGE_WAIT, answer.next()).await else {
