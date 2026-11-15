@@ -167,7 +167,9 @@ executor finishes every tablet its counters call empty.
 ## Limitations
 
 - **A standalone node only.** A cluster node grants no `CLIENT_CAP_SCANS` until
-  [M25](../future-work/scans/milestones.md); a scan of one is refused by the client by name.
+  [M25](../future-work/scans/milestones.md); a scan of one is refused by the client by name. Since
+  [F151](scan-wire-version.md) a cluster's node grants it once its scans' wire version is activated, and a
+  client retires a scan connection opened before then; a page is still refused there until M25's next step.
 - **No order across tablets**, and none promised within one beyond ascending keys.
 - **A page is held whole in memory** before its rows are handed out: at most twice its bytes and a
   row, a megabyte or so by default, a stream.

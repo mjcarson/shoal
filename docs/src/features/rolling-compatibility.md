@@ -29,7 +29,10 @@ that was made before the page was written.
 
 ~~`PROTOCOL_VERSION` is 5~~ ~~`PROTOCOL_VERSION` is 6 since [#155](../appendix/resolved/restore-retry.md)~~
 ~~`PROTOCOL_VERSION` is 7 since~~ ~~`PROTOCOL_VERSION` is 15 since~~ ~~`PROTOCOL_VERSION` is 16 since~~
-`PROTOCOL_VERSION` is 17 since [Resolved #336](../appendix/resolved/restore-drives-fenced.md), whose
+~~`PROTOCOL_VERSION` is 17 since~~ `PROTOCOL_VERSION` is 18 since [F151](scan-wire-version.md), whose
+cluster nodes grant a client's connection scans, and whose control log commits the `scan` privilege, only
+once 18 is activated (`SCAN_WIRE_VERSION`). No frame moved at 18, so a build of 18 speaks 17 and a cluster
+on 17 rolls onto it. 17 came with [Resolved #336](../appendix/resolved/restore-drives-fenced.md), whose
 control log fences a restore's drives one from another only once 17 is activated
 (`RESTORE_FENCE_WIRE_VERSION`). No frame moved at 17, so a build of 17 speaks 16 and a cluster on 16
 rolls onto it. 16 came with [F96](chunk-file-classes.md), whose holders size a chunk's file by its
@@ -163,6 +166,7 @@ with it:
 | Control log, 14 to 15 | None: a build of 15 keeps no older reader, as 11, 12 and 14 did - its hellos carry the schema's lineage and its client wire is 5, so a cluster on 14 is bootstrapped again rather than rolled ([F93](operations-and-the-real-cluster.md)) | May carry `ExtendSchema`; once it commits, a build that does not hold the committed schema stops at its start ([F93](operations-and-the-real-cluster.md#the-committed-schema-and-extendschema)) |
 | Chunk files, 15 to 16 | None a 15 cannot serve: no frame moved, and a holder sizes a chunk's file by its class only once 16 is activated, so every file is a whole chunk's. A coordinator of 16 stages a write that takes a chunk past its class whole either way ([F96](chunk-file-classes.md)) | A chunk's file may be shorter than its chunk. A coordinator of 15 would stage units past it, which its holder refuses by name, but a build below 16 is refused at the hello |
 | Control log, 16 to 17 | None a 16 applies otherwise: no frame moved, a progress's term is a field a 16 drops, and until 17 is activated a 17 sets the term aside as a 16 does and takes any member's progress ([Resolved #336](../appendix/resolved/restore-drives-fenced.md)) | A restore's group refuses a drive under an older lead or of a try retried since, never moves its phase back, and answers a drive behind it with the record (`RestoreAhead`); a build below 17 is refused at the hello |
+| Control log and client lane, 17 to 18 | None a 17 applies otherwise: no frame moved, and until 18 is activated an 18 grants no connection scans and commits no grant naming `scan`, its bootstrap's seed held to the same ([F151](scan-wire-version.md), [Resolved #404](../appendix/resolved/seeded-scan-grants.md)) | A cluster's node grants a client's connection `CLIENT_CAP_SCANS` and its control log commits `scan`; a build below 18 is refused at the hello |
 | Checkpoint and control files | Unchanged at 5 | Unchanged at 5 |
 | Storage marker | Format 3, unchanged | Format 3, unchanged |
 | Client lane | 4, unchanged | 4, unchanged |

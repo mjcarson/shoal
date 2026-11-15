@@ -188,7 +188,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// with the record it goes on from. No frame moved, so the older reader is kept and a cluster
 /// upgrades in place: a replica built before it takes any member's progress, so no record is fenced
 /// until [`RESTORE_FENCE_WIRE_VERSION`] is activated.
-pub const PROTOCOL_VERSION: u8 = 17;
+///
+/// Went to 18 when a cluster came to answer a client's scan
+/// ([F151](../../../docs/src/features/scan-wire-version.md)): its nodes grant `CLIENT_CAP_SCANS` and
+/// its control log commits the `scan` privilege, a name a build before scans cannot read. No frame
+/// moved, so the older reader is kept and a cluster upgrades in place: no node grants a connection
+/// scans, and no grant or bootstrap commits `scan`, until [`SCAN_WIRE_VERSION`] is activated.
+pub const PROTOCOL_VERSION: u8 = 18;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -244,6 +250,11 @@ pub const CLASS_WIRE_VERSION: u8 = 16;
 /// member's progress, so a drive that started behind it, or one whose lead was taken over, can move
 /// it back and fail the group for good (item 336)
 pub const RESTORE_FENCE_WIRE_VERSION: u8 = 17;
+
+/// The wire version a cluster answers a client's scan at: below it no node grants a connection
+/// `CLIENT_CAP_SCANS`, every page is refused by name, and no grant commits the `scan` privilege, which
+/// a member built before scans cannot read ([F151](../../../docs/src/features/scan-wire-version.md))
+pub const SCAN_WIRE_VERSION: u8 = 18;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

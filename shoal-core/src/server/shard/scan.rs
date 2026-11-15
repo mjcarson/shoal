@@ -1149,7 +1149,20 @@ where
     /// * `page` - The page
     fn judge_scan(&self, client: Uuid, page: &ScanPage) -> Result<(), (ErrorCode, String)> {
         // a cluster answers no scan before its scans' wire version, and grants no connection one
+        // until it is activated; a connection that has the grant is past it for its life (F151)
         if self.local.is_some() {
+            let activated = self.map.get().activated_wire;
+            if activated < crate::shared::protocol::SCAN_WIRE_VERSION {
+                return Err((
+                    ErrorCode::WireVersion,
+                    format!(
+                        "this cluster answers no scan until its scans' wire version, {}, is \
+                         activated: it has activated {activated}",
+                        crate::shared::protocol::SCAN_WIRE_VERSION
+                    ),
+                ));
+            }
+            // TODO(M25, F152): the page's copies, floors and barriers before a cluster reads it
             return Err((
                 ErrorCode::InvalidRequest,
                 "this node is a cluster's, which answers no scan yet".to_owned(),

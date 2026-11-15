@@ -78,6 +78,11 @@ pub const DEFAULT_SCAN_PATIENCE: Duration = Duration::from_secs(60);
 /// How long one page's answer is waited for before the ask is given up and made again
 const PAGE_WAIT: Duration = Duration::from_secs(45);
 
+/// How many connections a page's ask retires for being granted no scans before it ends its scan by
+/// name: past a pool's connections, so every connection opened before a cluster activated its
+/// scans' wire version is retired and a fresh one tried ([F151](../../../../docs/src/features/scan-wire-version.md))
+const SCAN_RETIRES: usize = 16;
+
 /// The most connections of the shared pool a page looks at for a place, for a client that keeps no
 /// connections of its scans' own: enough to hold a scan's whole flight at its node's bound
 const SHARED_PLACES_LOOKED_AT: usize = MAX_PAGES_IN_FLIGHT / SCAN_PAGES_A_CONNECTION;
@@ -154,6 +159,8 @@ struct Written {
 struct AskFront {
     /// The pool the page's connection comes from
     pool: bb8::Pool<ShoalConnectionManager>,
+    /// Whether that pool is the scans' own, whose connections no other query is owed answers on
+    apart: bool,
     /// Told whenever a page gives its place back
     freed: Arc<tokio::sync::Notify>,
     /// Held by the one search looking at connections
@@ -187,6 +194,7 @@ impl AskFront {
         let places = &client.scan_places;
         AskFront {
             pool,
+            apart: client.scan_pool.is_some(),
             freed: places.freed.clone(),
             choosing: places.choosing.clone(),
             looked_at: places.looked_at,
@@ -219,22 +227,45 @@ impl AskFront {
             msg: format!("a scan's page made no progress for {PAGE_WAIT:?} {during}"),
         };
         // a connection with room for the page, since its node serves a connection no more than its
-        // bound of pages and sheds the rest (item 386)
-        let search = search_for_a_place(self.pool, self.freed, self.choosing, self.looked_at);
-        let Ok(placed) = tokio::time::timeout(PAGE_WAIT, search).await else {
-            return Err(stalled("waiting for a connection with room for it"));
+        // bound of pages and sheds the rest (item 386), and one granted scans
+        let mut retired = 0;
+        let (conn, place) = loop {
+            let search = search_for_a_place(
+                self.pool.clone(),
+                self.freed.clone(),
+                self.choosing.clone(),
+                self.looked_at,
+            );
+            let Ok(placed) = tokio::time::timeout(PAGE_WAIT, search).await else {
+                return Err(stalled("waiting for a connection with room for it"));
+            };
+            let (conn, place) = placed?;
+            // a connection not granted scans is sent no scan frame: its server would close it
+            if conn.caps & CLIENT_CAP_SCANS != 0 {
+                break (conn, place);
+            }
+            // a cluster's node grants scans only once its scans' wire version is activated, so a
+            // connection of the scans' own pool opened before then is retired, the pool opening
+            // another, and a scan of a cluster that activated them since finds a fresh one (F151);
+            // a shared connection is never retired, since another query's answers may be owed on it
+            drop(place);
+            if !self.apart || retired >= SCAN_RETIRES {
+                return Err(Errors::Server {
+                    query_id: Some(page.page),
+                    index: None,
+                    code: ErrorCode::WireVersion,
+                    msg: "the server granted no scans on this connection: it predates them, its \
+                          cluster has not activated its scans' wire version, or this client takes no \
+                          streams or cancels"
+                        .to_owned(),
+                });
+            }
+            self.dead_conns.pin().insert(conn.id, ());
+            drop(conn);
+            retired += 1;
         };
-        let (conn, place) = placed?;
         // the place is given back however the ask ends, as the reader delivering its answer does
         let held = PlaceHeld(place.clone());
-        // a connection not granted scans is sent no scan frame: its server would close it
-        if conn.caps & CLIENT_CAP_SCANS == 0 {
-            return Err(Errors::Config(
-                "the server did not grant scans on this connection: it predates them, is a cluster's \
-                 node, or this client takes no streams or cancels"
-                    .to_owned(),
-            ));
-        }
         // its slot, with the most its body may be, which its reader holds the body to (item 388), and
         // its place, which its reader gives back as it delivers the answer (item 386)
         let slot = super::PageSlot {

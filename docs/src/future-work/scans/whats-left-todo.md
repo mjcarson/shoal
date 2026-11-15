@@ -672,6 +672,13 @@ a write that stops part way through its bytes, dropped or failed, tears its conn
 and is never handed out again, so the rest of a cut frame is never read from the next. Its test takes the count to
 3,285.
 
+**F151 is built** (2026-11-15), its box green, and with it **item 404 is fixed**, its box green too
+([F151](../../features/scan-wire-version.md), [Resolved #404](../../appendix/resolved/seeded-scan-grants.md)): the
+scans' wire version is 18, a cluster's node grants a connection scans once it is activated, judged once a connection
+at its accept, and refuses a page below it by name; `scan` is committed in a grant only from 18, at the proposal and
+at every replica's apply, and a bootstrap's seeded grants are held to the same, `shoaladm`'s bootstrap granting again
+what it held out. Every node paces a scan's answers to its link's share. Its five tests take the count to 3,290.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -691,8 +698,8 @@ flowchart LR
     Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
     Amend["The plan's amendments<br>to Q38, drawn"]
     I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
-    F151["F151 The scans' wire<br>version and grant"]
-    I404["Item 404: a bootstrap's grants<br>commit scan before activation"]
+    F151["✅ F151 The scans' wire<br>version and grant"]:::done
+    I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
     F152["F152 A cluster node's page:<br>voters, floors, barriers"]
     I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
     Deal["The lanes dealt and taken,<br>shared with the bench"]
@@ -1291,8 +1298,8 @@ flowchart TB
     subgraph m25steps["M25's steps and its exit"]
         Amend["The plan's amendments<br>to Q38, drawn"]
         I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
-        F151["F151 The scans' wire<br>version and grant"]
-        I404["Item 404: a bootstrap's grants<br>commit scan before activation"]
+        F151["✅ F151 The scans' wire<br>version and grant"]:::done
+        I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
         F152["F152 A cluster node's page:<br>voters, floors, barriers"]
         I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
         Deal["The lanes dealt and taken,<br>shared with the bench"]

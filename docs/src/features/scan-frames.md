@@ -114,11 +114,13 @@ tests of its own, not a driver's detail.
 tool of this build grants a loader everything on a cluster that may still run that build, so the full
 set is written as the one name both read (`Privileges::written`), and any narrower set as its names.
 
-**A cluster commits no `scan` yet.** A committed grant is read by every member, and a member built
-before scans cannot read the name. So the control leader takes `scan` out of a grant or a revoke before
-it proposes it, and refuses one that names nothing else, until the scans' wire version is activated at
-[M25](../future-work/scans/milestones.md#m25-scans-across-a-cluster). A cluster answers no scan before
-then either.
+**A cluster commits no `scan` ~~yet~~ before its scans' wire version.** A committed grant is read by every
+member, and a member built before scans cannot read the name. So the control leader takes `scan` out of a
+grant or a revoke before it proposes it, and refuses one that names nothing else, until the scans' wire
+version is activated at [M25](../future-work/scans/milestones.md#m25-scans-across-a-cluster). A cluster answers
+no scan before then either. Since [F151](scan-wire-version.md) the version is 18 and the rule is built:
+every replica judges a grant naming `scan` again at apply, and a bootstrap's seeded grants are held to it
+([Resolved #404](../appendix/resolved/seeded-scan-grants.md)).
 
 ## Alternatives rejected
 
@@ -147,7 +149,9 @@ written around it.
   handed out whole.
 - **A page's frame is at most about 134 KiB**, not the 70 KiB W4 named before positions were filled:
   64 positions of 1,024 bytes are the difference.
-- **`all` granted on a cluster before M25 reaches no scan.** It is committed as reading and writing. A
+- **`all` granted on a cluster before M25 reaches no scan.** It is committed as reading and writing, and
+  since [F151](scan-wire-version.md) one granted after the scans' wire version is activated is committed as
+  itself. A
   grant of `all` made before scans existed was committed as those two names and stays so; only a
   standalone node's file, read at every start, takes `all` as every privilege.
 - **A token's cluster is whatever its client's route table names.** Nothing here checks it against a

@@ -215,6 +215,7 @@
   - [F148. A scan's share a principal](features/scan-shares.md)
   - [F149. Keys a caller names, stepped through as pipelined gets](features/key-steps.md)
   - [F150. Saved positions between a scan's pages of one tablet](features/saved-positions.md)
+  - [F151. The scans' wire version and the `scan` grant on a cluster](features/scan-wire-version.md)
 
 # Direction
 
@@ -688,6 +689,7 @@
   - [399. A scan's body grown past its reservation was rounded up to a power of two](appendix/resolved/scan-body-grows-to-its-length.md)
   - [400. A reused response channel could hand its next query its last query's failure](appendix/resolved/reused-channel-drained.md)
   - [403. A client's write dropped part way through a frame left the rest of it to the next frame on its connection](appendix/resolved/torn-client-write.md)
+  - [404. A bootstrap's seeded grants committed `scan` before the scans' wire version was activated](appendix/resolved/seeded-scan-grants.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

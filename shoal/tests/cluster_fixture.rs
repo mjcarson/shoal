@@ -5555,6 +5555,123 @@ async fn grants_hold_on_every_node_and_change_by_committed_operations() -> Resul
     Ok(())
 }
 
+/// Ask an admin request once and say what the cluster answered, at the version node zero serves
+///
+/// # Arguments
+///
+/// * `client` - The connection to ask on
+/// * `cluster` - The cluster, whose version the request is written against
+/// * `kind` - The request
+async fn ask_once(
+    client: &Shoal<TestDbClient>,
+    cluster: &mut Cluster,
+    kind: shoal::server::AdminKind,
+) -> Result<shoal::shared::protocol::admin::AdminResponse, FixtureError> {
+    use shoal::server::AdminRequest;
+    // the version the request is judged against, as node zero serves it now
+    let version = cluster.members(0)?["version"].as_u64().expect("a version");
+    client
+        .admin(&AdminRequest {
+            op: uuid::Uuid::new_v4(),
+            expected_version: version,
+            kind,
+        })
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("{error:?}")))
+}
+
+/// A cluster commits no `scan` before its scans' wire version is activated, and every privilege as
+/// asked once it is ([F151](../../docs/src/features/scan-wire-version.md))
+///
+/// One node requiring authentication. Below the version alice's grant of read and scan is committed
+/// as read, her grant of every privilege as reading and writing, and a grant of scan alone refused
+/// `WireVersion` by name, so a member built before scans never reads the name. Once the version is
+/// activated a grant of scan is committed as it was asked, and a grant of `all` as itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn scan_is_grantable_only_after_activation() -> Result<(), FixtureError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::grants::{GrantOn, Privileges};
+    use shoal::shared::protocol::error::ErrorCode;
+    let mut cluster = Cluster::builder()
+        .cluster(1, CoreClaim::Count(1))
+        .auth("alice", "alpha")
+        .auth("bob", "bravo")
+        .admins(vec!["alice".to_string()])
+        .start()
+        .await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let alice = pinned_as(&addr, Credentials::scram("alice", "alpha")).await.map_err(ok)?;
+    let grant = |name: &str, privileges| AdminKind::Grant {
+        principal: "bob".to_string(),
+        on: GrantOn::Table,
+        name: name.to_string(),
+        privileges,
+    };
+    // below the scans' wire version scan is held out of every grant that names something else
+    ask_applied(&alice, &mut cluster, grant("Note", Privileges::READ.union(Privileges::SCAN))).await?;
+    ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL)).await?;
+    let below = read_grants(&alice).await;
+    assert_eq!(below["bob"]["tables"]["Note"], serde_json::json!(["read"]), "{below}");
+    assert_eq!(below["bob"]["tables"]["Row"], serde_json::json!(["read", "write"]), "{below}");
+    // and a grant of scan alone is refused by name, committing nothing
+    let refused = ask_once(&alice, &mut cluster, grant("Entry", Privileges::SCAN)).await?;
+    let error = refused.outcome.as_ref().expect_err("scan alone was granted below its wire version");
+    assert_eq!(error.code(), ErrorCode::WireVersion, "{refused:?}");
+    assert!(error.msg.contains("scan"), "{}", error.msg);
+    assert!(read_grants(&alice).await["bob"]["tables"].get("Entry").is_none());
+    // once it is activated, every privilege is committed as asked
+    activate_newest(&mut cluster)?;
+    ask_applied(&alice, &mut cluster, grant("Note", Privileges::SCAN)).await?;
+    ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL)).await?;
+    ask_applied(&alice, &mut cluster, grant("Entry", Privileges::SCAN)).await?;
+    let past = read_grants(&alice).await;
+    assert_eq!(past["bob"]["tables"]["Note"], serde_json::json!(["read", "scan"]), "{past}");
+    assert_eq!(past["bob"]["tables"]["Row"], serde_json::json!(["all"]), "{past}");
+    assert_eq!(past["bob"]["tables"]["Entry"], serde_json::json!(["scan"]), "{past}");
+    Ok(())
+}
+
+/// A bootstrap's seeded grants commit no `scan` before the scans' wire version is activated
+/// ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md))
+///
+/// One node bootstrapped with three grants in its `auth` section: read and scan, every privilege,
+/// and scan alone. Its first committed policy holds read, reading and writing, and nothing, so a
+/// member built before scans can read every grant it is sent; the engine grants none of it again
+/// after the activation, which a deployment's tool does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bootstraps_seeded_grants_hold_no_scan_before_activation() -> Result<(), FixtureError> {
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::grants::Privileges;
+    let mut cluster = Cluster::builder()
+        .cluster(1, CoreClaim::Count(1))
+        .auth("alice", "alpha")
+        .auth("bob", "bravo")
+        .auth("carol", "charlie")
+        .admins(vec!["alice".to_string()])
+        .grant("bob", "Note", Privileges::READ.union(Privileges::SCAN))
+        .grant("bob", "Row", Privileges::ALL)
+        .grant("carol", "Note", Privileges::SCAN)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let alice = pinned_as(&addr, Credentials::scram("alice", "alpha")).await.map_err(ok)?;
+    // the bootstrap committed every seeded grant without scan
+    let seeded = read_grants(&alice).await;
+    assert_eq!(seeded["bob"]["tables"]["Note"], serde_json::json!(["read"]), "{seeded}");
+    assert_eq!(seeded["bob"]["tables"]["Row"], serde_json::json!(["read", "write"]), "{seeded}");
+    assert!(seeded.get("carol").is_none(), "a grant of scan alone was seeded: {seeded}");
+    // and nothing grants it again once the version is activated but an operator
+    activate_newest(&mut cluster)?;
+    let past = read_grants(&alice).await;
+    assert_eq!(past, seeded, "the engine grants nothing again at its activation");
+    Ok(())
+}
+
 /// Fresh failure reports do not mask shard failure (C3 M3)
 ///
 /// A member whose shard died keeps reporting, so the cluster holds it up with that shard marked

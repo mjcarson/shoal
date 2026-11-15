@@ -1023,9 +1023,10 @@ impl ScanResources {
                         conf.scans.device_reads,
                     )
                 }),
-            // a client's scan is answered on a standalone node alone until M25, so only it reads
-            // its links; their answers paced at a share of each (F147)
-            links: (conf.scans.enabled && conf.cluster.is_none()).then(|| {
+            // a client's scan is answered on every node that grants it, a cluster's since its
+            // scans' wire version (F151), so every node with scans on reads its links; their
+            // answers paced at a share of each (F147)
+            links: conf.scans.enabled.then(|| {
                 Arc::new(crate::server::link_pace::Links::read(conf.scans.link_share, conf.scans.link_speed))
             }),
             // and no principal holding past its share of the budget unwritten (F148)

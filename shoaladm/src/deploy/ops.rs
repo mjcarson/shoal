@@ -428,6 +428,9 @@ pub(super) const ELECTION_RIDE: Duration = Duration::from_secs(60);
 /// The pause between two tries of a request answered `NotLeader`
 pub(super) const ELECTION_PAUSE: Duration = Duration::from_millis(500);
 
+/// How many times a grant the bootstrap makes again is asked when the cluster's version moved under it
+const GRANT_TRIES: usize = 10;
+
 /// Ask an admin request until it is answered other than `NotLeader`, or the ride is over
 ///
 /// Every try is the same request under the same operation, so a commit an earlier try did not see
@@ -1685,6 +1688,81 @@ impl Deployment {
         if model.activated_wire < u64::from(shoal::shared::protocol::PROTOCOL_VERSION) {
             self.activate(shoal, model.version, shoal::shared::protocol::PROTOCOL_VERSION)
                 .await?;
+        }
+        // the bootstrap committed its grants without `scan`, which a cluster takes only once its
+        // scans' wire version is activated, so the inventory's grants of it are made now that it is
+        // ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md))
+        self.grant_seeded_scans(shoal).await
+    }
+
+    /// Grant again every grant of the inventory's that names `scan`, which its bootstrap committed
+    /// without it
+    ///
+    /// A bootstrap commits a node's seeded grants below every activation, and so holds `scan` out
+    /// of them ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md)). Once the
+    /// scans' wire version is activated each such grant is made whole, as written; a grant of what
+    /// a principal already holds changes nothing, so running it again is safe.
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The admin client
+    ///
+    /// # Errors
+    ///
+    /// A grant the cluster refused, or never answered while it elected.
+    async fn grant_seeded_scans<S>(&self, shoal: &Arc<Shoal<S>>) -> color_eyre::Result<()>
+    where
+        S: QuerySupport + Send + Sync + 'static,
+    {
+        // the grants a bootstrap held `scan` out of, each whole as the inventory writes it
+        let (_, held) = self
+            .inventory
+            .grants
+            .held_out(shoal::shared::grants::Privileges::SCAN);
+        for (principal, on, name, privileges) in held {
+            let op = Uuid::new_v4();
+            step(None, &format!("granting {principal} {privileges} on the {} {name}, scan included", on.noun()));
+            // a version moved under the try is asked again at the new one, a few times at most
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                // asked again while the control group elects, the version read again each try,
+                // since a grant is judged against the version it names
+                let response = riding_elections(ELECTION_RIDE, ELECTION_PAUSE, || {
+                    let (principal, name) = (principal.clone(), name.clone());
+                    async move {
+                        let version = crate::cluster::poll(shoal).await.map_err(|error| eyre!(error))?.version;
+                        shoal
+                            .admin(&AdminRequest {
+                                op,
+                                expected_version: version,
+                                kind: AdminKind::Grant {
+                                    principal,
+                                    on,
+                                    name,
+                                    privileges,
+                                },
+                            })
+                            .await
+                            .map_err(|error| eyre!("grant: {error:?}"))
+                    }
+                })
+                .await?;
+                match response.outcome {
+                    Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => break,
+                    Err(error) if error.code() == ErrorCode::StaleVersion && tries < GRANT_TRIES => {
+                        tokio::time::sleep(ELECTION_PAUSE).await;
+                    }
+                    Ok(other) => return Err(eyre!("granting {principal} scan on {name} answered {other:?}")),
+                    Err(error) => {
+                        return Err(eyre!(
+                            "granting {principal} scan on {name} was refused: {} ({:?})",
+                            error.msg,
+                            error.code()
+                        ))
+                    }
+                }
+            }
         }
         Ok(())
     }

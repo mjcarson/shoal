@@ -69,7 +69,8 @@ auth:
   them; ~~`all` reads as both~~ `all` reads as every one, scanning with it, decided with the user
   on 2026-11-10, and the full set is written back as `all`. `scan` is a scan's privilege, which no
   build answers before M24's later steps; `read` never implies it, and a cluster commits none
-  before M25. A get, an exists and a filter need `read`; an insert, an update and a
+  ~~before M25~~ before its scans' wire version is activated ([F151](scan-wire-version.md)), the grants
+  a bootstrap seeds included ([Resolved #404](../appendix/resolved/seeded-scan-grants.md)). A get, an exists and a filter need `read`; an insert, an update and a
   delete, conditional or not, need `write`. Neither implies the other.
 - **`PrincipalGrants`** holds a principal's grants by kind, and a table is ~~the only kind~~ the
   first: `tables`, keyed by the name the schema spells the table, or `*` for every table. What a

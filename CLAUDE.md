@@ -1624,6 +1624,14 @@ cargo test -p shoal --test scans a_paused_scan_holds_no_other
 cargo test -p shoal --test scan_frames -- a_principals_burst a_connection_blocked_on_another_kind a_client_that_trickles
 cargo test -p shoal-core --lib a_far_start_on_a_deep_tablet
 cargo test -p shoal-client --lib -- a_pages_body_grows reused_pair
+# scans across a cluster (M25): the scans' wire version, 18 (F151): a cluster's node grants a connection scans once it is
+# activated, judged at the connection's accept, and refuses a page below it `WireVersion`; `scan` is committed in a grant
+# only from 18, held out at the proposal and refused at every replica's apply, and a bootstrap's seeded grants are held to
+# the same, shoaladm's bootstrap granting again what it held out (Resolved #404)
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 scan_is_grantable_only_after_activation \
+    a_bootstraps_seeded_grants_hold_no_scan_before_activation
+cargo test -p shoal-core --lib a_scan_grant_is_refused_at_apply_below_its_wire_version
+cargo test -p shoal-proto --lib scan_held_out_of_a_catalog_names_every_grant_it_changed
 # and its reference cell before and after on a Zen1 host, as M24's was (m24-ab-host.sh as host.sh beside both znver1
 # builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
 ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'
@@ -2651,6 +2659,12 @@ go through `shoal`.**
   group's phase back**, and answers a drive behind the record `RestoreAhead` with it, which its loop drives
   again from. **A drive learns where its group stands from the answer to its commit, never from its map**;
   below 17 the term is set aside as a build before it drops it. No frame moved. Wire 17
+- Since [F151](docs/src/features/scan-wire-version.md) a cluster answers a client's scan only once wire 18 is activated
+  (`SCAN_WIRE_VERSION`): **a connection's grant of `CLIENT_CAP_SCANS` is judged once, at its accept, from its shard's
+  map** (`StreamSettings::answers_scans`), and **no committed grant names `scan` below 18**, held out at the proposal,
+  refused at every replica's apply (`change_grants`) and held out of a bootstrap's seed (`seeded_grants`, Resolved #404),
+  which `shoaladm`'s bootstrap grants again once it activated 18. Every node with scans on paces a scan's answers to its
+  link's share (F147), a cluster's too. No frame moved. Wire 18
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

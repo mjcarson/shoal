@@ -165,7 +165,11 @@ start. A cluster's committed grants are names, and a grant of `all` made before 
 committed as `read` and `write`: it stays those two, and until the scans' wire version is activated at
 M25 a cluster commits `all` as those two still, and refuses `scan` alone by name
 ([F140](../../features/scan-frames.md)). Every privilege is written `all`, never as its three names, so
-a member built before scans still reads it.
+a member built before scans still reads it. Built at M25's first step ([F151](../../features/scan-wire-version.md),
+2026-11-15): the version is 18, every replica judges a grant naming `scan` again at apply, and from 18 a
+grant of `all` is committed as itself; a bootstrap's seeded grants are held to the same rule, and
+`shoaladm`'s bootstrap grants again what it held out once it has activated 18
+([Resolved #404](../../appendix/resolved/seeded-scan-grants.md)).
 
 ### Node counters
 

@@ -444,6 +444,21 @@ const fn granted_caps(asked: u8, scans: bool) -> u8 {
     caps
 }
 
+impl StreamSettings {
+    /// Whether this node answers a scan's pages now, which a connection is granted scans by once,
+    /// at its hello
+    ///
+    /// A standalone node answers them from its start. A cluster's node answers them once its map
+    /// carries the scans' wire version activated, so no member that cannot read the frames, or the
+    /// `scan` privilege, is ever asked to ([F151](../../../docs/src/features/scan-wire-version.md)).
+    /// Activation never goes back, so a connection granted scans stays past it for its life, and
+    /// one opened before it is granted none, and is ended by a scan's frame.
+    fn answers_scans(&self) -> bool {
+        self.standalone
+            || self.objects.map.get().activated_wire >= crate::shared::protocol::SCAN_WIRE_VERSION
+    }
+}
+
 /// What a connection's write relay needs to stream answers to a client that asked for them
 /// ([F73](../../../docs/src/features/bodies-across-frames.md))
 #[derive(Debug, Clone, Copy)]
@@ -488,10 +503,12 @@ struct StreamSettings {
     budget: Rc<AssemblyBudget>,
     /// What a connection granted objects judges a put by (F80)
     objects: ObjectGate,
-    /// Whether this node answers a scan's pages: a standalone one (F144)
-    scans: bool,
+    /// Whether this node is a standalone one, which answers a scan's pages from its start (F144);
+    /// a cluster's answers them once its scans' wire version is activated
+    /// ([F151](../../../docs/src/features/scan-wire-version.md))
+    standalone: bool,
     /// The node's links, whose share a scan's answers leaving by each are paced to; none on a node
-    /// that answers no scan ([F147](../../../docs/src/features/scan-link-pace.md))
+    /// with scans turned off ([F147](../../../docs/src/features/scan-link-pace.md))
     links: Option<Arc<crate::server::link_pace::Links>>,
     /// How long a scan's answer may wait with none of it taken before its connection is ended
     /// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
@@ -3075,6 +3092,8 @@ async fn client_acceptor<S: ShoalDatabase>(
         let meter = meter.clone();
         // and the shard's stream settings and its assembly budget (F73)
         let streams = streams.clone();
+        // and whether it answers scans, judged once for the connection's life at its accept (F151)
+        let scans = streams.answers_scans();
         // run this whole connection under one task that owns its lifetime
         //
         // the two halves of a split stream keep the stream alive between them, so a read relay
@@ -3113,7 +3132,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                     max_frame_bytes,
                     streams.bound,
                     &store,
-                    streams.scans,
+                    scans,
                 )
                 .await
                 {
@@ -3167,7 +3186,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                 after: streams.stall_after,
                 ended: streams.stalls.clone(),
                 fd,
-                watched: granted_caps(hello.caps, streams.scans) & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
+                watched: granted_caps(hello.caps, scans) & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
             };
             // break this stream up into a writer and a reader
             let (tcp_rx, tcp_tx) = stream.split();
@@ -3177,7 +3196,7 @@ async fn client_acceptor<S: ShoalDatabase>(
             // it assembles, and may stream bundles up to what this server does; the read relay
             // queues its refusals of a stream on the same channel the shards answer on
             // ([F73](../../../docs/src/features/bodies-across-frames.md))
-            let caps = granted_caps(hello.caps, streams.scans);
+            let caps = granted_caps(hello.caps, scans);
             let granted = caps & stream::CLIENT_CAP_STREAMS != 0;
             let stream_out = granted.then(|| StreamOut {
                 frame: stream::data_body(streams.frame, hello.max_frame_bytes),
@@ -4442,10 +4461,11 @@ where
                         window_frames: self.conf.storage.object_timings.put_window_frames,
                         feed_stall: self.conf.networking.query_deadline.duration(),
                     },
-                    // a cluster answers no scan until its scans' wire version, which is M25's
-                    scans: self.local.is_none(),
-                    // and a scan's answers leave by their link at its share, paced (F147)
-                    links: self.local.is_none().then(|| self.scans.links.clone()).flatten(),
+                    // a cluster answers no scan until its scans' wire version is activated (F151)
+                    standalone: self.local.is_none(),
+                    // and a scan's answers leave by their link at its share, paced, a cluster's too,
+                    // so a resident scan never fills the link its node's leases share (F147, F151)
+                    links: self.scans.links.clone(),
                     // and a connection whose client takes none of a scan's answer for long is ended
                     stall_after: self.conf.scans.stall_after.duration(),
                     stalls: self.scan_stalls.clone(),

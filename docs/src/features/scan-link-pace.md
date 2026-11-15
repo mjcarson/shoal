@@ -27,7 +27,9 @@ from the interface each connection leaves by.
 
 ## What it does
 
-- **A node reads its links once, at its start** (`server/link_pace.rs`, `Links::read`).
+- **A node reads its links once, at its start** (`server/link_pace.rs`, `Links::read`), ~~a standalone one~~
+  every node with scans on since [F151](scan-wire-version.md), a cluster's answering a client's scan once its
+  scans' wire version is activated.
   - Every address an interface holds comes from `getifaddrs`, and each interface's speed from
     `/sys/class/net/<if>/speed`.
   - Each link's scans get `scans.link_share` of that speed, together. Each link is said at INFO,

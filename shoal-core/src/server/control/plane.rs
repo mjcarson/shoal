@@ -523,6 +523,35 @@ struct ReportedDevices {
     empty: std::collections::BTreeSet<crate::shared::devices::DeviceId>,
 }
 
+/// The grants a node's `auth` section seeds a cluster's bootstrap with, `scan` held out
+///
+/// A bootstrap commits its policy below every activation, and a member built before scans cannot
+/// read a committed grant naming `scan`, so the seed is held to what a grant is before the scans'
+/// wire version: `scan` taken out of every grant, `all` committed as reading and writing, and a
+/// grant of `scan` alone dropped. Each grant that lost it is said once by name, so an operator
+/// grants it again once the version is activated, as `shoaladm`'s bootstrap does itself
+/// ([Resolved #404](../../../../docs/src/appendix/resolved/seeded-scan-grants.md)).
+///
+/// # Arguments
+///
+/// * `grants` - The grants the configuration names
+fn seeded_grants(grants: &crate::shared::grants::Grants) -> crate::shared::grants::Grants {
+    // what is committed, and what of the configuration it does not say
+    let (kept, held) = grants.held_out(crate::shared::grants::Privileges::SCAN);
+    for (principal, on, name, privileges) in held {
+        event!(
+            Level::WARN,
+            msg = "a seeded grant is committed without scan, which a cluster grants only once its scans' wire version is activated",
+            %principal,
+            %on,
+            %name,
+            %privileges,
+            committed = %privileges.without(crate::shared::grants::Privileges::SCAN),
+        );
+    }
+    kept
+}
+
 /// The operation a drain the leader asks for a device's checksum failures is proposed as: one a
 /// device and its node's incarnation, so a proposal repeated is answered as the first (F92)
 ///
@@ -854,7 +883,7 @@ impl ControlPlane {
             // ([F80](../../../../docs/src/features/object-wire.md))
             policy: cluster
                 .policy()
-                .with_grants(conf.auth.grants.clone())
+                .with_grants(seeded_grants(&conf.auth.grants))
                 .with_objects(&conf.storage.objects()),
             bootstrap: cluster.bootstrap,
             seeds: cluster.seeds.clone(),
@@ -3360,15 +3389,25 @@ impl Core {
                 name,
                 privileges,
             } => {
-                // a cluster commits no `scan` before its scans' wire version is activated, which
-                // is M25's: a member built before scans cannot read the name. `all` is committed
-                // as reading and writing, as it always was, and `scan` alone is refused by name
-                let privileges = &privileges.without(crate::shared::grants::Privileges::SCAN);
+                // a cluster commits no `scan` before its scans' wire version is activated: a member
+                // built before scans cannot read the name. Below it `all` is committed as reading
+                // and writing, as it always was, and `scan` alone is refused by name; from it every
+                // privilege is committed as asked, `all` as itself (F151)
+                let scans = state.activated_wire() >= crate::shared::protocol::SCAN_WIRE_VERSION;
+                let privileges = &if scans {
+                    *privileges
+                } else {
+                    privileges.without(crate::shared::grants::Privileges::SCAN)
+                };
                 if privileges.is_empty() {
                     let _ = call.reply.send(answer(Err(AdminError::new(
-                        ErrorCode::InvalidRequest,
-                        "scan is not granted on a cluster yet: a cluster answers no scan until \
-                         its scans' wire version is activated",
+                        ErrorCode::WireVersion,
+                        format!(
+                            "scan is not granted on this cluster yet: it answers no scan until its \
+                             scans' wire version, {}, is activated, and has activated {}",
+                            crate::shared::protocol::SCAN_WIRE_VERSION,
+                            state.activated_wire()
+                        ),
                     ))));
                     return;
                 }

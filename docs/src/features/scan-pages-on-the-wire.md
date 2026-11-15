@@ -28,7 +28,8 @@ relay from parts.
 ### The capability
 
 A client asks for `CLIENT_CAP_SCANS` in its hello. A node grants it only when it answers scans, which
-is a standalone node until a cluster activates its scans' wire version at M25, and only beside
+is a standalone node until a cluster activates its scans' wire version at M25, which a cluster's node judges
+once a connection, at its accept, since [F151](scan-wire-version.md), and only beside
 `CLIENT_CAP_STREAMS` and `CLIENT_CAP_CANCEL` (`granted_caps`). A `ScanPage` on a connection that was
 not granted it ends that connection.
 

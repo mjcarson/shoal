@@ -165,6 +165,16 @@ impl Privileges {
         self.0 & other.0 == other.0
     }
 
+    /// Whether these privileges hold any of another set's
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The privileges any one of which is enough
+    #[must_use]
+    pub const fn intersects(self, other: Privileges) -> bool {
+        self.0 & other.0 != 0
+    }
+
     /// These privileges and another set's
     ///
     /// # Arguments
@@ -698,6 +708,53 @@ impl Grants {
         self.principals.values().all(PrincipalGrants::is_empty)
     }
 
+    /// The catalog with some privileges taken out of every grant, and every grant that held them
+    ///
+    /// A cluster commits no `scan` before its scans' wire version is activated, so the grants a
+    /// bootstrap seeds are committed without it, and a deploy tool grants again what held it once
+    /// it has activated that version ([F151](../../../docs/src/features/scan-wire-version.md)).
+    /// Each grant that held any of `privileges` is returned whole, as written, so granting it again
+    /// gives back exactly what was asked for.
+    ///
+    /// # Arguments
+    ///
+    /// * `privileges` - What is held out
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use shoal_proto::shared::grants::{GrantOn, Grants, Privileges};
+    ///
+    /// let mut grants = Grants::default();
+    /// grants.grant("exporter", "Movie", Privileges::READ.union(Privileges::SCAN));
+    /// grants.grant("reader", "Movie", Privileges::READ);
+    /// let (kept, held) = grants.held_out(Privileges::SCAN);
+    /// assert_eq!(kept.on_table("exporter", "Movie"), Privileges::READ);
+    /// assert_eq!(kept.on_table("reader", "Movie"), Privileges::READ);
+    /// assert_eq!(
+    ///     held,
+    ///     vec![("exporter".to_string(), GrantOn::Table, "Movie".to_string(), Privileges::READ.union(Privileges::SCAN))]
+    /// );
+    /// ```
+    #[must_use]
+    pub fn held_out(&self, privileges: Privileges) -> (Grants, Vec<(String, GrantOn, String, Privileges)>) {
+        // the catalog as it would be committed, and what it no longer says
+        let mut kept = self.clone();
+        let mut held = Vec::new();
+        for (principal, grants) in &self.principals {
+            // a table's grants, then a bucket's, each in its name's order
+            for on in [GrantOn::Table, GrantOn::Bucket] {
+                for (name, granted) in grants.of(on) {
+                    if granted.intersects(privileges) {
+                        held.push((principal.clone(), on, name.clone(), *granted));
+                        kept.revoke_on(principal, on, name, privileges);
+                    }
+                }
+            }
+        }
+        (kept, held)
+    }
+
     /// Check every grant names a principal, and a table or a bucket the schema serves, or `*`
     ///
     /// # Arguments
@@ -866,6 +923,43 @@ mod tests {
         assert_eq!(Privileges::NONE.to_string(), "nothing");
         assert_eq!(Privileges::READ_WRITE.to_string(), "read, write");
         assert_eq!(Privileges::ALL.to_string(), "read, write, scan");
+    }
+
+    /// A catalog with `scan` held out keeps every other privilege of every grant, drops a grant of
+    /// `scan` alone, commits `all` as reading and writing, and names each grant it changed, whole
+    /// ([Resolved #404](../../../docs/src/appendix/resolved/seeded-scan-grants.md))
+    #[test]
+    fn scan_held_out_of_a_catalog_names_every_grant_it_changed() {
+        let mut grants = Grants::default();
+        grants.grant("admin", EVERY_TABLE, Privileges::ALL);
+        grants.grant("exporter", "Movie", Privileges::READ.union(Privileges::SCAN));
+        grants.grant("reader", "Movie", Privileges::READ);
+        grants.grant_on("scanner", GrantOn::Bucket, "Posters", Privileges::SCAN);
+        let (kept, held) = grants.held_out(Privileges::SCAN);
+        // what is committed holds no scan anywhere, and everything else
+        assert_eq!(kept.on_table("admin", "Movie"), Privileges::READ_WRITE);
+        assert_eq!(kept.on_table("exporter", "Movie"), Privileges::READ);
+        assert_eq!(kept.on_table("reader", "Movie"), Privileges::READ);
+        assert_eq!(kept.on_bucket("scanner", "Posters"), Privileges::NONE);
+        assert!(!kept.principals.contains_key("scanner"), "a principal left holding nothing is gone");
+        // and each grant that lost it is named, as the configuration wrote it
+        assert_eq!(
+            held,
+            vec![
+                ("admin".to_string(), GrantOn::Table, EVERY_TABLE.to_string(), Privileges::ALL),
+                (
+                    "exporter".to_string(),
+                    GrantOn::Table,
+                    "Movie".to_string(),
+                    Privileges::READ.union(Privileges::SCAN)
+                ),
+                ("scanner".to_string(), GrantOn::Bucket, "Posters".to_string(), Privileges::SCAN),
+            ]
+        );
+        // a catalog with no scan in it is its own, and names nothing
+        let (same, none) = kept.held_out(Privileges::SCAN);
+        assert_eq!(same, kept);
+        assert!(none.is_empty());
     }
 
     /// Reading a table by key never reaches a scan of it, and `all` does

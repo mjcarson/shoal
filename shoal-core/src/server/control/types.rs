@@ -5049,6 +5049,21 @@ impl ControlState {
         if privileges.is_empty() {
             return ControlResponse::refused(RefusalKind::Invalid, GrantError::NoPrivileges.to_string());
         }
+        // no committed grant names `scan` before every member can read it, which the scans' wire
+        // version's activation says; the proposer holds it out, and every replica judges it again
+        // here the same way, from committed state alone (F151)
+        if privileges.intersects(crate::shared::grants::Privileges::SCAN)
+            && self.activated_wire() < crate::shared::protocol::SCAN_WIRE_VERSION
+        {
+            return ControlResponse::refused(
+                RefusalKind::WireVersion,
+                format!(
+                    "scan is not granted below the scans' wire version, {}: this cluster has activated {}",
+                    crate::shared::protocol::SCAN_WIRE_VERSION,
+                    self.activated_wire()
+                ),
+            );
+        }
         // the name has to be one the schema serves, once the initialization recorded which;
         // before it, the proposer resolved the name against its own schema
         if !self.tables.is_empty() {
@@ -6884,6 +6899,77 @@ mod tests {
         assert_eq!(
             state.table_read_policy.get(&TableId::of("Row")),
             Some(&Consistency::One)
+        );
+    }
+
+    /// No replica applies a grant naming `scan` before the scans' wire version is activated, and
+    /// every one applies it after, from committed state alone
+    /// ([F151](../../../../docs/src/features/scan-wire-version.md))
+    #[test]
+    fn a_scan_grant_is_refused_at_apply_below_its_wire_version() {
+        use crate::shared::grants::Privileges;
+        use crate::shared::protocol::{PROTOCOL_VERSION, SCAN_WIRE_VERSION};
+        // a cluster bootstrapped with no grants
+        let mut state = ControlState::default();
+        let node = NodeId::mint();
+        assert!(matches!(
+            state.apply(&ControlCommand::Bootstrap {
+                cluster: ClusterId::mint(),
+                policy: Cluster::default().policy(),
+                member: member(node, "a"),
+            }),
+            ControlResponse::Applied { .. }
+        ));
+        let grant = |expected_version, privileges| ControlCommand::Grant {
+            op: Uuid::new_v4(),
+            principal: "alice".to_string(),
+            expected_version,
+            grantee: "exporter".to_string(),
+            on: GrantOn::Table,
+            name: "Note".to_string(),
+            privileges,
+        };
+        // below the scans' wire version a grant naming scan is refused by name, read with it or not
+        assert!(state.activated_wire() < SCAN_WIRE_VERSION);
+        for privileges in [Privileges::SCAN, Privileges::READ.union(Privileges::SCAN), Privileges::ALL] {
+            let version = state.topology_version;
+            match state.apply(&grant(version, privileges)) {
+                ControlResponse::Refused {
+                    kind: RefusalKind::WireVersion,
+                    reason,
+                } => assert!(reason.contains("scan"), "{reason}"),
+                other => panic!("a grant of {privileges} applied below the scans' wire version: {other:?}"),
+            }
+        }
+        let grants = &state.policy.as_ref().expect("a policy").grants;
+        assert!(grants.is_empty(), "nothing was granted: {grants:?}");
+        // a grant without it applies as it always did
+        let version = state.topology_version;
+        assert!(matches!(
+            state.apply(&grant(version, Privileges::READ)),
+            ControlResponse::Applied { .. }
+        ));
+        // once the version is activated, every replica takes it
+        let version = state.topology_version;
+        assert!(matches!(
+            state.apply(&ControlCommand::Activate {
+                op: Uuid::new_v4(),
+                principal: "admin".to_string(),
+                expected_version: version,
+                wire: PROTOCOL_VERSION,
+                members: [(node, PROTOCOL_VERSION)].into_iter().collect(),
+            }),
+            ControlResponse::Applied { .. }
+        ));
+        let version = state.topology_version;
+        assert!(matches!(
+            state.apply(&grant(version, Privileges::READ.union(Privileges::SCAN))),
+            ControlResponse::Applied { .. }
+        ));
+        let grants = &state.policy.as_ref().expect("a policy").grants;
+        assert_eq!(
+            grants.on_table("exporter", "Note"),
+            Privileges::READ.union(Privileges::SCAN)
         );
     }
 
