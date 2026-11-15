@@ -93,7 +93,14 @@ def ab(folder):
         if kind == "cell":
             during = capture["during"]
             cells.setdefault((streams, side), []).append(
-                (scan["millis"] / 1000, during["read"]["p99_us"], during["insert"]["p99_us"], during["ops_per_sec"])
+                (
+                    scan["millis"] / 1000,
+                    during["read"]["p99_us"],
+                    during["insert"]["p99_us"],
+                    during["ops_per_sec"],
+                    during["read_p99_second_median_us"],
+                    during["insert_p99_second_median_us"],
+                )
             )
         else:
             scans.setdefault((kind, streams, side), []).append(scan)
@@ -135,15 +142,19 @@ def ab(folder):
         compare(f"{KINDS[kind]}, one stream a shard, ahead against not", scans.get((kind, 1, "on")), scans.get((kind, 1, "off")))
         compare(f"{KINDS[kind]}, one stream ahead against two without", scans.get((kind, 1, "on")), scans.get((kind, 2, "off")))
     print()
-    print("| The cell beside a resident scan | Rounds | Scan, s | Read p99, µs | Insert p99, µs | Ops/s |")
-    print("| --- | --- | --- | --- | --- | --- |")
+    print(
+        "| The cell beside a resident scan | Rounds | Scan, s | Read p99, µs | Insert p99, µs | "
+        "Read p99 second by second, µs | Insert p99 second by second, µs | Ops/s |"
+    )
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for key, label in (((2, "off"), "Two streams, as today"), ((2, "on"), "Two streams, ahead"), ((1, "on"), "One stream, ahead")):
         rounds = cells.get(key, [])
         if not rounds:
             continue
         print(
             f"| {label} | {len(rounds)} | {span([r[0] for r in rounds])} | {span([r[1] for r in rounds])} | "
-            f"{span([r[2] for r in rounds])} | {span([r[3] for r in rounds])} |"
+            f"{span([r[2] for r in rounds])} | {span([r[4] for r in rounds])} | {span([r[5] for r in rounds])} | "
+            f"{span([r[3] for r in rounds])} |"
         )
     print()
     base = cells.get((2, "off"), [])
@@ -151,7 +162,12 @@ def ab(folder):
         other = cells.get(key, [])
         if not base or not other:
             continue
-        for index, what in ((1, "read p99"), (2, "insert p99")):
+        for index, what in (
+            (1, "read p99 over the window"),
+            (2, "insert p99 over the window"),
+            (4, "read p99 second by second"),
+            (5, "insert p99 second by second"),
+        ):
             a, b = [r[index] for r in other], [r[index] for r in base]
             worse = statistics.median(a) > statistics.median(b) and disjoint(a, b)
             print(

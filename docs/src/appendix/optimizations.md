@@ -6263,3 +6263,15 @@ of four with its range:
 | **Blocks** | Nothing. M25 moves the bench onto client pages: a page over one executor's tablets reads them in ascending order ([F141](../features/scan-pages-over-tablets.md)), so a stream whose next page continues its last reads ahead for itself. Whether M25's driver meets this depends on the order its streams ask a shard's tablets in, which [W6](../future-work/scans/distribution.md#choosing-copies) deals in an order drawn from the scan's id |
 | **Tradeoff** | A bound at the tablet is the alternative item 392 rejected. For a walk that goes on through its executor's tablets in key order, it would re-read every boundary page. The read-ahead is what saves those reads |
 | **Benchmark** | X38's control's Big leg (`BIG_ONLY=1 AB_SIDES=1`, `AB_A_BENCH="--scan-copies rotated"`, `ab-report.py big`). It reads the Zen1 members' `map_reads`, `map_bytes` and `map_cached` against their scan bytes, and `Big` alone's rate, before and after |
+
+### O182. A client's default of one scan stream a shard
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by X39 on the lab (2026-11-15, [the record](../future-work/scans/cursor-sent-ahead.md)). Nothing is built for it, and nothing waits on it |
+| **Impact** | A client's scan asks two pages at once of each executor unless told otherwise (`DEFAULT_STREAMS_PER_SHARD`, [F145](../features/scan-driver.md)), which is a shard's whole scan class at the defaults. On titan's standalone node from europa, a scan alone at one stream a shard read archived rows as fast as at two, the ranges overlapping, and resident rows 0.15% to 0.5% slower, disjoint in both of X39's runs: a paced scan is bound by its link's share or its device's, and while one stream is between pages the others take its part. At one stream a shard a scan would hold half its node's scan class, room [F148](../features/scan-shares.md) shares with other principals |
+| **Difficulty** | Low: the constant, the docs that name two streams a shard, and the tests that count a scan's streams |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | Up to half a percent of a resident scan alone, on the lab's link. Nobody measured the cell beside a scan at one stream a shard without X39's ahead, which taking it needs: with the ahead, the cell's reads were 1.06 times slower second by second |
+| **Benchmark** | `m24-exit-lab.sh` with `STREAMS_ONLY=1` for the scan alone (X39's pre-check, `x39-report.py`), and the cell beside a resident scan at `streams=1` against the default, both ways, as `AHEAD_ONLY=1`'s cell arms run it |

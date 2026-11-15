@@ -431,9 +431,6 @@ struct PageSlot {
     /// delivers the answer, so a scan whose caller pauses holds no place its answers left
     /// ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
     place: Arc<ScanPlace>,
-    /// Whether the reader hands the page's head on as it arrives, before its body, so its scan may
-    /// ask the page after it at once ([X39](../../../docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced))
-    ahead: bool,
 }
 
 impl Waiter {
@@ -1805,7 +1802,7 @@ impl<S: QuerySupport> Shoal<S> {
                     code,
                     msg,
                 }),
-                ClientMsg::Response(..) | ClientMsg::Object(..) | ClientMsg::Scan(..) | ClientMsg::ScanHead(_) | ClientMsg::End(_) => {
+                ClientMsg::Response(..) | ClientMsg::Object(..) | ClientMsg::Scan(..) | ClientMsg::End(_) => {
                     Err(Errors::Config(
                         "the server answered an admin request with another kind of answer"
                             .to_string(),
@@ -1901,14 +1898,12 @@ impl<S: QuerySupport> Shoal<S> {
         body_bound: u64,
         reserve: u64,
         place: Arc<ScanPlace>,
-        ahead: bool,
     ) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
         // pinned, as every ask's id is the page's own
         let page = PageSlot {
             body: body_bound,
             reserve: reserve.min(body_bound),
             place,
-            ahead,
         };
         self.track_slot(page_id, true, Some(page))
     }
@@ -2918,9 +2913,6 @@ enum Frame {
     /// The answer to a page of a scan, its body once all of it is in, and the longest data frame
     /// the body came in ([F145](../../../docs/src/features/scan-driver.md))
     Scan(Uuid, Box<ScanAnswer>, AlignedVec<16>, u32),
-    /// The head of a page's answer whose body is still to come, for a page whose scan asked for it
-    /// (X39)
-    ScanHead(Uuid, Box<ScanAnswer>),
 }
 
 /// Read a response payload of a known length into an aligned buffer
@@ -3805,7 +3797,7 @@ impl TcpProxy {
                     .channel_map
                     .pin()
                     .get(&frame.query_id)
-                    .map(|waiter| waiter.page.as_ref().map(|page| (page.body, page.reserve, page.ahead)));
+                    .map(|waiter| waiter.page.as_ref().map(|page| (page.body, page.reserve)));
                 // a body nobody waits for any more is read and dropped, not assembled
                 let Some(page_body) = page_body else {
                     self.inbound
@@ -3827,7 +3819,7 @@ impl TcpProxy {
                 // and against the page's own, which a slot that asked no page has none of: past
                 // it the body is read and dropped unassembled, and the page's scan is handed the
                 // head alone, which it holds to its page and refuses by name (item 388)
-                let (page_bound, reserve, ahead) = page_body.unwrap_or((0, 0, false));
+                let (page_bound, reserve) = page_body.unwrap_or((0, 0));
                 if declared > page_bound {
                     self.inbound
                         .refuse(frame.query_id, declared)
@@ -3839,8 +3831,6 @@ impl TcpProxy {
                         0,
                     )));
                 }
-                // a scan that sends its next page ahead is handed the head now, its body after (X39)
-                let head = ahead.then(|| Box::new(answer.clone()));
                 // reserved no further than a page is answered with, the rest as its bytes come
                 let assembling = Assembling {
                     buff: AlignedVec::<16>::with_capacity(declared.min(reserve) as usize),
@@ -3852,10 +3842,7 @@ impl TcpProxy {
                 self.inbound
                     .open(frame.query_id, declared, Hold::Reserved, assembling)
                     .map_err(fault)?;
-                match head {
-                    Some(head) => Ok(Some(Frame::ScanHead(frame.query_id, head))),
-                    None => Ok(Some(Frame::Progress)),
-                }
+                Ok(Some(Frame::Progress))
             }
             // an object operation's answer: whole, or the opener of a read's range (F80)
             MessageType::ObjectAnswer => {
@@ -4070,8 +4057,7 @@ impl TcpProxy {
     async fn deliver(&self, query_id: Uuid, waiter: &Waiter, msg: ClientMsg) {
         // a scan page is answered once, so its place on its connection is given back as its
         // answer is delivered, whether or not its scan is polled again soon (item 386)
-        // a page's head ahead of its body is not its answer, which still owes its place (X39)
-        if let Some(page) = waiter.page.as_ref().filter(|_| !matches!(msg, ClientMsg::ScanHead(_))) {
+        if let Some(page) = &waiter.page {
             page.place.release();
         }
         // a late answer for a stream that has ended goes nowhere: its channel may belong to
@@ -4199,8 +4185,6 @@ impl TcpProxy {
                 Frame::Scan(query_id, answer, body, longest) => {
                     (query_id, ClientMsg::Scan(answer, body, longest))
                 }
-                // and its head ahead of its body, for a scan that asked for it (X39)
-                Frame::ScanHead(query_id, answer) => (query_id, ClientMsg::ScanHead(answer)),
             };
             // get the channel for this query
             let waiter = self.channel_map.pin().get(&query_id).cloned();
@@ -4814,7 +4798,7 @@ where
                             // a failure ends this stream where it lands, since it names the
                             // bundle rather than a position in it
                             // an admin answer belongs to no query stream, so one here is a server out of step
-                            ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) | ClientMsg::ScanHead(_) => {
+                            ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) => {
                                 return Err(Errors::Config(
                                     "an admin or object answer arrived on a query stream".to_string(),
                                 ));
@@ -4891,7 +4875,7 @@ where
                 // a failure ends this stream where it lands, since it names the bundle rather
                 // than a position in it - there is no index to buffer it at
                 // an admin answer belongs to no query stream, so one here is a server out of step
-                ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) | ClientMsg::ScanHead(_) => {
+                ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) => {
                     return Err(Errors::Config(
                         "an admin or object answer arrived on a query stream".to_string(),
                     ));
@@ -5225,7 +5209,7 @@ where
                 // a failure ends this stream where it lands, since it names the bundle rather
                 // than a position in it
                 // an admin answer belongs to no query stream, so one here is a server out of step
-                ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) | ClientMsg::ScanHead(_) => {
+                ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::Scan(..) => {
                     return Err(Errors::Config(
                         "an admin or object answer arrived on a query stream".to_string(),
                     ));
@@ -6965,13 +6949,11 @@ mod page_reader_tests {
     use tokio::net::{TcpListener, TcpStream};
     use uuid::Uuid;
 
-    /// What a reader makes of a page's opener of a body of 60 MiB that sends none of it: the page,
-    /// its answer, the frame the reader read, and what it reserved for the body if it opened one
-    ///
-    /// # Arguments
-    ///
-    /// * `ahead` - Whether the page's slot asks for its head ahead of its body (X39)
-    async fn read_an_opener(ahead: bool) -> (Uuid, ScanAnswer, Option<Frame>, Option<usize>) {
+    /// A page's body is reserved no further than its page is answered with before its bytes
+    /// arrive, however long the body its node declares within the page's bound
+    /// ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
+    #[tokio::test]
+    async fn a_pages_body_is_reserved_no_further_than_it_is_answered_with() {
         // a node that opens a page's body of 60 MiB and sends none of it
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("failed to bind a listener");
         let addr = listener.local_addr().expect("listener had no address");
@@ -7002,7 +6984,6 @@ mod page_reader_tests {
             body: 66 << 20,
             reserve: 128 << 10,
             place,
-            ahead,
         });
         let channel_map = Arc::new(HashMap::with_capacity(1));
         channel_map.pin().insert(page, waiter);
@@ -7017,40 +6998,15 @@ mod page_reader_tests {
             &Arc::new(TopologyState::new()),
         )
         .with_streams(super::StreamConfig::default());
-        // the opener read, and what was reserved for its body if it was opened
-        let read = proxy.read_frame().await.expect("the opener was read");
-        let reserved = proxy.inbound.abandon(&page).map(|assembling| assembling.buff.capacity());
-        drop(server.await.expect("the node's task panicked"));
-        (page, answer, read, reserved)
-    }
-
-    /// A page's body is reserved no further than its page is answered with before its bytes
-    /// arrive, however long the body its node declares within the page's bound
-    /// ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
-    #[tokio::test]
-    async fn a_pages_body_is_reserved_no_further_than_it_is_answered_with() {
-        let (_, _, read, reserved) = read_an_opener(false).await;
         // the opener is read and its body opened, reserved at what a page is answered with
+        let read = proxy.read_frame().await.expect("the opener was read");
         assert!(matches!(read, Some(Frame::Progress)), "the opener was not taken as a body's");
-        let reserved = reserved.expect("the body was opened");
-        assert!(reserved <= 256 << 10, "the reader reserved {reserved} bytes for a body none of which had come");
-    }
-
-    /// A page whose scan asks ahead is handed its answer's head as the opener arrives, its body
-    /// still opened to be assembled, and a page that does not ask is handed nothing until its body
-    /// is in ([X39](../../../docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced))
-    #[tokio::test]
-    async fn a_pages_head_is_handed_on_ahead_of_its_body_only_when_asked() {
-        let (page, answer, read, reserved) = read_an_opener(true).await;
-        match read {
-            Some(Frame::ScanHead(id, head)) => {
-                assert_eq!(id, page);
-                assert_eq!(*head, answer, "the head handed on is not the page's answer");
-            }
-            _ => panic!("a page that asks ahead was not handed its head"),
-        }
-        assert!(reserved.is_some(), "the body of a page whose head went ahead was not opened");
-        let (_, _, read, _) = read_an_opener(false).await;
-        assert!(matches!(read, Some(Frame::Progress)), "a page that did not ask was handed its head");
+        let assembling = proxy.inbound.abandon(&page).expect("the body was opened");
+        assert!(
+            assembling.buff.capacity() <= 256 << 10,
+            "the reader reserved {} bytes for a body none of which had come",
+            assembling.buff.capacity()
+        );
+        drop(server.await.expect("the node's task panicked"));
     }
 }

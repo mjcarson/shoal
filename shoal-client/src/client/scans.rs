@@ -25,14 +25,13 @@
 //! **Every ask has a fresh page id**, so a late answer or a cancel of an ask given up never meets
 //! the ask after it; and a scan that is dropped cancels the pages it has in flight.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::IoSlice;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::future::{abortable, AbortHandle};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rkyv::bytecheck::CheckBytes;
 use rkyv::util::AlignedVec;
@@ -42,7 +41,6 @@ use uuid::Uuid;
 
 use super::cancel::{Canceller, ScanPlace};
 use super::{cancel_owed, receive_failed, retriable, routing, ClientMsg, Shoal, ShoalConnectionManager, Waiter};
-use kanal::{AsyncReceiver, AsyncSender};
 use shoal_proto::client::Errors;
 use shoal_proto::shared::checksum::crc64;
 use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow, PARTITION_LAYOUT};
@@ -50,7 +48,7 @@ use shoal_proto::shared::placement::{TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::shared::protocol::read::ReadLevel;
 use shoal_proto::shared::protocol::scan::{
-    PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanIdentity,
+    PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanIdentity,
     ScanPage, ScanTarget, ScanToken, TabletSet, CLIENT_CAP_SCANS, SCAN_MAX_CURSORS,
     SCAN_PAGES_A_CONNECTION,
 };
@@ -250,8 +248,6 @@ pub struct ScanBuilder<'a, S: QuerySupport, T> {
     per_shard: usize,
     /// How long it goes on asking with no page answered
     patience: Duration,
-    /// Whether a stream asks its next page as its last page's head arrives, before its rows (X39)
-    ahead: bool,
 }
 
 /// What reads a page's body into the rows a scan hands out
@@ -342,10 +338,6 @@ pub struct ScanStats {
     pub streams: u64,
     /// The longest data frame any page's body came in
     pub longest_frame: u32,
-    /// The pages asked ahead of a page's rows (X39)
-    pub asked_ahead: u64,
-    /// Of those, the pages given up because the page they were asked ahead of was asked again
-    pub ahead_given_up: u64,
 }
 
 /// One stream of a scan: some tablets one page at a time reads through
@@ -377,58 +369,10 @@ struct Asked {
     page: ScanPage,
     /// Its answer, its body and the longest data frame the body came in
     outcome: Result<(ScanAnswer, AlignedVec, u32), Errors>,
-    /// The page this one was asked ahead of, whose rows are handed out first (X39)
-    after: Option<Uuid>,
-}
-
-/// A page's answer, its body and the longest data frame the body came in
-type Whole = (ScanAnswer, AlignedVec, u32);
-
-/// The rest of a page's answer once its head has come: its body, or the failure of its ask
-type Rest<'a> = Pin<Box<dyn Future<Output = Result<Whole, Errors>> + Send + 'a>>;
-
-/// What one ask of a page came to so far
-enum Came<'a> {
-    /// Its whole answer, or the failure of its ask
-    Whole(Asked),
-    /// Its answer's head ahead of its body, for a scan that asks ahead (X39)
-    Head {
-        /// The stream
-        stream: ScanStream,
-        /// The page it asked
-        page: ScanPage,
-        /// The answer's head
-        answer: ScanAnswer,
-        /// What waits for its body
-        rest: Rest<'a>,
-        /// The page this one was asked ahead of
-        after: Option<Uuid>,
-    },
-    /// Nothing: a page asked ahead of one that was asked again, its ask given up
-    Aborted,
-}
-
-impl Came<'_> {
-    /// The page this came to a page asked ahead of, if it was asked ahead
-    fn after(&self) -> Option<Uuid> {
-        match self {
-            Came::Whole(asked) => asked.after,
-            Came::Head { after, .. } => *after,
-            Came::Aborted => None,
-        }
-    }
 }
 
 /// A page being asked, which the scan waits on beside the others
-type Asking<'a> = Pin<Box<dyn Future<Output = Came<'a>> + Send + 'a>>;
-
-/// What an ask of a page came to: its whole answer, or its head with what waits for its body
-enum Answered<'a> {
-    /// The whole answer
-    Whole(Whole),
-    /// The head, its body still to come
-    Head(ScanAnswer, Rest<'a>),
-}
+type Asking<'a> = Pin<Box<dyn Future<Output = Asked> + Send + 'a>>;
 
 /// A running scan: its rows a page at a time, and where it stands
 pub struct Scan<'a, S: QuerySupport, T> {
@@ -476,14 +420,6 @@ pub struct Scan<'a, S: QuerySupport, T> {
     done: bool,
     /// What reads its pages
     read: PageReader<T>,
-    /// Whether a stream asks its next page as its last page's head arrives (X39)
-    ahead: bool,
-    /// The pages whose whole answer has not come with a page asked ahead of them, by id, and what
-    /// gives that page up
-    successors: HashMap<Uuid, AbortHandle>,
-    /// What came for pages asked ahead before the page they were asked ahead of was settled, by
-    /// that page's id, in the order it came
-    stashed: HashMap<Uuid, Vec<Came<'a>>>,
 }
 
 /// What cancels a page nobody waits for any more: a scan that was dropped, or an ask given up
@@ -592,7 +528,6 @@ impl<S: QuerySupport> Shoal<S> {
             id: Uuid::now_v7(),
             per_shard: DEFAULT_STREAMS_PER_SHARD,
             patience: DEFAULT_SCAN_PATIENCE,
-            ahead: false,
         }
     }
 
@@ -708,25 +643,6 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         self
     }
 
-    /// Ask each stream's next page as its last page's head arrives, before that page's rows, off
-    /// unless asked
-    ///
-    /// [X39](../../../../docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced)'s
-    /// setting, which prices it: a stream one executor's alone whose page's head is right, refused
-    /// nothing and stopped at a bound of its own asks the page after it at once, so the node reads
-    /// it while the first's body comes. A stream has at most one page asked ahead, whose rows are
-    /// handed out after its predecessor's, and which is given up if its predecessor's body fails.
-    /// A scan with a limit never asks ahead.
-    ///
-    /// # Arguments
-    ///
-    /// * `ahead` - Whether streams ask ahead
-    #[must_use]
-    pub fn ahead(mut self, ahead: bool) -> Self {
-        self.ahead = ahead;
-        self
-    }
-
     /// Cut the scan into parts over disjoint ranges of tablets, each started by a worker of its
     /// own: together they read every tablet this scan would, each once
     ///
@@ -765,7 +681,6 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
                     id: Uuid::now_v7(),
                     per_shard: self.per_shard,
                     patience: self.patience,
-                    ahead: self.ahead,
                 }
             })
             .collect()
@@ -864,9 +779,6 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
             idle,
             done: false,
             read: self.what.read,
-            ahead: self.ahead,
-            successors: HashMap::new(),
-            stashed: HashMap::new(),
         })
     }
 }
@@ -990,11 +902,11 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
                 waited = true;
             }
             // nothing in flight and nothing left to ask: every tablet is finished
-            let Some(came) = self.flight.next().await else {
+            let Some(asked) = self.flight.next().await else {
                 self.done = true;
                 return None;
             };
-            if let Err(error) = self.take(came) {
+            if let Err(error) = self.settle(asked) {
                 // a refusal ends the scan, and the pages it had in flight are cancelled
                 self.end();
                 return Some(Err(error));
@@ -1008,9 +920,6 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         self.flight = FuturesUnordered::new();
         self.ready.clear();
         self.idle.clear();
-        // what was asked ahead goes with the flight, and what came for it with it
-        self.successors.clear();
-        self.stashed.clear();
     }
 
     /// Hand a read page out: its rows within the scan's limit, the scan ended once that is met
@@ -1054,172 +963,16 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
                 continue;
             }
             let page = self.page_of(&stream);
-            let asking = self.asking(stream, page, None);
-            self.flight.push(asking);
+            let client = self.client;
+            self.flight.push(Box::pin(async move {
+                // a stream whose last page was shed or moved nothing waits before it asks again
+                if !stream.wait.is_zero() {
+                    tokio::time::sleep(stream.wait).await;
+                }
+                let outcome = ask(client, &page).await;
+                Asked { stream, page, outcome }
+            }));
         }
-    }
-
-    /// One ask of a stream's page, as the scan waits on it
-    ///
-    /// # Arguments
-    ///
-    /// * `stream` - The stream
-    /// * `page` - Its page
-    /// * `after` - The page it is asked ahead of, if it is
-    fn asking(&self, stream: ScanStream, page: ScanPage, after: Option<Uuid>) -> Asking<'a> {
-        let client = self.client;
-        let ahead = self.ahead;
-        Box::pin(async move {
-            // a stream whose last page was shed or moved nothing waits before it asks again
-            if !stream.wait.is_zero() {
-                tokio::time::sleep(stream.wait).await;
-            }
-            match ask(client, &page, ahead).await {
-                Ok(Answered::Whole(whole)) => Came::Whole(Asked {
-                    stream,
-                    page,
-                    outcome: Ok(whole),
-                    after,
-                }),
-                Ok(Answered::Head(answer, rest)) => Came::Head {
-                    stream,
-                    page,
-                    answer,
-                    rest,
-                    after,
-                },
-                Err(error) => Came::Whole(Asked {
-                    stream,
-                    page,
-                    outcome: Err(error),
-                    after,
-                }),
-            }
-        })
-    }
-
-    /// Take in what an ask came to: a page asked ahead waits for the page before it
-    ///
-    /// # Arguments
-    ///
-    /// * `came` - What the ask came to
-    ///
-    /// # Errors
-    ///
-    /// What ends the scan, as [`Self::settle`] says.
-    fn take(&mut self, came: Came<'a>) -> Result<(), Errors> {
-        // a page asked ahead of one not yet settled waits for it, so its rows go after that one's
-        // and its head is judged against where that one leaves its stream
-        if let Some(after) = came.after() {
-            if self.successors.contains_key(&after) {
-                self.stashed.entry(after).or_default().push(came);
-                return Ok(());
-            }
-        }
-        match came {
-            Came::Whole(asked) => self.settle(asked),
-            Came::Head {
-                stream,
-                page,
-                answer,
-                rest,
-                after,
-            } => {
-                self.head(stream, page, answer, rest, after);
-                Ok(())
-            }
-            // given up with the page it was asked ahead of
-            Came::Aborted => Ok(()),
-        }
-    }
-
-    /// Take in a page's head ahead of its body: its body waited for beside the other pages, and
-    /// its stream's next page asked now if it may be
-    ///
-    /// # Arguments
-    ///
-    /// * `stream` - The stream
-    /// * `page` - The page
-    /// * `answer` - Its answer's head
-    /// * `rest` - What waits for its body
-    /// * `after` - The page it was asked ahead of, if it was
-    fn head(&mut self, stream: ScanStream, page: ScanPage, answer: ScanAnswer, rest: Rest<'a>, after: Option<Uuid>) {
-        // the page after this one, judged before this one's stream goes into its body's wait
-        let next = self.ahead_of(&stream, &page, &answer);
-        let id = page.page;
-        // the body is waited for beside the other pages, and settled as a whole answer is
-        self.flight.push(Box::pin(async move {
-            let outcome = rest.await;
-            Came::Whole(Asked {
-                stream,
-                page,
-                outcome,
-                after,
-            })
-        }));
-        if let Some((next_stream, next_page)) = next {
-            // given up if this page is asked again, since it was asked from where this one stops
-            let (asking, handle) = abortable(self.asking(next_stream, next_page, Some(id)));
-            self.successors.insert(id, handle);
-            self.stats.asked_ahead += 1;
-            self.flight.push(Box::pin(async move { asking.await.unwrap_or(Came::Aborted) }));
-        }
-    }
-
-    /// The page a stream asks next ahead of a page's rows, from where the page's head says it
-    /// stops, if it may ask one
-    ///
-    /// Only a stream one executor's alone, whose page's head holds to the page, refused nothing and
-    /// stopped at a bound of its own after moving the scan on, with tablets left, asks ahead; never
-    /// a scan with a limit, which the page may meet.
-    ///
-    /// # Arguments
-    ///
-    /// * `stream` - The stream
-    /// * `page` - The page
-    /// * `answer` - Its answer's head
-    fn ahead_of(&self, stream: &ScanStream, page: &ScanPage, answer: &ScanAnswer) -> Option<(ScanStream, ScanPage)> {
-        // asked for, never past a limit, and within the scan's flight beside this page's body
-        if !self.ahead || self.done || self.limit.is_some() || self.flight.len() + 2 > MAX_PAGES_IN_FLIGHT {
-            return None;
-        }
-        // one executor's alone, a head that holds to its page and refused nothing
-        if !stream.settled || !answer.refusals.is_empty() || answer.check_against(page, page_body_bound(page)).is_err()
-        {
-            return None;
-        }
-        // stopped by a bound of its own, so its stream reads on where it stopped
-        if !matches!(answer.ended, ScanEnded::Rows | ScanEnded::AnswerBytes | ScanEnded::Work) {
-            return None;
-        }
-        // where its stream stands after it, as settling it will leave it
-        let finished = answer.finished(page);
-        let cursor = answer.cursor();
-        let moved = !finished.is_empty()
-            || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
-        if !moved {
-            return None;
-        }
-        let mut next = stream.clone();
-        for tablet in finished.iter() {
-            next.tablets.remove(tablet);
-        }
-        next.wait = Duration::ZERO;
-        if next.tablets.is_empty() {
-            return None;
-        }
-        // the stream's cursors as the page leaves them; each tablet is this stream's alone
-        let mut cursors: BTreeMap<u16, ScanCursor> = self
-            .cursors
-            .iter()
-            .filter(|(tablet, _)| next.tablets.contains(**tablet))
-            .map(|(tablet, cursor)| (*tablet, cursor.clone()))
-            .collect();
-        if let Some(cursor) = cursor {
-            cursors.insert(cursor.tablet(), cursor);
-        }
-        let page = self.page_with(&next, &cursors);
-        Some((next, page))
     }
 
     /// The page a stream asks next: its tablets, and where the scan stands in each read part way
@@ -1228,18 +981,9 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     ///
     /// * `stream` - The stream
     fn page_of(&self, stream: &ScanStream) -> ScanPage {
-        self.page_with(stream, &self.cursors)
-    }
-
-    /// The page a stream asks from where some cursors stand
-    ///
-    /// # Arguments
-    ///
-    /// * `stream` - The stream
-    /// * `cursors` - Where the scan stands in each tablet read part way
-    fn page_with(&self, stream: &ScanStream, cursors: &BTreeMap<u16, ScanCursor>) -> ScanPage {
         let mut tablets = stream.tablets.clone();
-        let mut cursors: Vec<ScanCursor> = cursors
+        let mut cursors: Vec<ScanCursor> = self
+            .cursors
             .values()
             .filter(|cursor| tablets.contains(cursor.tablet()))
             .cloned()
@@ -1288,21 +1032,12 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     /// What ends the scan: a refusal no later ask would be answered differently, an answer that
     /// cannot be right, or no page answered for the scan's patience.
     fn settle(&mut self, asked: Asked) -> Result<(), Errors> {
-        let Asked { mut stream, page, outcome, .. } = asked;
-        // a page asked ahead of this one carries its stream on from where this one stops (X39)
-        let successor = self.successors.remove(&page.page);
+        let Asked { mut stream, page, outcome } = asked;
         let (answer, body, longest) = match outcome {
             Ok(answered) => answered,
             // shed, unanswered or cut off part way: asked again from where the page began, under
             // a fresh id, since none of its rows were handed on
             Err(error) if retriable(&error) && self.progressed.elapsed() < self.patience => {
-                // and the page asked ahead of it, from where it would have stopped, is given up:
-                // its ask aborted, or what came of it dropped, which cancels what is still owed
-                if let Some(successor) = successor {
-                    successor.abort();
-                    self.stashed.remove(&page.page);
-                    self.stats.ahead_given_up += 1;
-                }
                 self.stats.asked_again += 1;
                 stream.wait = (stream.wait * 2).clamp(SHED_WAIT_MIN, SHED_WAIT_MAX);
                 self.idle.push(stream);
@@ -1383,11 +1118,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         }
         // a page with no tablet of another executor's is one executor's alone, which may be
         // asked several pages at once, each over tablets of its own
-        let id = page.page;
-        if successor.is_some() {
-            // the stream goes on in the page asked ahead of this one, which a stream one
-            // executor's alone asked from where this page stopped
-        } else if elsewhere == 0 && !stream.settled {
+        if elsewhere == 0 && !stream.settled {
             stream.settled = true;
             let shares = share(stream, self.per_shard);
             // the stream itself is one of its shares
@@ -1397,10 +1128,6 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             self.idle.push(stream);
         }
         self.ready.push_back(ReadyPage { asked: page, answer, rows });
-        // what came for the page asked ahead of this one is taken in now, after this one's rows
-        for came in self.stashed.remove(&id).unwrap_or_default() {
-            self.take(came)?;
-        }
         Ok(())
     }
 }
@@ -1464,19 +1191,18 @@ fn page_body_reserve(page: &ScanPage) -> u64 {
     (u64::from(page.answer_bound()) * 2).min(page_body_bound(page))
 }
 
-/// Ask one page once and wait for its whole answer, or for its head when its scan asks ahead
+/// Ask one page once and wait for its whole answer
 ///
 /// # Arguments
 ///
 /// * `client` - The client
 /// * `page` - The page
-/// * `ahead` - Whether its answer's head is handed back as it comes, with what waits for its body
 ///
 /// # Errors
 ///
 /// A page that could not be sent, was refused whole, or was not answered within its wait, which
 /// is cancelled on the connection that owes it.
-async fn ask<'a, S: QuerySupport + Sync>(client: &'a Shoal<S>, page: &ScanPage, ahead: bool) -> Result<Answered<'a>, Errors> {
+async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(ScanAnswer, AlignedVec, u32), Errors> {
     let mut id = page.page;
     // what an ask given up at its wait is refused as: nothing of it was handed on
     let stalled = |during: &str| Errors::Server {
@@ -1503,10 +1229,10 @@ async fn ask<'a, S: QuerySupport + Sync>(client: &'a Shoal<S>, page: &ScanPage, 
     }
     // its slot, with the most its body may be, which its reader holds the body to (item 388), and
     // its place, which its reader gives back as it delivers the answer (item 386)
-    let (tx, rx) = client.track_page(&mut id, page_body_bound(page), page_body_reserve(page), place, ahead)?;
+    let (tx, rx) = client.track_page(&mut id, page_body_bound(page), page_body_reserve(page), place)?;
     // from here the page is cancelled wherever this ask ends early: dropped with its scan, or
     // given up at its wait
-    let guard = CancelOnDrop {
+    let mut guard = CancelOnDrop {
         channel_map: client.channel_map.clone(),
         canceller: client.canceller.clone(),
         id,
@@ -1535,92 +1261,12 @@ async fn ask<'a, S: QuerySupport + Sync>(client: &'a Shoal<S>, page: &ScanPage, 
             msg: "the connection this page was written to had already stopped".to_owned(),
         });
     }
-    // owed its answer: the receive kept since it is raced with the wait, and what is given back or
-    // cancelled however the ask ends
-    let mut owed = Owed {
-        client,
-        id,
-        answer: KeptReceiver::new(rx.clone()),
-        tx,
-        rx,
-        guard,
-        _held,
+    // its answer, the receive kept since it is raced with the wait
+    let mut answer = KeptReceiver::new(rx.clone());
+    let Ok(received) = tokio::time::timeout(PAGE_WAIT, answer.next()).await else {
+        return Err(stalled("waiting for its answer"));
     };
-    match owed.receive().await? {
-        // the head ahead of its body, for a scan that asks ahead: handed back with what waits for
-        // the body, which owns everything the page is owed by (X39)
-        ClientMsg::ScanHead(head) if ahead => {
-            let rest = Box::pin(async move {
-                // a body that never came is cancelled where it is owed, as an ask given up is
-                let msg = owed.receive().await?;
-                let outcome = whole_of(owed.id, msg);
-                // answered, whatever with: nothing is owed
-                owed.answered().await;
-                outcome
-            });
-            Ok(Answered::Head(*head, rest))
-        }
-        msg => {
-            let outcome = whole_of(id, msg);
-            owed.answered().await;
-            outcome.map(Answered::Whole)
-        }
-    }
-}
-
-/// A page written and owed its answer: what its answer comes on, and what is given back or
-/// cancelled however its ask ends
-struct Owed<'a, S: QuerySupport> {
-    /// The client
-    client: &'a Shoal<S>,
-    /// The page's id
-    id: Uuid,
-    /// Its answer's receive, kept since it is raced with the wait
-    answer: KeptReceiver<ClientMsg>,
-    /// Its channel pair, given back to the queue once it is answered
-    tx: AsyncSender<ClientMsg>,
-    /// The pair's other half
-    rx: AsyncReceiver<ClientMsg>,
-    /// What cancels it where it is owed, armed until it is answered
-    guard: CancelOnDrop,
-    /// Its place on its connection, given back however its ask ends
-    _held: PlaceHeld,
-}
-
-impl<S: QuerySupport> Owed<'_, S> {
-    /// The next message for the page, within its wait
-    ///
-    /// # Errors
-    ///
-    /// No message within the page's wait, or its channel gone.
-    async fn receive(&mut self) -> Result<ClientMsg, Errors> {
-        let Ok(received) = tokio::time::timeout(PAGE_WAIT, self.answer.next()).await else {
-            return Err(Errors::Server {
-                query_id: Some(self.id),
-                index: None,
-                code: ErrorCode::Timeout,
-                msg: format!("a scan's page made no progress for {PAGE_WAIT:?} waiting for its answer"),
-            });
-        };
-        received.map_err(receive_failed)
-    }
-
-    /// The page answered: nothing is owed, and its channel pair goes back to the queue
-    async fn answered(mut self) {
-        self.guard.armed = false;
-        self.client.channel_map.pin().remove(&self.id);
-        let _ = self.client.channel_queue_tx.send((self.tx.clone(), self.rx.clone())).await;
-    }
-}
-
-/// What a page's answer comes to: its whole answer, or the failure it was answered with
-///
-/// # Arguments
-///
-/// * `id` - The page's id
-/// * `msg` - What its answer came as
-fn whole_of(id: Uuid, msg: ClientMsg) -> Result<Whole, Errors> {
-    match msg {
+    let outcome = match received.map_err(receive_failed)? {
         ClientMsg::Scan(answer, body, longest) => Ok((*answer, body, longest)),
         ClientMsg::ServerError(code, msg, _) => Err(Errors::Server {
             query_id: Some(id),
@@ -1628,15 +1274,16 @@ fn whole_of(id: Uuid, msg: ClientMsg) -> Result<Whole, Errors> {
             code,
             msg,
         }),
-        // a head where its whole answer was owed cannot be right
-        ClientMsg::ScanHead(_) => Err(Errors::Protocol(ProtocolError::MalformedScan(
-            "a scan's page was sent its head where its whole answer was owed",
-        ))),
         // an answer of another kind cannot be right, and its body was never assembled (item 388)
         ClientMsg::Response(..) | ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::End(_) => Err(
             Errors::Protocol(ProtocolError::MalformedScan(
                 "a scan's page was answered with another kind of answer",
             )),
         ),
-    }
+    };
+    // answered: nothing is owed, and its channel pair goes back to the queue
+    guard.armed = false;
+    client.channel_map.pin().remove(&id);
+    let _ = client.channel_queue_tx.send((tx, rx)).await;
+    outcome
 }

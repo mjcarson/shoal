@@ -166,9 +166,6 @@ struct RunArgs {
     /// The bytes a page's answer may reach, the client's default when not named
     #[arg(long)]
     page_bytes: Option<u32>,
-    /// Ask each stream's next page as its last page's head arrives, before its rows (X39)
-    #[arg(long)]
-    ahead: bool,
 }
 
 /// What an arm asks of its scan's pages: its streams a shard and its pages' bounds, each the
@@ -181,8 +178,6 @@ struct Shape {
     page_rows: Option<u32>,
     /// The bytes a page's answer may reach
     page_bytes: Option<u32>,
-    /// Whether each stream asks its next page ahead of its page's rows (X39)
-    ahead: bool,
 }
 
 impl Shape {
@@ -200,8 +195,7 @@ impl Shape {
         if self.page_rows.is_some() || self.page_bytes.is_some() {
             builder = builder.page(self.page_rows.unwrap_or(0), self.page_bytes.unwrap_or(0), 0);
         }
-        // and its next pages asked ahead of a page's rows, when asked
-        builder.ahead(self.ahead)
+        builder
     }
 }
 
@@ -508,8 +502,6 @@ async fn drive<T>(
     outcome.cut = stats.cut;
     outcome.streams = stats.streams;
     outcome.longest_frame = stats.longest_frame;
-    outcome.asked_ahead = stats.asked_ahead;
-    outcome.ahead_given_up = stats.ahead_given_up;
     outcome
 }
 
@@ -682,7 +674,7 @@ async fn run(args: &RunArgs) -> Result<(), Failure> {
     let cpu_before = process_cpu_ms();
     // the middle window: the scan to its end or its bound, or a control's fixed seconds
     let scan_stop = Arc::new(AtomicBool::new(false));
-    let shape = Shape { streams: args.streams, page_rows: args.page_rows, page_bytes: args.page_bytes, ahead: args.ahead };
+    let shape = Shape { streams: args.streams, page_rows: args.page_rows, page_bytes: args.page_bytes };
     let outcome = if args.way.scans() {
         let bound = Duration::from_secs((args.during.max(1) * 10).max(args.repeat_for.unwrap_or(0) * 2));
         // one pass, or passes until the repeat's seconds are up, each whole and folded into one
@@ -759,7 +751,6 @@ async fn run(args: &RunArgs) -> Result<(), Failure> {
             width: args.rows.width,
             seed: args.rows.seed,
             streams: args.streams,
-            ahead: args.ahead,
         },
         marks,
         before: series.window(marks.before, marks.scan),

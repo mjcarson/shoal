@@ -427,13 +427,6 @@ pub struct ScanOutcome {
     /// ([F147](../../docs/src/features/scan-link-pace.md)'s sweep)
     #[serde(default)]
     pub passes: u64,
-    /// The pages asked ahead of a page's rows
-    /// ([X39](../../docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced))
-    #[serde(default)]
-    pub asked_ahead: u64,
-    /// Of those, the pages given up with the page they were asked ahead of
-    #[serde(default)]
-    pub ahead_given_up: u64,
 }
 
 impl ScanOutcome {
@@ -467,8 +460,6 @@ impl ScanOutcome {
         self.streams += pass.streams;
         self.longest_frame = self.longest_frame.max(pass.longest_frame);
         self.cpu_ms += pass.cpu_ms;
-        self.asked_ahead += pass.asked_ahead;
-        self.ahead_given_up += pass.ahead_given_up;
     }
 
     /// Whether the scan handed out every row it should have, once
@@ -501,9 +492,6 @@ pub struct Settings {
     pub seed: u64,
     /// The scan's streams a shard, the client's own default when none is named
     pub streams: Option<usize>,
-    /// Whether each stream asked its next page ahead of its page's rows (X39)
-    #[serde(default)]
-    pub ahead: bool,
 }
 
 /// The seconds an arm's windows are cut at, from its start

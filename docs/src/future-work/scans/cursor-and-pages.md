@@ -537,7 +537,9 @@ page. It would also make a scan a session on one copy: a failover would lose eve
 retry would have to say which pages it had, and a server would hold state between pages, which this
 plan does not. One page in flight a stream, several streams, recovers the overlap where it matters.
 Sending the next cursor ahead of a page's rows, so the next request can leave before the rows are
-read, is a later gain that needs no new frame ([beside the gates](milestones.md#beside-the-gates)).
+read, is a later gain that needs no new frame ([beside the gates](milestones.md#beside-the-gates)). ✅ Priced by
+[X39](cursor-sent-ahead.md) on 2026-11-15, measured, not taken: on the lab's link a stream's gap between pages is
+0.15% to 0.5% of a resident scan and nothing of an archived one, and filling it cost the cell's reads 6% at the p99.
 
 **A page for each tablet.** 4096 requests for every table, most for empty tablets. A request carries
 every tablet of its shard instead.

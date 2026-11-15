@@ -52,7 +52,9 @@
 #     then a scan of its resident rows alone at one and two streams a shard each way, the cell beside
 #     a resident scan as the client is today (two streams, off), at two streams with the ahead and at
 #     one with it, and a scan of its archived rows alone at each count each way, the node restarted
-#     before each. The sides' order reverses by round.
+#     before each. The sides' order reverses by round. It runs only on a build of 147c6f68: X39 was
+#     measured, not taken, and the client's ahead and the driver's --ahead were reverted after it
+#     (docs/src/future-work/scans/cursor-sent-ahead.md).
 #
 #   sh shoal-spike-scan/results/m24-exit-lab.sh snapshot    # both hosts' state, before anything
 #   sh shoal-spike-scan/results/m24-exit-lab.sh build       # the worktree at HEAD, znver1

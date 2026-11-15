@@ -45,7 +45,7 @@ filesystem.
 | X22 | The ordered listing, two ways | Q41 | M27 | A week |
 | ✅ X37 | A tablet's records together, priced, [reported](tablet-records-together.md) | Q62 | X16 | ~~Days~~ Done 2026-10-30 |
 | ✅ X38 | Which copies a scan reads, two ways, [reported](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | ~~An afternoon to build, a day on the lab~~ Done 2026-11-14 |
-| X39 | The next cursor sent ahead, priced | Whether W4's later gain is kept, by the user's decision of 2026-11-15 | Items 386 and 388 | A day to build, half a day on the lab |
+| ✅ X39 | The next cursor sent ahead, priced, [reported](cursor-sent-ahead.md): measured, not taken | Whether W4's later gain is kept, by the user's decision of 2026-11-15 | Items 386 and 388 | ~~A day to build, half a day on the lab~~ Done 2026-11-15 |
 | X40 | Saved positions between pages, priced | Whether W5's optional row is built | M24 | An afternoon |
 | X41 | A scan answer's hop between shards, priced | Whether W6's hand-off is built | M24 | An afternoon to build, half a day on the lab |
 
@@ -207,6 +207,10 @@ put that at 5.1 times beside the cell and 2.66 alone on `Big`, and 17.8 times on
 | **Cost** | An afternoon to build, a day on the lab. A guess |
 
 ### X39. The next cursor sent ahead, priced
+
+**Reported 2026-11-15** ([the record](cursor-sent-ahead.md)): **measured, not taken.** With the ahead one stream a shard
+read as fast as two without it, but the cell beside it read 1.06 times slower at the p99 second by second, the ranges
+disjoint, and at two streams it bought nothing. Its client half is reverted; O182 is filed.
 
 Filed 2026-11-15, when the *After M24* box was taken up ([Finishing After M24](whats-left-todo.md#finishing-after-m24)).
 W4 left sending a stream's next page before its rows are read as a later gain "priced on M24's streams"

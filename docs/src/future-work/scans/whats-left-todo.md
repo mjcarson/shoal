@@ -574,6 +574,15 @@ and hands each key back in the caller's order with its own rows, read in place f
 whose index does not describe its rows is refused, a refused step ends it by name, and dropping it cancels its
 steps. It reads about eighty times a get a key's rate on a node in process. The count is 3,271.
 
+**X39 is reported and the next cursor sent ahead is measured, not taken** (2026-11-15,
+[the record](cursor-sent-ahead.md)), both boxes green. Its pre-check, a scan alone at one and two streams a shard,
+found one stream 0.5% slower resident, the ranges disjoint, and as fast archived, so the ahead was built behind a
+setting and run side against side. One stream a shard with it read as fast as two without it, both ways, but the
+cell beside it read 1.06 times slower at the p99 second by second, disjoint, and at two streams it bought nothing.
+Its client half is reverted. What one stream a shard is worth without it is filed as
+[O182](../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard), optional, under
+*Found on the way*.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -585,8 +594,8 @@ flowchart LR
     Principal["✅ F148 A scan's share<br>a principal"]:::done
     I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
     Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
-    X39["X39 The next cursor<br>sent ahead, priced"]
-    Cursor["The next cursor sent<br>ahead of a page's rows"]
+    X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
+    Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
     X40["X40 Saved positions<br>between pages, priced"]
     Saved["Saved positions<br>between pages"]
     X41["X41 A scan answer's hop<br>between shards, priced"]
@@ -631,12 +640,12 @@ flowchart LR
     O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
     O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
     O155["✅ O155 Two scan reads a device<br>collapse a scan, a floor (optional)"]:::done
-    Cursor["The next cursor sent<br>ahead of a page's rows"]
+    Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
     Handoff["A scan connection<br>handed to its slot"]
     Saved["Saved positions<br>between pages"]
     Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
     Principal["✅ F148 A scan's share<br>a principal"]:::done
-    X39["X39 The next cursor<br>sent ahead, priced"]
+    X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
     X40["X40 Saved positions<br>between pages, priced"]
     X41["X41 A scan answer's hop<br>between shards, priced"]
     I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
@@ -737,6 +746,7 @@ flowchart LR
         O179["✅ O179 A shard holds its cpu through its<br>slice while its fsync waits, not taken (optional)"]:::done
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
         O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
+        O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
     end
 ```
 
@@ -1153,8 +1163,8 @@ flowchart TB
         Principal["✅ F148 A scan's share<br>a principal"]:::done
         I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
         Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
-        X39["X39 The next cursor<br>sent ahead, priced"]
-        Cursor["The next cursor sent<br>ahead of a page's rows"]
+        X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
+        Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
         X40["X40 Saved positions<br>between pages, priced"]
         Saved["Saved positions<br>between pages"]
         X41["X41 A scan answer's hop<br>between shards, priced"]
@@ -1236,6 +1246,7 @@ flowchart TB
         O179["✅ O179 A shard holds its cpu through its<br>slice while its fsync waits, not taken (optional)"]:::done
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
         O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
+        O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR
