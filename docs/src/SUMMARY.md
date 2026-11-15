@@ -214,6 +214,7 @@
   - [F147. A scan's answers paced by a share of their link](features/scan-link-pace.md)
   - [F148. A scan's share a principal](features/scan-shares.md)
   - [F149. Keys a caller names, stepped through as pipelined gets](features/key-steps.md)
+  - [F150. Saved positions between a scan's pages of one tablet](features/saved-positions.md)
 
 # Direction
 
@@ -334,6 +335,7 @@
       - [X37. A tablet's records together, priced](future-work/scans/tablet-records-together.md)
       - [X38. Which copies a scan reads, two ways](future-work/scans/copies-two-ways.md)
       - [X39. The next cursor sent ahead, priced](future-work/scans/cursor-sent-ahead.md)
+      - [X40. Saved positions between pages, priced](future-work/scans/saved-positions-priced.md)
     - [Milestones](future-work/scans/milestones.md)
       - [M23's exit on the lab](future-work/scans/m23-exit.md)
       - [M24's exit on the lab](future-work/scans/m24-exit.md)

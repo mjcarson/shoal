@@ -60,6 +60,7 @@ use crate::server::tables::storage::fs::index::{RunReads, Scan};
 use crate::server::tables::storage::fs::map::{ArchiveEntry, ARCHIVE_RECORD_ALIGN, RECORD_PREFIX_CHECKSUM};
 use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
 use crate::server::tables::PartitionBytes;
+use crate::server::tables::saved::{Saved, SavedPlace};
 use crate::server::ServerError;
 use crate::shared::objects::ObjectQueries;
 use crate::shared::protocol::stats::{CapturePart, CaptureParts};
@@ -1829,8 +1830,141 @@ impl PendingWalk {
         bounds: &WalkBounds,
         keys: impl Iterator<Item = u64>,
         clock: &mut CaptureClock,
+        capture: C,
+    ) -> Result<(Resident, u64, u64), ServerError>
+    where
+        C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
+    {
+        // nothing kept for a page after it
+        Self::capture_keeping(bounds, keys, clock, capture, false).map(|(resident, end, looked_up, _)| (resident, end, looked_up))
+    }
+
+    /// Capture a page, going on from where the page before it left its tablet's keys when that is
+    /// still good, and keeping what this one found for the page after it
+    /// ([F150](../../../../docs/src/features/saved-positions.md))
+    ///
+    /// A planned page whose tablet has a saved position at its stamp, from at or before the page's
+    /// start, takes its keys from it and never looks at the tablet's map; any other planned page
+    /// captures as [`Self::capture`] does and, when its tablet has keys past it, saves every key of
+    /// its range for the page after it. A captured page saves and takes nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `bounds` - What the page was asked for
+    /// * `place` - The table's saved positions of the tablet, and its stamp
+    /// * `keys` - The keys of the tablet's resident partitions, in no order
+    /// * `clock` - The capture's clock of its parts
+    /// * `capture` - How the table captures one of its resident partitions
+    #[allow(clippy::type_complexity)]
+    pub fn capture_saving<C>(
+        bounds: &WalkBounds,
+        place: SavedPlace<'_>,
+        keys: impl Iterator<Item = u64>,
+        clock: &mut CaptureClock,
+        capture: C,
+    ) -> Result<(Resident, u64, u64), ServerError>
+    where
+        C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
+    {
+        // only a planned page's keys are saved and gone on from
+        let stamp = place.stamp.filter(|_| bounds.plan);
+        if let Some(stamp) = stamp {
+            let found = place.positions.borrow_mut().take(bounds.tablet, stamp, bounds.start, bounds.high);
+            if let Some(mut saved) = found {
+                let captured = Self::capture_saved(bounds, &mut saved, clock, capture);
+                // kept for the page after, which goes on from at or past this one's start
+                place.positions.borrow_mut().keep(saved);
+                return captured;
+            }
+        }
+        let (resident, end, looked_up, kept) = Self::capture_keeping(bounds, keys, clock, capture, stamp.is_some())?;
+        // every key of the range from this page's start, for the page after it
+        if let (Some(stamp), Some((keys, sorted))) = (stamp, kept) {
+            place
+                .positions
+                .borrow_mut()
+                .keep(Saved::new(bounds.tablet, stamp, bounds.start, bounds.high, keys, sorted));
+        }
+        Ok((resident, end, looked_up))
+    }
+
+    /// Capture a planned page from a saved position of its tablet's keys, which hands it its keys
+    /// in order from its start, as [`Self::capture`] selects them, with no look at the tablet's map
+    /// ([F150](../../../../docs/src/features/saved-positions.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `bounds` - What the page was asked for
+    /// * `saved` - The position
+    /// * `clock` - The capture's clock of its parts
+    /// * `capture` - How the table captures one of its resident partitions
+    #[allow(clippy::type_complexity)]
+    fn capture_saved<C>(
+        bounds: &WalkBounds,
+        saved: &mut Saved,
+        clock: &mut CaptureClock,
         mut capture: C,
     ) -> Result<(Resident, u64, u64), ServerError>
+    where
+        C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
+    {
+        // the page's keys, at most the count it is bounded by, and whether any is left past them
+        let take = bounds.limit.max(1);
+        let (keys, more) = saved.next_keys(bounds.start, take);
+        let looked_up = keys.len() as u64;
+        let last = keys.last().copied();
+        // its keys found: the first of its parts (item 353)
+        clock.ended(CapturePart::Keys);
+        let mut captured = Resident::with_room(keys.len());
+        let mut certain = 0usize;
+        let mut bytes = 0u64;
+        for key in keys.iter().copied() {
+            // a key the table no longer holds is not captured: removed, or evicted to its archive,
+            // whose view the page reads
+            let Some(entry) = capture(key)? else {
+                continue;
+            };
+            // a partition certain to be handed out counts against the bounds, as a capture counts it
+            let counts = entry.is_certain();
+            if counts {
+                certain += 1;
+                bytes = bytes.saturating_add(entry.bound_bytes());
+            }
+            captured.push_back((key, entry));
+            // once the bounds are met nothing past this key can be on the page
+            if counts && (certain >= take || bytes >= bounds.max_bytes) {
+                clock.ended(CapturePart::Plan);
+                return Ok((captured, key, looked_up));
+            }
+        }
+        // its keys planned: the second of its parts
+        clock.ended(CapturePart::Plan);
+        // a page with keys left past its own ends at the last of them, as a selecting page does
+        let end = match last {
+            Some(last) if more => last,
+            _ => bounds.high,
+        };
+        Ok((captured, end, looked_up))
+    }
+
+    /// Capture a page, as [`Self::capture`] says, and when asked keep every key of its range from its
+    /// start, its own sorted at the front, for a saved position
+    ///
+    /// # Arguments
+    ///
+    /// * `bounds` - What the page was asked for
+    /// * `keys` - The keys of the tablet's resident partitions, in no order
+    /// * `clock` - The capture's clock of its parts
+    /// * `capture` - How the table captures one of its resident partitions
+    /// * `keep` - Whether to keep the range's keys when the tablet has more than the page
+    #[allow(clippy::type_complexity)]
+    fn capture_keeping<C>(
+        bounds: &WalkBounds,
+        keys: impl Iterator<Item = u64>,
+        clock: &mut CaptureClock,
+        mut capture: C,
+        keep: bool,
+    ) -> Result<(Resident, u64, u64, Option<(Vec<u64>, usize)>), ServerError>
     where
         C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
     {
@@ -1851,8 +1985,15 @@ impl PendingWalk {
         // sorting every resident key of its tablet, and reads no further than the last of them
         let take = bounds.limit.max(1);
         let selected = bounds.plan && keys.len() > take;
+        // the range's keys kept for a saved position, the page's own sorted at the front (F150)
+        let mut kept = None;
         if selected {
             keys.select_nth_unstable(take - 1);
+            if keep {
+                let mut all = keys.clone();
+                all[..take].sort_unstable();
+                kept = Some((all, take));
+            }
             keys.truncate(take);
         }
         keys.sort_unstable();
@@ -1882,7 +2023,7 @@ impl PendingWalk {
             if counts && (certain >= take || bytes >= bounds.max_bytes) {
                 // its plan ended at the key that met them (item 353)
                 clock.ended(CapturePart::Plan);
-                return Ok((captured, key, looked_up));
+                return Ok((captured, key, looked_up, kept));
             }
         }
         // its keys planned or captured: the second of its parts (item 353)
@@ -1892,7 +2033,7 @@ impl PendingWalk {
             Some(last) if selected => last,
             _ => bounds.high,
         };
-        Ok((captured, end, looked_up))
+        Ok((captured, end, looked_up, kept))
     }
 
     /// The page, with how many of its tablet's resident keys its capture looked at

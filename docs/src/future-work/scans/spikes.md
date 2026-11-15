@@ -46,7 +46,7 @@ filesystem.
 | ✅ X37 | A tablet's records together, priced, [reported](tablet-records-together.md) | Q62 | X16 | ~~Days~~ Done 2026-10-30 |
 | ✅ X38 | Which copies a scan reads, two ways, [reported](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | ~~An afternoon to build, a day on the lab~~ Done 2026-11-14 |
 | ✅ X39 | The next cursor sent ahead, priced, [reported](cursor-sent-ahead.md): measured, not taken | Whether W4's later gain is kept, by the user's decision of 2026-11-15 | Items 386 and 388 | ~~A day to build, half a day on the lab~~ Done 2026-11-15 |
-| X40 | Saved positions between pages, priced | Whether W5's optional row is built | M24 | An afternoon |
+| ✅ X40 | Saved positions between pages, priced, [reported](saved-positions-priced.md): built as F150 | Whether W5's optional row is built | M24 | ~~An afternoon~~ Done 2026-11-15 |
 | X41 | A scan answer's hop between shards, priced | Whether W6's hand-off is built | M24 | An afternoon to build, half a day on the lab |
 
 ## The spikes
@@ -227,6 +227,10 @@ W4 left sending a stream's next page before its rows are read as a later gain "p
 | **Cost** | A day to build, half a day on the lab. A guess |
 
 ### X40. Saved positions between pages, priced
+
+**Reported 2026-11-15** ([the record](saved-positions-priced.md)): **built**, as [F150](../../features/saved-positions.md).
+At K_max, 62,914 partitions of a key alone a tablet, a page's keys and plan held its loop up to 840 µs and its pass
+over the tablet's keys was 55% of its time on the shard; a cut partition's later pages cost no more than its first.
 
 Filed 2026-11-15 with X39. [X17](page-rebuilt.md#a-page-captured-against-planned) found nothing to save on the lab's
 tables, every tablet one page, and left W5's saved positions optional, to be priced on a table whose tablets take

@@ -466,9 +466,10 @@ were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, 
   needs a frame of its own.
 - **A scan connection handed to the executor of its slot**, saving the hop of a page's bytes
   ([W6](distribution.md#streams)).
-- **Saved positions between pages** ([W5](tablet-reader.md#saved-positions-optional)), priced on a
+- ✅ **Saved positions between pages** ([W5](tablet-reader.md#saved-positions-optional)), priced on a
   table whose tablets take many pages. X17 (2026-10-30) found nothing to save on the lab's tables,
-  every tablet one page.
+  every tablet one page. Priced by [X40](saved-positions-priced.md) on 2026-11-15 at the depth a lab node holds
+  of the smallest rows and built as [F150](../../features/saved-positions.md).
 - ✅ **A client helper that steps through keys a caller names**, as pipelined gets ([W2](ordering.md#alternatives-rejected)),
   built as [F149](../../features/key-steps.md) on 2026-11-15.
 - ✅ **A count of scans a principal**, so one tenant cannot take every shard's class

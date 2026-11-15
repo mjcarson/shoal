@@ -17,9 +17,16 @@
 //! one into its place, and the moved tablet's slot is repointed in the same step.
 //!
 //! **Nothing here is traced or profiled.** Every query reaches a partition through it.
+//!
+//! **A tablet's stamp moves whenever a key may have been added to it** ([F150](../../../../docs/src/features/saved-positions.md)):
+//! an insert of a key it did not hold, every entry asked for, and a map made. A saved position of
+//! the tablet's keys is good only at the stamp it was taken at, so a key added since is never missed
+//! by a page that goes on from one.
 
+use std::cell::RefCell;
 use std::collections::hash_map::{self, HashMap};
 
+use super::saved::{SavedPlace, SavedPositions};
 use crate::shared::placement::{tablet_of, TABLET_COUNT};
 
 /// The fewest buckets a tablet's map is shrunk to, below which shrinking frees nothing worth a rehash
@@ -35,6 +42,8 @@ struct TabletPartitions<V> {
     tablet: u16,
     /// The partitions, by key
     map: HashMap<u64, V>,
+    /// The table's change count when a key may last have been added to this tablet (F150)
+    changed: u64,
 }
 
 /// A table's resident partitions, each tablet's in a map of its own
@@ -46,6 +55,11 @@ pub struct ResidentPartitions<V> {
     slots: Option<Box<[u16; TABLET_COUNT]>>,
     /// The map of every tablet holding a partition, or having held one since the last shrink
     maps: Vec<TabletPartitions<V>>,
+    /// Counts every change that may have added a key to any tablet, so each tablet's stamp is
+    /// newer than any its map had before (F150)
+    changes: u64,
+    /// Where a scan's pages of each tablet go on from, while no key was added to it (F150)
+    saved: RefCell<SavedPositions>,
 }
 
 impl<V> Default for ResidentPartitions<V> {
@@ -62,6 +76,8 @@ impl<V> ResidentPartitions<V> {
         ResidentPartitions {
             slots: None,
             maps: Vec::new(),
+            changes: 0,
+            saved: RefCell::new(SavedPositions::default()),
         }
     }
 
@@ -110,13 +126,17 @@ impl<V> ResidentPartitions<V> {
         Some(&mut self.maps[usize::from(slot) - 1].map)
     }
 
-    /// The map of the tablet a key is in, made if that tablet has none yet
+    /// The partitions of the tablet a key is in, made if that tablet has none yet, its stamp moved
+    /// since a key may be added to it (F150)
     ///
     /// # Arguments
     ///
     /// * `key` - The partition key
     #[inline]
-    fn map_for(&mut self, key: u64) -> &mut HashMap<u64, V> {
+    fn tablet_for(&mut self, key: u64) -> &mut TabletPartitions<V> {
+        // a change that may add a key, counted for the tablet it reaches
+        self.changes += 1;
+        let changed = self.changes;
         // the index is made at the first partition ever held
         let slots = self
             .slots
@@ -130,6 +150,7 @@ impl<V> ResidentPartitions<V> {
             self.maps.push(TabletPartitions {
                 tablet: tablet as u16,
                 map: HashMap::new(),
+                changed,
             });
             // there are at most TABLET_COUNT maps, so one more than a position fits a u16
             #[allow(clippy::cast_possible_truncation)]
@@ -138,7 +159,7 @@ impl<V> ResidentPartitions<V> {
             }
             slots[tablet] = slot;
         }
-        &mut self.maps[usize::from(slot) - 1].map
+        &mut self.maps[usize::from(slot) - 1]
     }
 
     /// The partition under a key, if it is resident
@@ -185,7 +206,14 @@ impl<V> ResidentPartitions<V> {
     #[inline]
     pub fn insert(&mut self, key: u64, value: V) -> Option<V> {
         // into the key's tablet's map, made if it has none
-        self.map_for(key).insert(key, value)
+        let changed = self.changes + 1;
+        let tablet = self.tablet_for(key);
+        let replaced = tablet.map.insert(key, value);
+        // a key it did not hold is added, which no saved position of it holds (F150)
+        if replaced.is_none() {
+            tablet.changed = changed;
+        }
+        replaced
     }
 
     /// Stop holding a partition, returning it
@@ -211,8 +239,12 @@ impl<V> ResidentPartitions<V> {
     /// * `key` - The partition key
     #[inline]
     pub fn entry(&mut self, key: u64) -> hash_map::Entry<'_, u64, V> {
-        // the key's tablet's map, made if it has none, then the key in it
-        self.map_for(key).entry(key)
+        // the key's tablet's map, made if it has none, its stamp moved since the entry may be
+        // filled with a key it did not hold (F150), then the key in it
+        let changed = self.changes + 1;
+        let tablet = self.tablet_for(key);
+        tablet.changed = changed;
+        tablet.map.entry(key)
     }
 
     /// How many partitions are resident, in every tablet
@@ -261,6 +293,25 @@ impl<V> ResidentPartitions<V> {
             return None;
         }
         Some(&self.maps[usize::from(slot) - 1].map)
+    }
+
+    /// A tablet's saved positions and its stamp now, for a page that goes on from where the last
+    /// left its keys (F150)
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn saved_place(&self, tablet: u16) -> SavedPlace<'_> {
+        // a tablet with no map has no stamp, and no page saves its keys
+        let stamp = self.slots.as_ref().and_then(|slots| {
+            let slot = *slots.get(usize::from(tablet))?;
+            (slot != 0).then(|| self.maps[usize::from(slot) - 1].changed)
+        });
+        SavedPlace {
+            positions: &self.saved,
+            stamp,
+        }
     }
 
     /// Stop holding every partition of one tablet, returning them

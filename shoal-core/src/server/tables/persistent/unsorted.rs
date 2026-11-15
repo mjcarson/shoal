@@ -2103,8 +2103,10 @@ where
         // ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
         let mut clock = CaptureClock::start();
         let keys = map.into_iter().flat_map(|map| map.keys().copied());
-        // its resident partitions in the range, in order, until the page's bounds are met
-        let (resident, end, looked_up) = PendingWalk::capture(bounds, keys, &mut clock, |key| {
+        // its resident partitions in the range, in order, until the page's bounds are met, from where
+        // the page before it left the tablet's keys while no key was added since (F150)
+        let place = self.partitions.saved_place(bounds.tablet);
+        let (resident, end, looked_up) = PendingWalk::capture_saving(bounds, place, keys, &mut clock, |key| {
             let Some(entry) = map.and_then(|map| map.get(&key)) else {
                 return Ok(None);
             };

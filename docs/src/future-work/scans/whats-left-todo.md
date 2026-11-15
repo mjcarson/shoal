@@ -583,6 +583,14 @@ Its client half is reverted. What one stream a shard is worth without it is file
 [O182](../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard), optional, under
 *Found on the way*.
 
+**X40 is reported and saved positions are built** (2026-11-15, [the record](saved-positions-priced.md),
+[F150](../../features/saved-positions.md)), both boxes green. At the depth a lab-sized node holds of the smallest
+rows, 62,914 partitions a tablet, a planned page's pass over its tablet's resident keys held its loop up to 840 µs
+and was 55% of its time on its shard, past both of the rule's bounds. A page that passes over its tablet now saves
+its range's keys under the tablet's stamp, and the page after it takes its keys from them, sorting a bucket at a
+time: every page after the second finds its keys in about 7 µs, and the pass is 7.8% of the pages' time. A key added
+to the tablet moves its stamp. The count is 3,277.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -596,8 +604,8 @@ flowchart LR
     Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
     X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
     Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
-    X40["X40 Saved positions<br>between pages, priced"]
-    Saved["Saved positions<br>between pages"]
+    X40["✅ X40 Saved positions<br>between pages, priced"]:::done
+    Saved["✅ F150 Saved positions<br>between pages"]:::done
     X41["X41 A scan answer's hop<br>between shards, priced"]
     Handoff["A scan connection<br>handed to its slot"]
     Close24["The workspace run, a review,<br>the cell before and after"]
@@ -642,11 +650,11 @@ flowchart LR
     O155["✅ O155 Two scan reads a device<br>collapse a scan, a floor (optional)"]:::done
     Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
     Handoff["A scan connection<br>handed to its slot"]
-    Saved["Saved positions<br>between pages"]
+    Saved["✅ F150 Saved positions<br>between pages"]:::done
     Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
     Principal["✅ F148 A scan's share<br>a principal"]:::done
     X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
-    X40["X40 Saved positions<br>between pages, priced"]
+    X40["✅ X40 Saved positions<br>between pages, priced"]:::done
     X41["X41 A scan answer's hop<br>between shards, priced"]
     I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
     I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
@@ -1165,8 +1173,8 @@ flowchart TB
         Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
         X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
         Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
-        X40["X40 Saved positions<br>between pages, priced"]
-        Saved["Saved positions<br>between pages"]
+        X40["✅ X40 Saved positions<br>between pages, priced"]:::done
+        Saved["✅ F150 Saved positions<br>between pages"]:::done
         X41["X41 A scan answer's hop<br>between shards, priced"]
         Handoff["A scan connection<br>handed to its slot"]
         Close24["The workspace run, a review,<br>the cell before and after"]

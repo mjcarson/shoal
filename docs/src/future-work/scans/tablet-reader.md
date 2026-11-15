@@ -264,7 +264,11 @@ under pressure, and never the scan's state: a page that finds nothing saved read
 have ([beside the gates](milestones.md#beside-the-gates)). X17 priced it on the lab's tables
 (2026-10-30, [its record](page-rebuilt.md#a-page-captured-against-planned)): every tablet of `Big`
 and of `Keyword` was one page, so there was nothing to save; it stays optional, to be priced on a
-table whose tablets take many pages.
+table whose tablets take many pages. ✅ [X40](saved-positions-priced.md) priced it so (2026-11-15) and it is built as
+[F150](../../features/saved-positions.md): what is saved is a tablet's resident keys from a page's start, under the
+tablet's stamp, which every page of the tablet may use, ~~keyed by the scan's id~~ keyed by the tablet, since the keys
+are no scan's, and ~~drawn from the scan budget~~ held to a bound of its own a shard's thread, since a table's walk has
+no handle on the budget. The index's reads stay the read-ahead cache's (Resolved #392).
 
 ## Alternatives rejected
 
