@@ -36,7 +36,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M22 | ✅ The harness and the facts: the bench's scan, the fixture's oracle, the baseline, delivered 2026-10-30 (F122) | — | The bench's scan kind and `scan` event |
 | M23 | ✅ The walk rebuilt for load, the drivers moved onto it, judged by the budget and, since W42, by a scan's own rate and cost, delivered 2026-11-04 (F123 to F130) | Q33, Q34, Q37's default, Q62 | The scan class, the budget, device pacing, an admission class; one operation a record read, merges written in key order |
 | M24 | ✅ Scans on one node: the frames, the client, SHQL, the grant, delivered 2026-11-14 (F140 to F147) | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
-| M25 | Scans across a cluster: copies, floors, refusals, activation | Q38 (settled in part 2026-11-14, by design; its copy choice X38's), ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
+| M25 | Scans across a cluster: copies, floors, refusals, activation | ✅ Q38 (settled 2026-11-14, by design and by X38), ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | A listing's fields kept apart from inline bytes (X19's decision) |
 | M27 | Ordered scans by declared order | Q40 | — |
 | M28 | The ordered listing | Q41 | — |
@@ -315,15 +315,17 @@ eight rounds on 2026-11-14 and held both, and **M24 is delivered**
 
 ### M25. Scans across a cluster
 
-**Closed before it.** Q38, copies and levels: settled in part 2026-11-14 by design
-([the record](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)), the copy a scan prefers left to
-[X38](copies-two-ways.md) by the user's decision; Q39, whether `all` includes `scan`, with the user: ✅ settled
-2026-11-10, ahead of M24's grant, `all` includes `scan` ([the questions](contract.md#questions-to-answer)).
+**Closed before it.** Q38, copies and levels: ✅ settled 2026-11-14
+([the record](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)), ~~in part~~ by design, and
+the copy a scan prefers ~~left to~~ by [X38](copies-two-ways.md) the same day, the user's decision: followers then
+leaders; Q39, whether `all` includes `scan`, with the user: ✅ settled 2026-11-10, ahead of M24's grant, `all`
+includes `scan` ([the questions](contract.md#questions-to-answer)). Nothing is left open before it.
 
 **Delivers.**
-- The driver over a cluster: voters only, followers first and spread, floors a group, one barrier a
-  group at `Quorum`, every refusal routed around, a move, a failover and a restart carried through,
-  a scan resumed by a fresh client from its token ([W6](distribution.md)).
+- The driver over a cluster: voters only, ~~followers first and spread~~ followers then leaders since X38, every
+  tablet dealt once to a lane a member and a member out of tablets taking one it follows, then one it leads,
+  floors a group, one barrier a group at `Quorum`, every refusal routed around, a move, a failover and a restart
+  carried through, a scan resumed by a fresh client from its token ([W6](distribution.md#choosing-copies)).
 - Q38's rules on a node's page and the client's driver: a copy that is not a voter, by its map or its
   applied membership, refused `Unavailable`; a scan's level resolved once at its start; a floor waited for
   at most 250 ms; a page's groups' barriers taken together as a get's, a failed one refusing its group's

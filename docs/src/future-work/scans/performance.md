@@ -48,7 +48,8 @@ pairs.
 | Archive reads one at a time, and in runs | The table, larger than memory | What disk order buys a scan | X17 |
 | Scan work in the medium queue, and in a scan queue | The table, the cell | Whether a get's loads wait behind a scan | X16, X17 |
 | A fixed ceiling, and idle time with a ceiling and a trickle | The device | Which pace holds the foreground and how fast a scan goes | [X18](spikes.md#x18-table-reads-paced-by-idle-time) |
-| A scan on followers, and on leaders | The table, the cluster | What preferring followers is worth to writes | M25 |
+| A scan on followers, and on leaders | The table, the cluster | What preferring followers is worth to writes | M25; the bench's driver measured by [X38](copies-two-ways.md) (2026-11-14): followers then leaders against every voter alike read as fast and cost the cell and a paced stream the same, leading copies answering 0.36 of the pages against 0.48 |
+| A scan dealt to lanes a member and taken by whoever is free, and read from a fixed copy a tablet | The table, the cluster | What a member's fixed share costs a scan where devices differ: on the lab 5.1 times beside the cell and 2.66 times alone on `Big`, 17.8 times on `Keyword`, the cell's figures overlapping | [X38's control](copies-two-ways.md#the-control-the-rotated-driver-at-the-same-commit) (2026-11-14) |
 | Pages at `One`, and at `Quorum` | The scan | What one barrier a group costs | M25 |
 | A scan unfiltered, filtered and projected | The table | What a filter and a projection save, and cost | M24: ✅ measured at [its exit](m24-exit.md#what-a-row-costs-a-scan-alone) (2026-11-12). Each reads every record at the unfiltered scan's rate; a filter keeping a row in a hundred puts 1% of the bytes on the wire, a projection of two fields 3.4% |
 | A table larger than memory after a restart, and one resident | The scan | The archived path against the resident one | X16, X17 |

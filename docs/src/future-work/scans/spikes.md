@@ -44,7 +44,7 @@ filesystem.
 | X21 | Declared order, priced | Q40 | M25 | A week |
 | X22 | The ordered listing, two ways | Q41 | M27 | A week |
 | ✅ X37 | A tablet's records together, priced, [reported](tablet-records-together.md) | Q62 | X16 | ~~Days~~ Done 2026-10-30 |
-| X38 | Which copies a scan reads, two ways, [its record](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | An afternoon to build, a day on the lab |
+| ✅ X38 | Which copies a scan reads, two ways, [reported](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | ~~An afternoon to build, a day on the lab~~ Done 2026-11-14 |
 
 ## The spikes
 
@@ -186,6 +186,13 @@ a level is served, follows from the code and the contract and is settled by desi
 voter copies a scan prefers is the user's, who asked for it measured: two options, side against side
 ([its record](copies-two-ways.md)).
 
+**Reported 2026-11-14: option 1, followers then leaders.** The two read `Big` beside the cell in 28.2 and
+28.4 s and cost the cell and a paced stream the same on every figure. Leading copies answered 0.36 of the
+pages against 0.48. The rule gives a tie to option 1. Both are fast because both deal and take: europa
+answered 0.84 of the pages under either. Its control, the rotated driver against followers at the same commit,
+put that at 5.1 times beside the cell and 2.66 alone on `Big`, and 17.8 times on `Keyword`. It also found
+[O181](../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss).
+
 | Field | |
 | --- | --- |
 | **Question** | Does a scan that reads followers and takes a leader's copy only of what no follower waits for (option 1) cost the foreground less, or read slower, than one that reads every voter copy alike, its leader as much as a follower (option 3)? Q38 |
@@ -202,7 +209,7 @@ voter copies a scan prefers is the user's, who asked for it measured: two option
 | --- | --- |
 | M23 | Q33, Q34, ~~and~~ Q37's default and Q62, by X16, X17, X18 and X37 |
 | M24 | ~~Q35 and Q36, by X17, X19 and design~~ Q35 settled 2026-11-06 by X17 and design, with the user ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)), and Q36 the same day by design, with the user's leave to settle it before X19 ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)); ~~X19's bounds, and whether a sorted partition is split across pages~~ X19's bounds and the split, decided 2026-11-07 with the user ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
-| M25 | Q38 by design, settled in part on 2026-11-14 ([the record](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)), and its copy choice by X38, the user's decision the same day; and ~~Q39 with the user~~ Q39 settled with the user on 2026-11-10, ahead of M24's grant: `all` includes `scan` |
+| M25 | ~~Q38 by design, settled in part on 2026-11-14~~ Q38 settled 2026-11-14 ([the record](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)), by design and its copy choice by X38, the user's decision the same day: followers then leaders; and ~~Q39 with the user~~ Q39 settled with the user on 2026-11-10, ahead of M24's grant: `all` includes `scan` |
 | M26 | ~~What a listing reads, by X19~~ Decided 2026-11-07 by X19 and the user: a listing's fields kept apart from inline bytes, required before M26 ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
 | M27 | Q40, by X21 |
 | M28 | Q41, by X22 |

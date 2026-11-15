@@ -136,7 +136,14 @@ itself; and X16 is to measure the walk as a client's scan would drive it.
 driver reads both options and the rotated scan every capture before X38 measured stays the default,
 left out of a written spec (`ScanCopies::is_rotated`) so no digest moves. Both dealt choices share their
 lanes, streams and taking, so a difference between them is the copies they prefer and nothing else: a
-deal with no taking would finish at the pace of the slowest device whichever copies it chose.
+deal with no taking would finish at the pace of the slowest device whichever copies it chose. X38
+(2026-11-14, [its record](../future-work/scans/copies-two-ways.md)) read the two as fast as each other,
+leading copies answering 0.36 of the pages under `followers` against 0.48 under `voters`, and Q38 took
+followers then leaders for M25's driver. Its control at the same commit read `Big` with the rotated default
+5.1 times slower beside the cell than with `followers`, and 2.66 times slower alone. So a capture that means to
+read a cluster of unlike devices at its fastest names `--scan-copies followers`, and the default stays until
+M25 moves the bench onto client pages
+([the control](../future-work/scans/copies-two-ways.md#the-control-the-rotated-driver-at-the-same-commit)).
 
 **Every tablet in a seeded order.** Tablets in key order land on a node's shards in whatever order
 the placement rule gives them; drawn from the seed, every shard starts working at once, as

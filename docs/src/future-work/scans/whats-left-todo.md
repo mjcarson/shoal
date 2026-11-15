@@ -71,10 +71,15 @@ land before it, on [the work beside the gates](#the-work-beside-the-gates). A li
 required before M26. **M24 was delivered on 2026-11-14**, once
 [the confirmation](link-pace.md#the-confirmation) held its exit's resident half at the default share on item 392's fix,
 with the scan's twin in every round. Every box of [Finishing M24](#finishing-m24) is green, and M25 is next.
-Q38, which copies a scan reads and how its levels are served, is the one question left before it. Its
-levels and which copies may be read at all are settled by design; which of a tablet's voter copies a scan
-prefers the user asked to have measured, followers then leaders against every voter alike, which is spike
-[X38](spikes.md#x38-which-copies-a-scan-reads-two-ways), drawn before Q38 on the gates' diagram.
+Q38, which copies a scan reads and how its levels are served, ~~is the one question left before it~~ was the one
+question left before it, **settled on 2026-11-14**. Its levels and which copies may be read at all are settled by
+design. The user asked to have measured which of a tablet's voter copies a scan prefers, followers then leaders
+against every voter alike: spike [X38](spikes.md#x38-which-copies-a-scan-reads-two-ways), drawn before Q38 on the
+gates' diagram. It read the two as alike, and the rule gave the tie to followers then leaders
+([its record](copies-two-ways.md)). Its control ran the bench's rotated driver at the same commit and found what both
+options share, dealing and taking, worth 5.1 times beside the cell. It also found that walks of one tablet at a time,
+asked in no key order, read their map ahead for nothing: [O181](../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss),
+which is optional and drawn under *Found on the way*. Nothing is left open before M25.
 
 **How to read them.**
 
@@ -148,8 +153,8 @@ flowchart TB
     X18["✅ X18 Table reads paced<br>by idle time"]:::done
     X19["✅ X19 The edges"]:::done
     Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
-    X38["X38 Which copies a scan<br>reads, two ways"]
-    Q38["Q38 Which copies a scan<br>reads, and its levels"]
+    X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
+    Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
     X21["X21 Declared order,<br>priced"]
     X22["X22 The ordered listing,<br>two ways"]
     M23["✅ M23 The walk rebuilt<br>for load"]:::done
@@ -633,6 +638,7 @@ flowchart LR
         O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
         O179["✅ O179 A shard holds its cpu through its<br>slice while its fsync waits, not taken (optional)"]:::done
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
+        O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
     end
 ```
 
@@ -1049,8 +1055,8 @@ flowchart TB
         Helper["A helper stepping through<br>keys a caller names"]
         Principal["A count of scans<br>a principal"]
     end
-    X38["X38 Which copies a scan<br>reads, two ways"]
-    Q38["Q38 Which copies a scan<br>reads, and its levels"]
+    X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
+    Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
     Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
     M25["M25 Scans across<br>a cluster"]
     subgraph after25["After M25"]
@@ -1127,6 +1133,7 @@ flowchart TB
         O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
         O179["✅ O179 A shard holds its cpu through its<br>slice while its fsync waits, not taken (optional)"]:::done
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
+        O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR

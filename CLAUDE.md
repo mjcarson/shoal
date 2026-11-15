@@ -1570,6 +1570,19 @@ PACE_ONLY=1 ROUNDS=4 LAB=target/lab/link-pace-sweep OUT=shoal-spike-scan/results
 # 4 run the archived arms too, and the report sets each resident arm beside the twin
 CONFIRM=1 LAB=target/lab/link-pace-confirm OUT=shoal-spike-scan/results/link-pace/confirm BUILD=$PWD/target/lab/m24-exit/wt \
     sh shoal-spike-scan/results/m24-exit-lab.sh start
+# X38 (2026-11-14): Q38's copy choice. The bench's scan driver deals every tablet once to a member's lane and its
+# streams take from the others' what their member holds a copy of: `--scan-copies followers` (a follower's copy,
+# and a leader's only once no tablet the member follows waits) against `voters` (any copy); `rotated`, one shared
+# queue read from a follower rotated by the tablet, stays the default and is left out of a spec. M23's harness's
+# Big and Keyword rounds side against side by AB_A_BENCH and AB_B_BENCH from one worktree, run in turn by
+# target/lab/x38/run/chain.sh; ab-report.py reads who answered the pages. Its control, the rotated driver against
+# followers at the same commit (AB_ORDER="A B B A"), is target/lab/x38/run/control.sh. Followers then leaders won
+# the tie, and is M25's driver's rule. Its record is docs/src/future-work/scans/copies-two-ways.md
+cargo test -p shoal-loadgen --lib -- scans:: spec::tests::a_spec_naming_no_copies_keeps_its_digest
+cargo test -p shoaladm --lib a_scan_reads_the_copies_its_flag_names
+BIG_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> AB_A_BENCH="--scan-copies followers" AB_B_BENCH="--scan-copies voters" \
+    LAB=target/lab/x38-big OUT=shoal-spike-scan/results/x38/big BUILD=<wt> sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/x38/big/m23
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

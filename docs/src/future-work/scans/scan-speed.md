@@ -144,12 +144,26 @@ Like for like, both beside the cell, 40 to 52 times. The factors multiply to it:
 | | Factor | Arithmetic | Size | Basis |
 | --- | --- | --- | --- | --- |
 | A | **A synced write's flush on the scan's device.** The cell's inserts sync their WAL on the 970 EVO the scan reads: a Zen1 page of `Big` read for 156 to 160 ms alone and 364 to 373 ms beside the cell, at the median, where europa's Optane took 21 and 25 ms. ScyllaDB's commitlog syncs every 10 s and answers a write before it does (`conf/scylla.yaml:60-61`), so its scan met no flush | 85,700 ÷ 34,500; 83,900 ÷ 26,700 | 2.5 to 3.1 | Measured; the cause is X16's |
-| B | **Member shares.** The scan asks followers first and europa, at `lead_weight: 2`, leads most groups, so its Optane answers about a quarter of the pages, its devices idle 84% of the time. ScyllaDB's scanner dealt tablets over their replicas in turn | 3 × 33,300 ÷ 84,800 | 1.18 at least | Measured |
+| B | **Member shares.** The scan asks followers first and europa, at `lead_weight: 2`, leads most groups, so its Optane answers about a quarter of the pages, its devices idle 84% of the time. ScyllaDB's scanner dealt tablets over their replicas in turn | ~~3 × 33,300 ÷ 84,800~~ X38's control, at one commit: 130,900 ÷ 49,200 alone; 145 ÷ 28.6 s beside the cell | ~~1.18 at least~~ 2.66 alone, 5.1 beside the cell | Measured (2026-11-14) |
 | C1 | **One read in flight a page.** A Zen1 node's shards are about half busy while every page waits on its one read | 5 cpus ÷ 73 µs = 68,500; ÷ 33,300 | 2.1 | Estimated |
 | C2 | **Cpu a partition.** Up to 73 µs, against ScyllaDB's at most 10.8 µs a row: 465,000 rows a second a node on five shards | 465,000 ÷ 68,500 | 6.8 | Estimated |
 
 B, C1 and C2 together are 16.8 times, the gap with Shoal alone; with A, 42 to 52 times, the gap
-like for like. Two caps lie past these, neither binding today:
+like for like.
+
+**B measured at one commit** (2026-11-14). [X38's control](copies-two-ways.md#the-control-the-rotated-driver-at-the-same-commit)
+read `Big` side against side with the rotated driver and with followers then leaders, dealt and taken. Dealing and
+taking read 2.66 times as fast alone (130,900 partitions a second against 49,200) and 5.1 times as fast beside the
+cell (28.6 s against 145).
+
+That is more than 1.18 at least, for two reasons:
+- a member's fixed share is read at its slowest device's pace, whatever the others have left;
+- beside the cell, that device is also the one factor A slows, so dealing and taking moves work off it too.
+
+The products above are W42's of 2026-10-29 and are left as they were. Once the work moves to the Optane the
+factors are no longer independent, and the others were not measured again.
+
+Two caps lie past these, neither binding today:
 
 - **The ceiling**, 100 MiB a second a device, counted in record bytes (`tables/walk.rs:238-240`,
   `:507-509`): 100,800 of `Big`'s 1,040-byte partitions a second a node, three times what a Zen1 node

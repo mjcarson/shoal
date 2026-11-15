@@ -277,9 +277,12 @@ cannot take every shard's class, is a later addition that changes no frame.
 ### Leaders and followers
 
 The driver prefers followers ([W6](distribution.md#choosing-copies)), so a scanned group's leader keeps
-its writes and its strong reads to itself. That is not isolation by itself: every shard leads some
-groups and follows others, so a scan on a follower still shares a core with leaders. The scan class
-is on every shard for that reason.
+its writes and its strong reads to itself. ~~That is not isolation by itself~~ Since [X38](copies-two-ways.md)
+(2026-11-14) it prefers followers and then leaders: a member that has read every tablet it follows takes the
+ones it leads, so on the lab leading copies still answered 0.36 of a scan's pages, against 0.48 when every
+voter was read alike, and the cell's and a paced stream's figures were the same either way. Preferring
+followers is not isolation by itself: every shard leads some groups and follows others, so a scan on a
+follower still shares a core with leaders. The scan class is on every shard for that reason.
 
 ### Compaction, eviction and the WAL
 

@@ -86,21 +86,47 @@ sequenceDiagram
 
 ### Choosing copies
 
+Since [X38](copies-two-ways.md) (2026-11-14) a scan deals every tablet once, at its start, to a lane a member, and
+each member's streams read its own lane and then take from the others':
+
 ```mermaid
 flowchart TD
-    t["a tablet the scan must read"]
+    t["a tablet the scan must read,<br>in an order drawn from its id"]
     voters["its replicas from the route table:<br>voters only, never a learner"]
     live["drop copies on members not up<br>and copies quarantined for it"]
     any{"any copy left?"}
     lead{"a follower among them?"}
-    pick["a follower, chosen by the tablet<br>and the scan's id, so each node<br>serves its share of followers"]
-    leader["the leader"]
+    pick["dealt to the follower dealt the<br>fewest so far, a tie drawn from the<br>scan's id: that member's lane"]
+    leader["dealt to the leader's lane"]
     wait["refused for now: wait for<br>the next pushed map, then again"]
     t --> voters --> live --> any
     any -->|no| wait
     any -->|yes| lead
     lead -->|yes| pick
     lead -->|no| leader
+```
+
+```mermaid
+flowchart TD
+    s["a member's stream is free"]
+    own{"its own lane<br>holds a tablet?"}
+    next["its lane's next"]
+    fol{"another lane holds one<br>this member follows?"}
+    takef["take it from the back of<br>the longest such lane"]
+    led{"another lane holds one<br>this member leads?"}
+    takel["take it, the same way"]
+    held{"a stream elsewhere holds<br>a tablet it may put back?"}
+    waitput["wait for one put back"]
+    done["the stream is done"]
+    s --> own
+    own -->|yes| next
+    own -->|no| fol
+    fol -->|yes| takef
+    fol -->|no| led
+    led -->|yes| takel
+    led -->|no| held
+    held -->|yes| waitput
+    held -->|no| done
 ```
 
 - **Voters only.** A learner's copy is a copy being brought current. The walk reads one for a move's
@@ -113,20 +139,37 @@ flowchart TD
   change of membership and its publication the destination is a voter in its group and a learner in the
   map, and the source the other way round, so the two checks together refuse both. A driver's walk keeps
   admitting a learner's copy.
-- **Followers first.** A group's leader carries its writes and its strong reads; a follower carries
-  neither, so a scan on a follower leaves the leader's queue alone. The shard a follower is on still
-  leads other groups, which is why the scan class exists on every shard ([W7](isolation.md)).
-- **Spread by the tablet and the scan's id.** Rotating the follower by tablet spreads one scan's
-  pages over every node holding copies; mixing the scan's id in spreads concurrent scans over
-  different copies.
-- **What followers first costs, measured.** X16's bench driver asked followers first, and europa,
-  which leads most groups at `lead_weight: 2`, answered about a quarter of the pages with its Optane
-  idle 84% of the time: a scan about 1.18 times slower than one its members shared alike
-  ([W42](scan-speed.md#the-gap-factor-by-factor)). ~~A driver that weighs a leader's spare device
-  against its queue is M25's choice to make with that figure beside it.~~ The user asked for the choice
-  measured (2026-11-14): [X38](copies-two-ways.md) sets followers then leaders against every voter
-  alike, both dealing every tablet once to a lane a member and letting a member take what the others
-  have not begun, which is what removes the idle device whichever copies are preferred.
+- **Followers, then leaders** ([X38](copies-two-ways.md), 2026-11-14). A group's leader carries its writes
+  and its strong reads; a follower carries neither, so a scan on a follower leaves the leader's queue
+  alone. A tablet is dealt to a follower, its leader only when no follower is up, and a member takes a
+  tablet it leads only once no tablet it follows waits in any lane. The shard a follower is on still
+  leads other groups, which is why the scan class exists on every shard ([W7](isolation.md)). "Leader"
+  is the route table's preferred leader, the one a group returns to once leads settle; a lead that has
+  not returned after a restart is read as a follower until it does.
+- **Dealt evenly, and taken by whoever is free.** Every tablet is dealt once, in an order drawn from the
+  scan's id, to the eligible member dealt the fewest so far, a tie drawn from the scan's id, the tablet
+  and the member, so each member's lane holds an even share and concurrent scans deal differently. Each
+  member's streams read its own lane from the front. A member out of tablets takes one from the back of
+  the longest other lane holding one it holds a copy of, the end that lane's own streams reach last,
+  its cursor and floor with it. A tablet shed goes back on the lane of the member that shed it. A stream
+  with nothing it may take waits while a stream elsewhere holds a tablet that may be put back, and is
+  done once nothing waits and nothing is held. A member's streams are its hosting shards' share of
+  the scan's ([Streams](#streams)).
+- **What it buys, measured.** X16's bench driver read each tablet from a follower rotated by the
+  tablet, from one queue every stream shared. Europa leads most groups at `lead_weight: 2` and answered
+  about a quarter of the pages, its Optane idle once its share was read: ~~a scan about 1.18 times slower
+  than one its members shared alike~~ ([W42](scan-speed.md#the-gap-factor-by-factor)). X38's control measured
+  that driver against followers then leaders at one commit (2026-11-14,
+  [the control](copies-two-ways.md#the-control-the-rotated-driver-at-the-same-commit)). Dealing and taking read
+  `Big` 2.66 times as fast alone and 5.1 times as fast beside the cell, and `Keyword` 17.8 times as fast,
+  and the cell's figures overlapped. ~~A driver that
+  weighs a leader's spare device against its queue is M25's choice to make with that figure beside it.~~
+  The user asked for the choice measured (2026-11-14). [X38](copies-two-ways.md) set followers then
+  leaders against every voter alike, both dealing and taking, on the lab's three nodes. The two read
+  `Big` beside the cell in 28.2 and 28.4 s, and cost the cell and a paced stream the same on every
+  figure. Leading copies answered 0.36 of the pages under followers then leaders, against 0.48. The
+  rule fixed before the run reads that as a tie, which is option 1's. Europa answered 0.84 of the
+  pages under either, taking about half the table from the other members' lanes.
 - **Quarantined copies are skipped** by the route table's own bits, as a read at `One` skips them.
 
 ### Streams
@@ -135,7 +178,9 @@ A stream is a sequence of pages to one hosting shard, one in flight at a time, s
 starts where the last one ended. On three nodes of three slots a scan runs nine streams, or eighteen
 at two a shard, which keeps every shard's scan class at work and is ScyllaDB's two requests a replica
 shard. Two is a default, not a promise: a shard admits pages by its own count and refuses the rest
-`Shedding` ([W7](isolation.md#admission)), and a stream that is shed backs off. Streams ride a
+`Shedding` ([W7](isolation.md#admission)), and a stream that is shed backs off. Since
+[X38](copies-two-ways.md) a member's streams take their tablets from its lane ([Choosing copies](#choosing-copies)),
+so a stream's pages cover the tablets dealt to its member, or taken by it, that its shard hosts. Streams ride a
 client's connections set apart for long streams, one pool to each node, never the shared pool a get
 waits on ([F73](../../features/bodies-across-frames.md)).
 
@@ -260,6 +305,15 @@ already make.
 **Reading learners.** A learner may be installing or catching up; the floor would refuse it most of
 the time, and voters always exist.
 
+**Every voter alike**, X38's option 3: a tablet dealt to any of its copies, its leader as much as a
+follower. On the lab it read as fast as followers then leaders and cost the cell and a paced stream the
+same, and leading copies answered 0.48 of its pages against 0.36 ([X38](copies-two-ways.md)). The rule
+fixed before the run took option 3 only if it was faster, so a tie went to the option that spares leaders.
+
+**A fixed copy a tablet from one shared queue**, the bench's rotated driver before X38: each tablet read
+from a follower rotated by the tablet. A member's share is fixed before the scan begins, so the scan
+finishes at its slowest device's pace while the fastest sits idle ([X38's control](copies-two-ways.md#the-control-the-rotated-driver-at-the-same-commit)).
+
 ## What it costs
 
 Two streams a hosting shard, each a connection's worth of pages; a resume token in the client; one
@@ -276,6 +330,9 @@ Nothing. A client that never scans holds the same route table it holds today.
 
 - **A page goes only to a copy the client's map names, and only to a voter**, and a node answers a
   client's page only from a copy that is a voter by its map and by its own applied membership.
+- **Every tablet is dealt once and held by one stream at a time**, and a member takes a tablet it leads
+  only once none it follows waits in any lane ([X38](copies-two-ways.md)). A scan with no taking finishes
+  at its slowest device's pace, whichever copies it prefers.
 - **A group's floor never lowers**, and a page of a group is read at or above it, on any copy.
 - **A refused tablet is asked again from its cursor and its group's floor**, never from its start.
 - **One barrier a group at `Quorum`**, before the group's first page is read, taken as a get's is,
@@ -302,7 +359,8 @@ node by the fixture, which checks every partition is handed out once.
 
 | Test | Gate | Proves |
 | --- | --- | --- |
-| `a_scan_reads_every_tablet_once_from_followers_spread_over_nodes` | M25 | Each tablet read by one voter copy, a follower where one is up, every node serving its share |
+| `a_scan_reads_every_tablet_once_from_followers_spread_over_nodes` | M25 | Each tablet read by one voter copy, ~~a follower where one is up~~ dealt to a follower where one is up since X38, every member's lane an even share |
+| `a_member_out_of_tablets_takes_one_it_follows_before_one_it_leads` | M25 | Since [X38](copies-two-ways.md): a member whose lane is empty takes a tablet from the back of the longest other lane that it follows, then one it leads only once none it follows waits anywhere, its cursor and floor with it, and a shed tablet goes back to the lane of the member that shed it |
 | `a_scan_survives_a_copy_killed_under_a_page` | M25 | The page is asked again elsewhere and nothing is handed out twice or missed |
 | `a_scan_survives_a_move_of_its_tablets` | M25 | `StaleTopology`, then the new copy from the cursor and floor |
 | `a_scan_never_reads_below_its_groups_floor` | M25 | A copy restarted behind the floor is refused, and the scan carries on |
