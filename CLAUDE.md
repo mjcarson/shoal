@@ -1582,6 +1582,9 @@ CONFIRM=1 LAB=target/lab/link-pace-confirm OUT=shoal-spike-scan/results/link-pac
 # followers at the same commit (AB_ORDER="A B B A"), is target/lab/x38/run/control.sh. Followers then leaders won
 # the tie, and is M25's driver's rule. Its record is docs/src/future-work/scans/copies-two-ways.md
 cargo test -p shoal-loadgen --lib -- scans:: spec::tests::a_spec_naming_no_copies_keeps_its_digest
+# and since M25 the dealing and taking are one pure rule, `shoal::shared::scan_lanes`, the bench's and the client's
+# driver's: followers, leaders or voters first, a caller's draw for ties, a stream narrowed to what it may read
+cargo test -p shoal-proto --lib scan_lanes::
 cargo test -p shoaladm --lib a_scan_reads_the_copies_its_flag_names
 BIG_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> AB_A_BENCH="--scan-copies followers" AB_B_BENCH="--scan-copies voters" \
     LAB=target/lab/x38-big OUT=shoal-spike-scan/results/x38/big BUILD=<wt> sh shoal-spike-scan/results/m23-lab.sh start
@@ -2113,7 +2116,8 @@ go through `shoal`.**
   `shared/responses.rs`, `shared/traits.rs`, `shared/auth/` (SCRAM), `shared/tls.rs` (rustls
   config, no I/O), `client/errors.rs`, `stamps.rs`, and since F74 `shared/placement.rs` (the
   tablet and placement rule, and the preferred leader) and `shared/routes.rs` (a client's route
-  table), and since F85 `shared/devices.rs` (a device's spec and report), `shared/poolmap.rs` (the
+  table), and since M25 `shared/scan_lanes.rs` (a scan's tablets dealt to a lane a member and taken from the
+  others', X38's rule, pure and seeded by its caller), and since F85 `shared/devices.rs` (a device's spec and report), `shared/poolmap.rs` (the
   pool map, its eras and seats), `shared/pool_placement.rs` (placement, readiness, fitted weights
   and exceptions) and `shared/rendezvous.rs` (the frozen log2 table every weighted choice reads,
   the lead score's too), and since F86 `shared/stripes.rs` (a stripe row's next states, labels and

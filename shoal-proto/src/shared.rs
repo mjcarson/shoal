@@ -24,6 +24,7 @@ pub mod scrub;
 pub mod sockets;
 pub mod responses;
 pub mod routes;
+pub mod scan_lanes;
 pub mod stripes;
 pub mod row_ref;
 pub mod time;

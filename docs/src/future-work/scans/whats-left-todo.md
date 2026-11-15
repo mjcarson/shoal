@@ -692,6 +692,12 @@ read whose copy here its map marks a move's learner is refused before anything w
 left is still read at `One` until the move publishes. A test fault that routes a learner's tablets to its own shard
 reproduced it; the count is 3,296.
 
+**The lanes are shared** (2026-11-15), their box green: X38's dealing and taking are one pure rule in `shoal-proto`
+(`shared::scan_lanes`), generic over what a lane holds and seeded by its caller, which the bench's driver deals by
+unchanged, its six tests passing as they were, and the client's driver will; a stream may be narrowed to the tablets its
+executor hosts, and a third choice, leaders first, is what M25's exit sets beside followers. Its three tests, W6's
+`a_member_out_of_tablets_takes_one_it_follows_before_one_it_leads` among them, take the count to 3,299.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -715,7 +721,7 @@ flowchart LR
     I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
     F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
     I393["✅ Item 393: a get at One on a learner's<br>shard is served from its copy"]:::done
-    Deal["The lanes dealt and taken,<br>shared with the bench"]
+    Deal["✅ The lanes dealt and taken,<br>shared with the bench"]:::done
     F153a["F153 The client knows<br>its cluster"]
     F153b["F153 The driver over<br>a cluster"]
     I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
@@ -1315,7 +1321,7 @@ flowchart TB
         I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
         F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
         I393["✅ Item 393: a get at One on a learner's<br>shard is served from its copy"]:::done
-        Deal["The lanes dealt and taken,<br>shared with the bench"]
+        Deal["✅ The lanes dealt and taken,<br>shared with the bench"]:::done
         F153a["F153 The client knows<br>its cluster"]
         F153b["F153 The driver over<br>a cluster"]
         I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]

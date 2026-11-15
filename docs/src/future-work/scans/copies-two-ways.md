@@ -305,7 +305,10 @@ It does not change the verdict: X38's two options ran at this commit, so they pa
 
 - **M25's driver prefers followers, then leaders** ([W6](distribution.md#choosing-copies)): every tablet dealt once
   to the follower dealt the fewest so far, a lane a member, and a member out of tablets taking one waiting in
-  another's lane that it follows, then one it leads only once none it follows waits anywhere.
+  another's lane that it follows, then one it leads only once none it follows waits anywhere. Since M25 (2026-11-15)
+  the rule is one, in `shoal-proto` (`shared::scan_lanes`, `deal` and `take`), which the bench's driver deals by as it
+  did and the client's driver deals by too, a scan's id its draw; it gains a third choice, leaders first, which M25's
+  exit sets beside followers.
 - **The dealing and taking are not optional for either option.** A scan that reads a fixed copy a tablet finishes
   at its slowest device's pace whichever copy it prefers: at one commit it read `Big` 5.1 times slower beside the
   cell and `Keyword` 17.8 times slower ([the control](#the-control-the-rotated-driver-at-the-same-commit)).

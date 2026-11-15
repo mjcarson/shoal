@@ -367,14 +367,9 @@ impl TabletQueue {
 }
 
 /// One copy of a tablet a dealt scan may read: the member holding it, by its index among the
-/// driver's, and whether it follows, so is not the leader its routes prefer for the table
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Holder {
-    /// The member, by its index here
-    member: usize,
-    /// Whether its copy follows
-    follows: bool,
-}
+/// driver's, and whether it follows, so is not the leader its routes prefer for the table; the
+/// client's own driver deals by the same rule (M25)
+use shoal::shared::scan_lanes::Holder;
 
 /// A tablet dealt to a member's lane: its walk as far as it went, and the copies by which any
 /// member may take it up (X38)
@@ -387,20 +382,21 @@ struct Dealt {
     holders: Vec<Holder>,
 }
 
-impl Dealt {
-    /// Whether a member may take this tablet up: it holds a copy, one that follows or leads as
-    /// `follows` asks when it names one; any member, when the tablet has no copy it can ask
-    ///
-    /// # Arguments
-    ///
-    /// * `member` - The member, by its index here
-    /// * `follows` - Whether its copy must follow, lead, or either
-    fn takeable_by(&self, member: usize, follows: Option<bool>) -> bool {
-        self.holders.is_empty()
-            || self
-                .holders
-                .iter()
-                .any(|holder| holder.member == member && follows.is_none_or(|follows| holder.follows == follows))
+impl shoal::shared::scan_lanes::Dealt for Dealt {
+    /// Its copies this driver can ask
+    fn holders(&self) -> &[Holder] {
+        &self.holders
+    }
+}
+
+impl ScanCopies {
+    /// The copies a dealt scan prefers, by the rule the client's driver deals by
+    /// ([`shoal::shared::scan_lanes`]); the rotated driver deals nothing, and reads as voters do
+    fn prefer(self) -> shoal::shared::scan_lanes::Prefer {
+        match self {
+            ScanCopies::Followers => shoal::shared::scan_lanes::Prefer::Followers,
+            ScanCopies::Rotated | ScanCopies::Voters => shoal::shared::scan_lanes::Prefer::Voters,
+        }
     }
 }
 
@@ -410,7 +406,8 @@ impl Dealt {
 /// A tablet goes to the eligible member dealt the fewest so far, ties broken by a draw of the seed,
 /// the tablet and the member. Under [`ScanCopies::Followers`] its followers are eligible, and its
 /// leader only when it has none this driver can ask; under [`ScanCopies::Voters`] every copy is. A
-/// tablet with no copy this driver can ask goes to whichever member was dealt the fewest.
+/// tablet with no copy this driver can ask goes to whichever member was dealt the fewest. The rule
+/// is [`shoal::shared::scan_lanes::deal`]'s, which the client's driver deals by too.
 ///
 /// # Arguments
 ///
@@ -426,37 +423,12 @@ fn deal(
     copies: ScanCopies,
     seed: u64,
 ) -> Vec<VecDeque<Dealt>> {
-    let mut lanes: Vec<VecDeque<Dealt>> = (0..members).map(|_| VecDeque::new()).collect();
-    let mut dealt = vec![0usize; members];
-    for &tablet in order {
-        let holders = holders(tablet);
-        // the members it may be dealt to: its followers first under Followers, every copy else
-        let mut eligible: Vec<usize> = match copies {
-            ScanCopies::Followers => holders
-                .iter()
-                .filter(|holder| holder.follows)
-                .map(|holder| holder.member)
-                .collect(),
-            ScanCopies::Rotated | ScanCopies::Voters => Vec::new(),
-        };
-        if eligible.is_empty() {
-            eligible = holders.iter().map(|holder| holder.member).collect();
-        }
-        if eligible.is_empty() {
-            eligible = (0..members).collect();
-        }
-        // the one dealt the fewest so far, a draw breaking a tie
-        let tie = |member: usize| Seeded::at(seed, (u64::from(tablet) << 16) | member as u64).next_u64();
-        let Some(to) = eligible.into_iter().min_by_key(|member| (dealt[*member], tie(*member))) else {
-            continue;
-        };
-        dealt[to] += 1;
-        lanes[to].push_back(Dealt {
-            walk: TabletWalk::new(tablet),
-            holders,
-        });
-    }
-    lanes
+    // a tie drawn from the seed, the tablet and the member, as before the rule was shared
+    let tie = |tablet: u16, member: usize| Seeded::at(seed, (u64::from(tablet) << 16) | member as u64).next_u64();
+    shoal::shared::scan_lanes::deal(order, holders, members, copies.prefer(), tie, |tablet, holders| Dealt {
+        walk: TabletWalk::new(tablet),
+        holders,
+    })
 }
 
 /// The next tablet a member's stream reads: the front of its own lane, else one it may take from
@@ -472,27 +444,8 @@ fn deal(
 /// * `member` - The member, by its index here
 /// * `copies` - Which copies it prefers
 fn take_from_lanes(lanes: &mut [VecDeque<Dealt>], member: usize, copies: ScanCopies) -> Option<(Dealt, bool)> {
-    // its own share first
-    if let Some(dealt) = lanes.get_mut(member).and_then(VecDeque::pop_front) {
-        return Some((dealt, false));
-    }
-    // then the others, the longest first, the lowest index breaking a tie
-    let mut others: Vec<usize> = (0..lanes.len())
-        .filter(|other| *other != member && !lanes[*other].is_empty())
-        .collect();
-    others.sort_by_key(|other| (std::cmp::Reverse(lanes[*other].len()), *other));
-    let passes: &[Option<bool>] = match copies {
-        ScanCopies::Followers => &[Some(true), Some(false)],
-        ScanCopies::Rotated | ScanCopies::Voters => &[None],
-    };
-    for follows in passes {
-        for other in &others {
-            if let Some(at) = lanes[*other].iter().rposition(|dealt| dealt.takeable_by(member, *follows)) {
-                return lanes[*other].remove(at).map(|dealt| (dealt, true));
-            }
-        }
-    }
-    None
+    // any tablet fits a stream of the bench's, which asks a member's admin walk for it
+    shoal::shared::scan_lanes::take(lanes, member, copies.prefer(), |_| true)
 }
 
 /// Every tablet once, in an order drawn from the seed and the table, so a scan starts every shard
@@ -521,11 +474,8 @@ fn tablet_order(table: &str, seed: u64) -> Vec<u16> {
 /// * `streams` - How many pages the scan keeps in flight
 /// * `shards` - Each member's shards
 fn share_streams(streams: usize, shards: &[usize]) -> Vec<usize> {
-    let total = shards.iter().sum::<usize>().max(1);
-    shards
-        .iter()
-        .map(|mine| ((streams * mine + total / 2) / total).max(1))
-        .collect()
+    // the client's driver shares its streams out the same way
+    shoal::shared::scan_lanes::share_streams(streams, shards)
 }
 
 /// What a dealt scan's lanes hold
