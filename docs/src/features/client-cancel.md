@@ -265,7 +265,9 @@ without cancels, and prints what the members wrote and were spared.
   is the origin shard's own. One lane carries one origin shard's forwards.
 - **Every frame a client writes on a pooled connection goes through `ConnShared::write`**, which
   writes queued cancels first. A write that bypassed it could put a retry ahead of its cancel, or a
-  cancel in the middle of a frame.
+  cancel in the middle of a frame. Since [Resolved #403](../appendix/resolved/torn-client-write.md) a
+  write that stops part way through its bytes, dropped or failed, tears its connection: nothing more is
+  written on it, and the pool never hands it out again.
 - **A client sends a cancel only on a connection granted `CLIENT_CAP_CANCEL`**, and never hands
   the acknowledgement to a caller.
 

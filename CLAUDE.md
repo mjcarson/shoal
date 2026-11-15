@@ -667,6 +667,9 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_cancel_follows
 # cancels and reads at memory speed, and a cut bundle's other streams held until the acknowledgement
 cargo test -p shoal --test cancel -- a_cancel_cuts_a_stream_its_shard_has_not_handed_on an_early_cut_opens_no_other_stream
 cargo test -p shoal-core --lib outbox::
+# a write that stops part way through a frame, dropped or failed, tears its connection: nothing more is written on it and
+# the pool never hands it out again (Resolved #403)
+cargo test -p shoal-client --lib a_write_dropped_part_way_leaves_its_connection_torn
 # a link whose peer refuses every dial warns of it once a run, then every ten seconds, and a dial that never
 # connected is not logged as a link that went down (item 319)
 cargo test -p shoal-core --lib a_refused_peer_is_warned_of_once_not_at_every_dial

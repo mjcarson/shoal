@@ -687,6 +687,7 @@
   - [398. Saved positions cost more than their bound said, and one table's could keep every other's out](appendix/resolved/saved-position-costs.md)
   - [399. A scan's body grown past its reservation was rounded up to a power of two](appendix/resolved/scan-body-grows-to-its-length.md)
   - [400. A reused response channel could hand its next query its last query's failure](appendix/resolved/reused-channel-drained.md)
+  - [403. A client's write dropped part way through a frame left the rest of it to the next frame on its connection](appendix/resolved/torn-client-write.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

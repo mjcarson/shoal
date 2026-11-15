@@ -609,8 +609,8 @@ query's failure. It filed [item 401](../../appendix/known-issues.md#401-on-a-nod
 and [O183](../../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs), under
 *Found on the way* (items 401 and 402 among [M25's steps](#finishing-m25) since 2026-11-15). The workspace run found item 394's first fix wanting, a place found for a paused scan held by a
 page never written, and a page's whole front is a task of its own since; finishing it filed
-[item 403](../../appendix/known-issues.md#403-a-clients-write-dropped-part-way-through-a-frame-leaves-the-rest-of-it-to-the-next-frame-on-its-connection),
-drawn among M25's steps since 2026-11-15. The run again found F148's row asserting a share shed its premise did not need, which it changed, and F148's page
+[item 403](../../appendix/resolved/torn-client-write.md),
+drawn among M25's steps since 2026-11-15 and fixed as their first. The run again found F148's row asserting a share shed its premise did not need, which it changed, and F148's page
 corrected its claim that a lone tenant's default scan holds a class against another: two asking as many pages take
 turns without the share. Each run passed 3,283 of 3,284 ([Tests That Fail Under Load](../../appendix/flaky-tests.md#runs),
 ws25 and ws26). The reference cell before and after on titan, `160742fc` against `b07a2b9d`, eight rounds of it, its
@@ -667,6 +667,11 @@ committed. Four things were decided with its plan:
 - **M25 is delivered only once its lab exit is run**, as M24 was: the fixture's rows, a workspace run and a review,
   then the budget on the lab's three nodes and its record.
 
+**Item 403 is fixed** (2026-11-15), its box green ([Resolved #403](../../appendix/resolved/torn-client-write.md)):
+a write that stops part way through its bytes, dropped or failed, tears its connection, which then writes nothing more
+and is never handed out again, so the rest of a cut frame is never read from the next. Its test takes the count to
+3,285.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -685,7 +690,7 @@ flowchart LR
     M24["✅ M24 Scans on<br>one node"]:::done
     Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
     Amend["The plan's amendments<br>to Q38, drawn"]
-    I403["Item 403: a write dropped part way<br>leaves a frame's rest to the next"]
+    I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
     F151["F151 The scans' wire<br>version and grant"]
     I404["Item 404: a bootstrap's grants<br>commit scan before activation"]
     F152["F152 A cluster node's page:<br>voters, floors, barriers"]
@@ -1285,7 +1290,7 @@ flowchart TB
     Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
     subgraph m25steps["M25's steps and its exit"]
         Amend["The plan's amendments<br>to Q38, drawn"]
-        I403["Item 403: a write dropped part way<br>leaves a frame's rest to the next"]
+        I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
         F151["F151 The scans' wire<br>version and grant"]
         I404["Item 404: a bootstrap's grants<br>commit scan before activation"]
         F152["F152 A cluster node's page:<br>voters, floors, barriers"]

@@ -72,6 +72,39 @@ pub(crate) struct ConnShared {
     /// How many of this client's scan pages the connection has in flight, never more than its
     /// node serves a connection ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
     scan_pages: AtomicUsize,
+    /// Whether a write on it ended part way through its bytes, so the socket holds the start of a
+    /// frame whose rest never comes and the connection carries nothing more
+    /// ([Resolved #403](../../../../docs/src/appendix/resolved/torn-client-write.md))
+    torn: AtomicBool,
+}
+
+/// Marks a connection torn unless the write it guards took every byte
+///
+/// Armed once a write holds the connection's lock and before its first byte goes out; disarmed
+/// only once the last byte is taken. A write dropped between, or one that failed, leaves it armed,
+/// and its drop marks the connection, so nothing is written after the bytes it left
+/// ([Resolved #403](../../../../docs/src/appendix/resolved/torn-client-write.md)).
+struct TearGuard<'a> {
+    /// The connection the write is on
+    shared: &'a ConnShared,
+    /// Whether the write has yet to take its last byte
+    armed: bool,
+}
+
+impl TearGuard<'_> {
+    /// The write took every byte, so the connection is as whole as before it
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TearGuard<'_> {
+    /// Mark the connection torn if the write it guards never finished
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.torn.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// One scan page's place on a connection, given back once the page's answer is in or its ask has
@@ -137,6 +170,7 @@ impl ConnShared {
             any_queued: AtomicBool::new(false),
             writers: writers.clone(),
             scan_pages: AtomicUsize::new(0),
+            torn: AtomicBool::new(false),
         });
         writers.pin().insert(id, Arc::downgrade(&shared));
         shared
@@ -243,12 +277,37 @@ impl ConnShared {
             Ok(writer) => writer,
             Err(_) => self.writer.lock().await,
         };
+        // a connection a write left part way through a frame carries nothing more
+        self.refuse_torn()?;
+        // from the first byte to the last, a write dropped or failed tears the connection
+        let guard = TearGuard {
+            shared: self,
+            armed: true,
+        };
         // the cancels go first, so a retry under a cancelled id always follows its cancel
         let cancels = self.take_queued()?;
         if !cancels.is_empty() {
             writer.write_all(&cancels).await?;
         }
-        write_all_slices(&mut writer, bufs).await
+        write_all_slices(&mut writer, bufs).await?;
+        // every byte is taken, so the next frame starts where a node expects one
+        guard.disarm();
+        Ok(())
+    }
+
+    /// Refuse to write on a connection a write left part way through a frame
+    ///
+    /// # Errors
+    ///
+    /// The connection is torn.
+    fn refuse_torn(&self) -> Result<(), Errors> {
+        if self.torn.load(Ordering::Acquire) {
+            return Err(Errors::IO(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "a write on this connection ended part way through a frame",
+            )));
+        }
+        Ok(())
     }
 
     /// Write every queued cancel now, if any are queued
@@ -258,17 +317,31 @@ impl ConnShared {
     /// A write that failed.
     pub(crate) async fn flush(&self) -> Result<(), Errors> {
         let mut writer = self.writer.lock().await;
+        // a torn connection writes no cancel either, which a node would read as the rest of a frame
+        self.refuse_torn()?;
+        // a cancel dropped part way tears the connection as a frame does
+        let guard = TearGuard {
+            shared: self,
+            armed: true,
+        };
         let cancels = self.take_queued()?;
         if !cancels.is_empty() {
             writer.write_all(&cancels).await?;
         }
+        guard.disarm();
         Ok(())
     }
 
-    /// Whether the connection's socket has gone, when nobody is writing on it to say otherwise
+    /// Whether the connection's socket has gone, or a write left it part way through a frame
     ///
-    /// A connection being written on is not broken by this measure: the write will say.
+    /// A connection being written on is not broken by the socket's measure: the write will say. A
+    /// torn one is broken however it is held, since nothing more may be written on it
+    /// ([Resolved #403](../../../../docs/src/appendix/resolved/torn-client-write.md)).
     pub(crate) fn broken(&self) -> bool {
+        // a torn connection is broken whoever holds its lock
+        if self.torn.load(Ordering::Acquire) {
+            return true;
+        }
         self.writer
             .try_lock()
             .is_ok_and(|writer| writer.peer_addr().is_err())
@@ -454,5 +527,47 @@ mod tests {
         // one more pushes the oldest out
         recent.note(Uuid::now_v7());
         assert!(!recent.contains(&first));
+    }
+
+    /// A frame whose write is dropped part way leaves its connection torn, never handed out again
+    /// ([Resolved #403](../../../../docs/src/appendix/resolved/torn-client-write.md))
+    ///
+    /// The peer never reads, so a frame far past the socket's room is taken in pieces, and the
+    /// write is dropped between two of them: the bytes already on the socket are the start of a
+    /// frame whose rest never comes. The connection must call itself broken, and refuse the next
+    /// frame rather than let a node read it as that rest.
+    #[tokio::test]
+    async fn a_write_dropped_part_way_leaves_its_connection_torn() {
+        // a peer that accepts and never reads, so the socket's room is soon spent
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (_peer, _) = accept.await.unwrap();
+        let (_read, write) = stream.into_split();
+        let writers: Writers = Arc::new(HashMap::new());
+        let shared = ConnShared::enter(1, 0, write, &writers);
+        // a whole frame written in one call leaves the connection as it was
+        let small = vec![7_u8; 64];
+        shared.write(&mut [IoSlice::new(&small)]).await.unwrap();
+        assert!(!shared.broken(), "a frame written whole tears nothing");
+        // a frame of 64 MiB cannot be taken by a socket nobody reads, so its write is dropped part way
+        let large = vec![9_u8; 64 << 20];
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            shared.write(&mut [IoSlice::new(&large)]),
+        )
+        .await;
+        assert!(cut.is_err(), "the write should still have been under way");
+        // the connection is broken by its own measure, so the pool drops it rather than hand it out
+        assert!(shared.broken(), "a frame cut part way leaves its connection torn");
+        // and the next frame is refused rather than read by the node as the rest of the first
+        let next = shared.write(&mut [IoSlice::new(&small)]).await;
+        assert!(next.is_err(), "a torn connection writes no more frames");
+        let flushed = {
+            shared.queue(Uuid::now_v7());
+            shared.flush().await
+        };
+        assert!(flushed.is_err(), "nor any cancel");
     }
 }
