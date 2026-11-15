@@ -1646,6 +1646,12 @@ cargo test -p shoal-core --lib a_copy_is_a_voter_only_by_its_map_and_its_applied
 # a get at One never reads a copy its map marks a move's learner, `Unavailable` to a client and `StaleTopology` to a peer
 # (Resolved #393); `READ_LEARNERS on|off` has a node's read ring send a learner's tablets to its own shard, as no route does
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_get_at_one_never_reads_a_learners_copy
+# F152's review (Resolved #405 to #407): a principal holds half a shard's waiting places at most and a gone page's waits
+# end at once; a page's copy is waited for at most FLOOR_WAIT once its need is known, a barrier's too
+# (`scan_wait_on_group`); a tablet read at or past its group's boundary, a moved one refused, a waited page's deadline its
+# first admission's
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 one_principals_waits_never_take_every_waiting_place \
+    a_quorum_pages_apply_wait_is_bounded_after_its_barrier
 # and its reference cell before and after on a Zen1 host, as M24's was (m24-ab-host.sh as host.sh beside both znver1
 # builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
 ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'

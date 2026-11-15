@@ -766,14 +766,33 @@ pub(super) struct Walks {
     /// report carries, so a long step can be read beside that cpu's interrupts
     /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
     cpu: Option<u32>,
-    /// How many of a cluster's scan pages this shard holds waiting on their floors and barriers,
-    /// which hold no place in the scan class while they wait and so are bounded on their own
-    /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
-    pub(super) waiting: std::rc::Rc<std::cell::Cell<usize>>,
+    /// How many of a cluster's scan pages this shard holds waiting on their floors and barriers, in
+    /// all and by principal, which hold no place in the scan class while they wait and so are bounded
+    /// on their own ([F152](../../../../docs/src/features/cluster-scan-pages.md),
+    /// [Resolved #405](../../../../docs/src/appendix/resolved/scan-waits-shared.md))
+    pub(super) waiting: std::rc::Rc<std::cell::RefCell<WaitingPages>>,
 }
 
 /// How many pages waiting on floors and barriers a shard holds for each place in its scan class
 const WAITING_PER_PLACE: usize = 4;
+
+/// A shard's scan pages waiting on their floors and barriers, in all and by principal (F152)
+#[derive(Debug, Default)]
+pub(super) struct WaitingPages {
+    /// How many wait
+    pub(super) total: usize,
+    /// How many each principal has waiting, a principal with none not named
+    pub(super) by: HashMap<ScanPrincipal, usize>,
+}
+
+/// Why a shard holds no more of a principal's pages waiting on their floors and barriers
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitingFull {
+    /// The shard holds as many as it may
+    Shard,
+    /// The principal holds half of them already ([Resolved #405](../../../../docs/src/appendix/resolved/scan-waits-shared.md))
+    Principal,
+}
 
 impl Walks {
     /// No page being read yet, under this node's settings for scans
@@ -798,15 +817,28 @@ impl Walks {
             encodes: EncodeCosts::default(),
             shard,
             cpu,
-            waiting: std::rc::Rc::new(std::cell::Cell::new(0)),
+            waiting: std::rc::Rc::new(std::cell::RefCell::new(WaitingPages::default())),
         }
     }
 
-    /// Whether this shard holds as many scan pages waiting on floors and barriers as it may: four
-    /// for each place in its scan class, so a floor raised by hand costs its pages, never the class
-    /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
-    pub(super) fn waiting_full(&self) -> bool {
-        self.waiting.get() >= WAITING_PER_PLACE * self.scans.pages_in_flight.max(1)
+    /// Whether this shard holds as many of a principal's scan pages waiting on floors and barriers as
+    /// it may: four for each place in its scan class in all, so a floor raised by hand costs its pages,
+    /// never the class ([F152](../../../../docs/src/features/cluster-scan-pages.md)), and half of them a
+    /// principal, so one never takes every waiting place another's pages need
+    /// ([Resolved #405](../../../../docs/src/appendix/resolved/scan-waits-shared.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `principal` - Who the page is for
+    pub(super) fn waiting_full(&self, principal: &ScanPrincipal) -> Option<WaitingFull> {
+        let most = WAITING_PER_PLACE * self.scans.pages_in_flight.max(1);
+        let waiting = self.waiting.borrow();
+        if waiting.total >= most {
+            return Some(WaitingFull::Shard);
+        }
+        // at least one a principal, however small the class
+        let share = (most / 2).max(1);
+        (waiting.by.get(principal).copied().unwrap_or(0) >= share).then_some(WaitingFull::Principal)
     }
 
     /// The cpu this shard's executor is pinned to, if one

@@ -32256,6 +32256,166 @@ async fn a_failed_barrier_refuses_its_groups_tablets_for_now() -> Result<(), Fix
     Ok(())
 }
 
+/// One principal's pages waiting on their floors never take every waiting place on a shard, and
+/// another's page is waited for beside them ([Resolved #405](../../docs/src/appendix/resolved/scan-waits-shared.md))
+///
+/// Three nodes at a factor of three, one shard each, authenticating alice and bob, each granted scan on
+/// `Note` once the scans' wire version is activated. Alice sends eight pages at once to node one, each
+/// at a floor a thousand entries past its copy of a group, so each would wait its 250 ms: a shard holds
+/// eight waiting, and all eight hers would shed bob's. Past her half, four, hers are shed, and bob's
+/// page beside them is waited for and refused for its floor as hers are.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_principals_waits_never_take_every_waiting_place() -> Result<(), FixtureError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::grants::{GrantOn, Privileges};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::protocol::scan::ScanFloor;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .auth("root", "rootpw")
+        .auth("alice", "alpha")
+        .auth("bob", "bravo")
+        .admins(vec!["root".to_string()])
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let addr1 = cluster.node(1).endpoints.client.to_string();
+    let root = pinned_as(&addr0, Credentials::scram("root", "rootpw")).await.map_err(ok)?;
+    let mut version = 0;
+    for who in ["alice", "bob"] {
+        version = ask_applied(
+            &root,
+            &mut cluster,
+            AdminKind::Grant {
+                principal: who.to_string(),
+                on: GrantOn::Table,
+                name: "Note".to_string(),
+                privileges: Privileges::READ.union(Privileges::SCAN),
+            },
+        )
+        .await?;
+    }
+    cluster.wait_map_version(&[0, 1, 2], version)?;
+    let (key, group) = key_led_by(&mut cluster, "Note", 0, 33_000)?;
+    let tablet = tablet_of(key) as u16;
+    let group_id = u64::from_str_radix(&group, 16).expect("a group in hex");
+    let alice = std::sync::Arc::new(pinned_as(&addr1, Credentials::scram("alice", "alpha")).await.map_err(ok)?);
+    let bob = pinned_as(&addr1, Credentials::scram("bob", "bravo")).await.map_err(ok)?;
+    let here = boundary_at(&alice, tablet, &group).await?;
+    let at_floor = |floor: u64| {
+        note_page(
+            &[tablet],
+            Some(ReadLevel::One),
+            vec![ScanFloor {
+                group: group_id,
+                boundary: floor,
+            }],
+            0,
+        )
+    };
+    // alice's eight at once, each a floor her copy will not reach
+    let mut asked = Vec::new();
+    for _ in 0..8 {
+        let alice = alice.clone();
+        let page = at_floor(here + 1_000);
+        asked.push(tokio::spawn(async move { alice.ask_scan_page(&page).await }));
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // bob's page beside them is waited for and refused for its floor, never shed for her waiting
+    // pages; shed by the class's fair share once its wait is done (F148), as hers may be, it is asked
+    // again, as a client asks
+    let waiting_shed = "waiting on their floors and barriers";
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match bob.ask_scan_page(&at_floor(here + 1_000)).await {
+            Ok((answer, _)) => {
+                assert_eq!(refusal_of(&answer, tablet), Some(ErrorCode::Unavailable), "{answer:?}");
+                break;
+            }
+            Err(shoal::Errors::Server {
+                code: ErrorCode::Shedding,
+                msg,
+                ..
+            }) if !msg.contains(waiting_shed) && tries < 20 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("bob's page beside alice's waiting ones was answered {other:?}"),
+        }
+    }
+    // and alice's past her half of the waiting places were shed by name
+    let mut shed_waiting = 0;
+    for page in asked {
+        match page.await.expect("alice's page") {
+            Err(shoal::Errors::Server {
+                code: ErrorCode::Shedding,
+                msg,
+                ..
+            }) => {
+                if msg.contains(waiting_shed) {
+                    assert!(msg.contains("alice holds its share"), "{msg}");
+                    shed_waiting += 1;
+                }
+            }
+            Ok((answer, _)) => assert_eq!(refusal_of(&answer, tablet), Some(ErrorCode::Unavailable)),
+            other => panic!("alice's page was answered {other:?}"),
+        }
+    }
+    assert!((1..=4).contains(&shed_waiting), "{shed_waiting} of alice's eight were shed for her waiting share");
+    Ok(())
+}
+
+/// At `Quorum`, a copy that cannot apply through its group's barrier refuses the group's tablets within
+/// `FLOOR_WAIT` of the barrier, not at its page's deadline
+/// ([Resolved #406](../../docs/src/appendix/resolved/scan-barrier-apply-bounded.md))
+///
+/// Three nodes at a factor of three, one shard each, through lane links. Node zero leads a group and
+/// its appends to node one are cut, so a write commits on nodes zero and two and node one's copy never
+/// sees it. A `Quorum` page of the group's tablet asked of node one, its deadline five seconds, takes
+/// its barrier from node zero over node one's own link, cannot apply through it, and is refused well
+/// inside a second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quorum_pages_apply_wait_is_bounded_after_its_barrier() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::read::ReadLevel;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let addr1 = cluster.node(1).endpoints.client.to_string();
+    let (key, _group) = key_led_by(&mut cluster, "Note", 0, 34_000)?;
+    let tablet = tablet_of(key) as u16;
+    write_note(&addr0, key, "before").await.map_err(ok)?;
+    wait_note(&addr1, key, Some("before"), Duration::from_secs(10)).await?;
+    // the leader's appends to node one cut, and a write node one never sees
+    cluster.data_link(0, 1).cut();
+    write_note(&addr0, key, "after").await.map_err(ok)?;
+    let client1 = pinned(&addr1).await.map_err(ok)?;
+    let started = Instant::now();
+    let (answer, _) = client1
+        .ask_scan_page(&note_page(&[tablet], Some(ReadLevel::Quorum), Vec::new(), 5_000))
+        .await
+        .map_err(ok)?;
+    let took = started.elapsed();
+    cluster.data_link(0, 1).heal();
+    assert_eq!(refusal_of(&answer, tablet), Some(ErrorCode::Unavailable), "{answer:?}");
+    assert!(took < Duration::from_secs(2), "a copy that could not apply through its barrier refused after {took:?}");
+    wait_client_figure(&mut cluster, 1, "barriers", 1, Duration::from_secs(20))?;
+    Ok(())
+}
+
 /// A page asked at a floor its copy has not reached is refused, saying where the copy is (F87)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_walk_behind_its_floor_is_refused() -> Result<(), FixtureError> {

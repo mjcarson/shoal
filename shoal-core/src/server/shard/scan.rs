@@ -443,7 +443,7 @@ pub struct ScanCall {
 
 /// What a cluster's page waited for at its host before its tablets were read
 /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Waited {
     /// The index each group's copy applied through, which its tablets are read at or past
     pub needs: BTreeMap<GroupId, u64>,
@@ -457,6 +457,18 @@ pub struct Waited {
     pub floors_given_up: u64,
     /// How many barriers could not be taken
     pub barriers_failed: u64,
+    /// How many groups were refused at once at the page's first judgment, frozen or far short of
+    /// their floor, which `failed` holds too ([Resolved #407](../../../../docs/src/appendix/resolved/scan-wait-path.md))
+    pub floors_refused: u64,
+    /// When the page was first admitted, which its deadline still counts from once it has waited
+    /// (Resolved #407)
+    pub began: Option<Instant>,
+    /// Why the page is refused, decided off the loop once it had waited: its draw shed, which its host
+    /// answers and counts as any refusal (Resolved #407)
+    pub refusal: Option<WalkRefusal>,
+    /// Whether its waiter gave it up or its client cancelled it while it waited, which its host counts
+    /// as given up and answers nobody ([Resolved #405](../../../../docs/src/appendix/resolved/scan-waits-shared.md))
+    pub abandoned: bool,
 }
 
 /// One group a cluster's page waits on before it is read: its barrier, or its floor
@@ -490,7 +502,14 @@ enum PageCopies<D: ShoalDatabase> {
         floors_refused: u64,
     },
     /// Some groups have to be waited on first, off the loop
-    Wait(Vec<GroupWait<D>>),
+    Wait {
+        /// The groups to wait on
+        waits: Vec<GroupWait<D>>,
+        /// The groups refused at once, frozen or far short of their floor, which stay refused
+        failed: BTreeSet<GroupId>,
+        /// How many those are, counted once the page is admitted (Resolved #407)
+        floors_refused: u64,
+    },
 }
 
 impl std::fmt::Debug for ScanCall {
@@ -677,8 +696,13 @@ fn judge_group<D: ShoalDatabase>(
     })
 }
 
-/// A page counted waiting on its floors and barriers until it is dropped
-struct Waiting(std::rc::Rc<std::cell::Cell<usize>>);
+/// A page counted waiting on its floors and barriers, in all and by its principal, until it is dropped
+struct Waiting {
+    /// Its shard's count of pages waiting
+    count: std::rc::Rc<std::cell::RefCell<super::walk::WaitingPages>>,
+    /// Who the page is for
+    principal: ScanPrincipal,
+}
 
 impl Waiting {
     /// Count a page waiting
@@ -686,18 +710,33 @@ impl Waiting {
     /// # Arguments
     ///
     /// * `count` - Its shard's count of pages waiting
-    fn hold(count: std::rc::Rc<std::cell::Cell<usize>>) -> Self {
-        count.set(count.get() + 1);
-        Waiting(count)
+    /// * `principal` - Who the page is for
+    fn hold(count: std::rc::Rc<std::cell::RefCell<super::walk::WaitingPages>>, principal: ScanPrincipal) -> Self {
+        {
+            let mut waiting = count.borrow_mut();
+            waiting.total += 1;
+            *waiting.by.entry(principal.clone()).or_default() += 1;
+        }
+        Waiting { count, principal }
     }
 }
 
 impl Drop for Waiting {
-    /// The page waits no longer
+    /// The page waits no longer, a principal with none left forgotten
     fn drop(&mut self) {
-        self.0.set(self.0.get().saturating_sub(1));
+        let mut waiting = self.count.borrow_mut();
+        waiting.total = waiting.total.saturating_sub(1);
+        if let Some(held) = waiting.by.get_mut(&self.principal) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                waiting.by.remove(&self.principal);
+            }
+        }
     }
 }
+
+/// How often a page waiting on its floors and barriers looks whether it is still wanted
+const GONE_EVERY: Duration = Duration::from_millis(10);
 
 /// A duration's nanoseconds, held to what a stamp can add
 ///
@@ -836,7 +875,21 @@ impl<D: ShoalDatabase> PageTask<D> {
         last_not_refused(tablets, &self.refused)
     }
 
-    /// The index a cluster's tablet is read at or past, its group's floor or barrier, if any
+    /// The group a cluster's page judged a tablet in at its admission, if it did
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    fn group_of(&self, tablet: u16) -> Option<GroupId> {
+        // the copies ascend by tablet
+        self.copies
+            .binary_search_by_key(&tablet, |(judged, _, _)| *judged)
+            .ok()
+            .map(|at| self.copies[at].1)
+    }
+
+    /// The index a cluster's tablet is read at or past, its group's boundary at the page's admission,
+    /// which is at or past its floor or barrier, if any
     ///
     /// # Arguments
     ///
@@ -947,6 +1000,20 @@ impl<D: ShoalDatabase> PageTask<D> {
                 ));
             }
         };
+        // a tablet moved into another group while the page read is refused where it stands: its floor,
+        // barrier and boundary were its old group's (Resolved #407)
+        let moved = match (&read, self.group_of(tablet)) {
+            (Ok(read), Some(judged)) => read.group != Some(judged),
+            _ => false,
+        };
+        if moved {
+            page.refusals.push(ScanRefusal {
+                tablet,
+                code: ErrorCode::Unavailable,
+            });
+            self.refused.push(tablet);
+            return Ok(TabletRead::Refused);
+        }
         match read {
             Ok(read) => {
                 // a tablet left because the page had no room for its next partition, or inside
@@ -1103,7 +1170,18 @@ where
     /// # Arguments
     ///
     /// * `call` - The page and where its answer goes
-    fn start_scan(&mut self, call: ScanCall) -> Result<(), WalkRefusal> {
+    fn start_scan(&mut self, mut call: ScanCall) -> Result<(), WalkRefusal> {
+        // a cluster's page back from its wait given up answers nobody, counted as given up, and one its
+        // draw was shed for is refused here, counted as any refusal (Resolved #405, #407)
+        if let Some(waited) = call.waited.as_mut() {
+            if waited.abandoned {
+                self.walks.count_abandoned(WalkClass::Scan);
+                return Ok(());
+            }
+            if let Some(refusal) = waited.refusal.take() {
+                return Err(refusal);
+            }
+        }
         // a node that answers no scan says so by name, before anything is drawn or read (F116)
         if !self.walks.scans_enabled() {
             return Err(WalkRefusal::new(
@@ -1186,9 +1264,11 @@ where
                 } => {
                     self.walks.client.not_voter += not_voter;
                     self.walks.client.floors_refused += floors_refused;
-                    // what the page waited for, counted once it is admitted
+                    // what the page waited for, counted once it is admitted, the groups its first
+                    // judgment refused at once among them (Resolved #407)
                     if let Some(waited) = &call.waited {
                         let figures = &mut self.walks.client;
+                        figures.floors_refused += waited.floors_refused;
                         figures.barriers += waited.waits.barriers;
                         figures.barrier_hops += waited.waits.barrier_hops;
                         figures.barriers_failed += waited.barriers_failed;
@@ -1201,7 +1281,11 @@ where
                     refusals.sort_by_key(|refusal| refusal.tablet);
                     (copies, groups)
                 }
-                PageCopies::Wait(waits) => return self.wait_for_copies(call, waits),
+                PageCopies::Wait {
+                    waits,
+                    failed,
+                    floors_refused,
+                } => return self.wait_for_copies(call, waits, failed, floors_refused),
             },
         };
         // a shard reads a few scan pages at once and sheds the rest (F116), the principal shed
@@ -1233,6 +1317,12 @@ where
             .copied()
             .filter(|tablet| self.tables.tablet_holds(table, *tablet))
             .collect();
+        // a page that waited still ends its deadline from its first admission (Resolved #407)
+        let admitted = call
+            .waited
+            .as_ref()
+            .and_then(|waited| waited.began)
+            .unwrap_or_else(Instant::now);
         let task = PageTask::<D> {
             ask: call.ask,
             mine,
@@ -1242,7 +1332,7 @@ where
             budget: self.scans.budget.clone(),
             permit: call.permit,
             progress: call.progress.clone(),
-            admitted: Instant::now(),
+            admitted,
             full: false,
             table,
             steps: Steps::yielding(),
@@ -1416,16 +1506,27 @@ where
                 },
             }
         }
-        // a group to wait on is waited on before anything of the page is read
+        // a group to wait on is waited on before anything of the page is read, what was refused at
+        // once carried with it so it is refused and counted when the page comes back (Resolved #407)
         if !waits.is_empty() {
-            return PageCopies::Wait(waits);
+            return PageCopies::Wait {
+                waits,
+                failed,
+                floors_refused,
+            };
         }
         // the tablets of a group that failed are refused, and the page answers the rest
         let mut copies = Vec::with_capacity(kept.len());
         for (tablet, group) in kept {
             match needs.get(&group) {
                 Some(need) => {
-                    copies.push((tablet, group, *need));
+                    // read at or past the boundary the answer names for its group, which is at or
+                    // past its need: no capture of the page is below what its answer says (Resolved #407)
+                    let boundary = match judged.get(&group) {
+                        Some(Ok(copy)) => copy.applied.max(*need),
+                        _ => *need,
+                    };
+                    copies.push((tablet, group, boundary));
                     mine.push(tablet);
                 }
                 None => refusals.push(ScanRefusal {
@@ -1457,15 +1558,28 @@ where
     ///
     /// The page takes no place in the scan class while it waits, and gives its first draw back, so a
     /// page waiting on a partitioned leader holds nothing other pages need; it is shed now if the
-    /// class is full, so a barrier is never taken for a page shed after it, and if its shard holds as
-    /// many waiting as it may. Every group's wait runs at once, so a page waits one round, not one a
-    /// group ([F152](../../../../docs/src/features/cluster-scan-pages.md)).
+    /// class is full, so a barrier is not taken for a page the class could not take, and if its shard
+    /// holds as many waiting as it may, or its principal half of them. Every group's wait runs at once,
+    /// so a page waits one round, not one a group, each bounded by `FLOOR_WAIT` once its need is known,
+    /// and all of them ended by the page's watch the moment its waiter gives it up or its client cancels
+    /// it ([F152](../../../../docs/src/features/cluster-scan-pages.md),
+    /// [Resolved #405](../../../../docs/src/appendix/resolved/scan-waits-shared.md),
+    /// [#406](../../../../docs/src/appendix/resolved/scan-barrier-apply-bounded.md)). Whatever it comes
+    /// to goes back to its host, which answers and counts it.
     ///
     /// # Arguments
     ///
     /// * `call` - The page
     /// * `waits` - Its groups to wait on
-    fn wait_for_copies(&mut self, mut call: ScanCall, waits: Vec<GroupWait<D>>) -> Result<(), WalkRefusal> {
+    /// * `failed` - Its groups its first judgment refused at once
+    /// * `floors_refused` - How many those are
+    fn wait_for_copies(
+        &mut self,
+        mut call: ScanCall,
+        waits: Vec<GroupWait<D>>,
+        failed: BTreeSet<GroupId>,
+        floors_refused: u64,
+    ) -> Result<(), WalkRefusal> {
         // a page its class could not take now is shed before it waits, its principal counted waiting
         if let Some(admits) = self.walks.full(WalkClass::Scan) {
             self.walks.shares.shed(&call.principal, Instant::now());
@@ -1475,100 +1589,131 @@ where
                 super::walk::ShedCause::Full,
             ));
         }
-        // and so is one past what the shard holds waiting, which a floor raised by hand would fill
-        if self.walks.waiting_full() {
+        // and so is one past what the shard holds waiting, which a floor raised by hand would fill, or
+        // past its principal's half of them, so one tenant never takes every waiting place (#405)
+        if let Some(full) = self.walks.waiting_full(&call.principal) {
             self.walks.client.shed_waiting += 1;
-            return Err(WalkRefusal::shed(
-                ErrorCode::Shedding,
-                "this shard holds as many scan pages waiting on their floors and barriers as it may",
-                super::walk::ShedCause::Full,
-            ));
+            let (why, cause) = match full {
+                super::walk::WaitingFull::Shard => (
+                    "this shard holds as many scan pages waiting on their floors and barriers as it may".to_owned(),
+                    super::walk::ShedCause::Full,
+                ),
+                super::walk::WaitingFull::Principal => (
+                    format!(
+                        "{} holds its share of this shard's scan pages waiting on their floors and barriers",
+                        call.principal
+                    ),
+                    super::walk::ShedCause::Share,
+                ),
+            };
+            return Err(WalkRefusal::shed(ErrorCode::Shedding, why, cause));
         }
         let Some(network) = self.replication.as_ref().map(|replication| replication.network.clone()) else {
             return Err(WalkRefusal::new(ErrorCode::Internal, "a standalone node's page waited on a group"));
         };
-        // counted waiting until its task ends, however it ends
-        let waiting = Waiting::hold(self.walks.waiting.clone());
+        // counted waiting until its task ends, however it ends, in all and by its principal
+        let waiting = Waiting::hold(self.walks.waiting.clone(), call.principal.clone());
         let budget = self.scans.budget.clone();
         let loop_tx = self.shard_local_tx.clone();
         // its first draw goes back while it waits, and is drawn again in its turn once it is done
         let first = call.permit.take().map(|permit| permit.bytes());
-        // a barrier within the page's deadline, and a floor within that and `FLOOR_WAIT`
-        let page_deadline = Stamp::now().plus_nanos(nanos_of(call.ask.deadline));
-        let floor_deadline = Stamp::now().plus_nanos(nanos_of(call.ask.deadline.min(FLOOR_WAIT)));
+        // its deadline counts from now, its first admission, however long it waits
+        let began = Instant::now();
+        // a barrier within the page's deadline, then its copy's apply within that and `FLOOR_WAIT`
+        let deadline = Stamp::now().plus_nanos(nanos_of(call.ask.deadline));
         glommio::spawn_local(async move {
             let _waiting = waiting;
+            // the page given up by its waiter, or unasked by its client's cancel or end
             let watch = call.progress.clone();
-            let given_up = move || watch.as_deref().is_some_and(PageWatch::is_abandoned);
+            let gone = move || {
+                watch
+                    .as_deref()
+                    .is_some_and(|watch| watch.is_abandoned() || watch.is_unasked())
+            };
             // every group at once
-            let outcomes = futures::future::join_all(waits.iter().map(|wait| {
+            let joined = futures::future::join_all(waits.iter().map(|wait| {
                 let network = &network;
                 async move {
                     let mut waits = ReadWaits::default();
-                    let (level, deadline) = if wait.barrier {
-                        (ReadLevel::Quorum, page_deadline)
-                    } else {
-                        (ReadLevel::One, floor_deadline)
-                    };
-                    let outcome = super::reads::wait_on_group(
+                    let outcome = super::reads::scan_wait_on_group(
                         &wait.raft,
                         network,
                         wait.group,
                         wait.me,
-                        level,
+                        wait.barrier,
                         wait.floor,
                         deadline,
+                        FLOOR_WAIT,
                         wait.frozen,
                         &mut waits,
                     )
                     .await;
                     (outcome, waits)
                 }
-            }))
-            .await;
+            }));
+            // ended the moment the page is gone, so a cancelled page holds no waiting place (#405)
+            let watched = async {
+                while !gone() {
+                    glommio::timer::sleep(GONE_EVERY).await;
+                }
+            };
+            let outcomes = match futures::future::select(Box::pin(joined), Box::pin(watched)).await {
+                futures::future::Either::Left((outcomes, _)) => Some(outcomes),
+                futures::future::Either::Right(((), _)) => None,
+            };
             // what each group came to, and what the waits cost
-            let mut waited = Waited::default();
-            for (wait, (outcome, waits)) in waits.iter().zip(outcomes) {
-                waited.waits.barriers += waits.barriers;
-                waited.waits.barrier_hops += waits.barrier_hops;
-                waited.waits.barrier_ns += waits.barrier_ns;
-                waited.waits.apply_ns += waits.apply_ns;
-                waited.floor_waits += u64::from(!wait.barrier);
-                match outcome {
-                    Ok(need) => {
-                        waited.needs.insert(wait.group, need.max(wait.floor));
+            let mut waited = Waited {
+                failed,
+                floors_refused,
+                began: Some(began),
+                ..Waited::default()
+            };
+            match outcomes {
+                None => waited.abandoned = true,
+                Some(outcomes) => {
+                    for (wait, (outcome, waits)) in waits.iter().zip(outcomes) {
+                        waited.waits.barriers += waits.barriers;
+                        waited.waits.barrier_hops += waits.barrier_hops;
+                        waited.waits.barrier_ns += waits.barrier_ns;
+                        waited.waits.apply_ns += waits.apply_ns;
+                        waited.floor_waits += u64::from(!wait.barrier);
+                        match outcome {
+                            Ok(need) => {
+                                waited.needs.insert(wait.group, need.max(wait.floor));
+                            }
+                            Err(error) => {
+                                // the copy's applied index is said here, since its refusal has no
+                                // field for it (the user's decision with M25's plan)
+                                event!(
+                                    Level::DEBUG,
+                                    msg = "a scan's page refused a group it waited on",
+                                    group = %wait.group,
+                                    floor = wait.floor,
+                                    barrier = wait.barrier,
+                                    code = ?error.code,
+                                    why = %error.msg,
+                                );
+                                waited.barriers_failed += u64::from(wait.barrier);
+                                waited.floors_given_up += u64::from(!wait.barrier);
+                                waited.failed.insert(wait.group);
+                            }
+                        }
                     }
-                    Err(error) => {
-                        event!(
-                            Level::DEBUG,
-                            msg = "a scan's page refused a group it waited on",
-                            group = %wait.group,
-                            floor = wait.floor,
-                            barrier = wait.barrier,
-                            code = ?error.code,
-                            why = %error.msg,
-                        );
-                        waited.barriers_failed += u64::from(wait.barrier);
-                        waited.floors_given_up += u64::from(!wait.barrier);
-                        waited.failed.insert(wait.group);
-                    }
+                    // gone while its last wait ended
+                    waited.abandoned = gone();
                 }
             }
-            // a page its waiter gave up meanwhile answers nobody
-            if given_up() {
-                return;
-            }
-            // it moved: its waiter's patience starts again
-            if let Some(watch) = &call.progress {
-                watch.progressed();
-            }
-            // its first draw again, in its turn, before it takes a place
-            if let Some(bytes) = first {
-                match budget.draw_until(bytes, DRAW_WAIT, &given_up).await {
-                    Ok(permit) => call.permit = Some(permit),
-                    Err(shed) => {
-                        let _ = call.reply.try_send(Err(super::walk::scan_refusal(shed, None)));
-                        return;
+            if !waited.abandoned {
+                // it moved: its waiter's patience starts again
+                if let Some(watch) = &call.progress {
+                    watch.progressed();
+                }
+                // its first draw again, in its turn, before it takes a place; a shed draw is its host's
+                // to answer and count (#407)
+                if let Some(bytes) = first {
+                    match budget.draw_until(bytes, DRAW_WAIT, &gone).await {
+                        Ok(permit) => call.permit = Some(permit),
+                        Err(shed) => waited.refusal = Some(super::walk::scan_refusal(shed, None)),
                     }
                 }
             }

@@ -32,16 +32,22 @@ On the executor hosting a page's tablets, before the page takes a place in its s
   once. At `Quorum` a group the page names no floor for takes the group's barrier; one it names a floor for is read as
   at `One`.
 - **What has to be waited for is waited for off the loop, before the page holds anything.** The page is shed now if its
-  class is full, so a barrier is never taken for a page shed after it, or if its shard holds four times its class's
-  pages waiting already; otherwise it gives its first draw back and a task waits on every group at once
-  (`wait_for_copies`): a floor for at most `FLOOR_WAIT` (250 ms) and the page's deadline, a barrier within the page's
-  deadline, each through the wait a get's barrier and session tokens take (`reads::wait_on_group`), its own handle when
-  it leads, `ReplicateKind::ReadBarrier` to its leader when it follows, and a lease only where `lease_reads` holds one.
-  It tells the page's waiter it moved, draws again in its turn, and posts the page back to its host with what each group
-  came to (`Waited`), which reads it without waiting again: a group whose wait failed, or a copy that went back under
-  its need meanwhile, refuses its tablets `Unavailable`.
-- **Each tablet is read at or past its group's need** (`WalkAsk::at_least`), which the walk judges again at the
-  tablet's capture, the voter rule with it, so a copy that changed under the page refuses there as it always did.
+  class is full, so a barrier is not taken for a page the class could not take, or if its shard holds four times its
+  class's pages waiting already, or its principal half of those
+  ([Resolved #405](../appendix/resolved/scan-waits-shared.md)); otherwise it gives its first draw back and a task waits
+  on every group at once (`wait_for_copies`, `reads::scan_wait_on_group`): a barrier within the page's deadline,
+  through a get's barrier (its own handle when it leads, `ReplicateKind::ReadBarrier` to its leader when it follows, a
+  lease only where `lease_reads` holds one), then its copy's apply through its need, a barrier's or a floor's, at most
+  `FLOOR_WAIT` (250 ms), a frozen copy or one far short refused at once
+  ([Resolved #406](../appendix/resolved/scan-barrier-apply-bounded.md)). The waits end the moment the page's waiter
+  gives it up or its client cancels it. The task tells the waiter it moved, draws again in its turn, and posts the page
+  back to its host with what each group came to (`Waited`), which reads it without waiting again, its deadline still
+  counted from its first admission: a group whose wait failed, or a copy that went back under its need meanwhile,
+  refuses its tablets `Unavailable`, and a page given up or shed is counted and answered there.
+- **Each tablet is read at or past its group's boundary** (`WalkAsk::at_least`), which is at or past its need and which
+  the walk judges again at the tablet's capture, the voter rule with it, so a copy that changed under the page refuses
+  there as it always did; a tablet whose page came from another group than its page judged is refused
+  ([Resolved #407](../appendix/resolved/scan-wait-path.md)).
 - **The answer names each group and its boundary**, its copy's applied index at the page's admission once its waits
   were done, which every capture of it is at or past, and, where the page asked, the map of each requested tablet's
   group. A refused tablet maps to none.
@@ -52,6 +58,10 @@ On the executor hosting a page's tablets, before the page takes a place in its s
 
 `judge_scan` answers a cluster's page from the scans' wire version, and `Shoal::ask_scan_page`, hidden, asks one page
 exactly as written, for the tests that hold a node to it.
+
+A fresh reader's review of this step found six defects in its wait path, filed and fixed together as
+[Resolved #405](../appendix/resolved/scan-waits-shared.md) to [#407](../appendix/resolved/scan-wait-path.md); what is
+above is the page as they left it.
 
 ## Design choices
 
@@ -83,10 +93,13 @@ capture of the group in the page is at or past.
 
 ## Limitations
 
+- **A page whose class filled while it waited is shed when it comes back**, its barriers taken for nothing, and takes
+  them again when it is asked again.
 - **A cluster's page asked by a client that knows no cluster**, the M24 driver's, is answered, but its driver neither
   sends floors nor reads the groups it is told; the driver over a cluster is M25's next steps.
-- **One shard's waiting pages are bounded at four a place**, whatever their floors; a scan that sheds on it asks again.
-- **A wait is bounded by `FLOOR_WAIT` and the page's deadline**, not by the client's patience.
+- **One shard's waiting pages are bounded at four a place, half of them a principal**, whatever their floors; a scan that
+  sheds on it asks again.
+- **A wait is bounded by `FLOOR_WAIT` once its need is known, and by the page's deadline**, not by the client's patience.
 
 ## Invariants to uphold
 
@@ -96,6 +109,8 @@ capture of the group in the page is at or past.
 - **No page reads a group below its floor or, at `Quorum`, before its barrier**, and none waits twice.
 - **Nothing awaits on a shard's loop**: every wait is a task's, the page holding no place in its class meanwhile.
 - **A group's boundary is at or past its need**, and every capture of it in the page at or past its boundary.
+- **No principal holds more than half of a shard's waiting places, and a page that is gone holds none.**
+- **A page's copy is waited for at most `FLOOR_WAIT` once its need is known**, a barrier's or a floor's.
 
 ## Performance
 
@@ -112,6 +127,8 @@ more draw in its turn; it holds no place and no draw while it waits.
 | `a_page_waits_briefly_for_its_floor_then_refuses` (`cluster_fixture.rs`) | A copy an entry behind refuses at once, one far behind waits a deadline, or a frozen one waits at all |
 | `a_failed_barrier_refuses_its_groups_tablets_for_now` (`cluster_fixture.rs`) | At `Quorum` a page reads a group with no barrier, or refuses the page's other groups with it |
 | `a_copy_is_a_voter_only_by_its_map_and_its_applied_membership` (`shoal-core`'s `shard::walk`) | A copy the membership it applied names no voter is read, as a move's destination before its publication |
+| `one_principals_waits_never_take_every_waiting_place` (`cluster_fixture.rs`) | One principal's waiting pages shed another's for the waiting bound ([Resolved #405](../appendix/resolved/scan-waits-shared.md)) |
+| `a_quorum_pages_apply_wait_is_bounded_after_its_barrier` (`cluster_fixture.rs`) | A copy that cannot apply through its barrier holds its page to the deadline ([Resolved #406](../appendix/resolved/scan-barrier-apply-bounded.md)) |
 
 ## Related
 

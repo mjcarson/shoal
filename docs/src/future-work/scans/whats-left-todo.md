@@ -698,6 +698,13 @@ unchanged, its six tests passing as they were, and the client's driver will; a s
 executor hosts, and a third choice, leaders first, is what M25's exit sets beside followers. Its three tests, W6's
 `a_member_out_of_tablets_takes_one_it_follows_before_one_it_leads` among them, take the count to 3,299.
 
+**F152's review is done** (2026-11-15). A fresh reader of the node's page found six defects in its wait path, filed and
+fixed together, their boxes green: one principal's waiting pages took every waiting place of a shard and a cancelled
+page's wait held its place ([Resolved #405](../../appendix/resolved/scan-waits-shared.md)); a barrier's apply was waited
+for to the page's deadline ([#406](../../appendix/resolved/scan-barrier-apply-bounded.md)); and a capture held to its need,
+a moved tablet unseen, figures lost and a deadline started again after the wait
+([#407](../../appendix/resolved/scan-wait-path.md)). The first two were reproduced, and their tests take the count to 3,301.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -722,6 +729,12 @@ flowchart LR
     F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
     I393["✅ Item 393: a get at One on a learner's<br>shard is served from its copy"]:::done
     Deal["✅ The lanes dealt and taken,<br>shared with the bench"]:::done
+    subgraph review152["Found by F152's review"]
+        direction TB
+        I405["✅ Item 405: one principal's waits took<br>every waiting place of a shard"]:::done
+        I406["✅ Item 406: a barrier's apply waited<br>its page's whole deadline"]:::done
+        I407["✅ Item 407: a waited page lost its<br>boundary, figures and deadline"]:::done
+    end
     F153a["F153 The client knows<br>its cluster"]
     F153b["F153 The driver over<br>a cluster"]
     I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
@@ -731,7 +744,7 @@ flowchart LR
     Close25["The workspace run, a review,<br>the cell before and after"]
     Exit25["The exit's rounds<br>on the lab"]
     M25["M25 Scans across<br>a cluster"]
-    M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> F153a --> F153b
+    M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> review152 --> F153a --> F153b
     F153b --> I401 --> I402 --> Fail --> F154 --> Close25 --> Exit25 --> M25
 ```
 
@@ -1322,6 +1335,9 @@ flowchart TB
         F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
         I393["✅ Item 393: a get at One on a learner's<br>shard is served from its copy"]:::done
         Deal["✅ The lanes dealt and taken,<br>shared with the bench"]:::done
+        I405["✅ Item 405: one principal's waits took<br>every waiting place of a shard"]:::done
+        I406["✅ Item 406: a barrier's apply waited<br>its page's whole deadline"]:::done
+        I407["✅ Item 407: a waited page lost its<br>boundary, figures and deadline"]:::done
         F153a["F153 The client knows<br>its cluster"]
         F153b["F153 The driver over<br>a cluster"]
         I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
@@ -1464,7 +1480,7 @@ flowchart TB
     M24 --> X38 --> Q38 --> m25steps
     Q39 --> m25steps
     I387 --> m25steps
-    Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> F153a --> F153b
+    Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> I405 --> I406 --> I407 --> F153a --> F153b
     F153b --> I401 --> I402 --> Fail --> F154 --> Close25 --> Exit25
     m25steps --> M25
     M25 --> after25

@@ -919,6 +919,97 @@ pub(super) async fn wait_on_group<D: ShoalDatabase>(
     Ok(need)
 }
 
+/// Wait on one group for a cluster's scan page: its barrier where it takes one, then its copy's
+/// apply through what it needs, bounded however long the barrier was given
+///
+/// A get waits for its copy's apply to reach its barrier for its whole deadline; a scan's page does
+/// not. Its copy is one of a few, and another is a page away, so once it knows what it needs it
+/// refuses at once a copy whose log is more than `FLOOR_LOG_SLACK` entries short of it, or one whose
+/// writes a full disk froze, and waits for the rest at most `apply_within`
+/// ([F152](../../../../docs/src/features/cluster-scan-pages.md),
+/// [Resolved #406](../../../../docs/src/appendix/resolved/scan-barrier-apply-bounded.md)). Returns the
+/// index the copy applied through.
+///
+/// # Arguments
+///
+/// * `raft` - This shard's handle on the group
+/// * `network` - The shard's network, for a barrier asked of a leader elsewhere
+/// * `group` - The group
+/// * `me` - This shard's address
+/// * `barrier` - Whether the page takes the group's barrier
+/// * `floor` - The lowest index the page names for the group, or zero
+/// * `deadline` - When the page stops waiting at all, which bounds its barrier
+/// * `apply_within` - How long its copy's apply may be waited for once its need is known
+/// * `frozen` - Whether this copy takes no entries, being on a node under the append reserve
+/// * `waits` - Where what the waits cost is added up
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn scan_wait_on_group<D: ShoalDatabase>(
+    raft: &Raft<DataConfig, GroupMachine<D>>,
+    network: &ShardNetwork,
+    group: GroupId,
+    me: ShardAddr,
+    barrier: bool,
+    floor: u64,
+    deadline: Stamp,
+    apply_within: Duration,
+    frozen: bool,
+    waits: &mut ReadWaits,
+) -> Result<u64, ResponseError> {
+    // the index this copy has to have applied before the page reads it
+    let mut need = floor;
+    // a barrier from the group's leader first, within the page's deadline, as a get's is
+    if barrier {
+        let started = Instant::now();
+        let (index, hopped) = read_barrier(raft, network, group, me, deadline).await?;
+        waits.barriers += 1;
+        if hopped {
+            waits.barrier_hops += 1;
+        }
+        waits.barrier_ns += started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        need = need.max(index);
+    }
+    // where the copy stands now
+    let (applied, last_log) = {
+        let metrics = raft.metrics();
+        let metrics = metrics.borrow_watched();
+        (
+            metrics.last_applied.as_ref().map_or(0, |log_id| log_id.index),
+            metrics.last_log_index.unwrap_or(0),
+        )
+    };
+    if applied >= need {
+        return Ok(need);
+    }
+    // a copy that takes no entries, or one far short of its need, will not reach it soon
+    if frozen {
+        return Err(ResponseError::new(
+            ErrorCode::Unavailable,
+            format!("this copy of group {group} has applied {applied} of the {need} the page needs, and takes no entries while its node's storage is under the append reserve"),
+        ));
+    }
+    if need > last_log.saturating_add(super::scan::FLOOR_LOG_SLACK) {
+        return Err(ResponseError::new(
+            ErrorCode::Unavailable,
+            format!("this copy of group {group} holds entries to {last_log}, far short of the {need} the page needs"),
+        ));
+    }
+    // the rest waited for briefly, and no longer than the page's deadline
+    let left = remaining(deadline).min(apply_within);
+    if left.is_zero() {
+        return Err(timeout(group, need));
+    }
+    let started = Instant::now();
+    let reached = raft
+        .wait(Some(left))
+        .applied_index_at_least(Some(need), "the page's need applied on this copy")
+        .await;
+    waits.apply_ns += started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    if reached.is_err() {
+        return Err(timeout(group, need));
+    }
+    Ok(need)
+}
+
 /// A read's linearizer from this shard's handle on a group: inside the leader's lease where
 /// lease reads are on and it holds for reads, else with a heartbeat round of the read's own
 ///
