@@ -412,7 +412,7 @@ scan asking more pages of a connection than its node serves there, on a node of 
 executors, whose cure is a choice of what that bound means and is the user's; [item 387](../../appendix/resolved/reached-never-in-a-refused-tablet.md), a page that
 refuses a tablet part way answering a key its own client refuses, which no standalone node produces
 and which is drawn before M25; [item 388](../../appendix/resolved/scan-body-held-to-its-page.md), a
-client allocating a page's body before its answer is held to the page that asked it; and item 389, a page in rows shed at a chunk refused whole. Five
+client allocating a page's body before its answer is held to the page that asked it; and [item 389](../../appendix/resolved/rows-page-shed-answers-what-it-covered.md), a page in rows shed at a chunk refused whole. Five
 optimizations, [O173](../../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)
 to O177, are optional and before no gate. The three tests the fixes added take the count to 3,203.
 
@@ -552,6 +552,11 @@ page as its client will before it sends it, so a cluster's copy that refuses a t
 scan by that refusal's own code. A test fault that refuses a hosted tablet reproduced it on a standalone node. Its two
 tests take the count to 3,250.
 
+**Item 389 is fixed** (2026-11-15), its box green ([Resolved #389](../../appendix/resolved/rows-page-shed-answers-what-it-covered.md)):
+a page in rows marks where its body holds each partition whole, and a chunk the scan budget sheds cuts the body back to
+the last mark, its draws given back, the page ending short there by its budget, refused only if it covered nothing. Its
+test takes the count to 3,251.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -559,7 +564,7 @@ flowchart LR
     I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
     I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
     I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
-    I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
+    I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
     Principal["A count of scans<br>a principal"]
     I380["Item 380: a client that never reads<br>holds its scans' draws"]
     Helper["A helper stepping through<br>keys a caller names"]
@@ -620,7 +625,7 @@ flowchart LR
     I380["Item 380: a client that never reads<br>holds its scans' draws"]
     I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
     I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
-    I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
+    I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
     Agg["Aggregates pushed<br>to the shards"]
     Coord["A scan coordinated by a<br>node, for thin clients"]
     Exec["Scan work on executors<br>of its own"]
@@ -1127,7 +1132,7 @@ flowchart TB
         I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
         I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
         I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
-        I389["Item 389: a page in rows shed at<br>a chunk is refused whole"]
+        I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
         Principal["A count of scans<br>a principal"]
         I380["Item 380: a client that never reads<br>holds its scans' draws"]
         Helper["A helper stepping through<br>keys a caller names"]

@@ -731,7 +731,21 @@ impl<D: ShoalDatabase> PageTask<D> {
             .await;
             match wrote {
                 Ok(Ok(())) => {}
-                Ok(Err(shed)) => return Err(Stop::Refused(super::walk::scan_refusal(shed, None))),
+                // a chunk the budget shed: the body back to the last partition it holds whole, and
+                // the page ends short there by its budget, its walk's own position not handed out;
+                // refused only if it covered nothing, so its scan asks it again from where it stood
+                // ([item 389](../../../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md))
+                Ok(Err(shed)) => {
+                    let through = body.cut_to_whole();
+                    page.position.clear();
+                    page.bytes = body.len();
+                    page.rows = body.rows();
+                    page.reached = page.reached.max(through);
+                    if page.reached.is_none() {
+                        return Err(Stop::Refused(super::walk::scan_refusal(shed, None)));
+                    }
+                    return Err(Stop::Ended(ScanEnded::Budget));
+                }
                 Err(error) => {
                     return Err(Stop::Refused(WalkRefusal::new(
                         ErrorCode::Internal,

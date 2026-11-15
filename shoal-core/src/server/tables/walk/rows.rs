@@ -70,6 +70,29 @@ pub struct RowsBody {
     drawn: Vec<Permit>,
     /// The bytes of work its page's steps were told of while it was made
     stepped: u64,
+    /// Where it stood at the last partition it holds whole, which a page shed part way is cut
+    /// back to ([item 389](../../../../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md))
+    whole: Whole,
+}
+
+/// Where a body stood once every row of every partition so far was in its chunks
+#[derive(Debug, Default, Clone, Copy)]
+struct Whole {
+    /// Its chunks then
+    chunks: usize,
+    /// Its draws then
+    drawn: usize,
+    /// Its bytes then
+    len: u64,
+    /// The rows it handed out then
+    rows: u64,
+    /// The distinct partitions its rows came from then
+    partitions: u32,
+    /// The last partition a row of it came from then
+    last: Option<u64>,
+    /// The last partition of the tablet being written that it held whole then, none at the
+    /// tablet's start
+    key: Option<u64>,
 }
 
 impl RowsBody {
@@ -142,6 +165,43 @@ impl RowsBody {
     #[must_use]
     pub fn into_range(self) -> crate::server::objects::RangeParts {
         super::body::range_of(self.heads.into_iter().zip(self.roots), self.drawn)
+    }
+
+    /// Mark the body as it stands as holding every row of every partition so far
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The last partition of the tablet being written it holds whole, none at its start
+    fn mark_whole(&mut self, key: Option<u64>) {
+        self.whole = Whole {
+            chunks: self.heads.len(),
+            drawn: self.drawn.len(),
+            len: self.len,
+            rows: self.rows,
+            partitions: self.partitions,
+            last: self.last,
+            key,
+        };
+    }
+
+    /// Cut the body back to the last partition it holds whole, its later chunks dropped and what they
+    /// drew given back at once, and say which partition of the tablet being written that was
+    ///
+    /// A page whose chunk the scan budget sheds part way answers with what it covered, as far as
+    /// its body holds every row of each partition, rather than being refused whole
+    /// ([item 389](../../../../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md)).
+    /// Returns none when the tablet being written had no partition whole.
+    pub fn cut_to_whole(&mut self) -> Option<u64> {
+        let whole = self.whole;
+        // the chunks past it go, and their draws with them
+        self.heads.truncate(whole.chunks);
+        self.roots.truncate(whole.chunks);
+        self.drawn.truncate(whole.drawn);
+        self.len = whole.len;
+        self.rows = whole.rows;
+        self.partitions = whole.partitions;
+        self.last = whole.last;
+        whole.key
     }
 
     /// The body copied into one buffer aligned as a client's is, for a reader in this process
@@ -232,6 +292,8 @@ where
     let filter = spec.filters.as_ref();
     let mut chunk = Gathering::<P>::new();
     let last_partition = partitions.len().saturating_sub(1);
+    // every partition before this tablet's is whole in the body, which a shed is cut back to (item 389)
+    body.mark_whole(None);
     for (at, partition) in partitions.iter().enumerate() {
         let key = partition.key;
         if body.last_read != Some(key) {
@@ -294,6 +356,11 @@ where
                 }
             }
         }
+        // a partition every row of which is in a chunk, none waiting, is whole in the body: one
+        // whose last chunk ended at its end, or whose every row the filter dropped (item 389)
+        if chunk.found.is_empty() && !(open && at == last_partition) {
+            body.mark_whole(Some(key));
+        }
     }
     // what is left is the last chunk, which ends its last partition unless the page stopped inside it
     let through = chunk.groups.last().map(|group| group.partition).filter(|_| !open);
@@ -333,6 +400,13 @@ where
     }
     // drawn before it is made, by what its rows hold where they lie and room for its own shape
     let room = chunk.bytes + chunk.bytes / 4 + 4096;
+    // a draw a test sheds, as a budget with no room within its wait would (item 389)
+    if crate::server::faults::row_chunk_shed() {
+        return Ok(Err(Shed {
+            needed: room,
+            limit: budget.limit(),
+        }));
+    }
     let mut permit = match budget.draw_until(room, DRAW_WAIT, given_up).await {
         Ok(permit) => permit,
         Err(shed) => return Ok(Err(shed)),

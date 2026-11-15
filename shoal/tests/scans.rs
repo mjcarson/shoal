@@ -627,6 +627,60 @@ async fn a_page_that_refuses_a_tablet_ends_its_scan_by_that_refusal() -> Result<
     Ok(())
 }
 
+/// Stops a test's shed of a chunk of rows however the test ends
+struct Unshed;
+
+impl Drop for Unshed {
+    /// Stop shedding
+    fn drop(&mut self) {
+        faults::shed_row_chunk(None);
+    }
+}
+
+/// A page in rows whose chunk the scan budget sheds part way answers with what it covered, never
+/// refused whole for it ([item 389](../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md))
+///
+/// A node of one executor, so a page reads many tablets, and films large enough that a page is many
+/// chunks. A test sheds the fourth chunk's draw from the scan budget, as a budget with no room within
+/// its wait would. The page ends short at the last partition its body holds whole, by its budget, and
+/// the scan goes on from there: no page is refused, none is asked again, and every film is handed out
+/// once.
+#[tokio::test]
+async fn a_page_in_rows_shed_at_a_chunk_answers_what_it_covered() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.cores = Some(1);
+    let (client, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
+    let rows: Vec<Film> = (0..400).map(|id| film(id, 8_000)).collect();
+    load(&client, &rows).await?;
+    // the fourth chunk drawn from here is shed
+    let _unshed = Unshed;
+    faults::shed_row_chunk(Some(3));
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    faults::shed_row_chunk(None);
+    assert_eq!(ids_once(&got), rows.iter().map(|row| row.id).collect::<BTreeSet<u64>>());
+    // the shed page ended short by its budget, and nothing was refused or asked again
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    assert_eq!(figures.client.shed, 0, "the shed page was refused whole: {:?}", figures.client);
+    assert!(figures.client.ended[5] >= 1, "no page ended by its budget: {:?}", figures.client);
+    assert_eq!(scan.stats().asked_again, 0, "the shed page was asked again: {:?}", scan.stats());
+    drop(pool);
+    Ok(())
+}
+
 /// An answer of another kind under a scan page's id is refused at its opener, before anything is
 /// allocated for its body ([item 388](../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
 ///

@@ -115,9 +115,13 @@ step's bytes, a little over or under, and the client holds a chunk to its body, 
 it reads. Only the encoder knows what a filter left, so it runs between a tablet's read and the next
 tablet's bounds.
 
-**A page whose rows cannot be written is refused whole.** Its partitions were read, but none of its
+~~**A page whose rows cannot be written is refused whole.** Its partitions were read, but none of its
 rows was handed out and its scan's cursors have not moved, so asking it again loses nothing. Ending it
-short would have to say how far its rows got, which its partitions' position does not.
+short would have to say how far its rows got, which its partitions' position does not.~~ **A page whose
+rows cannot be written is refused whole; one whose chunk the scan budget sheds ends short** since
+[Resolved #389](../appendix/resolved/rows-page-shed-answers-what-it-covered.md): its body marks where it
+holds each partition whole, which says how far its rows got, and a shed cuts it back to the last mark,
+refusing the page only when it covered nothing.
 
 ## Alternatives rejected
 

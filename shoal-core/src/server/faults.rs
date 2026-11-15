@@ -536,6 +536,41 @@ pub fn walk_reads_waiting() -> u64 {
     WALK_READS_WAITING.load(Ordering::Acquire)
 }
 
+/// How many draws of a scan's chunks of rows go on before one is shed, plus one; zero for none
+static ROW_CHUNK_SHED_IN: AtomicU64 = AtomicU64::new(0);
+
+/// Shed one draw of a scan's chunk of rows from the scan budget, after some go through, or stop
+///
+/// A chunk of a page answered in rows is drawn from the scan budget before it is made, and a draw
+/// that finds no room within its wait sheds; a test sheds one this way to see what the page answers
+/// ([item 389](../../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md)).
+/// Process wide: a test that arms it takes a turn.
+///
+/// # Arguments
+///
+/// * `after` - How many draws go through before the one shed, or none to stop
+pub fn shed_row_chunk(after: Option<u64>) {
+    ROW_CHUNK_SHED_IN.store(after.map_or(0, |after| after + 1), Ordering::Release);
+}
+
+/// Whether this draw of a scan's chunk of rows is the one a test sheds, counting it if one is armed
+#[must_use]
+pub fn row_chunk_shed() -> bool {
+    // nothing armed: one load
+    if ROW_CHUNK_SHED_IN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    // count this draw down, shedding the one that reaches the end once
+    let mut left = ROW_CHUNK_SHED_IN.load(Ordering::Acquire);
+    while left > 0 {
+        match ROW_CHUNK_SHED_IN.compare_exchange_weak(left, left - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return left == 1,
+            Err(now) => left = now,
+        }
+    }
+    false
+}
+
 /// Whether any tablet's walk pages are refused, so the check costs one load until a test refuses one
 static WALK_TABLETS_REFUSED_ANY: AtomicBool = AtomicBool::new(false);
 

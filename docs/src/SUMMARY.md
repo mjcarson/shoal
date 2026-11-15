@@ -669,6 +669,7 @@
   - [386. A scan asked more pages of a connection than its node serves, on a node of more than a few executors](appendix/resolved/scan-pages-held-to-the-bound.md)
   - [387. A page that refused a tablet part way answered `reached` at that tablet's last key, which its own client refused](appendix/resolved/reached-never-in-a-refused-tablet.md)
   - [388. A client allocated for a page's body before its answer was held to the page that asked it](appendix/resolved/scan-body-held-to-its-page.md)
+  - [389. A page in rows shed at a chunk's draw was refused whole, with every key it had covered](appendix/resolved/rows-page-shed-answers-what-it-covered.md)
   - [390. A scan of resident rows filled its client's link, and the client's own foreground waited behind it](appendix/resolved/resident-scan-fills-the-link.md)
   - [391. Beside a paced scan of resident rows the foreground's reads waited in its host's network path, and its inserts on the node](appendix/resolved/paced-scan-reads-and-inserts.md)
   - [392. A scan's walk read its table's archive map from the device on every page, unpaced and uncounted, even over resident rows](appendix/resolved/scan-map-reads-paced-and-read-ahead.md)
