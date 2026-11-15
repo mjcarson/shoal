@@ -1,0 +1,612 @@
+//! The cluster scan state machine against synthetic routes and answers
+//! ([F153](../../../../../../docs/src/features/cluster-scan-driver.md))
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use shoal_proto::client::Errors;
+use shoal_proto::shared::identity::{ClusterId, GroupId, NodeId, TableId};
+use shoal_proto::shared::placement::tablet_range;
+use shoal_proto::shared::protocol::admin::{TopologyFrame, TopologyMember};
+use shoal_proto::shared::protocol::error::ErrorCode;
+use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
+use shoal_proto::shared::protocol::scan::{
+    ScanAnswer, ScanBody, ScanEnded, ScanFloor, ScanPage, ScanRefusal, ScanTarget, TabletSet, SCAN_MAP_REFUSED,
+};
+use shoal_proto::shared::routes::RouteTable;
+use shoal_proto::shared::scan_lanes::Prefer;
+
+use super::{ClusterAsk, ClusterState, Judged};
+
+/// Every tablet there is, as a tablet's type
+// truncation cannot happen: the tablet count fits sixteen bits
+#[allow(clippy::cast_possible_truncation)]
+const TABLET_COUNT_U16: u16 = shoal_proto::shared::placement::TABLET_COUNT as u16;
+
+/// The table every test scans
+fn table() -> TableId {
+    TableId::of("Notes")
+}
+
+/// A frame of three members of two shards each at a factor of three, every one up
+fn frame() -> TopologyFrame {
+    let members: Vec<TopologyMember> = (1..=3u64)
+        .map(|n| TopologyMember {
+            node: NodeId::from(n),
+            client: format!("10.0.0.{n}:12000"),
+            data: format!("10.0.0.{n}:12001"),
+            control: format!("10.0.0.{n}:12002"),
+            shards: 2,
+            role: "voter".to_string(),
+            health: "up".to_string(),
+            phase: "member".to_string(),
+            state: "up".to_string(),
+            incarnation: 1,
+            shards_failed: Vec::new(),
+            quarantined: Vec::new(),
+            lead_weight: 1,
+        })
+        .collect();
+    TopologyFrame {
+        cluster: ClusterId::mint(),
+        version: 9,
+        leader: None,
+        placement: members.iter().map(|member| member.node).collect(),
+        members,
+        desired_rf: 3,
+        active_rf: 3,
+        write_consistency: "quorum".to_string(),
+        read_consistency: "one".to_string(),
+        tables: vec![("Notes".to_string(), table())],
+        table_read_policy: Vec::new(),
+        configurations: Vec::new(),
+        moves: Vec::new(),
+        tombstones: Vec::new(),
+    }
+}
+
+/// The routes a frame describes
+///
+/// # Arguments
+///
+/// * `frame` - The frame
+fn routes(frame: &TopologyFrame) -> Arc<RouteTable> {
+    Arc::new(RouteTable::from_frame(frame).expect("a placed frame routes"))
+}
+
+/// A scan of some tablets
+///
+/// # Arguments
+///
+/// * `routes` - Its routes
+/// * `level` - Its level
+/// * `tablets` - Its tablets
+/// * `tokens` - The writes it is held after
+/// * `per_shard` - The streams each executor gets
+/// * `patience` - How long a tablet may go unanswered by every copy
+fn scan_with(
+    routes: &Arc<RouteTable>,
+    level: ReadLevel,
+    tablets: &TabletSet,
+    tokens: Vec<SessionToken>,
+    per_shard: usize,
+    patience: Duration,
+) -> ClusterState {
+    ClusterState::new(
+        routes.clone(),
+        table(),
+        level,
+        Prefer::Followers,
+        uuid::Uuid::now_v7(),
+        tablets,
+        &[],
+        tokens,
+        per_shard,
+        patience,
+    )
+}
+
+/// A scan of some tablets at a level, followers first, two streams an executor
+///
+/// # Arguments
+///
+/// * `routes` - Its routes
+/// * `level` - Its level
+/// * `tablets` - Its tablets
+/// * `tokens` - The writes it is held after
+fn scan(routes: &Arc<RouteTable>, level: ReadLevel, tablets: &TabletSet, tokens: Vec<SessionToken>) -> ClusterState {
+    scan_with(routes, level, tablets, tokens, 2, Duration::from_secs(60))
+}
+
+/// The frame an ask goes out as
+///
+/// # Arguments
+///
+/// * `ask` - The ask
+fn page_of(ask: &ClusterAsk) -> ScanPage {
+    ScanPage {
+        page: uuid::Uuid::now_v7(),
+        scan: uuid::Uuid::now_v7(),
+        target: table().0,
+        fingerprint: 1,
+        layout: 0,
+        kind: ScanTarget::Table,
+        level: Some(ReadLevel::One),
+        body: ScanBody::Rows,
+        tablet_bits: 12,
+        groups: ask.groups,
+        rows: 0,
+        answer_bytes: 0,
+        work: 0,
+        deadline_ms: 0,
+        tablets: ask.tablets.clone(),
+        cursors: Vec::new(),
+        floors: ask.floors.clone(),
+        spec: Vec::new(),
+    }
+}
+
+/// An answer that read every tablet of a page whole, each in its routes' group at a boundary
+///
+/// # Arguments
+///
+/// * `routes` - The routes whose groups it reads the tablets in
+/// * `page` - The page
+/// * `boundary` - The boundary every group is read at
+fn whole(routes: &RouteTable, page: &ScanPage, boundary: u64) -> ScanAnswer {
+    let mut answer = ScanAnswer::empty(page.page, ScanBody::Rows, ScanEnded::Tablets);
+    let last = page.tablets.iter().last().expect("a page asks a tablet");
+    answer.reached = Some(tablet_range(last).1);
+    // each tablet's group, its boundary, and the map the page asked for
+    let group_of = |tablet: u16| routes.group(table(), usize::from(tablet)).expect("the table is framed").0;
+    let groups: BTreeSet<u64> = page.tablets.iter().map(group_of).collect();
+    answer.groups = groups.iter().map(|group| ScanFloor { group: *group, boundary }).collect();
+    if page.groups {
+        answer.map = Some(
+            page.tablets
+                .iter()
+                .map(|tablet| {
+                    let at = groups.iter().position(|held| *held == group_of(tablet)).expect("its group is named");
+                    u8::try_from(at).expect("a page's groups are fewer than 255")
+                })
+                .collect(),
+        );
+    }
+    answer
+}
+
+/// An answer refusing every tablet of a page by one code
+///
+/// # Arguments
+///
+/// * `page` - The page
+/// * `code` - Why
+fn refusing(page: &ScanPage, code: ErrorCode) -> ScanAnswer {
+    let mut answer = ScanAnswer::empty(page.page, ScanBody::Rows, ScanEnded::Tablets);
+    answer.refusals = page.tablets.iter().map(|tablet| ScanRefusal { tablet, code }).collect();
+    if page.groups {
+        answer.map = Some(vec![SCAN_MAP_REFUSED; page.tablets.len()]);
+    }
+    answer
+}
+
+/// A whole page's failure by a code
+///
+/// # Arguments
+///
+/// * `code` - Why
+fn failure(code: ErrorCode) -> Errors {
+    Errors::Server {
+        query_id: None,
+        index: None,
+        code,
+        msg: format!("{code:?}"),
+    }
+}
+
+/// Every tablet is dealt once and read once, from a follower unless a member out of tablets it
+/// follows took one it leads (X38's rule), and the scan ends with each finished
+#[test]
+fn every_tablet_is_read_once_from_a_follower() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..TABLET_COUNT_U16).collect();
+    let mut state = scan(&routes, ReadLevel::One, &tablets, Vec::new());
+    let mut finished: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut by_node: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut from_leaders = 0usize;
+    let mut rounds = 0;
+    while !state.done() {
+        rounds += 1;
+        assert!(rounds < 1_000, "the scan never ended");
+        // a few pages at a time, as answers coming back one by one leave room for
+        let asks = state.next_asks(4, Instant::now()).expect("no tablet runs out of patience");
+        assert!(!asks.is_empty(), "a scan with tablets left asks a page");
+        for ask in asks {
+            assert!(ask.tablets.len() <= super::BATCH);
+            // a page asks only tablets its node holds a copy of on its slot
+            for tablet in ask.tablets.iter() {
+                assert!(
+                    routes
+                        .copies(usize::from(tablet))
+                        .any(|(member, addr)| routes.members[usize::from(member)].node == ask.node && addr.shard == ask.slot),
+                    "tablet {tablet} was asked of a node or slot holding no copy of it"
+                );
+                let leader = routes.leader(table(), usize::from(tablet)).expect("a framed table has leaders");
+                from_leaders += usize::from(leader.node == ask.node);
+            }
+            let page = page_of(&ask);
+            let answer = whole(&routes, &page, 10);
+            assert_eq!(state.judge(&ask, &page, &answer).expect("no token"), Judged::Take);
+            let done = answer.finished(&page);
+            for tablet in done.iter() {
+                *finished.entry(tablet).or_default() += 1;
+            }
+            *by_node.entry(ask.node).or_default() += done.len();
+            state.take(&ask, &answer, &done, true, Instant::now()).expect("no tablet runs out of patience");
+        }
+    }
+    // each tablet finished exactly once
+    assert_eq!(finished.len(), TABLET_COUNT_U16 as usize);
+    assert!(finished.values().all(|count| *count == 1));
+    // spread over every member: with followers first each reads about a third
+    assert_eq!(by_node.len(), 3, "{by_node:?}");
+    assert!(by_node.values().all(|read| *read > 1_000), "{by_node:?}");
+    // and from followers but for the scan's tail, where a member out of tablets it follows reads one
+    // it leads rather than wait: about one in twenty, by the scan's draw
+    assert!(from_leaders * 8 < TABLET_COUNT_U16 as usize, "{from_leaders} tablets were read from their leaders");
+}
+
+/// A tablet is read where it was dealt: scans of one tablet, each by its own draw, ask it of each of
+/// its followers in turn, never only of the member whose streams happen to be looked at first
+#[test]
+fn a_tablet_is_read_where_it_was_dealt() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = [11u16].into_iter().collect();
+    let leader = routes.leader(table(), 11).expect("framed").node;
+    let mut asked: BTreeMap<NodeId, usize> = BTreeMap::new();
+    for _ in 0..40 {
+        let mut state = scan(&routes, ReadLevel::One, &tablets, Vec::new());
+        let asks = state.next_asks(64, Instant::now()).expect("patient");
+        assert_eq!(asks.len(), 1);
+        *asked.entry(asks[0].node).or_default() += 1;
+    }
+    // both followers, and never the leader while a follower can be asked
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(!asked.contains_key(&leader), "{asked:?}");
+}
+
+/// A page whose group was read below the floor the scan held when it asked it is dropped, its
+/// tablets asked again carrying the floor
+#[test]
+fn a_page_below_a_known_floor_is_dropped_and_asked_again() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..4u16).collect();
+    let mut state = scan_with(&routes, ReadLevel::One, &tablets, Vec::new(), 1, Duration::from_secs(60));
+    // a first page read at 50, stopping inside its first tablet
+    let asks = state.next_asks(1, Instant::now()).expect("patient");
+    let ask = &asks[0];
+    let page = page_of(ask);
+    let first = page.tablets.iter().next().expect("a tablet");
+    let group = routes.group(table(), usize::from(first)).expect("framed").0;
+    let mut answer = whole(&routes, &page, 50);
+    answer.reached = Some(tablet_range(first).0 + 1);
+    assert_eq!(state.judge(ask, &page, &answer).expect("no token"), Judged::Take);
+    let done = answer.finished(&page);
+    assert!(done.is_empty());
+    state.take(ask, &answer, &done, true, Instant::now()).expect("patient");
+    // the next page of that group carries the floor, and an answer below it is dropped
+    let asks = state.next_asks(64, Instant::now()).expect("patient");
+    let again = asks
+        .iter()
+        .find(|ask| ask.tablets.contains(first))
+        .expect("the tablet is asked again")
+        .clone();
+    assert!(again.floors.contains(&ScanFloor { group, boundary: 50 }), "{:?}", again.floors);
+    let page = page_of(&again);
+    let below = whole(&routes, &page, 40);
+    assert_eq!(state.judge(&again, &page, &below).expect("no token"), Judged::Dropped);
+    // the other pages in flight come back whole, and the dropped one's tablets are asked again
+    for ask in asks.iter().filter(|ask| ask.stream != again.stream) {
+        let page = page_of(ask);
+        let answer = whole(&routes, &page, 60);
+        state.judge(ask, &page, &answer).expect("no token");
+        let done = answer.finished(&page);
+        state.take(ask, &answer, &done, true, Instant::now()).expect("patient");
+    }
+    let asks = state.next_asks(64, Instant::now()).expect("patient");
+    let third = asks.iter().find(|ask| ask.tablets.contains(first)).expect("asked a third time");
+    assert!(third.floors.iter().any(|floor| floor.group == group && floor.boundary >= 50));
+    assert!(!state.done());
+}
+
+/// At `Quorum` a group the scan holds no floor of takes one barrier: no two pages in flight take it,
+/// and each group takes exactly one over the whole scan
+#[test]
+fn a_quorum_scan_takes_one_barrier_a_group() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..1024u16).collect();
+    let mut state = scan(&routes, ReadLevel::Quorum, &tablets, Vec::new());
+    let mut barriers_taken: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut rounds = 0;
+    while !state.done() {
+        rounds += 1;
+        assert!(rounds < 1_000, "the scan never ended");
+        let asks = state.next_asks(64, Instant::now()).expect("patient");
+        assert!(!asks.is_empty(), "a scan with tablets left asks a page");
+        // no group's barrier is taken by two pages in flight at once
+        let mut in_flight: BTreeSet<u64> = BTreeSet::new();
+        for ask in &asks {
+            for group in &ask.barriers {
+                assert!(in_flight.insert(*group), "group {group:x} took two barriers at once");
+                *barriers_taken.entry(*group).or_default() += 1;
+            }
+        }
+        for ask in asks {
+            let page = page_of(&ask);
+            let answer = whole(&routes, &page, 10);
+            state.judge(&ask, &page, &answer).expect("no token");
+            let done = answer.finished(&page);
+            state.take(&ask, &answer, &done, true, Instant::now()).expect("patient");
+        }
+    }
+    assert!(!barriers_taken.is_empty());
+    assert!(barriers_taken.values().all(|taken| *taken == 1), "{barriers_taken:?}");
+}
+
+/// A tablet a copy refuses is asked of another, and one every copy refused rests before it is asked
+/// again
+#[test]
+fn a_refused_tablet_is_asked_of_another_copy() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = [7u16].into_iter().collect();
+    let mut state = scan(&routes, ReadLevel::One, &tablets, Vec::new());
+    let mut asked: BTreeSet<NodeId> = BTreeSet::new();
+    // each copy refuses it in turn
+    for _ in 0..3 {
+        let asks = state.next_asks(64, Instant::now()).expect("patient");
+        assert_eq!(asks.len(), 1);
+        let ask = &asks[0];
+        assert!(asked.insert(ask.node), "a copy that refused it was asked again");
+        let page = page_of(ask);
+        let answer = refusing(&page, ErrorCode::Unavailable);
+        state.judge(ask, &page, &answer).expect("no token");
+        state.take(ask, &answer, &TabletSet::new(), true, Instant::now()).expect("patient");
+    }
+    assert_eq!(asked.len(), 3);
+    // every copy refused it: it rests, and is asked again once its rest is over
+    assert!(state.resting());
+    assert!(state.next_asks(64, Instant::now()).expect("patient").is_empty());
+    let later = Instant::now() + Duration::from_secs(2);
+    assert_eq!(state.next_asks(64, later).expect("patient").len(), 1);
+}
+
+/// A tablet no copy answers for longer than the scan's patience ends it by the refusal it last met
+#[test]
+fn a_tablet_refused_past_its_patience_ends_the_scan_by_its_refusal() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = [7u16].into_iter().collect();
+    let mut state = scan_with(&routes, ReadLevel::One, &tablets, Vec::new(), 1, Duration::from_millis(100));
+    let start = Instant::now();
+    let mut ended = None;
+    // every copy refuses every page whole, quarantined, over a few seconds
+    for step in 0..50u32 {
+        let at = start + Duration::from_millis(u64::from(step) * 100);
+        match state.next_asks(64, at) {
+            Ok(asks) => {
+                for ask in asks {
+                    if let Err(error) = state.failed(&ask, failure(ErrorCode::Quarantined), at) {
+                        ended = Some(error);
+                    }
+                }
+            }
+            Err(error) => ended = Some(error),
+        }
+        if ended.is_some() {
+            break;
+        }
+    }
+    let Some(Errors::Server { code, .. }) = ended else {
+        panic!("the scan did not end by its refusal: {ended:?}");
+    };
+    assert_eq!(code, ErrorCode::Quarantined);
+}
+
+/// A node that holds no copy of a tablet the scan's map placed there rests it until a newer map,
+/// which deals it again at once
+#[test]
+fn a_stale_topology_waits_for_a_newer_map() {
+    let frame = frame();
+    let first = routes(&frame);
+    let tablets: TabletSet = [3u16].into_iter().collect();
+    let mut state = scan(&first, ReadLevel::One, &tablets, Vec::new());
+    let asks = state.next_asks(64, Instant::now()).expect("patient");
+    let page = page_of(&asks[0]);
+    let answer = refusing(&page, ErrorCode::StaleTopology);
+    state.judge(&asks[0], &page, &answer).expect("no token");
+    state.take(&asks[0], &answer, &TabletSet::new(), true, Instant::now()).expect("patient");
+    assert!(state.resting());
+    assert!(state.next_asks(64, Instant::now()).expect("patient").is_empty());
+    // a newer map deals it again at once
+    let mut newer = frame.clone();
+    newer.version += 1;
+    state.refresh(routes(&newer), Instant::now()).expect("patient");
+    assert!(!state.resting());
+    assert_eq!(state.next_asks(64, Instant::now()).expect("patient").len(), 1);
+}
+
+/// A session token whose tablet an answer reads in another group ends the scan `UnknownLineage`
+#[test]
+fn a_token_of_another_lineage_ends_a_scan_by_name() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = [5u16].into_iter().collect();
+    let token = SessionToken {
+        cluster: routes.cluster,
+        table: table(),
+        tablet: 5,
+        group: GroupId(0xdead),
+        index: 3,
+    };
+    let mut state = scan(&routes, ReadLevel::One, &tablets, vec![token]);
+    let asks = state.next_asks(64, Instant::now()).expect("patient");
+    let page = page_of(&asks[0]);
+    let answer = whole(&routes, &page, 10);
+    let Err(Errors::Server { code, .. }) = state.judge(&asks[0], &page, &answer) else {
+        panic!("a token of another lineage was taken");
+    };
+    assert_eq!(code, ErrorCode::UnknownLineage);
+}
+
+/// At `One` a token's floor rides its group's pages from the first; at `Quorum` it is held back until
+/// its group's first answer, which is dropped when read below it
+#[test]
+fn a_session_token_is_its_groups_floor() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = [5u16].into_iter().collect();
+    let group = routes.group(table(), 5).expect("framed");
+    let token = SessionToken {
+        cluster: routes.cluster,
+        table: table(),
+        tablet: 5,
+        group,
+        index: 30,
+    };
+    let floor = ScanFloor {
+        group: group.0,
+        boundary: 30,
+    };
+    // at `One` the first page carries it
+    let mut one = scan(&routes, ReadLevel::One, &tablets, vec![token]);
+    let asks = one.next_asks(64, Instant::now()).expect("patient");
+    assert!(asks[0].floors.contains(&floor));
+    // at `Quorum` the first page names no floor, so its group takes a barrier
+    let mut quorum = scan(&routes, ReadLevel::Quorum, &tablets, vec![token]);
+    let asks = quorum.next_asks(64, Instant::now()).expect("patient");
+    assert!(asks[0].floors.is_empty());
+    assert_eq!(asks[0].barriers, vec![group.0]);
+    // a boundary below the token drops the page, and the next carries the token's floor
+    let page = page_of(&asks[0]);
+    let answer = whole(&routes, &page, 20);
+    assert_eq!(quorum.judge(&asks[0], &page, &answer).expect("its lineage"), Judged::Dropped);
+    let asks = quorum.next_asks(64, Instant::now()).expect("patient");
+    assert!(asks[0].floors.contains(&floor));
+}
+
+/// A shed page is asked again at once, and a stream shed twice in a row holds off, so a scan whose
+/// every copy sheds waits between asks rather than spinning
+#[test]
+fn a_shed_stream_holds_off_only_once_shed_again() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = [9u16].into_iter().collect();
+    let mut state = scan_with(&routes, ReadLevel::One, &tablets, Vec::new(), 1, Duration::from_secs(60));
+    let now = Instant::now();
+    // the first shed is asked again at once
+    let asks = state.next_asks(64, now).expect("patient");
+    state.failed(&asks[0], failure(ErrorCode::Shedding), now).expect("a shed page is asked again");
+    let asks = state.next_asks(64, now).expect("patient");
+    assert_eq!(asks.len(), 1);
+    state.failed(&asks[0], failure(ErrorCode::Shedding), now).expect("a shed page is asked again");
+    // shed again and again at one instant: each stream shed twice holds off, until none may ask
+    let mut asked = 2;
+    loop {
+        let asks = state.next_asks(64, now).expect("patient");
+        if asks.is_empty() {
+            break;
+        }
+        asked += asks.len();
+        assert!(asked < 20, "a shed scan spun without holding off");
+        for ask in asks {
+            state.failed(&ask, failure(ErrorCode::Shedding), now).expect("a shed page is asked again");
+        }
+    }
+    // and its streams ask again once their waits are over
+    let wake = state.next_wake().expect("a held stream wakes");
+    assert!(wake > now);
+    assert_eq!(state.next_asks(64, wake).expect("patient").len(), 1);
+}
+
+/// Answer every page asked now whole, or fail those asked of one node by a code, until the scan ends
+///
+/// # Arguments
+///
+/// * `state` - The scan
+/// * `routes` - The routes whose groups the answers name
+/// * `failing` - The node whose pages fail, and how
+/// * `now` - The time the scan is driven at
+///
+/// Returns each node's pages answered.
+fn drive(
+    state: &mut ClusterState,
+    routes: &RouteTable,
+    failing: Option<(NodeId, ErrorCode)>,
+    now: Instant,
+) -> BTreeMap<NodeId, usize> {
+    let mut answered: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut rounds = 0;
+    while !state.done() {
+        rounds += 1;
+        assert!(rounds < 1_000, "the scan never ended");
+        let asks = state.next_asks(8, now).expect("patient");
+        assert!(!asks.is_empty(), "a scan with tablets left and copies to ask asked nothing");
+        for ask in asks {
+            match failing {
+                Some((node, code)) if node == ask.node => {
+                    state.failed(&ask, failure(code), now).expect("patient");
+                }
+                _ => {
+                    let page = page_of(&ask);
+                    let answer = whole(routes, &page, 10);
+                    state.judge(&ask, &page, &answer).expect("no token");
+                    let done = answer.finished(&page);
+                    state.take(&ask, &answer, &done, true, now).expect("patient");
+                    *answered.entry(ask.node).or_default() += 1;
+                }
+            }
+        }
+    }
+    answered
+}
+
+/// A node that answers nothing, its connections lost, is asked nothing for a while and its lane is
+/// read from other copies, so its other streams do not each wait out a page first
+#[test]
+fn a_member_that_answers_nothing_has_its_lane_read_from_other_copies() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..1024u16).collect();
+    let mut state = scan(&routes, ReadLevel::One, &tablets, Vec::new());
+    let lost = routes.members[1].node;
+    let now = Instant::now();
+    let answered = drive(&mut state, &routes, Some((lost, ErrorCode::ConnectionLost)), now);
+    // the lost node answered nothing, and the others read every tablet
+    assert!(!answered.contains_key(&lost), "{answered:?}");
+    assert_eq!(answered.len(), 2, "{answered:?}");
+}
+
+/// A newer map that marks a member down deals the tablets waiting in its lane to the copies left
+#[test]
+fn a_map_that_marks_a_member_down_deals_its_lane_to_the_copies_left() {
+    let frame = frame();
+    let first = routes(&frame);
+    let tablets: TabletSet = (0..1024u16).collect();
+    let mut state = scan(&first, ReadLevel::One, &tablets, Vec::new());
+    let down = first.members[2].node;
+    // the member is down in the next map, before any page was asked of it
+    let mut newer = frame.clone();
+    newer.version += 1;
+    newer.members[2].health = "down".to_string();
+    let newer = routes(&newer);
+    state.refresh(newer.clone(), Instant::now()).expect("patient");
+    let answered = drive(&mut state, &newer, None, Instant::now());
+    assert!(!answered.contains_key(&down), "a member the map has down was asked: {answered:?}");
+    assert_eq!(answered.len(), 2, "{answered:?}");
+}

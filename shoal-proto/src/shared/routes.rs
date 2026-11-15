@@ -309,6 +309,26 @@ impl RouteTable {
             })
     }
 
+    /// The copies of a tablet a client may read: each member that is up and not quarantined, in
+    /// replica order, with the slot its copy is on
+    ///
+    /// A scan reads one of these, never a learner's, which no route names
+    /// ([F153](../../../docs/src/features/cluster-scan-driver.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    pub fn copies(&self, tablet: usize) -> impl Iterator<Item = (u16, ShardAddr)> + '_ {
+        let set = self.set(tablet);
+        set.replica_members
+            .iter()
+            .zip(set.replicas.iter())
+            .filter_map(|(member, addr)| member.map(|member| (member, *addr)))
+            .filter(move |(member, _)| {
+                self.members[usize::from(*member)].up && !self.is_quarantined(*member, tablet)
+            })
+    }
+
     /// The holder a node holding no copy of a tablet forwards to: the first that is up and not
     /// quarantined, else the primary
     ///

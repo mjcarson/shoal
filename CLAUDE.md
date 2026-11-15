@@ -1652,6 +1652,14 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_get_at_one_neve
 # first admission's
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 one_principals_waits_never_take_every_waiting_place \
     a_quorum_pages_apply_wait_is_bounded_after_its_barrier
+# a client's scan of a cluster (F153): its tablets dealt once to voter copies' lanes, followers first, each member's
+# executors read by streams that take from their own lane before any steals, a floor a group, a page below the floor held
+# at its ask dropped, one barrier a group at Quorum, refusals routed around and a member whose connections are lost
+# suspended; the state machine over synthetic routes, then the driver through the fixture, a routed client's
+cargo test -p shoal-client --lib scans::cluster
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_scan_reads_every_tablet_once_from_followers_spread_over_nodes \
+    a_quorum_scan_takes_one_barrier_a_group a_session_token_is_its_groups_floor \
+    a_scan_at_one_never_shows_an_uncommitted_write a_scans_level_is_resolved_once_at_its_start
 # and its reference cell before and after on a Zen1 host, as M24's was (m24-ab-host.sh as host.sh beside both znver1
 # builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
 ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'
@@ -2800,7 +2808,12 @@ go through `shoal`.**
   under a fresh page id**, a checkpoint over exactly the pages handed out whole, and `split(n)`. **A short or empty page
   never ends a scan**, and **its patience counts what the scan waits, never what its caller takes between pages**
   (Resolved #384). SHQL's `SCAN` and shoalctl's paging share the driver ([F146](docs/src/features/shql-scan.md));
-  `SELECT` never scans
+  `SELECT` never scans. Since [F153](docs/src/features/cluster-scan-driver.md) a client routing by topology scans a
+  cluster by a state of its own (`client/scans/cluster.rs`, synchronous and tested apart): **every unfinished tablet is
+  in exactly one place**, a lane, one page in flight or resting; **a page is judged against the floors held at its ask**
+  and dropped whole below one; **a floor never lowers** and comes from answers and tokens alone, sent under the group an
+  answer named or the route table guesses; **at `Quorum` one page in flight takes a group's barrier**; and **every
+  stream takes from its own lane before any steals**. A client pinned to its endpoints is refused a cluster's scan
 - Since [F75](docs/src/features/client-cancel.md) a result stream that ends before its answers
   are all in - dropped, timed out, or failed - cancels what it is still owed on every connection
   that owes it (`client/cancel.rs`, `cancel_owed`). A pooled connection's write half is shared

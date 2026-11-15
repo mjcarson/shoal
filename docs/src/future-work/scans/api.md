@@ -62,6 +62,12 @@ to. And the builder has `patience(time)`, how long a scan goes on asking with no
 and `reads()`, the tablets it reads. The driver learns a standalone node's executors from its pages'
 `HostedElsewhere` refusals; the route table and the copies in the diagram below are M25's.
 
+**Over a cluster, as built** ([F153](../../features/cluster-scan-driver.md)): the same surface and `.after(token)`
+as above, with `.copies(Prefer)` (followers first unless named, `Leaders` or `Voters`), `.pages_in_flight(n)` (64
+across every node unless named) and `next_page_with_facts()`, each page beside where it was asked, its floors, its
+groups' boundaries and where it began and ended in each tablet. The client has to route by topology: one pinned to its
+endpoints is refused a cluster's scan by name at its start.
+
 A running scan's **`checkpoint()`** is its resume token ([W4](cursor-and-pages.md#the-resume-token)),
 bytes a caller can store; **`client.resume(token, scan)`** carries on from it, from any client, after
 anything but a schema change of its table. Since [Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06)

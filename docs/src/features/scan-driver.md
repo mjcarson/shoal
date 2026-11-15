@@ -166,10 +166,14 @@ executor finishes every tablet its counters call empty.
 
 ## Limitations
 
-- **A standalone node only.** A cluster node grants no `CLIENT_CAP_SCANS` until
+- ~~**A standalone node only.** A cluster node grants no `CLIENT_CAP_SCANS` until
   [M25](../future-work/scans/milestones.md); a scan of one is refused by the client by name. Since
   [F151](scan-wire-version.md) a cluster's node grants it once its scans' wire version is activated, and a
-  client retires a scan connection opened before then; a page is still refused there until M25's next step.
+  client retires a scan connection opened before then; a page is still refused there until M25's next step.~~
+  Since [F153](cluster-scan-driver.md) **a client of a cluster scans it**: its tablets dealt to their copies by
+  the topology its node pushed, nothing learned by asking, each group held to its floor. What is below is the
+  standalone node's path, which a scan of one still takes; **a client pinned to its endpoints is refused a
+  cluster's scan by name** at its start.
 - **No order across tablets**, and none promised within one beyond ascending keys.
 - **A page is held whole in memory** before its rows are handed out: at most twice its bytes and a
   row, a megabyte or so by default, a stream.
@@ -189,10 +193,13 @@ executor finishes every tablet its counters call empty.
 - **A scan ended by its limit has a token that covers its whole last page**, the rows past the limit
   with it. A limit ends a scan; it is not a place to resume from.
 - **`rows` is a soft bound**, as the node's is: a page may pass it by a partition.
-- **The client keeps no floors.** A standalone node has no replicas to read behind; floors are
-  [M25](../future-work/scans/milestones.md)'s.
+- **The client keeps no floors** of a standalone node, which has no replicas to read behind; ~~floors are
+  [M25](../future-work/scans/milestones.md)'s~~ a cluster's scan keeps one a group and carries them in its token
+  since [F153](cluster-scan-driver.md).
 - **A token names tablets by twelve bits.** A scan resumed after a change of the tablet count is
   M25's concern, and the frames carry the bits for it.
+- **A token names its cluster since [F153](cluster-scan-driver.md)**, a standalone node's nil, and a scan's start
+  holds it there, so a token resumes only where it was taken.
 - ~~**A client that never reads holds its pages' draws** on the node (item 380), eight pages a
   connection at most.~~ Since [Resolved #380](../appendix/resolved/unread-scan-answers-bounded.md) it holds them
   for `scans.stall_after` at most, and its principal at most half the node's scan budget

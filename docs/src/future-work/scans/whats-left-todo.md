@@ -705,6 +705,17 @@ for to the page's deadline ([#406](../../appendix/resolved/scan-barrier-apply-bo
 a moved tablet unseen, figures lost and a deadline started again after the wait
 ([#407](../../appendix/resolved/scan-wait-path.md)). The first two were reproduced, and their tests take the count to 3,301.
 
+**F153 is built** (2026-11-15), both its boxes green ([F153](../../features/cluster-scan-driver.md)): a client routing by
+topology knows its cluster at a scan's start, and its driver deals every tablet once to a voter copy's lane, followers
+first, reads each member's executors by streams of their own, each stream taking from its own lane before any takes
+from another's, keeps a floor a group from its answers and its caller's tokens, drops a page read below the floor held
+at its ask, takes one barrier a group at `Quorum`, and sends every refusal to another copy, a newer map or a page of its
+own, a member whose connections are lost suspended for two seconds. A client pinned to its endpoints is refused a
+cluster's scan by name, and F145's standalone path and its tests are as they were. Its seventeen tests, twelve on the
+driver's state and five through the fixture, take the count to 3,318. Its fixture rows found one defect of the driver
+before it was committed: a stream looked at first took a small scan's every tablet from the lanes they were dealt to,
+so a stream now takes from its own lane before any stream steals.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -722,7 +733,7 @@ flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
     M24["✅ M24 Scans on<br>one node"]:::done
     Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
-    Amend["The plan's amendments<br>to Q38, drawn"]
+    Amend["✅ The plan's amendments<br>to Q38, drawn"]:::done
     I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
     F151["✅ F151 The scans' wire<br>version and grant"]:::done
     I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
@@ -735,8 +746,8 @@ flowchart LR
         I406["✅ Item 406: a barrier's apply waited<br>its page's whole deadline"]:::done
         I407["✅ Item 407: a waited page lost its<br>boundary, figures and deadline"]:::done
     end
-    F153a["F153 The client knows<br>its cluster"]
-    F153b["F153 The driver over<br>a cluster"]
+    F153a["✅ F153 The client knows<br>its cluster"]:::done
+    F153b["✅ F153 The driver over<br>a cluster"]:::done
     I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
     I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
     Fail["A kill, a move, a restart,<br>held to the oracle"]
@@ -1328,7 +1339,7 @@ flowchart TB
     Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
     Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
     subgraph m25steps["M25's steps and its exit"]
-        Amend["The plan's amendments<br>to Q38, drawn"]
+        Amend["✅ The plan's amendments<br>to Q38, drawn"]:::done
         I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
         F151["✅ F151 The scans' wire<br>version and grant"]:::done
         I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
@@ -1338,8 +1349,8 @@ flowchart TB
         I405["✅ Item 405: one principal's waits took<br>every waiting place of a shard"]:::done
         I406["✅ Item 406: a barrier's apply waited<br>its page's whole deadline"]:::done
         I407["✅ Item 407: a waited page lost its<br>boundary, figures and deadline"]:::done
-        F153a["F153 The client knows<br>its cluster"]
-        F153b["F153 The driver over<br>a cluster"]
+        F153a["✅ F153 The client knows<br>its cluster"]:::done
+        F153b["✅ F153 The driver over<br>a cluster"]:::done
         I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
         I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
         Fail["A kill, a move, a restart,<br>held to the oracle"]

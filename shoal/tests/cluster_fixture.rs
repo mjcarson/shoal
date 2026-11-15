@@ -31950,7 +31950,8 @@ async fn a_cluster_answers_no_scan_before_its_activation() -> Result<(), Fixture
     for key in 0..20u64 {
         write_note(&addr, key, &format!("note-{key}")).await.map_err(ok)?;
     }
-    let client = pinned(&addr).await.map_err(ok)?;
+    // a scan reads every member's copies, so its client routes by topology (F153)
+    let client = routed(&addr).await?;
     // below the version: refused by name, the scan and a page asked raw alike
     let mut scan = client.scan(cluster::schema::NoteScan::new()).start().await.map_err(ok)?;
     let below = scan.next_page().await;
@@ -31958,7 +31959,7 @@ async fn a_cluster_answers_no_scan_before_its_activation() -> Result<(), Fixture
         matches!(&below, Some(Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. }))),
         "a scan of a cluster below its scans' wire version was answered {below:?}"
     );
-    let raw = client.ask_scan_page(&note_page(&[], None, Vec::new(), 0)).await;
+    let raw = pinned(&addr).await.map_err(ok)?.ask_scan_page(&note_page(&[], None, Vec::new(), 0)).await;
     assert!(
         matches!(&raw, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })),
         "a page below the version was answered {raw:?}"
@@ -32413,6 +32414,324 @@ async fn a_quorum_pages_apply_wait_is_bounded_after_its_barrier() -> Result<(), 
     assert_eq!(refusal_of(&answer, tablet), Some(ErrorCode::Unavailable), "{answer:?}");
     assert!(took < Duration::from_secs(2), "a copy that could not apply through its barrier refused after {took:?}");
     wait_client_figure(&mut cluster, 1, "barriers", 1, Duration::from_secs(20))?;
+    Ok(())
+}
+
+/// Every note a scan of `Note` hands out, with each page's facts and the scan's figures at its end
+///
+/// # Arguments
+///
+/// * `scan` - The scan, about to start
+async fn scan_notes(
+    scan: shoal::client::scans::ScanBuilder<'_, TestDbClient, Note>,
+) -> Result<(Vec<Note>, Vec<shoal::client::scans::PageFacts>, shoal::client::scans::ScanStats), FixtureError> {
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let mut scan = scan.start().await.map_err(ok)?;
+    let mut notes = Vec::new();
+    let mut facts = Vec::new();
+    while let Some(page) = scan.next_page_with_facts().await {
+        let (rows, page) = page.map_err(ok)?;
+        notes.extend(rows);
+        facts.push(page);
+    }
+    Ok((notes, facts, scan.stats()))
+}
+
+/// A client's scan of a cluster reads every tablet once, from followers spread over every member,
+/// a leader's copy only at the scan's tail ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes of two shards at a factor of three, the scans' wire version activated, six hundred
+/// notes. A scan through a client routing by topology hands out each note once, its pages answered
+/// by all three nodes, nothing refused or dropped, and three quarters of its tablets or more read
+/// from a copy that does not lead them; a client pinned to its endpoints is refused the scan by name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_reads_every_tablet_once_from_followers_spread_over_nodes() -> Result<(), FixtureError> {
+    use shoal::shared::identity::TableId;
+    use shoal::shared::routes::RouteTable;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(2))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let keys: Vec<u64> = (0..600).collect();
+    write_notes_batch(&addr, &keys, "spread").await?;
+    let client = routed(&addr).await?;
+    let (notes, facts, stats) = scan_notes(client.scan(cluster::schema::NoteScan::new())).await?;
+    // every note once
+    let mut seen = std::collections::BTreeMap::new();
+    for note in &notes {
+        *seen.entry(note.key).or_insert(0) += 1;
+    }
+    assert_eq!(seen.len(), keys.len(), "the scan missed notes");
+    assert!(seen.values().all(|count| *count == 1), "the scan handed a note out twice");
+    assert_eq!((stats.refused, stats.dropped), (0, 0), "{stats:?}");
+    // every tablet read once, spread over every member
+    let routes = RouteTable::from_frame(&client.topology().expect("a frame")).expect("a placed frame");
+    let table = TableId::of("Note");
+    let mut tablets = std::collections::BTreeMap::new();
+    let mut nodes = std::collections::BTreeSet::new();
+    let mut from_leaders = 0usize;
+    for page in &facts {
+        let node = page.node.expect("a cluster's page names its node");
+        nodes.insert(node);
+        for read in page.tablets.iter().filter(|read| read.next.is_none()) {
+            *tablets.entry(read.tablet).or_insert(0) += 1;
+            let leader = routes.leader(table, usize::from(read.tablet)).expect("the table is framed");
+            from_leaders += usize::from(leader.node == node);
+        }
+    }
+    assert_eq!(tablets.len(), shoal::shared::placement::TABLET_COUNT, "a tablet was never finished");
+    assert!(tablets.values().all(|count| *count == 1), "a tablet was finished twice");
+    assert_eq!(nodes.len(), 3, "the scan's pages were answered by {nodes:?}");
+    assert!(
+        from_leaders * 4 < tablets.len(),
+        "{from_leaders} of {} tablets were read from their leaders",
+        tablets.len()
+    );
+    // a client pinned to its endpoints cannot scan a cluster, refused by name before any page
+    let pinned_client = pinned(&addr).await.map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+    match pinned_client.scan(cluster::schema::NoteScan::new()).start().await {
+        Err(shoal::Errors::Config(msg)) => assert!(msg.contains("pinned to its endpoints"), "{msg}"),
+        Err(other) => panic!("a pinned client's scan of a cluster was refused {other:?}"),
+        Ok(_) => panic!("a pinned client's scan of a cluster was started"),
+    }
+    Ok(())
+}
+
+/// At `Quorum` a scan takes one barrier a group: its first page of a group takes it, and every
+/// page after carries the boundary that page read the group at as its floor
+/// ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes at a factor of three, the scans' wire version activated, two hundred notes. A scan at
+/// `Quorum` reads every note, and the barriers its members count are exactly the groups its pages
+/// read, none twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quorum_scan_takes_one_barrier_a_group() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::read::ReadLevel;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let keys: Vec<u64> = (0..200).collect();
+    write_notes_batch(&addr, &keys, "quorum").await?;
+    let client = routed(&addr).await?;
+    let (notes, facts, stats) = scan_notes(client.scan(cluster::schema::NoteScan::new()).level(ReadLevel::Quorum)).await?;
+    assert_eq!(notes.len(), keys.len(), "{stats:?}");
+    // the groups its pages read
+    let groups: std::collections::BTreeSet<u64> = facts
+        .iter()
+        .flat_map(|page| page.groups.iter().map(|floor| floor.group))
+        .collect();
+    assert!(!groups.is_empty());
+    // each took one barrier: the members' count reaches it, and settles there
+    let wanted = groups.len() as u64;
+    wait_client_figure(&mut cluster, 0, "barriers", wanted, Duration::from_secs(30))?;
+    std::thread::sleep(Duration::from_secs(3));
+    let taken = wait_client_figure(&mut cluster, 0, "barriers", wanted, Duration::from_secs(5))?;
+    assert_eq!(taken, wanted, "{taken} barriers were taken for {wanted} groups");
+    Ok(())
+}
+
+/// A scan held after a write reads the write's group at or past it: a copy that has not applied it
+/// refuses the scan's page, and another copy is asked ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes at a factor of three, one shard each, through lane links, the scans' wire version
+/// activated. A note in a group node zero leads is written, node zero's appends to node one cut, and
+/// the note written again, its session token kept: node one's copy never applies it. Scans of the
+/// note's tablet from any copy held after the token, each dealt by its own draw, all read the second
+/// text, every page at or past the token's index, and one dealt to node one first counts the refusal
+/// and reads the note from another copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_token_is_its_groups_floor() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::scan::TabletSet;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let addr1 = cluster.node(1).endpoints.client.to_string();
+    let (key, _group) = key_led_by(&mut cluster, "Note", 0, 35_000)?;
+    let tablet = tablet_of(key) as u16;
+    write_note(&addr0, key, "before").await.map_err(ok)?;
+    wait_note(&addr1, key, Some("before"), Duration::from_secs(10)).await?;
+    // node one's copy left behind the second write
+    cluster.data_link(0, 1).cut();
+    let token = write_note_token(&addr0, key, "after")
+        .await
+        .map_err(ok)?
+        .expect("a committed write carries its session token");
+    let client = routed(&addr0).await?;
+    let only: TabletSet = [tablet].into_iter().collect();
+    let mut refused_once = false;
+    // any copy alike, so each scan's draw deals the tablet to node one a third of the time: forty of
+    // them miss it one time in ten million
+    for _ in 0..40 {
+        let scan = client
+            .scan(cluster::schema::NoteScan::new())
+            .tablets(only.clone())
+            .copies(shoal::shared::scan_lanes::Prefer::Voters)
+            .after(token);
+        let (notes, facts, stats) = scan_notes(scan).await?;
+        let texts: Vec<&str> = notes.iter().filter(|note| note.key == key).map(|note| note.text.as_str()).collect();
+        assert_eq!(texts, vec!["after"], "a scan held after the write read {texts:?}: {stats:?}");
+        // every page read the token's group at or past its index
+        for page in &facts {
+            for floor in page.groups.iter().filter(|floor| floor.group == token.group.0) {
+                assert!(floor.boundary >= token.index, "{page:?} read below the token at {}", token.index);
+            }
+        }
+        refused_once |= stats.refused > 0;
+        if refused_once {
+            break;
+        }
+    }
+    assert!(refused_once, "no scan of forty was dealt to the copy behind the token first");
+    cluster.data_link(0, 1).heal();
+    Ok(())
+}
+
+/// A scan at `One` never hands out a write its group has not committed, from any copy
+/// ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes at a factor of three, one shard each, through lane links, the scans' wire version
+/// activated. A note in a group node zero leads is written, then node zero's appends to both other
+/// nodes are cut and the note written again: the leader holds the second write in its log, never
+/// committed. Scans from followers, from leaders and from any copy all read the first text; once the
+/// links heal, a scan reads what was written after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_at_one_never_shows_an_uncommitted_write() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::protocol::scan::TabletSet;
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let addr2 = cluster.node(2).endpoints.client.to_string();
+    let (key, _group) = key_led_by(&mut cluster, "Note", 0, 36_000)?;
+    let tablet = tablet_of(key) as u16;
+    write_note(&addr0, key, "committed").await.map_err(ok)?;
+    wait_note(&addr2, key, Some("committed"), Duration::from_secs(10)).await?;
+    // the leader's appends cut both ways: the next write stays in its log alone
+    cluster.data_link(0, 1).cut();
+    cluster.data_link(0, 2).cut();
+    let pending = {
+        let addr0 = addr0.clone();
+        tokio::spawn(async move { write_note(&addr0, key, "uncommitted").await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let client = routed(&addr0).await?;
+    let only: TabletSet = [tablet].into_iter().collect();
+    for prefer in [Prefer::Followers, Prefer::Leaders, Prefer::Voters] {
+        let scan = client
+            .scan(cluster::schema::NoteScan::new())
+            .tablets(only.clone())
+            .level(ReadLevel::One)
+            .copies(prefer);
+        let (notes, _, stats) = scan_notes(scan).await?;
+        let texts: Vec<&str> = notes.iter().filter(|note| note.key == key).map(|note| note.text.as_str()).collect();
+        assert_eq!(texts, vec!["committed"], "a scan from {prefer:?} read {texts:?}: {stats:?}");
+    }
+    // healed, whatever the cut write came to, a write after it is read
+    cluster.data_link(0, 1).heal();
+    cluster.data_link(0, 2).heal();
+    let _ = pending.await.expect("the write's task");
+    write_note_eventually(&addr0, key, "healed", Duration::from_secs(30)).await?;
+    wait_note(&addr2, key, Some("healed"), Duration::from_secs(20)).await?;
+    let (notes, _, _) = scan_notes(client.scan(cluster::schema::NoteScan::new()).tablets(only)).await?;
+    let texts: Vec<&str> = notes.iter().filter(|note| note.key == key).map(|note| note.text.as_str()).collect();
+    assert_eq!(texts, vec!["healed"]);
+    Ok(())
+}
+
+/// A scan's level is resolved once, at its start, from its table's policy unless named, and kept by
+/// every page and its token however the policy changes under it
+/// ([F153](../../docs/src/features/cluster-scan-driver.md))
+///
+/// Three nodes at a factor of three, the scans' wire version activated, a hundred notes, `Note` read
+/// at `one`. A scan started then reads at `One`: its token says so and its pages take no barrier,
+/// though the policy is set to `quorum` after its first page. A scan started after reads at `Quorum`,
+/// its token saying so and its pages taking barriers, and so does one resumed from the first's token
+/// at `One`, reading at `One` still.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scans_level_is_resolved_once_at_its_start() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::protocol::scan::ScanToken;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let keys: Vec<u64> = (0..100).collect();
+    write_notes_batch(&addr, &keys, "level").await?;
+    let policy = cluster.node_mut(0).command("SET_TABLE_READ_POLICY Note one")?;
+    assert!(policy.get("ok").is_some(), "{policy}");
+    let client = routed(&addr).await?;
+    let version = client.topology().expect("a frame").version;
+    // started at `one`: its first page, then the policy moves to `quorum` under it
+    let mut scan = client
+        .scan(cluster::schema::NoteScan::new())
+        .page(10, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    let first = scan.next_page().await.expect("a first page").map_err(ok)?;
+    let level_of = |token: &[u8]| ScanToken::decode(token).expect("a token").identity.level;
+    assert_eq!(level_of(&scan.checkpoint()), Some(ReadLevel::One));
+    let policy = cluster.node_mut(0).command("SET_TABLE_READ_POLICY Note quorum")?;
+    assert!(policy.get("ok").is_some(), "{policy}");
+    tokio::time::timeout(Duration::from_secs(20), client.topology_changed(version))
+        .await
+        .map_err(|_| FixtureError::NotReady("the policy never reached the client".to_owned()))?
+        .map_err(ok)?;
+    let token = scan.checkpoint();
+    let mut read = first.len();
+    while let Some(page) = scan.next_page().await {
+        read += page.map_err(ok)?.len();
+    }
+    assert_eq!(read, keys.len());
+    assert_eq!(level_of(&scan.checkpoint()), Some(ReadLevel::One));
+    // no page of it took a barrier, read once the members' reports have had time to say so
+    std::thread::sleep(Duration::from_secs(3));
+    let barriers = wait_client_figure(&mut cluster, 0, "barriers", 0, Duration::from_secs(5))?;
+    assert_eq!(barriers, 0, "a scan started at one took {barriers} barriers");
+    // a scan resumed from its token reads at `One` still
+    let resumed = client.scan(cluster::schema::NoteScan::new()).resume_from(&token).map_err(ok)?;
+    let (_, _, _) = scan_notes(resumed).await?;
+    std::thread::sleep(Duration::from_secs(2));
+    let barriers = wait_client_figure(&mut cluster, 0, "barriers", 0, Duration::from_secs(5))?;
+    assert_eq!(barriers, 0, "a scan resumed at one took {barriers} barriers");
+    // a scan started now reads at `Quorum`, and takes them
+    let mut scan = client.scan(cluster::schema::NoteScan::new()).start().await.map_err(ok)?;
+    let mut read = 0;
+    while let Some(page) = scan.next_page().await {
+        read += page.map_err(ok)?.len();
+    }
+    assert_eq!(read, keys.len());
+    assert_eq!(level_of(&scan.checkpoint()), Some(ReadLevel::Quorum));
+    wait_client_figure(&mut cluster, 0, "barriers", 1, Duration::from_secs(30))?;
     Ok(())
 }
 

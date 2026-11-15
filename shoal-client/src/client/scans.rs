@@ -24,6 +24,13 @@
 //!
 //! **Every ask has a fresh page id**, so a late answer or a cancel of an ask given up never meets
 //! the ask after it; and a scan that is dropped cancels the pages it has in flight.
+//!
+//! A client of a cluster knows its members from the topology its node pushed, so it learns nothing
+//! by asking: its tablets are dealt once to their copies, followers first, a lane a member, and each
+//! member's executors read their lanes in pages of their own, each group held to its floor
+//! ([F153](../../../docs/src/features/cluster-scan-driver.md), `scans/cluster.rs`).
+
+mod cluster;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -34,27 +41,30 @@ use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use kanal::{AsyncReceiver, AsyncSender};
+use tracing::instrument;
 use rkyv::bytecheck::CheckBytes;
 use rkyv::util::AlignedVec;
 use rkyv::Archive;
 use shoal_channel::KeptReceiver;
 use uuid::Uuid;
 
+use self::cluster::{ClusterAsk, ClusterState, Judged};
 use super::cancel::{Canceller, ScanPlace};
 use super::{cancel_owed, receive_failed, retriable, routing, ClientMsg, Shoal, ShoalConnectionManager, Waiter};
 use shoal_proto::client::Errors;
 use shoal_proto::shared::checksum::crc64;
 use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow, PARTITION_LAYOUT};
-use shoal_proto::shared::placement::{TABLET_BITS, TABLET_COUNT};
+use shoal_proto::shared::placement::{tablet_of, TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
-use shoal_proto::shared::protocol::read::ReadLevel;
+use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::protocol::scan::{
-    PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanIdentity,
-    ScanPage, ScanTarget, ScanToken, TabletSet, CLIENT_CAP_SCANS, SCAN_MAX_CURSORS,
+    PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
+    ScanPage, ScanTarget, ScanToken, TabletSet, TokenError, CLIENT_CAP_SCANS, SCAN_MAX_CURSORS,
     SCAN_PAGES_A_CONNECTION,
 };
 use shoal_proto::shared::protocol::ProtocolError;
-use shoal_proto::shared::identity::TableId;
+use shoal_proto::shared::identity::{NodeId, TableId};
+use shoal_proto::shared::scan_lanes::Prefer;
 use shoal_proto::shared::queries::{ScanSpec, ShqlScan, TableScan};
 use shoal_proto::shared::responses::ArchivedGetRows;
 use shoal_proto::shared::traits::{QuerySupport, RkyvSupport, ShoalProjection, ShoalTableSupport};
@@ -78,6 +88,21 @@ pub const DEFAULT_SCAN_PATIENCE: Duration = Duration::from_secs(60);
 /// How long one page's answer is waited for before the ask is given up and made again
 const PAGE_WAIT: Duration = Duration::from_secs(45);
 
+/// What a cluster's page asks of its shard's time: the node's own default, named so the client knows
+/// what it waits for ([F153](../../../../docs/src/features/cluster-scan-driver.md))
+const CLUSTER_PAGE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How much longer than its deadline a cluster's page is waited for before its tablets are asked of
+/// another copy: its wait for a place in its shard's class and its body's way across the network
+const CLUSTER_PAGE_MARGIN: Duration = Duration::from_secs(10);
+
+/// How long a scan waits at its start to hear what its node pushes, past which it takes the node to
+/// be one that pushes nothing, as a standalone node of a build before maps
+const ROUTES_WAIT: Duration = Duration::from_secs(5);
+
+/// The most session tokens a scan is held after: one a write it must see
+pub const SCAN_MAX_SESSION_TOKENS: usize = 16;
+
 /// How many connections a page's ask retires for being granted no scans before it ends its scan by
 /// name: past a pool's connections, so every connection opened before a cluster activated its
 /// scans' wire version is retired and a fresh one tried ([F151](../../../../docs/src/features/scan-wire-version.md))
@@ -97,6 +122,7 @@ const SHARED_PLACES_LOOKED_AT: usize = MAX_PAGES_IN_FLIGHT / SCAN_PAGES_A_CONNEC
 /// burst of asks opens connections one by one. The looking is a task of its own, so it ends whether
 /// or not its scan is polled again: a scan whose caller paused never holds another's search
 /// ([item 394](../../../../docs/src/appendix/resolved/scan-place-search-on-its-own.md)).
+#[derive(Clone)]
 pub(crate) struct ScanPlaces {
     /// Told whenever a page gives its place back, which an ask that found none waits on
     freed: Arc<tokio::sync::Notify>,
@@ -191,10 +217,27 @@ impl AskFront {
         // a connection set apart for scans, so a page's data frames are ahead of no small answer and
         // its node's pace on the link holds back no object's answer (F147)
         let pool = client.scan_pool.as_ref().unwrap_or(&client.pool).clone();
-        let places = &client.scan_places;
+        Self::with(client, pool, client.scan_pool.is_some(), &client.scan_places)
+    }
+
+    /// What a page's front needs to ask it on one pool's connections, a node's own
+    /// ([F153](../../../../docs/src/features/cluster-scan-driver.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The client
+    /// * `pool` - The pool the page's connection comes from
+    /// * `apart` - Whether that pool is the scans' own
+    /// * `places` - Where the pool's connections hold their pages' places
+    fn with<S: QuerySupport>(
+        client: &Shoal<S>,
+        pool: bb8::Pool<ShoalConnectionManager>,
+        apart: bool,
+        places: &ScanPlaces,
+    ) -> Self {
         AskFront {
             pool,
-            apart: client.scan_pool.is_some(),
+            apart,
             freed: places.freed.clone(),
             choosing: places.choosing.clone(),
             looked_at: places.looked_at,
@@ -212,19 +255,20 @@ impl AskFront {
     /// # Arguments
     ///
     /// * `page` - The page
+    /// * `wait` - How long the page waits for a place and for its frame's write
     ///
     /// # Errors
     ///
     /// No connection with room within the page's wait, a connection not granted scans, or a frame
     /// that could not be written.
-    async fn write(self, page: ScanPage) -> Result<Written, Errors> {
+    async fn write(self, page: ScanPage, wait: Duration) -> Result<Written, Errors> {
         let mut id = page.page;
         // what an ask given up at its wait is refused as: nothing of it was handed on
         let stalled = |during: &str| Errors::Server {
             query_id: Some(page.page),
             index: None,
             code: ErrorCode::Timeout,
-            msg: format!("a scan's page made no progress for {PAGE_WAIT:?} {during}"),
+            msg: format!("a scan's page made no progress for {wait:?} {during}"),
         };
         // a connection with room for the page, since its node serves a connection no more than its
         // bound of pages and sheds the rest (item 386), and one granted scans
@@ -236,7 +280,7 @@ impl AskFront {
                 self.choosing.clone(),
                 self.looked_at,
             );
-            let Ok(placed) = tokio::time::timeout(PAGE_WAIT, search).await else {
+            let Ok(placed) = tokio::time::timeout(wait, search).await else {
                 return Err(stalled("waiting for a connection with room for it"));
             };
             let (conn, place) = placed?;
@@ -283,7 +327,7 @@ impl AskFront {
             armed: true,
         };
         let head = page.encode(self.peer_max_frame_bytes.load(std::sync::atomic::Ordering::Relaxed))?;
-        match tokio::time::timeout(PAGE_WAIT, conn.shared.write(&mut [IoSlice::new(&head)])).await {
+        match tokio::time::timeout(wait, conn.shared.write(&mut [IoSlice::new(&head)])).await {
             Ok(written) => written?,
             Err(_) => {
                 // a server that stopped reading holds every page on the connection
@@ -438,6 +482,16 @@ pub struct ScanBuilder<'a, S: QuerySupport, T> {
     per_shard: usize,
     /// How long it goes on asking with no page answered
     patience: Duration,
+    /// The floors it begins with, a token's when it goes on from one
+    floors: Vec<ScanFloor>,
+    /// The writes it is held after, each by its session token
+    tokens: Vec<SessionToken>,
+    /// Which copies of a cluster's tablets it reads from first
+    prefer: Prefer,
+    /// The most pages it has in flight at once, across every node
+    pages_in_flight: usize,
+    /// The cluster the token it goes on from was taken in, which its start holds the scan to
+    resumed_cluster: Option<Uuid>,
 }
 
 /// What reads a page's body into the rows a scan hands out
@@ -523,6 +577,12 @@ pub struct ScanStats {
     pub hosted_elsewhere: u64,
     /// The pages that ended inside a partition too large for one
     pub cut: u64,
+    /// The pages dropped whole, a group's boundary below the floor the scan held when it asked them,
+    /// and asked again with it ([F153](../../../../docs/src/features/cluster-scan-driver.md))
+    pub dropped: u64,
+    /// The tablets a cluster's page refused or failed for, each then asked of another copy, a newer
+    /// map's, or the same node's executor that hosts it
+    pub refused: u64,
     /// The streams the scan made: one over the tablets it began with, one for each set of
     /// tablets a page refused as another executor's, and each share of a settled stream
     pub streams: u64,
@@ -541,6 +601,47 @@ struct ScanStream {
     wait: Duration,
 }
 
+/// What one page of a scan was, beside the rows it handed out, for a test or a tool that holds a
+/// scan to its contract ([F153](../../../../docs/src/features/cluster-scan-driver.md))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageFacts {
+    /// The node it was asked of, or none for the client's endpoints
+    pub node: Option<NodeId>,
+    /// The slot whose copies it read, on a cluster
+    pub slot: Option<u16>,
+    /// When the scan asked it
+    pub asked: Instant,
+    /// When its whole answer was in
+    pub answered: Instant,
+    /// The floors it carried
+    pub floors: Vec<ScanFloor>,
+    /// Each group it read and the boundary it read it at, none on a standalone node
+    pub groups: Vec<ScanFloor>,
+    /// Each tablet it read, ascending: those it finished and the one it stopped in
+    pub tablets: Vec<TabletFacts>,
+}
+
+/// One tablet a page read
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabletFacts {
+    /// The tablet
+    pub tablet: u16,
+    /// The group its page read it in, once an answer has named it
+    pub group: Option<u64>,
+    /// The key its page began after: the cursor the page carried for it, or none for its first page
+    pub after: Option<u64>,
+    /// The key its next page begins after, or none once it is walked
+    pub next: Option<u64>,
+}
+
+/// Where a page was asked: one of a standalone node's streams, or of a cluster's
+enum Origin {
+    /// A stream learning its node's executors
+    Stream(ScanStream),
+    /// A stream of a cluster's member
+    Cluster(ClusterAsk),
+}
+
 /// A page that came back, read and waiting to be handed out
 struct ReadyPage<T> {
     /// The page that was asked
@@ -549,14 +650,18 @@ struct ReadyPage<T> {
     answer: ScanAnswer,
     /// Its rows
     rows: Vec<T>,
+    /// What it was
+    facts: PageFacts,
 }
 
-/// What one ask of a page came to, with the stream that asked it
+/// What one ask of a page came to, with where it was asked
 struct Asked {
-    /// The stream
-    stream: ScanStream,
+    /// Where it was asked
+    origin: Origin,
     /// The page it asked
     page: ScanPage,
+    /// When it was asked
+    at: Instant,
     /// Its answer, its body and the longest data frame the body came in
     outcome: Result<(ScanAnswer, AlignedVec, u32), Errors>,
 }
@@ -590,6 +695,14 @@ pub struct Scan<'a, S: QuerySupport, T> {
     buffer: VecDeque<T>,
     /// The page last handed out, which a checkpoint does not cover until its last row is taken
     uncounted: Option<(ScanPage, ScanAnswer)>,
+    /// What the page last handed out was
+    facts: Option<PageFacts>,
+    /// A cluster's scan: its lanes, streams and floors; none for a standalone node's
+    cluster: Option<ClusterState>,
+    /// The most pages it has in flight at once, across every node
+    pages_in_flight: usize,
+    /// The newest topology version a cluster's scan has been woken by
+    map_seen: u64,
     /// How many of its rows `next` has handed out
     partial: usize,
     /// The tablets not finished by the pages handed out, which a checkpoint names
@@ -738,6 +851,11 @@ impl<S: QuerySupport> Shoal<S> {
             id: Uuid::now_v7(),
             per_shard: DEFAULT_STREAMS_PER_SHARD,
             patience: DEFAULT_SCAN_PATIENCE,
+            floors: Vec::new(),
+            tokens: Vec::new(),
+            prefer: Prefer::default(),
+            pages_in_flight: MAX_PAGES_IN_FLIGHT,
+            resumed_cluster: None,
         }
     }
 
@@ -772,17 +890,59 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
     /// # Errors
     ///
     /// A token that is damaged, of a version this client does not read, or taken from another
-    /// scan, by name, before any page is sent.
+    /// scan, by name, before any page is sent; one taken in another cluster is refused by the
+    /// scan's start, which is when the client knows its cluster.
     pub fn resume_from(mut self, token: &[u8]) -> Result<Self, Errors> {
         let token = ScanToken::decode(token)?;
         self.level = token.identity.level;
-        // held to what this scan is, by this client's own build of the table
-        let (identity, _) = self.identity()?;
+        // held to what this scan is, by this client's own build of the table; its cluster is held
+        // to the one the client reaches once the scan starts (F153)
+        let (identity, _) = self.identity(token.identity.cluster, self.level)?;
         token.resumes(&identity)?;
+        self.resumed_cluster = Some(token.identity.cluster);
         self.id = token.scan;
         self.tablets = token.unfinished;
         self.cursors = token.cursors;
+        self.floors = token.floors;
         Ok(self)
+    }
+
+    /// Hold the scan after a write: every page reads the write's group at or past it, so the write
+    /// is seen if its partition is read at all ([F153](../../../../docs/src/features/cluster-scan-driver.md))
+    ///
+    /// At most [`SCAN_MAX_SESSION_TOKENS`]; a token of another cluster or another table is refused
+    /// at the scan's start, before any page is sent.
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The write's session token, from its answer
+    #[must_use]
+    pub fn after(mut self, token: SessionToken) -> Self {
+        self.tokens.push(token);
+        self
+    }
+
+    /// Read a cluster's tablets from these copies first: followers unless named
+    /// ([X38](../../../../docs/src/future-work/scans/copies-two-ways.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `prefer` - Which copies
+    #[must_use]
+    pub fn copies(mut self, prefer: Prefer) -> Self {
+        self.prefer = prefer;
+        self
+    }
+
+    /// Have at most this many pages in flight at once across every node, 64 unless named
+    ///
+    /// # Arguments
+    ///
+    /// * `pages` - The pages, at least one
+    #[must_use]
+    pub fn pages_in_flight(mut self, pages: usize) -> Self {
+        self.pages_in_flight = pages.max(1);
+        self
     }
 
     /// Read each page at a level, the table's read policy unless named
@@ -887,10 +1047,16 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
                         .cloned()
                         .collect(),
                     tablets,
-                    // each part is a scan of its own, checkpointed apart
+                    // each part is a scan of its own, checkpointed apart, held to the same floors
+                    // and writes as the scan it was cut from
                     id: Uuid::now_v7(),
                     per_shard: self.per_shard,
                     patience: self.patience,
+                    floors: self.floors.clone(),
+                    tokens: self.tokens.clone(),
+                    prefer: self.prefer,
+                    pages_in_flight: self.pages_in_flight,
+                    resumed_cluster: self.resumed_cluster,
                 }
             })
             .collect()
@@ -900,11 +1066,16 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
 impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
     /// What the scan is, and its spec archived, by this client's own build of its table
     ///
+    /// # Arguments
+    ///
+    /// * `cluster` - The cluster it reads, nil for a standalone node
+    /// * `level` - The level its pages are read at, or none for the node's policy
+    ///
     /// # Errors
     ///
     /// A scan this client cannot ask: of a table its schema does not have, or in partitions with
     /// a filter or a projection.
-    fn identity(&self) -> Result<(ScanIdentity, Vec<u8>), Errors> {
+    fn identity(&self, cluster: Uuid, level: Option<ReadLevel>) -> Result<(ScanIdentity, Vec<u8>), Errors> {
         let what = &self.what;
         let Some(fingerprint) = S::table_fingerprint_of(what.table) else {
             return Err(Errors::Config(format!(
@@ -926,10 +1097,10 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         };
         let identity = ScanIdentity {
             kind: ScanTarget::Table,
-            level: self.level,
+            level,
             body,
-            // a standalone node is no cluster's
-            cluster: Uuid::nil(),
+            // a standalone node is no cluster's, and is named nil
+            cluster,
             target: what.table.0,
             fingerprint,
             spec_digest: crc64(&spec),
@@ -938,30 +1109,123 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         Ok((identity, spec))
     }
 
+    /// Refuse the session tokens this scan cannot be held after, before any page is sent
+    ///
+    /// # Arguments
+    ///
+    /// * `cluster` - The cluster the scan reads, nil for a standalone node
+    ///
+    /// # Errors
+    ///
+    /// More tokens than a scan holds or one of another table, `InvalidRequest`; one of another
+    /// cluster, or any on a standalone node, `WrongCluster`.
+    fn refuse_tokens(&self, cluster: Uuid) -> Result<(), Errors> {
+        // what a token this scan cannot hold is refused as, by name
+        let refused = |code: ErrorCode, msg: String| Errors::Server {
+            query_id: None,
+            index: None,
+            code,
+            msg,
+        };
+        if self.tokens.len() > SCAN_MAX_SESSION_TOKENS {
+            return Err(refused(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "a scan is held after at most {SCAN_MAX_SESSION_TOKENS} session tokens, and this one names {}",
+                    self.tokens.len()
+                ),
+            ));
+        }
+        for token in &self.tokens {
+            if token.table != self.what.table {
+                return Err(refused(
+                    ErrorCode::InvalidRequest,
+                    format!("a session token of another table was named for a scan of {}", self.what.table_name),
+                ));
+            }
+            // a standalone node commits no write in a group, so no token binds its scan
+            if cluster.is_nil() || token.cluster.0 != cluster {
+                return Err(refused(
+                    ErrorCode::WrongCluster,
+                    "a session token was taken in another cluster than the one this scan reads".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Begin the scan: its rows with `next`, or a whole page of them with `next_page`
     ///
     /// # Errors
     ///
-    /// A scan this client cannot ask, or a client that sends no queries.
+    /// A scan this client cannot ask, a client that sends no queries, a token taken in another
+    /// cluster, a session token this scan cannot be held after, or a client of a cluster pinned to
+    /// its endpoints, each by name before any page is sent.
+    #[instrument(name = "ScanBuilder::start", skip_all, err(Debug))]
     pub async fn start(self) -> Result<Scan<'a, S, T>, Errors> {
         // a client presenting an ancestor's fingerprint asks no scan either
         self.client.refuse_queries()?;
-        let (identity, spec) = self.identity()?;
+        // whether it reads a cluster, from what the client's node pushed it (F153)
+        let routes = self.client.scan_routes(ROUTES_WAIT).await;
+        let cluster = routes.as_ref().map_or(Uuid::nil(), |routes| routes.cluster.0);
+        // a token is held to the cluster it was taken in, which only now is known
+        if self.resumed_cluster.is_some_and(|resumed| resumed != cluster) {
+            return Err(Errors::ScanToken(TokenError::WrongCluster));
+        }
+        self.refuse_tokens(cluster)?;
+        // a cluster's scan reads at one level throughout, its table's policy unless named, resolved
+        // once here so a policy changed under it changes none of its pages (Q38)
+        let level = match &routes {
+            Some(routes) => Some(self.level.unwrap_or(if routes.strong_reads(self.what.table) {
+                ReadLevel::Quorum
+            } else {
+                ReadLevel::One
+            })),
+            None => self.level,
+        };
+        let (identity, spec) = self.identity(cluster, level)?;
         let cursors: BTreeMap<u16, ScanCursor> = self
             .cursors
             .into_iter()
             .filter(|cursor| self.tablets.contains(cursor.tablet()))
             .map(|cursor| (cursor.tablet(), cursor))
             .collect();
-        // one stream over every tablet, which learns the node's executors as its pages come back
-        let idle = if self.tablets.is_empty() {
-            Vec::new()
-        } else {
-            vec![ScanStream {
-                tablets: self.tablets.clone(),
-                settled: false,
-                wait: Duration::ZERO,
-            }]
+        let (idle, cluster) = match routes {
+            // a cluster's tablets dealt to their members' copies, each member's executors read by
+            // streams of their own, so nothing is learned by asking; a client pinned to its endpoints
+            // could only ask the nodes it was given, which hold some of the copies
+            Some(routes) => {
+                if self.client.router.is_none() {
+                    return Err(Errors::Config(
+                        "a client pinned to its endpoints cannot scan a cluster: a scan reads every \
+                         member's copies, so its client has to route by topology"
+                            .to_owned(),
+                    ));
+                }
+                let state = ClusterState::new(
+                    routes,
+                    self.what.table,
+                    level.unwrap_or(ReadLevel::One),
+                    self.prefer,
+                    self.id,
+                    &self.tablets,
+                    &self.floors,
+                    self.tokens,
+                    self.per_shard,
+                    self.patience,
+                );
+                (Vec::new(), Some(state))
+            }
+            // one stream over every tablet, which learns the node's executors as its pages come back
+            None if self.tablets.is_empty() => (Vec::new(), None),
+            None => (
+                vec![ScanStream {
+                    tablets: self.tablets.clone(),
+                    settled: false,
+                    wait: Duration::ZERO,
+                }],
+                None,
+            ),
         };
         Ok(Scan {
             client: self.client,
@@ -976,6 +1240,10 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
             ready: VecDeque::new(),
             buffer: VecDeque::new(),
             uncounted: None,
+            facts: None,
+            map_seen: cluster.as_ref().map_or(0, ClusterState::version),
+            cluster,
+            pages_in_flight: self.pages_in_flight,
             partial: 0,
             handed: self.tablets,
             limit: self.what.limit,
@@ -1047,9 +1315,45 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             identity: self.identity,
             unfinished: self.handed.clone(),
             cursors: self.handed_cursors.values().cloned().collect(),
-            floors: Vec::new(),
+            // every floor a cluster's scan holds: a page not handed out yet only raised one to a
+            // boundary some copy reached, which binds a resumed scan no lower than this one
+            floors: self.checkpoint_floors(),
         }
         .encode()
+    }
+
+    /// The floors a checkpoint keeps: every group's the scan holds, at most a token's worth, the
+    /// highest groups' kept when a scan has met more groups than a token holds
+    fn checkpoint_floors(&self) -> Vec<ScanFloor> {
+        let mut floors = self.cluster.as_ref().map(ClusterState::floors).unwrap_or_default();
+        // a scan whose tablets moved under it again and again may hold more groups than a token can
+        if floors.len() > TABLET_COUNT {
+            floors.drain(..floors.len() - TABLET_COUNT);
+        }
+        floors
+    }
+
+    /// The scan's next page of rows, whole, with what the page was, or none once it has ended
+    ///
+    /// For a test or a tool that holds a scan to its contract: where the page was asked, the floors
+    /// it carried, each group's boundary and where it began and ended in each tablet
+    /// ([F153](../../../../docs/src/features/cluster-scan-driver.md)). Rows a call of `next` left of the
+    /// page before are handed out first with that page's facts.
+    pub async fn next_page_with_facts(&mut self) -> Option<Result<(Vec<T>, PageFacts), Errors>> {
+        if !self.buffer.is_empty() {
+            let rest = std::mem::take(&mut self.buffer).into();
+            let facts = self.facts.clone();
+            self.count();
+            return facts.map(|facts| Ok((rest, facts)));
+        }
+        let page = self.take_page().await;
+        let facts = self.facts.clone();
+        // handed out whole at once
+        self.count();
+        match page? {
+            Ok(rows) => facts.map(|facts| Ok((rows, facts))),
+            Err(error) => Some(Err(error)),
+        }
     }
 
     /// How many rows `next` has handed out past the scan's checkpoint: those of the page it is
@@ -1104,17 +1408,55 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             if self.done {
                 return None;
             }
-            self.launch();
+            if let Err(error) = self.launch() {
+                self.end();
+                return Some(Err(error));
+            }
             // the scan's patience counts what it waits, from here, never what its caller took
             // between pages: pages asked before a caller's pause are settled only now (Resolved #384)
             if !waited {
                 self.progressed = Instant::now();
                 waited = true;
             }
-            // nothing in flight and nothing left to ask: every tablet is finished
-            let Some(asked) = self.flight.next().await else {
-                self.done = true;
-                return None;
+            let asked = match self.cluster.as_ref() {
+                // a cluster's scan waits for a page, or for a tablet's rest or a stream's wait to end,
+                // or for a newer map, which may give a resting tablet a copy to ask
+                Some(state) => {
+                    if state.done() && self.flight.is_empty() {
+                        self.done = true;
+                        return None;
+                    }
+                    let wake = state.next_wake();
+                    let watch = state.resting() || self.flight.is_empty();
+                    // nothing in flight and nothing to wait for, with tablets unfinished, would never end
+                    if self.flight.is_empty() && wake.is_none() {
+                        self.end();
+                        return Some(Err(Errors::Config(
+                            "a scan of a cluster has tablets left that no stream of it can ask".to_owned(),
+                        )));
+                    }
+                    let (client, seen) = (self.client, self.map_seen.max(state.version()));
+                    tokio::select! {
+                        Some(asked) = self.flight.next() => Some(asked),
+                        () = sleep_until(wake) => None,
+                        reached = map_after(client, seen, watch) => {
+                            self.map_seen = reached;
+                            None
+                        }
+                    }
+                }
+                // nothing in flight and nothing left to ask: every tablet is finished
+                None => match self.flight.next().await {
+                    Some(asked) => Some(asked),
+                    None => {
+                        self.done = true;
+                        return None;
+                    }
+                },
+            };
+            // woken to ask again
+            let Some(asked) = asked else {
+                continue;
             };
             if let Err(error) = self.settle(asked) {
                 // a refusal ends the scan, and the pages it had in flight are cancelled
@@ -1140,6 +1482,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     fn hand_out(&mut self, page: ReadyPage<T>) -> Vec<T> {
         let mut rows = page.rows;
         self.uncounted = Some((page.asked, page.answer));
+        self.facts = Some(page.facts);
         if let Some(limit) = &mut self.limit {
             // truncation cannot matter: a page's rows are far below what a usize holds
             #[allow(clippy::cast_possible_truncation)]
@@ -1154,7 +1497,15 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     }
 
     /// Ask a page for every stream that has none in flight
-    fn launch(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// A cluster's tablet past its patience with no copy that can be asked.
+    fn launch(&mut self) -> Result<(), Errors> {
+        // a cluster's scan asks by its own state
+        if self.cluster.is_some() {
+            return self.launch_cluster();
+        }
         // the tablets pages refused as another executor's are a stream of their own
         if !self.unplaced.is_empty() {
             self.idle.push(ScanStream {
@@ -1164,7 +1515,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             });
             self.stats.streams += 1;
         }
-        while self.flight.len() < MAX_PAGES_IN_FLIGHT {
+        while self.flight.len() < self.pages_in_flight {
             let Some(stream) = self.idle.pop() else {
                 break;
             };
@@ -1179,9 +1530,92 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
                 if !stream.wait.is_zero() {
                     tokio::time::sleep(stream.wait).await;
                 }
+                let at = Instant::now();
                 let outcome = ask(client, &page).await;
-                Asked { stream, page, outcome }
+                Asked {
+                    origin: Origin::Stream(stream),
+                    page,
+                    at,
+                    outcome,
+                }
             }));
+        }
+        Ok(())
+    }
+
+    /// Ask a page for every stream of a cluster's scan that has none in flight and may ask, on the
+    /// node its copies are on, by the newest map the client holds
+    ///
+    /// # Errors
+    ///
+    /// A tablet past its patience with no copy that can be asked.
+    fn launch_cluster(&mut self) -> Result<(), Errors> {
+        let now = Instant::now();
+        let room = self.pages_in_flight.saturating_sub(self.flight.len());
+        let Some(state) = self.cluster.as_mut() else {
+            return Ok(());
+        };
+        // a newer map deals the tablets that rested again at once
+        if let Some(routes) = self.client.newer_routes(state.version()) {
+            state.refresh(routes, now)?;
+        }
+        let asks = state.next_asks(room, now)?;
+        self.stats.streams = state.streams();
+        for ask in asks {
+            let page = self.cluster_page(&ask);
+            let client = self.client;
+            self.flight.push(Box::pin(async move {
+                let at = Instant::now();
+                let outcome = ask_on(client, &page, Some(ask.node), CLUSTER_PAGE_DEADLINE + CLUSTER_PAGE_MARGIN).await;
+                Asked {
+                    origin: Origin::Cluster(ask),
+                    page,
+                    at,
+                    outcome,
+                }
+            }));
+        }
+        Ok(())
+    }
+
+    /// The page a cluster's stream asks: its tablets, where the scan stands in each read part way,
+    /// the floors of their groups and whether it asks for them
+    ///
+    /// # Arguments
+    ///
+    /// * `ask` - What the scan's state asks
+    fn cluster_page(&self, ask: &ClusterAsk) -> ScanPage {
+        // every tablet's cursor, which a batch of at most a page's cursors always carries whole
+        let cursors: Vec<ScanCursor> = self
+            .cursors
+            .values()
+            .filter(|cursor| ask.tablets.contains(cursor.tablet()))
+            .cloned()
+            .collect();
+        ScanPage {
+            // a fresh id every ask, so an ask given up never meets the one after it
+            page: Uuid::now_v7(),
+            scan: self.id,
+            target: self.identity.target,
+            fingerprint: self.identity.fingerprint,
+            layout: self.identity.layout,
+            kind: self.identity.kind,
+            level: self.identity.level,
+            body: self.identity.body,
+            // truncation cannot happen: the tablet bits are twelve
+            #[allow(clippy::cast_possible_truncation)]
+            tablet_bits: TABLET_BITS as u8,
+            groups: ask.groups,
+            rows: self.bounds.0,
+            answer_bytes: self.bounds.1,
+            work: self.bounds.2,
+            // truncation cannot happen: the deadline is seconds
+            #[allow(clippy::cast_possible_truncation)]
+            deadline_ms: CLUSTER_PAGE_DEADLINE.as_millis() as u32,
+            tablets: ask.tablets.clone(),
+            cursors,
+            floors: ask.floors.clone(),
+            spec: self.spec.as_ref().clone(),
         }
     }
 
@@ -1242,7 +1676,191 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     /// What ends the scan: a refusal no later ask would be answered differently, an answer that
     /// cannot be right, or no page answered for the scan's patience.
     fn settle(&mut self, asked: Asked) -> Result<(), Errors> {
-        let Asked { mut stream, page, outcome } = asked;
+        let Asked { origin, page, at, outcome } = asked;
+        match origin {
+            Origin::Stream(stream) => self.settle_stream(stream, page, at, outcome),
+            Origin::Cluster(ask) => self.settle_cluster(&ask, page, at, outcome),
+        }
+    }
+
+    /// Read a page's body into its rows, every chunk of it validated or none of its rows handed on
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page that was asked
+    /// * `answer` - Its answer, already held to it
+    /// * `body` - Its body
+    ///
+    /// # Errors
+    ///
+    /// A body that is not what its answer describes.
+    fn read_rows(&self, page: &ScanPage, answer: &ScanAnswer, body: AlignedVec) -> Result<Vec<T>, Errors> {
+        let expect = PageExpect {
+            layout: answer.layout,
+            body_len: answer.body_len,
+            chunks: answer.chunks,
+            partitions: answer.partitions_out,
+            rows: answer.rows_out,
+            reached: answer.reached,
+            max_body: page_body_bound(page),
+            cut: !answer.position.is_empty(),
+        };
+        self.read.read(answer.body, body, &expect)
+    }
+
+    /// Count what a page read into the scan's figures
+    ///
+    /// # Arguments
+    ///
+    /// * `answer` - Its answer
+    /// * `rows` - The rows it handed the scan
+    /// * `bytes` - Its body's bytes
+    /// * `longest` - The longest data frame its body came in
+    fn count_page(&mut self, answer: &ScanAnswer, rows: usize, bytes: u64, longest: u32) {
+        self.stats.pages += 1;
+        self.stats.rows += rows as u64;
+        self.stats.bytes += bytes;
+        self.stats.rows_read += u64::from(answer.rows_read);
+        self.stats.cut += u64::from(!answer.position.is_empty());
+        self.stats.longest_frame = self.stats.longest_frame.max(longest);
+    }
+
+    /// Take in what one ask of a cluster's page came to: the page read and queued to be handed out,
+    /// dropped below a floor, or its tablets sent where its failure sends them
+    ///
+    /// # Arguments
+    ///
+    /// * `ask` - What the scan's state asked
+    /// * `page` - The page
+    /// * `at` - When it was asked
+    /// * `outcome` - Its answer, its body and the longest data frame the body came in, or its failure
+    ///
+    /// # Errors
+    ///
+    /// What ends the scan: a refusal no later ask would be answered differently, an answer that
+    /// cannot be right, a token of another lineage, a tablet no copy answered for the scan's
+    /// patience, or no page moving it on for that long.
+    fn settle_cluster(
+        &mut self,
+        ask: &ClusterAsk,
+        page: ScanPage,
+        at: Instant,
+        outcome: Result<(ScanAnswer, AlignedVec, u32), Errors>,
+    ) -> Result<(), Errors> {
+        let now = Instant::now();
+        let state = self.cluster.as_mut().expect("a cluster's page is settled by its scan's state");
+        let (answer, body, longest) = match outcome {
+            Ok(answered) => answered,
+            // shed, unanswered, cut off part way or refused whole: nothing of it was handed on, so
+            // its tablets are asked again where its failure sends them, under a fresh id
+            Err(error) => {
+                self.stats.asked_again += 1;
+                self.stats.refused += ask.tablets.len() as u64;
+                state.failed(ask, error, now)?;
+                return self.patient(&page);
+            }
+        };
+        // held to the page that asked it before anything of its body is read, by the bound its
+        // reader held the body to before allocating it (item 388)
+        answer
+            .check_against(&page, page_body_bound(&page))
+            .map_err(|why| Errors::Protocol(ProtocolError::MalformedScan(why)))?;
+        // a group read below the floor the scan held when it asked drops the page whole (P21)
+        if state.judge(ask, &page, &answer)? == Judged::Dropped {
+            self.stats.dropped += 1;
+            self.stats.asked_again += 1;
+            return self.patient(&page);
+        }
+        // the groups its tablets were read in, before the tablets it finished are forgotten
+        let groups: BTreeMap<u16, u64> = page
+            .tablets
+            .iter()
+            .filter_map(|tablet| state.group_of(tablet).map(|group| (tablet, group)))
+            .collect();
+        // every chunk of the body validated, or none of its rows is handed on
+        let bytes = body.len() as u64;
+        let rows = self.read_rows(&page, &answer, body)?;
+        // where the scan stands in this page's tablets after it
+        let finished = answer.finished(&page);
+        let cursor = answer.cursor();
+        let moved = !finished.is_empty()
+            || !answer.refusals.is_empty()
+            || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
+        for tablet in finished.iter() {
+            self.cursors.remove(&tablet);
+        }
+        let facts = facts_of(&page, &answer, at, now, Some((ask.node, ask.slot)), |tablet| {
+            groups.get(&tablet).copied()
+        });
+        if let Some(cursor) = cursor {
+            self.cursors.insert(cursor.tablet(), cursor);
+        }
+        let state = self.cluster.as_mut().expect("a cluster's page is settled by its scan's state");
+        state.take(ask, &answer, &finished, moved, now)?;
+        self.stats.refused += answer.refusals.len() as u64;
+        self.stats.hosted_elsewhere += answer
+            .refusals
+            .iter()
+            .filter(|refusal| refusal.code == ErrorCode::HostedElsewhere)
+            .count() as u64;
+        self.count_page(&answer, rows.len(), bytes, longest);
+        if moved {
+            // a page that moved the scan on is progress
+            self.progressed = now;
+        } else {
+            self.patient(&page)?;
+        }
+        self.ready.push_back(ReadyPage {
+            asked: page,
+            answer,
+            rows,
+            facts,
+        });
+        Ok(())
+    }
+
+    /// Hold the scan to its patience: no page moving it on for that long ends it
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page that moved nothing
+    ///
+    /// # Errors
+    ///
+    /// The scan's patience spent, `Timeout` by name.
+    fn patient(&self, page: &ScanPage) -> Result<(), Errors> {
+        if self.progressed.elapsed() < self.patience {
+            return Ok(());
+        }
+        Err(Errors::Server {
+            query_id: Some(page.page),
+            index: None,
+            code: ErrorCode::Timeout,
+            msg: format!("no page of this scan moved it on for {:?}", self.patience),
+        })
+    }
+
+    /// Take in what one ask of a standalone node's stream came to: its page read and queued to be
+    /// handed out, its stream moved on, or its stream set to ask again
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - The stream that asked it
+    /// * `page` - The page
+    /// * `at` - When it was asked
+    /// * `outcome` - Its answer, its body and the longest data frame the body came in, or its failure
+    ///
+    /// # Errors
+    ///
+    /// What ends the scan: a refusal no later ask would be answered differently, an answer that
+    /// cannot be right, or no page answered for the scan's patience.
+    fn settle_stream(
+        &mut self,
+        mut stream: ScanStream,
+        page: ScanPage,
+        at: Instant,
+        outcome: Result<(ScanAnswer, AlignedVec, u32), Errors>,
+    ) -> Result<(), Errors> {
         let (answer, body, longest) = match outcome {
             Ok(answered) => answered,
             // shed, unanswered or cut off part way: asked again from where the page began, under
@@ -1278,24 +1896,15 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             elsewhere += 1;
         }
         // every chunk of the body validated, or none of its rows is handed on
-        let expect = PageExpect {
-            layout: answer.layout,
-            body_len: answer.body_len,
-            chunks: answer.chunks,
-            partitions: answer.partitions_out,
-            rows: answer.rows_out,
-            reached: answer.reached,
-            max_body,
-            cut: !answer.position.is_empty(),
-        };
         let bytes = body.len() as u64;
-        let rows = self.read.read(answer.body, body, &expect)?;
+        let rows = self.read_rows(&page, &answer, body)?;
         // where the scan stands in this stream's tablets after the page
         let finished = answer.finished(&page);
         let cursor = answer.cursor();
         let moved = !finished.is_empty()
             || elsewhere > 0
             || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
+        let facts = facts_of(&page, &answer, at, Instant::now(), None, |_| None);
         for tablet in finished.iter() {
             stream.tablets.remove(tablet);
             self.cursors.remove(&tablet);
@@ -1303,13 +1912,8 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         if let Some(cursor) = cursor {
             self.cursors.insert(cursor.tablet(), cursor);
         }
-        self.stats.pages += 1;
-        self.stats.rows += rows.len() as u64;
-        self.stats.bytes += bytes;
-        self.stats.rows_read += u64::from(answer.rows_read);
         self.stats.hosted_elsewhere += elsewhere;
-        self.stats.cut += u64::from(!answer.position.is_empty());
-        self.stats.longest_frame = self.stats.longest_frame.max(longest);
+        self.count_page(&answer, rows.len(), bytes, longest);
         if moved {
             // a page that moved the scan on is progress, and its stream asks again at once
             self.progressed = Instant::now();
@@ -1337,9 +1941,95 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         } else {
             self.idle.push(stream);
         }
-        self.ready.push_back(ReadyPage { asked: page, answer, rows });
+        self.ready.push_back(ReadyPage {
+            asked: page,
+            answer,
+            rows,
+            facts,
+        });
         Ok(())
     }
+}
+
+/// What a page was: where it was asked, its floors and groups, and where it began and ended in each
+/// tablet it read
+///
+/// # Arguments
+///
+/// * `page` - The page that was asked
+/// * `answer` - Its answer
+/// * `asked` - When it was asked
+/// * `answered` - When its whole answer was in
+/// * `place` - The node and slot it was asked of, on a cluster
+/// * `group_of` - The group each tablet was read in, as the scan knows it
+fn facts_of(
+    page: &ScanPage,
+    answer: &ScanAnswer,
+    asked: Instant,
+    answered: Instant,
+    place: Option<(NodeId, u16)>,
+    group_of: impl Fn(u16) -> Option<u64>,
+) -> PageFacts {
+    let mut tablets = Vec::new();
+    // a tablet is read when it is the one the page stopped in or one below it, refused or not
+    if let Some(reached) = answer.reached {
+        // truncation cannot happen: a tablet is below the count
+        #[allow(clippy::cast_possible_truncation)]
+        let stopped = tablet_of(reached) as u16;
+        let next = answer.cursor().map(|cursor| cursor.key);
+        for tablet in page.tablets.iter() {
+            if tablet > stopped {
+                break;
+            }
+            if answer.refused(tablet) {
+                continue;
+            }
+            tablets.push(TabletFacts {
+                tablet,
+                group: group_of(tablet),
+                after: page.cursor_of(tablet).map(|cursor| cursor.key),
+                next: if tablet == stopped { next } else { None },
+            });
+        }
+    }
+    PageFacts {
+        node: place.map(|(node, _)| node),
+        slot: place.map(|(_, slot)| slot),
+        asked,
+        answered,
+        floors: page.floors.clone(),
+        groups: answer.groups.clone(),
+        tablets,
+    }
+}
+
+/// Sleep until a time, or for ever when there is none
+///
+/// # Arguments
+///
+/// * `at` - When to wake
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Wait for a topology newer than a version and say which it reached, or wait for ever when the
+/// scan waits for none or its client was dropped
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `since` - The newest version the scan has been woken by
+/// * `watch` - Whether the scan waits for a newer map at all
+async fn map_after<S: QuerySupport>(client: &Shoal<S>, since: u64, watch: bool) -> u64 {
+    if watch {
+        if let Ok(reached) = client.topology_changed(since).await {
+            return reached;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Cut a settled stream's tablets over several streams, so its executor is asked several pages at
@@ -1413,11 +2103,57 @@ fn page_body_reserve(page: &ScanPage) -> u64 {
 /// A page that could not be sent, was refused whole, or was not answered within its wait, which
 /// is cancelled on the connection that owes it.
 async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(ScanAnswer, AlignedVec, u32), Errors> {
+    ask_on(client, page, None, PAGE_WAIT).await
+}
+
+/// Ask one page once of a node, or of the client's endpoints, and wait for its whole answer
+///
+/// A cluster's page goes to the node holding the copies it reads, on that node's own connections
+/// set apart for scans; a node no connection can be had to is refused `Unavailable`, so its
+/// tablets are asked of another copy ([F153](../../../../docs/src/features/cluster-scan-driver.md)).
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `page` - The page
+/// * `node` - The node to ask, or none for the client's endpoints
+/// * `wait` - How long the page waits for a place, for its frame's write and for its answer, each
+///
+/// # Errors
+///
+/// A page that could not be sent, was refused whole, or was not answered within its wait, which
+/// is cancelled on the connection that owes it.
+async fn ask_on<S: QuerySupport>(
+    client: &Shoal<S>,
+    page: &ScanPage,
+    node: Option<NodeId>,
+    wait: Duration,
+) -> Result<(ScanAnswer, AlignedVec, u32), Errors> {
+    // the connections the page goes on: the endpoints', or the node's own
+    let front = match (node, client.router.as_ref()) {
+        (Some(node), Some(router)) => match router.pools(node).await {
+            Some(routing::NodePools::Own {
+                pool, scan, places, ..
+            }) => {
+                let apart = scan.is_some();
+                AskFront::with(client, scan.unwrap_or(pool), apart, &places)
+            }
+            Some(routing::NodePools::Endpoints) => AskFront::of(client),
+            None => {
+                return Err(Errors::Server {
+                    query_id: Some(page.page),
+                    index: None,
+                    code: ErrorCode::Unavailable,
+                    msg: format!("no connection to node {node} could be had for a scan's page"),
+                })
+            }
+        },
+        _ => AskFront::of(client),
+    };
     // the page placed and written on a task of its own, which ends whoever polls this ask: a scan
     // whose caller paused holds no other scan's search behind it, and a page it placed is written,
     // so its answer comes and its reader gives its place back (items 386, 394)
-    let front = AskFront::of(client);
-    let written = tokio::spawn(front.write(page.clone()));
+    let written = tokio::spawn(front.write(page.clone(), wait));
     // a dropped ask stops its front: its lock, its connections, and its place or page given back
     let abort = AbortOnDrop(written.abort_handle());
     let Written { id, tx, rx, held, guard } = match written.await {
@@ -1434,11 +2170,11 @@ async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(Sca
         query_id: Some(id),
         index: None,
         code: ErrorCode::Timeout,
-        msg: format!("a scan's page made no progress for {PAGE_WAIT:?} {during}"),
+        msg: format!("a scan's page made no progress for {wait:?} {during}"),
     };
     // its answer, the receive kept since it is raced with the wait
     let mut answer = KeptReceiver::new(rx.clone());
-    let Ok(received) = tokio::time::timeout(PAGE_WAIT, answer.next()).await else {
+    let Ok(received) = tokio::time::timeout(wait, answer.next()).await else {
         return Err(stalled("waiting for its answer"));
     };
     let outcome = match received.map_err(receive_failed)? {

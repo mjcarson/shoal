@@ -411,6 +411,12 @@ pub(crate) enum NodePools {
         pool: bb8::Pool<ShoalConnectionManager>,
         /// The connections set apart for long streams, if any are
         bulk: Option<bb8::Pool<ShoalConnectionManager>>,
+        /// The connections set apart for a scan's pages, if any are, as the endpoints' are (F147)
+        scan: Option<bb8::Pool<ShoalConnectionManager>>,
+        /// Where a scan's pages find a place on the node's connections, eight a connection
+        /// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md),
+        /// [F153](../../../../docs/src/features/cluster-scan-driver.md))
+        places: super::scans::ScanPlaces,
     },
 }
 
@@ -453,6 +459,8 @@ pub(crate) struct Router {
     node_pool: PoolConfig,
     /// How many connections to each node are set apart for long streams
     dedicated: u32,
+    /// How many connections to each node are set apart for a scan's pages (F153)
+    scan_connections: u32,
     /// The one endpoint the client was given, whose node shares the endpoint pools
     seed: Option<SocketAddr>,
     /// Every endpoint the client was given, whose members a read at `One` prefers
@@ -497,6 +505,7 @@ impl Router {
     /// * `template` - The client's endpoint manager, which every node's manager copies
     /// * `node_pool` - How each node's pool is sized and aged
     /// * `dedicated` - How many connections to each node are set apart for long streams
+    /// * `scan_connections` - How many connections to each node are set apart for a scan's pages
     /// * `endpoints` - The endpoints the client was given
     /// * `suspects` - The nodes nothing is routed to for a moment, which the readers mark
     /// * `hints` - The leaders the client's writes were told of, which the readers fill
@@ -506,6 +515,7 @@ impl Router {
         template: ShoalConnectionManager,
         node_pool: PoolConfig,
         dedicated: u32,
+        scan_connections: u32,
         endpoints: &[SocketAddr],
         suspects: Arc<Suspects>,
         hints: Arc<LeaderHints>,
@@ -515,6 +525,7 @@ impl Router {
             template,
             node_pool,
             dedicated,
+            scan_connections,
             // a node is only folded into the endpoint pools when the client has one endpoint
             seed: (endpoints.len() == 1).then(|| endpoints[0]),
             seeds: endpoints.to_vec(),
@@ -874,18 +885,30 @@ impl Router {
             .idle_timeout(self.node_pool.idle_timeout)
             .max_lifetime(self.node_pool.max_lifetime)
             .build_unchecked(manager.clone());
-        // and the connections set apart for long streams, opened only when one is needed
-        let bulk = (self.dedicated > 0).then(|| {
-            bb8::Pool::builder()
-                .min_idle(0)
-                .max_size(self.dedicated)
-                .connection_timeout(self.node_pool.connection_timeout)
-                .idle_timeout(self.node_pool.idle_timeout)
-                .max_lifetime(self.node_pool.max_lifetime)
-                .build_unchecked(manager)
-        });
+        // and the connections set apart for long streams and for a scan's pages, each opened only
+        // when one is needed
+        let apart = |size: u32| {
+            (size > 0).then(|| {
+                bb8::Pool::builder()
+                    .min_idle(0)
+                    .max_size(size)
+                    .connection_timeout(self.node_pool.connection_timeout)
+                    .idle_timeout(self.node_pool.idle_timeout)
+                    .max_lifetime(self.node_pool.max_lifetime)
+                    .build_unchecked(manager.clone())
+            })
+        };
+        let bulk = apart(self.dedicated);
+        let scan = apart(self.scan_connections);
+        // a place a page on every connection a scan may open to the node, eight a connection (F153)
+        let places = super::scans::ScanPlaces::new(self.scan_connections, self.node_pool.max_size);
         event!(Level::DEBUG, msg = "opened a pool to a member", %node, %resolved);
-        Some(NodePools::Own { pool, bulk })
+        Some(NodePools::Own {
+            pool,
+            bulk,
+            scan,
+            places,
+        })
     }
 
     /// The connections this client holds to each node it has routed to, shared and set apart
@@ -894,7 +917,7 @@ impl Router {
         let mut held: Vec<(NodeId, u32, u32)> = nodes
             .iter()
             .filter_map(|(node, entry)| match entry.pools.get() {
-                Some(Some(NodePools::Own { pool, bulk })) => Some((
+                Some(Some(NodePools::Own { pool, bulk, .. })) => Some((
                     *node,
                     pool.state().connections,
                     bulk.as_ref().map_or(0, |bulk| bulk.state().connections),
@@ -1303,6 +1326,7 @@ mod tests {
             topology,
             manager,
             PoolConfig::per_node(),
+            2,
             2,
             &[endpoint],
             Arc::new(Suspects::default()),

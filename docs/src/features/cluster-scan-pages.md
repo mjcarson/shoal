@@ -95,8 +95,10 @@ capture of the group in the page is at or past.
 
 - **A page whose class filled while it waited is shed when it comes back**, its barriers taken for nothing, and takes
   them again when it is asked again.
-- **A cluster's page asked by a client that knows no cluster**, the M24 driver's, is answered, but its driver neither
-  sends floors nor reads the groups it is told; the driver over a cluster is M25's next steps.
+- ~~**A cluster's page asked by a client that knows no cluster**, the M24 driver's, is answered, but its driver neither
+  sends floors nor reads the groups it is told; the driver over a cluster is M25's next steps.~~ Since
+  [F153](cluster-scan-driver.md) a client's driver over a cluster sends each group's floor and reads the groups and
+  boundaries it is told; one pinned to its endpoints is refused a cluster's scan at its start.
 - **One shard's waiting pages are bounded at four a place, half of them a principal**, whatever their floors; a scan that
   sheds on it asks again.
 - **A wait is bounded by `FLOOR_WAIT` once its need is known, and by the page's deadline**, not by the client's patience.

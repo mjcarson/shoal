@@ -1698,6 +1698,7 @@ impl<S: QuerySupport> Shoal<S> {
                 template,
                 node_pool,
                 streams.dedicated_connections,
+                streams.scan_connections,
                 &seeds,
                 suspects.clone(),
                 hints.clone(),
@@ -1839,6 +1840,42 @@ impl<S: QuerySupport> Shoal<S> {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// The routes a scan of a cluster reads by, once any connection has heard what its node pushes:
+    /// none for a standalone node, whose topology places nothing
+    /// ([F153](../../../docs/src/features/cluster-scan-driver.md))
+    ///
+    /// Every connection subscribes as it opens and is answered with its node's map at once, a
+    /// standalone node's of version zero, so this waits only until the first answer is read.
+    ///
+    /// # Arguments
+    ///
+    /// * `within` - How long to wait for a first answer, past which the node is taken to be alone
+    pub(crate) async fn scan_routes(&self, within: Duration) -> Option<Arc<RouteTable>> {
+        let deadline = Instant::now() + within;
+        // a frame of any version says the node answered its subscription
+        loop {
+            let heard = self
+                .topology
+                .frame
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+            if heard || Instant::now() >= deadline {
+                return self.topology.routes();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The routes as they stand, newer than those a scan read by if a map arrived since
+    ///
+    /// # Arguments
+    ///
+    /// * `since` - The version the scan holds
+    pub(crate) fn newer_routes(&self, since: u64) -> Option<Arc<RouteTable>> {
+        self.topology.routes().filter(|routes| routes.version > since)
     }
 
     /// Wait until the topology is newer than a version, and say which version it reached
@@ -3245,7 +3282,7 @@ async fn node_conn(
             Some(bulk) if apart => bulk,
             _ => pool,
         },
-        NodePools::Own { pool, bulk } => match bulk {
+        NodePools::Own { pool, bulk, .. } => match bulk {
             Some(bulk) if apart => bulk,
             _ => pool,
         },
