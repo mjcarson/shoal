@@ -6422,6 +6422,25 @@ where
                     .answer_stale(meta, query, span, gathered_meta, tablet)
                     .await;
             }
+            // a tablet whose copy here is a move's learner serves no read, before anything is waited
+            // for: a client is told so by name and asks a voter, and a peer whose map sent it here is
+            // told the map moved ([Resolved #393](../../../docs/src/appendix/resolved/learner-copy-get.md))
+            if let Some((group, tablet)) = self.learner_copy(&query) {
+                if meta.from_peer {
+                    return self
+                        .answer_stale(meta, query, span, gathered_meta, tablet)
+                        .await;
+                }
+                let error = crate::shared::responses::ResponseError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "this node's copy of group {group} is a move's learner, still being brought current; read it through a voter"
+                    ),
+                );
+                return self
+                    .answer_read_failure(meta, query, span, gathered_meta, error)
+                    .await;
+            }
             // a strong or session read waits for its barrier and its lower bounds first, on a
             // task of its own; it comes back here as `ReadReady` with its plan marked ready
             // ([F41](../../../docs/src/features/read-consistency.md))

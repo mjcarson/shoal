@@ -832,6 +832,38 @@ where
         None
     }
 
+    /// The group a read's tablets belong to whose copy here is a move's learner, if any, and its tablet
+    ///
+    /// A learner's copy is being brought current: it may be far behind, or rebuilt empty when its log
+    /// could not be read, so it serves no read, as an installing one does not
+    /// ([Resolved #393](../../../../docs/src/appendix/resolved/learner-copy-get.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The read
+    pub(super) fn learner_copy(
+        &self,
+        query: &<D::ClientType as QuerySupport>::QueryKinds,
+    ) -> Option<(GroupId, u16)> {
+        use crate::shared::traits::ShoalQuerySupport as _;
+        let replication = self.replication.as_ref()?;
+        let table = D::ClientType::query_table_name(query).table_id();
+        for key in query.partition_keys() {
+            // truncation cannot happen: a tablet id is twelve bits
+            #[allow(clippy::cast_possible_truncation)]
+            let tablet = crate::server::ring::Ring::tablet_of(*key) as u16;
+            let Some(group) = replication.tablets.get(&(table, tablet)) else {
+                continue;
+            };
+            // the map's word, which a move publishes: a learner's spec is a destination not yet
+            // a voter by its map
+            if replication.groups.get(group).is_some_and(|slot| slot.spec.learner) {
+                return Some((*group, tablet));
+            }
+        }
+        None
+    }
+
     /// Start installing a received snapshot: mark the group, and hand the file to its table
     ///
     /// A persistent table's compactor streams the records into the archives; an ephemeral

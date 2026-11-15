@@ -1640,6 +1640,9 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_cluster_answers
     a_learners_copy_refuses_a_scan_page a_page_waits_briefly_for_its_floor_then_refuses \
     a_failed_barrier_refuses_its_groups_tablets_for_now
 cargo test -p shoal-core --lib a_copy_is_a_voter_only_by_its_map_and_its_applied_membership
+# a get at One never reads a copy its map marks a move's learner, `Unavailable` to a client and `StaleTopology` to a peer
+# (Resolved #393); `READ_LEARNERS on|off` has a node's read ring send a learner's tablets to its own shard, as no route does
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_get_at_one_never_reads_a_learners_copy
 # and its reference cell before and after on a Zen1 host, as M24's was (m24-ab-host.sh as host.sh beside both znver1
 # builds), as a system unit under the user: titan keeps no user manager once the ssh session that started one closes
 ssh titan 'sudo systemd-run --unit=after24-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/after24-ab sh -c "sh /var/tmp/after24-ab/host.sh > /var/tmp/after24-ab/host.log 2>&1"'

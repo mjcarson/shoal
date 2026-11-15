@@ -83,7 +83,10 @@ group's tablets are refused `Unavailable` while the rest of the node serves
 ([C7](failover.md#snapshots-and-atomic-installation)); a quarantined copy is refused
 `Quarantined` locally and routed around by every other node ([C9](operations.md#repair)); a
 tablet no group on the shard serves - a copy retired under a move, or one never there - is
-refused `StaleTopology` before anything is waited on and never from the rows still on disk. A
+refused `StaleTopology` before anything is waited on and never from the rows still on disk. A copy
+its map marks a move's learner, still being brought current, is refused before anything is waited on
+too, `Unavailable` to a client and `StaleTopology` to a peer
+([Resolved #393](../appendix/resolved/learner-copy-get.md)). A
 node at a factor of three on three nodes holds a copy of every tablet, but the request still
 crosses to the executor hosting the tablet's slot; on more nodes than the factor a local copy
 is not guaranteed.
@@ -172,7 +175,8 @@ stage report does not draw the barrier and application waits. See [C15](open-iss
 
 ## Invariants to uphold
 
-- `One` reads only complete, eligible committed state; staleness is never partial installation.
+- `One` reads only complete, eligible committed state; staleness is never partial installation, and never a
+  copy its map marks a move's learner ([Resolved #393](../appendix/resolved/learner-copy-get.md)).
 - A strong read requires current data-protocol authority and application through the barrier.
 - An empty share carries its coverage; an absent share never masquerades as emptiness.
 - Every query index completes once, with complete rows or an error, within its budget.

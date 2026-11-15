@@ -682,6 +682,7 @@
   - [390. A scan of resident rows filled its client's link, and the client's own foreground waited behind it](appendix/resolved/resident-scan-fills-the-link.md)
   - [391. Beside a paced scan of resident rows the foreground's reads waited in its host's network path, and its inserts on the node](appendix/resolved/paced-scan-reads-and-inserts.md)
   - [392. A scan's walk read its table's archive map from the device on every page, unpaced and uncounted, even over resident rows](appendix/resolved/scan-map-reads-paced-and-read-ahead.md)
+  - [393. A get at `One` that reached a learner's shard was served from the learner's copy](appendix/resolved/learner-copy-get.md)
   - [394. A scan whose caller paused held every other scan of its client from finding places for its pages](appendix/resolved/scan-place-search-on-its-own.md)
   - [395. A crafted page made a saved position's search for its keys quadratic on its shard's loop](appendix/resolved/saved-position-bounded.md)
   - [396. A principal's burst of scan pages could hold more than its share of the scan budget](appendix/resolved/principal-share-reserved-at-admission.md)

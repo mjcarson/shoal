@@ -1829,3 +1829,26 @@ mod tests {
         clear(root.path());
     }
 }
+
+/// Whether this node's read ring sends a tablet it hosts as a move's learner to that learner's own
+/// shard, which no ring does unless a test asks it to
+static READ_LEARNERS_HERE: AtomicBool = AtomicBool::new(false);
+
+/// Have this node's read ring send every tablet it hosts as a move's learner to the learner's own
+/// shard, so a get at `One` reaches a learner's copy as no route does on its own
+/// ([Resolved #393](../../../docs/src/appendix/resolved/learner-copy-get.md))
+///
+/// Read when a map is installed, so it holds from the next map on.
+///
+/// # Arguments
+///
+/// * `on` - Whether it does
+pub fn read_learners_here(on: bool) {
+    READ_LEARNERS_HERE.store(on, Ordering::Release);
+}
+
+/// Whether this node's read ring sends a learner's tablets to its own shard, for a test
+#[must_use]
+pub fn reads_learners_here() -> bool {
+    READ_LEARNERS_HERE.load(Ordering::Acquire)
+}

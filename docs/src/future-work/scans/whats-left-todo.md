@@ -686,6 +686,12 @@ boundary. What has to be waited for is waited for off the loop before the page t
 floor at most 250 ms, a floor far past the copy's log or a frozen copy refused at once, and the waiting pages bounded a
 shard. Its five tests take the count to 3,295.
 
+**Item 393 is fixed** (2026-11-15), its box green ([Resolved #393](../../appendix/resolved/learner-copy-get.md)): a
+read whose copy here its map marks a move's learner is refused before anything waits, `Unavailable` to a client and
+`StaleTopology` to a peer, F152's rule held for a get by the map's word alone, since a move's source its membership has
+left is still read at `One` until the move publishes. A test fault that routes a learner's tablets to its own shard
+reproduced it; the count is 3,296.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -708,7 +714,7 @@ flowchart LR
     F151["✅ F151 The scans' wire<br>version and grant"]:::done
     I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
     F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
-    I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
+    I393["✅ Item 393: a get at One on a learner's<br>shard is served from its copy"]:::done
     Deal["The lanes dealt and taken,<br>shared with the bench"]
     F153a["F153 The client knows<br>its cluster"]
     F153b["F153 The driver over<br>a cluster"]
@@ -1308,7 +1314,7 @@ flowchart TB
         F151["✅ F151 The scans' wire<br>version and grant"]:::done
         I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
         F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
-        I393["Item 393: a get at One on a learner's<br>shard is served from its copy"]
+        I393["✅ Item 393: a get at One on a learner's<br>shard is served from its copy"]:::done
         Deal["The lanes dealt and taken,<br>shared with the bench"]
         F153a["F153 The client knows<br>its cluster"]
         F153b["F153 The driver over<br>a cluster"]

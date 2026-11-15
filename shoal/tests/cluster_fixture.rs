@@ -3308,6 +3308,14 @@ where
             }
             None => Err("REFUSE_SCRUB_OWNER_READS needs a count".to_string()),
         },
+        // this node's read ring sends a learner's tablets to its own shard, as no ring does (item 393)
+        "READ_LEARNERS" => match parts.next() {
+            Some(switch @ ("on" | "off")) => {
+                shoal::server::faults::read_learners_here(switch == "on");
+                Ok(serde_json::json!({ "read_learners": switch == "on" }))
+            }
+            _ => Err("READ_LEARNERS needs on or off".to_string()),
+        },
         "REFUSE_ARCHIVE_READS" => match parts.next().and_then(|count| count.parse::<u32>().ok()) {
             Some(count) => {
                 shoal::server::objects::faults::refuse_archive_reads(count);
@@ -32043,6 +32051,61 @@ async fn a_learners_copy_refuses_a_scan_page() -> Result<(), FixtureError> {
     cluster.data_link(2, 0).heal();
     let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
     assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
+    Ok(())
+}
+
+/// A get at `One` that reaches a learner's copy is refused `Unavailable`, never served from it
+/// ([Resolved #393](../../docs/src/appendix/resolved/learner-copy-get.md))
+///
+/// No route reaches a learner's shard: a node's read ring sends a learner's tablets to their source,
+/// and a client's route table names no learner. So node three, a move's destination, is made to read
+/// them on its own shard (`READ_LEARNERS on`), and a get at `One` sent to it while it is held a learner
+/// (the old quorum short by one, as `learner_never_counts_before_configuration_commit` holds it) is
+/// refused by name rather than answered from a copy still being brought current.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_get_at_one_never_reads_a_learners_copy() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    let mut cluster = three_placed_one_spare(
+        Cluster::builder()
+            .write_timeout(Duration::from_secs(2))
+            .query_deadline(Duration::from_secs(3))
+            .retire_after(Duration::from_secs(1))
+            .catchup_lag(0)
+            .migration_timeout(Duration::from_secs(300))
+            .detector_interval_ms(200),
+    )
+    .await?;
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let addr3 = cluster.node(3).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // node three reads a learner's tablets on its own shard, from the next map on
+    cluster.node_mut(3).command("READ_LEARNERS on")?;
+    let (key, group) = key_led_by(&mut cluster, "Note", 0, 9300)?;
+    let keys = note_keys_in_group(&mut cluster, &group, 9300, 2)?;
+    for key in &keys {
+        write_note(&addr0, *key, &format!("base-{key}")).await.map_err(ok)?;
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    // the move, and the destination held a learner
+    let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
+    wait_move_phase(&mut cluster, 0, op, 3, Duration::from_secs(60))?;
+    cluster.node(1).pause()?;
+    cluster.data_link(0, 2).cut();
+    cluster.data_link(2, 0).cut();
+    // a get at One through node three reaches its learner's copy, and is refused by name
+    let read = read_note(&addr3, keys[0]).await;
+    assert!(
+        matches!(&read, Err(shoal::Errors::Server { code: ErrorCode::Unavailable, msg, .. }) if msg.contains("learner")),
+        "a get at One was answered from a learner's copy: {read:?}"
+    );
+    // healed, the move finishes, and node three, a voter now, serves the tablet
+    cluster.node_mut(3).command("READ_LEARNERS off")?;
+    cluster.node(1).resume()?;
+    cluster.data_link(0, 2).heal();
+    cluster.data_link(2, 0).heal();
+    let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
+    assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
+    wait_note(&addr3, keys[0], Some(&format!("base-{}", keys[0])), Duration::from_secs(30)).await?;
     Ok(())
 }
 

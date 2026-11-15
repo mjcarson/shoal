@@ -1054,6 +1054,14 @@ impl TabletMap {
         #[allow(clippy::cast_possible_truncation)]
         let host = |slot: u16| hosting.host_of_slot(slot) as u16;
         for tablet in 0..TABLET_COUNT {
+            // a learner's tablet read on its own shard, which only a test asks for, to reach the
+            // learner's copy as no route does (Resolved #393)
+            if crate::server::faults::reads_learners_here() {
+                if let Some(learner) = self.learner_of(tablet).filter(|learner| learner.node == me) {
+                    ring.set_owner(tablet, host(learner.shard));
+                    continue;
+                }
+            }
             let replicas = self.replicas_of(tablet);
             // the slot this node's copy is on, if it holds one: the rule's, or the
             // configuration's ([F45](../../../docs/src/features/replica-migration.md))
