@@ -189,7 +189,9 @@ them to the one holding the connection, as a get's answer does today. Handing a 
 the executor of the slot it reads, F84's mechanism, would save that hop; [X11](../../object-storage/streamed-bodies.md)
 priced a hop at 1.3 to 1.7 times the cpu a gibibyte. A client's hello has no reserved byte left, so
 a connection would say which slot it is for at its first frame. It is a later gain, measured first
-([beside the gates](milestones.md#beside-the-gates)).
+([beside the gates](milestones.md#beside-the-gates)). ✅ Measured by [X41](answer-hop-priced.md) on 2026-11-15, not
+taken: a scan's answer of 4 MiB is past either core's L2 and costs 1.06 to 1.07 times the cpu written after a hop,
+the wake its whole cost, 0.07% of a Zen1 core at the default link share.
 
 ### Floors and barriers
 

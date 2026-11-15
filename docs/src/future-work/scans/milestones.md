@@ -464,8 +464,9 @@ were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, 
   streams a shard and cost the cell's reads 6% at one. Since Q36 an answer's head, with its `reached`, goes before its body's data frames, and every
   chunk names the last key it finished (`Through`), so neither this nor rows handed on chunk by chunk
   needs a frame of its own.
-- **A scan connection handed to the executor of its slot**, saving the hop of a page's bytes
-  ([W6](distribution.md#streams)).
+- ✅ **A scan connection handed to the executor of its slot**, saving the hop of a page's bytes
+  ([W6](distribution.md#streams)). Priced by [X41](answer-hop-priced.md) on 2026-11-15 and not taken: the hop cost
+  an answer 1.07 times the cpu, 0.07% of a Zen1 core at the default share.
 - ✅ **Saved positions between pages** ([W5](tablet-reader.md#saved-positions-optional)), priced on a
   table whose tablets take many pages. X17 (2026-10-30) found nothing to save on the lab's tables,
   every tablet one page. Priced by [X40](saved-positions-priced.md) on 2026-11-15 at the depth a lab node holds

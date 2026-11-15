@@ -97,6 +97,7 @@ use shoal::shared::protocol::peer::StatusReport;
 mod device;
 mod driver;
 mod figures;
+mod hop;
 mod placement;
 mod store;
 mod stream;
@@ -1291,6 +1292,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("figures") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         figures::main(&args);
+        return;
+    }
+    // X41's answer written where it was read against after a hop, two pinned executors in process
+    if std::env::args().nth(1).as_deref() == Some("hop") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        hop::main(&args);
         return;
     }
     // so does X2's placement simulation, which is pure

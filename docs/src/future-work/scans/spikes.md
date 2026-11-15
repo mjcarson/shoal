@@ -47,7 +47,7 @@ filesystem.
 | ✅ X38 | Which copies a scan reads, two ways, [reported](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | ~~An afternoon to build, a day on the lab~~ Done 2026-11-14 |
 | ✅ X39 | The next cursor sent ahead, priced, [reported](cursor-sent-ahead.md): measured, not taken | Whether W4's later gain is kept, by the user's decision of 2026-11-15 | Items 386 and 388 | ~~A day to build, half a day on the lab~~ Done 2026-11-15 |
 | ✅ X40 | Saved positions between pages, priced, [reported](saved-positions-priced.md): built as F150 | Whether W5's optional row is built | M24 | ~~An afternoon~~ Done 2026-11-15 |
-| X41 | A scan answer's hop between shards, priced | Whether W6's hand-off is built | M24 | An afternoon to build, half a day on the lab |
+| ✅ X41 | A scan answer's hop between shards, priced, [reported](answer-hop-priced.md): measured, not taken | Whether W6's hand-off is built | M24 | ~~An afternoon to build, half a day on the lab~~ Done 2026-11-15, in process |
 
 ## The spikes
 
@@ -250,6 +250,10 @@ partition cut across pages.
 | **Cost** | An afternoon. A guess |
 
 ### X41. A scan answer's hop between shards, priced
+
+**Reported 2026-11-15** ([the record](answer-hop-priced.md)): **measured, not taken.** In process, a 4 MiB answer
+written after a hop cost 1.063 times the cpu a gibibyte on europa and 1.072 times on titan, 0.07% of a Zen1 core at
+31.25 MB a second; the lab's spike build was not made.
 
 Filed 2026-11-15 with X39. A connection lands on whichever shard accepted it, so a page's answer is written by a
 shard that did not read it, unless the connection landed on the one that did; W6 left handing a scan's connection to

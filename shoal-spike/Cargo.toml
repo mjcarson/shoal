@@ -48,6 +48,9 @@ shoal = { version = "0.1.0", path = "../shoal" }
 openraft = { version = "=0.10.0-alpha.34", default-features = false, features = ["single-threaded", "serde"] }
 glommio = { workspace = true }
 futures = "0.3"
+# X41 hands a body between executors as shards hand each other pages; kanal is already in the
+# workspace's lockfile through shoal-core, so this adds an edge and no crate
+kanal = { workspace = true }
 libc = "0.2"
 tempfile = "3"
 # the X2 pool map sketch is sized as the JSON the topology frame is pushed as. serde is already in

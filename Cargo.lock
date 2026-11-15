@@ -5710,6 +5710,7 @@ dependencies = [
  "crc-fast",
  "futures",
  "glommio",
+ "kanal",
  "libc",
  "openraft",
  "rand_chacha",

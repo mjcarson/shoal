@@ -336,6 +336,7 @@
       - [X38. Which copies a scan reads, two ways](future-work/scans/copies-two-ways.md)
       - [X39. The next cursor sent ahead, priced](future-work/scans/cursor-sent-ahead.md)
       - [X40. Saved positions between pages, priced](future-work/scans/saved-positions-priced.md)
+      - [X41. A scan answer's hop between shards, priced](future-work/scans/answer-hop-priced.md)
     - [Milestones](future-work/scans/milestones.md)
       - [M23's exit on the lab](future-work/scans/m23-exit.md)
       - [M24's exit on the lab](future-work/scans/m24-exit.md)

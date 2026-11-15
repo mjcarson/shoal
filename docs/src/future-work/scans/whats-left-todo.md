@@ -591,6 +591,11 @@ its range's keys under the tablet's stamp, and the page after it takes its keys 
 time: every page after the second finds its keys in about 7 µs, and the pass is 7.8% of the pages' time. A key added
 to the tablet moves its stamp. The count is 3,277.
 
+**X41 is reported and the hand-off is measured, not taken** (2026-11-15, [the record](answer-hop-priced.md)), both
+boxes green. Priced in process first, as the plan's review asked: a 4 MiB answer written after a hop to another
+executor cost 1.06 times the cpu a gibibyte of one written where it was filled on europa and 1.07 times on titan,
+0.07% of a Zen1 core at the default link share. The lab's spike build was not made.
+
 ```mermaid
 flowchart LR
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
@@ -606,8 +611,8 @@ flowchart LR
     Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
     X40["✅ X40 Saved positions<br>between pages, priced"]:::done
     Saved["✅ F150 Saved positions<br>between pages"]:::done
-    X41["X41 A scan answer's hop<br>between shards, priced"]
-    Handoff["A scan connection<br>handed to its slot"]
+    X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
+    Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
     Close24["The workspace run, a review,<br>the cell before and after"]
     M24 --> I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
     Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> Close24
@@ -649,13 +654,13 @@ flowchart LR
     O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
     O155["✅ O155 Two scan reads a device<br>collapse a scan, a floor (optional)"]:::done
     Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
-    Handoff["A scan connection<br>handed to its slot"]
+    Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
     Saved["✅ F150 Saved positions<br>between pages"]:::done
     Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
     Principal["✅ F148 A scan's share<br>a principal"]:::done
     X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
     X40["✅ X40 Saved positions<br>between pages, priced"]:::done
-    X41["X41 A scan answer's hop<br>between shards, priced"]
+    X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
     I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
     I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
     I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
@@ -1175,8 +1180,8 @@ flowchart TB
         Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
         X40["✅ X40 Saved positions<br>between pages, priced"]:::done
         Saved["✅ F150 Saved positions<br>between pages"]:::done
-        X41["X41 A scan answer's hop<br>between shards, priced"]
-        Handoff["A scan connection<br>handed to its slot"]
+        X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
+        Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
         Close24["The workspace run, a review,<br>the cell before and after"]
     end
     X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
