@@ -176,6 +176,9 @@ enum Meddle {
     /// Raise the body length the first streamed answer declares past its page's bound and under
     /// any page's, and pass on none of that page's data frames
     Inflate,
+    /// Put an opener of a get's answer, declaring 900 MiB, in place of the first streamed answer,
+    /// and pass on none of that page's data frames
+    Disguise,
 }
 
 /// The body length an inflated answer declares: past the bound of a page that asked 64 KiB of
@@ -281,8 +284,28 @@ async fn relay(
             rest[32..40].copy_from_slice(&INFLATED_BODY.to_le_bytes());
             withheld = Some(frame.query_id);
         }
+        // or the first answer any connection streams replaced, once, by a get's opener under the
+        // page's id: the header, the id and the length it declares
+        if meddle == Meddle::Disguise
+            && frame.header.kind == MessageType::ScanAnswer
+            && frame.header.flags.contains(protocol::Flags::STREAMED)
+            && !done.swap(true, Ordering::SeqCst)
+        {
+            let header = protocol::Header::at(
+                frame.header.version,
+                MessageType::Response,
+                protocol::Flags::STREAMED,
+                protocol::QUERY_ID_LEN + protocol::stream::DECLARED_LEN,
+                protocol::DEFAULT_MAX_FRAME_BYTES,
+            )?;
+            to.write_all(&header.encode()).await?;
+            to.write_all(frame.query_id.as_bytes()).await?;
+            to.write_all(&(900u64 << 20).to_le_bytes()).await?;
+            withheld = Some(frame.query_id);
+            continue;
+        }
         // the first data frame any connection carries, once
-        if meddle != Meddle::Inflate
+        if !matches!(meddle, Meddle::Inflate | Meddle::Disguise)
             && frame.header.kind == MessageType::Data
             && !done.swap(true, Ordering::SeqCst)
         {
@@ -296,8 +319,8 @@ async fn relay(
                 }
                 // past the frame's offset, its first chunk's head begins with its length
                 Meddle::Damage => rest[8] ^= 0x10,
-                // an answer's head is inflated above, never a data frame
-                Meddle::Inflate => (),
+                // an answer's head is inflated or replaced above, never a data frame
+                Meddle::Inflate | Meddle::Disguise => (),
             }
         }
         to.write_all(&preamble).await?;
@@ -538,6 +561,41 @@ async fn a_body_past_its_pages_bound_is_refused_before_it_is_allocated() -> Resu
     let error = ended.expect("the scan ended by an error");
     assert!(!matches!(error, Errors::Server { .. }), "{error:?}");
     assert!(error.to_string().contains("longer than the page allows"), "{error}");
+    assert!(scan.is_done());
+    drop(pool);
+    Ok(())
+}
+
+/// An answer of another kind under a scan page's id is refused at its opener, before anything is
+/// allocated for its body ([item 388](../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
+///
+/// A forwarder puts an opener of a get's answer declaring 900 MiB, within what the client takes of a
+/// get's answer, in place of the first answer a page streams, and passes on none of that page's
+/// data frames. The scan ends by name at once: it never reserves the body and waits for it.
+#[tokio::test]
+async fn an_answer_of_another_kind_to_a_page_is_refused_before_it_is_allocated() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (_direct, pool, addr, _rows) = start(&temp_dir, 300, 8_000).await?;
+    let meddler = Meddler::start(&addr, Meddle::Disguise).await?;
+    let client = Shoal::<DriveDbClient>::new(&meddler.addr).await?;
+    let mut scan = client.scan(FilmScan::new()).start().await?;
+    // the scan ends well inside the 45 s an ask waits for its answer
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(row) = scan.next().await {
+            if let Err(error) = row {
+                return Some(error);
+            }
+        }
+        None
+    })
+    .await
+    .expect("the scan waited for a body of another kind of answer");
+    assert!(meddler.meddled(), "no answer went through the forwarder streamed");
+    // refused by the client, by name, and not as a server's refusal
+    let error = ended.expect("the scan ended by an error");
+    assert!(!matches!(error, Errors::Server { .. }), "{error:?}");
+    assert!(error.to_string().contains("another kind"), "{error}");
     assert!(scan.is_done());
     drop(pool);
     Ok(())

@@ -25,7 +25,9 @@ allocates for its body; what came first was the bound of every page, not of this
 ## Evidence
 
 **Found by reading the source**, in M24's exit review (2026-11-12), **and reproduced** on 2026-11-15
-before the fix. `a_body_past_its_pages_bound_is_refused_before_it_is_allocated` in `shoal/tests/scans.rs`
+before the fix. A review of the *After M24* plan found the rest the same day, reproduced before its fix too:
+an answer of another kind under a page's id was allocated up to the client's bound on a get's answer, a
+gibibyte, and a body within the page's bound was reserved whole before a byte of it came. `a_body_past_its_pages_bound_is_refused_before_it_is_allocated` in `shoal/tests/scans.rs`
 puts a forwarder between a client and a node, raises the body length the first streamed answer declares
 to 71 MiB, past the bound of a page that asked 64 KiB of answer and under `SCAN_BODY_BOUND`, and passes
 on none of that page's data frames. Against the tree before the fix the client reserved the body and
@@ -35,6 +37,19 @@ waited for it:
 thread 'a_body_past_its_pages_bound_is_refused_before_it_is_allocated' panicked at shoal/tests/scans.rs:535:6:
 the scan waited for a body its page could never have asked: Elapsed(())
 ```
+
+`an_answer_of_another_kind_to_a_page_is_refused_before_it_is_allocated` puts an opener of a get's answer
+declaring 900 MiB in place of the first answer a page streams, and passes on none of its data frames. Before
+the fix's rest:
+
+```text
+thread 'an_answer_of_another_kind_to_a_page_is_refused_before_it_is_allocated' panicked at shoal/tests/scans.rs:593:6:
+the scan waited for a body of another kind of answer: Elapsed(())
+```
+
+`a_pages_body_is_reserved_no_further_than_it_is_answered_with`, a unit test of the reader, opens a page's
+body of 60 MiB and sends none of it; with the body reserved at its declared length it fails at its bound of
+256 KiB.
 
 ## The fix
 
@@ -51,6 +66,15 @@ The reader holds a declared body to two bounds before it allocates a byte:
   body longer than the page allows, and ends the scan by name, `MalformedScan`, with nothing handed out.
   A slot that asked no page has a bound of zero, so no body of a scan's is ever assembled for a get or a
   bundle.
+- **No other kind's body under a page's id.** An opener of a get's answer or of an object's range under a
+  page's slot is read and dropped unassembled too, and the page's ask handed that answer without its body,
+  which it refuses by name, `MalformedScan`. Before, either was allocated up to what the client takes of a
+  get's answer, a gibibyte unless set.
+- **A body is reserved no further than a page is answered with.** The slot carries a reservation beside its
+  bound, twice the answer bytes the page asked (`page_body_reserve`), and a body within the bound reserves
+  no more than that before its bytes arrive and grows as they come. The bound's 64 MiB is a row's room past a
+  page's bytes, which a page reaches only when one large partition carries it; reserved whole, every page a
+  node declared long would hold it before sending a byte.
 
 The connection is kept: the answer is one page's, and the other pages on the connection are answered as
 they were.
@@ -74,6 +98,9 @@ may ask. A page that asks less is bounded by what it asked.
 
 - **A scan's body is held to the bound of the page that asked it before anything is allocated for it.**
   The reader's bound and `settle`'s come from `page_body_bound` and nowhere else.
+- **A page's slot assembles a scan's answer's body and no other kind's.** Every opener arm of the reader
+  asks whether its slot is a page's before it allocates.
+- **A page's body is reserved no further than `page_body_reserve` before its bytes arrive.**
 - **A slot that asked no page assembles no body of a scan's.** A page's slot is registered with
   `track_page`; every other slot's `page_body` is `None`.
 - **One page's answer that cannot be right ends that page's scan by name, and keeps its connection.** Only
@@ -82,13 +109,17 @@ may ask. A page that asks less is bounded by what it asked.
 ## Still open
 
 Nothing of this item. A scan still holds a page's answer whole in memory before it hands out a row, at
-most its page's bound a stream, which [F145](../../features/scan-driver.md#limitations) records.
+most its page's bound a stream, which [F145](../../features/scan-driver.md#limitations) records. A get's
+streamed answer is reserved at its declared length, up to what the client said it takes of one, as it was
+before scans: the client chose that bound, where a page's is the node's to keep to.
 
 ## Tests
 
 | Test | What breaks if the fix is reverted |
 | --- | --- |
 | `a_body_past_its_pages_bound_is_refused_before_it_is_allocated` (`shoal/tests/scans.rs`) | The client reserves the inflated body and waits for it, and the test's ten second wait fails it by name |
+| `an_answer_of_another_kind_to_a_page_is_refused_before_it_is_allocated` (`shoal/tests/scans.rs`) | A get's opener under a page's id is allocated up to a gibibyte and waited for, and the test's ten second wait fails it by name |
+| `a_pages_body_is_reserved_no_further_than_it_is_answered_with` (`shoal-client`'s `client::page_reader_tests`) | A page's body is reserved at its declared length, 60 MiB, before a byte of it arrives |
 | `an_answer_that_cannot_be_right_ends_its_scan_by_name` (`shoal/tests/scans.rs`) | Were the reader to end the scan's connection or let a damaged body through, the scan would not end by name with its token resuming it |
 
 ## Related

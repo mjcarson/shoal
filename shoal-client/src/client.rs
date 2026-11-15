@@ -421,6 +421,10 @@ struct PageSlot {
     /// The most the page's answer may carry of a body, which the reader holds a declared body to
     /// before it allocates a byte of it ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
     body: u64,
+    /// The most of a body the reader reserves before its bytes arrive, what a page is answered
+    /// with unless a partition carried it past its bound; a longer body grows as it comes, so a
+    /// node that declares the most a page may be costs no reservation it does not send (item 388)
+    reserve: u64,
     /// The page's place on the connection it was written to, which the reader gives back as it
     /// delivers the answer, so a scan whose caller pauses holds no place its answers left
     /// ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
@@ -1884,16 +1888,19 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// * `page_id` - The page's id
     /// * `body_bound` - The most its answer's body may be
+    /// * `reserve` - The most of its body reserved before its bytes arrive
     /// * `place` - Its place on the connection it is written to
     pub(crate) fn track_page(
         &self,
         page_id: &mut Uuid,
         body_bound: u64,
+        reserve: u64,
         place: Arc<ScanPlace>,
     ) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
         // pinned, as every ask's id is the page's own
         let page = PageSlot {
             body: body_bound,
+            reserve: reserve.min(body_bound),
             place,
         };
         self.track_slot(page_id, true, Some(page))
@@ -3624,12 +3631,32 @@ impl TcpProxy {
                     self.reader.read_exact(&mut raw).await?;
                     let declared = u64::from_le_bytes(raw);
                     let fault = |fault| Errors::Protocol(ProtocolError::Stream(fault));
+                    // whether a query waits for it, and whether that query is a scan's page
+                    let waiting = self
+                        .channel_map
+                        .pin()
+                        .get(&frame.query_id)
+                        .map(|waiter| waiter.page.is_some());
                     // an answer nobody waits for any more is read and dropped, not assembled
-                    if self.channel_map.pin().get(&frame.query_id).is_none() {
+                    let Some(page) = waiting else {
                         self.inbound
                             .refuse(frame.query_id, declared)
                             .map_err(fault)?;
                         return Ok(Some(Frame::Progress));
+                    };
+                    // nor one under a scan page's id, which a scan's answer alone is: read and
+                    // dropped, and the page handed an empty one of this kind, which it refuses by
+                    // name, so no other kind's body is ever reserved for a page (item 388)
+                    if page {
+                        self.inbound
+                            .refuse(frame.query_id, declared)
+                            .map_err(fault)?;
+                        return Ok(Some(Frame::Response(
+                            frame.query_id,
+                            AlignedVec::new(),
+                            token,
+                            Framing { data_frames: 0 },
+                        )));
                     }
                     // judged against what this client said it takes before a byte is allocated
                     if declared > self.inbound.bound() {
@@ -3768,7 +3795,7 @@ impl TcpProxy {
                     .channel_map
                     .pin()
                     .get(&frame.query_id)
-                    .map(|waiter| waiter.page.as_ref().map(|page| page.body));
+                    .map(|waiter| waiter.page.as_ref().map(|page| (page.body, page.reserve)));
                 // a body nobody waits for any more is read and dropped, not assembled
                 let Some(page_body) = page_body else {
                     self.inbound
@@ -3790,7 +3817,8 @@ impl TcpProxy {
                 // and against the page's own, which a slot that asked no page has none of: past
                 // it the body is read and dropped unassembled, and the page's scan is handed the
                 // head alone, which it holds to its page and refuses by name (item 388)
-                if declared > page_body.unwrap_or(0) {
+                let (page_bound, reserve) = page_body.unwrap_or((0, 0));
+                if declared > page_bound {
                     self.inbound
                         .refuse(frame.query_id, declared)
                         .map_err(fault)?;
@@ -3801,8 +3829,9 @@ impl TcpProxy {
                         0,
                     )));
                 }
+                // reserved no further than a page is answered with, the rest as its bytes come
                 let assembling = Assembling {
-                    buff: AlignedVec::<16>::with_capacity(declared as usize),
+                    buff: AlignedVec::<16>::with_capacity(declared.min(reserve) as usize),
                     token: None,
                     frames: 0,
                     object: None,
@@ -3828,12 +3857,26 @@ impl TcpProxy {
                 }
                 let fault = |fault| Errors::Protocol(ProtocolError::Stream(fault));
                 let declared = answer.length;
+                // whether an operation waits for it, and whether that is a scan's page
+                let waiting = self
+                    .channel_map
+                    .pin()
+                    .get(&frame.query_id)
+                    .map(|waiter| waiter.page.is_some());
                 // a range nobody waits for any more is read and dropped, not assembled
-                if self.channel_map.pin().get(&frame.query_id).is_none() {
+                let Some(page) = waiting else {
                     self.inbound
                         .refuse(frame.query_id, declared)
                         .map_err(fault)?;
                     return Ok(Some(Frame::Progress));
+                };
+                // nor one under a scan page's id: read and dropped, and the page handed the
+                // answer without its range, which it refuses by name (item 388)
+                if page {
+                    self.inbound
+                        .refuse(frame.query_id, declared)
+                        .map_err(fault)?;
+                    return Ok(Some(Frame::Object(frame.query_id, Box::new(answer), Vec::new())));
                 }
                 // judged against what this client said it takes before a byte is allocated
                 if declared > self.inbound.bound() {
@@ -6888,5 +6931,80 @@ fn retriable(error: &Errors) -> bool {
         ),
         Errors::IO(_) | Errors::ConnectionPool(_) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod page_reader_tests {
+    use super::cancel::{ConnShared, Writers};
+    use super::{Frame, PageSlot, TcpProxy, TopologyState, Waiter};
+    use papaya::HashMap;
+    use shoal_proto::shared::protocol::scan::{ScanAnswer, ScanBody, ScanEnded};
+    use shoal_proto::shared::protocol::DEFAULT_MAX_FRAME_BYTES;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use uuid::Uuid;
+
+    /// A page's body is reserved no further than its page is answered with before its bytes
+    /// arrive, however long the body its node declares within the page's bound
+    /// ([item 388](../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
+    #[tokio::test]
+    async fn a_pages_body_is_reserved_no_further_than_it_is_answered_with() {
+        // a node that opens a page's body of 60 MiB and sends none of it
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("failed to bind a listener");
+        let addr = listener.local_addr().expect("listener had no address");
+        let page = Uuid::now_v7();
+        let mut answer = ScanAnswer::empty(page, ScanBody::Rows, ScanEnded::AnswerBytes);
+        answer.chunks = 1;
+        answer.body_len = 60 << 20;
+        answer.reached = Some(7);
+        answer.rows_out = 1;
+        let frame = answer.encode(DEFAULT_MAX_FRAME_BYTES).expect("the answer encodes");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("failed to accept");
+            sock.write_all(&frame).await.expect("failed to write");
+            sock.flush().await.expect("failed to flush");
+            sock
+        });
+        let stream = TcpStream::connect(addr).await.expect("failed to connect");
+        let (reader, writer) = stream.into_split();
+        // the page's slot: a body of at most 66 MiB, 128 KiB of it reserved before its bytes
+        let writers: Writers = Arc::new(HashMap::new());
+        let shared = ConnShared::enter(1, 0, writer, &writers);
+        let place = shared
+            .take_scan_place(&Arc::new(tokio::sync::Notify::new()))
+            .expect("an empty connection has room");
+        let (tx, _rx) = kanal::unbounded_async();
+        let mut waiter = Waiter::unwritten(tx);
+        waiter.page = Some(PageSlot {
+            body: 66 << 20,
+            reserve: 128 << 10,
+            place,
+        });
+        let channel_map = Arc::new(HashMap::with_capacity(1));
+        channel_map.pin().insert(page, waiter);
+        let dead_conns = Arc::new(HashMap::with_capacity(1));
+        let is_shutting_down = Arc::new(AtomicBool::new(false));
+        let mut proxy = TcpProxy::new(
+            reader,
+            1,
+            &channel_map,
+            &dead_conns,
+            &is_shutting_down,
+            &Arc::new(TopologyState::new()),
+        )
+        .with_streams(super::StreamConfig::default());
+        // the opener is read and its body opened, reserved at what a page is answered with
+        let read = proxy.read_frame().await.expect("the opener was read");
+        assert!(matches!(read, Some(Frame::Progress)), "the opener was not taken as a body's");
+        let assembling = proxy.inbound.abandon(&page).expect("the body was opened");
+        assert!(
+            assembling.buff.capacity() <= 256 << 10,
+            "the reader reserved {} bytes for a body none of which had come",
+            assembling.buff.capacity()
+        );
+        drop(server.await.expect("the node's task panicked"));
     }
 }

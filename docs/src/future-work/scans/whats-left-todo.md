@@ -535,13 +535,16 @@ connection's write relay.
 **Item 388 is fixed** (2026-11-15), its box green ([Resolved #388](../../appendix/resolved/scan-body-held-to-its-page.md)):
 a page's slot carries its page's body bound, which the client's reader holds a declared body to before it allocates
 a byte of it, so a node can no longer make a client reserve more for a page than the page could have been answered
-with. Its reproduction is the count's one more test.
+with. Its reproduction is the count's one more test. Its rest, found by the plan's review the same day, is fixed
+too: an answer of another kind under a page's id is drained unassembled and refused by name, where it had been
+allocated up to a gibibyte, and a page's body is reserved no further than twice its answer bytes before its bytes
+arrive. Its two tests take the count to 3,248.
 
 **Item 386 is fixed** (2026-11-15), its box green ([Resolved #386](../../appendix/resolved/scan-pages-held-to-the-bound.md)),
 the user's choice of cure: the client holds its pages in flight on each connection to its node's eight. A page takes a
 place on a connection with room before it is written, the reader gives the place back as it delivers the answer, so a
 paused scan holds none its answers have left, and a scan's pages have connections of their own, eight unless set. A lone
-scan on six executors that had 48 pages shed in 350 now has none. Its two tests take the count to 3,246.
+scan on six executors that had 48 pages shed in 350 now has none. Its two tests took the count to 3,246.
 
 ```mermaid
 flowchart LR

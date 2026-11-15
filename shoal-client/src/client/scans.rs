@@ -1177,6 +1177,21 @@ fn page_body_bound(page: &ScanPage) -> u64 {
     (u64::from(page.answer_bound()) * 2 + 64 * 1024 * 1024).min(SCAN_BODY_BOUND)
 }
 
+/// The most of a page's body its reader reserves before the body's bytes arrive: twice the answer
+/// bytes it asked, what a page is answered with unless one large partition carried it past its
+/// bound, whose body grows as it comes
+///
+/// A node that declared the most a page may be would otherwise have its client reserve that for
+/// every page before sending a byte of it, 64 pages a node at a row's 64 MiB each
+/// ([item 388](../../../../docs/src/appendix/resolved/scan-body-held-to-its-page.md)).
+///
+/// # Arguments
+///
+/// * `page` - The page
+fn page_body_reserve(page: &ScanPage) -> u64 {
+    (u64::from(page.answer_bound()) * 2).min(page_body_bound(page))
+}
+
 /// Ask one page once and wait for its whole answer
 ///
 /// # Arguments
@@ -1215,7 +1230,7 @@ async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(Sca
     }
     // its slot, with the most its body may be, which its reader holds the body to (item 388), and
     // its place, which its reader gives back as it delivers the answer (item 386)
-    let (tx, rx) = client.track_page(&mut id, page_body_bound(page), place)?;
+    let (tx, rx) = client.track_page(&mut id, page_body_bound(page), page_body_reserve(page), place)?;
     // from here the page is cancelled wherever this ask ends early: dropped with its scan, or
     // given up at its wait
     let mut guard = CancelOnDrop {
@@ -1260,8 +1275,11 @@ async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(Sca
             code,
             msg,
         }),
+        // an answer of another kind cannot be right, and its body was never assembled (item 388)
         ClientMsg::Response(..) | ClientMsg::Admin(_) | ClientMsg::Object(..) | ClientMsg::End(_) => Err(
-            Errors::Config("a scan's page was answered with another kind".to_owned()),
+            Errors::Protocol(ProtocolError::MalformedScan(
+                "a scan's page was answered with another kind of answer",
+            )),
         ),
     };
     // answered: nothing is owed, and its channel pair goes back to the queue
