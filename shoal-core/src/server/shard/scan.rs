@@ -57,7 +57,7 @@ use crate::server::stage_profile::{StageStamps, Stamp};
 use crate::server::budget::{Budget, Permit, DRAW_WAIT};
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
-use crate::server::scan_shares::{ScanPrincipal, PRINCIPAL_HELD_SHARE};
+use crate::server::scan_shares::{HeldBytes, ScanPrincipal, PRINCIPAL_HELD_SHARE};
 use crate::server::scans::{OwedPage, PageWatch};
 use crate::server::steps::Steps;
 use crate::server::tables::walk::rows::RowsBody;
@@ -1243,7 +1243,11 @@ where
         let principal = ScanPrincipal::of(self.principals.get(&client).map(String::as_str));
         let held = self.walks.held_by(client, &principal, &self.scans.principals);
         let most = self.scans.budget.limit() / PRINCIPAL_HELD_SHARE;
-        if held.load(Ordering::Acquire) >= most {
+        // what the page will draw first, counted against its principal before it draws, so the
+        // principal's pages being read count as its answers waiting to be written do (item 396)
+        let ask = ScanAsk::of_page(&page);
+        let first = ask.answer_bytes.min(ask.work).clamp(1, SCAN_MAX_BYTES);
+        let Some(reserved) = HeldBytes::reserve(held.clone(), first, most) else {
             self.walks.client.refused += 1;
             self.walks.client.shed += 1;
             self.walks.client.shed_held += 1;
@@ -1254,7 +1258,7 @@ where
                 .send(objects::failure_reply(id, ErrorCode::Shedding, &why, attempt, &span))
                 .await;
             return;
-        }
+        };
         // where the page is told its client cancelled it or left, and where its waiter watches it
         let watch = Arc::new(PageWatch::default());
         let owed = match self.walks.serve(client, id, watch.clone()) {
@@ -1296,7 +1300,6 @@ where
             }
             Serve::Admitted(owed) => owed,
         };
-        let ask = ScanAsk::of_page(&page);
         let in_rows = ask.body == ScanBody::Rows;
         let budget = self.scans.budget.clone();
         let loop_tx = self.shard_local_tx.clone();
@@ -1304,7 +1307,6 @@ where
         let patience = self.conf.networking.query_deadline.duration();
         glommio::spawn_local(async move {
             // its first tablet's draw, in its turn, before it takes a place in the scan class (F118)
-            let first = ask.answer_bytes.min(ask.work).clamp(1, SCAN_MAX_BYTES);
             let drawn = {
                 let watch = watch.clone();
                 budget.draw_until(first, DRAW_WAIT, move || watch.is_abandoned()).await
@@ -1355,7 +1357,11 @@ where
                     served.rows = read.rows;
                     served.bytes = read.bytes;
                     served.tablets_refused = read.refusals.len() as u64;
-                    Some(scan_reply(&page, read, attempt, &span, owed, held))
+                    // its answer's holds counted before the reservation goes, so the principal's
+                    // count never dips under what the page holds (item 396)
+                    let reply = scan_reply(&page, read, attempt, &span, owed, held);
+                    drop(reserved);
+                    Some(reply)
                 }
                 Some(Err(refusal)) => {
                     served.refused = Some(refusal.code);

@@ -107,7 +107,11 @@ bytes taken, not of time.
 
 ## Still open
 
-Nothing of this item.
+Nothing of this item. The After M24 exit's review found the stall bound could be escaped by a connection blocked on
+another kind of frame, or by one that took a little now and then:
+[Resolved #397](every-frame-held-to-the-stall-bound.md), which watches every frame of a connection granted scans
+against a floor of 64 KiB a bound. And it found one principal's burst of pages could pass its share:
+[Resolved #396](principal-share-reserved-at-admission.md).
 
 ## Tests
 

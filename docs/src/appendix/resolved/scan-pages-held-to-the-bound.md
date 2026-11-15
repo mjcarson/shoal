@@ -100,6 +100,10 @@ gives the place back.
 
 ## Still open
 
+- ~~**A page's search for a place held its client's placement lock while its scan's caller paused**~~ fixed by
+  [Resolved #394](scan-place-search-on-its-own.md): the search is a task of its own. And a client that sends no
+  cancels gives a page's place back before its node does
+  ([item 402](../known-issues.md#402-a-client-that-does-not-cancel-abandoned-pages-gives-a-pages-place-back-before-its-node-does)).
 - **A cancelled page's place is given back when its ask is dropped**, before its node has seen the cancel. The
   cancel goes ahead of the next frame on that connection, but the node counts the page until its task ends,
   so a page written straight after it can be shed. It is retriable, and the count of a page until its answer

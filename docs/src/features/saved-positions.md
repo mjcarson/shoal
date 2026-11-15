@@ -26,9 +26,17 @@ said build it.
 - **A tablet's stamp moves whenever a key may have been added to it** (`ResidentPartitions`, `server/tables/resident.rs`):
   an insert of a key it did not hold, every entry asked for, and a tablet's map made. A position at an older stamp
   serves nothing and is dropped, and the next page passes over the tablet again and saves anew.
-- **One position a tablet, eight a table, and 4 MiB of keys a shard's thread** (`SAVED_KEYS_BYTES`), a table's oldest
-  dropped to make room and a position unused for ten seconds dropped at the next look (`SAVED_LIFE`). A position the
-  thread has no room for is not kept, and its tablet's pages pass over its keys as before.
+- ~~**One position a tablet, eight a table, and 4 MiB of keys a shard's thread** (`SAVED_KEYS_BYTES`), a table's oldest
+  dropped to make room~~ **One store a shard's thread for every table's positions**, one a tablet and 32 a thread,
+  4 MiB of keys and buckets a thread (`SAVED_KEYS_BYTES`), its oldest dropped first whatever its table, and a position
+  unused for ten seconds dropped at any table's next look (`SAVED_LIFE`), since
+  [Resolved #398](../appendix/resolved/saved-position-costs.md). A position the thread has no room for is not kept,
+  and its tablet's pages pass over its keys as before. A range of more keys than half the bound is never copied to be
+  saved, and a tablet whose position was dropped for a moved stamp is not saved again for a second, so a tablet written
+  at every page costs no copy a page.
+- **No page does more than a bucket's work to find its keys** ([Resolved #395](../appendix/resolved/saved-position-bounded.md)):
+  a position is cut into at most 1,024 buckets of at least 64 keys, and a page whose start is past its sorted keys goes
+  straight to its start's bucket by arithmetic, whatever the page's size or its cursor.
 - **Both tables, every planned page**: a scan's page and a driver's, whichever principal asked. A captured page, a
   backup archive's, saves and takes nothing.
 
@@ -69,6 +77,9 @@ said build it.
   passes over its tablet each page, as it did before.
 - **Measured in process**, on one shard and rows of a key alone. The lab's own tables' tablets are one page each, where
   nothing is saved and nothing changes.
+- **A page that saves a position allocates its range's keys once.** A warmed capture that saves nothing allocates
+  nothing, as [F136](capture-allocates-nothing.md) holds; the saving one copies its keys, at most half the thread's
+  bound of them.
 - **A position counts against no budget a node reports**: its 4 MiB a shard's thread is outside the rows a node counts
   and inside its resident memory.
 
@@ -81,7 +92,10 @@ said build it.
 - **A page uses a position only from a start at or past the position's own and over the same high.**
 - **Every key a position hands a page is looked up again by the page's capture**, which is what makes a removed key and
   an evicted one safe.
-- **What a shard's thread's positions hold is bounded** by `SAVED_KEYS_BYTES`, counted while each lives.
+- **What a shard's thread's positions hold is bounded** by `SAVED_KEYS_BYTES`, ~~counted while each lives~~ every byte
+  counted while each lives, its buckets' bounds with its keys, in one store a thread for every table (Resolved #398).
+- **No page does more than a bucket's work to find its keys**, and a position has at most `MAX_BUCKETS` buckets
+  (Resolved #395): every bucket before a start's holds only keys before it.
 
 ## Performance
 
@@ -101,6 +115,7 @@ saves nothing. A write pays one more counter's increment for each partition it r
 | `a_page_from_a_later_start_holds_no_key_before_it` (`server::tables::saved`) | A page from a later start is handed keys before it, or another set when asked again |
 | `a_position_serves_only_what_it_saved` (`server::tables::saved`) | A position serves another tablet, an earlier start, another high or an older stamp |
 | `a_threads_positions_are_counted_and_bounded` (`server::tables::saved`) | A thread's positions hold more than their bound, or are not uncounted when dropped |
+| `a_far_start_on_a_deep_tablet_is_found_at_once` (`server::tables::saved`) | A far start on a deep tablet is found a bucket at a time (Resolved #395) |
 | `a_deep_tablets_pages_cost` (`shoal/tests/scan_depth.rs`, ignored) | X40's figures, before and after |
 
 ## Related

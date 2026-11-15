@@ -460,6 +460,51 @@ async fn a_page_cut_off_mid_answer_is_asked_again_and_hands_out_nothing_twice() 
     Ok(())
 }
 
+/// A scan whose caller pauses holds no other scan of its client from finding places for its pages:
+/// its pages' search for a place on a connection ends whether or not its caller polls it again
+/// ([item 394](../../docs/src/appendix/resolved/scan-place-search-on-its-own.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_scan_holds_no_other_scan_from_its_places() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // four executors, so a scan's pages after its first are asked of many streams at once, and more
+    // of them than one connection holds
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.cores = Some(4);
+    let (client, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
+    let rows: Vec<Film> = (0..3_000).map(|id| film(id, 2_000)).collect();
+    load(&client, &rows).await?;
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    // a scan of many small pages at once, whose caller takes a few pages and then stops
+    let mut paused = client
+        .scan(FilmScan::new())
+        .streams_per_shard(8)
+        .page(0, 16 << 10, 0)
+        .start()
+        .await?;
+    for _ in 0..3 {
+        paused.next_page().await.expect("a page")?;
+    }
+    // another scan of the same client reads the table whole meanwhile
+    let mut other = client.scan(FilmScan::new()).patience(Duration::from_secs(10)).start().await?;
+    let read = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut got = Vec::new();
+        while let Some(row) = other.next().await {
+            got.push(row?);
+        }
+        Ok::<_, TestError>(got)
+    })
+    .await;
+    let got = match read {
+        Ok(got) => got?,
+        Err(_) => panic!("a scan beside a paused one found no place for its pages in thirty seconds"),
+    };
+    assert_eq!(ids_once(&got), expected);
+    drop(paused);
+    drop(pool);
+    Ok(())
+}
+
 /// A scan's patience counts the time it waits for a page, never the time its caller takes between
 /// pages: a caller that paused past the patience and then met a page cut off part way has it asked
 /// again, as a caller that never paused has

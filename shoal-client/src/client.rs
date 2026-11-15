@@ -120,6 +120,29 @@ fn send_failed(error: kanal::SendError) -> Errors {
 /// # Arguments
 ///
 /// * `error` - The receive failure to describe
+/// A response channel pair from the queue of those given back, or a new one
+///
+/// # Arguments
+///
+/// * `queue` - The pairs given back
+///
+/// # Errors
+///
+/// A queue that closed.
+fn reused_pair(
+    queue: &AsyncReceiver<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>)>,
+) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
+    match queue.try_recv().map_err(receive_failed)? {
+        Some((tx, rx)) => {
+            // whatever its last query was sent after it stopped reading goes with it: a failure a
+            // dead connection sent between that query's answer and its slot's removal (item 400)
+            while let Ok(Some(_)) = rx.try_recv() {}
+            Ok((tx, rx))
+        }
+        None => Ok(kanal::unbounded_async()),
+    }
+}
+
 fn receive_failed(error: kanal::ReceiveError) -> Errors {
     // say which end went away without naming the crate that told us
     Errors::Channel(match error {
@@ -1922,10 +1945,7 @@ impl<S: QuerySupport> Shoal<S> {
         page: Option<PageSlot>,
     ) -> Result<(AsyncSender<ClientMsg>, AsyncReceiver<ClientMsg>), Errors> {
         // get the next available response channel or create a new one
-        let (tx, rx) = match self.channel_queue_rx.try_recv().map_err(receive_failed)? {
-            Some((tx, rx)) => (tx, rx),
-            None => kanal::unbounded_async(),
-        };
+        let (tx, rx) = reused_pair(&self.channel_queue_rx)?;
         // keep trying new query ids until we don't hit a collision
         loop {
             // check if this id already exists in our channel map
@@ -3392,10 +3412,20 @@ async fn read_payload_into(
     reader: &mut OwnedReadHalf,
     buff: &mut AlignedVec<16>,
     len: usize,
+    declared: usize,
 ) -> Result<(), Errors> {
-    // room for the part, which the declared length already reserved
-    buff.reserve(len);
+    // room for the part: a body reserved short of its length doubles as it grows, so it is copied
+    // few times, and never past the length its opener declared, which `reserve` would round up to a
+    // power of two (item 399)
     let filled = buff.len();
+    if buff.capacity() - filled < len {
+        let want = buff
+            .capacity()
+            .saturating_mul(2)
+            .max(filled + len)
+            .min(declared.max(filled + len));
+        buff.reserve_exact(want - filled);
+    }
     // view the spare capacity as the uninitialized memory it is
     //
     // SAFETY: `reserve` left at least `len` bytes of capacity past `filled`, and nothing else can
@@ -3468,6 +3498,8 @@ struct Assembling {
     /// The scan answer the bytes are the body of, when they are a page's
     /// ([F145](../../../docs/src/features/scan-driver.md))
     scan: Option<(Box<ScanAnswer>, u32)>,
+    /// The length its opener declared, which its bytes never grow past (item 399)
+    declared: usize,
 }
 
 impl TcpProxy {
@@ -3675,6 +3707,7 @@ impl TcpProxy {
                         frames: 0,
                         object: None,
                         scan: None,
+                        declared: declared as usize,
                     };
                     self.inbound
                         .open(frame.query_id, declared, Hold::Reserved, assembling)
@@ -3708,7 +3741,7 @@ impl TcpProxy {
                 match step {
                     Step::Keep { sink, finished, .. } => {
                         // onto the end of the answer, never zeroed first, as a whole one is read
-                        read_payload_into(&mut self.reader, &mut sink.buff, len).await?;
+                        read_payload_into(&mut self.reader, &mut sink.buff, len, sink.declared).await?;
                         sink.frames += 1;
                         // the longest data frame a page's body came in, which its scan keeps (F145)
                         if let Some((_, longest)) = sink.scan.as_mut() {
@@ -3838,6 +3871,7 @@ impl TcpProxy {
                     frames: 0,
                     object: None,
                     scan: Some((Box::new(answer), 0)),
+                    declared: declared as usize,
                 };
                 self.inbound
                     .open(frame.query_id, declared, Hold::Reserved, assembling)
@@ -3894,6 +3928,7 @@ impl TcpProxy {
                     frames: 0,
                     object: Some(Box::new(answer)),
                     scan: None,
+                    declared: declared as usize,
                 };
                 self.inbound
                     .open(frame.query_id, declared, Hold::Reserved, assembling)
@@ -6937,6 +6972,32 @@ fn retriable(error: &Errors) -> bool {
 }
 
 #[cfg(test)]
+mod reused_pair_tests {
+    use super::{reused_pair, ClientMsg, ClientStamps};
+    use shoal_proto::shared::protocol::error::ErrorCode;
+
+    /// A pair given back with a message its last query never read hands its next query none of it:
+    /// a failure a dead connection sent after the last query's answer, before its slot went, is
+    /// that query's and no later one's ([item 400](../../../docs/src/appendix/resolved/reused-channel-drained.md))
+    #[tokio::test]
+    async fn a_reused_pair_holds_nothing_of_its_last_query() {
+        let (queue_tx, queue_rx) = kanal::unbounded_async();
+        // a pair whose last query was answered, and then told its connection was lost
+        let (tx, rx) = kanal::unbounded_async::<ClientMsg>();
+        tx.send(ClientMsg::ServerError(ErrorCode::ConnectionLost, "the connection was lost".to_owned(), ClientStamps::arrived_now()))
+            .await
+            .expect("the pair is open");
+        queue_tx.send((tx, rx)).await.expect("the queue is open");
+        // the next query takes it, and finds nothing waiting in it
+        let (_tx, rx) = reused_pair(&queue_rx).expect("a pair");
+        assert!(
+            rx.try_recv().expect("the pair is open").is_none(),
+            "a reused pair handed its next query its last query's message"
+        );
+    }
+}
+
+#[cfg(test)]
 mod page_reader_tests {
     use super::cancel::{ConnShared, Writers};
     use super::{Frame, PageSlot, TcpProxy, TopologyState, Waiter};
@@ -6948,6 +7009,82 @@ mod page_reader_tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use uuid::Uuid;
+
+    /// A page's body of an odd length past its reservation, sent whole in data frames, holds no more
+    /// room once read than its length, rounded to its alignment
+    /// ([item 399](../../../docs/src/appendix/resolved/scan-body-grows-to-its-length.md))
+    #[tokio::test]
+    async fn a_pages_body_grows_no_further_than_its_length() {
+        use shoal_proto::shared::protocol::stream::data_preamble;
+        // a body of three mebibytes and a kibibyte, past its 128 KiB reservation, in data frames
+        let declared: usize = (3 << 20) + 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("failed to bind a listener");
+        let addr = listener.local_addr().expect("listener had no address");
+        let page = Uuid::now_v7();
+        let mut answer = ScanAnswer::empty(page, ScanBody::Rows, ScanEnded::AnswerBytes);
+        answer.chunks = 1;
+        answer.body_len = declared as u64;
+        answer.reached = Some(7);
+        answer.rows_out = 1;
+        let opener = answer.encode(DEFAULT_MAX_FRAME_BYTES).expect("the answer encodes");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("failed to accept");
+            sock.write_all(&opener).await.expect("failed to write");
+            let mut offset = 0usize;
+            while offset < declared {
+                let len = (256 << 10).min(declared - offset);
+                let last = offset + len == declared;
+                let head = data_preamble(&page, offset as u64, len, last, DEFAULT_MAX_FRAME_BYTES).expect("a data frame");
+                sock.write_all(&head).await.expect("failed to write");
+                sock.write_all(&vec![7u8; len]).await.expect("failed to write");
+                offset += len;
+            }
+            sock.flush().await.expect("failed to flush");
+            sock
+        });
+        let stream = TcpStream::connect(addr).await.expect("failed to connect");
+        let (reader, writer) = stream.into_split();
+        let writers: Writers = Arc::new(HashMap::new());
+        let shared = ConnShared::enter(1, 0, writer, &writers);
+        let place = shared
+            .take_scan_place(&Arc::new(tokio::sync::Notify::new()))
+            .expect("an empty connection has room");
+        let (tx, _rx) = kanal::unbounded_async();
+        let mut waiter = Waiter::unwritten(tx);
+        waiter.page = Some(PageSlot {
+            body: 66 << 20,
+            reserve: 128 << 10,
+            place,
+        });
+        let channel_map = Arc::new(HashMap::with_capacity(1));
+        channel_map.pin().insert(page, waiter);
+        let dead_conns = Arc::new(HashMap::with_capacity(1));
+        let is_shutting_down = Arc::new(AtomicBool::new(false));
+        let mut proxy = TcpProxy::new(
+            reader,
+            1,
+            &channel_map,
+            &dead_conns,
+            &is_shutting_down,
+            &Arc::new(TopologyState::new()),
+        )
+        .with_streams(super::StreamConfig::default());
+        // the opener and every data frame read, the last handing the body on whole
+        let body = loop {
+            match proxy.read_frame().await.expect("a frame was read") {
+                Some(Frame::Progress) => continue,
+                Some(Frame::Scan(_, _, body, _)) => break body,
+                _ => panic!("the page's body was not handed on"),
+            }
+        };
+        assert_eq!(body.len(), declared);
+        assert!(
+            body.capacity() <= declared.next_multiple_of(16),
+            "a body of {declared} bytes held {} bytes of room",
+            body.capacity()
+        );
+        drop(server.await.expect("the node's task panicked"));
+    }
 
     /// A page's body is reserved no further than its page is answered with before its bytes
     /// arrive, however long the body its node declares within the page's bound

@@ -23,14 +23,18 @@
 //! the tablet's keys is good only at the stamp it was taken at, so a key added since is never missed
 //! by a page that goes on from one.
 
-use std::cell::RefCell;
 use std::collections::hash_map::{self, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::saved::{SavedPlace, SavedPositions};
+use super::saved::SavedPlace;
 use crate::shared::placement::{tablet_of, TABLET_COUNT};
 
 /// The fewest buckets a tablet's map is shrunk to, below which shrinking frees nothing worth a rehash
 const SHRINK_FLOOR: usize = 64;
+
+/// The identity the next set of resident partitions is given, which its saved positions are kept
+/// under on its shard's thread (F150, item 398)
+static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 
 /// The bytes the index of tablets takes once anything is resident
 const SLOTS_BYTES: usize = TABLET_COUNT * std::mem::size_of::<u16>();
@@ -58,8 +62,8 @@ pub struct ResidentPartitions<V> {
     /// Counts every change that may have added a key to any tablet, so each tablet's stamp is
     /// newer than any its map had before (F150)
     changes: u64,
-    /// Where a scan's pages of each tablet go on from, while no key was added to it (F150)
-    saved: RefCell<SavedPositions>,
+    /// Its identity, which its saved positions are kept under on its shard's thread (F150)
+    table: u64,
 }
 
 impl<V> Default for ResidentPartitions<V> {
@@ -77,7 +81,7 @@ impl<V> ResidentPartitions<V> {
             slots: None,
             maps: Vec::new(),
             changes: 0,
-            saved: RefCell::new(SavedPositions::default()),
+            table: NEXT_TABLE.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -302,14 +306,14 @@ impl<V> ResidentPartitions<V> {
     ///
     /// * `tablet` - The tablet
     #[must_use]
-    pub fn saved_place(&self, tablet: u16) -> SavedPlace<'_> {
+    pub fn saved_place(&self, tablet: u16) -> SavedPlace {
         // a tablet with no map has no stamp, and no page saves its keys
         let stamp = self.slots.as_ref().and_then(|slots| {
             let slot = *slots.get(usize::from(tablet))?;
             (slot != 0).then(|| self.maps[usize::from(slot) - 1].changed)
         });
         SavedPlace {
-            positions: &self.saved,
+            table: self.table,
             stamp,
         }
     }

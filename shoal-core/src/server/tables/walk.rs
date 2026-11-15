@@ -60,7 +60,7 @@ use crate::server::tables::storage::fs::index::{RunReads, Scan};
 use crate::server::tables::storage::fs::map::{ArchiveEntry, ARCHIVE_RECORD_ALIGN, RECORD_PREFIX_CHECKSUM};
 use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
 use crate::server::tables::PartitionBytes;
-use crate::server::tables::saved::{Saved, SavedPlace};
+use crate::server::tables::saved::{self, Saved, SavedPlace};
 use crate::server::ServerError;
 use crate::shared::objects::ObjectQueries;
 use crate::shared::protocol::stats::{CapturePart, CaptureParts};
@@ -1836,7 +1836,7 @@ impl PendingWalk {
         C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
     {
         // nothing kept for a page after it
-        Self::capture_keeping(bounds, keys, clock, capture, false).map(|(resident, end, looked_up, _)| (resident, end, looked_up))
+        Self::capture_keeping(bounds, keys, clock, capture, 0).map(|(resident, end, looked_up, _)| (resident, end, looked_up))
     }
 
     /// Capture a page, going on from where the page before it left its tablet's keys when that is
@@ -1851,14 +1851,14 @@ impl PendingWalk {
     /// # Arguments
     ///
     /// * `bounds` - What the page was asked for
-    /// * `place` - The table's saved positions of the tablet, and its stamp
+    /// * `place` - The table and the tablet's stamp, which its shard's thread keeps positions under
     /// * `keys` - The keys of the tablet's resident partitions, in no order
     /// * `clock` - The capture's clock of its parts
     /// * `capture` - How the table captures one of its resident partitions
     #[allow(clippy::type_complexity)]
     pub fn capture_saving<C>(
         bounds: &WalkBounds,
-        place: SavedPlace<'_>,
+        place: SavedPlace,
         keys: impl Iterator<Item = u64>,
         clock: &mut CaptureClock,
         capture: C,
@@ -1869,21 +1869,19 @@ impl PendingWalk {
         // only a planned page's keys are saved and gone on from
         let stamp = place.stamp.filter(|_| bounds.plan);
         if let Some(stamp) = stamp {
-            let found = place.positions.borrow_mut().take(bounds.tablet, stamp, bounds.start, bounds.high);
-            if let Some(mut saved) = found {
+            if let Some(mut saved) = saved::take(place.table, bounds.tablet, stamp, bounds.start, bounds.high) {
                 let captured = Self::capture_saved(bounds, &mut saved, clock, capture);
                 // kept for the page after, which goes on from at or past this one's start
-                place.positions.borrow_mut().keep(saved);
+                saved::keep(saved);
                 return captured;
             }
         }
-        let (resident, end, looked_up, kept) = Self::capture_keeping(bounds, keys, clock, capture, stamp.is_some())?;
+        // as many keys as a position may hold, none for a tablet whose stamp keeps moving (item 398)
+        let keep_up_to = stamp.map_or(0, |_| saved::may_save(place.table, bounds.tablet));
+        let (resident, end, looked_up, kept) = Self::capture_keeping(bounds, keys, clock, capture, keep_up_to)?;
         // every key of the range from this page's start, for the page after it
         if let (Some(stamp), Some((keys, sorted))) = (stamp, kept) {
-            place
-                .positions
-                .borrow_mut()
-                .keep(Saved::new(bounds.tablet, stamp, bounds.start, bounds.high, keys, sorted));
+            saved::keep(Saved::new(place.table, bounds.tablet, stamp, bounds.start, bounds.high, keys, sorted));
         }
         Ok((resident, end, looked_up))
     }
@@ -1956,14 +1954,15 @@ impl PendingWalk {
     /// * `keys` - The keys of the tablet's resident partitions, in no order
     /// * `clock` - The capture's clock of its parts
     /// * `capture` - How the table captures one of its resident partitions
-    /// * `keep` - Whether to keep the range's keys when the tablet has more than the page
+    /// * `keep_up_to` - The most keys of the range kept when the tablet has more than the page, none
+    ///   to keep none: a range past it is never copied (item 398)
     #[allow(clippy::type_complexity)]
     fn capture_keeping<C>(
         bounds: &WalkBounds,
         keys: impl Iterator<Item = u64>,
         clock: &mut CaptureClock,
         mut capture: C,
-        keep: bool,
+        keep_up_to: usize,
     ) -> Result<(Resident, u64, u64, Option<(Vec<u64>, usize)>), ServerError>
     where
         C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
@@ -1989,7 +1988,7 @@ impl PendingWalk {
         let mut kept = None;
         if selected {
             keys.select_nth_unstable(take - 1);
-            if keep {
+            if keys.len() <= keep_up_to {
                 let mut all = keys.clone();
                 all[..take].sort_unstable();
                 kept = Some((all, take));

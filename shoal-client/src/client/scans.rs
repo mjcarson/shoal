@@ -88,12 +88,14 @@ const SHARED_PLACES_LOOKED_AT: usize = MAX_PAGES_IN_FLIGHT / SCAN_PAGES_A_CONNEC
 /// rest. Each connection counts this client's pages in flight on it, and a page is written only on
 /// one with room. One ask looks for a place at a time, holding the full connections it has looked at
 /// so the pool hands out or opens another, so two asks never hold each other's connections and a
-/// burst of asks opens connections one by one.
+/// burst of asks opens connections one by one. The looking is a task of its own, so it ends whether
+/// or not its scan is polled again: a scan whose caller paused never holds another's search
+/// ([item 394](../../../../docs/src/appendix/resolved/scan-place-search-on-its-own.md)).
 pub(crate) struct ScanPlaces {
     /// Told whenever a page gives its place back, which an ask that found none waits on
     freed: Arc<tokio::sync::Notify>,
     /// Held by the one ask looking for a place
-    choosing: tokio::sync::Mutex<()>,
+    choosing: Arc<tokio::sync::Mutex<()>>,
     /// How many connections an ask looks at before it waits: every one the pool may open
     looked_at: usize,
 }
@@ -115,7 +117,7 @@ impl ScanPlaces {
         };
         ScanPlaces {
             freed: Arc::new(tokio::sync::Notify::new()),
-            choosing: tokio::sync::Mutex::new(()),
+            choosing: Arc::new(tokio::sync::Mutex::new(())),
             looked_at: looked_at.max(1),
         }
     }
@@ -140,6 +142,11 @@ impl Drop for PlaceHeld {
 /// so it never writes a page its node would shed for the connection's bound
 /// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)).
 ///
+/// The looking is a task of its own, aborted if its ask is dropped first: the ask lives in its scan's
+/// flight, polled only while the scan's caller waits for rows, and a search held there while the
+/// caller paused would hold every other scan's search behind the lock it holds, and the full
+/// connections it holds from them ([item 394](../../../../docs/src/appendix/resolved/scan-place-search-on-its-own.md)).
+///
 /// # Arguments
 ///
 /// * `client` - The client
@@ -152,19 +159,58 @@ async fn place_a_page<S: QuerySupport>(
 ) -> Result<(bb8::PooledConnection<'static, ShoalConnectionManager>, Arc<ScanPlace>), Errors> {
     // a connection set apart for scans, so a page's data frames are ahead of no small answer and
     // its node's pace on the link holds back no object's answer (F147)
-    let pool = client.scan_pool.as_ref().unwrap_or(&client.pool);
+    let pool = client.scan_pool.as_ref().unwrap_or(&client.pool).clone();
     let places = &client.scan_places;
+    let (freed, choosing, looked_at) = (places.freed.clone(), places.choosing.clone(), places.looked_at);
+    // the search on a task of its own, which ends whoever polls this ask (item 394)
+    let search = tokio::spawn(search_for_a_place(pool, freed, choosing, looked_at));
+    // a dropped ask stops its search: its lock, its full connections and any place it found given back
+    let _abort = AbortOnDrop(search.abort_handle());
+    match search.await {
+        Ok(found) => found,
+        Err(ended) => Err(Errors::ConnectionPool(format!("a scan page's search for a place ended: {ended}"))),
+    }
+}
+
+/// Aborts a task when dropped
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    /// Abort the task, which does nothing to one already done
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Look for a connection with room for a page, as [`place_a_page`] says, on a task of its own
+///
+/// # Arguments
+///
+/// * `pool` - The pool the page's connection comes from
+/// * `freed` - Told whenever a page gives its place back
+/// * `choosing` - Held by the one search looking at connections
+/// * `looked_at` - How many connections a search looks at before it waits
+///
+/// # Errors
+///
+/// A pool that could hand out no connection.
+async fn search_for_a_place(
+    pool: bb8::Pool<ShoalConnectionManager>,
+    freed: Arc<tokio::sync::Notify>,
+    choosing: Arc<tokio::sync::Mutex<()>>,
+    looked_at: usize,
+) -> Result<(bb8::PooledConnection<'static, ShoalConnectionManager>, Arc<ScanPlace>), Errors> {
     loop {
-        // armed before any connection is looked at, so a place given back meanwhile wakes this ask
-        let mut freed = std::pin::pin!(places.freed.notified());
-        freed.as_mut().enable();
+        // armed before any connection is looked at, so a place given back meanwhile wakes this search
+        let mut given_back = std::pin::pin!(freed.notified());
+        given_back.as_mut().enable();
         {
-            // one ask looks at a time, so two never hold each other's connections
-            let _choosing = places.choosing.lock().await;
-            let mut full = Vec::with_capacity(places.looked_at);
-            while full.len() < places.looked_at {
+            // one search looks at a time, so two never hold each other's connections
+            let _choosing = choosing.lock().await;
+            let mut full = Vec::with_capacity(looked_at);
+            while full.len() < looked_at {
                 let conn = pool.get_owned().await.map_err(routing::pool_failed)?;
-                if let Some(place) = conn.shared.take_scan_place(&places.freed) {
+                if let Some(place) = conn.shared.take_scan_place(&freed) {
                     return Ok((conn, place));
                 }
                 // full: held while the next is looked at, and handed back below
@@ -172,7 +218,7 @@ async fn place_a_page<S: QuerySupport>(
             }
         }
         // every connection the pool may open is full of this client's pages: one gives a place back
-        freed.await;
+        given_back.await;
     }
 }
 

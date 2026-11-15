@@ -1682,6 +1682,9 @@ struct ScanStalls {
     ended: Rc<Cell<u64>>,
     /// The connection's descriptor, good for as long as its write half is held
     fd: std::os::fd::RawFd,
+    /// Whether the connection was granted scans, so every frame it is written is watched, a scan's
+    /// answer it owes holding its draw while any other frame waits (item 397)
+    watched: bool,
 }
 
 /// What became of one write to a client's socket
@@ -1707,29 +1710,48 @@ const SCAN_WATCH_TICK: Duration = Duration::from_millis(250);
 /// from those reading ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
 const SCAN_ASIDE_AFTER: Duration = Duration::from_secs(1);
 
-/// Write a scan's frame, watching what its client takes of it: a connection whose client takes none
-/// of it for a second stands aside on its link until it takes some, and one that takes none for the
-/// node's bound is stalled ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
+/// The fewest bytes a scan's connection must take of what it is written in each stall bound, so a
+/// client that takes a little now and then is ended as one that takes nothing is: 64 KiB a bound of 30
+/// seconds is about 2 KB a second, far under what a scan's share of a link gives a thousand
+/// connections streaming at once ([item 397](../../../docs/src/appendix/resolved/every-frame-held-to-the-stall-bound.md))
+const STALL_FLOOR: u64 = 64 << 10;
+
+/// Write a frame of a connection granted scans, watching what its client takes of it: a connection
+/// whose client takes none of it for a second stands aside on its link until it takes some, and one
+/// that takes less than [`STALL_FLOOR`] in a stall bound is stalled
+/// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md),
+/// [item 397](../../../docs/src/appendix/resolved/every-frame-held-to-the-stall-bound.md))
 ///
-/// A stalled frame's write is dropped part way, which only the connection's end follows: a glommio
-/// socket's write is a send and a poll, so nothing of it is left on the ring.
+/// Every frame such a connection is written is watched, a scan's or not, since a scan's answer it
+/// owes holds its draw while any other frame waits. A stalled frame's write is dropped part way,
+/// which only the connection's end follows: a glommio socket's write is a send and a poll, so nothing
+/// of it is left on the ring.
 ///
 /// # Arguments
 ///
 /// * `write` - The frame's write
 /// * `taken` - What the socket has taken of it so far
 /// * `pace` - The connection's pace on its link
-/// * `stall_after` - How long it may take none before the connection is ended
-async fn watch_scan_write(
+/// * `stall_after` - The bound a connection must take the floor in
+async fn watch_write(
     write: impl Future<Output = Wrote>,
     taken: &Cell<u64>,
     pace: &mut crate::server::link_pace::ConnPace<crate::server::link_pace::FdSocket>,
     stall_after: Duration,
 ) -> Wrote {
     let mut write = std::pin::pin!(write);
+    // a write its socket takes at once, almost every frame, is never watched, so no timer is armed on
+    // the path of every answer a connection granted scans is written (item 397)
+    if let Some(wrote) = futures::FutureExt::now_or_never(write.as_mut()) {
+        pace.rejoin();
+        return wrote;
+    }
     // the bytes taken when last looked at, and since when none more were
     let mut seen = taken.get();
-    let mut since = std::time::Instant::now();
+    let mut quiet = std::time::Instant::now();
+    // the bytes taken when the bound's window began, and when it began (item 397)
+    let mut base = seen;
+    let mut window = quiet;
     loop {
         let tick = std::pin::pin!(glommio::timer::sleep(SCAN_WATCH_TICK));
         match futures::future::select(write.as_mut(), tick).await {
@@ -1739,22 +1761,24 @@ async fn watch_scan_write(
                 return wrote;
             }
             futures::future::Either::Right(((), _)) => {
-                // some taken: counted on its link again, and watched from here
                 let now = taken.get();
                 if now != seen {
+                    // some taken: counted on its link again
                     seen = now;
-                    since = std::time::Instant::now();
+                    quiet = std::time::Instant::now();
                     pace.rejoin();
-                    continue;
-                }
-                // none taken for the bound: the connection is over
-                let still = since.elapsed();
-                if still >= stall_after {
-                    return Wrote::Stalled;
-                }
-                // none for a while: its share of its link goes to those reading
-                if still >= SCAN_ASIDE_AFTER {
+                } else if quiet.elapsed() >= SCAN_ASIDE_AFTER {
+                    // none for a while: its share of its link goes to those reading
                     pace.stand_aside();
+                }
+                // a window of the bound in which it took less than the floor: the connection is
+                // over, however often it took a little (item 397)
+                if window.elapsed() >= stall_after {
+                    if now - base < STALL_FLOOR {
+                        return Wrote::Stalled;
+                    }
+                    base = now;
+                    window = std::time::Instant::now();
                 }
             }
         }
@@ -1832,8 +1856,9 @@ async fn write_replies<S: ShoalDatabase>(
                 abandon(&cut.item, cut.unwritten, cut.begun, client, meter);
             }
         }
-        // whether the socket failed while a cancel was answered
+        // whether the socket failed while a cancel was answered, or its client stopped reading it
         let mut dead = false;
+        let mut stalled = false;
         // an answer longer than a data frame is a stream, to a client that takes streams and
         // within what it assembles; everything else is a whole frame as it always was
         for reply in batch {
@@ -1847,15 +1872,35 @@ async fn write_replies<S: ShoalDatabase>(
                     abandon(&cut.item, cut.unwritten, cut.begun, client, meter);
                 }
                 backlog.set_unstarted(outbox.unstarted());
-                if !write_error_frame(
-                    tcp_tx,
-                    &id,
-                    ErrorCode::Cancelled,
-                    "the bundle was cancelled",
-                    peer_max_frame_bytes,
-                )
-                .await
-                {
+                // watched as every frame of a connection granted scans is, so a client that stopped
+                // reading is ended here too (item 397)
+                let taken = Cell::new(0);
+                let write = async {
+                    let written = write_error_frame(
+                        tcp_tx,
+                        &id,
+                        ErrorCode::Cancelled,
+                        "the bundle was cancelled",
+                        peer_max_frame_bytes,
+                    )
+                    .await;
+                    taken.set(1);
+                    if written {
+                        Wrote::Done
+                    } else {
+                        Wrote::Dead
+                    }
+                };
+                let wrote = if scan_stalls.watched {
+                    watch_write(write, &taken, pace, scan_stalls.after).await
+                } else {
+                    write.await
+                };
+                if matches!(wrote, Wrote::Stalled) {
+                    stalled = true;
+                    break;
+                }
+                if !matches!(wrote, Wrote::Done) {
                     dead = true;
                     break;
                 }
@@ -1907,6 +1952,12 @@ async fn write_replies<S: ShoalDatabase>(
         if dead {
             break;
         }
+        // and a client that stopped reading it is ended as one that stopped reading any frame
+        if stalled {
+            stall_ended(client, scan_stalls);
+            let _ = tcp_tx.close().await;
+            break;
+        }
         // a cancel that took back the last scan's answer owed uncounts the connection on its link,
         // so its share goes to the connections still streaming one (F147)
         if pace.is_streaming() {
@@ -1917,7 +1968,9 @@ async fn write_replies<S: ShoalDatabase>(
         let Some(next) = outbox.next() else { continue };
         let wrote = match next {
             Next::Whole(reply) => {
-                write_whole::<S>(
+                // what the socket takes of it, which a connection granted scans is watched by (item 397)
+                let taken = Cell::new(0);
+                let write = write_whole::<S>(
                     tcp_tx,
                     reply,
                     peer_max_frame_bytes,
@@ -1925,8 +1978,13 @@ async fn write_replies<S: ShoalDatabase>(
                     streams,
                     client,
                     meter,
-                )
-                .await
+                    &taken,
+                );
+                if scan_stalls.watched {
+                    watch_write(write, &taken, pace, scan_stalls.after).await
+                } else {
+                    write.await
+                }
             }
             Next::Stream(mut stream) => {
                 // a scan's frame leaves at its part of its link's share; any other stream's at the
@@ -1948,8 +2006,9 @@ async fn write_replies<S: ShoalDatabase>(
                     meter,
                     &taken,
                 );
-                let wrote = if scan {
-                    watch_scan_write(write, &taken, pace, scan_stalls.after).await
+                // every frame of a connection granted scans is watched, a scan's or not (item 397)
+                let wrote = if scan || scan_stalls.watched {
+                    watch_write(write, &taken, pace, scan_stalls.after).await
                 } else {
                     write.await
                 };
@@ -1980,17 +2039,30 @@ async fn write_replies<S: ShoalDatabase>(
         // or one whose client took none of a scan's answer for the bound: said once and counted, the
         // connection ended and every answer it owes, and their draws, let go with it (item 380)
         if matches!(wrote, Wrote::Stalled) {
-            event!(
-                Level::WARN,
-                msg = "a client took none of a scan's answer for the node's bound, so its connection is ended",
-                %client,
-                after = ?scan_stalls.after,
-            );
-            scan_stalls.ended.set(scan_stalls.ended.get() + 1);
+            stall_ended(client, scan_stalls);
             let _ = tcp_tx.close().await;
             break;
         }
     }
+}
+
+/// Say once and count that a connection granted scans is ended for taking less than the floor of what
+/// it was written in a stall bound ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md),
+/// [item 397](../../../docs/src/appendix/resolved/every-frame-held-to-the-stall-bound.md))
+///
+/// # Arguments
+///
+/// * `client` - The connection's client
+/// * `scan_stalls` - The bound, and where the shard counts the connections it ended for it
+fn stall_ended(client: Uuid, scan_stalls: &ScanStalls) {
+    event!(
+        Level::WARN,
+        msg = "a client took too little of what it was written for the node's bound, so its connection is ended",
+        %client,
+        after = ?scan_stalls.after,
+        floor = STALL_FLOOR,
+    );
+    scan_stalls.ended.set(scan_stalls.ended.get() + 1);
 }
 
 /// Whether an answer is one a cancel bounded at an attempt covers
@@ -2197,6 +2269,7 @@ async fn write_whole<S: ShoalDatabase>(
     streams: Option<StreamOut>,
     client: Uuid,
     meter: &QueryMeter,
+    taken: &Cell<u64>,
 ) -> Wrote {
     let query_id = reply.id;
     // enter this query's own span for the framing and the write
@@ -2325,7 +2398,7 @@ async fn write_whole<S: ShoalDatabase>(
         IoSlice::new(hint_slice),
         IoSlice::new(&reply.archived),
     ];
-    if let Wrote::Dead = write_all_slices(tcp_tx, &mut bufs[..], &query_id).await {
+    if let Wrote::Dead = write_all_slices_taken(tcp_tx, &mut bufs[..], &query_id, taken).await {
         return Wrote::Dead;
     }
     // a frame or an admin answer has no journey to record
@@ -3106,6 +3179,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                 after: streams.stall_after,
                 ended: streams.stalls.clone(),
                 fd,
+                watched: granted_caps(hello.caps, streams.scans) & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
             };
             // break this stream up into a writer and a reader
             let (tcp_rx, tcp_tx) = stream.split();

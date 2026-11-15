@@ -6275,3 +6275,15 @@ of four with its range:
 | **Blocks** | Nothing |
 | **Tradeoff** | Up to half a percent of a resident scan alone, on the lab's link. Nobody measured the cell beside a scan at one stream a shard without X39's ahead, which taking it needs: with the ahead, the cell's reads were 1.06 times slower second by second |
 | **Benchmark** | `m24-exit-lab.sh` with `STREAMS_ONLY=1` for the scan alone (X39's pre-check, `x39-report.py`), and the cell beside a resident scan at `streams=1` against the default, both ways, as `AHEAD_ONLY=1`'s cell arms run it |
+
+### O183. A page in rows shed at a chunk cuts back further than it needs
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by the After M24 exit's review of the node half (2026-11-15). Nothing is built for it, and nothing waits on it |
+| **Impact** | A page in rows whose chunk is shed by the scan budget cuts its body back to the last place a chunk ended a partition whole ([Resolved #389](resolved/rows-page-shed-answers-what-it-covered.md), `RowsBody::mark_whole`). A partition is marked whole only where a chunk's end falls on its last row, so for partitions of many rows the mark lags far behind the rows handed out, and a shed page gives up more of what it read than it must. The answer is right; the page is asked again from further back |
+| **Difficulty** | Low: mark a partition whole at its last row as it is encoded, whatever chunk it ends in |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | None found |
+| **Benchmark** | None yet: a scan of large sorted partitions beside a small scan budget, counting the rows read against the rows handed out |

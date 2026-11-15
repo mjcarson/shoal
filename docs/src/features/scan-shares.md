@@ -39,7 +39,9 @@ hold at most half the node's scan budget**. A node that authenticates nobody has
   beside them, from its answer until its last frame is written or it is dropped. A page whose principal holds
   half the budget or more is shed by name at its coordinator before it draws, *its scan answers waiting to be
   written hold its share of this node's scan budget already*. A connection takes its principal's count once, so a
-  page takes no lock.
+  page takes no lock. Since [Resolved #396](../appendix/resolved/principal-share-reserved-at-admission.md) a page
+  reserves what it will first draw against its principal as it is admitted, by one compare and swap that refuses it
+  past the share, so pages being read count as answers waiting to be written do and a burst cannot pass the share.
 - **The figures say which**: `ScanPageFigures::shed_share` and `shed_held` count the pages shed for each, beside
   `shed`, which counts every shed page as before.
 
@@ -80,6 +82,8 @@ hold at most half the node's scan budget**. A node that authenticates nobody has
 
 ## Limitations
 
+- **On a node that authenticates nobody, one slow reader sheds every client's scans** for up to the stall bound, since
+  every connection is the one anonymous principal ([item 401](../appendix/known-issues.md#401-on-a-node-that-authenticates-nobody-one-slow-reader-sheds-every-clients-scans)).
 - **An operator's walk of the scan class is attributed to nobody.** An admin walk asked as a scan's page (the
   bench's cluster driver) takes a place in its shard's class and carries no principal past its connection's
   start; it neither yields nor is yielded to. It is an admin's.
@@ -102,7 +106,8 @@ hold at most half the node's scan budget**. A node that authenticates nobody has
   contends with is never shed for its share.
 - **What an answer holds is counted against its principal by a guard its body holds** (`HeldBytes` in
   `AnswerHolds`), never by a pair of calls, so an answer dropped unwritten gives its bytes back too.
-- **The held share is judged before a page draws**, at its coordinator.
+- **The held share is judged before a page draws**, at its coordinator, ~~by what answers hold~~ by what answers and
+  the pages being read hold, each page's draw reserved against its principal as it is admitted (Resolved #396).
 
 ## Performance
 

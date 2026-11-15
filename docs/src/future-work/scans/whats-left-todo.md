@@ -614,8 +614,18 @@ flowchart LR
     X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
     Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
     Close24["The workspace run, a review,<br>the cell before and after"]
+    subgraph review24["Found by the exit's review"]
+        direction TB
+        I394["✅ Item 394: a paused scan held every<br>other scan's search for a place"]:::done
+        I395["✅ Item 395: a saved position's skip<br>was quadratic on the loop"]:::done
+        I396["✅ Item 396: a principal's burst passed<br>its share of the budget"]:::done
+        I397["✅ Item 397: another frame or a trickle<br>escaped the stall bound"]:::done
+        I398["✅ Item 398: saved positions cost more<br>than their bound said"]:::done
+        I399["✅ Item 399: a body past its reservation<br>grew to a power of two"]:::done
+        I400["✅ Item 400: a reused channel handed on<br>its last query's failure"]:::done
+    end
     M24 --> I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
-    Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> Close24
+    Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> review24 --> Close24
 ```
 
 ## The work beside the gates
@@ -760,6 +770,9 @@ flowchart LR
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
         O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
         O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
+        I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
+        I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
+        O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
     end
 ```
 
@@ -1182,6 +1195,16 @@ flowchart TB
         Saved["✅ F150 Saved positions<br>between pages"]:::done
         X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
         Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
+        subgraph review24["Found by the exit's review"]
+            direction TB
+            I394["✅ Item 394: a paused scan held every<br>other scan's search for a place"]:::done
+            I395["✅ Item 395: a saved position's skip<br>was quadratic on the loop"]:::done
+            I396["✅ Item 396: a principal's burst passed<br>its share of the budget"]:::done
+            I397["✅ Item 397: another frame or a trickle<br>escaped the stall bound"]:::done
+            I398["✅ Item 398: saved positions cost more<br>than their bound said"]:::done
+            I399["✅ Item 399: a body past its reservation<br>grew to a power of two"]:::done
+            I400["✅ Item 400: a reused channel handed on<br>its last query's failure"]:::done
+        end
         Close24["The workspace run, a review,<br>the cell before and after"]
     end
     X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
@@ -1260,6 +1283,9 @@ flowchart TB
         O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
         O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
         O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
+        I401["Item 401: with no authentication, one<br>slow reader sheds every client's scans"]
+        I402["Item 402: a client sending no cancels<br>gives a page's place back early"]
+        O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
     end
     subgraph anytime["Optional, any time"]
         direction LR
@@ -1316,7 +1342,7 @@ flowchart TB
     m24steps --> M24
     M24 --> after24
     I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
-    Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> Close24
+    Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> review24 --> Close24
     M24 --> X38 --> Q38 --> M25
     Q39 --> M25
     I387 --> M25

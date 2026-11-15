@@ -983,6 +983,97 @@ async fn a_client_that_reads_nothing_is_ended_at_the_stall_bound() -> Result<(),
     Ok(())
 }
 
+/// A get of films framed whole under an id, as a client writes it
+///
+/// # Arguments
+///
+/// * `ids` - The films
+fn get_frame(ids: Vec<u64>) -> Vec<u8> {
+    let mut bundle = shoal::shared::queries::Queries::<WireDbClient>::default();
+    bundle.id = Uuid::now_v7();
+    bundle = bundle.add(FilmGet::new(ids));
+    let body = rkyv::to_bytes::<rkyv::rancor::Error>(&bundle).expect("a bundle archives");
+    let mut frame = protocol::request_preamble(body.len(), protocol::DEFAULT_MAX_FRAME_BYTES)
+        .expect("a request preamble")
+        .to_vec();
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// Wait until a node has ended a connection for a stall and let its answers' draws go
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `what` - What the connection did, for the failure
+async fn wait_stalled(pool: &ShoalPool<WireDb>, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while figures(pool).budget_used != 0 || figures(pool).client.stalled == 0 {
+        assert!(Instant::now() < deadline, "{what}: its connection was never ended, its scan's draw kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A connection owing a scan's answer whose client stops reading while its node writes another kind
+/// of frame is ended at the stall bound too: every frame a scan's connection is written is watched,
+/// not a scan's alone ([item 397](../../docs/src/appendix/resolved/every-frame-held-to-the-stall-bound.md))
+#[tokio::test]
+async fn a_connection_blocked_on_another_kind_of_frame_is_ended_at_the_stall_bound() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start_tuned(&temp_dir, 3000, 2000, |conf| {
+        let scans = conf.scans.clone().stall_after(Duration::from_secs(1));
+        conf.scans(scans)
+    })
+    .await?;
+    // a client with small buffers asks a get whose answer streams, then a page of a scan, and reads
+    // nothing: its node's writer blocks in the get's frames while the page's answer holds its draw
+    let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    slow.write_all(&get_frame((0..2_000).collect())).await?;
+    let mut page = page_of(ScanBody::Rows, plain());
+    page.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+    page.rows = 10_000;
+    slow.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while figures(&pool).client.answered == 0 {
+        assert!(Instant::now() < deadline, "the page was never answered");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_stalled(&pool, "a client blocked on a get's frames").await;
+    drop(slow);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A client that takes a byte now and then of a scan's answer is held to a floor of bytes a stall
+/// bound, never kept alive by its trickle ([item 397](../../docs/src/appendix/resolved/every-frame-held-to-the-stall-bound.md))
+#[tokio::test]
+async fn a_client_that_trickles_is_held_to_the_stall_floor() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start_tuned(&temp_dir, 3000, 2000, |conf| {
+        let scans = conf.scans.clone().stall_after(Duration::from_secs(1));
+        conf.scans(scans)
+    })
+    .await?;
+    let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    owe_pages(&pool, &mut slow, 1, 0).await?;
+    // four kibibytes every quarter second, enough to open its window each time, which once reset
+    // the bound at every read: 16 KB a second, under the floor of 64 KiB a bound of a second
+    let trickle = tokio::spawn(async move {
+        let mut bytes = [0u8; 4096];
+        while matches!(slow.read(&mut bytes).await, Ok(read) if read > 0) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    wait_stalled(&pool, "a client that trickled").await;
+    trickle.abort();
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// A connection whose node ended it by writing a refusal, its client keeping the socket open and
 /// sending nothing more, holds no draw of a scan's page that was in flight: its read relay ends with
 /// its write relay ([item 380](../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
@@ -1072,6 +1163,62 @@ async fn a_stalled_connection_takes_no_share_of_its_link() -> Result<(), TestErr
     Ok(())
 }
 
+/// A principal's burst of pages across connections, none of whose answers are read, is held to its
+/// share of the scan budget too: every page reserves its draw against its principal as it is admitted,
+/// so the pages admitted together can never hold more than the share between them
+/// ([item 396](../../docs/src/appendix/resolved/principal-share-reserved-at-admission.md))
+#[tokio::test]
+async fn a_principals_burst_of_pages_is_held_to_its_share() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // a scan class wide enough to read the whole burst at once, as a node of many shards' classes do
+    // together
+    let (client, pool, addr, _) = start_tuned(&temp_dir, 3000, 2000, |mut conf| {
+        conf.scans = conf.scans.pages_in_flight(32);
+        conf
+    })
+    .await?;
+    let limit = pool.scan_budget().limit();
+    // four connections that read nothing, each asking eight pages of the most answer at once
+    let mut socks = Vec::new();
+    for _ in 0..4 {
+        let (mut sock, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+        for _ in 0..8 {
+            let mut page = page_of(ScanBody::Rows, plain());
+            page.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+            page.rows = 10_000;
+            sock.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+        }
+        socks.push(sock);
+    }
+    // every page answered or shed, and what the budget held at its most
+    let (deadline, mut most) = (Instant::now() + Duration::from_secs(30), 0u64);
+    loop {
+        let figures = figures(&pool);
+        most = most.max(figures.budget_used);
+        if figures.client.answered + figures.client.shed >= 32 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the burst's pages were neither answered nor shed: {:?}", figures.client);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let figures_now = figures(&pool);
+    most = most.max(figures_now.budget_used);
+    // the principal held no more than its share and one page's answer past it, and its pages past
+    // that were shed by name, never by the budget running dry
+    assert!(
+        most <= limit / 2 + u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
+        "a burst held {most} bytes of a {limit}-byte budget: {:?}",
+        figures_now.client
+    );
+    assert_eq!(figures_now.budget_shed, 0, "the budget ran dry before the principal's share was held to");
+    assert!(figures_now.client.shed_held > 0, "{:?}", figures_now.client);
+    drop(socks);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// One principal's scan answers waiting to be written hold at most its share of the scan budget,
 /// half of it: past that its next page is shed by name before it draws, never by the budget itself
 /// running dry, and once its answers go its pages are served again
@@ -1084,11 +1231,12 @@ async fn a_principals_unwritten_answers_hold_at_most_its_share_of_the_budget() -
     let temp_dir = utils::test_dir();
     let (client, pool, addr, _) = start(&temp_dir, 3000, 2000).await?;
     // clients with small buffers owe pages of the most answer, none written, until the principal's
-    // next page is shed for its share: within a few past half the budget, as two connections ask
+    // next page is shed for its share: once its answers and the page it asks would pass half the
+    // budget, as two connections ask (since item 396 a page being read counts as an answer does)
     let (mut first, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
-    owe_pages(&pool, &mut first, 8, 0).await?;
+    owe_pages(&pool, &mut first, 6, 0).await?;
     let (mut second, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
-    let mut answered = 8;
+    let mut answered = 6;
     for _ in 0..8 {
         let mut page = page_of(ScanBody::Rows, plain());
         page.answer_bytes = SCAN_MAX_ANSWER_BYTES;
@@ -1111,9 +1259,13 @@ async fn a_principals_unwritten_answers_hold_at_most_its_share_of_the_budget() -
     let figures_now = figures(&pool);
     assert_eq!(figures_now.client.shed_held, 1, "{:?}", figures_now.client);
     assert_eq!(figures_now.budget_shed, 0, "the budget ran dry before the principal's share was held to");
-    // a page on a connection that reads is refused by the same name
+    // a page of the most answer on a connection that reads is refused by the same name: the share is
+    // of bytes, so a page that would pass it is refused whatever connection asks it
     let (mut quick, _) = raw(&addr, SCAN_CAPS, None).await?;
-    let refused = ask(&mut quick, &page_of(ScanBody::Rows, plain())).await?;
+    let mut most = page_of(ScanBody::Rows, plain());
+    most.answer_bytes = SCAN_MAX_ANSWER_BYTES;
+    most.rows = 10_000;
+    let refused = ask(&mut quick, &most).await?;
     let (code, why) = refused.refused.expect("the principal's page was refused");
     assert_eq!(code, ErrorCode::Shedding, "{why}");
     assert!(why.contains("share of this node's scan budget"), "{why}");

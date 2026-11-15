@@ -239,6 +239,26 @@ impl HeldBytes {
         by.fetch_add(bytes, Ordering::AcqRel);
         HeldBytes { by, bytes }
     }
+
+    /// Count a page's draw against its principal as it is admitted, if its principal holds less than
+    /// its share with it, or nothing yet: what its pages being read will hold is counted before they
+    /// draw, so pages admitted together hold no more than the share between them
+    /// ([item 396](../../../docs/src/appendix/resolved/principal-share-reserved-at-admission.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `by` - The principal's count
+    /// * `bytes` - What the page will draw
+    /// * `most` - The principal's share
+    #[must_use]
+    pub fn reserve(by: Arc<AtomicU64>, bytes: u64, most: u64) -> Option<Self> {
+        // one compare and swap, so two shards admitting the principal's pages at once never pass it
+        by.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            (held == 0 || held.saturating_add(bytes) <= most).then(|| held.saturating_add(bytes))
+        })
+        .ok()?;
+        Some(HeldBytes { by, bytes })
+    }
 }
 
 impl Drop for HeldBytes {
