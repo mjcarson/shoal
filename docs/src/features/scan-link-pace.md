@@ -34,7 +34,11 @@ from the interface each connection leaves by.
     `/sys/class/net/<if>/speed`.
   - Each link's scans get `scans.link_share` of that speed, together. Each link is said at INFO,
     for example `enp3s0 1000 Mbit/s, 31,250,000 bytes a second`.
-  - **Loopback is never paced**: it shares no wire.
+  - **Loopback is never paced**: it shares no wire. ~~A connection's link is the one its local address belongs
+    to.~~ Since [Resolved #423](../appendix/resolved/own-host-scans-unpaced.md) **a connection is judged by both its
+    ends** (`Links::of_connection`): one whose peer is one of this host's addresses rides loopback whichever of them it
+    reached, and is paced on nothing. Any other leaves by its local address's link. Judged by its local address alone, a
+    client on its node's host that reached it at the host's network address was paced as the network's link.
   - An interface that reports no speed (`-1`, as `docker0` does) is taken at `scans.link_speed` if
     the config names one, or else at a gigabit (`ASSUMED_LINK_SPEED`), the narrowest link a node is
     likely to share. So is an address no interface held at the start.
@@ -170,7 +174,8 @@ the scans get a pool of their own.
   asked only when the connection's part changed**.
 - **A paced connection keeps at most a data frame unsent in the kernel.** The rest of its answers
   wait in the outbox, drawn on the scan budget.
-- **Loopback is never paced** unless a test asks (`faults::pace_loopback`).
+- **Loopback is never paced** unless a test asks (`faults::pace_loopback`), **and nor is a connection whose peer is one
+  of this host's addresses as read at the start**, which takes loopback's link (item 423).
 - **No client input reaches an interface's path**: a name is joined to `/sys/class/net` only if it
   is a short word with no path in it.
 - **A whole frame never asks the pace anything**, so a table query's answer path is as it was.
@@ -228,6 +233,8 @@ was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit
 | `a_resident_scan_is_paced_to_its_links_share` (`shoal/tests/scan_link_pace.rs`) | 5.1 MB of resident rows at a share of 5 MB a second take at least a second, where unpaced they came in 193 ms and the test failed. The node reports the rate, and no connection streaming afterwards |
 | `two_scans_on_one_link_share_its_pace` (same) | Two clients' scans together leave at no more than one share: unpaced, 10.2 MB came in 354 ms and the test failed |
 | `a_scan_over_loopback_is_not_paced` (same) | With no fault, a node paces nothing on loopback |
+| `a_scan_from_its_own_host_at_a_network_address_is_not_paced` (same) | A node reached at its host's network address by a client on its host paces nothing: before [Resolved #423](../appendix/resolved/own-host-scans-unpaced.md) it paced the client as the network's link |
+| `a_connection_from_its_own_host_rides_loopback` (`shoal-core/src/server/link_pace.rs`) | A peer at any of the host's addresses takes loopback's link, none outside a test; a peer elsewhere, or one unnamed, takes its local address's |
 | `a_scan_takes_connections_of_its_own` (`shoal/tests/scans.rs`) | A scan opens the scans' connections and none of those set apart for long streams |
 
 ## Related

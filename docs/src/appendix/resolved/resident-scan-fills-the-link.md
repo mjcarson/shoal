@@ -100,7 +100,8 @@ F147's page says more of each.
 - **Every frame of a scan's answer is paced before it is written**, its opener included.
 - **A paced connection keeps at most a data frame unsent in the kernel.**
 - **A whole frame never asks the pace anything.**
-- **Loopback is never paced** but by a test's fault.
+- **Loopback is never paced** but by a test's fault, and since [Resolved #423](own-host-scans-unpaced.md) nor is a
+  connection whose peer is one of the node's host's addresses, which the kernel carries over loopback.
 
 ## Still open
 

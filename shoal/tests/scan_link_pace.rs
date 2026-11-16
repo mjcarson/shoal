@@ -20,6 +20,7 @@ use shoal::tables::PersistentUnsortedTable;
 use shoal::ShoalPool;
 use shoal_derive::{db, ShoalUnsortedTable};
 use std::collections::BTreeSet;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -78,13 +79,33 @@ const BODY: usize = 1_000;
 /// * `temp_dir` - The node's storage directory
 /// * `paced` - Whether its loopback is a link its scans' answers are paced on
 async fn start(temp_dir: &tempfile::TempDir, paced: bool) -> Result<(Shoal<PaceDbClient>, ShoalPool<PaceDb>), TestError> {
+    start_at(temp_dir, paced, None).await
+}
+
+/// A node of two executors listening on an address, loopback's unless one is named, its loopback
+/// paced or not, and the rows written to it through a client that reaches it there
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage directory
+/// * `paced` - Whether its loopback is a link its scans' answers are paced on
+/// * `address` - The address it listens on, if not loopback's
+async fn start_at(
+    temp_dir: &tempfile::TempDir,
+    paced: bool,
+    address: Option<IpAddr>,
+) -> Result<(Shoal<PaceDbClient>, ShoalPool<PaceDb>), TestError> {
     // the fault is read as the node reads its links, at its start
     faults::pace_loopback(paced);
-    let conf: Conf = utils::build_config(temp_dir).scans(
+    let mut conf: Conf = utils::build_config(temp_dir).scans(
         Scans::default()
             .link_share(Some(Share::parse(SHARE).expect("a share")))
             .link_speed(Some(LinkSpeed::parse(SPEED).expect("a speed"))),
     );
+    // a node listening on another of the host's addresses, which its client reaches it at
+    if let Some(address) = address {
+        conf.networking = conf.networking.interface(address.to_string());
+    }
     let started = utils::start_with_conf::<PaceDb>(conf).await;
     faults::pace_loopback(false);
     let (client, pool) = started?;
@@ -231,6 +252,43 @@ async fn a_scan_over_loopback_is_not_paced() -> Result<(), TestError> {
     let (client, pool) = start(&temp_dir, false).await?;
     let (bytes, _) = scan_all(&client).await?;
     assert!(bytes > 4_000_000);
+    let figures = figures(&pool);
+    assert_eq!((figures.link_rate, figures.link_paced, figures.link_rates_set), (0, 0, 0), "{figures:?}");
+    drop(pool);
+    Ok(())
+}
+
+/// An address of this host's that is not loopback's: the one its packets would leave from toward
+/// a documentation address, none on a host with no route off it
+fn a_network_address() -> Option<IpAddr> {
+    // connecting a datagram socket sends nothing: the kernel only chooses the address it would
+    // leave from
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    (!address.is_loopback() && !address.is_unspecified()).then_some(address)
+}
+
+/// A client on its node's own host that reaches it at one of the host's network addresses meets
+/// it over loopback all the same, which shares no wire: the node paces no connection and sets no
+/// rate, as over 127.0.0.1. F147 judged a connection's link by its local address alone, so it
+/// paced such a client's scans as the network's link they never used
+/// ([item 423](../../docs/src/appendix/resolved/own-host-scans-unpaced.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_from_its_own_host_at_a_network_address_is_not_paced() -> Result<(), TestError> {
+    let _turn = turn();
+    // a host with no route off it has no network address to reach its node at
+    let Some(address) = a_network_address() else {
+        eprintln!("skipped: this host has no network address to reach its node at");
+        return Ok(());
+    };
+    let temp_dir = utils::test_dir();
+    let (client, pool) = start_at(&temp_dir, false, Some(address)).await?;
+    // the node listens there, so its client's connections reach it there
+    assert_eq!(pool.bound_addr().ip(), address);
+    let (bytes, _) = scan_all(&client).await?;
+    assert!(bytes > 4_000_000, "only {bytes} bytes came");
+    // and its answers were paced on no link
     let figures = figures(&pool);
     assert_eq!((figures.link_rate, figures.link_paced, figures.link_rates_set), (0, 0, 0), "{figures:?}");
     drop(pool);

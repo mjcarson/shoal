@@ -789,6 +789,18 @@ Every figure was within on every arm. The cell's operations were 1.006 times, th
 `CPUS=0,1,6,7`, which `m24-ab-host.sh` takes since. A run the same day at `c5d6dcc7`, before the review, read the same
 on the three standalone arms.
 
+**The exit's rounds on the lab are done** (2026-11-16), and with them its box ([the record](m25-exit.md)):
+
+- the cell held W7's budget beside a client's whole scan of either table, and every scan read its rows once;
+- reading followers or leaders cost the cell the same;
+- the step clause missed as M23 counted it, on the two remainders
+  [Resolved #350](../../appendix/resolved/encode-copy-deadline.md#still-open) leaves open. The user decided to read it
+  as met with them apart.
+
+The run found [item 423](../../appendix/resolved/own-host-scans-unpaced.md): a client on europa that reached its node at
+europa's network address was paced as europa's gigabit. It is fixed, reproduced by a test first. As the user decided,
+the rounds are run again on the fix before M25 is delivered, the last box before it.
+
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
 when it was asked; a group's boundary is its copy's applied index at the page's admission; every tablet's copy is
@@ -844,10 +856,12 @@ flowchart LR
         I420["✅ Item 420: every connection swept<br>every holder"]:::done
     end
     Close25["✅ The workspace run, a review,<br>the cell before and after"]:::done
-    Exit25["The exit's rounds<br>on the lab"]
+    Exit25["✅ The exit's rounds<br>on the lab"]:::done
+    I423["✅ Item 423: a client on its node's host<br>paced as the network's link"]:::done
+    Again25["The rounds again<br>on item 423's fix"]
     M25["M25 Scans across<br>a cluster"]
     M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> review152 --> F153a --> F153b
-    F153b --> I401 --> I402 --> review153 --> Fail --> F154 --> review25 --> Close25 --> Exit25 --> M25
+    F153b --> I401 --> I402 --> review153 --> Fail --> F154 --> review25 --> Close25 --> Exit25 --> I423 --> Again25 --> M25
 ```
 
 ## The work beside the gates
@@ -1462,7 +1476,9 @@ flowchart TB
         I419["✅ Item 419: a failed activation<br>lost the scan grants"]:::done
         I420["✅ Item 420: every connection swept<br>every holder"]:::done
         Close25["✅ The workspace run, a review,<br>the cell before and after"]:::done
-        Exit25["The exit's rounds<br>on the lab"]
+        Exit25["✅ The exit's rounds<br>on the lab"]:::done
+        I423["✅ Item 423: a client on its node's host<br>paced as the network's link"]:::done
+        Again25["The rounds again<br>on item 423's fix"]
     end
     M25["M25 Scans across<br>a cluster"]
     subgraph after25["After M25"]
@@ -1602,7 +1618,7 @@ flowchart TB
     I387 --> m25steps
     Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> I405 --> I406 --> I407 --> F153a --> F153b
     F153b --> I401 --> I402 --> I408 --> I409 --> I410 --> I411 --> Fail --> F154 --> I412 --> I413 --> I414
-    I414 --> I415 --> I417 --> I418 --> I419 --> I420 --> Close25 --> Exit25
+    I414 --> I415 --> I417 --> I418 --> I419 --> I420 --> Close25 --> Exit25 --> I423 --> Again25
     m25steps --> M25
     M25 --> after25
     X19 --> Apart --> M26

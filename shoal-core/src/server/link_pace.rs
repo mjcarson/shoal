@@ -12,8 +12,10 @@
 //! paces each of them to its part (`SO_MAX_PACING_RATE`), so their packets leave spaced rather than
 //! in bursts that fill the link's queue.
 //!
-//! A loopback connection shares no wire and is never paced. A link whose interface reports no
-//! speed is taken at the speed the config names, or a gigabit.
+//! A loopback connection shares no wire and is never paced, and nor is one whose peer is one of
+//! this host's own addresses, which the kernel carries over loopback whatever address it reached
+//! ([item 423](../../../docs/src/appendix/resolved/own-host-scans-unpaced.md)). A link whose
+//! interface reports no speed is taken at the speed the config names, or a gigabit.
 //!
 //! **Only a connection's own write relay touches its socket**: a descriptor is reused once it is
 //! closed, so a pace set from anywhere else could land on another connection or a file.
@@ -180,6 +182,9 @@ pub struct Links {
     by_address: Vec<(IpAddr, Option<Arc<LinkPace>>)>,
     /// The link of an address no interface held at the start, none when nothing is paced
     unknown: Option<Arc<LinkPace>>,
+    /// Loopback's link, which a connection between two of this host's addresses rides: none
+    /// unless a test paces loopback
+    loopback: Option<Arc<LinkPace>>,
     /// Every link, each once
     links: Vec<Arc<LinkPace>>,
 }
@@ -266,6 +271,10 @@ impl Links {
                 links.links.push(link.clone());
                 Some(link)
             };
+            // loopback's link is the one a connection between two of the host's addresses rides
+            if interface.loopback {
+                links.loopback = link.clone();
+            }
             links.by_address.push((interface.address.to_canonical(), link));
         }
         // and an address no interface held, met on a connection later, at the fallback's speed
@@ -290,6 +299,38 @@ impl Links {
             Some((_, link)) => link.clone(),
             None => self.unknown.clone(),
         }
+    }
+
+    /// Whether an interface of this host held an address at the start
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The address
+    #[must_use]
+    pub fn holds(&self, address: IpAddr) -> bool {
+        // a v4 address on a v6 socket is named mapped
+        let address = address.to_canonical();
+        self.by_address.iter().any(|(held, _)| *held == address)
+    }
+
+    /// The link a connection leaves by, by both its ends: loopback's when its peer is one of this
+    /// host's own addresses, since the kernel carries a connection between two of them over
+    /// loopback whichever address it reached, and its local address's otherwise; none for one
+    /// whose answers no link paces
+    /// ([item 423](../../../docs/src/appendix/resolved/own-host-scans-unpaced.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `local` - The connection's local address
+    /// * `peer` - Its peer's address, if its socket said
+    #[must_use]
+    pub fn of_connection(&self, local: IpAddr, peer: Option<IpAddr>) -> Option<Arc<LinkPace>> {
+        // a client on this host rides loopback, whatever address of the host it reached
+        if peer.is_some_and(|peer| self.holds(peer)) {
+            return self.loopback.clone();
+        }
+        // anything else leaves by the link of the address it reached
+        self.of_address(local)
     }
 
     /// Every link, each once
@@ -392,12 +433,47 @@ fn interfaces() -> std::io::Result<Vec<Interface>> {
 ///
 /// * `fd` - The connection's descriptor, open for as long as this runs
 fn local_address_of(fd: RawFd) -> Option<IpAddr> {
+    address_of(fd, End::Local)
+}
+
+/// A connection's peer's address
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+fn peer_address_of(fd: RawFd) -> Option<IpAddr> {
+    address_of(fd, End::Peer)
+}
+
+/// Which end of a connection an address is read of
+#[derive(Debug, Clone, Copy)]
+enum End {
+    /// This host's end, `getsockname`
+    Local,
+    /// The peer's, `getpeername`
+    Peer,
+}
+
+/// The address of one end of a connection, none for a socket that is not an internet one
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+/// * `end` - Which end
+fn address_of(fd: RawFd, end: End) -> Option<IpAddr> {
     // SAFETY: an all zero sockaddr_storage is a valid value to be written over
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // where the kernel writes the address, either end's
+    let out = std::ptr::from_mut(&mut storage).cast();
     // SAFETY: the caller holds the descriptor open as a socket for this call, and the out
     // pointers are valid for the length passed
-    let rc = unsafe { libc::getsockname(fd, std::ptr::from_mut(&mut storage).cast(), &raw mut len) };
+    let rc = unsafe {
+        match end {
+            End::Local => libc::getsockname(fd, out, &raw mut len),
+            End::Peer => libc::getpeername(fd, out, &raw mut len),
+        }
+    };
     if rc != 0 {
         return None;
     }
@@ -420,6 +496,9 @@ fn local_address_of(fd: RawFd) -> Option<IpAddr> {
 pub trait PaceSocket {
     /// The address the connection leaves by
     fn local_address(&self) -> Option<IpAddr>;
+
+    /// The address of the connection's peer
+    fn peer_address(&self) -> Option<IpAddr>;
 
     /// Pace it to at most a rate, or let it go
     ///
@@ -459,6 +538,11 @@ impl PaceSocket for FdSocket {
     /// The address it leaves by
     fn local_address(&self) -> Option<IpAddr> {
         local_address_of(self.0)
+    }
+
+    /// Its peer's address
+    fn peer_address(&self) -> Option<IpAddr> {
+        peer_address_of(self.0)
     }
 
     /// Pace it with `SO_MAX_PACING_RATE`
@@ -543,11 +627,12 @@ impl<S: PaceSocket> ConnPace<S> {
     /// The connection's link, looked up the first time it writes a scan's answer
     fn resolve(&mut self) -> Option<Arc<LinkPace>> {
         if matches!(self.link, Link::Unresolved) {
-            // its local address names its link; a node with no links paces nothing
-            let found = self
-                .links
-                .as_ref()
-                .and_then(|links| self.socket.local_address().and_then(|address| links.of_address(address)));
+            // its two ends name its link, a peer on this host loopback's; a node with no links
+            // paces nothing (item 423)
+            let found = self.links.as_ref().and_then(|links| {
+                let local = self.socket.local_address()?;
+                links.of_connection(local, self.socket.peer_address())
+            });
             self.link = found.map_or(Link::Unpaced, Link::Paced);
         }
         match &self.link {
@@ -695,6 +780,8 @@ mod tests {
     struct Recorder {
         /// The address it leaves by
         address: Option<IpAddr>,
+        /// Its peer's address, none where the socket would not say
+        peer: Option<IpAddr>,
         /// What it was asked
         asked: Rc<RefCell<Vec<Asked>>>,
         /// Whether it refuses a rate
@@ -708,7 +795,17 @@ mod tests {
         ///
         /// * `address` - The address
         fn at(address: &str) -> Self {
-            Recorder { address: Some(address.parse().unwrap()), asked: Rc::default(), refuses: false }
+            Recorder { address: Some(address.parse().unwrap()), peer: None, asked: Rc::default(), refuses: false }
+        }
+
+        /// A socket leaving by an address toward a peer
+        ///
+        /// # Arguments
+        ///
+        /// * `address` - The address it leaves by
+        /// * `peer` - Its peer's address
+        fn between(address: &str, peer: &str) -> Self {
+            Recorder { peer: Some(peer.parse().unwrap()), ..Recorder::at(address) }
         }
 
         /// What it was asked so far, which this takes
@@ -721,6 +818,11 @@ mod tests {
         /// The address it leaves by
         fn local_address(&self) -> Option<IpAddr> {
             self.address
+        }
+
+        /// Its peer's address
+        fn peer_address(&self) -> Option<IpAddr> {
+            self.peer
         }
 
         /// Written down, or refused
@@ -825,6 +927,50 @@ mod tests {
         // and no share paces nothing
         let none = Links::default();
         assert!(none.of_address("172.16.2.5".parse().unwrap()).is_none());
+    }
+
+    /// A connection whose peer is one of this host's own addresses rides loopback whichever of the
+    /// host's addresses it reached, so it takes loopback's link, which is none unless a test paces
+    /// it; a peer elsewhere leaves by its local address's link, and a peer a socket would not name
+    /// is judged by that alone ([item 423](../../../docs/src/appendix/resolved/own-host-scans-unpaced.md))
+    #[test]
+    fn a_connection_from_its_own_host_rides_loopback() {
+        let share = Share::parse("50%").unwrap();
+        let links = Arc::new(Links::of(&host(), share, None, false, speeds));
+        let nic = links.of_address("172.16.2.5".parse().unwrap()).expect("the NIC is paced");
+        // a peer at any address of this host, the NIC's own, its alias, the bridge's, v6 or mapped
+        for peer in ["172.16.2.5", "172.16.9.5", "172.17.0.1", "fe80::1", "::ffff:172.16.2.5", "127.0.0.1"] {
+            assert!(links.holds(peer.parse().unwrap()), "{peer}");
+            assert!(links.of_connection("172.16.2.5".parse().unwrap(), Some(peer.parse().unwrap())).is_none(), "{peer}");
+        }
+        // a peer elsewhere leaves by the NIC, as does one the socket would not name
+        for peer in [Some("172.16.2.6"), Some("10.9.9.9"), None] {
+            let peer = peer.map(|peer| peer.parse().unwrap());
+            let link = links.of_connection("172.16.2.5".parse().unwrap(), peer).expect("paced");
+            assert!(Arc::ptr_eq(&link, &nic), "{peer:?}");
+        }
+        // a connection between two of the host's addresses is never paced or counted
+        let socket = Recorder::between("172.16.2.5", "172.16.2.5");
+        let mut pace = ConnPace::new(socket.clone(), Some(links.clone()));
+        pace.before_scan_frame();
+        pace.before_other_frame();
+        assert_eq!(socket.take(), []);
+        assert!(!pace.is_streaming());
+        assert_eq!((nic.paced(), nic.rates_set()), (0, 0));
+        // and one from elsewhere is
+        let socket = Recorder::between("172.16.2.5", "172.16.2.6");
+        let mut pace = ConnPace::new(socket.clone(), Some(links.clone()));
+        pace.before_scan_frame();
+        assert!(pace.is_streaming());
+        assert_eq!((nic.paced(), nic.rates_set()), (1, 1));
+        // a test that paces loopback paces a connection from its own host on loopback's link
+        let named = LinkSpeed::parse("80Mbit").unwrap();
+        let paced = Links::of(&host(), share, Some(named), true, speeds);
+        let lo = paced.of_address("127.0.0.1".parse().unwrap()).expect("paced for the test");
+        let link = paced.of_connection("172.16.2.5".parse().unwrap(), Some("172.16.2.5".parse().unwrap())).expect("loopback's");
+        assert!(Arc::ptr_eq(&link, &lo));
+        // and a node with no share paces nothing
+        assert!(Links::default().of_connection("172.16.2.5".parse().unwrap(), Some("10.9.9.9".parse().unwrap())).is_none());
     }
 
     /// A link whose interface reports no speed, and an address no interface held, are taken at
@@ -960,10 +1106,14 @@ mod tests {
             "{found:?}"
         );
         assert!(found.iter().all(|interface| !interface.name.is_empty()), "{found:?}");
-        // and a connection's local address read from its socket
+        // and a connection's local address and its peer's read from its socket
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
         assert_eq!(super::local_address_of(fd), Some(IpAddr::from([127, 0, 0, 1])));
+        assert_eq!(super::peer_address_of(fd), Some(IpAddr::from([127, 0, 0, 1])));
+        // a socket with no peer names none
+        let lone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_eq!(super::peer_address_of(std::os::fd::AsRawFd::as_raw_fd(&lone)), None);
     }
 }

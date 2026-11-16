@@ -242,7 +242,8 @@ half the node's scan budget, each shed by name.
   (2026-11-13). A node reads each interface's speed at its start, and every connection writing a
   scan's answer is paced by the kernel to its part of `scans.link_share` of the link it leaves by,
   shared out among the connections streaming one there, with at most a data frame of each unsent in
-  the kernel. Loopback is never paced. It is the link's twin of the device's share: the device's
+  the kernel. Loopback is never paced, nor a client on the node's own host
+  ([Resolved #423](../../appendix/resolved/own-host-scans-unpaced.md)). It is the link's twin of the device's share: the device's
   bounds what a scan reads, and the link's what it sends.
 - **What the last two rules defend against, measured on another store.** [X20](scylladb-scan-sources.md#what-the-run-says)'s
   ScyllaDB scan, carrying every row to one client over 1 GbE, filled that client's link, and the

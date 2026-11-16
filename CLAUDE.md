@@ -1556,7 +1556,9 @@ sh shoal-spike-scan/results/m24-exit-lab.sh start             # then status, sto
 python3 -I shoal-spike-scan/results/m24-exit-report.py target/lab/m24-exit/captures > shoal-spike-scan/results/m24-exit/report.md
 # a scan's answers paced by a share of their link (F147, Resolved #390): the socket options, a node's links read at its start
 # and a connection's pace by its rules, the conf, and a resident scan held to its share on loopback paced as a link (its own
-# binary, since `faults::pace_loopback` is process wide); a client's scans ride connections of their own
+# binary, since `faults::pace_loopback` is process wide); a client's scans ride connections of their own; and a client
+# on the node's own host that reaches it at the host's network address rides loopback, paced on nothing (Resolved #423):
+# its row skips by name on a host with no route off it
 cargo test -p shoal-proto --lib sockets
 cargo test -p shoal-core --lib -- link_pace:: a_link_share_and_speed
 cargo test -p shoal --test scan_link_pace
@@ -1696,6 +1698,23 @@ python3 -I shoal-spike-scan/results/m24-ab-report.py shoal-spike-scan/results/af
 # and M25's, with the cluster overhead arm after the three: its control thread needs cpu 0, so it runs under CPUS=0,1,6,7
 ssh titan 'sudo systemd-run --unit=m25-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/m25-ab sh -c "sh /var/tmp/m25-ab/host.sh > /var/tmp/m25-ab/host.log 2>&1; CPUS=0,1,6,7 ARMS=macro/cluster/overhead/nodes/1 sh /var/tmp/m25-ab/host.sh >> /var/tmp/m25-ab/host.log 2>&1"'
 python3 -I shoal-spike-scan/results/m24-ab-report.py shoal-spike-scan/results/m25-ab/4c4c34a5/runs
+# M25's exit on the lab (2026-11-16): M23's rounds again through a client's pages (F154's default), a control after every two,
+# then the copies, followers (A) against leaders (B), in Big's and Keyword's side-rounds, one worktree at the commit. A
+# control's CONTROL_SECS past its 100 s warmup stays short of the cell's million inserts (330 s wrapped it), and ROUND_FROM
+# with CONTROL_FIRST resumes a stopped run at the control after its last whole round. About eight hours; the record is
+# docs/src/future-work/scans/m25-exit.md, the predictions shoal-spike-scan/results/m25-exit/predictions.md
+CONTROL_EVERY=2 CONTROL_SECS=200 LAB=target/lab/m25-exit/rounds OUT=shoal-spike-scan/results/m25-exit/rounds BUILD=<wt> \
+    sh shoal-spike-scan/results/m23-lab.sh start
+CONTROL_EVERY=2 CONTROL_SECS=200 ROUND_FROM=3 CONTROL_FIRST=1 LAB=target/lab/m25-exit/rounds \
+    OUT=shoal-spike-scan/results/m25-exit/rounds BUILD=<wt> sh shoal-spike-scan/results/m23-lab.sh start
+BIG_ONLY=1 AB_SIDES=1 AB_A=<wt> AB_B=<wt> AB_A_BENCH="--scan-copies followers" AB_B_BENCH="--scan-copies leaders" \
+    LAB=target/lab/m25-exit/copies-big OUT=shoal-spike-scan/results/m25-exit/copies/big BUILD=<wt> sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/m23-report.py shoal-spike-scan/results/m25-exit/rounds/m23 > shoal-spike-scan/results/m25-exit/rounds/report.md
+python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/m25-exit/copies/big/m23   # and keyword
+# and the rounds again on Resolved #423's fix (2026-11-16), which the user asked for before M25 was delivered: the same
+# rounds and controls from a worktree at the fix's commit, into a LAB and an OUT of their own
+CONTROL_EVERY=2 CONTROL_SECS=200 LAB=target/lab/m25-exit/rounds-423 OUT=shoal-spike-scan/results/m25-exit/rounds-423 \
+    BUILD=<wt> sh shoal-spike-scan/results/m23-lab.sh start
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -2920,7 +2939,8 @@ carries the schema fingerprint ([F10](docs/src/features/framing-and-protocol-evo
   link it leaves by, the link's rate shared out among the connections streaming one there, at most a data frame unsent
   (`server/link_pace.rs`, `ConnPace` in `write_replies`): **only a connection's own write relay sets its socket's pace**,
   since a descriptor is reused once closed, **a connection counts on its link through a guard**, a whole frame asks the
-  pace nothing, and loopback is never paced. A client's scans ride `scan_pool`, apart from the connections its objects use
+  pace nothing, and loopback is never paced, **nor a connection whose peer is one of the host's own addresses**, which
+  rides loopback whichever of them it reached (Resolved #423). A client's scans ride `scan_pool`, apart from the connections its objects use
 - Since [F75](docs/src/features/client-cancel.md) `Cancel` (type 12) is `[8-byte header][16-byte
   bundle id]`, sent only on a connection granted `CLIENT_CAP_CANCEL` and answered with exactly one
   `Error` frame of code `Cancelled` (33). It covers the arrivals of the bundle on its connection

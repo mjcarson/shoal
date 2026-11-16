@@ -68,3 +68,24 @@ Each prediction says what each figure is expected to be, and why, so the record 
 - Retransmissions on titan or hyperion during a scan arm in the hundreds, which would mean the link pace is not holding
   the scan's answers to their share.
 - A `leaders` side whose cell's read p99 is disjoint and higher by more than 10%.
+
+## The rounds again on item 423's fix
+
+Written 2026-11-16, after the rounds and the copies and before the rounds were run again on the fix. The rounds are the
+same: eight rounds and a control after every two, `CONTROL_SECS=200`, one build at the fix's commit. All that moves is
+that europa's node paces its own host's client on nothing, where it paced it at a quarter of its gigabit.
+
+15. **Europa takes more of every scan**: 0.55 to 0.80 of `Big`'s pages beside the cell (0.500 paced) and 0.60 to 0.85 of
+    `Keyword`'s (0.579). Its streams finish their own lane sooner and take from the others'. X38's unpaced walk took
+    0.84, but a page that carries its rows costs europa's shards more than the walk's keys did.
+16. **The whole scan beside the cell is shorter**: `Big` 60 to 100 s (105 paced), `Keyword` 35 to 55 s (56.2). A Zen1
+    drive's share still bounds the tablets europa does not take.
+17. **`Big` alone reads faster**: 60 to 110 MiB a second (52.6 paced), europa's share alone 0.40 to 0.65 (0.381).
+18. **No connection of europa's node is paced** in any scan arm (`link_paced` 0 there); titan's and hyperion's pace as
+    before.
+19. **W7 holds as it did**: the insert clause beside both tables 0.95 to 1.08 and the read clause beside `Big` and
+    `Keyword` 0.93 to 1.08, every range overlapping the paced rounds' and the control's. Europa's shards lead most of
+    the cell's groups and take more of the scan's steps, but a step runs only while no message waits.
+20. **Every scan hands out every row once**, and no floor wait or barrier beyond a handful.
+21. **The step clause counted in 10,000 steps stays under 30** on every arm; counted as M23 did, europa's `Keyword` steps
+    rise with its share.

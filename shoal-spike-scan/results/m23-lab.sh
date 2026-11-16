@@ -143,6 +143,11 @@ CELL_ROWS=${CELL_ROWS:-1100000}
 NODE_MEMORY=${NODE_MEMORY:-6Gi}
 CHURN_DATASET=${CHURN_DATASET:-$REPO/target/lab/x17/churn}
 ROUNDS=${ROUNDS:-8}
+# the rounds resumed (M25's exit, 2026-11-16): ROUND_FROM's round first, the controls numbered on as before
+# it, and with CONTROL_FIRST=1 the control due just before it run again first, its failed captures moved
+# out of the LAB's captures by hand
+ROUND_FROM=${ROUND_FROM:-1}
+CONTROL_FIRST=${CONTROL_FIRST:-}
 # the WAL's segment sizes the churn runs at: today's default and larger merge blocks
 SEGMENTS=${SEGMENTS:-"10MiB 40MiB"}
 # the drivers' two sides: the commit before M23's first step and the exit's own
@@ -1739,8 +1744,17 @@ cmd_run() {
         done
     else
         [ -z "$CONTROL_EVERY" ] || [ "$CONTROL_EVERY" -gt 0 ] 2>/dev/null || die "CONTROL_EVERY is $CONTROL_EVERY, not a count of rounds"
-        rn_round=1
+        [ "$ROUND_FROM" -ge 1 ] 2>/dev/null || die "ROUND_FROM is $ROUND_FROM, not a round"
+        rn_round=$ROUND_FROM
+        # the controls before ROUND_FROM's are numbered as the rounds before it would have numbered them
         rn_control=1
+        [ -z "$CONTROL_EVERY" ] || rn_control=$(( (ROUND_FROM - 1) / CONTROL_EVERY + 1 ))
+        # a resume past a control that failed runs that control again first, under its own number
+        if [ -n "$CONTROL_FIRST" ]; then
+            [ -n "$CONTROL_EVERY" ] && [ $(( (ROUND_FROM - 1) % CONTROL_EVERY )) -eq 0 ] && [ "$ROUND_FROM" -gt 1 ] \
+                || die "CONTROL_FIRST needs a ROUND_FROM just past a control (CONTROL_EVERY=$CONTROL_EVERY, ROUND_FROM=$ROUND_FROM)"
+            control_round $((rn_control - 1))
+        fi
         while [ "$rn_round" -le "$ROUNDS" ]; do
             scan_round "$rn_round"
             # a control among the rounds, after every CONTROL_EVERY of them, numbered in turn
@@ -1770,6 +1784,7 @@ cmd_start() {
         --setenv=QUICK="${QUICK:-}" --setenv=OVERWRITE="${OVERWRITE:-}" --setenv=CHURN_ONLY="${CHURN_ONLY:-}" --setenv=SCANS="${SCANS:-}" \
         --setenv=CONTROL_ONLY="${CONTROL_ONLY:-}" --setenv=CONTROL_ROUNDS="$CONTROL_ROUNDS" \
         --setenv=CONTROL_EVERY="$CONTROL_EVERY" --setenv=CONTROL_SECS="$CONTROL_SECS" \
+        --setenv=ROUND_FROM="$ROUND_FROM" --setenv=CONTROL_FIRST="$CONTROL_FIRST" \
         --setenv=FALL_ONLY="${FALL_ONLY:-}" --setenv=REST_SECS="$REST_SECS" \
         --setenv=CELL_ONLY="${CELL_ONLY:-}" --setenv=AB_A="$AB_A" --setenv=AB_B="$AB_B" \
         --setenv=AB_A_ENV="$AB_A_ENV" --setenv=AB_B_ENV="$AB_B_ENV" --setenv=AB_ORDER="$AB_ORDER" \
