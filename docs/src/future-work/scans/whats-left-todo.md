@@ -79,8 +79,12 @@ gates' diagram. It read the two as alike, and the rule gave the tie to followers
 ([its record](copies-two-ways.md)). Its control ran the bench's rotated driver at the same commit and found what both
 options share, dealing and taking, worth 5.1 times beside the cell. It also found that walks of one tablet at a time,
 asked in no key order, read their map ahead for nothing: [O181](../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss),
-which is optional and drawn under *Found on the way*. Nothing is left open before M25. **M25 is under way since
-2026-11-15**, drawn down to its steps under [Finishing M25](#finishing-m25).
+which is optional and drawn under *Found on the way*. Nothing is left open before M25. ~~**M25 is under way since
+2026-11-15**, drawn down to its steps under [Finishing M25](#finishing-m25).~~ **M25 was delivered on 2026-11-16**, once
+its exit's rounds, run again on item 423's fix, held W7 as they had held it before
+([the record](m25-exit.md#the-rounds-again-on-item-423s-fix)). Every box of [Finishing M25](#finishing-m25) is green.
+Next come X21, which prices declared order for M27, and a listing's fields kept apart, which M26 requires. The three
+pieces of work after M25 sit beside them.
 
 **How to read them.**
 
@@ -160,7 +164,7 @@ flowchart TB
     X22["X22 The ordered listing,<br>two ways"]
     M23["✅ M23 The walk rebuilt<br>for load"]:::done
     M24["✅ M24 Scans on<br>one node"]:::done
-    M25["M25 Scans across<br>a cluster"]
+    M25["✅ M25 Scans across<br>a cluster"]:::done
     M26["M26 Listing a<br>bucket's objects"]
     M27["M27 Ordered scans<br>by declared order"]
     M28["M28 The ordered<br>listing"]
@@ -799,7 +803,15 @@ on the three standalone arms.
 
 The run found [item 423](../../appendix/resolved/own-host-scans-unpaced.md): a client on europa that reached its node at
 europa's network address was paced as europa's gigabit. It is fixed, reproduced by a test first. As the user decided,
-the rounds are run again on the fix before M25 is delivered, the last box before it.
+the rounds were run again on the fix before M25 was delivered, the last box before it. On the fix (2026-11-16):
+
+- europa's node paced nothing;
+- the cell held W7 as it had;
+- every scan read its rows once;
+- europa answered 0.62 of `Big`'s pages beside the cell against 0.50, and `Big` alone read 1.15 times as fast;
+- beside the cell the whole scan took as long as it had.
+
+**M25 is delivered** ([the rounds again](m25-exit.md#the-rounds-again-on-item-423s-fix)).
 
 A review of the plan by a fresh reader found six rules of Q38's record that could not be built as written, recorded
 beside it as [the amendments](contract.md#amended-at-m25s-plan-2026-11-15): a page is judged against the floor held
@@ -858,8 +870,8 @@ flowchart LR
     Close25["✅ The workspace run, a review,<br>the cell before and after"]:::done
     Exit25["✅ The exit's rounds<br>on the lab"]:::done
     I423["✅ Item 423: a client on its node's host<br>paced as the network's link"]:::done
-    Again25["The rounds again<br>on item 423's fix"]
-    M25["M25 Scans across<br>a cluster"]
+    Again25["✅ The rounds again<br>on item 423's fix"]:::done
+    M25["✅ M25 Scans across<br>a cluster"]:::done
     M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> review152 --> F153a --> F153b
     F153b --> I401 --> I402 --> review153 --> Fail --> F154 --> review25 --> Close25 --> Exit25 --> I423 --> Again25 --> M25
 ```
@@ -877,7 +889,7 @@ flowchart LR
     classDef optional stroke-dasharray: 5 5
     M23["✅ M23 The walk rebuilt<br>for load"]:::done
     M24["✅ M24 Scans on<br>one node"]:::done
-    M25["M25 Scans across<br>a cluster"]
+    M25["✅ M25 Scans across<br>a cluster"]:::done
     M26["M26 Listing a<br>bucket's objects"]
     X19["✅ X19 The edges"]:::done
     Whole["✅ Whole partitions<br>in answers"]:::done
@@ -1478,9 +1490,9 @@ flowchart TB
         Close25["✅ The workspace run, a review,<br>the cell before and after"]:::done
         Exit25["✅ The exit's rounds<br>on the lab"]:::done
         I423["✅ Item 423: a client on its node's host<br>paced as the network's link"]:::done
-        Again25["The rounds again<br>on item 423's fix"]
+        Again25["✅ The rounds again<br>on item 423's fix"]:::done
     end
-    M25["M25 Scans across<br>a cluster"]
+    M25["✅ M25 Scans across<br>a cluster"]:::done
     subgraph after25["After M25"]
         direction LR
         Agg["Aggregates pushed<br>to the shards"]

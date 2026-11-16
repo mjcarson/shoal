@@ -316,13 +316,38 @@ eight rounds on 2026-11-14 and held both, and **M24 is delivered**
 
 ### M25. Scans across a cluster
 
+**Delivered** (2026-11-16), as [F151](../../features/scan-wire-version.md) to
+[F154](../../features/bench-client-scans.md). It brought:
+
+- the scans' wire version, 18, with `scan` grantable only behind it, a bootstrap's seeded grants included;
+- a cluster node's page: every tablet's copy judged by its group, a voter's alone, each group read at or past its floor,
+  and at `Quorum` past one barrier;
+- the client's driver over every member:
+  - its tablets dealt once to followers' lanes and taken from the others';
+  - floors kept a group and refusals routed around;
+  - a kill, a move and a restart carried through, and a scan resumed from its token;
+- `shoaladm bench` scanning through client pages by default, `--scan-copies followers|leaders|voters`.
+
+Items 393 and 401 to 404 were fixed with it, as planned. Its reviews found and fixed 405 to 420, all but 416, and its
+exit found and fixed 423.
+
+Its exit was run on the lab ([the record](m25-exit.md)), and the rounds were run again on
+[item 423](../../appendix/resolved/own-host-scans-unpaced.md)'s fix, which that run found
+([the rounds again](m25-exit.md#the-rounds-again-on-item-423s-fix)). It closed on the decisions taken with the user
+([2026-11-16](m25-exit.md#decided-with-the-user-2026-11-16)):
+
+- the step clause is met with its remainders apart, those
+  [Resolved #350](../../appendix/resolved/encode-copy-deadline.md#still-open) leaves open;
+- item 423 was fixed in M25 and the rounds run again on the fix, where W7 held as it did and every row was read once;
+- `followers` stays the default, and `Big` alone's gain under `leaders` is recorded as the lab's lead weight.
+
 **Closed before it.** Q38, copies and levels: ✅ settled 2026-11-14
 ([the record](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)), ~~in part~~ by design, and
 the copy a scan prefers ~~left to~~ by [X38](copies-two-ways.md) the same day, the user's decision: followers then
 leaders; Q39, whether `all` includes `scan`, with the user: ✅ settled 2026-11-10, ahead of M24's grant, `all`
 includes `scan` ([the questions](contract.md#questions-to-answer)). Nothing is left open before it.
 
-**Under way since 2026-11-15**, its plan approved with the user and drawn down to its steps under
+**Built from 2026-11-15 to 2026-11-16**, its plan approved with the user and drawn down to its steps under
 [Finishing M25](whats-left-todo.md#finishing-m25): a refusal carries no applied index, the bench scans through
 client pages by default, items 393 and 401 to 404 are fixed with it, and it is delivered once its lab exit is run.
 Six rules of Q38's record were restated by the plan's review ([the amendments](contract.md#amended-at-m25s-plan-2026-11-15)).

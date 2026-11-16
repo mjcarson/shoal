@@ -164,7 +164,9 @@ from a count learned elsewhere:
   segments, so `Big`'s encode steps passed in a `Big` capture about 117 times a round, where M23 counted 16. Since
   [F137](../../features/encode-steps-together.md) a step takes about fifteen one-row partitions, so a step that passes
   is one partition's: its rows cost 23.8 µs of cpu each against a step's 1.23, and the longest took 1.7 ms of its own
-  cpu for four rows with no fault or switch.
+  cpu for four rows with no fault or switch. In [the rounds again on item 423's fix](../../future-work/scans/m25-exit.md#the-rounds-again-on-item-423s-fix)
+  europa read 0.54 of `Big` alone against 0.38, and its encode steps of it passed 37 a round against 18. A `Big` capture
+  passed 420 against 372, and every arm stayed under 30 in 10,000 steps.
 - **Europa's `Keyword` steps still pass 100 µs about 1.6 times as often as its light steps**, 35 to 52 a
   round alone, each of about 70 to 90 rows at ten times the cpu a row of every step. ~~Not attributed:
   item 353's attribution reads them beside the light steps, decided with the user (2026-11-01).~~
@@ -173,7 +175,7 @@ from a count learned elsewhere:
   At [M25's exit](../../future-work/scans/m25-exit.md#the-loops-steps) (2026-11-16) a client's scan of `Keyword` alone
   was answered two pages in three by europa, whose streams take from the others' lanes, where each member walked its
   own share before. Its steps passed 225 times a round, 22.2 in 10,000, against 31 a round at 16.6 in 10,000 in M23's
-  rounds again.
+  rounds again. On item 423's fix its share was the same, 0.67, and its steps passed 247 times a round, 23.7 in 10,000.
 - **A row whose own copy passes the budget is still a step of one row**, as item 347 left it.
 - **A large partition takes more steps**, each a message through its loop
   ([O145](../optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each)).

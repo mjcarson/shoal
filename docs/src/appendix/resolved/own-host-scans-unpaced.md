@@ -79,7 +79,12 @@ tests of a paced loopback still meet their node at 127.0.0.1 and are paced as th
 ## Still open
 
 Nothing. M25's rounds were run again on the fix before M25 was delivered
-([M25's exit](../../future-work/scans/m25-exit.md#the-rounds-again-on-item-423s-fix)).
+([M25's exit](../../future-work/scans/m25-exit.md#the-rounds-again-on-item-423s-fix)), and the fix held on the lab:
+
+- europa's node set no pace in any of the 32 scan arms;
+- europa answered 0.62 of `Big`'s pages beside the cell where it had answered 0.50;
+- `Big` alone read 1.15 times as fast;
+- W7 held as it had.
 
 ## Tests
 

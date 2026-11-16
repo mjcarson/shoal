@@ -12,7 +12,8 @@ beside the reference cell, judged by [W7's foreground budget](isolation.md#the-b
   [0.886, 1.00] times its window before beside `Big` and 1.04 [0.912, 1.09] beside `Keyword`. Its read p99 was 0.985
   [0.962, 1.06] and 1.00 [0.814, 1.06]. Every range overlaps the control's, no cell's feed wrapped, no arm's inserts
   fell inside its measured window, and no eviction pass of any kind ran. The read clause beside `Big`, which M23 held
-  only against [item 359](../../appendix/resolved/the-cells-own-climb.md)'s twin, holds as W7 defines it.
+  only against [item 359](../../appendix/resolved/the-cells-own-climb.md)'s twin, holds as W7 defines it. It held again
+  on item 423's fix ([below](#the-rounds-again-on-item-423s-fix)): insert 0.977 and 1.06, read 1.02 and 1.04.
 - **Every scan handed out every row once**: 3,000,000 of `Big` in every round, and of `Keyword` exactly the distinct
   rows its table held, 947,918 to 950,476, in every round. No member counted a floor wait, a barrier, a refused tablet
   or a copy that was not a voter.
@@ -22,6 +23,8 @@ beside the reference cell, judged by [W7's foreground budget](isolation.md#the-b
   times are a node's reads and not a scan's: 223 and 116 s at M23, and 28.2 and 4.95 s at
   [X38](copies-two-ways.md#the-figures) two days ago. Here europa's own pages were held to a quarter of its gigabit,
   though they never left the host: [item 423](../../appendix/resolved/own-host-scans-unpaced.md), found by this run.
+  On its fix europa answered 0.62 of `Big`'s pages beside the cell. The scan took as long, 102 s and 56.7 s, and `Big`
+  alone read 1.15 times as fast.
 - **The step clause misses as M23 counted it**: 372 [319, 439] steps past 100 µs on their own cpu in a `Big` capture
   against the rounds again's 80 [65, 97], and 6.5 [4, 10] in a `Keyword` capture against 9.5. The steps that pass are
   the two kinds [Resolved #350](../../appendix/resolved/encode-copy-deadline.md#still-open) left open, as often a
@@ -33,8 +36,10 @@ beside the reference cell, judged by [W7's foreground budget](isolation.md#the-b
 
   Counted in 10,000 steps on their own cpu, as M24's exit read the clause, every arm is under 30, and **the clause is
   read as met with its remainders apart**, as [decided with the user](#decided-with-the-user-2026-11-16).
-- **Item 423 is fixed and the rounds run again on the fix** before M25 is delivered, as decided with the user: europa's
-  node paced its own host's client as its gigabit ([Resolved #423](../../appendix/resolved/own-host-scans-unpaced.md)).
+- **Item 423 is fixed and the rounds ran again on the fix** before M25 was delivered, as decided with the user. Europa's
+  node had paced its own host's client as its gigabit ([Resolved #423](../../appendix/resolved/own-host-scans-unpaced.md)).
+  On the fix it paced nothing. W7 held as it did and every row was read once
+  ([the rounds again](#the-rounds-again-on-item-423s-fix)).
 - **Followers and leaders cost the cell the same**, as X38 found of followers and voters. The cell's read and insert
   p99, its inserts and the paced stream overlap between the sides beside both tables. A leading copy answered 0.10 of
   `Big`'s pages and 0.20 of `Keyword`'s under `followers`, against 0.93 and 0.86 under `leaders`. Beside the cell the
@@ -78,7 +83,8 @@ The predictions were written before any round
   mixture over the rounds' cell of 1,100,000 rows, its first 100,000 preloaded, with `Keyword` written into at 200 rows a
   second beside it.
 - **The build**: the product at `15b631eb`, one znver1 build in a clean worktree (`x16-node` sha256
-  `83b215ac…e932`, `x16` `5baf7cc8…222f`).
+  `83b215ac…e932`, `x16` `5baf7cc8…222f`). The rounds again ran at item 423's fix, `9432f485`
+  ([below](#the-rounds-again-on-item-423s-fix)).
 - **The hosts**: the tmdb node stopped on each, the maintenance timers held, the governors at `performance`, all put back
   by the run. Every host was identical to its snapshot after the rounds and after each leg of the copies.
 
@@ -325,11 +331,17 @@ and hyperion's were their leading copies' 0.78 to 1.00 of the time and europa's 
 | 8. Steps past 100 µs on their own cpu as the rounds again counted them, 40 to 160 a `Big` capture and 4 to 25 a `Keyword` capture | 372 [319, 439] and 6.5 [4, 10] | **Missed for `Big`**, held for `Keyword` |
 | 9. Every scan hands out every row once | every round, both tables | **Held** |
 | 10. No barriers; floor waits in the hundreds a scan, under 2% given up | none of either | **Held**, with no floor wait at all |
-
 | 11. The whole scan's time overlaps between the sides, both tables, beside the cell and alone | Beside the cell 108 and 104 s for `Big`, 41.6 and 39.5 s for `Keyword`; `Keyword` alone 92,600 and 93,300 rows a second; `Big` alone 1.14 times as fast under `leaders`, disjoint | **Held beside the cell and for `Keyword` alone. Missed for `Big` alone**: europa leads by a weight of two, so under `leaders` its lane is about 0.45 of `Big` against a third |
 | 12. A leading copy's share is disjoint: under `leaders` 0.80 to 1.00 beside the cell, under `followers` 0.25 to 0.45 | `leaders` 0.927 and 0.858, `followers` 0.104 and 0.204, disjoint on both tables | **Held as disjoint**, `leaders` in its band at the median (`Keyword`'s round three at 0.727). **Missed for `followers`, lower**: europa took less of the scan than X38's unpaced walk did, so it reached fewer tablets it leads |
 | 13. The cell's read and insert p99 beside the scan overlap between the sides | Overlapping on both tables; `leaders`' insert p99 0.99 and 0.97 times `followers'` | **Held** |
 | 14. Europa's share of the pages is as large on both sides, 0.6 to 0.9 | `Big` beside the cell 0.512 and 0.548, disjoint; `Keyword` 0.622 and 0.645, overlapping | **Missed for `Big`**: under the band and larger under `leaders`. Held for `Keyword` |
+| 15. On the fix europa takes more of every scan: 0.55 to 0.80 of `Big`'s pages beside the cell, 0.60 to 0.85 of `Keyword`'s | 0.616 of `Big`'s, 0.576 of `Keyword`'s | **Held for `Big`. Missed for `Keyword`**, as paced (0.579): even paced, europa set at most twelve rates an arm on `Keyword`'s small pages beside the cell |
+| 16. The whole scan beside the cell is shorter: `Big` 60 to 100 s, `Keyword` 35 to 55 s | 102 s [79.8, 103] and 56.7 s [46.9, 80.3] | **Missed**: as long as paced, the ranges overlapping |
+| 17. `Big` alone reads faster, 60 to 110 MiB a second; europa's share alone 0.40 to 0.65 | 60.5 MiB a second, 1.15 times as fast by disjoint ranges; europa 0.536 | **Held**, at the foot of its band |
+| 18. No connection of europa's node is paced in any scan arm; titan's and hyperion's pace as before | europa: none in 32 arms; titan and hyperion at 31.25 MB/s as before | **Held** |
+| 19. W7 holds as it did: insert 0.95 to 1.08, read 0.93 to 1.08, every range overlapping the paced rounds' and the control's | insert 0.977 and 1.06, read 1.02 and 1.04, every range overlapping both | **Held** |
+| 20. Every scan hands out every row once; no floor wait or barrier beyond a handful | every round, both tables; no floor wait, barrier or refusal | **Held** |
+| 21. In 10,000 steps the step clause stays under 30 on every arm; counted as M23 did, europa's `Keyword` steps rise with its share | 13.5, 6.7, 19.0 and 13.7; 420 a `Big` capture against 372 | **Held under 30**. Europa's `Keyword` share did not rise. Counted as M23 did, its steps rose with its share of `Big` instead: 37 a round of `Big` alone against 18 |
 
 Of *what would surprise me*: no scan handed out a row twice or missed one, and no page was dropped below its floor.
 Retransmissions were not sampled by this harness. A scan through pages took 3.7 times X38's walk of `Big` and 11 times
@@ -389,9 +401,10 @@ which member reads `Keyword`.
   a floor: Q38's floors cost nothing when nothing is behind.
 - **The lanes put a scan where it is cheapest, as far as its pace lets them.** Europa's streams take from the others'
   lanes once their own is done, so it reads half of `Big` and three fifths of `Keyword` from its Optane, each Zen1
-  drive staying at its share. Its pages ride loopback, and item 423 paced them as its gigabit's. With them unpaced
-  europa would take more, as X38's walk did. The other side of it is that a member reading more of a table takes more of
-  its steps: europa's `Keyword` steps are Resolved #350's remainder, and a scan's lanes decide where it lands.
+  drive staying at its share. Its pages ride loopback, and item 423 paced them as its gigabit's. On the fix europa took
+  0.62 of `Big` beside the cell and 0.54 alone, against 0.50 and 0.38, and `Big` alone read 1.15 times as fast. The other
+  side of it is that a member reading more of a table takes more of its steps: europa's `Keyword` steps, and on the fix
+  its `Big` steps, are Resolved #350's remainders, and a scan's lanes decide where they land.
 - **A capture's count of long steps follows what its scan encodes.** The steps that pass are a partition's rare slow
   encode, met at the same rate a partition since M23. A table a restart leaves more resident, as O149's longer segments
   do, passes more of them a capture, and a step of several partitions (F137) passes more of them a 10,000 steps, while
@@ -442,7 +455,109 @@ weigh evenly deals each member a third either way, and a leader's shard also tak
 
 ## The rounds again on item 423's fix
 
-<!-- RESULTS PENDING: the rounds again on the fix -->
+**Run 2026-11-16, 08:45 to 12:48 UTC.** These are the same eight rounds with a control after every two, at
+`CONTROL_SECS=200`, as decided with the user. They ran from the exit's worktree, moved to the fix's commit `9432f485` and
+built again (`x16-node` sha256 `61df2b23…99dc`, `x16` `0b21da85…96e2`), into a LAB and an OUT of their own. The copies
+were kept. Every host was identical to its snapshot after the run. Predictions 15 to 21 were written before it
+([predictions.md](../../../../shoal-spike-scan/results/m25-exit/predictions.md#the-rounds-again-on-item-423s-fix)). The
+whole set is [rounds-423/report.md](../../../../shoal-spike-scan/results/m25-exit/rounds-423/report.md), from the slimmed
+captures beside it.
+
+**The answers.**
+
+- **W7 holds on the fix as it held paced.**
+  - The cell's insert p99 was 0.977 [0.906, 0.999] times its window before beside `Big` and 1.06 [1.01, 1.09] beside
+    `Keyword`. Its read p99 was 1.02 [0.846, 1.20] and 1.04 [0.936, 1.12]. All four are within `1.10 × before` at the
+    median, and every range overlaps the paced rounds' and the control's.
+  - No cell's feed wrapped, no arm's inserts fell and no eviction pass ran.
+  - Every arm ran with the drives in one state, about 1,700 inserts a second, the controls included.
+- **Europa's node paced nothing.** In every one of the 32 scan arms it set no rate and paced no connection (`link_paced`
+  0). Titan and hyperion paced as before: a link rate of 31.25 MB/s, at most three connections streaming in `Big` alone
+  and two beside the cell.
+- **Europa takes more of `Big`, and `Big` alone reads 1.15 times as fast.**
+  - Beside the cell europa answered 0.616 of `Big`'s pages, against 0.500 paced.
+  - Alone it answered 0.536 against 0.381, reading 42.8 MiB a second from its Optane where it read 23.0.
+  - `Big` alone read 60.5 MiB a second against 52.6, by disjoint ranges. Each Zen1 drive read as it did, 18.8 MiB a
+    second at its 75 ms share.
+  - `Keyword`'s shares did not move, 0.576 beside the cell and 0.673 alone. Its pages are small: even paced, europa set
+    at most twelve rates an arm beside the cell.
+- **The whole scan beside the cell is as long as it was**: 102 s [79.8, 103] for `Big` against 105 [98.1, 111], and
+  56.7 s [46.9, 80.3] for `Keyword` against 56.2.
+  - `Big`'s first three rounds took 79.8, 96.6 and 91.1 s, and the other five 101 to 103 s.
+  - Europa read 8.82 MiB a second of `Big` beside the cell against 6.98, and each Zen1 drive 2.77 against 3.53, over as
+    long a scan.
+- **Every scan handed out every row once**: 3,000,000 of `Big` in every round. Every round's `Keyword` scan handed out
+  exactly the table's distinct rows, 944,248 to 948,815. No member counted a floor wait, a barrier, a refusal or a copy
+  that was not a voter.
+- **The step clause reads as it did.** Counted in 10,000 steps on their own cpu, captures and encode steps together:
+  - the cell beside `Big` 13.5, against 15.6 paced;
+  - beside `Keyword` 6.7, against 6.8;
+  - `Big` alone 19.0, against 19.9;
+  - `Keyword` alone 13.7, against 12.8.
+
+  Counted as M23 did, a `Big` capture passed 420 [399, 459] against 372 [319, 439], and a `Keyword` capture 7 [4, 9]
+  against 6.5. The rise is europa's, following its share of `Big`: its encode steps of `Big` alone passed 37 a round
+  against 18. The Zen1 hosts' passed 37 and 40 against 33 and 39.
+
+  Beside the cell, in the `Big` capture, a member's encode steps passed 7 a round at the median and 18 at most (europa,
+  round two), against 9 and 27. In the `Keyword` capture no member passed more than seven. These are the remainders
+  [Resolved #350](../../appendix/resolved/encode-copy-deadline.md#still-open) leaves open, read apart as decided.
+
+### The cell beside a whole scan, paced and on the fix
+
+`rw50/b1/scan`, eight rounds each:
+
+| Figure | Beside `Big`, paced | On the fix | Beside `Keyword`, paced | On the fix |
+| --- | --- | --- | --- | --- |
+| A whole scan, s | 105 [98.1, 111] | 102 [79.8, 103] | 56.2 [51.2, 65.5] | 56.7 [46.9, 80.3] |
+| Europa's share of the pages | 0.500 [0.455, 0.512] | 0.616 [0.615, 0.623] | 0.579 [0.564, 0.593] | 0.576 [0.528, 0.608] |
+| Pages a leading copy answered | 0.102 [0.075, 0.120] | 0.209 [0.167, 0.254] | 0.189 [0.159, 0.203] | 0.172 [0.154, 0.207] |
+| Europa's Optane, the scan's MiB a second | 6.98 [6.40, 7.22] | 8.82 [8.78, 9.72] | 0.892 [0.746, 0.969] | 0.747 [0.585, 1.10] |
+| A Zen1 host's 970 EVO, the scan's MiB a second | 3.53 [3.39, 3.90] | 2.77 [2.69, 3.07] | 0.462 [0.387, 0.481] | 0.446 [0.324, 0.493] |
+| Read p99 ms, before to during | 3.27 to 3.29 | 3.50 to 3.72 | 3.87 to 3.89 | 3.94 to 4.19 |
+| Read, during over before (W7) | 0.985 [0.962, 1.06] | 1.02 [0.846, 1.20] | 1.00 [0.814, 1.06] | 1.04 [0.936, 1.12] |
+| Read a second, during over before | 1.05 [0.934, 1.21] | 1.05 [0.864, 1.12] | 0.978 [0.812, 1.03] | 1.03 [0.892, 1.24] |
+| Insert p99 ms, before to during | 34.7 to 32.8 | 35.4 to 34.3 | 32.1 to 33.3 | 32.8 to 34.8 |
+| Insert, during over before (W7) | 0.937 [0.886, 1.00] | 0.977 [0.906, 0.999] | 1.04 [0.912, 1.09] | 1.06 [1.01, 1.09] |
+| Insert a second, during over before | 0.996 [0.946, 1.01] | 1.00 [0.976, 1.04] | 1.01 [0.971, 1.04] | 1.01 [0.976, 1.04] |
+| Inserts a second, before to during | 1,700 to 1,700 | 1,680 to 1,650 | 1,730 to 1,680 | 1,690 to 1,660 |
+| The feed's wrap, and a fall inside the measured window | neither | neither, any round | neither | neither, any round |
+| Members' peak resident memory over the node's | 0.586 [0.570, 0.625] | 0.588 [0.577, 0.591] | 0.511 [0.500, 0.571] | 0.514 [0.507, 0.520] |
+| Steps past 100 µs on their own cpu, the capture | 372 [319, 439] | 420 [399, 459] | 6.5 [4, 10] | 7 [4, 9] |
+| Rows handed out | 3,000,000 | 3,000,000, every round | the distinct rows | the distinct rows, every round |
+
+The cell alone, the first arm after each restart: read p99 4.33 ms [3.73, 5.25], insert p99 34.4 ms [32.9, 35.9], 1,670
+reads and as many inserts a second [1,580, 1,700].
+
+The control beside them, the cell alone's p99 a second cut at each table's scans:
+
+| Figure, during over before | The cell alone, four rounds | Beside the scan, eight rounds | Ranges |
+| --- | --- | --- | --- |
+| Read p99 a second, over `Big`'s 102 s | 0.972 [0.775, 1.13] | 1.05 [0.864, 1.12] | overlap |
+| Insert p99 a second, over `Big`'s | 0.997 [0.959, 1.04] | 1.00 [0.976, 1.04] | overlap |
+| Read p99 a second, over `Keyword`'s 57 s | 0.998 [0.924, 1.05] | 1.03 [0.892, 1.24] | overlap |
+| Insert p99 a second, over `Keyword`'s | 1.00 [0.988, 1.03] | 1.01 [0.976, 1.04] | overlap |
+
+### A scan alone, paced and on the fix
+
+`scan/Big/none` and `scan/Keyword/none` in the `Big` capture, beside the paced stream:
+
+| Figure | `Big`, paced | On the fix | `Keyword`, paced | On the fix |
+| --- | --- | --- | --- | --- |
+| The scan's MiB a second | 52.6 [52.0, 53.2] | 60.5 [60.2, 61.7] | 8.69 [7.67, 8.87] | 8.82 [7.76, 8.94] |
+| Partitions a second (`Keyword`: rows) | 53,400 [52,800, 54,000] | 61,400 [61,100, 62,700] | 90,600 [79,900, 92,400] | 91,900 [81,000, 93,200] |
+| Europa's share of the pages | 0.381 [0.369, 0.395] | 0.536 [0.532, 0.540] | 0.669 [0.662, 0.674] | 0.673 [0.663, 0.680] |
+| Hyperion's and titan's | 0.308 and 0.313 | 0.232 and 0.232 | 0.166 and 0.166 | 0.165 and 0.163 |
+| Pages a leading copy answered | 0.031 [0.019, 0.055] | 0.140 [0.104, 0.177] | 0.244 [0.174, 0.276] | 0.237 [0.220, 0.270] |
+| Europa's Optane, the scan's MiB a second | 23.0 [21.7, 24.7] | 42.8 [42.3, 43.5] | 2.94 [2.88, 3.11] | 3.14 [2.89, 3.17] |
+| A Zen1 host's 970 EVO, the scan's MiB a second | 18.8 [18.6, 19.0] | 18.8 [18.7, 19.0] | 2.31 [2.21, 2.37] | 2.25 [2.13, 2.37] |
+| Its scans' busy ms a second | 74.7 [73.7, 75.0] | 74.9 [74.1, 75.1] | 72.9 [69.2, 73.4] | 73.3 [68.9, 74.0] |
+| Europa's node cpu a partition, µs | 12.7 [11.9, 13.4] | 8.71 [8.66, 8.87] | | |
+| A Zen1 host's node cpu a partition, µs | 50.8 [49.6, 51.3] | 51.2 [51.0, 51.9] | | |
+
+`Big` alone under `followers` on the fix read 61,400 partitions a second. That is what the copies' `leaders` side read
+with europa paced, 61,400 [57,600, 62,300]. Both sides of the copies were paced, so their difference stands as measured.
+What it would be on the fix was not run.
 
 ## Limitations
 
@@ -453,10 +568,15 @@ weigh evenly deals each member a third either way, and a leader's shard also tak
   The page's answering member is (`member`, `led`), and the shares above are read from those.
 - **The bench counts a row as a partition through pages**, and a page's resident and archived partitions as none, so
   `Keyword`'s figures a partition are left out and `Big`'s resident partitions are read from the nodes' figures.
-- **The rounds ran in two states of the drives**, two rounds at about 2,900 inserts a second and six at 1,700, in one
-  median. Each round is judged by its own windows, which were each in one state.
-- **Europa's share of every scan was paced** as its gigabit's, by item 423, so the scan's length and spread are those
-  of a client beside a node that paces its loopback.
+- **The first rounds ran in two states of the drives**, two rounds at about 2,900 inserts a second and six at 1,700, in
+  one median. Each round is judged by its own windows, which were each in one state. The rounds again ran in one, about
+  1,700.
+- **Europa's share was paced in the first rounds and in the copies**, as its gigabit's, by item 423. In the copies it was
+  paced the same on both sides. The rounds again ran on the fix; the copies did not run again, so `Big` alone's 1.14
+  under `leaders` is a paced europa's.
+- **What bounds a whole scan beside the cell was not measured apart.** On the fix europa took more of `Big` and each
+  Zen1 drive read less, over as long a scan. Before the fix europa sent about 7 MiB a second of `Big` beside the cell,
+  under a link rate of 31.25 MB/s shared by the two connections it paced.
 - **No link counters**: this harness samples no TCP counters, so the retransmissions beside a scan were not read.
 - **One build for both programs**, znver1, and one cluster: three nodes of three hosts at a factor of three.
 
