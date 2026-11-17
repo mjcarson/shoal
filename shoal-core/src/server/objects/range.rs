@@ -68,6 +68,10 @@ pub struct RangeParts {
     parts: Vec<RangePart>,
     /// How many bytes they are together
     len: u64,
+    /// What an answer holds until the range is written or dropped when it has no part to hold it by: a
+    /// scan's page's place among its connection's pages and its draws
+    /// ([item 430](../../../../docs/src/appendix/resolved/empty-answers-hold-their-place.md))
+    held: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl RangeParts {
@@ -115,6 +119,8 @@ impl RangeParts {
     ///
     /// * `other` - The range to add
     pub fn append(&mut self, other: RangeParts) {
+        // what the other holds is held as long as this range is
+        self.held.extend(other.held);
         // each part through the pushes, which keep runs of zeros whole
         for part in other.parts {
             match part {
@@ -122,6 +128,16 @@ impl RangeParts {
                 RangePart::Zeros(len) => self.push_zeros(len),
             }
         }
+    }
+
+    /// Hold something until the range is written or dropped, whatever its parts: what an answer of no
+    /// bytes holds, which no part of it can (item 430)
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - What to hold
+    pub fn hold(&mut self, held: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        self.held.push(held);
     }
 
     /// How many bytes the range is

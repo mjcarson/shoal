@@ -20,9 +20,11 @@ use shoal::shared::protocol::admin::WalkClass;
 use shoal::shared::protocol::auth::AuthMechanisms;
 use shoal::shared::protocol::cancel::{self, CLIENT_CAP_CANCEL};
 use shoal::shared::protocol::error::{self as proto_error, ErrorCode};
+use shoal::shared::aggregates::{AggregateKind, AggregateOp, AggregateTerm, Number, Partial};
 use shoal::shared::protocol::scan::{
     PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage,
-    ScanTarget, TabletSet, CLIENT_CAP_SCANS, SCAN_DATA_FRAME_BYTES, SCAN_MAX_ANSWER_BYTES,
+    ScanTarget, TabletSet, CLIENT_CAP_SCANS, CLIENT_CAP_SCAN_AGGREGATES, SCAN_DATA_FRAME_BYTES,
+    SCAN_MAX_ANSWER_BYTES,
 };
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::protocol::stream::{CLIENT_CAPS, CLIENT_CAP_STREAMS};
@@ -53,8 +55,8 @@ pub struct Film {
     /// The partition key
     #[shoal(partition)]
     pub id: u64,
-    /// The year it came out, which a scan can filter on
-    #[shoal(filter)]
+    /// The year it came out, which a scan can filter on and an aggregate sum
+    #[shoal(filter, aggregate)]
     pub year: u32,
     /// Its title
     pub title: String,
@@ -1010,6 +1012,268 @@ async fn a_connection_owes_no_more_than_eight_pages_written_or_not() -> Result<(
         assert!(Instant::now() < deadline, "the ninth page was neither answered nor shed: {client:?}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// Have a client that reads nothing owe a node a page whose answer it never takes, then seven whose answers
+/// hold nothing, then an eighth of those: the eighth is shed, eight being owed, their answers unwritten
+///
+/// # Arguments
+///
+/// * `empty` - A page whose answer holds no body
+async fn eight_owed_with_empty_answers(empty: impl Fn() -> ScanPage) -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start_tuned(&temp_dir, 3000, 2000, room_for_eight_answers).await?;
+    // a client with small buffers whose first page is answered and none of it written
+    let (mut slow, _) = raw(&addr, SCAN_CAPS, Some(4096)).await?;
+    owe_pages(&pool, &mut slow, 1, 0).await?;
+    // pages answered with no body, behind the first's unwritten answer
+    for at in 2..=8 {
+        slow.write_all(&empty().encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while figures(&pool).client.answered < at {
+            assert!(Instant::now() < deadline, "page {at} was never answered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    // its ninth is shed by name: eight are owed, none of their answers written
+    slow.write_all(&empty().encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let client = figures(&pool).client;
+        if client.answered + client.shed >= 9 {
+            assert_eq!((client.answered, client.shed), (8, 1), "{client:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the ninth page was neither answered nor shed: {client:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// The spec of a scan of the films of a year no film came out in, archived
+fn of_no_year() -> Vec<u8> {
+    RkyvSupport::serialize(
+        &FilmScan::new()
+            .filters(FilmFilter {
+                year: Some(vec![1]),
+                ..Default::default()
+            })
+            .spec(),
+    )
+    .expect("a spec archives")
+    .to_vec()
+}
+
+/// A page whose answer holds nothing, its filter keeping no row, owes its connection's place until its
+/// frame is written, as one with a body does: a client that reads nothing owes eight pages at most
+/// ([item 430](../../docs/src/appendix/resolved/empty-answers-hold-their-place.md))
+#[tokio::test]
+async fn an_empty_answer_holds_its_place_until_it_is_written() -> Result<(), TestError> {
+    let _turn = turn();
+    eight_owed_with_empty_answers(|| page_of(ScanBody::Rows, of_no_year())).await
+}
+
+/// A page answered as an aggregate's partial, which never has a body, owes its connection's place until
+/// its frame is written too (F156, item 430)
+#[tokio::test]
+async fn an_aggregates_answer_holds_its_place_until_it_is_written() -> Result<(), TestError> {
+    let _turn = turn();
+    eight_owed_with_empty_answers(|| page_of(ScanBody::Aggregate, plain())).await
+}
+
+/// The year's field, by its position in a film
+const YEAR: u16 = 1;
+
+/// The kind of number a film's field at a position is, if an aggregate may name it
+///
+/// # Arguments
+///
+/// * `position` - The field's position
+fn film_kind(position: u16) -> Option<AggregateKind> {
+    (position == YEAR).then_some(AggregateKind::Unsigned(32))
+}
+
+/// Fold a whole table's pages of an aggregate over a connection, each page's partial held to the page it
+/// answered before it is folded, as a client holds it
+///
+/// # Arguments
+///
+/// * `sock` - The connection
+/// * `spec` - The scan's filter, archived
+/// * `terms` - The aggregate's terms
+async fn aggregate(
+    sock: &mut TcpStream,
+    spec: Vec<u8>,
+    terms: Vec<AggregateTerm>,
+) -> Result<(Partial, Vec<Answered>), TestError> {
+    let mut unfinished = TabletSet::all();
+    let mut cursors: BTreeMap<u16, ScanCursor> = BTreeMap::new();
+    let mut total = Partial::empty(&terms);
+    let mut pages = Vec::new();
+    while !unfinished.is_empty() {
+        let mut page = page_of(ScanBody::Aggregate, spec.clone());
+        page.terms = terms.clone();
+        page.tablets = unfinished.clone();
+        page.cursors = cursors.values().cloned().collect();
+        let answered = ask(sock, &page).await?;
+        assert!(answered.refused.is_none(), "a page was refused: {:?}", answered.refused);
+        let answer = answered.answer.as_ref().expect("an answer");
+        // no body, its partial in its frame, held to its page and folded
+        assert_eq!(answer.check_against(&page, page.body_bound()), Ok(()));
+        assert!(answered.body.is_empty() && answered.frames.is_empty(), "an aggregate's answer had a body");
+        let partial = Partial::from_answer(answer.rows_out, &terms, answer.values.clone(), film_kind)
+            .expect("a partial a client folds");
+        total.fold(&partial).expect("partials fold");
+        for tablet in answer.finished(&page).iter() {
+            unfinished.remove(tablet);
+            cursors.remove(&tablet);
+        }
+        if let Some(cursor) = answer.cursor() {
+            cursors.insert(cursor.tablet(), cursor);
+        }
+        pages.push(answered);
+        assert!(pages.len() < 10_000, "the aggregate never ended");
+    }
+    Ok((total, pages))
+}
+
+/// A page answered as an aggregate's partial reads what a page in rows reads and answers in its frame: its
+/// count the rows its filter kept, and each term's sum, least or greatest over them
+/// ([F156](../../docs/src/features/shard-aggregates.md))
+#[tokio::test]
+async fn an_aggregate_page_answers_its_partial_in_its_frame() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, written) = start(&temp_dir, 400, 100).await?;
+    let (mut sock, ack) = raw(&addr, SCAN_CAPS, None).await?;
+    assert_ne!(ack.caps & CLIENT_CAP_SCAN_AGGREGATES, 0, "a standalone node grants aggregates beside scans");
+    // a count of every film, which reads no row
+    let (count, pages) = aggregate(&mut sock, plain(), Vec::new()).await?;
+    assert_eq!(count.rows, written.len() as u64);
+    assert!(count.values.is_empty());
+    // the sum, least and greatest of every film's year
+    let terms = vec![
+        AggregateTerm {
+            op: AggregateOp::Sum,
+            field: YEAR,
+        },
+        AggregateTerm {
+            op: AggregateOp::Min,
+            field: YEAR,
+        },
+        AggregateTerm {
+            op: AggregateOp::Max,
+            field: YEAR,
+        },
+    ];
+    let years: Vec<i128> = written.iter().map(|film| i128::from(film.year)).collect();
+    let (all, _) = aggregate(&mut sock, plain(), terms.clone()).await?;
+    assert_eq!(all.rows, 400);
+    assert_eq!(all.values[0].value, Some(Number::Int(years.iter().sum())));
+    assert_eq!(all.values[0].counted, 400);
+    assert_eq!(all.values[1].value, Some(Number::Int(1980)));
+    assert_eq!(all.values[2].value, Some(Number::Int(2019)));
+    // and over the films of two years alone
+    let filtered = RkyvSupport::serialize(
+        &FilmScan::new()
+            .filters(FilmFilter {
+                year: Some(vec![1990, 1991]),
+                ..Default::default()
+            })
+            .spec(),
+    )
+    .expect("a spec archives")
+    .to_vec();
+    let (two, _) = aggregate(&mut sock, filtered, terms).await?;
+    assert_eq!(two.rows, 20);
+    assert_eq!(two.values[0].value, Some(Number::Int(10 * 1990 + 10 * 1991)));
+    assert_eq!(two.values[1].value, Some(Number::Int(1990)));
+    assert_eq!(two.values[2].value, Some(Number::Int(1991)));
+    // counted apart from pages in rows, and as handing no row out
+    let figures = figures(&pool).client;
+    assert!(figures.in_aggregates >= pages.len() as u64 * 3 - 2, "{figures:?}");
+    assert_eq!((figures.in_rows, figures.in_partitions, figures.rows), (0, 0, 0), "{figures:?}");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A page answered as an aggregate that its node cannot fold is refused by name and the connection goes
+/// on: a projection, no spec, a field its table does not aggregate or that no row has, a term asked twice,
+/// and a bound on rows it never hands out (F156)
+#[tokio::test]
+async fn an_aggregate_page_that_cannot_be_folded_is_refused_by_name() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 60, 100).await?;
+    let (mut sock, _) = raw(&addr, SCAN_CAPS, None).await?;
+    let projected = RkyvSupport::serialize(&FilmScan::new().projection::<FilmTitle>().spec())
+        .expect("a spec archives")
+        .to_vec();
+    let sum_of = |field| AggregateTerm {
+        op: AggregateOp::Sum,
+        field,
+    };
+    let pages: Vec<(&str, ScanPage)> = vec![
+        ("a projection", page_of(ScanBody::Aggregate, projected)),
+        ("no spec", page_of(ScanBody::Aggregate, Vec::new())),
+        ("a field that does not aggregate", {
+            let mut page = page_of(ScanBody::Aggregate, plain());
+            page.terms = vec![sum_of(2)];
+            page
+        }),
+        ("a field no row has", {
+            let mut page = page_of(ScanBody::Aggregate, plain());
+            page.terms = vec![sum_of(9)];
+            page
+        }),
+        ("a term asked twice", {
+            let mut page = page_of(ScanBody::Aggregate, plain());
+            page.terms = vec![sum_of(YEAR), sum_of(YEAR)];
+            page
+        }),
+        ("a bound on rows", {
+            let mut page = page_of(ScanBody::Aggregate, plain());
+            page.rows = 10;
+            page
+        }),
+    ];
+    for (what, page) in pages {
+        let answered = ask(&mut sock, &page).await?;
+        let (code, why) = answered.refused.unwrap_or_else(|| panic!("{what} was answered"));
+        assert_eq!(code, ErrorCode::InvalidRequest, "{what}: {why}");
+    }
+    // and the connection still answers an aggregate it can fold
+    let (count, _) = aggregate(&mut sock, plain(), Vec::new()).await?;
+    assert_eq!(count.rows, 60);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A page answered as an aggregate on a connection not granted aggregates ends the connection, as a scan's
+/// page on one not granted scans does: no client of a build that reads them sends one (F156)
+#[tokio::test]
+async fn an_aggregate_page_on_a_connection_not_granted_one_ends_it() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 60, 100).await?;
+    let (mut sock, ack) = raw(&addr, SCAN_CAPS & !CLIENT_CAP_SCAN_AGGREGATES, None).await?;
+    assert_eq!(ack.caps & CLIENT_CAP_SCAN_AGGREGATES, 0, "aggregates granted to a client that asked none");
+    sock.write_all(&page_of(ScanBody::Aggregate, plain()).encode(protocol::DEFAULT_MAX_FRAME_BYTES)?)
+        .await?;
+    let mut sink = vec![0u8; 4096];
+    match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut sink)).await {
+        Ok(Ok(0) | Err(_)) => {}
+        Ok(Ok(read)) => panic!("the connection answered {read} bytes"),
+        Err(_) => panic!("the connection was never ended"),
+    }
+    assert_eq!(figures(&pool).client.answered, 0);
     pool.exit()?;
     drop(client);
     Ok(())

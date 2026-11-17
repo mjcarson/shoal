@@ -478,6 +478,50 @@ where
         given_up: &'a dyn Fn() -> bool,
     ) -> crate::server::tables::walk::rows::Encoding<'a>;
 
+    /// Whether a scan's spec of a table names a projection, which a page answered as an aggregate may
+    /// not ([F156](../../../docs/src/features/shard-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `spec` - The scan's spec, as a page carried it
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are not the table's filter and projection, by name, or a table no scan reads.
+    fn scan_projects(table: Self::TableNames, spec: &[u8]) -> Result<bool, &'static str>;
+
+    /// What kind of number the field at a position of a table's rows is, if a scan's aggregate may name
+    /// it: none for a field not marked `#[shoal(aggregate)]`, a position past its row's fields, and every
+    /// field of a bucket's generated tables (F156)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `position` - The field's position among its row's fields
+    fn aggregate_kind(
+        table: Self::TableNames,
+        position: u16,
+    ) -> Option<crate::shared::aggregates::AggregateKind>;
+
+    /// Fold some of a scan page's partitions of a table into its aggregate, each row held to the spec's
+    /// filter, and each one kept counted and folded into every term (F156)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `spec` - The scan's spec, as a page carried it
+    /// * `partitions` - The partitions, as the walk handed them out, in key order
+    /// * `body` - The page's aggregate so far
+    /// * `steps` - The page's steps
+    fn scan_aggregate<'a>(
+        table: Self::TableNames,
+        spec: &'a [u8],
+        partitions: &'a [crate::server::tables::walk::WalkedPartition],
+        body: &'a mut crate::server::tables::walk::aggregate::AggregateBody,
+        steps: &'a mut crate::server::steps::Steps,
+    ) -> crate::server::tables::walk::aggregate::AggregateFold<'a>;
+
     /// Whether a table holds any partition of a tablet, resident or archived, from counts it
     /// keeps and never from a read
     ///

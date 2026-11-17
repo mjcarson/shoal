@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{event, instrument, Level};
 
+pub mod aggregate;
 pub mod body;
 mod reads;
 pub mod rows;

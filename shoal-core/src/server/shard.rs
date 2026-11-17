@@ -428,20 +428,36 @@ impl ObjectGate {
 /// so a page its client dropped stops at its next step
 /// ([F144](../../../docs/src/features/scan-pages-on-the-wire.md)).
 ///
+/// A page answered as an aggregate's partial is granted only beside scans, and only by a node that answers
+/// one: a standalone node, or a cluster's once it activated its aggregates' wire version
+/// ([F156](../../../docs/src/features/shard-aggregates.md)).
+///
 /// # Arguments
 ///
 /// * `asked` - The capability byte the client's hello carried
-/// * `scans` - Whether this node answers a scan's pages
-const fn granted_caps(asked: u8, scans: bool) -> u8 {
-    let mut caps = asked & (stream::CLIENT_CAPS | crate::shared::protocol::scan::CLIENT_CAP_SCANS);
+/// * `answers` - What of a scan this node answers now
+const fn granted_caps(asked: u8, answers: ScanAnswers) -> u8 {
+    let mut caps = asked & stream::CLIENT_CAPS;
     if caps & stream::CLIENT_CAP_STREAMS == 0 {
         caps &= !object::CLIENT_CAP_OBJECTS;
     }
     let needs = stream::CLIENT_CAP_STREAMS | cancel::CLIENT_CAP_CANCEL;
-    if !scans || caps & needs != needs {
+    if !answers.scans || caps & needs != needs {
         caps &= !crate::shared::protocol::scan::CLIENT_CAP_SCANS;
     }
+    if !answers.aggregates || caps & crate::shared::protocol::scan::CLIENT_CAP_SCANS == 0 {
+        caps &= !crate::shared::protocol::scan::CLIENT_CAP_SCAN_AGGREGATES;
+    }
     caps
+}
+
+/// What of a client's scans a node answers, judged once for a connection's life at its accept
+#[derive(Debug, Clone, Copy)]
+struct ScanAnswers {
+    /// It answers a scan's pages ([F151](../../../docs/src/features/scan-wire-version.md))
+    scans: bool,
+    /// It answers a page as an aggregate's partial ([F156](../../../docs/src/features/shard-aggregates.md))
+    aggregates: bool,
 }
 
 impl StreamSettings {
@@ -453,9 +469,15 @@ impl StreamSettings {
     /// `scan` privilege, is ever asked to ([F151](../../../docs/src/features/scan-wire-version.md)).
     /// Activation never goes back, so a connection granted scans stays past it for its life, and
     /// one opened before it is granted none, and is ended by a scan's frame.
-    fn answers_scans(&self) -> bool {
-        self.standalone
-            || self.objects.map.get().activated_wire >= crate::shared::protocol::SCAN_WIRE_VERSION
+    ///
+    /// A page answered as an aggregate's partial is answered the same way, from a standalone node's start
+    /// and a cluster's activation of its aggregates' wire version (F156).
+    fn answers_scans(&self) -> ScanAnswers {
+        let activated = self.objects.map.get().activated_wire;
+        ScanAnswers {
+            scans: self.standalone || activated >= crate::shared::protocol::SCAN_WIRE_VERSION,
+            aggregates: self.standalone || activated >= crate::shared::protocol::AGGREGATE_WIRE_VERSION,
+        }
     }
 }
 
@@ -579,6 +601,7 @@ impl Future for ReplyRoom<'_> {
 /// * `cancel` - Whether this connection was granted cancels
 /// * `objects` - What judging a put needs, if this connection was granted objects
 /// * `scans` - Whether this connection was granted scans (F144)
+/// * `aggregates` - Whether it was granted pages answered as an aggregate's partial (F156)
 /// * `rto` - The floor this connection holds until it carries an object operation, if it holds one
 /// * `congestion` - The congestion control it takes once it carries one, if one is named (F112)
 #[allow(clippy::too_many_arguments)]
@@ -596,6 +619,7 @@ async fn client_rx_relay<S: ShoalDatabase>(
     cancel: bool,
     objects: Option<ObjectGate>,
     scans: bool,
+    aggregates: bool,
     mut rto: Option<ClientRto>,
     mut congestion: Option<ObjectCongestion>,
 ) {
@@ -737,7 +761,7 @@ async fn client_rx_relay<S: ShoalDatabase>(
                 event!(Level::ERROR, msg = "a scan's page on a connection not granted scans", %peer);
                 break;
             }
-            match read_scan_frame::<S>(&mut tcp_rx, &header, peer).await {
+            match read_scan_frame::<S>(&mut tcp_rx, &header, peer, aggregates).await {
                 Ok(msg) => {
                     if kanal_tx.send(msg).await.is_err() {
                         break;
@@ -1169,6 +1193,7 @@ async fn drain(tcp_rx: &mut ReadHalf<TcpStream>, len: usize) -> Result<(), Serve
 /// * `tcp_rx` - The connection, positioned after the frame's header
 /// * `header` - The frame's header
 /// * `peer` - The client
+/// * `aggregates` - Whether the connection was granted pages answered as an aggregate's partial
 ///
 /// # Errors
 ///
@@ -1177,6 +1202,7 @@ async fn read_scan_frame<S: ShoalDatabase>(
     tcp_rx: &mut ReadHalf<TcpStream>,
     header: &Header,
     peer: Uuid,
+    aggregates: bool,
 ) -> Result<ServerMsg<S>, ServerError> {
     // a body no page can be is refused before anything is allocated for it
     let body_len = header.body_len();
@@ -1186,6 +1212,11 @@ async fn read_scan_frame<S: ShoalDatabase>(
     let mut body = vec![0u8; body_len];
     tcp_rx.read_exact(&mut body).await?;
     let page = crate::shared::protocol::scan::ScanPage::decode(header, &body)?;
+    // a page answered as an aggregate on a connection not granted aggregates is one no client of a build
+    // that reads them sends, and ends the connection as a scan's page not granted scans does (F156)
+    if page.body == crate::shared::protocol::scan::ScanBody::Aggregate && !aggregates {
+        return Err(ProtocolError::MalformedScan("an aggregate's page on a connection not granted aggregates").into());
+    }
     // the page's span, which its reads hang off
     let span = info_span!("Scan::page", id = %page.page, scan = %page.scan, %peer);
     Ok(ServerMsg::ScanFrame {
@@ -2708,12 +2739,13 @@ fn unbound_bucket(map: &TabletMap, bucket: &str) -> String {
 /// * `max_frame_bytes` - The largest frame this server will accept
 /// * `max_body` - The longest bundle this server assembles from a stream
 /// * `store` - The users this server will accept, and whether it requires one
+/// * `scans` - What of a scan this node answers, which decides what of it is granted
 async fn server_handshake<S: ShoalDatabase>(
     stream: &mut TcpStream,
     max_frame_bytes: u32,
     max_body: u64,
     store: &CredentialStore,
-    scans: bool,
+    scans: ScanAnswers,
 ) -> Result<(handshake::Hello, Option<AuthMechanism>), ServerError> {
     // the fingerprint of the schema this server was built from
     let ours = <S::ClientType as QuerySupport>::SCHEMA_FINGERPRINT;
@@ -3263,6 +3295,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                 // a connection granted objects judges a put by this shard's map (F80)
                 (caps & object::CLIENT_CAP_OBJECTS != 0).then(|| streams.objects.clone()),
                 caps & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
+                caps & crate::shared::protocol::scan::CLIENT_CAP_SCAN_AGGREGATES != 0,
                 rto,
                 congestion,
             )

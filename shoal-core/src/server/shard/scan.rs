@@ -63,8 +63,10 @@ use crate::server::replication::{DataConfig, GroupMachine};
 use crate::server::scan_shares::{HeldBytes, ScanPrincipal, PRINCIPAL_HELD_SHARE};
 use crate::server::scans::{OwedPage, PageWatch};
 use crate::server::steps::Steps;
+use crate::server::tables::walk::aggregate::AggregateBody;
 use crate::server::tables::walk::rows::RowsBody;
 use crate::server::tables::walk::{PartitionBody, WalkedPartition};
+use crate::shared::aggregates::{AggregateTerm, MAX_AGGREGATE_TERMS};
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, ShardAddr, TableId};
 use crate::shared::placement::tablet_range;
@@ -135,6 +137,36 @@ pub struct ScanAsk {
     /// The floor of each group the scan has read, ascending by group: no tablet of a group is read
     /// below its floor ([P21](../../../../docs/src/future-work/scans/contract.md#the-contract))
     pub floors: Vec<ScanFloor>,
+    /// An aggregate's terms, for a page answered as its partial: each a sum, a least or a greatest of one
+    /// field ([F156](../../../../docs/src/features/shard-aggregates.md))
+    pub terms: Vec<AggregateTerm>,
+}
+
+/// The rows bound of a page answered as an aggregate's partial: none it can meet, since it hands out no
+/// row, and the count its answer carries never passes its field (F156)
+pub const AGGREGATE_ROWS: u32 = u32::MAX;
+
+/// Why an aggregate's terms are ones a table cannot fold, if they are: a term naming a field the table does
+/// not aggregate, or one asked twice ([F156](../../../../docs/src/features/shard-aggregates.md))
+///
+/// # Arguments
+///
+/// * `table` - The table
+/// * `terms` - The aggregate's terms
+fn unaggregated<D: ShoalDatabase>(table: D::TableNames, terms: &[AggregateTerm]) -> Option<String> {
+    for (index, term) in terms.iter().enumerate() {
+        if D::aggregate_kind(table, term.field).is_none() {
+            return Some(format!(
+                "the aggregate's {} names the field at position {}, which this table does not aggregate",
+                term.op.name(),
+                term.field
+            ));
+        }
+        if terms[..index].contains(term) {
+            return Some("the aggregate asks one term twice".to_owned());
+        }
+    }
+    None
 }
 
 impl ScanAsk {
@@ -158,6 +190,7 @@ impl ScanAsk {
             spec: Vec::new(),
             level: None,
             floors: Vec::new(),
+            terms: Vec::new(),
         }
     }
 
@@ -189,6 +222,22 @@ impl ScanAsk {
         self
     }
 
+    /// The same page answered as an aggregate's partial: its rows held to a spec's filter, counted and
+    /// folded into each term ([F156](../../../../docs/src/features/shard-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - The table's archived filter, and no projection
+    /// * `terms` - The aggregate's terms
+    #[must_use]
+    pub fn in_aggregate(mut self, spec: Vec<u8>, terms: Vec<AggregateTerm>) -> Self {
+        self.body = ScanBody::Aggregate;
+        self.rows = AGGREGATE_ROWS;
+        self.spec = spec;
+        self.terms = terms;
+        self
+    }
+
     /// The page a scan's frame asks for, its bounds the frame's or their defaults
     ///
     /// # Arguments
@@ -202,11 +251,17 @@ impl ScanAsk {
         } else {
             Duration::from_millis(u64::from(page.deadline_ms)).min(SCAN_PAGE_TIME_MAX)
         };
+        // a page answered as an aggregate hands out no row, so no rows bound ends it
+        let rows = if page.body == ScanBody::Aggregate {
+            AGGREGATE_ROWS
+        } else {
+            page.rows_bound()
+        };
         ScanAsk {
             table: TableId(page.target),
             tablets: page.tablets.clone(),
             cursors: page.cursors.clone(),
-            rows: page.rows_bound(),
+            rows,
             answer_bytes: u64::from(page.answer_bound()),
             work: u64::from(page.work_bound()),
             deadline,
@@ -215,6 +270,7 @@ impl ScanAsk {
             // the level and floors a cluster's page is read at, which a frame holds in order (F152)
             level: page.level,
             floors: page.floors.clone(),
+            terms: page.terms.clone(),
         }
     }
 
@@ -281,8 +337,16 @@ impl ScanAsk {
         if self.tablets.is_empty() {
             return Some("the page names no tablet");
         }
-        if self.rows == 0 || self.rows > SCAN_MAX_ROWS {
+        let most_rows = if self.body == ScanBody::Aggregate {
+            AGGREGATE_ROWS
+        } else {
+            SCAN_MAX_ROWS
+        };
+        if self.rows == 0 || self.rows > most_rows {
             return Some("the page's rows are none or past what a page may hand out");
+        }
+        if self.terms.len() > MAX_AGGREGATE_TERMS || (!self.terms.is_empty() && self.body != ScanBody::Aggregate) {
+            return Some("the page's aggregate asks more terms than a page carries, or terms of a page that is no aggregate");
         }
         if self.answer_bytes == 0 || self.answer_bytes > u64::from(SCAN_MAX_ANSWER_BYTES) {
             return Some("the page's answer bytes are none or past what a page may carry");
@@ -315,6 +379,9 @@ pub struct ScanRead {
     /// Its answer in rows, for a page that asked for one
     /// ([F143](../../../../docs/src/features/scan-rows.md))
     pub rows_body: Option<RowsBody>,
+    /// Its aggregate, for a page answered as one's partial
+    /// ([F156](../../../../docs/src/features/shard-aggregates.md))
+    pub aggregate: Option<AggregateBody>,
     /// The bytes of what it hands out: its partitions', or its rows' chunks'
     pub bytes: u64,
     /// The rows it hands out
@@ -394,17 +461,24 @@ impl ScanRead {
         answer.chunks = chunks;
         answer.layout = asked.layout;
         answer.body_len = body_len;
-        // the counts fit their fields, which a page's bounds hold them far below
+        // the counts fit their fields, which a page's bounds hold them far below; an aggregate's count is
+        // held to its field by its rows bound, so it is never cut
         answer.rows_out = u32::try_from(self.rows).unwrap_or(u32::MAX);
-        match &self.rows_body {
+        match (&self.rows_body, &self.aggregate) {
             // in rows: what was handed out, and what was read before the filter
-            Some(rows) => {
+            (Some(rows), _) => {
                 answer.partitions_out = rows.partitions();
                 answer.partitions_read = rows.partitions_read();
                 answer.rows_read = u32::try_from(rows.rows_read()).unwrap_or(u32::MAX);
             }
+            // as an aggregate: nothing handed out, the count and each term's value in the frame (F156)
+            (None, Some(aggregate)) => {
+                answer.partitions_read = aggregate.partitions_read();
+                answer.rows_read = u32::try_from(aggregate.rows_read()).unwrap_or(u32::MAX);
+                answer.values = aggregate.partial().values.clone();
+            }
             // in partitions nothing is filtered: what was read is what is handed out
-            None => {
+            (None, None) => {
                 answer.partitions_out = u32::try_from(self.partitions.len()).unwrap_or(u32::MAX);
                 answer.partitions_read = answer.partitions_out;
                 answer.rows_read = answer.rows_out;
@@ -605,6 +679,9 @@ struct PageTask<D: ShoalDatabase> {
     copies: Vec<(u16, GroupId, u64)>,
     /// Each group the page's tablets are in and its boundary, ascending by group (F152)
     groups: Vec<ScanFloor>,
+    /// Whether a page answered as an aggregate counts its rows alone: its scan keeps every row and asks
+    /// no term, so no row is read ([F156](../../../../docs/src/features/shard-aggregates.md))
+    count_only: bool,
 }
 
 /// What reading one of a page's tablets came to
@@ -810,6 +887,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             table: self.ask.table,
             partitions: Vec::new(),
             rows_body: (self.ask.body == ScanBody::Rows).then(RowsBody::default),
+            aggregate: (self.ask.body == ScanBody::Aggregate)
+                .then(|| AggregateBody::new(&self.ask.terms, self.count_only)),
             bytes: 0,
             rows: 0,
             ended: ScanEnded::Tablets,
@@ -1198,6 +1277,22 @@ impl<D: ShoalDatabase> PageTask<D> {
         page.from_archives = page.from_archives.saturating_add(read.from_archives);
         // where the tablet's page stopped inside a partition is where the page did
         page.position = std::mem::take(&mut read.position);
+        if let Some(aggregate) = page.aggregate.as_mut() {
+            // as an aggregate: each row held to the scan's filter, counted and folded into each term, in
+            // the scan queue a step at a time; nothing is handed out, and the partitions and what they
+            // drew are let go with the tablet's page, here (F156)
+            let folded =
+                D::scan_aggregate(self.table, &self.ask.spec, &read.partitions, aggregate, &mut self.steps).await;
+            if let Err(error) = folded {
+                // nothing of a page whose fold failed is answered: its scan asks it again from where it stood
+                return Err(Stop::Refused(WalkRefusal::new(
+                    ErrorCode::Internal,
+                    format!("the page's aggregate could not be folded: {error:?}"),
+                )));
+            }
+            page.rows = aggregate.rows();
+            return Ok(read.next);
+        }
         if let Some(body) = page.rows_body.as_mut() {
             // answered in rows: each row held to the scan's filter and built as its projection,
             // in the scan queue a chunk a step, and the partitions they came from let go (F143)
@@ -1342,15 +1437,31 @@ where
                     "a scan with a filter or a projection cannot be answered in partitions",
                 ));
             }
-            // no page of this build is answered as an aggregate's partial yet
-            (ScanBody::Aggregate, _) => {
+            // an aggregate's page holds its rows to a filter and folds them, so it names a spec and no
+            // projection, and each term a field its table aggregates (F156)
+            (ScanBody::Aggregate, None) => {
                 return Err(WalkRefusal::new(
                     ErrorCode::InvalidRequest,
-                    "this node answers no page as an aggregate",
+                    "an aggregate's page names no filter and projection",
                 ));
+            }
+            (ScanBody::Aggregate, Some(_)) => {
+                let projects = D::scan_projects(table, &call.ask.spec)
+                    .map_err(|why| WalkRefusal::new(ErrorCode::InvalidRequest, why))?;
+                if projects {
+                    return Err(WalkRefusal::new(
+                        ErrorCode::InvalidRequest,
+                        "an aggregate's page names a projection, which it never answers with",
+                    ));
+                }
+                if let Some(why) = unaggregated::<D>(table, &call.ask.terms) {
+                    return Err(WalkRefusal::new(ErrorCode::InvalidRequest, why));
+                }
             }
             _ => {}
         }
+        // an aggregate of a scan that keeps every row and asks no term counts its rows alone (F156)
+        let count_only = call.ask.body == ScanBody::Aggregate && plain == Some(true) && call.ask.terms.is_empty();
         // each tablet's host on this node: this executor's are read, the rest refused by name
         // the page belongs to the executor hosting the lowest of its tablets this node holds
         let lowest = call
@@ -1467,6 +1578,7 @@ where
             refused: Vec::new(),
             copies,
             groups,
+            count_only,
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();
@@ -1930,8 +2042,8 @@ pub struct Served {
     pub page: Uuid,
     /// Why it ended, if it was read
     pub ended: Option<ScanEnded>,
-    /// Whether it was answered in rows
-    pub in_rows: bool,
+    /// What it was answered as: rows, partitions or an aggregate's partial
+    pub body: ScanBody,
     /// The rows it handed out
     pub rows: u64,
     /// The bytes of its body
@@ -1963,8 +2075,21 @@ fn scan_reply(
     owed: Arc<OwedPage>,
     held: Arc<AtomicU64>,
 ) -> Reply {
-    // the body first, since the answer's head says what it holds
+    // the body first, since the answer's head says what it holds; an aggregate has none, its count and
+    // values in the answer's frame alone (F156)
     let (answer, range) = match read.rows_body.take() {
+        None if read.aggregate.is_some() => {
+            // its place among its connection's pages and its principal's count held until its frame is
+            // written, as a body's last root holds them (item 430)
+            let mut range = crate::server::objects::RangeParts::default();
+            let holds = crate::server::tables::walk::body::AnswerHolds::of(
+                std::mem::take(&mut read.drawn),
+                Some(owed),
+                Some(held),
+            );
+            range.hold(Arc::new(holds));
+            (read.answer(asked, 0, 0), range)
+        }
         Some(rows) => {
             read.rows_body = Some(rows);
             let (chunks, len) = read
@@ -2119,10 +2244,31 @@ where
                 format!("the scan's fingerprint of {name} is not this node's"),
             ));
         }
-        match page.refusal() {
-            Some((code, why)) => Err((code, why.to_owned())),
-            None => Ok(()),
+        if let Some((code, why)) = page.refusal() {
+            return Err((code, why.to_owned()));
         }
+        // an aggregate's page: a cluster answers none before its aggregates' wire version, whose grant a
+        // connection could not hold before it, and each term names a field the table aggregates, judged
+        // once here before anything is drawn (F156)
+        if page.body == ScanBody::Aggregate {
+            if self.local.is_some() {
+                let activated = self.map.get().activated_wire;
+                if activated < crate::shared::protocol::AGGREGATE_WIRE_VERSION {
+                    return Err((
+                        ErrorCode::WireVersion,
+                        format!(
+                            "this cluster answers no aggregate until its aggregates' wire version, {}, is \
+                             activated: it has activated {activated}",
+                            crate::shared::protocol::AGGREGATE_WIRE_VERSION
+                        ),
+                    ));
+                }
+            }
+            if let Some(why) = unaggregated::<D>(table, &page.terms) {
+                return Err((ErrorCode::InvalidRequest, format!("{name}: {why}")));
+            }
+        }
+        Ok(())
     }
 
     /// Answer a page of a scan a connection sent: judge it, draw for it in its turn, have the
@@ -2218,7 +2364,7 @@ where
             }
             Serve::Admitted(owed) => owed,
         };
-        let in_rows = ask.body == ScanBody::Rows;
+        let body = ask.body;
         let budget = self.scans.budget.clone();
         let loop_tx = self.shard_local_tx.clone();
         // a page that makes no progress for a whole query deadline is given up
@@ -2265,7 +2411,7 @@ where
                 client,
                 page: id,
                 ended: None,
-                in_rows,
+                body,
                 rows: 0,
                 bytes: 0,
                 tablets_refused: 0,
@@ -2274,7 +2420,8 @@ where
             let reply = match outcome {
                 Some(Ok(read)) => {
                     served.ended = Some(read.ended);
-                    served.rows = read.rows;
+                    // an aggregate's page hands out no row: what it counted is in its answer alone (F156)
+                    served.rows = if read.aggregate.is_some() { 0 } else { read.rows };
                     served.bytes = read.bytes;
                     served.tablets_refused = read.refusals.len() as u64;
                     // its answer's holds counted before the reservation goes, so the principal's
@@ -2319,10 +2466,10 @@ where
         if let Some(ended) = served.ended {
             figures.answered += 1;
             figures.ended[ended as usize - 1] += 1;
-            if served.in_rows {
-                figures.in_rows += 1;
-            } else {
-                figures.in_partitions += 1;
+            match served.body {
+                ScanBody::Rows => figures.in_rows += 1,
+                ScanBody::Partitions => figures.in_partitions += 1,
+                ScanBody::Aggregate => figures.in_aggregates += 1,
             }
             figures.rows += served.rows;
             figures.bytes += served.bytes;

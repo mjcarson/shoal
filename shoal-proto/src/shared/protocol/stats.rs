@@ -1864,6 +1864,9 @@ pub struct ScanPageFigures {
     pub in_rows: u64,
     /// The pages answered in partitions
     pub in_partitions: u64,
+    /// The pages answered as an aggregate's partial
+    /// ([F156](../../../../docs/src/features/shard-aggregates.md))
+    pub in_aggregates: u64,
     /// The rows they handed out
     pub rows: u64,
     /// The bytes of their bodies
@@ -1925,6 +1928,7 @@ impl ScanPageFigures {
         }
         self.in_rows += other.in_rows;
         self.in_partitions += other.in_partitions;
+        self.in_aggregates += other.in_aggregates;
         self.rows += other.rows;
         self.bytes += other.bytes;
         self.tablets_refused += other.tablets_refused;

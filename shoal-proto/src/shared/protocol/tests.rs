@@ -559,6 +559,8 @@ fn client_caps_include_cancel() {
         (object::CLIENT_CAP_OBJECTS, 1 << 4),
         // a client asks for scans since its driver was built (F145)
         (super::scan::CLIENT_CAP_SCANS, 1 << 5),
+        // and for pages answered as an aggregate's partial since F156
+        (super::scan::CLIENT_CAP_SCAN_AGGREGATES, 1 << 6),
     ];
     let mut all = 0u8;
     for (cap, bit) in pinned {

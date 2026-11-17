@@ -63,6 +63,13 @@ impl<R: ShoalTableSupport> ScanSpec<R> {
         self.filters.is_none() && self.projection == R::Projection::default()
     }
 
+    /// Whether the scan names a projection, which a page answered as an aggregate may not
+    /// ([F156](../../../../docs/src/features/shard-aggregates.md))
+    #[must_use]
+    pub fn is_projected(&self) -> bool {
+        self.projection != R::Projection::default()
+    }
+
     /// Read a spec a peer sent, validated before anything of it is read
     ///
     /// # Arguments

@@ -505,6 +505,54 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             }),
         }
     });
+    // build our aggregate arms: whether a spec of each table projects, the kind of each field an
+    // aggregate may name, and its rows folded into an aggregate; a bucket's generated tables aggregate
+    // nothing (F156)
+    let scan_projects_arms = schema.tables.iter().map(|table| {
+        let variant_ident = &table.row;
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => Err("a generated table is never scanned"),
+            };
+        }
+        quote! {
+            #table_names_ident::#variant_ident => {
+                ::shoal::shared::queries::ScanSpec::<#variant_ident>::read(spec).map(|spec| spec.is_projected())
+            }
+        }
+    });
+    let aggregate_kind_arms = schema.tables.iter().map(|table| {
+        let variant_ident = &table.row;
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => None,
+            };
+        }
+        quote! {
+            #table_names_ident::#variant_ident => {
+                <#variant_ident as ::shoal::shared::traits::ShoalTableSupport>::aggregate_kind(position)
+            }
+        }
+    });
+    let scan_aggregate_arms = schema.tables.iter().map(|table| {
+        let variant_ident = &table.row;
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => Box::pin(async move {
+                    Err(::shoal::server::ServerError::GlommioGeneric(
+                        "a generated table is never scanned".into(),
+                    ))
+                }),
+            };
+        }
+        quote! {
+            #table_names_ident::#variant_ident => Box::pin(async move {
+                let spec = ::shoal::shared::queries::ScanSpec::<#variant_ident>::read(spec)
+                    .map_err(|why| ::shoal::server::ServerError::GlommioGeneric(why.into()))?;
+                ::shoal::server::tables::walk::aggregate::fold::<#variant_ident>(&spec, partitions, body, steps).await
+            }),
+        }
+    });
     // build our tablet holds arms, whether each table holds anything of a tablet
     let tablet_holds_arms = schema.tables.iter().map(|table| {
         let field_ident = &table.access;
@@ -915,6 +963,36 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             ) -> ::shoal::server::tables::walk::rows::Encoding<'a> {
                 match table {
                     #(#scan_rows_arms)*
+                }
+            }
+
+            /// Whether a scan's spec of a table names a projection (F156)
+            fn scan_projects(table: Self::TableNames, spec: &[u8]) -> Result<bool, &'static str> {
+                match table {
+                    #(#scan_projects_arms)*
+                }
+            }
+
+            /// What kind of number a field of a table's rows is, if a scan's aggregate may name it (F156)
+            fn aggregate_kind(
+                table: Self::TableNames,
+                position: u16,
+            ) -> Option<::shoal::shared::aggregates::AggregateKind> {
+                match table {
+                    #(#aggregate_kind_arms)*
+                }
+            }
+
+            /// Fold some of a scan page's partitions of a table into its aggregate (F156)
+            fn scan_aggregate<'a>(
+                table: Self::TableNames,
+                spec: &'a [u8],
+                partitions: &'a [::shoal::server::tables::walk::WalkedPartition],
+                body: &'a mut ::shoal::server::tables::walk::aggregate::AggregateBody,
+                steps: &'a mut ::shoal::server::steps::Steps,
+            ) -> ::shoal::server::tables::walk::aggregate::AggregateFold<'a> {
+                match table {
+                    #(#scan_aggregate_arms)*
                 }
             }
 

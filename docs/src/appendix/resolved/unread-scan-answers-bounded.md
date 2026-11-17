@@ -111,7 +111,9 @@ Nothing of this item. The After M24 exit's review found the stall bound could be
 another kind of frame, or by one that took a little now and then:
 [Resolved #397](every-frame-held-to-the-stall-bound.md), which watches every frame of a connection granted scans
 against a floor of 64 KiB a bound. And it found one principal's burst of pages could pass its share:
-[Resolved #396](principal-share-reserved-at-admission.md).
+[Resolved #396](principal-share-reserved-at-admission.md). F156's plan review found that an answer with no body, a
+filtered page that kept nothing, gave its place back before it was written, since no root held it:
+[Resolved #430](empty-answers-hold-their-place.md), whose range holds it until the frame is written.
 
 ## Tests
 

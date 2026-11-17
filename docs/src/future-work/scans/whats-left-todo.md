@@ -752,7 +752,11 @@ tablet that stops at its own bound ends the whole page, as if its deadline had p
 most a megabyte, never its work bound, and a page answered as a partial would end at every walk. **Fixed**
 (2026-11-17, [Resolved #429](../../appendix/resolved/sub-walks-to-the-pages-bound.md)), its box green: a page reads a
 tablet on, a walk at a time, its progress moved before each, and a later walk's refusal ends the page at the last key
-it covered. The frames and wire 20, and the fields that aggregate, are green too.
+it covered. The frames and wire 20, and the fields that aggregate, are green too. **A shard folds a page's rows into
+its partial** (2026-11-17), its box green: its walks read as a page in rows does and fold each row kept, a count alone
+summing each partition's live rows, and the answer carries the partial in its frame. Its review found **item 430**, an
+answer with no body giving its connection's place back before it was written, fixed in the same change
+([Resolved #430](../../appendix/resolved/empty-answers-hold-their-place.md)), its box green.
 
 ```reef
 focus = "aggregates"

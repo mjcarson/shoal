@@ -18,14 +18,19 @@ nodes:
     title: "Item 429: a walk stopped at its own bound ends its page"
     status: done
     docs: ["../../../appendix/resolved/sub-walks-to-the-pages-bound.md"]
+  - id: "I430"
+    title: "Item 430: an empty answer gave its place back unwritten"
+    status: done
+    docs: ["../../../appendix/resolved/empty-answers-hold-their-place.md"]
   - id: "f156-page"
     title: "A shard folds a page's rows into its partial"
-    status: in-progress
-    needs: ["f156-wire", "f156-fields", "I429"]
+    status: done
+    needs: ["f156-wire", "f156-fields", "I429", "I430"]
     docs: ["../milestones.md#beside-the-gates"]
     description: "The page task reads as a rows page reads and folds each live row it keeps, its count from the walk's own rows when nothing else is asked."
   - id: "f156-client"
     title: "The client folds the pages it accepts"
+    status: in-progress
     needs: ["f156-page"]
     docs: ["../milestones.md#beside-the-gates"]
     description: "`client.aggregate(..)` yields one partial an accepted page, folded where a rows scan hands its page out, so the checkpoint covers exactly what was folded."

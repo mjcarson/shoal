@@ -109,7 +109,8 @@ impl<B: std::ops::Deref<Target = [u8]>> AsRef<[u8]> for HeldRoot<B> {
 /// # Arguments
 ///
 /// * `chunks` - Each chunk's encoded head and its root, in order
-/// * `held` - What the page's answer holds, held by every root until the last is written or dropped
+/// * `held` - What the page's answer holds, held by every root until the last is written or dropped, and
+///   by the range itself when it holds no chunk
 pub(crate) fn range_of<B>(
     chunks: impl Iterator<Item = ([u8; CHUNK_HEAD_LEN], B)>,
     held: AnswerHolds,
@@ -128,6 +129,12 @@ where
             _held: held.clone(),
         })));
         range.push_zeros(padding);
+    }
+    // an answer of no chunk has no root to hold its place and its draws by, so its range holds them,
+    // until its frame is written or dropped as a body's last root would
+    // ([item 430](../../../../../docs/src/appendix/resolved/empty-answers-hold-their-place.md))
+    if range.is_empty() {
+        range.hold(held);
     }
     range
 }

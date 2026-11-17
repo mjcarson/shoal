@@ -1,0 +1,185 @@
+//! A scan page's aggregate, as its shard folds it ([F156](../../../../../docs/src/features/shard-aggregates.md))
+//!
+//! A page asked for an aggregate reads its partitions exactly as a page answered in rows does, as the walk
+//! handed them out, and holds each live row to the scan's filter where it lies. It hands none of them out:
+//! it counts the rows it keeps and folds each term of the aggregate, a sum, a least or a greatest of one
+//! field, over them into a [`Partial`], which its answer carries in its frame.
+//!
+//! # Invariants
+//!
+//! **Every live row the walk handed out is counted once or dropped by the filter, never both**, as a page in
+//! rows hands it out once: the partitions are the walk's, each key once, and a partition the walk cut holds
+//! only the rows up to where it was cut.
+//!
+//! **The page's steps are taken for every row read, and the core offered up after every row held to a filter
+//! or folded into a term**, since neither cost is in a row's bytes
+//! ([Resolved #382](../../../../../docs/src/appendix/resolved/dropped-rows-stepped.md)).
+//!
+//! **A page that counts alone, with no filter and no term, reads no row**: its count is each partition's live
+//! rows as the walk counted them, which a page in partitions hands out as its rows too.
+
+use crate::server::steps::Steps;
+use crate::server::ServerError;
+use crate::shared::aggregates::{AggregateError, AggregateTerm, Partial};
+use crate::shared::partitions::{ArchivedPartition, PartitionedRow};
+use crate::shared::queries::ScanSpec;
+use crate::shared::traits::ShoalTableSupport;
+
+use super::WalkedPartition;
+
+/// A page's aggregate being folded: a table's partitions folded into it a step at a time
+pub type AggregateFold<'a> = futures::future::LocalBoxFuture<'a, Result<(), ServerError>>;
+
+/// A page's aggregate as its shard folds it: its partial, and what it read to fold it
+#[derive(Debug)]
+pub struct AggregateBody {
+    /// What the page's rows came to: its count, and each term's value
+    partial: Partial,
+    /// Whether the page counts its rows alone: no filter and no term, so no row is read
+    count_only: bool,
+    /// The rows read, before the filter
+    rows_read: u64,
+    /// The partitions read
+    partitions_read: u32,
+    /// The bytes of work its page's steps were told of while it was folded
+    stepped: u64,
+}
+
+impl AggregateBody {
+    /// An aggregate of no rows yet
+    ///
+    /// # Arguments
+    ///
+    /// * `terms` - The aggregate's terms, each a sum, a least or a greatest of one field
+    /// * `count_only` - Whether the page counts its rows alone, its scan keeping every row and asking no term
+    #[must_use]
+    pub fn new(terms: &[AggregateTerm], count_only: bool) -> Self {
+        AggregateBody {
+            partial: Partial::empty(terms),
+            count_only: count_only && terms.is_empty(),
+            rows_read: 0,
+            partitions_read: 0,
+            stepped: 0,
+        }
+    }
+
+    /// What the page's rows came to so far
+    #[must_use]
+    pub fn partial(&self) -> &Partial {
+        &self.partial
+    }
+
+    /// The rows kept so far
+    #[must_use]
+    pub fn rows(&self) -> u64 {
+        self.partial.rows
+    }
+
+    /// The rows read so far, before the filter
+    #[must_use]
+    pub fn rows_read(&self) -> u64 {
+        self.rows_read
+    }
+
+    /// The partitions read so far
+    #[must_use]
+    pub fn partitions_read(&self) -> u32 {
+        self.partitions_read
+    }
+
+    /// The bytes of work its page's steps were told of
+    #[must_use]
+    pub fn stepped(&self) -> u64 {
+        self.stepped
+    }
+
+    /// Whether the page counts its rows alone, reading none
+    #[must_use]
+    pub fn count_only(&self) -> bool {
+        self.count_only
+    }
+}
+
+/// Fold some of a page's partitions into its aggregate: every live row held to the scan's filter, and each
+/// one kept counted and folded into every term
+///
+/// # Arguments
+///
+/// * `spec` - What the scan asks of each row: its filter, and a projection it may not name
+/// * `partitions` - The partitions, as the walk handed them out, in key order
+/// * `body` - The page's aggregate so far
+/// * `steps` - The page's steps
+///
+/// # Errors
+///
+/// Fails if a partition does not validate, a term names a field its table does not aggregate, or an
+/// integer sum passes 128 bits, which no page's rows can.
+pub async fn fold<R>(
+    spec: &ScanSpec<R>,
+    partitions: &[WalkedPartition],
+    body: &mut AggregateBody,
+    steps: &mut Steps,
+) -> Result<(), ServerError>
+where
+    R: ShoalTableSupport + PartitionedRow,
+{
+    // a count of every row is the walk's own count of each partition's live rows, and reads none
+    if body.count_only {
+        for partition in partitions {
+            body.partitions_read = body.partitions_read.saturating_add(1);
+            body.rows_read = body.rows_read.saturating_add(u64::from(partition.rows));
+            body.partial.rows = body.partial.rows.saturating_add(u64::from(partition.rows));
+        }
+        return Ok(());
+    }
+    // a partition that does not validate is named by its key, and so is a fold that fails
+    let named = |key: u64, error: rkyv::rancor::Error| {
+        ServerError::GlommioGeneric(format!("walked partition {key:016x} does not validate as rows: {error}"))
+    };
+    let failed = |key: u64, error: AggregateError| {
+        ServerError::GlommioGeneric(format!("an aggregate's row of partition {key:016x} did not fold: {error}"))
+    };
+    let filter = spec.filters.as_ref();
+    let folds = !body.partial.terms.is_empty();
+    for partition in partitions {
+        let key = partition.key;
+        body.partitions_read = body.partitions_read.saturating_add(1);
+        for piece in partition.pieces() {
+            // the piece as its table's archived partition, validated where it lies
+            let archived = rkyv::access::<R::Partition, rkyv::rancor::Error>(piece).map_err(|error| named(key, error))?;
+            // about what one of its rows holds, which a step is counted by
+            let live = archived.live_values().count().max(1) as u64;
+            let each = (piece.len() as u64 / live).max(1);
+            for row in archived.live_values() {
+                body.rows_read += 1;
+                // every row read is a step's work, kept or not (Resolved #382)
+                body.stepped += each;
+                // truncation cannot happen: a row's share of its piece is no more than the piece
+                #[allow(clippy::cast_possible_truncation)]
+                steps.take(each as usize).await;
+                // a row the filter drops is read and never counted
+                if let Some(filter) = filter {
+                    let kept = R::is_filtered_archived(filter, row);
+                    if !kept {
+                        // what holding a row to a filter cost is not in its bytes
+                        steps.offer().await;
+                        continue;
+                    }
+                }
+                // counted, and each term's field folded in where it lies
+                body.partial
+                    .add_row(|position| {
+                        R::aggregate_value(position, row).ok_or(AggregateError::Mismatch(
+                            "a term names a field its table does not aggregate",
+                        ))
+                    })
+                    .map_err(|error| failed(key, error))?;
+                // what a filter and a fold cost is not in a row's bytes either, so the core is offered up
+                if filter.is_some() || folds {
+                    steps.offer().await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
