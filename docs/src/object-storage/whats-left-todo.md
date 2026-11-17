@@ -238,6 +238,7 @@ flowchart TB
         I348["Item 348: a failed device's<br>left slice waits the grace"]
         I354["✅ Item 354: a move row's<br>premise failed by chance"]:::done
         I369["Item 369: a position missed<br>by a put after the moves"]
+        I425["✅ Item 425: an inline write's<br>answer named offset 0"]:::done
     end
 ```
 
@@ -321,6 +322,9 @@ no gate waits on. ✅ [Item 354](../appendix/resolved/move-row-premise-by-chance
 in 4,096 otherwise; the row now puts until the spread holds. [Item 369](../appendix/known-issues.md#369-an_empty_group_moves_off_a_failed_device_without_a_slot-found-a-position-missed-among-its-puts-after-the-moves-under-load),
 found by F132's workspace run on 2026-11-06, is item 250's row counting one position missed among its puts
 after the moves, under load: a slow holder or a defect, which its next failure's logs tell apart.
+Item 425 was found on 2026-11-17 while the scans part kept a listing's fields apart from inline
+bytes, by reading the object layer's inline paths: ✅ [item 425](../appendix/resolved/inline-write-offset.md),
+an inline write's answer naming offset 0, reproduced and fixed that day.
 
 ~~A clone call in the glommio fork (optional, if X6 picks a clone)~~ fed M14 until 2026-10-04,
 and is dropped: [X6](device-store-ssd.md#3-a-partial-write) rejected the clone, so nothing waits

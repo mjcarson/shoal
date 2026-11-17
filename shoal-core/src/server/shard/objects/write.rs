@@ -231,7 +231,15 @@ where
                     self.move_to_stripes(key, row.as_ref(), &entry, bytes).await?
                 };
                 match outcome {
-                    Some(done) => return Ok((done, None)),
+                    // the answer says where the bytes went, as a striped write's does: an append is
+                    // told its offset only here, since another appender may have moved the end
+                    Some(mut done) => {
+                        if done.outcome == ObjectOutcome::Done {
+                            done.offset = offset;
+                            done.length = data.len() as u64;
+                        }
+                        return Ok((done, None));
+                    }
                     // the row moved: read it again
                     None => continue,
                 }

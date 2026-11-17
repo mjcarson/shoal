@@ -792,6 +792,46 @@ async fn retried_write_across_frames_is_the_same_write() -> Result<(), TestError
     Ok(())
 }
 
+/// A write in place or an append says where its bytes went whether its object is held inline or
+/// striped, and so does an append that moves an inline object to stripes
+/// ([Resolved #425](../../docs/src/appendix/resolved/inline-write-offset.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inline_write_says_where_its_bytes_went() -> Result<(), TestError> {
+    let Node {
+        _dir, pool, client, ..
+    } = node().await?;
+    let posters = client.bucket::<Posters>();
+    let mut expected = bytes(1_000, 31);
+    posters.put("where/inline", &expected).await?;
+    // an append lands at the object's end
+    let tail = bytes(100, 32);
+    let appended = posters.append("where/inline", &tail).await?;
+    expected.extend_from_slice(&tail);
+    assert_eq!(appended.offset, 1_000, "an inline append said its bytes went elsewhere");
+    assert_eq!(appended.size, 1_100);
+    // a write in place lands where it was asked to
+    let patch = bytes(10, 33);
+    let written = posters.write_at("where/inline", 40, &patch).await?;
+    expected[40..50].copy_from_slice(&patch);
+    assert_eq!(written.offset, 40, "an inline write in place said its bytes went elsewhere");
+    assert_eq!(posters.get("where/inline").await?.1, expected);
+    drop(client);
+    pool.exit()?;
+    // an append past the threshold moves the object to stripes, and lands at the end it moved from
+    let striped = striped_node(2, 2).await?;
+    let posters = striped.node.client.bucket::<Posters>();
+    let mut expected = bytes(10 << 10, 34);
+    posters.put("where/moved", &expected).await?;
+    let tail = bytes(10 << 10, 35);
+    let moved = posters.append("where/moved", &tail).await?;
+    expected.extend_from_slice(&tail);
+    assert_eq!(moved.offset, 10 << 10, "an append that moved its object said its bytes went elsewhere");
+    assert_eq!(moved.size, 20 << 10);
+    assert_eq!(posters.get("where/moved").await?.1, expected);
+    striped.node.pool.exit()?;
+    Ok(())
+}
+
 /// Two paths forced onto one key are stored, read, replaced and deleted independently
 ///
 /// S3's `colliding_paths_are_told_apart`. A 64 bit hash does not collide on demand, so the node's
