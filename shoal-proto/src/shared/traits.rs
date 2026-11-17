@@ -22,7 +22,7 @@ use crate::shared::responses::{ArchivedResponseError, ResponseActionNames, Respo
 
 pub use sort_key::{check_sort_key_order, SortKey};
 pub use sorted::ShoalSortedTable;
-pub use unsorted::ShoalUnsortedTable;
+pub use unsorted::{BytesApart, ShoalUnsortedTable};
 
 /// Marker trait for Exists queries
 ///

@@ -87,7 +87,8 @@ fn add_rows(stream: &mut proc_macro2::TokenStream, schema: &Schema, bucket: &Buc
             ::shoal::ShoalUnsortedTable,
         )]
         #[rkyv(crate = ::shoal::rkyv, derive(Debug))]
-        #[shoal_table(db = #db_name)]
+        // an entry's inline bytes kept apart, so a listing reads its fields alone (F155)
+        #[shoal_table(db = #db_name, fields_apart = "entries")]
         pub struct #objects {
             /// The hash of the paths whose entries this row holds, `objects::path_key`
             #[shoal(partition)]

@@ -40,4 +40,31 @@ pub trait ShoalUnsortedTable:
     ///
     /// * `update` - The update to apply to a specific row
     fn update(&mut self, update: &UnsortedUpdate<Self>);
+
+    /// Whether a row of this table keeps some of its bytes apart from its fields: a merge then
+    /// writes beside the row's whole record a fields record, the row without those bytes, which a
+    /// walk of fields alone reads instead
+    /// ([F155](../../../../docs/src/features/listing-fields-apart.md))
+    ///
+    /// A bucket's generated `ObjectMeta` row sets it, keeping its objects' inline bytes apart, so a
+    /// listing reads an entry's fields and none of its bytes. No other row does.
+    const KEEPS_FIELDS_APART: bool = false;
+
+    /// This row with the bytes it keeps apart left out, or none when it holds none to leave out
+    ///
+    /// What it leaves out is the row's to say, and what is left has to describe the row to any
+    /// reader of fields alone: an inline object's entry still says it is held inline.
+    fn fields_apart(&self) -> Option<Self> {
+        // a row that keeps nothing apart is its own fields
+        None
+    }
+}
+
+/// A field whose bytes a row keeps apart from the rest of it when archived (F155)
+///
+/// The derive's `#[shoal_table(fields_apart = "<field>")]` names the field, whose type implements
+/// this, and makes the row's [`ShoalUnsortedTable::fields_apart`] from it.
+pub trait BytesApart: Sized {
+    /// This field with its bytes left out, or none when it holds none
+    fn without_bytes(&self) -> Option<Self>;
 }

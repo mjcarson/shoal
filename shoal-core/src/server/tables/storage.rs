@@ -591,6 +591,22 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
         Ok(vec![RkyvSupport::serialize(&self)?])
     }
 
+    /// Whether a partition of this type is ever archived with a fields record beside it: its row
+    /// keeps some of its bytes apart, which a walk of fields alone never reads
+    /// ([F155](../../../../docs/src/features/listing-fields-apart.md)). A bucket's `ObjectMeta`
+    /// partition alone is.
+    const KEEPS_FIELDS_APART: bool = false;
+
+    /// This partition's fields record: the partition archived with the bytes its row keeps apart
+    /// left out, or none when it keeps nothing apart (F155)
+    ///
+    /// A merge, a pass and an install make it from the partition they write, and keep it only when
+    /// it is at most half that partition's record.
+    fn fields_record(&self) -> Result<Option<AlignedVec>, ServerError> {
+        // a partition that keeps nothing apart has no fields record
+        Ok(None)
+    }
+
     /// Fold a fragment over this partition, the fragment being the newer
     ///
     /// # Arguments

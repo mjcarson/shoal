@@ -10,10 +10,14 @@ use syn::Ident;
 /// * `stream` - The stream to extend
 /// * `name` - The name of the type we are extending
 /// * `update_fields` - The fields used for updates (ident, type)
+/// * `all_fields` - Every field of the row (ident, type)
+/// * `fields_apart` - The field whose bytes the row keeps apart, if it names one (F155)
 pub fn add(
     stream: &mut proc_macro2::TokenStream,
     name: &Ident,
     update_fields: &[(syn::Ident, syn::Type)],
+    all_fields: &[(syn::Ident, syn::Type)],
+    fields_apart: Option<&str>,
 ) {
     // build the update assignments
     let update_assignments: Vec<_> = update_fields
@@ -26,6 +30,31 @@ pub fn add(
             }
         })
         .collect();
+    // a row that keeps a field's bytes apart makes its fields record from that field, every other
+    // field as it is (F155)
+    let apart = fields_apart.map(|apart| {
+        let Some((field, _)) = all_fields.iter().find(|(ident, _)| *ident == apart) else {
+            panic!("fields_apart names {apart}, which is no field of {name}");
+        };
+        let others: Vec<&Ident> = all_fields
+            .iter()
+            .map(|(ident, _)| ident)
+            .filter(|ident| *ident != field)
+            .collect();
+        quote! {
+            const KEEPS_FIELDS_APART: bool = true;
+
+            /// This row with the bytes its field keeps apart left out, or none when it holds none
+            fn fields_apart(&self) -> ::std::option::Option<Self> {
+                // the field without its bytes, every other field as it is
+                let #field = ::shoal::shared::traits::BytesApart::without_bytes(&self.#field)?;
+                ::std::option::Option::Some(Self {
+                    #field,
+                    #(#others: ::std::clone::Clone::clone(&self.#others),)*
+                })
+            }
+        }
+    });
     // generate the ShoalUnsortedTable implementation
     stream.extend(quote! {
         #[automatically_derived]
@@ -33,6 +62,8 @@ pub fn add(
             fn update(&mut self, update: &::shoal::shared::queries::UnsortedUpdate<Self>) {
                 #(#update_assignments)*
             }
+
+            #apart
         }
 
         /// What a partition of this table archives as, which a scan in partitions hands out (F132)

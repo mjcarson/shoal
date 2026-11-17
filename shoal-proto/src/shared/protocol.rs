@@ -194,7 +194,14 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// its control log commits the `scan` privilege, a name a build before scans cannot read. No frame
 /// moved, so the older reader is kept and a cluster upgrades in place: no node grants a connection
 /// scans, and no grant or bootstrap commits `scan`, until [`SCAN_WIRE_VERSION`] is activated.
-pub const PROTOCOL_VERSION: u8 = 18;
+///
+/// Went to 19 when a merge came to write a fields record beside a bucket's `ObjectMeta` partition
+/// ([F155](../../../docs/src/features/listing-fields-apart.md)): the partition with its inline bytes
+/// left out, in an archive map intent and an index slot's bit a build before it cannot read. No frame
+/// moved, so the older reader is kept and a cluster upgrades in place; what changes is each node's
+/// own archive, so no node of a cluster writes a fields record until [`FIELDS_WIRE_VERSION`] is
+/// activated, and a node rolled back before then meets none.
+pub const PROTOCOL_VERSION: u8 = 19;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -255,6 +262,13 @@ pub const RESTORE_FENCE_WIRE_VERSION: u8 = 17;
 /// `CLIENT_CAP_SCANS`, every page is refused by name, and no grant commits the `scan` privilege, which
 /// a member built before scans cannot read ([F151](../../../docs/src/features/scan-wire-version.md))
 pub const SCAN_WIRE_VERSION: u8 = 18;
+
+/// The wire version a cluster's nodes write a bucket's fields records at: below it a merge writes a
+/// partition's whole record alone, as a build before fields records reads it, since a `Fields` map
+/// intent ends such a build's log and an index slot's fields bit is an index it cannot follow
+/// ([F155](../../../docs/src/features/listing-fields-apart.md)). A standalone node, which no build
+/// shares an archive with, writes them from its start.
+pub const FIELDS_WIRE_VERSION: u8 = 19;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

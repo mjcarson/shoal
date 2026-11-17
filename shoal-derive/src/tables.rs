@@ -49,6 +49,13 @@ pub(super) struct ShoalTable {
     /// ([F66](../../../docs/src/features/dataset-benchmarks.md)).
     #[darling(default)]
     pub dataset: bool,
+    /// The field whose bytes an unsorted row keeps apart from its fields when archived, whose type
+    /// implements `BytesApart` ([F155](../../../docs/src/features/listing-fields-apart.md))
+    ///
+    /// Set by a bucket's generated `ObjectMeta` row. Like `dataset` it never reaches the schema
+    /// fingerprint: it changes how a node archives a row, never what a row is.
+    #[darling(default)]
+    pub fields_apart: Option<String>,
 }
 
 /// Extend a token stream with a ShoalTableSupport implementation

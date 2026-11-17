@@ -913,6 +913,65 @@ pub const OBJECT_ROWS_LAYOUT: u64 = {
     )
 };
 
+impl crate::shared::traits::BytesApart for Vec<ObjectEntry> {
+    /// Every entry with its inline bytes left out, an inline object's still marked inline, or none
+    /// when no entry holds a byte inline
+    ///
+    /// An entry keeps `inline: Some` with nothing in it, so a reader of fields alone still tells an
+    /// inline object from a striped one, as `ObjectEntry::as_retired` does
+    /// ([F155](../../../docs/src/features/listing-fields-apart.md)).
+    fn without_bytes(&self) -> Option<Self> {
+        // a row of striped objects, or of empty inline ones, is its own fields
+        let holds = self
+            .iter()
+            .any(|entry| entry.inline.as_ref().is_some_and(|bytes| !bytes.is_empty()));
+        if !holds {
+            return None;
+        }
+        // each entry field by field, so a field added to an entry is a compile error here rather
+        // than one left out of every listing
+        Some(
+            self.iter()
+                .map(|entry| {
+                    let ObjectEntry {
+                        path,
+                        object,
+                        content_version,
+                        size,
+                        put_length,
+                        geometry,
+                        epoch,
+                        floors,
+                        state,
+                        created_ms,
+                        modified_ms,
+                        attributes,
+                        inline,
+                        extent,
+                    } = entry;
+                    ObjectEntry {
+                        path: path.clone(),
+                        object: *object,
+                        content_version: *content_version,
+                        size: *size,
+                        put_length: *put_length,
+                        geometry: *geometry,
+                        epoch: *epoch,
+                        floors: floors.clone(),
+                        state: state.clone(),
+                        created_ms: *created_ms,
+                        modified_ms: *modified_ms,
+                        attributes: attributes.clone(),
+                        // held inline, its bytes in the row's whole record
+                        inline: inline.as_ref().map(|_| Vec::new()),
+                        extent: *extent,
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
 /// A bucket's marker, which names the bucket and the two rows it generated
 ///
 /// The `#[shoal::db]` macro implements this for every marker a schema declares a bucket of, in
@@ -1635,6 +1694,36 @@ mod tests {
             inline: Some(vec![1, 2, 3]),
             extent: 9_000_000,
         }
+    }
+
+    /// A row's entries without their inline bytes keep every other field, an inline object still
+    /// marked inline and so still retired with no stripes to reach, and a row of striped objects
+    /// keeps nothing apart (F155)
+    #[test]
+    fn an_entrys_fields_are_every_field_but_its_inline_bytes() {
+        use crate::shared::traits::BytesApart;
+        let inline = canonical_entry();
+        let striped = ObjectEntry {
+            path: "alien/trailer.mp4".to_string(),
+            inline: None,
+            ..canonical_entry()
+        };
+        let empty = ObjectEntry {
+            path: "alien/empty".to_string(),
+            inline: Some(Vec::new()),
+            ..canonical_entry()
+        };
+        let row = vec![inline.clone(), striped.clone(), empty.clone()];
+        let fields = row.without_bytes().expect("a row holding inline bytes keeps them apart");
+        // the inline entry holds no bytes and still says it is held inline
+        assert_eq!(fields[0], ObjectEntry { inline: Some(Vec::new()), ..inline.clone() });
+        assert_eq!(fields[0].as_retired(), inline.as_retired());
+        // and the others are as they were
+        assert_eq!(fields[1], striped);
+        assert_eq!(fields[2], empty);
+        // a row of striped or empty inline objects holds no bytes to keep apart
+        assert_eq!(vec![striped.clone(), empty.clone()].without_bytes(), None);
+        assert_eq!(Vec::<ObjectEntry>::new().without_bytes(), None);
     }
 
     /// Pending bytes with every field set

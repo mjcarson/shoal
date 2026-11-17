@@ -281,8 +281,14 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     traits::conditional::add_unsorted(&mut output, name);
     // generate the ShoalTableSupport implementation
     tables::add(&mut output, name, &filter_fields, &update_fields);
-    // generate the ShoalUnsortedTable implementation
-    tables::unsorted::add(&mut output, name, &update_fields);
+    // generate the ShoalUnsortedTable implementation, with the field it keeps apart if it names one
+    tables::unsorted::add(
+        &mut output,
+        name,
+        &update_fields,
+        &all_fields,
+        attrs.fields_apart.as_deref(),
+    );
     // convert and return our stream
     output.into()
 }

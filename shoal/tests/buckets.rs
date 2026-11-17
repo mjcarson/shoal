@@ -634,3 +634,64 @@ fn stripe_key_is_the_stripe_rows_partition_key() {
         );
     }
 }
+
+/// A bucket's generated `ObjectMeta` row keeps its entries' inline bytes apart from their fields,
+/// and nothing else does: its stripe row and a schema's own table keep every byte together (F155)
+#[test]
+fn an_object_rows_fields_are_kept_apart_from_its_inline_bytes() {
+    use shoal::shared::traits::ShoalUnsortedTable;
+    assert!(<bucketed::PostersObjectMeta as ShoalUnsortedTable>::KEEPS_FIELDS_APART);
+    assert!(!<bucketed::PostersStripeMeta as ShoalUnsortedTable>::KEEPS_FIELDS_APART);
+    assert!(!<bucketed::Movie as ShoalUnsortedTable>::KEEPS_FIELDS_APART);
+    // an entry held inline, beside one striped
+    let inline = ObjectEntry {
+        path: "alien/one-sheet.png".to_string(),
+        object: 3,
+        size: 4,
+        put_length: 4,
+        inline: Some(vec![1, 2, 3, 4]),
+        state: ObjectState {
+            live: true,
+            ..ObjectState::default()
+        },
+        ..ObjectEntry::default()
+    };
+    let striped = ObjectEntry {
+        path: "alien/trailer.mp4".to_string(),
+        object: 4,
+        inline: None,
+        ..inline.clone()
+    };
+    let row = bucketed::PostersObjectMeta {
+        key: 77,
+        version: 9,
+        entries: vec![inline.clone(), striped.clone()],
+    };
+    // its fields are the row with the inline bytes left out, every other field as it was
+    let fields = row.fields_apart().expect("a row holding inline bytes keeps them apart");
+    assert_eq!(fields.key, 77);
+    assert_eq!(fields.version, 9);
+    assert_eq!(
+        fields.entries,
+        vec![
+            ObjectEntry {
+                inline: Some(Vec::new()),
+                ..inline
+            },
+            striped.clone()
+        ]
+    );
+    // and a row of striped objects alone is its own fields
+    let striped_only = bucketed::PostersObjectMeta {
+        key: 78,
+        version: 1,
+        entries: vec![striped],
+    };
+    assert!(striped_only.fields_apart().is_none());
+    // a schema's own table keeps nothing apart
+    let movie = bucketed::Movie {
+        id: 1,
+        title: "Alien".to_string(),
+    };
+    assert!(movie.fields_apart().is_none());
+}

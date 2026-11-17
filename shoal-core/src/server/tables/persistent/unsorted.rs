@@ -2638,6 +2638,24 @@ where
         Ok(<Self as RkyvSupport>::deserialize(<Self as RkyvSupport>::access(bytes)?)?)
     }
 
+    /// A partition keeps its row's bytes apart when its row does (F155)
+    const KEEPS_FIELDS_APART: bool = T::KEEPS_FIELDS_APART;
+
+    /// The partition of the row without the bytes it keeps apart, archived, or none for a
+    /// tombstone or a row that holds none (F155)
+    fn fields_record(&self) -> Result<Option<AlignedVec>, ServerError> {
+        // a tombstone keeps nothing, and a row its type says keeps nothing apart is its own fields
+        let MaybeRow::Row(row) = &self.row else {
+            return Ok(None);
+        };
+        let Some(fields) = row.fields_apart() else {
+            return Ok(None);
+        };
+        // the same partition, its row without those bytes, archived as a record is
+        let partition = UnsortedPartition::new(self.key, fields);
+        Ok(Some(<Self as RkyvSupport>::serialize(&partition)?))
+    }
+
     /// The intent type to use
     type Intent = UnsortedIntents<T>;
 
