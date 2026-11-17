@@ -432,3 +432,129 @@ async fn an_aggregate_with_a_limit_or_in_partitions_is_refused_at_its_start() ->
     drop(client);
     Ok(())
 }
+
+/// How long one way of reading every sale takes, its median of some runs, what its client was answered and
+/// how many pages it took
+///
+/// # Arguments
+///
+/// * `runs` - How many runs
+/// * `read` - One run: its pages and its answers' bytes
+async fn timed<F, Fut>(runs: usize, mut read: F) -> Result<(std::time::Duration, u64, u64), TestError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(u64, u64), TestError>>,
+{
+    let mut took = Vec::with_capacity(runs);
+    let mut last = (0, 0);
+    for _ in 0..runs {
+        let started = std::time::Instant::now();
+        last = read().await?;
+        took.push(started.elapsed());
+    }
+    took.sort();
+    Ok((took[runs / 2], last.0, last.1))
+}
+
+/// What an aggregate costs beside a scan of rows of the same table, resident and archived: the wall time of
+/// a scan handing every row out, a count alone, two sums of every row and a count held to a filter, and
+/// what each answered its client (F156). A measurement, not a check: run it on a quiet host in release,
+/// its storage on a filesystem that reads directly
+///
+/// `SHOAL_AGGREGATE_DIR=/optane/f156 taskset -c 12-15 cargo test --release -p shoal --test scan_aggregates -- --ignored --nocapture what_an_aggregate_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what an aggregate costs, printed rather than judged"]
+async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError> {
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_AGGREGATE_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // resident: room for every row, so the first reads are of memory
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 2 << 30;
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    // and archived after a restart that evicts what it archived
+    conf.resources.memory = 1;
+    let sales: Vec<Sale> = (0..200_000).map(sale).collect();
+    insert_sales(&client, &sales).await?;
+    println!("| State | Way | Median seconds | Rows a second | Pages | Answer bytes |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: |");
+    let mut pool = Some(pool);
+    let mut client = Some(client);
+    for state in ["resident", "archived"] {
+        // archived: after a restart, which compacted every log and evicts what it archived
+        if state == "archived" {
+            pool.take().expect("a node").exit()?;
+            client.take();
+            let (restarted, started) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+            client = Some(restarted);
+            pool = Some(started);
+        }
+        let client = client.as_ref().expect("a client");
+        let rows = sales.len() as u64;
+        // every row handed out and decoded, as a caller reading the table reads it
+        let (took, pages, bytes) = timed(3, || async {
+            let mut scan = client.scan(SaleScan::new()).start().await?;
+            let mut read = 0u64;
+            while let Some(page) = scan.next_page().await {
+                read += page?.len() as u64;
+            }
+            assert_eq!(read, rows);
+            Ok((scan.stats().pages, scan.stats().bytes))
+        })
+        .await?;
+        print_way(state, "rows", took, rows, pages, bytes);
+        // aggregates: a count alone, two sums of every row, and a count of a filter's rows
+        let filter = SaleFilter {
+            region: Some(vec![1]),
+            ..Default::default()
+        };
+        let ways: [(&str, SaleScan, Aggregates<SaleAggregate>); 3] = [
+            ("count", SaleScan::new(), Aggregates::new()),
+            (
+                "sum of two fields",
+                SaleScan::new(),
+                Aggregates::new().sum(SaleAggregate::Units).sum(SaleAggregate::Change),
+            ),
+            ("count of a filter", SaleScan::new().filters(filter), Aggregates::new()),
+        ];
+        for (way, scan, asked) in ways {
+            let (took, pages, bytes) = timed(3, || {
+                let (scan, asked) = (scan.clone(), asked.clone());
+                async move {
+                    let mut running = client.aggregate(scan, asked).start().await?;
+                    let total = running.total().await?;
+                    assert!(total.rows > 0);
+                    Ok((running.stats().pages, running.stats().bytes))
+                }
+            })
+            .await?;
+            print_way(state, way, took, rows, pages, bytes);
+        }
+    }
+    pool.take().expect("a node").exit()?;
+    Ok(())
+}
+
+/// Print one way's row of the measurement's table
+///
+/// # Arguments
+///
+/// * `state` - Whether the rows were resident or archived
+/// * `way` - How they were read
+/// * `took` - The median run's wall time
+/// * `rows` - The rows read
+/// * `pages` - The pages it took
+/// * `bytes` - What its answers' bodies held
+fn print_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages: u64, bytes: u64) {
+    #[allow(clippy::cast_precision_loss)]
+    let rate = rows as f64 / took.as_secs_f64();
+    println!(
+        "| {state} | {way} | {:.3} | {rate:.0} | {pages} | {bytes} |",
+        took.as_secs_f64()
+    );
+}
