@@ -129,9 +129,11 @@ pub struct Movie {
     pub title: String,
     /// The vote average
     #[serde(deserialize_with = "deserialize_lenient_f64")]
+    #[shoal(aggregate)]
     pub vote_average: f64,
     /// The total number of votes
     #[serde(deserialize_with = "deserialize_lenient_u64")]
+    #[shoal(aggregate)]
     pub vote_count: u64,
     /// The status of this movie
     pub status: String,
@@ -139,9 +141,11 @@ pub struct Movie {
     pub release_date: String,
     /// The total revenue this movie made
     #[serde(deserialize_with = "deserialize_lenient_u64")]
+    #[shoal(aggregate)]
     pub revenue: u64,
     /// The runtime for this movie in minutes
     #[serde(deserialize_with = "deserialize_lenient_u64")]
+    #[shoal(aggregate)]
     pub runtime: u64,
     /// Whether this is an adult movie
     #[serde(deserialize_with = "deserialize_lenient_bool")]
@@ -150,6 +154,7 @@ pub struct Movie {
     pub backdrop_path: String,
     /// The budget for this movie
     #[serde(deserialize_with = "deserialize_lenient_u64")]
+    #[shoal(aggregate)]
     pub budget: u64,
     /// The url to this movies homepage
     pub homepage: String,
@@ -164,6 +169,7 @@ pub struct Movie {
     pub overview: String,
     /// The popularity of this movie
     #[serde(deserialize_with = "deserialize_lenient_f64")]
+    #[shoal(aggregate)]
     pub popularity: f64,
     /// The path to this movies poster on tmdb
     pub poster_path: String,

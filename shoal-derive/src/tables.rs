@@ -1,7 +1,9 @@
 //! The different derive traits for shoal tables
 
 use darling::FromField;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
+use syn::ext::IdentExt;
+use syn::spanned::Spanned;
 use syn::Ident;
 
 pub mod sorted;
@@ -35,7 +37,17 @@ pub(super) struct ShoalField {
     /// ([O40](../../../docs/src/appendix/optimizations.md)).
     #[darling(default)]
     pub rearchive: bool,
+    /// Whether a scan's aggregate may name this field: a sum, a least or a greatest of it
+    /// ([F156](../../../docs/src/features/shard-aggregates.md))
+    ///
+    /// The field's type must be a number or an option of one (`AggregateField`). Like `dataset` it never
+    /// reaches the schema fingerprint: a term names a field by its position, which the fingerprint pins.
+    #[darling(default)]
+    pub aggregate: bool,
 }
+
+/// A field a scan's aggregate may name: its position among its row's fields, its name and its type
+pub(super) type AggregateFieldSpec = (u16, syn::Ident, syn::Type);
 
 /// The arguments for a FromShoal derive
 #[derive(Debug, darling::FromAttributes)]
@@ -66,11 +78,13 @@ pub(super) struct ShoalTable {
 /// * `name` - The name of the type we are extending
 /// * `filter_fields` - The fields used for filtering (ident, type)
 /// * `update_fields` - The fields used for updates (ident, type)
+/// * `aggregate_fields` - The fields a scan's aggregate may name (position, ident, type)
 pub(super) fn add(
     stream: &mut proc_macro2::TokenStream,
     name: &Ident,
     filter_fields: &[(syn::Ident, syn::Type)],
     update_fields: &[(syn::Ident, syn::Type)],
+    aggregate_fields: &[AggregateFieldSpec],
 ) {
     // build the struct names
     let filter_name = format_ident!("{}Filter", name);
@@ -107,6 +121,16 @@ pub(super) fn add(
             }
         })
         .collect();
+    // the fields a scan's aggregate may name, and each one's value where it lies archived
+    let aggregates = add_aggregates(stream, name, aggregate_fields);
+    let aggregate_values: Vec<_> = aggregate_fields
+        .iter()
+        .map(|(position, ident, ty)| {
+            quote_spanned! {ty.span()=>
+                #position => Some(<#ty as ::shoal::shared::aggregates::AggregateField>::number(&row.#ident)),
+            }
+        })
+        .collect();
     // generate the ShoalTableSupport implementation
     stream.extend(quote! {
         #[automatically_derived]
@@ -122,6 +146,20 @@ pub(super) fn add(
 
             /// The subsets of this tables rows that a get can ask to be answered with
             type Projection = #projection_enum;
+
+            /// The fields a scan's aggregate may name
+            type Aggregates = #aggregates;
+
+            /// The value of the field at a position where it lies archived, if a scan's aggregate may name it
+            fn aggregate_value(
+                position: u16,
+                row: &<Self as ::shoal::rkyv::Archive>::Archived,
+            ) -> Option<Option<::shoal::shared::aggregates::Number>> {
+                match position {
+                    #(#aggregate_values)*
+                    _ => None,
+                }
+            }
 
             fn is_filtered(filter: &Self::Filters, row: &Self) -> bool {
                 #(#filter_checks)*
@@ -224,4 +262,109 @@ impl TableKinds {
             TableKinds::Sorted => format_ident!("SortedQuery"),
         }
     }
+}
+
+/// Generate the enum of the fields a scan's aggregate may name, `{Row}Aggregate`, and return the type a
+/// table's `Aggregates` is: that enum, or `NoAggregates` when no field is marked
+/// ([F156](../../../docs/src/features/shard-aggregates.md))
+///
+/// A variant's discriminant is nothing a peer reads: each field is named on the wire by its position, and
+/// each variant's kind is its type's `AggregateField::KIND`, which fails to compile at the field's type
+/// when it is not a number.
+///
+/// # Arguments
+///
+/// * `stream` - The stream to extend
+/// * `name` - The row's name
+/// * `aggregate_fields` - The fields marked `#[shoal(aggregate)]` (position, ident, type)
+fn add_aggregates(
+    stream: &mut proc_macro2::TokenStream,
+    name: &Ident,
+    aggregate_fields: &[AggregateFieldSpec],
+) -> proc_macro2::TokenStream {
+    // a table with no field marked names no enum of its own
+    if aggregate_fields.is_empty() {
+        return quote! { ::shoal::shared::aggregates::NoAggregates };
+    }
+    let enum_name = format_ident!("{}Aggregate", name);
+    // each field's variant, named in pascal case, and its name as written
+    let variants: Vec<Ident> = aggregate_fields
+        .iter()
+        .map(|(_, ident, _)| {
+            format_ident!(
+                "{}",
+                crate::utils::snake_to_pascal_case(&ident.unraw().to_string()),
+                span = ident.span()
+            )
+        })
+        .collect();
+    let names: Vec<String> = aggregate_fields
+        .iter()
+        .map(|(_, ident, _)| ident.unraw().to_string())
+        .collect();
+    let positions: Vec<u16> = aggregate_fields.iter().map(|(position, _, _)| *position).collect();
+    let kinds: Vec<_> = aggregate_fields
+        .iter()
+        .map(|(_, _, ty)| {
+            quote_spanned! {ty.span()=>
+                <#ty as ::shoal::shared::aggregates::AggregateField>::KIND
+            }
+        })
+        .collect();
+    let docs: Vec<String> = names
+        .iter()
+        .map(|field| format!("The field `{field}`"))
+        .collect();
+    let enum_doc = format!("The fields of a `{name}` a scan's aggregate may name");
+    stream.extend(quote! {
+        #[doc = #enum_doc]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum #enum_name {
+            #(
+                #[doc = #docs]
+                #variants,
+            )*
+        }
+
+        #[automatically_derived]
+        impl ::shoal::shared::aggregates::AggregateFields for #enum_name {
+            /// The field's position among its row's fields
+            fn position(self) -> u16 {
+                match self {
+                    #(Self::#variants => #positions,)*
+                }
+            }
+
+            /// What kind of number the field is
+            fn kind(self) -> ::shoal::shared::aggregates::AggregateKind {
+                match self {
+                    #(Self::#variants => #kinds,)*
+                }
+            }
+
+            /// The field's name
+            fn name(self) -> &'static str {
+                match self {
+                    #(Self::#variants => #names,)*
+                }
+            }
+
+            /// The field at a position, if it is one that aggregates
+            fn from_position(position: u16) -> Option<Self> {
+                match position {
+                    #(#positions => Some(Self::#variants),)*
+                    _ => None,
+                }
+            }
+
+            /// The field of a name, if it is one that aggregates
+            fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    #(#names => Some(Self::#variants),)*
+                    _ => None,
+                }
+            }
+        }
+    });
+    quote! { #enum_name }
 }

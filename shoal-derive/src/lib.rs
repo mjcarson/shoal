@@ -97,11 +97,17 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     let mut sort_fields = Vec::default();
     let mut filter_fields = Vec::default();
     let mut update_fields = Vec::default();
+    let mut aggregate_fields = Vec::default();
     // step over all fields and find our partition, filter, and update keys
     for field in fields {
         // parse our field attributes
         let field_attrs = ShoalField::from_field(field).expect("Failed to parse field attributes");
         if let Some(ident) = field_attrs.ident.clone() {
+            // a field a scan's aggregate may name, by its position among every field (F156)
+            if field_attrs.aggregate {
+                let position = u16::try_from(all_fields.len()).expect("a row of more fields than a position names");
+                aggregate_fields.push((position, ident.clone(), field_attrs.ty.clone()));
+            }
             // collect all fields for schema support
             all_fields.push((ident.clone(), field_attrs.ty.clone()));
             // and again with whether the field asserted a mirror of its own, for the rearchiver
@@ -183,7 +189,7 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     // let a row, its update and its delete be made conditional on the row stored under its keys
     traits::conditional::add_sorted(&mut output, name);
     // generate the ShoalTableSupport implementation
-    tables::add(&mut output, name, &filter_fields, &update_fields);
+    tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
     // generate the ShoalUnsortedTable implementation
     tables::sorted::add(&mut output, name, &sort_fields, &update_fields);
     // convert and return our stream
@@ -213,11 +219,17 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     let mut partition_fields = Vec::default();
     let mut filter_fields = Vec::default();
     let mut update_fields = Vec::default();
+    let mut aggregate_fields = Vec::default();
     // step over all fields and find our partition, filter, and update keys
     for field in fields {
         // parse our field attributes
         let field_attrs = ShoalField::from_field(field).expect("Failed to parse field attributes");
         if let Some(ident) = field_attrs.ident.clone() {
+            // a field a scan's aggregate may name, by its position among every field (F156)
+            if field_attrs.aggregate {
+                let position = u16::try_from(all_fields.len()).expect("a row of more fields than a position names");
+                aggregate_fields.push((position, ident.clone(), field_attrs.ty.clone()));
+            }
             // collect all fields for schema support
             all_fields.push((ident.clone(), field_attrs.ty.clone()));
             // and again with whether the field asserted a mirror of its own, for the rearchiver
@@ -280,7 +292,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     // let a row, its update and its delete be made conditional on the row stored under its key
     traits::conditional::add_unsorted(&mut output, name);
     // generate the ShoalTableSupport implementation
-    tables::add(&mut output, name, &filter_fields, &update_fields);
+    tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
     // generate the ShoalUnsortedTable implementation, with the field it keeps apart if it names one
     tables::unsorted::add(
         &mut output,

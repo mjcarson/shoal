@@ -665,6 +665,35 @@ pub trait ShoalTableSupport:
     /// names a projection behaves exactly as it did before projections existed.
     type Projection: RkyvSupport + std::fmt::Debug + Clone + Copy + Default + PartialEq + Eq + Send;
 
+    /// The fields of this table a scan's aggregate may name: `{Row}Aggregate` for a row with a field
+    /// marked `#[shoal(aggregate)]`, and [`NoAggregates`](crate::shared::aggregates::NoAggregates)
+    /// otherwise ([F156](../../../docs/src/features/shard-aggregates.md))
+    type Aggregates: crate::shared::aggregates::AggregateFields;
+
+    /// The value of the field at a position where it lies archived: none for a position no aggregate may
+    /// name, and `Some(None)` for an option's empty row
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position among the row's fields
+    /// * `row` - The archived row
+    fn aggregate_value(
+        _position: u16,
+        _row: &<Self as rkyv::Archive>::Archived,
+    ) -> Option<Option<crate::shared::aggregates::Number>> {
+        None
+    }
+
+    /// What kind of number the field at a position is, if a scan's aggregate may name it
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position among the row's fields
+    fn aggregate_kind(position: u16) -> Option<crate::shared::aggregates::AggregateKind> {
+        <Self::Aggregates as crate::shared::aggregates::AggregateFields>::from_position(position)
+            .map(crate::shared::aggregates::AggregateFields::kind)
+    }
+
     /// Determine if a row should be filtered
     ///
     /// # Arguments

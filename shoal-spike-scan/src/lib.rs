@@ -62,7 +62,7 @@ pub struct Cell {
 #[shoal_table(db = "ScanLab", dataset)]
 pub struct Big {
     /// The row's id, which it is partitioned by
-    #[shoal(partition)]
+    #[shoal(partition, aggregate)]
     pub id: u64,
     /// Its bytes
     pub body: String,

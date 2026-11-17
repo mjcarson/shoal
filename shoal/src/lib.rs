@@ -83,6 +83,69 @@ pub use shoal_proto::shared::time;
 /// }
 /// ```
 pub use shoal_proto::shared::dataset;
+/// Aggregates pushed to the shards: a count, sums, leasts and greatests of a table's rows, each page of a
+/// scan answering its part of them as a partial ([F156](../docs/src/features/shard-aggregates.md))
+///
+/// A field a scan's aggregate may name opts in with `#[shoal(aggregate)]`, and the derive makes the
+/// table's `{Row}Aggregate` of every field that did. A number, an option of one and an alias of either may:
+///
+/// ```
+/// use deepsize2::DeepSizeOf;
+/// use rkyv::{Archive, Deserialize, Serialize};
+/// use shoal::aggregates::{AggregateFields, AggregateKind};
+/// use shoal::tables::EphemeralUnsortedTable;
+/// use shoal::ShoalUnsortedTable;
+///
+/// /// Cents, which a scan may sum though its name is not a number's
+/// pub type Cents = i64;
+///
+/// #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, DeepSizeOf)]
+/// #[rkyv(derive(Debug))]
+/// #[shoal_table(db = "Shop")]
+/// pub struct Item {
+///     #[shoal(partition)]
+///     pub id: u64,
+///     #[shoal(aggregate)]
+///     pub price: Cents,
+///     #[shoal(aggregate)]
+///     pub weight: Option<f32>,
+/// }
+///
+/// #[shoal::db]
+/// pub struct Shop {
+///     pub items: EphemeralUnsortedTable<Item>,
+/// }
+///
+/// // each field is named by its place in its row
+/// assert_eq!(ItemAggregate::Price.position(), 1);
+/// assert_eq!(ItemAggregate::Weight.kind(), AggregateKind::Float(32));
+/// assert_eq!(ItemAggregate::from_name("price"), Some(ItemAggregate::Price));
+/// ```
+///
+/// A field of any other type is refused where it opts in:
+///
+/// ```compile_fail
+/// use deepsize2::DeepSizeOf;
+/// use rkyv::{Archive, Deserialize, Serialize};
+/// use shoal::tables::EphemeralUnsortedTable;
+/// use shoal::ShoalUnsortedTable;
+///
+/// #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, DeepSizeOf)]
+/// #[rkyv(derive(Debug))]
+/// #[shoal_table(db = "Shop")]
+/// pub struct Item {
+///     #[shoal(partition)]
+///     pub id: u64,
+///     #[shoal(aggregate)]
+///     pub name: String,
+/// }
+///
+/// #[shoal::db]
+/// pub struct Shop {
+///     pub items: EphemeralUnsortedTable<Item>,
+/// }
+/// ```
+pub use shoal_proto::shared::aggregates;
 /// The traits a schema's tables and database implement
 ///
 /// A partition key is hashed from a row or from a key's values and from nothing else, so code

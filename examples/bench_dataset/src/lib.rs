@@ -41,7 +41,7 @@ pub struct Item {
     #[shoal(filter)]
     pub name: String,
     /// What it costs, in cents
-    #[shoal(update)]
+    #[shoal(update, aggregate)]
     pub price: u64,
     /// A description, so a row has some width
     pub description: String,
@@ -69,7 +69,7 @@ pub struct Review {
     #[shoal(sort)]
     pub author: String,
     /// The score, out of five
-    #[shoal(filter)]
+    #[shoal(filter, aggregate)]
     pub stars: u64,
     /// What they said
     pub body: String,

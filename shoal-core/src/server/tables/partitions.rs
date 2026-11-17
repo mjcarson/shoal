@@ -2362,6 +2362,7 @@ mod tests {
         type UpdateData = String;
         type Filters = String;
         type Projection = TestProjectionKind;
+        type Aggregates = crate::shared::aggregates::NoAggregates;
 
         /// A test row passes a filter naming its payload
         fn is_filtered(filter: &Self::Filters, row: &Self) -> bool {

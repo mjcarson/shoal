@@ -210,6 +210,66 @@ mod dataset_opted {
     }
 }
 
+/// A schema whose row counts something, no field of it marked to aggregate
+mod counted {
+    use deepsize2::DeepSizeOf;
+    use rkyv::{Archive, Deserialize, Serialize};
+    use shoal::tables::EphemeralUnsortedTable;
+    use shoal_derive::{db, ShoalUnsortedTable};
+
+    /// A row with numbers in it
+    #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+    #[rkyv(derive(Debug))]
+    #[shoal_table(db = "Tally")]
+    pub struct Row {
+        /// The partition this row belongs to
+        #[shoal(partition)]
+        pub id: u64,
+        /// A count
+        pub count: u32,
+        /// A measure, when there is one
+        pub measure: Option<f64>,
+    }
+
+    /// The schema the marked one is compared against
+    #[db]
+    pub struct Tally {
+        /// The only table in this schema
+        pub rows: EphemeralUnsortedTable<Row>,
+    }
+}
+
+/// The same schema with its numbers marked to aggregate, which must not move either fingerprint (F156)
+mod counted_aggregate {
+    use deepsize2::DeepSizeOf;
+    use rkyv::{Archive, Deserialize, Serialize};
+    use shoal::tables::EphemeralUnsortedTable;
+    use shoal_derive::{db, ShoalUnsortedTable};
+
+    /// The same row, its numbers marked
+    #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+    #[rkyv(derive(Debug))]
+    #[shoal_table(db = "Tally")]
+    pub struct Row {
+        /// The partition this row belongs to
+        #[shoal(partition)]
+        pub id: u64,
+        /// A count
+        #[shoal(aggregate)]
+        pub count: u32,
+        /// A measure, when there is one
+        #[shoal(aggregate)]
+        pub measure: Option<f64>,
+    }
+
+    /// The schema with its numbers marked
+    #[db]
+    pub struct Tally {
+        /// The only table in this schema
+        pub rows: EphemeralUnsortedTable<Row>,
+    }
+}
+
 /// The base schema with a second table appended after its first, whose row is far wider
 ///
 /// What a rolling addition looks like (F93): every field the base declares, in its order, and one
@@ -623,6 +683,43 @@ fn opting_in_to_datasets_moves_no_fingerprint() {
         <dataset_opted::Row as TableSchemaSupport>::SCHEMA_FINGERPRINT,
         "opting in to datasets moved the row's fingerprint"
     );
+}
+
+/// Marking a field to aggregate changes nothing either peer compares
+///
+/// A term names its field by its position, which the row's fingerprint already pins, so a client built
+/// with a field marked reads a node built without it, which refuses the field by name (F156).
+#[test]
+fn marking_a_field_to_aggregate_moves_no_fingerprint() {
+    use shoal::aggregates::{AggregateFields, AggregateKind};
+    // the database's fingerprint and id are unchanged
+    assert_eq!(
+        counted::TallyClient::SCHEMA_FINGERPRINT,
+        counted_aggregate::TallyClient::SCHEMA_FINGERPRINT,
+        "marking a field to aggregate moved the schema fingerprint"
+    );
+    assert_eq!(
+        <counted::TallyClient as QuerySupport>::SCHEMA_ID,
+        <counted_aggregate::TallyClient as QuerySupport>::SCHEMA_ID,
+        "marking a field to aggregate moved the schema id"
+    );
+    // and so is the row's own
+    assert_eq!(
+        <counted::Row as TableSchemaSupport>::SCHEMA_FINGERPRINT,
+        <counted_aggregate::Row as TableSchemaSupport>::SCHEMA_FINGERPRINT,
+        "marking a field to aggregate moved the row's fingerprint"
+    );
+    // each marked field is named by its place among every field, and is the kind its type is
+    assert_eq!(counted_aggregate::RowAggregate::Count.position(), 1);
+    assert_eq!(counted_aggregate::RowAggregate::Measure.position(), 2);
+    assert_eq!(counted_aggregate::RowAggregate::Measure.kind(), AggregateKind::Float(64));
+    assert_eq!(counted_aggregate::RowAggregate::from_position(0), None);
+    assert_eq!(
+        <counted_aggregate::Row as shoal::traits::ShoalTableSupport>::aggregate_kind(1),
+        Some(AggregateKind::Unsigned(32))
+    );
+    // and a row with none marked aggregates nothing
+    assert_eq!(<counted::Row as shoal::traits::ShoalTableSupport>::aggregate_kind(1), None);
 }
 
 /// A schema that appends a table holds the schema it extends in its lineage
