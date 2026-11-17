@@ -43,6 +43,7 @@ pub struct TestRecord {
 | `#[shoal(sort)]` | Part of the sort key. Required for sorted tables, forbidden on unsorted. Any [sort key type](#sort-key-types); several are combined into a tuple, in declaration order, which SHQL names by a point on every field ([Resolved #42, #207](../appendix/resolved/sort-keys-of-any-type.md)). |
 | `#[shoal(filter)]` | Usable in a filter predicate and in a SHQL `WHERE`. |
 | `#[shoal(update)]` | Usable in an update query. |
+| `#[shoal(aggregate)]` | A scan's aggregate may sum it, or take its least or greatest ([F156](../features/shard-aggregates.md)). Its type must be an integer of up to 64 bits, an `f32` or `f64`, an `Option` of one, or an alias of any of these (`AggregateField`); anything else fails to compile at its type. The derive makes `{Row}Aggregate` of the marked fields, each named on the wire by its position. It never reaches the schema fingerprint. |
 | `#[shoal(rearchive)]` | This field's type implements `Rearchive` itself, so write it out of an archive rather than materializing it. Opt-in, because the derive sees only the *syntax* of a field's type and cannot tell whether a name it has never seen implements anything ([F28](../features/rearchived-rows.md)). |
 
 Parsed by `darling` into `ShoalField` (`shoal-derive/src/tables.rs:11-30`). Attributes
@@ -247,6 +248,18 @@ It is a type alias, `TableScan<Movie, P>`, with `P` the row itself until `.proje
 one, so a scan is typed by what its rows come back as. `.partitions()` asks for the table's partitions
 as they lie, which only a scan with no filter and no projection may. It adds no variant to the schema's
 query enum and moves no fingerprint. Starting one is the client's, which M24's later steps build.
+
+A scan with no projection is an aggregate's too, beside `Aggregates` of the row's `{Row}Aggregate`
+fields ([F156](../features/shard-aggregates.md)):
+
+```rust
+let total = client
+    .aggregate(MovieScan::new(), Aggregates::new().sum(MovieAggregate::Revenue).avg(MovieAggregate::VoteAverage))
+    .start()
+    .await?
+    .total()
+    .await?;
+```
 
 ### Projections
 

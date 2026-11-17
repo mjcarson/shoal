@@ -161,7 +161,10 @@ written around it.
 ## Invariants to uphold
 
 - **Neither head is an archive, and no field moves.** A new field takes reserved bytes, which are zero
-  until a build reads them and refused when set before.
+  until a build reads them and refused when set before. [F156](shard-aggregates.md) took the page's bytes
+  66..68 for an aggregate's terms and the answer's 76..78 for its values, so a page has 88..96 left and an
+  answer 78..80, and a new body kind is malformed on every build before it, which ends a connection: one is sent
+  only where a capability granted it.
 - **A frame that cannot be right ends its connection; a page the node will not serve is answered by
   name.** Keep the two apart: `decode` for the first, `refusal` and the server for the second.
 - **Every count has a cap judged before anything is sized by it, and sections fill their frame

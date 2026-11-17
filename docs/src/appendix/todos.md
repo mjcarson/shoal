@@ -4060,3 +4060,25 @@ operator's walk crosses the admin verb on a client's connection, and both go as 
 Neither is a client's scan, and neither has shown a cost on the lab: the drivers' walks are read off the
 foreground's devices by their own pace ([F129](../features/drivers-on-the-rebuilt-walk.md)). An admin walk would
 take the same pace as a scan's answer, read where `write_replies` turns a long answer into a stream.
+
+## An aggregate's grouping, distinct count and count of a field
+
+Left out of [F156](../features/shard-aggregates.md) (2026-11-17), which answers a count and sums, leasts and
+greatests of a scan's rows as one total. `GROUP BY` would answer a total a group, a page's partial a map of groups
+that a client folds by key, bounded by the groups a page may carry before it ends; a distinct count needs a sketch a
+page (HyperLogLog's registers fold by their greatest); and `COUNT(field)`, the rows that had a value for an optional
+field, is already each term's `counted`, which SHQL has no spelling for. None is asked for yet.
+
+## An aggregate's total in its token
+
+Left out of F156. An aggregate's checkpoint covers exactly the pages folded, but its token carries no total, so a
+caller that resumes keeps the total it folded beside the checkpoint and adds the rest to it. The token's flag byte
+and reserved bytes could carry it, its terms already in the token's digest: a token version of its own, which a
+client before it refuses by name. Left out because a caller that writes a checkpoint down can write a total beside
+it, and a token would have to be judged against a total nobody signs.
+
+## shoalctl's running total, and SHQL's completion of `SCAN`
+
+Left out of F156. shoalctl folds an aggregate whole and draws its total once, so a long count shows nothing until it
+ends; a running total redrawn a page at a time would show it moving. And the query box's completion
+(`parser/complete.rs`) knows nothing of `SCAN`, its aggregates or their fields, as it knew nothing of `SCAN` before.

@@ -193,7 +193,10 @@ inside a conjunction.
   and every typed query reaches it
   ([Resolved #92, #198](../appendix/resolved/composite-partition-key.md)); a SHQL query against it
   is refused at the parse ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
-- **No `ORDER BY`, `GROUP BY`, `JOIN`, or aggregates.**
+- **No `ORDER BY`, `GROUP BY` or `JOIN`~~, or aggregates~~.** Since [F156](../features/shard-aggregates.md) a
+  `SCAN` names aggregates: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE <filter fields>]`,
+  each page counting and folding its rows where they are, every field one marked `#[shoal(aggregate)]`, with no
+  `LIMIT`. There is still no grouping, no `COUNT(field)` and no `DISTINCT`.
 - **No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.
 - ~~**No escape syntax in string literals.** A value containing a single quote cannot be
   expressed at all.~~ A quote inside a literal is written twice, as SQL writes it: `'it''s'` is
@@ -223,7 +226,9 @@ inside a conjunction.
   own~~ Since [F146](../features/shql-scan.md) a scan is a statement of its own,
   `SCAN <table> [WHERE <filter fields>] [LIMIT n]`, parsed by `ParsedScan::new` and bound by
   `QuerySupport::parse_scan`, which leaves `SELECT`'s mandatory key as it is: `SCAN` refuses a key,
-  and `parse` refuses a `SCAN`.
+  and `parse` refuses a `SCAN`. A `SCAN` of aggregates is known by the parenthesis after its first name
+  (`ParsedAggregate`), bound to the table's fields by the generated binder (`ShqlAggregate::bind`) and asked
+  by `aggregate_shql` or `aggregate_text`, never `scan_shql` ([F156](../features/shard-aggregates.md)).
 
 ## The two-stage pipeline
 

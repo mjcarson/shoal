@@ -385,7 +385,9 @@ locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` c
 scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
 at a time: scroll down to the end of what is drawn for the next page. `SELECT * FROM Movie` and
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
-then fails to bind because `title` is a filter, not the partition key.
+then fails to bind because `title` is a filter, not the partition key. `SCAN COUNT(*), AVG(vote_average)
+FROM Movie` counts and averages where the rows are and draws the total as one row under its headings
+([F156](../features/shard-aggregates.md)).
 
 **Strings use single quotes, and a quote inside one is written twice.** `'Fight Club'` is a
 string; `"Fight Club"` is not. ~~There is no escape syntax, so a value containing a single quote
@@ -571,7 +573,8 @@ rows.
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. Its paging has not been driven
-  by hand yet.
+  by hand yet. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
+  ([F156](../features/shard-aggregates.md)).
 - Dead `next`/`prev` methods.
 - The query round trip blocks the UI despite being spawned.
 - No connection retry or reconnect if the server goes away; a cluster tab whose poll fails

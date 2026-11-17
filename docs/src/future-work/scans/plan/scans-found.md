@@ -233,6 +233,21 @@ nodes:
     title: "O183 A rows page shed at a chunk cuts back further than it needs"
     optional: true
     docs: ["../../../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs"]
+  - id: "O184"
+    title: "O184 A count's resident partitions counted without their copy"
+    optional: true
+    needs: ["F156"]
+    docs: ["../../../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy"]
+  - id: "O185"
+    title: "O185 A count from an archive's row counts"
+    optional: true
+    needs: ["F156"]
+    docs: ["../../../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows"]
+  - id: "O186"
+    title: "O186 An aggregate's walk past WALK_MAX_LIMIT partitions"
+    optional: true
+    needs: ["F156"]
+    docs: ["../../../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions"]
   - id: "I416"
     title: "Item 416: a member whose name failed to resolve once routed by endpoints"
     docs: ["../../../appendix/known-issues.md#416-a-member-whose-address-failed-to-resolve-once-is-routed-through-the-endpoints-until-its-address-changes"]

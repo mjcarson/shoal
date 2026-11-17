@@ -220,6 +220,7 @@
   - [F153. A client's scan of a cluster: lanes, streams and floors](features/cluster-scan-driver.md)
   - [F154. The bench scans through client pages](features/bench-client-scans.md)
   - [F155. A listing's fields kept apart from inline bytes](features/listing-fields-apart.md)
+  - [F156. Aggregates pushed to the shards](features/shard-aggregates.md)
 
 # Direction
 

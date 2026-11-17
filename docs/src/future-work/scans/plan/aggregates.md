@@ -2,17 +2,17 @@
 id: "aggregates"
 title: "Aggregates pushed to the shards"
 group: "after25"
-docs: ["../milestones.md#beside-the-gates"]
+docs: ["../../../features/shard-aggregates.md", "../milestones.md#beside-the-gates"]
 nodes:
   - id: "f156-wire"
     title: "A page answered as a partial, on the wire, and wire 20"
     status: done
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md#on-the-wire"]
     description: "ScanPage and ScanAnswer carry an aggregate's terms and partials in their reserved bytes, a body of their own; a connection is granted them beside scans, a cluster's once wire 20 is activated."
   - id: "f156-fields"
     title: "Fields that aggregate, named by their position"
     status: done
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md#which-fields"]
     description: "`#[shoal(aggregate)]` on a numeric field, a `{Row}Aggregate` enum by declaration position, and no fingerprint moved."
   - id: "I429"
     title: "Item 429: a walk stopped at its own bound ends its page"
@@ -26,33 +26,33 @@ nodes:
     title: "A shard folds a page's rows into its partial"
     status: done
     needs: ["f156-wire", "f156-fields", "I429", "I430"]
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md#on-the-shard"]
     description: "The page task reads as a rows page reads and folds each live row it keeps, its count from the walk's own rows when nothing else is asked."
   - id: "f156-client"
     title: "The client folds the pages it accepts"
     status: done
     needs: ["f156-page"]
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md#in-the-client"]
     description: "`client.aggregate(..)` yields one partial an accepted page, folded where a rows scan hands its page out, so the checkpoint covers exactly what was folded."
   - id: "f156-cluster"
     title: "Aggregates across a cluster, every row once"
     status: done
     needs: ["f156-client"]
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md#in-the-client"]
   - id: "f156-shql"
     title: "SHQL's aggregates, shoalctl and the example"
     status: done
     needs: ["f156-client"]
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md#shql-shoalctl-and-the-bench"]
   - id: "f156-bench"
     title: "The bench counts a table through client pages"
     status: done
     needs: ["f156-shql"]
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md#shql-shoalctl-and-the-bench"]
   - id: "F156"
     title: "F156 Aggregates pushed to the shards"
     needs: ["f156-cluster", "f156-bench"]
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md"]
     acceptance:
       - unit: "An aggregate page and its answer round trip, and a malformed term or partial is refused before anything is sized for it"
       - unit: "A hostile node's partial is refused: a count past its page's rows, a value with no rows, a sum past its rows' largest"
@@ -66,7 +66,7 @@ nodes:
   - id: "f156-lab"
     title: "F156 on the lab: a count of Big beside the cell"
     needs: ["F156"]
-    docs: ["../milestones.md#beside-the-gates"]
+    docs: ["../../../features/shard-aggregates.md#on-the-lab"]
     acceptance:
       - performance: "The cell's inserts and reads beside a count of Big within their ranges beside a rows scan of it"
       - performance: "A count of Big alone takes no longer than a rows scan of it through client pages"

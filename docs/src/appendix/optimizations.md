@@ -6287,3 +6287,39 @@ of four with its range:
 | **Blocks** | Nothing |
 | **Tradeoff** | None found |
 | **Benchmark** | None yet: a scan of large sorted partitions beside a small scan budget, counting the rows read against the rows handed out |
+
+### O184. A count's resident partitions counted on the loop without their copy
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [F156](../features/shard-aggregates.md)'s measurement (2026-11-17). Nothing is built for it, and nothing waits on it |
+| **Impact** | A page that counts its rows alone, no filter and no term, reads no row: its count is each partition's live rows as the walk counted them. A resident partition is still planned and copied off the loop in encode steps, as a page of rows takes it, only for its copy to be counted and dropped. In process a count of 200,000 resident rows took 0.120 s against a scan handing them out's 0.174 s, and two sums cost the same as the count, so the copy is most of what is left |
+| **Difficulty** | Medium: a count-only page's plan would take each resident partition's live rows from its resident copy at its capture, with no encode step, keeping the walk's rules for overlays, deletes and a partition cut across pages |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A second way a page counts a resident partition, which must count exactly what the encode step would hand out |
+| **Benchmark** | `what_an_aggregate_costs_beside_a_scan_of_rows`, resident |
+
+### O185. A count from an archive's row counts without reading its rows
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [F156](../features/shard-aggregates.md) (2026-11-17). Nothing is built for it, and nothing waits on it |
+| **Impact** | An archived count reads every record of every partition from its device, at the scan class's pace, to count rows the merge that wrote them already counted: in process a count of 200,000 archived rows took 2.65 s against a scan handing them out's 2.77 s, both paced at about 27 MB a second. An archive whose index kept each record's live rows beside its key would let a count read the index alone, where nothing overlays it |
+| **Difficulty** | High: a change to what an archive's index holds, its map's intents and every pass that rewrites them; an overlay, a delete or a fragment over a partition still reads its record |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | An archive format change, and a count that reads two ways |
+| **Benchmark** | `what_an_aggregate_costs_beside_a_scan_of_rows`, archived |
+
+### O186. An aggregate's walk past `WALK_MAX_LIMIT` partitions
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [F156](../features/shard-aggregates.md)'s plan review (2026-11-17). Nothing is built for it, and nothing waits on it |
+| **Impact** | A walk hands a page at most 10,000 partitions (`WALK_MAX_LIMIT`), a bound sized for rows a page hands out. An aggregate's page hands none out, so a table of small partitions ends each of its walks at 10,000 and reads on in another walk of the same page ([Resolved #429](resolved/sub-walks-to-the-pages-bound.md)), planning its map's view again each time |
+| **Difficulty** | Low: a larger limit for an aggregate's walks, bounded by its work as every walk is |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A walk's partitions vector grows with the limit, held until the walk is folded |
+| **Benchmark** | None yet: a count of a table of one-row partitions, its walks a page counted |

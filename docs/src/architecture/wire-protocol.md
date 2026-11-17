@@ -529,6 +529,11 @@ which a standalone node grants only beside streams and cancels and a cluster nod
   page ended, the last key it covered, and what its body holds.
 - **The body** follows in `Data` frames under the page's id, each at most 256 KiB: a run of chunks, each
   a 32-byte head and an rkyv root padded to 16, rows (`GetRows<P>`) or the table's partitions.
+- **An aggregate's page** ([F156](../features/shard-aggregates.md)), on a connection granted
+  `CLIENT_CAP_SCAN_AGGREGATES` (bit 6) too, asks body 2 and carries its terms, 4 bytes each, between the
+  positions and the spec. Its answer has no body and is never `STREAMED`: its count is the head's rows out, and
+  each term's value is 32 bytes between the map and the position. A cluster grants the bit only once wire 20 is
+  activated.
 
 A page the node will not serve is answered by one `Error` frame under the page's id, by name
 (`Unauthorized`, `WrongFingerprint` 59, `UnknownLayout` 75, `InvalidRequest`, `Shedding`, and the rest),

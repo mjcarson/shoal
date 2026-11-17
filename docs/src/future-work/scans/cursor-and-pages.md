@@ -26,7 +26,8 @@ wire. It leans on [W2](ordering.md) for the order a cursor is a position in and 
   `ObjectAnswer` (29, 80 bytes), behind `CLIENT_CAP_OBJECTS`, bit 4 of the hello's capability byte,
   their bytes in [F73](../../features/bodies-across-frames.md)'s `Data` frames
   (`shoal-proto/src/shared/protocol.rs:381-400`, `shoal-proto/src/shared/protocol/object.rs:54-67`).
-  Bits 0 to 4 are spent and 5 to 7 free, and **no reserved byte is left in a hello**: anything a hello
+  Bits 0 to 4 are spent and 5 to 7 free (since then bit 5 is scans' and bit 6 an aggregate's,
+  [F156](../../features/shard-aggregates.md)), and **no reserved byte is left in a hello**: anything a hello
   cannot hold needs a new protocol version (`shoal-proto/src/shared/protocol/handshake.rs:15-30`). A
   cluster turns a new frame on with `activate N` once every member's build can read it
   ([F48](../../features/rolling-compatibility.md)); the protocol version is ~~16
@@ -125,13 +126,13 @@ byte.
 | 48..56 | Layout | The `PARTITION_LAYOUT` the client reads, when it asks for partitions, and zero otherwise; a layout the node does not write is refused `UnknownLayout` before anything is read |
 | 56 | Target kind | 1 a table, 2 a bucket's listing, refused by name before [M26](milestones.md#m26-listing-a-buckets-objects) |
 | 57 | Level | `ReadLevel::from_byte`: 0 the table's policy, 1 `One`, 2 `Quorum` ([C6](../../distributed/reads.md)). Since [Q38](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14) the client resolves the policy once, at the scan's start, and sends 1 or 2 on every page; a node resolves a 0 from its committed policy, as it resolves a get's |
-| 58 | Body | 0 rows, 1 partitions ([below](#the-body-rows-or-partitions-on-request)) |
+| 58 | Body | 0 rows, 1 partitions ([below](#the-body-rows-or-partitions-on-request)), 2 an aggregate's partial, no body at all ([F156](../../features/shard-aggregates.md)) |
 | 59 | Tablet bits | `TABLET_BITS`, 12. A node whose tablets are cut otherwise refuses the page by name, so a later split of tablets is a value here and not a frame; since F140 such a page is read no further than its head, since the bitmap's length follows the bits |
 | 60..62 | Flags | Bit 0 `GROUPS`: answer with each requested tablet's group ([below](#which-group-a-tablet-is-in)). Every other bit zero |
 | 62..64 | Cursors | How many, at most 64 |
 | 64..66 | Floors | How many, at most 255 |
-| 66..68 | Reserved | Zero |
-| 68..72 | Rows | Rows the page may hand out: 1,000 when zero, 10,000 at most |
+| 66..68 | ~~Reserved~~ Terms | ~~Zero~~ How many terms an aggregate's page asks, at most 16, zero for any other body ([F156](../../features/shard-aggregates.md)) |
+| 68..72 | Rows | Rows the page may hand out: 1,000 when zero, 10,000 at most; zero for an aggregate's page, which hands none out |
 | 72..76 | Answer bytes | 1 MiB when zero, 4 MiB at most, a page's whole draw (`SCAN_MAX_BYTES`) |
 | 76..80 | Work | Bytes the page may read, so a filter that matches little cannot read a whole tablet inside one page: 4 MiB when zero, ~~64 MiB~~ 4 MiB at most since [X19](the-edges.md) (2026-11-07, with the user), since a page that keeps nothing draws about its work from the scan budget and a larger bound bought no speed |
 | 80..84 | Deadline | Milliseconds the page may take on its shard, the server's when zero; the page ends short at it with what it covered |
@@ -146,6 +147,7 @@ Then, in this order, each length known from the head before any section is read:
 | Cursors | 16 each | A key (8), its position's length (2), its flags (2) and four reserved bytes: the last key covered in a tablet the scan left part way, ascending, at most one a tablet, each in a requested tablet. The position's length and the flags are zero at M24 ([the cursor](#the-cursor-and-the-resume-token)) |
 | Floors | 16 each | A group (8) and the highest boundary the scan has seen in it (8), each group once, ascending by group since F140, which is how once is held. Since Q38 a caller's session token is a floor too, its group and index, before any page has read the group |
 | Positions | The cursors' positions' lengths, padded to 16 | ~~Empty at M24~~ Each cursor's position, one after another, since X19: the last sort key handed out of the partition at the cursor's key, in its table's archived form, at most 1,024 bytes (`SCAN_MAX_POSITION_BYTES`); a page never stops after a row whose sort key encodes past that |
+| Terms | 4 each, padded to 16 | Since F156, an aggregate's terms: an op (1: sum, 2: least, 3: greatest), a reserved byte and a field's position among its row's fields (2), each once |
 | Spec | Spec length, at an offset of the body that is a multiple of 16 | The table's archived `{Table}Scan`: its `R::Filters` and its `R::Projection`, the shapes a get carries ([Query Execution](../../tables/query-execution.md)), validated with bytecheck as that table's type in a buffer aligned to 16. The derive generates it ([W10](api.md#the-client)), so its layout moves with `CLIENT_WIRE_VERSION`, as a get's does |
 
 A request is at most ~~about 70 KiB (96 + 512 + 64 × 16 + 255 × 16 + 64 KiB)~~ about 134 KiB since
@@ -182,7 +184,8 @@ answer carries `STREAMED` exactly when the body's length is not zero.
 | 56..64 | From memory | Bytes read from resident partitions |
 | 64..72 | From archives | Bytes read from archive files |
 | 72..76 | On the shard | Microseconds from its admission to its answer |
-| 76..80 | Reserved | Zero |
+| 76..78 | ~~Reserved~~ Values | ~~Zero~~ How many terms' values an aggregate's answer holds, its page's terms; zero for any other body (F156) |
+| 78..80 | Reserved | Zero |
 
 Then, in this order:
 
@@ -191,11 +194,12 @@ Then, in this order:
 | Groups | 16 each | A group (8) and its boundary (8): the copy's applied index ~~at the page's first capture of the group~~ at the page's admission once its waits are done (M25's plan, 2026-11-15), which every capture of it in the page is at or past. Empty on a standalone node, which has no groups |
 | Refusals | 4 each | A requested tablet (2) and its code (2), ascending: `StaleTopology`, `Unavailable`, `Quarantined` or `HostedElsewhere` |
 | Map | 1 each, padded to 8 | With `MAP`, each requested tablet's group as its index in the groups section, ascending by tablet, or 255 for a tablet refused |
+| Values | 32 each | Since F156, each term's value over the rows the page kept, in its page's order: the value (16: an `i128`, or an `f64`'s bits in the low eight), the rows that had one (8), its flags (1: a value, a float) and seven reserved bytes. The count is `rows_out` |
 | Position | Position length | ~~Empty at M24~~ Since X19, how far into the partition at `reached` the page got when it handed that partition out part way: the last sort key handed out, at most 1,024 bytes |
 
 An answer that did not set `REACHED` covered nothing: every tablet it was asked was refused, or its
 deadline came first, and the client asks again as it did. An answer's head and sections are ~~under
-25 KiB~~ under 27 KiB with every section full and a position (F140).
+25 KiB~~ under 27 KiB with every section full and a position (F140), and half a KiB more with sixteen values (F156).
 
 #### A chunk
 

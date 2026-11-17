@@ -528,8 +528,12 @@ found).
 
 **After M25**, once scans run across a cluster:
 
-- **Aggregates pushed to the shards**, a count or a sum answered by each page as a partial, as
-  ScyllaDB's parallelized aggregation does ([W3](prior-art.md#scylladb)).
+- ✅ **Aggregates pushed to the shards**, a count or a sum answered by each page as a partial, as
+  ScyllaDB's parallelized aggregation does ([W3](prior-art.md#scylladb)). **Done** (2026-11-17,
+  [F156](../../features/shard-aggregates.md)): a count, and up to sixteen sums, leasts and greatests of fields
+  marked `#[shoal(aggregate)]`, each page answering its part in its frame and the client folding the pages it
+  accepts, behind wire 20, typed and as SHQL's `SCAN COUNT(*) ... FROM`. Items 429 and 430 were found and fixed
+  with it.
 - **A scan coordinated by a node**, for a client that is not Rust ([Q42](contract.md#questions-to-answer)).
 - **Scan work on executors of their own**, Q37 asked again then ([W7](isolation.md#cpu)); X17's and
   X18's cpu a partition at a ceiling's rate gave no reason to move it sooner.
