@@ -638,7 +638,8 @@ async fn archives_step(
     }
     drop(scan);
     moving.sort_by_key(|chain| (chain.base.archive, chain.base.offset));
-    let total_bytes: u64 = moving.iter().map(ChainEntry::bytes).sum();
+    // every record the step copies, a fields record's too (F155)
+    let total_bytes: u64 = moving.iter().map(ChainEntry::held_bytes).sum();
     // a redo: an archive the destination's map names is a copy that finished before the
     // crash, whose records count as moved since the crashed run never wrote its count down;
     // one it does not name is the partial the crash left, and goes before the copy is redone
@@ -671,6 +672,9 @@ async fn archives_step(
     let mut writer = dst.get_active_writer().await?;
     let mut records = 0u64;
     let mut bytes = 0u64;
+    // the chains whose fields records are copied after every whole record, each with its source's
+    // fields record, so the destination keeps them together as a merge writes them (F155)
+    let mut with_fields: Vec<(ChainEntry, ArchiveEntry)> = Vec::new();
     for chain in &moving {
         // every record of the partition's chain, its base first, then its pieces and fragments:
         // each read verified, written as a fresh record, and named in the destination's chain in
@@ -690,21 +694,46 @@ async fn archives_step(
             records += 1;
             bytes += u64::try_from(record.size).unwrap_or(u64::MAX);
         }
-        // the base, its pieces, then the fragments over them, over whatever the destination held
+        // the base, its pieces, then the fragments over them, over whatever the destination held:
+        // `records` never names a fields record, so none lands among the fragments a fold takes
         let base = copied.remove(0);
         let fragments = copied.split_off(chain.pieces.len());
+        let moved = ChainEntry {
+            base,
+            pieces: copied,
+            fragments,
+            fields: None,
+        };
+        // a partition with a fields record is named once its fields record is copied too
+        if let Some(fields) = chain.fields {
+            with_fields.push((moved, fields));
+            continue;
+        }
         let old = dst.chain_of(key).await?;
-        dst.set_chain(
-            ChainEntry {
-                base,
-                pieces: copied,
-                fragments,
-            },
-            old.as_ref(),
-        );
+        dst.set_chain(moved, old.as_ref());
         // a delta at its cap is written as a run no manifest names until the commit below, so a
         // crash before it leaves the destination's map as it was and the step is redone
         // ([F76](../../../docs/src/features/paged-archive-map.md))
+        dst.stage_if_full().await?;
+    }
+    // every fields record after every whole record, in key order, each read verified and written as
+    // a fresh record, then its partition named whole with it: copied as the bytes they are, since a
+    // rehome knows no row type (F155)
+    with_fields.sort_by_key(|(moved, _)| moved.base.key);
+    for (moved, fields) in with_fields {
+        let key = moved.base.key;
+        let payload = src.read_record(&fields).await?;
+        let offset = write_record(&mut writer, &payload[..]).await?;
+        records += 1;
+        bytes += u64::try_from(fields.size).unwrap_or(u64::MAX);
+        let copied = ArchiveEntry {
+            key,
+            archive: active,
+            offset,
+            size: fields.size,
+        };
+        let old = dst.chain_of(key).await?;
+        dst.set_chain(moved.with_fields(Some(copied)), old.as_ref());
         dst.stage_if_full().await?;
     }
     // the records durable before the map that names them

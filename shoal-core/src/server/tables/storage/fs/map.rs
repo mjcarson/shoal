@@ -373,6 +373,7 @@ pub enum MapIntentKinds {
     Remove,
     Chain,
     Pieces,
+    Fields,
 }
 
 /// An intent line for our map intent log
@@ -406,6 +407,12 @@ pub enum MapIntent {
     /// intent's root at its frame's end less the enum's size, and a larger enum would read every
     /// intent an older build logged eight bytes early, as no intent at all.
     Pieces(Box<LoggedPieces>),
+    /// A partition's whole chain with a fields record beside its base
+    /// ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+    ///
+    /// Boxed for `Pieces`' reason. A build before it reads a `Fields` frame as the end of the log,
+    /// which is why no node writes a fields record until `FIELDS_WIRE_VERSION` is activated.
+    Fields(Box<LoggedFields>),
 }
 
 /// A chain as a `Chain` intent logs it: a base of one record and its fragments
@@ -432,6 +439,22 @@ pub struct LoggedPieces {
     pub fragments: Vec<ArchiveEntry>,
 }
 
+/// A chain as a `Fields` intent logs it: a base, its pieces and fragments, and the fields record
+/// beside them (F155)
+///
+/// Never change its fields: the bytes are pinned by `a_logged_fields_chain_is_pinned`.
+#[derive(Debug, Archive, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct LoggedFields {
+    /// The partition's first record
+    pub base: ArchiveEntry,
+    /// The records its rows continue in after the base, in sort order
+    pub pieces: Vec<ArchiveEntry>,
+    /// The fragments written over the base and its pieces, oldest first
+    pub fragments: Vec<ArchiveEntry>,
+    /// The partition archived with the bytes its row keeps apart left out
+    pub fields: ArchiveEntry,
+}
+
 /// A partition written as a base record, the pieces its rows continue in, and the fragments merged
 /// over them since
 ///
@@ -440,6 +463,13 @@ pub struct LoggedPieces {
 /// sort order, with no tombstone, so every record a reader verifies or folds is bounded
 /// ([F133](../../../../../../docs/src/features/bounded-records.md)). Fragments lie over all of them
 /// ([F61](../../../../../../docs/src/features/fragmented-partitions.md)).
+///
+/// A partition of one record with nothing over it may have a fields record beside it: the same
+/// partition archived with the bytes its row keeps apart left out, which only a walk that asks for
+/// fields alone reads ([F155](../../../../../../docs/src/features/listing-fields-apart.md)). The base is
+/// always the whole partition, so every other reader reads it as it always did, and `records`,
+/// `is_single` and `bytes` are what a fold reads, never the fields record; `held_records` and
+/// `held_bytes` are what an archive holds of the partition, which a counter, a sweep or a move names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainEntry {
     /// The partition's first record: the whole partition when it has no pieces
@@ -448,6 +478,8 @@ pub struct ChainEntry {
     pub pieces: Vec<ArchiveEntry>,
     /// The fragments written over the base and its pieces, oldest first
     pub fragments: Vec<ArchiveEntry>,
+    /// The partition's fields record, beside a base of one record with nothing over it (F155)
+    pub fields: Option<ArchiveEntry>,
 }
 
 impl ChainEntry {
@@ -458,23 +490,65 @@ impl ChainEntry {
     /// * `base` - Its record
     #[must_use]
     pub fn single(base: ArchiveEntry) -> Self {
-        // no pieces and nothing written over it
+        // no pieces, nothing written over it and no fields record
         ChainEntry {
             base,
             pieces: Vec::new(),
             fragments: Vec::new(),
+            fields: None,
         }
     }
 
+    /// The same chain with a fields record beside it, or none
+    ///
+    /// # Arguments
+    ///
+    /// * `fields` - The fields record
+    #[must_use]
+    pub fn with_fields(mut self, fields: Option<ArchiveEntry>) -> Self {
+        // a fields record only ever lies beside a base of one record, as `fields_view` reads it
+        self.fields = fields;
+        self
+    }
+
+    /// The chain a walk of fields alone reads: its fields record as a partition of one record, or
+    /// none when it has none or anything lies over its base (F155)
+    #[must_use]
+    pub fn fields_view(&self) -> Option<ChainEntry> {
+        // a fields record beside pieces or fragments describes no partition a fold would make
+        if !self.pieces.is_empty() || !self.fragments.is_empty() {
+            return None;
+        }
+        self.fields.map(ChainEntry::single)
+    }
+
     /// Whether the partition is one record: no pieces and no fragments
+    ///
+    /// A fields record beside the base does not count: the base is the whole partition.
     #[must_use]
     pub fn is_single(&self) -> bool {
         // a chain of anything more is read and folded record by record
         self.pieces.is_empty() && self.fragments.is_empty()
     }
 
+    /// Every record an archive holds of the partition: what a fold takes, then its fields record
+    ///
+    /// What a counter of an archive's live bytes, a sweep's names and a move of its records read;
+    /// never what a fold reads, which is `records` (F155).
+    pub fn held_records(&self) -> impl Iterator<Item = &ArchiveEntry> {
+        // the fold's records first, the fields record last
+        self.records().chain(self.fields.iter())
+    }
+
+    /// The payload bytes of every record an archive holds of the partition, its fields record's too
+    #[must_use]
+    pub fn held_bytes(&self) -> u64 {
+        // what the partition takes of its archives
+        self.held_records().map(|record| record.size as u64).sum()
+    }
+
     /// Every record of the partition in the order a fold takes them: the base, its pieces, then its
-    /// fragments oldest first
+    /// fragments oldest first, and never its fields record
     pub fn records(&self) -> impl Iterator<Item = &ArchiveEntry> {
         // a fold of a piece adds its rows and a fragment's lays its own over them
         std::iter::once(&self.base)
@@ -506,11 +580,12 @@ impl ChainEntry {
 impl From<LoggedChain> for ChainEntry {
     /// A logged chain of a base of one record
     fn from(logged: LoggedChain) -> Self {
-        // nothing continues its base
+        // nothing continues its base, and it has no fields record
         ChainEntry {
             base: logged.base,
             pieces: Vec::new(),
             fragments: logged.fragments,
+            fields: None,
         }
     }
 }
@@ -523,19 +598,43 @@ impl From<LoggedPieces> for ChainEntry {
             base: logged.base,
             pieces: logged.pieces,
             fragments: logged.fragments,
+            fields: None,
+        }
+    }
+}
+
+impl From<LoggedFields> for ChainEntry {
+    /// A logged chain with a fields record beside its base
+    fn from(logged: LoggedFields) -> Self {
+        // every record as it was logged, the fields record beside them
+        ChainEntry {
+            base: logged.base,
+            pieces: logged.pieces,
+            fragments: logged.fragments,
+            fields: Some(logged.fields),
         }
     }
 }
 
 impl MapIntent {
     /// The intent that logs a partition's whole chain: `Chain` while its base is one record, so a
-    /// log holds the bytes it always held, and `Pieces` once it continues in pieces
+    /// log holds the bytes it always held, `Pieces` once it continues in pieces, and `Fields` once a
+    /// fields record lies beside it (F155)
     ///
     /// # Arguments
     ///
     /// * `chain` - The chain
     #[must_use]
     pub fn of_chain(chain: &ChainEntry) -> Self {
+        // a fields record has a form of its own, which no older build reads
+        if let Some(fields) = chain.fields {
+            return MapIntent::Fields(Box::new(LoggedFields {
+                base: chain.base,
+                pieces: chain.pieces.clone(),
+                fragments: chain.fragments.clone(),
+                fields,
+            }));
+        }
         // a base of one record logs as every chain logged before pieces
         if chain.pieces.is_empty() {
             return MapIntent::Chain(LoggedChain {
@@ -550,13 +649,14 @@ impl MapIntent {
         }))
     }
 
-    /// The chain a `Chain` or a `Pieces` intent logs, none for any other intent
+    /// The chain a `Chain`, a `Pieces` or a `Fields` intent logs, none for any other intent
     #[must_use]
     pub fn chain(&self) -> Option<ChainEntry> {
-        // either form of a whole chain
+        // any form of a whole chain
         match self {
             MapIntent::Chain(logged) => Some(ChainEntry::from(logged.clone())),
             MapIntent::Pieces(logged) => Some(ChainEntry::from((**logged).clone())),
+            MapIntent::Fields(logged) => Some(ChainEntry::from((**logged).clone())),
             MapIntent::DeleteArchive(_) | MapIntent::Entry(_) | MapIntent::Remove(_) => None,
         }
     }
@@ -593,6 +693,7 @@ impl MapIntent {
             MapIntent::Remove(_) => kind == MapIntentKinds::Remove,
             MapIntent::Chain(_) => kind == MapIntentKinds::Chain,
             MapIntent::Pieces(_) => kind == MapIntentKinds::Pieces,
+            MapIntent::Fields(_) => kind == MapIntentKinds::Fields,
         }
     }
 }
@@ -796,10 +897,11 @@ impl TabletUsage {
     /// * `key` - The partition's key
     /// * `chain` - Its chain
     fn add_chain(&mut self, key: u64, chain: &ChainEntry) {
-        // the partition by its base, then the bytes of every record after it
+        // the partition by its base, then the bytes of every record after it and of its fields
+        // record, which its archive holds too (F155)
         self.add(key, &chain.base);
         let tablet = crate::server::ring::Ring::tablet_of(key);
-        for record in chain.pieces.iter().chain(chain.fragments.iter()) {
+        for record in chain.pieces.iter().chain(chain.fragments.iter()).chain(chain.fields.iter()) {
             self.bytes[tablet] += u64::try_from(record.size).unwrap_or(u64::MAX);
         }
         // a chain is counted once, however long
@@ -815,10 +917,10 @@ impl TabletUsage {
     /// * `key` - The partition's key
     /// * `chain` - The chain it was counted with
     fn remove_chain(&mut self, key: u64, chain: &ChainEntry) {
-        // the partition by its base, then the bytes of every record after it
+        // the partition by its base, then the bytes of every record after it and of its fields record
         self.remove(key, &chain.base);
         let tablet = crate::server::ring::Ring::tablet_of(key);
-        for record in chain.pieces.iter().chain(chain.fragments.iter()) {
+        for record in chain.pieces.iter().chain(chain.fragments.iter()).chain(chain.fields.iter()) {
             self.bytes[tablet] = self.bytes[tablet]
                 .saturating_sub(u64::try_from(record.size).unwrap_or(u64::MAX));
         }
@@ -858,9 +960,10 @@ pub struct ArchiveContents {
     /// The partitions of one record whose record is in the archive
     ///
     /// A chained partition's base is never here: it is moved by folding its whole chain, since a
-    /// whole record in its place would end the chain.
+    /// whole record in its place would end the chain. Nor is one with a fields record, which is
+    /// moved with its chain so the fields record is made again or carried (F155).
     pub records: Vec<ArchiveEntry>,
-    /// The chains with any record in the archive, base, piece or fragment
+    /// The chains with any record in the archive, base, piece, fragment or fields record
     pub chains: Vec<ChainEntry>,
 }
 
@@ -1133,6 +1236,7 @@ impl ArchiveMap {
                 MapIntent::Entry(entry) => Some(entry.key),
                 MapIntent::Chain(chain) => Some(chain.base.key),
                 MapIntent::Pieces(chain) => Some(chain.base.key),
+                MapIntent::Fields(chain) => Some(chain.base.key),
                 MapIntent::Remove(key) => Some(*key),
                 MapIntent::DeleteArchive(_) => None,
             })
@@ -1150,11 +1254,11 @@ impl ArchiveMap {
                 None => Replayed::Other(intent),
             };
             let intent = match intent {
-                // a chain stands only if every record of it, each piece and fragment, reached its
-                // archive, so a chain a crash tore keeps the one before it
+                // a chain stands only if every record of it, each piece, fragment and its fields
+                // record, reached its archive, so a chain a crash tore keeps the one before it
                 Replayed::Chain(chain) => {
                     let whole = chain
-                        .records()
+                        .held_records()
                         .all(|record| within_archive(record, archive_dir, &mut lengths));
                     if !whole {
                         skipped += 1;
@@ -1164,9 +1268,9 @@ impl ArchiveMap {
                     // every archive a record of the chain lies in is one this shard has (item 339),
                     // a piece's as much as its base's, or an archive holding only pieces would be
                     // one no pass weighs and the sweep could take (F133), but one whose file is
-                    // gone (item 361)
+                    // gone (item 361), and a fields record's as much as either (F155)
                     let mut known = self.all_archives.borrow_mut();
-                    let archives = chain.records().map(|record| record.archive);
+                    let archives = chain.held_records().map(|record| record.archive);
                     known.extend(archives.filter(|archive| on_disk(archive, &lengths)));
                     drop(known);
                     self.apply_change(key, current.get(&key), Change::Set(chain.clone()));
@@ -1204,8 +1308,8 @@ impl ArchiveMap {
                     self.apply_change(key, current.get(&key), Change::Removed);
                     current.remove(&key);
                 }
-                // replayed above, as either form of a chain
-                MapIntent::Chain(_) | MapIntent::Pieces(_) => {}
+                // replayed above, as any form of a chain
+                MapIntent::Chain(_) | MapIntent::Pieces(_) | MapIntent::Fields(_) => {}
             }
         }
         // say so if a crash had left the log naming records that never reached disk
@@ -1258,11 +1362,12 @@ impl ArchiveMap {
             }
         }
         // and every record's bytes off the archive it is in, onto the new one's: a piece's as much as
-        // a base's, since an archive the counters call empty is deleted by the next pass (F133)
+        // a base's, since an archive the counters call empty is deleted by the next pass (F133), and
+        // a fields record's for the same reason (F155)
         {
             let mut archive_bytes = self.archive_bytes.borrow_mut();
             if let Some(old) = old {
-                for record in old.records() {
+                for record in old.held_records() {
                     let held = archive_bytes.entry(record.archive).or_default();
                     *held = held.saturating_sub(record_footprint(record.size));
                     if *held == 0 {
@@ -1271,7 +1376,7 @@ impl ArchiveMap {
                 }
             }
             if let Change::Set(chain) = &change {
-                for record in chain.records() {
+                for record in chain.held_records() {
                     *archive_bytes.entry(record.archive).or_default() +=
                         record_footprint(record.size);
                 }
@@ -1283,8 +1388,8 @@ impl ArchiveMap {
 
     /// Update the location for a partition, ending whatever chain it had
     ///
-    /// The record is the whole partition: any pieces and fragments it had are dropped from the map,
-    /// so this is only ever called for a record that holds every row
+    /// The record is the whole partition: any pieces, fragments and fields record it had are dropped
+    /// from the map, so this is only ever called for a record that holds every row
     /// ([F133](../../../../../../docs/src/features/bounded-records.md)).
     ///
     /// # Arguments
@@ -1453,7 +1558,7 @@ impl ArchiveMap {
         }
         let mut scan = self.scan_all();
         while let Some((_, chain)) = scan.next().await? {
-            if chain.is_single() {
+            if chain.is_single() && chain.fields.is_none() {
                 // a partition of one record goes with the archive its record is in
                 if archives.contains(&chain.base.archive) {
                     gathered
@@ -1466,9 +1571,10 @@ impl ArchiveMap {
             }
             // a chain goes with every archive any of its records is in, once each: a partition in
             // pieces as much as one with fragments, since moving its base alone as a whole record
-            // would drop its pieces from the map (F133)
+            // would drop its pieces from the map (F133), and one with a fields record, which a move
+            // of its base alone would leave named in an archive the pass then deletes (F155)
             let mut touched: Vec<Uuid> = chain
-                .records()
+                .held_records()
                 .map(|record| record.archive)
                 .filter(|archive| archives.contains(archive))
                 .collect();
@@ -1654,7 +1760,8 @@ impl ArchiveMap {
         let mut bytes: HashMap<Uuid, u64> = HashMap::new();
         let mut scan = self.scan_all();
         while let Some((_, chain)) = scan.next().await? {
-            for record in chain.records() {
+            // what the counters count: every record an archive holds, a fields record's too
+            for record in chain.held_records() {
                 *bytes.entry(record.archive).or_default() += record_footprint(record.size);
             }
         }
@@ -2727,6 +2834,7 @@ mod tests {
                     base: before,
                     pieces: Vec::new(),
                     fragments: vec![],
+                    fields: None,
                 }],
             )
             .await;
@@ -2792,6 +2900,7 @@ mod tests {
                     base: stale,
                     pieces: Vec::new(),
                     fragments: vec![],
+                    fields: None,
                 }],
             )
             .await;
@@ -2843,22 +2952,26 @@ mod tests {
                     base: at(1, 16),
                     pieces: Vec::new(),
                     fragments: vec![at(1, 200)],
+                    fields: None,
                 }),
                 MapIntent::of_chain(&ChainEntry {
                     base: at(1, 16),
                     pieces: Vec::new(),
                     fragments: vec![at(1, 200), at(1, 400)],
+                    fields: None,
                 }),
                 MapIntent::of_chain(&ChainEntry {
                     base: at(2, 600),
                     pieces: Vec::new(),
                     fragments: vec![at(2, 800)],
+                    fields: None,
                 }),
                 MapIntent::entry(2, archive, 1000, 100),
                 MapIntent::of_chain(&ChainEntry {
                     base: at(3, 1200),
                     pieces: Vec::new(),
                     fragments: vec![at(3, 1400)],
+                    fields: None,
                 }),
                 MapIntent::Remove(3),
             ] {
@@ -2877,7 +2990,8 @@ mod tests {
                 Some(ChainEntry {
                     base: at(1, 16),
                     pieces: Vec::new(),
-                    fragments: vec![at(1, 200), at(1, 400)]
+                    fragments: vec![at(1, 200), at(1, 400)],
+                    fields: None,
                 })
             );
             // a whole record ended partition 2's chain
@@ -2886,7 +3000,8 @@ mod tests {
                 Some(ChainEntry {
                     base: at(2, 1000),
                     pieces: Vec::new(),
-                    fragments: vec![]
+                    fragments: vec![],
+                    fields: None,
                 })
             );
             // and a removal took partition 3 and its chain
@@ -2925,12 +3040,14 @@ mod tests {
                 base: at(16),
                 pieces: Vec::new(),
                 fragments: vec![at(200)],
+                fields: None,
             }));
             // the next fragment lies past the archive's end: a crash between its write and its sync
             log.extend_from_slice(&framed(&MapIntent::of_chain(&ChainEntry {
                 base: at(16),
                 pieces: Vec::new(),
                 fragments: vec![at(200), at(2048)],
+                fields: None,
             })));
             let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
             std::fs::write(&map.intent_path, &log).unwrap();
@@ -2989,6 +3106,7 @@ mod tests {
                 base: at(4 << 52, 4 * 128),
                 pieces: Vec::new(),
                 fragments: vec![at(4 << 52, 9200)],
+                fields: None,
             };
             let held = map.chain_of(4 << 52).await.expect("a lookup");
             log.extend_from_slice(&framed(&MapIntent::of_chain(&chain)));
@@ -3058,6 +3176,7 @@ mod tests {
                 base: at(3 << 52, kept, 1024),
                 pieces: Vec::new(),
                 fragments: vec![at(3 << 52, fragmented, 64)],
+                fields: None,
             })));
             log.extend_from_slice(&framed(&MapIntent::Entry(at(2 << 52, kept, 2048))));
             log.extend_from_slice(&framed(&MapIntent::DeleteArchive(deleted)));
@@ -3104,6 +3223,7 @@ mod tests {
                 base: at(3 << 52, kept, 1024),
                 pieces: Vec::new(),
                 fragments: vec![at(3 << 52, lost, 128)],
+                fields: None,
             })));
             let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
             let intent_path = map.intent_path.clone();
@@ -3154,6 +3274,7 @@ mod tests {
                 base: at(2, a, 1100, 2000),
                 pieces: Vec::new(),
                 fragments: vec![at(2, b, 16, 300)],
+                fields: None,
             };
             map.set_chain(chain.clone(), None);
             assert_eq!(map.chained_count(), 1);
@@ -3628,6 +3749,7 @@ mod tests {
             base: at(16, 900),
             pieces: Vec::new(),
             fragments: vec![at(1000, 40), at(2000, 41)],
+            fields: None,
         };
         // a chain of no pieces is logged as a `Chain`, byte for byte as the old build logged it
         let now = rkyv::to_bytes::<rkyv::rancor::Error>(&MapIntent::of_chain(&chain)).unwrap();
@@ -3652,6 +3774,7 @@ mod tests {
             base: at(16, 900),
             pieces: vec![at(1000, 1 << 20), at(2_048_592, 512)],
             fragments: vec![at(3_000_000, 40)],
+            fields: None,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&MapIntent::of_chain(&pieced)).unwrap();
         let read = rkyv::access::<super::ArchivedMapIntent, rkyv::rancor::Error>(&bytes)
@@ -3659,7 +3782,189 @@ mod tests {
             .expect("a chain in pieces reads");
         assert!(matches!(read, MapIntent::Pieces(_)));
         assert_eq!(read.chain(), Some(pieced));
+        // a chain with a fields record is a `Fields` intent, which round-trips with it (F155)
+        let fielded = ChainEntry::single(at(16, 900)).with_fields(Some(at(9000, 300)));
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&MapIntent::of_chain(&fielded)).unwrap();
+        let read = rkyv::access::<super::ArchivedMapIntent, rkyv::rancor::Error>(&bytes)
+            .and_then(rkyv::deserialize::<MapIntent, rkyv::rancor::Error>)
+            .expect("a chain with a fields record reads");
+        assert!(matches!(read, MapIntent::Fields(_)));
+        assert_eq!(read.chain(), Some(fielded));
     }
+
+    /// A `Fields` intent's chain is the bytes of its fields in their order, so a log written today
+    /// reads back the same tomorrow (F155)
+    #[test]
+    fn a_logged_fields_chain_is_pinned() {
+        use rkyv::{Archive, Serialize};
+        /// `LoggedFields` as it was first written
+        #[derive(Archive, Serialize)]
+        struct PinnedFields {
+            /// The base record
+            base: ArchiveEntry,
+            /// Its pieces
+            pieces: Vec<ArchiveEntry>,
+            /// The fragments over them
+            fragments: Vec<ArchiveEntry>,
+            /// The fields record
+            fields: ArchiveEntry,
+        }
+        let archive = Uuid::from_u128(0xfedc_ba98_7654_3210_fedc_ba98_7654_3210);
+        let at = |offset: u64, size: usize| ArchiveEntry {
+            key: 11,
+            archive,
+            offset,
+            size,
+        };
+        let logged = super::LoggedFields {
+            base: at(16, 16_720),
+            pieces: vec![],
+            fragments: vec![],
+            fields: at(1 << 20, 336),
+        };
+        let pinned = PinnedFields {
+            base: at(16, 16_720),
+            pieces: vec![],
+            fragments: vec![],
+            fields: at(1 << 20, 336),
+        };
+        let now = rkyv::to_bytes::<rkyv::rancor::Error>(&logged).unwrap();
+        let first = rkyv::to_bytes::<rkyv::rancor::Error>(&pinned).unwrap();
+        assert_eq!(now.as_slice(), first.as_slice());
+    }
+
+    /// A build from before fields records reads a `Fields` intent as no intent it knows, which is
+    /// why no node writes one until the fields wire is activated (F155)
+    ///
+    /// The mirror is the map's intent as it stood after pieces: the five variants it had.
+    #[test]
+    fn an_older_reader_stops_at_a_fields_intent() {
+        use rkyv::{Archive, Serialize};
+        /// A chain as `Chain` logs it
+        #[derive(Archive, Serialize)]
+        struct OldChain {
+            /// The base record
+            base: ArchiveEntry,
+            /// The fragments, oldest first
+            fragments: Vec<ArchiveEntry>,
+        }
+        /// A chain as `Pieces` logs it
+        #[derive(Archive, Serialize)]
+        struct OldPieces {
+            /// The base record
+            base: ArchiveEntry,
+            /// Its pieces
+            pieces: Vec<ArchiveEntry>,
+            /// The fragments over them
+            fragments: Vec<ArchiveEntry>,
+        }
+        /// The map's intent before fields records
+        #[derive(Archive, Serialize)]
+        #[allow(dead_code)]
+        enum OldIntent {
+            /// An archive deleted
+            DeleteArchive(Uuid),
+            /// A whole record
+            Entry(ArchiveEntry),
+            /// A partition pruned
+            Remove(u64),
+            /// A whole chain
+            Chain(OldChain),
+            /// A chain in pieces
+            Pieces(Box<OldPieces>),
+        }
+        let at = |offset: u64, size: usize| ArchiveEntry {
+            key: 3,
+            archive: Uuid::nil(),
+            offset,
+            size,
+        };
+        let chain = ChainEntry::single(at(16, 900)).with_fields(Some(at(9000, 300)));
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&MapIntent::of_chain(&chain)).unwrap();
+        // the archived intent kept its size, and an older reader refuses the new variant's frame
+        assert_eq!(
+            std::mem::size_of::<super::ArchivedMapIntent>(),
+            std::mem::size_of::<ArchivedOldIntent>()
+        );
+        assert!(rkyv::access::<ArchivedOldIntent, rkyv::rancor::Error>(&bytes).is_err());
+        // while every intent it knows reads as it did
+        let whole = rkyv::to_bytes::<rkyv::rancor::Error>(&MapIntent::of_chain(&ChainEntry::single(at(16, 900)))).unwrap();
+        assert!(rkyv::access::<ArchivedOldIntent, rkyv::rancor::Error>(&whole).is_ok());
+    }
+
+    /// A partition's fields record is replayed with its chain or not at all, counted in its
+    /// archive's bytes, its archive known, gathered as a chain, kept by a commit and an open, and
+    /// dropped with its bytes by a whole record set over it (F155)
+    #[test]
+    fn a_partition_with_a_fields_record_is_replayed_counted_gathered_and_saved() {
+        use super::record_footprint;
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let conf = table_conf(&temp_dir, ArchiveMapConf::default()).await;
+            committed(&conf, &[]).await;
+            // the base in a, its fields record in b alone
+            let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+            for archive in [a, b] {
+                std::fs::write(conf.get_archive_path("T").join(archive.to_string()), vec![1u8; 8192]).unwrap();
+            }
+            let at = |key: u64, archive: Uuid, offset: u64, size: usize| ArchiveEntry {
+                key,
+                archive,
+                offset,
+                size,
+            };
+            let fielded = ChainEntry::single(at(5, a, 16, 4000)).with_fields(Some(at(5, b, 16, 300)));
+            // a fields record past its archive's end, as a crash before its sync would leave it
+            let torn = ChainEntry::single(at(5, a, 4100, 2000)).with_fields(Some(at(5, b, 9000, 300)));
+            let mut log = Vec::new();
+            for intent in [MapIntent::of_chain(&fielded), MapIntent::of_chain(&torn)] {
+                log.extend_from_slice(&framed(&intent));
+            }
+            // replayed twice, as a log folded into a map whose deletion a crash stopped is
+            let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            std::fs::write(&map.intent_path, [log.clone(), log].concat()).unwrap();
+            map.close_all().await.expect("a close");
+            let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("the map loads");
+            // the torn chain is skipped, and the one before it stands with its fields record
+            assert_eq!(map.chain_of(5).await.expect("a lookup"), Some(fielded.clone()));
+            // the archive holding the fields record alone is known and counted, so no pass or sweep
+            // takes it while the chain names it
+            assert!(map.all_archives.borrow().contains(&b));
+            assert_eq!(map.archive_bytes().get(&b).copied(), Some(record_footprint(300)));
+            assert_eq!(map.archive_bytes(), map.archive_bytes_by_pass().await.expect("a pass"));
+            // the tablet counts the partition once, the fields record's bytes beside its base's, and
+            // no chain: a fields record is no fragment
+            let usage = map.tablet_usage();
+            assert_eq!(usage, map.tablet_usage_by_pass().await.expect("a pass"));
+            assert_eq!(usage.bytes.iter().sum::<u64>(), 4300);
+            assert_eq!(usage.partitions.iter().sum::<u64>(), 1);
+            assert_eq!(usage.chained.iter().sum::<u64>(), 0);
+            // gathered as a chain for both archives, never as a record of its own
+            let gathered = map.gather(&HashSet::from([a, b])).await.expect("a gather");
+            assert!(gathered[&a].records.is_empty());
+            assert_eq!(gathered[&a].chains, vec![fielded.clone()]);
+            assert_eq!(gathered[&b].chains, vec![fielded.clone()]);
+            // what a fold reads is the base alone, and the fields view its fields record
+            assert!(fielded.is_single());
+            assert_eq!(fielded.records().count(), 1);
+            assert_eq!(fielded.held_records().count(), 2);
+            assert_eq!(fielded.fields_view(), Some(ChainEntry::single(at(5, b, 16, 300))));
+            // a commit and an open keep it, read back from the index's pages
+            let mut writer = map.compact_map().await.expect("a save");
+            writer.close().await.expect("a close");
+            map.close_all().await.expect("a close");
+            let reopened = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            assert_eq!(reopened.chain_of(5).await.expect("a lookup"), Some(fielded.clone()));
+            assert!(reopened.all_archives.borrow().contains(&b));
+            assert_eq!(reopened.archive_bytes(), reopened.archive_bytes_by_pass().await.expect("a pass"));
+            // a whole record set over it ends its fields record, and its bytes leave b
+            reopened.set_partition(5, at(5, a, 6200, 1500), Some(&fielded));
+            assert_eq!(reopened.chain_of(5).await.expect("a lookup").map(|chain| chain.fields), Some(None));
+            assert_eq!(reopened.archive_bytes().get(&b), None);
+            reopened.close_all().await.expect("a close");
+        });
+    }
+
 
     /// A partition in pieces is replayed whole or not at all, counted with every piece's bytes, its
     /// pieces' archives known and weighed, gathered as a chain, and kept by a commit and an open
@@ -3692,6 +3997,7 @@ mod tests {
                 base: at(5, a, 16, 1000),
                 pieces: vec![at(5, b, 16, 1000), at(5, b, 1040, 500)],
                 fragments: vec![],
+                fields: None,
             };
             let chained = ChainEntry {
                 fragments: vec![at(5, a, 2000, 300)],

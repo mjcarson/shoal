@@ -263,6 +263,7 @@ async fn write_records(
         base,
         pieces: written,
         fragments: Vec::new(),
+        fields: None,
     };
     // a whole record is an entry, and a partition in pieces its chain
     let intent = if chain.pieces.is_empty() {

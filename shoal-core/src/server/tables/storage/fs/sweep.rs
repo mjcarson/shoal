@@ -282,9 +282,10 @@ async fn read_known(
     let log = conf.get_archive_intent_path(table).join(name);
     if log.exists() {
         for intent in read_intents(&log).await? {
-            // every archive a chain's records are in, a piece's as much as its base's (F133)
+            // every archive a chain's records are in, a piece's as much as its base's (F133), and
+            // its fields record's (F155)
             if let Some(chain) = intent.chain() {
-                read.known.extend(chain.records().map(|record| record.archive));
+                read.known.extend(chain.held_records().map(|record| record.archive));
                 continue;
             }
             match intent {
@@ -294,7 +295,7 @@ async fn read_known(
                 MapIntent::DeleteArchive(id) => {
                     read.deleted.insert(id);
                 }
-                MapIntent::Remove(_) | MapIntent::Chain(_) | MapIntent::Pieces(_) => (),
+                MapIntent::Remove(_) | MapIntent::Chain(_) | MapIntent::Pieces(_) | MapIntent::Fields(_) => (),
             }
         }
     }
@@ -796,11 +797,13 @@ mod tests {
         on_executor(|| async {
             let dir = test_dir();
             let conf = table_conf(&dir).await;
-            // a commit that knows nothing, then an entry, a chain's fragment and a partition's
-            // pieces logged after it, a piece alone in its archive (F133)
+            // a commit that knows nothing, then an entry, a chain's fragment, a partition's pieces
+            // and a partition's fields record logged after it, a piece alone in its archive (F133)
+            // and a fields record alone in its own (F155)
             commit_map(&conf, "Shard-0", &[]).await;
             let (whole, base, fragment) = (write_archive(&conf), write_archive(&conf), write_archive(&conf));
             let (first, piece) = (write_archive(&conf), write_archive(&conf));
+            let (kept, fields) = (write_archive(&conf), write_archive(&conf));
             log_intents(
                 &conf,
                 "Shard-0",
@@ -810,18 +813,21 @@ mod tests {
                         base: entry(2, base),
                         pieces: vec![],
                         fragments: vec![entry(2, fragment)],
+                        fields: None,
                     }),
                     MapIntent::of_chain(&ChainEntry {
                         base: entry(3, first),
                         pieces: vec![entry(3, piece)],
                         fragments: vec![],
+                        fields: None,
                     }),
+                    MapIntent::of_chain(&ChainEntry::single(entry(4, kept)).with_fields(Some(entry(4, fields)))),
                 ],
             )
             .await;
             let swept = sweep_table(&conf, TABLE).await.expect("a sweep");
             assert_eq!((swept.candidates, swept.removed.len()), (0, 0));
-            assert_eq!(left(&conf), HashSet::from([whole, base, fragment, first, piece]));
+            assert_eq!(left(&conf), HashSet::from([whole, base, fragment, first, piece, kept, fields]));
         });
     }
 

@@ -14,6 +14,11 @@
 //! An entry's `fragments` counts every record after its base, and the top seven bits of its flags
 //! how many of those are pieces, which come first: a page written before pieces holds zero there,
 //! and reads as it always did ([F133](../../../../../../../docs/src/features/bounded-records.md)).
+//!
+//! The top bit of an entry's `first fragment` says its last later record is its fields record, the
+//! partition with the bytes its row keeps apart left out, counted in `fragments` like any other
+//! ([F155](../../../../../../../docs/src/features/listing-fields-apart.md)). A page holds at most 253
+//! later records, so no page written before it sets that bit, and every one reads as it always did.
 
 use gxhash::GxHasher;
 use std::collections::HashMap;
@@ -45,6 +50,12 @@ const PIECES_SHIFT: u32 = 1;
 
 /// The most pieces an entry's flags can count
 const MAX_PIECES: usize = (u8::MAX >> PIECES_SHIFT) as usize;
+
+/// The bit of an entry's first fragment that says its last later record is its fields record (F155)
+const FIELDS_BIT: u16 = 1 << 15;
+
+// a page's later records, every slot of it a fragment's, never reach the bit
+const _: () = assert!((PAGE_SIZE - HEADER_LEN) / FRAGMENT_LEN < FIELDS_BIT as usize);
 
 // a base and the most pieces a slot counts are the most records a merge writes a partition in
 const _: () = assert!(MAX_PIECES + 1 == super::super::map::MAX_BASE_RECORDS);
@@ -85,7 +96,9 @@ impl Change {
     pub fn encoded_len(&self) -> usize {
         match self {
             Change::Set(chain) => {
-                ENTRY_LEN + FRAGMENT_LEN * (chain.pieces.len() + chain.fragments.len())
+                ENTRY_LEN
+                    + FRAGMENT_LEN
+                        * (chain.pieces.len() + chain.fragments.len() + usize::from(chain.fields.is_some()))
             }
             Change::Removed => ENTRY_LEN,
         }
@@ -188,9 +201,13 @@ impl PageBuilder {
     /// * `change` - The change
     #[must_use]
     pub fn fits_alone(change: &Change) -> bool {
-        // a removal is a slot alone, and a chain has to fit as `chain_fits` says
+        // a removal is a slot alone, and a chain has to fit as `chain_fits` says, its fields record
+        // among its later records
         match change.chain() {
-            Some(chain) => chain_fits(chain.pieces.len(), chain.fragments.len()),
+            Some(chain) => chain_fits(
+                chain.pieces.len(),
+                chain.fragments.len() + usize::from(chain.fields.is_some()),
+            ),
             None => HEADER_LEN + change.encoded_len() <= PAGE_SIZE,
         }
     }
@@ -234,15 +251,19 @@ impl PageBuilder {
                     page[slot + 20..slot + 24]
                         .copy_from_slice(&saturate(chain.base.size).to_le_bytes());
                     // where its later records start among the page's, how many it has, and how
-                    // many of them are pieces, which a page that fits it can count (F133)
+                    // many of them are pieces, which a page that fits it can count (F133), the top
+                    // bit of the first saying the last of them is its fields record (F155)
                     let first = u16::try_from(fragments).unwrap_or(u16::MAX);
-                    page[slot + 24..slot + 26].copy_from_slice(&first.to_le_bytes());
-                    let later = chain.pieces.len() + chain.fragments.len();
+                    debug_assert!(first < FIELDS_BIT, "a page's later records never reach the fields bit");
+                    let marked = if chain.fields.is_some() { first | FIELDS_BIT } else { first };
+                    page[slot + 24..slot + 26].copy_from_slice(&marked.to_le_bytes());
+                    let later = chain.pieces.len() + chain.fragments.len() + usize::from(chain.fields.is_some());
                     page[slot + 26] = u8::try_from(later).unwrap_or(u8::MAX);
                     let pieces = u8::try_from(chain.pieces.len().min(MAX_PIECES)).unwrap_or(0);
                     page[slot + 27] = pieces << PIECES_SHIFT;
-                    // and each piece in sort order, then each fragment oldest first
-                    for fragment in chain.pieces.iter().chain(chain.fragments.iter()) {
+                    // and each piece in sort order, then each fragment oldest first, then its fields
+                    // record
+                    for fragment in chain.pieces.iter().chain(chain.fragments.iter()).chain(chain.fields.iter()) {
                         page[fragment_at..fragment_at + 8]
                             .copy_from_slice(&fragment.offset.to_le_bytes());
                         page[fragment_at + 8..fragment_at + 12]
@@ -408,33 +429,34 @@ impl<'a> PageView<'a> {
             size: u32::from_le_bytes(read4(&self.bytes[slot + 20..slot + 24])) as usize,
         };
         // and each record after it, from where the slot says they start: its pieces first, as
-        // many as its flags count, then its fragments
-        let first = usize::from(u16::from_le_bytes([
-            self.bytes[slot + 24],
-            self.bytes[slot + 25],
-        ]));
+        // many as its flags count, then its fragments, then its fields record when the first's top
+        // bit says it has one (F155)
+        let raw = u16::from_le_bytes([self.bytes[slot + 24], self.bytes[slot + 25]]);
+        let first = usize::from(raw & !FIELDS_BIT);
         let count = usize::from(self.bytes[slot + 26]);
-        let pieces = usize::from(self.bytes[slot + 27] >> PIECES_SHIFT).min(count);
+        let has_fields = raw & FIELDS_BIT != 0 && count > 0;
+        let folded = count - usize::from(has_fields);
+        let pieces = usize::from(self.bytes[slot + 27] >> PIECES_SHIFT).min(folded);
         let start = HEADER_LEN + self.count * ENTRY_LEN + first * FRAGMENT_LEN;
-        let mut fragments: Vec<ArchiveEntry> = (0..count)
-            .map(|at| {
-                let fragment = start + at * FRAGMENT_LEN;
-                ArchiveEntry {
-                    key,
-                    offset: u64::from_le_bytes(read8(&self.bytes[fragment..fragment + 8])),
-                    archive: archive(u32::from_le_bytes(read4(
-                        &self.bytes[fragment + 8..fragment + 12],
-                    ))),
-                    size: u32::from_le_bytes(read4(&self.bytes[fragment + 12..fragment + 16]))
-                        as usize,
-                }
-            })
-            .collect();
+        // one later record where its slot lies
+        let later = |at: usize| {
+            let fragment = start + at * FRAGMENT_LEN;
+            ArchiveEntry {
+                key,
+                offset: u64::from_le_bytes(read8(&self.bytes[fragment..fragment + 8])),
+                archive: archive(u32::from_le_bytes(read4(&self.bytes[fragment + 8..fragment + 12]))),
+                size: u32::from_le_bytes(read4(&self.bytes[fragment + 12..fragment + 16])) as usize,
+            }
+        };
+        // the records a fold takes, collected without an allocation when there are none
+        let mut fragments: Vec<ArchiveEntry> = (0..folded).map(later).collect();
         let pieces = fragments.drain(..pieces).collect();
+        let fields = has_fields.then(|| later(folded));
         Change::Set(ChainEntry {
             base,
             pieces,
             fragments,
+            fields,
         })
     }
 }
@@ -517,6 +539,7 @@ mod tests {
                     base: at(3, a, 16, 700),
                     pieces: vec![],
                     fragments: vec![],
+                    fields: None,
                 }),
             ),
             (9, Change::Removed),
@@ -526,6 +549,7 @@ mod tests {
                     base: at(12, b, 4096, 9000),
                     pieces: vec![],
                     fragments: vec![at(12, a, 800, 40), at(12, b, 99_999, 41)],
+                    fields: None,
                 }),
             ),
             // a partition in pieces, and one in pieces with fragments over them (F133)
@@ -535,6 +559,7 @@ mod tests {
                     base: at(13, a, 20_000, 1 << 20),
                     pieces: vec![at(13, a, 1_068_592, 1 << 20), at(13, b, 16, 512)],
                     fragments: vec![],
+                    fields: None,
                 }),
             ),
             (
@@ -543,6 +568,7 @@ mod tests {
                     base: at(14, b, 3_000_000, 1 << 20),
                     pieces: vec![at(14, b, 4_048_592, 900_000)],
                     fragments: vec![at(14, a, 7, 33), at(14, a, 77, 34), at(14, b, 777, 35)],
+                    fields: None,
                 }),
             ),
             (
@@ -551,6 +577,7 @@ mod tests {
                     base: at(u64::MAX, a, 1, 2),
                     pieces: vec![],
                     fragments: vec![],
+                    fields: None,
                 }),
             ),
         ];
@@ -600,6 +627,7 @@ mod tests {
             },
             pieces: vec![],
             fragments: vec![],
+            fields: None,
         });
         let mut builder = PageBuilder::default();
         let mut key = 0;
@@ -620,6 +648,7 @@ mod tests {
                 base: record,
                 pieces: vec![record; pieces],
                 fragments: vec![record; fragments],
+                fields: None,
             })
         };
         assert!(!PageBuilder::fits_alone(&chain(0, 300)));
@@ -629,6 +658,121 @@ mod tests {
         assert!(PageBuilder::fits_alone(&chain(127, 16)));
         assert!(!PageBuilder::fits_alone(&chain(128, 0)));
         assert!(!PageBuilder::fits_alone(&chain(127, 127)));
+        // a fields record is one more later record, counted as the fragments are (F155)
+        let with_fields = |pieces: usize, fragments: usize| match chain(pieces, fragments) {
+            Change::Set(held) => Change::Set(held.with_fields(Some(record))),
+            Change::Removed => Change::Removed,
+        };
+        assert_eq!(with_fields(0, 0).encoded_len(), entry.encoded_len() + 16);
+        assert!(PageBuilder::fits_alone(&with_fields(0, 0)));
+        // a page holds 253 later records beside one slot: a fields record past them is refused
+        assert!(PageBuilder::fits_alone(&chain(127, 126)));
+        assert!(!PageBuilder::fits_alone(&with_fields(127, 126)));
+    }
+
+    /// A partition's fields record reads back as its fields record, beside a whole record and beside
+    /// pieces and fragments, and a chain without one leaves its slot as every page before it did
+    /// (F155)
+    #[test]
+    fn a_page_round_trips_fields_records() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let at = |key: u64, archive: Uuid, offset: u64, size: usize| ArchiveEntry {
+            key,
+            archive,
+            offset,
+            size,
+        };
+        let changes = vec![
+            // a whole record and a fields record in another archive, the case a merge writes
+            (5, Change::Set(ChainEntry::single(at(5, a, 16, 16_720)).with_fields(Some(at(5, b, 64, 336))))),
+            // a whole record alone, between two that have one
+            (6, Change::Set(ChainEntry::single(at(6, a, 17_000, 700)))),
+            // and a chain of pieces and fragments with one, which no writer makes but the page keeps
+            (
+                7,
+                Change::Set(
+                    ChainEntry {
+                        base: at(7, a, 20_000, 1 << 20),
+                        pieces: vec![at(7, a, 1_068_592, 1 << 20)],
+                        fragments: vec![at(7, b, 900, 41), at(7, b, 1_900, 42)],
+                        fields: None,
+                    }
+                    .with_fields(Some(at(7, b, 5_000, 300))),
+                ),
+            ),
+        ];
+        let mut builder = PageBuilder::default();
+        for (key, change) in &changes {
+            assert!(builder.fits(change));
+            builder.push(*key, change.clone());
+        }
+        let mut archives = ArchiveTable::default();
+        let bytes = builder.encode(&mut archives);
+        // every entry reads back as it was pushed
+        let page = Page::new(&bytes).expect("a good page");
+        let view = page.view();
+        for (key, change) in &changes {
+            let index = view.find(*key).expect("a key the page holds");
+            assert_eq!(&view.change(index, &archives.ids), change);
+        }
+        // the bit is set only where a fields record lies, its count of later records counting it
+        let slot = |index: usize| 16 + index * 28;
+        let first = |index: usize| u16::from_le_bytes([bytes[slot(index) + 24], bytes[slot(index) + 25]]);
+        assert_eq!(first(0), super::FIELDS_BIT, "a fields record is the first entry's only later record");
+        assert_eq!(bytes[slot(0) + 26], 1);
+        assert_eq!(first(1) & super::FIELDS_BIT, 0, "a record with no fields record sets no bit");
+        assert_eq!(bytes[slot(1) + 26], 0);
+        assert_eq!(first(2), super::FIELDS_BIT | 1, "the third entry's records start after the first's");
+        assert_eq!(bytes[slot(2) + 26], 4);
+        assert_eq!(bytes[slot(2) + 27], 1 << 1, "its pieces are counted as they were");
+    }
+
+    /// A page as a build before fields records encoded it reads back with none: its bytes, laid out
+    /// by hand, are what that build wrote (F155)
+    #[test]
+    fn a_page_written_before_fields_records_reads_as_it_did() {
+        let archive = Uuid::new_v4();
+        let mut archives = ArchiveTable::default();
+        let number = archives.number(archive);
+        // one entry, key 9, a base at 32 of 400 bytes and one fragment at 4096 of 50
+        let mut bytes = vec![0u8; PAGE_SIZE];
+        bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&1u16.to_le_bytes());
+        let slot = 16;
+        bytes[slot..slot + 8].copy_from_slice(&9u64.to_le_bytes());
+        bytes[slot + 8..slot + 16].copy_from_slice(&32u64.to_le_bytes());
+        bytes[slot + 16..slot + 20].copy_from_slice(&number.to_le_bytes());
+        bytes[slot + 20..slot + 24].copy_from_slice(&400u32.to_le_bytes());
+        bytes[slot + 24..slot + 26].copy_from_slice(&0u16.to_le_bytes());
+        bytes[slot + 26] = 1;
+        bytes[slot + 27] = 0;
+        let fragment = 16 + 28;
+        bytes[fragment..fragment + 8].copy_from_slice(&4096u64.to_le_bytes());
+        bytes[fragment + 8..fragment + 12].copy_from_slice(&number.to_le_bytes());
+        bytes[fragment + 12..fragment + 16].copy_from_slice(&50u32.to_le_bytes());
+        let checksum = super::page_checksum(&bytes);
+        bytes[..8].copy_from_slice(&checksum.to_le_bytes());
+        let page = Page::new(&bytes).expect("a good page");
+        let view = page.view();
+        let at = |offset: u64, size: usize| ArchiveEntry {
+            key: 9,
+            archive,
+            offset,
+            size,
+        };
+        let expected = Change::Set(ChainEntry {
+            base: at(32, 400),
+            pieces: vec![],
+            fragments: vec![at(4096, 50)],
+            fields: None,
+        });
+        assert_eq!(view.change(0, &archives.ids), expected);
+        // and the same chain encoded today is the same bytes
+        let mut builder = PageBuilder::default();
+        builder.push(9, expected);
+        let mut again = ArchiveTable::default();
+        again.number(archive);
+        assert_eq!(builder.encode(&mut again), bytes, "a chain with no fields record encodes as it always did");
     }
 
     /// The most pieces a page holds for one partition read back as pieces, and its fragments after
@@ -646,6 +790,7 @@ mod tests {
             base: at(16),
             pieces: (1..=127).map(|n| at(16 + n * (1 << 21))).collect(),
             fragments: (0..16).map(|n| at(1 << 40 | n)).collect(),
+            fields: None,
         });
         let mut builder = PageBuilder::default();
         assert!(builder.fits(&change));
