@@ -32971,6 +32971,227 @@ async fn a_scan_survives_a_copy_killed_under_a_page() -> Result<(), FixtureError
     Ok(())
 }
 
+/// Fold an aggregate of the notes, a count and the sum of their keys, page by page with each page's facts
+///
+/// # Arguments
+///
+/// * `scan` - The aggregate, started
+async fn aggregate_notes(
+    scan: &mut shoal::client::scans::Scan<'_, TestDbClient, shoal::aggregates::Partial>,
+) -> Result<(shoal::aggregates::Partial, Vec<shoal::client::scans::PageFacts>), FixtureError> {
+    let mut total = shoal::aggregates::Partial::empty(scan.terms());
+    let mut facts = Vec::new();
+    while let Some(page) = scan.next_page_with_facts().await {
+        let (partials, fact) = page.map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+        for partial in partials {
+            total.fold(&partial).expect("partials fold");
+        }
+        facts.push(fact);
+    }
+    Ok((total, facts))
+}
+
+/// The notes' count and the sum of their keys asked of every page
+fn notes_counted() -> shoal::aggregates::Aggregates<cluster::schema::NoteAggregate> {
+    shoal::aggregates::Aggregates::new().sum(cluster::schema::NoteAggregate::Key)
+}
+
+/// A cluster's aggregate counts and sums every note once, each tablet folded once from one copy, its pages
+/// answered over every member ([F156](../../docs/src/features/shard-aggregates.md))
+///
+/// Three nodes at a factor of three, two shards each, every wire version activated, six hundred notes. An
+/// aggregate of their count and the sum of their keys equals the client's own, and every tablet is finished
+/// once, by pages answered on all three nodes, no refusal and no page dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_counts_every_note_once_across_a_cluster() -> Result<(), FixtureError> {
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(2))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let keys: Vec<u64> = (0..600).collect();
+    write_notes_batch(&addr, &keys, "counted").await?;
+    let client = routed(&addr).await?;
+    let mut scan = client
+        .aggregate(cluster::schema::NoteScan::new(), notes_counted())
+        .start()
+        .await
+        .map_err(ok)?;
+    let (total, facts) = aggregate_notes(&mut scan).await?;
+    let stats = scan.stats();
+    assert_eq!(total.rows, 600, "{stats:?}");
+    let sum: i128 = keys.iter().map(|key| i128::from(*key)).sum();
+    assert_eq!(total.sum(cluster::schema::NoteAggregate::Key), Some(shoal::aggregates::Number::Int(sum)));
+    assert_eq!((stats.refused, stats.dropped, stats.rows), (0, 0, 0), "{stats:?}");
+    // every tablet finished once, by pages of every member
+    let mut tablets = std::collections::BTreeMap::new();
+    let mut nodes = std::collections::BTreeSet::new();
+    for page in &facts {
+        nodes.insert(page.node.expect("a cluster's page names its node"));
+        for read in page.tablets.iter().filter(|read| read.next.is_none()) {
+            *tablets.entry(read.tablet).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(tablets.len(), shoal::shared::placement::TABLET_COUNT, "a tablet was never finished");
+    assert!(tablets.values().all(|count| *count == 1), "a tablet was finished twice");
+    assert_eq!(nodes.len(), 3, "the aggregate's pages were answered by {nodes:?}");
+    Ok(())
+}
+
+/// An aggregate whose page was in flight on a copy that was killed folds its tablets from the other copies,
+/// every note once (F156)
+///
+/// As `a_scan_survives_a_copy_killed_under_a_page`: three nodes at a factor of three, ten notes in each of
+/// twenty-four tablets, what a scan of rows hands out of them the aggregate's measure. Node one holds every
+/// scan page it is asked before its reads; an aggregate of the tablets from any copy, in pages of little
+/// work, is folded until one of its pages waits there, and node one is killed under it. The aggregate folds
+/// on from the other copies to the scan's count and sum, counts the refusal, and has no page answered by
+/// node one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_survives_a_copy_killed_under_a_page() -> Result<(), FixtureError> {
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .detector_interval_ms(200)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let walked: std::collections::BTreeSet<u16> = (300..324).collect();
+    let writes = write_walked(&addr0, &walked, 10, 40_000).await?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    let client = routed(&addr0).await?;
+    let tablets: shoal::shared::protocol::scan::TabletSet = walked.iter().copied().collect();
+    // what a scan of rows hands out of the tablets, every note once
+    let mut rows = client.scan(cluster::schema::NoteScan::new()).tablets(tablets.clone()).start().await.map_err(ok)?;
+    let notes = keys_once(&pages_of(&mut rows, usize::MAX).await?);
+    assert_eq!(notes.len(), writes.len());
+    let sum: i128 = notes.iter().map(|key| i128::from(*key)).sum();
+    let victim = cluster.node_ids()[1].clone();
+    // node one holds every scan page before its reads
+    let held = cluster.node_mut(1).command("HOLD_WALK_READS Note scan on")?;
+    assert!(held.get("ok").is_some(), "{held}");
+    let mut scan = client
+        .aggregate(cluster::schema::NoteScan::new(), notes_counted())
+        .tablets(tablets)
+        .copies(Prefer::Voters)
+        .page(0, 0, 512)
+        .start()
+        .await
+        .map_err(ok)?;
+    // fold until a page of it waits on node one, then node one is killed under it
+    let mut total = shoal::aggregates::Partial::empty(scan.terms());
+    let mut facts = Vec::new();
+    loop {
+        let waiting = cluster.node_mut(1).command("HOLD_WALK_READS Note scan status")?["ok"]["waiting"]
+            .as_u64()
+            .unwrap_or(0);
+        if waiting > 0 {
+            break;
+        }
+        let (partials, fact) = scan
+            .next_page_with_facts()
+            .await
+            .expect("the aggregate ended before any page of it reached node one")
+            .map_err(ok)?;
+        for partial in partials {
+            total.fold(&partial).expect("partials fold");
+        }
+        facts.push(fact);
+    }
+    cluster.kill(1)?;
+    let (rest, more) = aggregate_notes(&mut scan).await?;
+    total.fold(&rest).expect("partials fold");
+    facts.extend(more);
+    let stats = scan.stats();
+    // every note once, from the copies left
+    assert_eq!(total.rows, notes.len() as u64, "{stats:?}");
+    assert_eq!(total.sum(cluster::schema::NoteAggregate::Key), Some(shoal::aggregates::Number::Int(sum)));
+    assert!(stats.refused > 0, "the killed copy's page was never asked again: {stats:?}");
+    assert!(
+        facts.iter().all(|facts| facts.node.map(|node| node.to_string()) != Some(victim.clone())),
+        "a page was answered by the killed copy"
+    );
+    Ok(())
+}
+
+/// A cluster answers no aggregate before its aggregates' wire version is activated, though it answers
+/// scans of rows, and answers one once it is (F156)
+///
+/// One node at a factor of one, twenty notes written, the scans' wire version activated and the
+/// aggregates' not: a scan of rows reads every note, and an aggregate, and a page asked raw, are refused
+/// `WireVersion` by name, no connection granted aggregates. Once it is activated the same client's
+/// aggregate counts every note.
+#[tokio::test(flavor = "multi_thread")]
+async fn aggregates_are_answered_only_once_their_wire_version_is_activated() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::{AGGREGATE_WIRE_VERSION, PROTOCOL_VERSION, SCAN_WIRE_VERSION};
+    let mut cluster = Cluster::builder().cluster(1, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    for key in 0..20u64 {
+        write_note(&addr, key, &format!("note-{key}")).await.map_err(ok)?;
+    }
+    // the version below the aggregates', which answers scans
+    let below = AGGREGATE_WIRE_VERSION - 1;
+    assert!(below >= SCAN_WIRE_VERSION);
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    wait_activated(&mut cluster, 0, below, Duration::from_secs(30))?;
+    let client = routed(&addr).await?;
+    let mut rows = client.scan(cluster::schema::NoteScan::new()).start().await.map_err(ok)?;
+    let mut read = 0;
+    while let Some(page) = rows.next_page().await {
+        read += page.map_err(ok)?.len();
+    }
+    assert_eq!(read, 20, "a scan of rows below the aggregates' version");
+    let refused = match client.aggregate(cluster::schema::NoteScan::new(), notes_counted()).start().await {
+        Ok(mut scan) => scan.total().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    assert!(
+        matches!(&refused, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })),
+        "an aggregate below its wire version was answered {refused:?}"
+    );
+    let mut raw_page = note_page(&[], None, Vec::new(), 0);
+    raw_page.body = shoal::shared::protocol::scan::ScanBody::Aggregate;
+    raw_page.layout = 0;
+    raw_page.spec = shoal::shared::traits::RkyvSupport::serialize(&cluster::schema::NoteScan::new().spec())
+        .expect("a spec archives")
+        .to_vec();
+    let raw = pinned(&addr).await.map_err(ok)?.ask_scan_page(&raw_page).await;
+    assert!(
+        matches!(&raw, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })),
+        "an aggregate's page below the version was answered {raw:?}"
+    );
+    // once it is activated the same client's aggregate counts every note
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {PROTOCOL_VERSION}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    wait_activated(&mut cluster, 0, PROTOCOL_VERSION, Duration::from_secs(30))?;
+    let total = client
+        .aggregate(cluster::schema::NoteScan::new(), notes_counted())
+        .start()
+        .await
+        .map_err(ok)?
+        .total()
+        .await
+        .map_err(ok)?;
+    assert_eq!(total.rows, 20);
+    assert_eq!(
+        total.sum(cluster::schema::NoteAggregate::Key),
+        Some(shoal::aggregates::Number::Int((0..20).sum()))
+    );
+    Ok(())
+}
+
 /// A scan whose tablets' set moves to another member part way reads them on from the copies the move
 /// leaves, every note once, held to the oracle ([F153](../../docs/src/features/cluster-scan-driver.md))
 ///

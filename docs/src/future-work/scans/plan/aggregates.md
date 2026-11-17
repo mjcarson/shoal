@@ -36,11 +36,12 @@ nodes:
     description: "`client.aggregate(..)` yields one partial an accepted page, folded where a rows scan hands its page out, so the checkpoint covers exactly what was folded."
   - id: "f156-cluster"
     title: "Aggregates across a cluster, every row once"
-    status: in-progress
+    status: done
     needs: ["f156-client"]
     docs: ["../milestones.md#beside-the-gates"]
   - id: "f156-shql"
     title: "SHQL's aggregates, shoalctl and the example"
+    status: in-progress
     needs: ["f156-client"]
     docs: ["../milestones.md#beside-the-gates"]
   - id: "f156-bench"

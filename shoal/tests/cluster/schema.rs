@@ -40,8 +40,8 @@ pub struct Row {
 #[rkyv(derive(Debug))]
 #[shoal_table(db = "TestDb")]
 pub struct Note {
-    /// The partition key
-    #[shoal(partition)]
+    /// The partition key, which an aggregate may sum (F156)
+    #[shoal(partition, aggregate)]
     pub key: u64,
     /// What the note says, which a conditional write can expect
     /// ([F68](../../../docs/src/features/conditional-writes.md))
