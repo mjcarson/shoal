@@ -65,6 +65,11 @@ where
                 if entry.object == object && entry.state.live {
                     return Ok((self.done(entry, crc), None));
                 }
+                // and one that committed and was replaced or deleted since is never made current
+                // again over what came after it, as a striped put's is not (item 424)
+                if entry.state.retires(object) {
+                    return Ok((self.retired_refusal(), None));
+                }
             }
             // the entry this put makes, the row's other entries untouched
             let entry = self.made(current, object, bytes.len() as u64, Some(bytes.to_vec()));
@@ -111,18 +116,7 @@ where
         match self.register(key, object).await? {
             Registered::Done(entry) => return Ok((self.done(&entry, op.checksum), None)),
             Registered::InFlight => {}
-            Registered::Retired => {
-                return Ok((
-                    self.refused(
-                        ObjectOutcome::Gone,
-                        format!(
-                            "this put to {} was given up or replaced before it committed; put it again under a new identity",
-                            op.path
-                        ),
-                    ),
-                    None,
-                ))
-            }
+            Registered::Retired => return Ok((self.retired_refusal(), None)),
         }
         // 2. the chunks, through a pipeline on an object executor, where each stripe's placement
         // group's state as this shard last read it names them
@@ -658,6 +652,19 @@ where
                 _ => return,
             }
         }
+    }
+
+    /// The refusal of a put whose object its entry retired: given up before it committed, or
+    /// replaced or deleted after, and never made current again under its id, inline or striped
+    /// (item 424)
+    fn retired_refusal(&self) -> crate::shared::protocol::object::ObjectAnswer {
+        self.refused(
+            ObjectOutcome::Gone,
+            format!(
+                "this put to {} was given up, or replaced or deleted after it committed; put it again under a new identity",
+                self.op.path
+            ),
+        )
     }
 
     /// The entry a write leaves for its object, over the one at the path if there is one

@@ -792,6 +792,62 @@ async fn retried_write_across_frames_is_the_same_write() -> Result<(), TestError
     Ok(())
 }
 
+/// A put whose answer was lost, sent again under its identity after a newer put replaced it or a
+/// delete removed it, is refused `Gone` and leaves the path as the newer write left it, held inline
+/// as it is striped
+/// ([Resolved #424](../../docs/src/appendix/resolved/inline-put-retry-after-replace.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_retry_of_a_replaced_put_is_refused() -> Result<(), TestError> {
+    // an inline object on a node of no devices, then a striped one on a node with them
+    let Node {
+        _dir, pool, client, ..
+    } = node().await?;
+    late_retry_is_refused(&client, "late/inline.png", 4 << 10).await?;
+    drop(client);
+    pool.exit()?;
+    let striped = striped_node(2, 2).await?;
+    late_retry_is_refused(&striped.node.client, "late/striped.png", 64 << 10).await?;
+    striped.node.pool.exit()?;
+    Ok(())
+}
+
+/// Put an object under an identity, replace it under another, then send the first put again; and
+/// put one under an identity, delete it, then send that put again
+///
+/// # Arguments
+///
+/// * `client` - A client of the node
+/// * `path` - The object's path
+/// * `len` - How many bytes each put holds
+async fn late_retry_is_refused(client: &Shoal<MediaClient>, path: &str, len: usize) -> Result<(), TestError> {
+    let posters = client.bucket::<Posters>();
+    let first = bytes(len, 11);
+    let newer = bytes(len, 12);
+    // a put under its identity, then a newer put under another, which retires the first
+    let options = PutOptions::default().identity(Uuid::now_v7());
+    let put = posters.put_with(path, &first, &options).await?;
+    let replaced = posters.put(path, &newer).await?;
+    assert_ne!(replaced.object, put.object);
+    // the first put sent again, as a client whose answer was lost sends it
+    let late = posters.put_with(path, &first, &options).await.unwrap_err();
+    assert_eq!(outcome(&late), Some(ObjectOutcome::Gone), "{late:?}");
+    // the newer object is still the one at the path, its bytes and its id
+    let stat = posters.stat(path).await?;
+    assert_eq!(stat.object, replaced.object, "a late retry made a replaced object current again");
+    assert_eq!(posters.get(path).await?.1, newer);
+    // a put under its identity, then a delete of what it made, then the put sent again
+    let deleted = format!("{path}.deleted");
+    let options = PutOptions::default().identity(Uuid::now_v7());
+    posters.put_with(&deleted, &first, &options).await?;
+    posters.delete(&deleted).await?;
+    let late = posters.put_with(&deleted, &first, &options).await.unwrap_err();
+    assert_eq!(outcome(&late), Some(ObjectOutcome::Gone), "{late:?}");
+    // the path is still deleted
+    let nothing = posters.stat(&deleted).await.unwrap_err();
+    assert_eq!(outcome(&nothing), Some(ObjectOutcome::NotFound), "a late retry made a deleted object current again: {nothing:?}");
+    Ok(())
+}
+
 /// A write in place or an append says where its bytes went whether its object is held inline or
 /// striped, and so does an append that moves an inline object to stripes
 /// ([Resolved #425](../../docs/src/appendix/resolved/inline-write-offset.md))

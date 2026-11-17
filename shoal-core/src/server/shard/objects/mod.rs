@@ -1068,11 +1068,14 @@ where
         })
     }
 
-    /// Delete the object: drop its entry, and its row with it when it was the last one
+    /// Delete the object: retire its id in its entry, which reclamation removes once the id is
+    /// forgotten, and its row with it when it was the last one
     ///
     /// A delete of a path with no object is done: a retry of a delete whose answer was lost is
     /// the same delete. A deleted object's id is retired here, with how far its stripes reach, and
-    /// reclamation removes its stripes and then the entry (M20).
+    /// reclamation removes its stripes and then the entry (M20). An object held inline is retired
+    /// too, so a late retry of the put that made it is refused rather than made current again;
+    /// its entry keeps none of its bytes (item 424).
     async fn delete(&self) -> Outcome {
         let op = &self.op;
         let key = self.key();
@@ -1085,51 +1088,39 @@ where
                 return Ok((gone(op, None), None));
             };
             let removed = row.entries[at].clone();
-            // an entry whose objects have stripes stays, retired, until reclamation removes them;
-            // an inline one goes with its row
-            let has_stripes = removed.inline.is_none() && removed.object != 0
-                || !removed.state.retired.is_empty()
-                || removed.state.replacing.is_some();
-            let query = if has_stripes {
-                if !removed.state.live && removed.state.replacing.is_none() {
-                    return Ok((gone(op, None), None));
-                }
-                let mut entries = row.entries.clone();
-                let entry = &mut entries[at];
-                // retired with how far their stripes reach, for reclamation to name each (M20)
-                if entry.state.live && entry.object != 0 {
-                    let current = entry.as_retired();
-                    entry.state.retire(current);
-                }
-                if let Some(replacing) = entry.state.replacing.take() {
-                    entry.state.retire(replacing);
-                }
-                entry.state.live = false;
-                entry.object = 0;
-                entry.content_version += 1;
-                entry.modified_ms = now_ms();
-                self.meta.ops.replace(
-                    ObjectRow {
-                        key,
-                        version: row.version + 1,
-                        entries,
-                    },
-                    row.version,
-                )
-            } else if row.entries.len() == 1 {
-                self.meta.ops.remove(key, row.version)
-            } else {
-                let mut entries = row.entries.clone();
-                entries.remove(at);
-                self.meta.ops.replace(
-                    ObjectRow {
-                        key,
-                        version: row.version + 1,
-                        entries,
-                    },
-                    row.version,
-                )
-            };
+            // an entry deleted already, with nothing in flight, is this delete done before
+            if !removed.state.live && removed.state.replacing.is_none() {
+                return Ok((gone(op, None), None));
+            }
+            // the entry stays, its ids retired, until reclamation forgets them; a striped object's
+            // with how far its stripes reach, for reclamation to name each (M20), and an inline
+            // one's with none, so a put of it again is refused while it is retired (item 424)
+            let mut entries = row.entries.clone();
+            let entry = &mut entries[at];
+            if entry.state.live && entry.object != 0 {
+                let current = entry.as_retired();
+                entry.state.retire(current);
+            }
+            if let Some(replacing) = entry.state.replacing.take() {
+                entry.state.retire(replacing);
+            }
+            // nothing reads a deleted object's bytes again, so its entry stops carrying them through
+            // every commit of its row; it still says the object was held inline
+            if let Some(inline) = entry.inline.as_mut() {
+                *inline = Vec::new();
+            }
+            entry.state.live = false;
+            entry.object = 0;
+            entry.content_version += 1;
+            entry.modified_ms = now_ms();
+            let query = self.meta.ops.replace(
+                ObjectRow {
+                    key,
+                    version: row.version + 1,
+                    entries,
+                },
+                row.version,
+            );
             match self.meta.ask(query, None).await {
                 MetaAnswer::Written => {
                     let removed = removed.state.live.then_some(&removed);

@@ -238,6 +238,7 @@ flowchart TB
         I348["Item 348: a failed device's<br>left slice waits the grace"]
         I354["✅ Item 354: a move row's<br>premise failed by chance"]:::done
         I369["Item 369: a position missed<br>by a put after the moves"]
+        I424["✅ Item 424: a late inline put<br>made a replaced object current"]:::done
         I425["✅ Item 425: an inline write's<br>answer named offset 0"]:::done
         I426["✅ Item 426: a node of no store<br>reclaimed nothing"]:::done
         I427["Item 427: a storeless leader<br>keeps striped retirements"]
@@ -324,11 +325,12 @@ no gate waits on. ✅ [Item 354](../appendix/resolved/move-row-premise-by-chance
 in 4,096 otherwise; the row now puts until the spread holds. [Item 369](../appendix/known-issues.md#369-an_empty_group_moves_off_a_failed_device_without_a_slot-found-a-position-missed-among-its-puts-after-the-moves-under-load),
 found by F132's workspace run on 2026-11-06, is item 250's row counting one position missed among its puts
 after the moves, under load: a slow holder or a defect, which its next failure's logs tell apart.
-Items 425 to 427 were found on 2026-11-17 while the scans part kept a listing's fields apart from
-inline bytes, by reading the object layer's inline paths. ✅ [Item 425](../appendix/resolved/inline-write-offset.md),
-an inline write's answer naming offset 0, and ✅ [item 426](../appendix/resolved/reclaim-without-a-store.md), a node
-of no object store that reclaimed nothing, were reproduced and fixed that day.
-[Item 427](../appendix/known-issues.md#427-a-cluster-node-with-no-object-store-that-leads-objectmeta-groups-never-reclaims-their-striped-objects),
+Items 424 to 427 were found on 2026-11-17 while the scans part kept a listing's fields apart from
+inline bytes, by reading the object layer's inline paths. ✅ [Item 424](../appendix/resolved/inline-put-retry-after-replace.md),
+a late retry of an inline put that made a replaced or deleted object current again, ✅
+[item 425](../appendix/resolved/inline-write-offset.md), an inline write's answer naming offset 0, and ✅
+[item 426](../appendix/resolved/reclaim-without-a-store.md), a node of no object store that reclaimed nothing, were
+reproduced and fixed that day. [Item 427](../appendix/known-issues.md#427-a-cluster-node-with-no-object-store-that-leads-objectmeta-groups-never-reclaims-their-striped-objects),
 a cluster node of no store that leads a bucket's groups and so leaves their striped retirements waiting, is open.
 
 ~~A clone call in the glommio fork (optional, if X6 picks a clone)~~ fed M14 until 2026-10-04,

@@ -70,11 +70,15 @@ So the reclaimer names each stripe's key without walking the stripe table.
 A put registers its object in flight before any chunk is written (F86), and now:
 - **a put that commits retires the object it replaces**, with its extent, and any other put in flight
   at the path;
-- **a delete retires the object it deletes**;
+- **a delete retires the object it deletes**, ~~a striped one; an inline one's entry went with its
+  row~~ held inline or striped since [Resolved #424](../appendix/resolved/inline-put-retry-after-replace.md),
+  its entry kept, holding none of the object's bytes, until reclamation forgets the id;
 - **a try given up after a chunk may have been written retires its own id**. One given up before any
   was, because its placement could not be read, only stops naming it in flight;
 - **registration refuses an id its entry names retired**, by name (`Gone`): reclamation may be
-  removing what it wrote.
+  removing what it wrote. Since Resolved #424 an inline put refuses one too, which no registration
+  precedes: a late retry of a put that committed and was replaced or deleted since is never made
+  current again over what came after it.
 
 A try given up after writing is answered `Abandoned` (outcome 12) where its own outcome would be
 retried, since a retry under the same identity would only meet its retired id. A client that minted
