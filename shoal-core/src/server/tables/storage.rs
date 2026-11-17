@@ -679,6 +679,20 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
         }
     }
 
+    /// Tell every table's archives whether their merges write fields records, which their shard
+    /// decides once it has its map ([F155](../../../docs/src/features/listing-fields-apart.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `gate` - A standalone node's, or a cluster node's map
+    pub fn gate_fields_every(&self, gate: &crate::server::tables::storage::fs::map::FieldsGate) {
+        // the same gate for every table of the shard
+        for map in self.map.borrow().values() {
+            let ArchiveMapKinds::FileSystem(fs_map) = map;
+            fs_map.set_fields_gate(gate.clone());
+        }
+    }
+
     /// What every table's archives have seen of their own integrity, folded
     ///
     /// The reads are counted on each table's map, since that is what every reader of a

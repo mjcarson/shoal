@@ -3807,6 +3807,13 @@ where
                 (ring.clone(), ring, true, true, map, None)
             }
         };
+        // every table's merges write fields records on a standalone node, and on a cluster node once
+        // the map it holds has the fields wire activated, which a build before it cannot read (F155)
+        let fields_gate = match &peer_setup {
+            Some(_) => crate::server::tables::storage::fs::map::FieldsGate::Cluster(map.clone()),
+            None => crate::server::tables::storage::fs::map::FieldsGate::Standalone,
+        };
+        table_map.gate_fields_every(&fields_gate);
         // the object lane, which `start` tells every shard of (F80)
         let (meta_client, meta_client_rx) = objects::MetaClient::new(shard_id);
         // what every principal may do to each table: the committed grants and admins on a

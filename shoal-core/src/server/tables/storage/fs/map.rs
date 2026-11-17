@@ -358,6 +358,27 @@ pub struct ArchiveEntry {
     pub size: usize,
 }
 
+/// What decides whether a table's merges write fields records
+/// ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+#[derive(Clone)]
+pub enum FieldsGate {
+    /// A standalone node, whose archives no other build reads: always
+    Standalone,
+    /// A cluster node: once the map it holds has the fields wire activated
+    Cluster(crate::server::map::MapCell),
+}
+
+impl std::fmt::Debug for FieldsGate {
+    /// Which gate this is, without the map a cluster node's holds
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // the map is the shard's, and says nothing about the gate
+        match self {
+            FieldsGate::Standalone => formatter.write_str("Standalone"),
+            FieldsGate::Cluster(_) => formatter.write_str("Cluster"),
+        }
+    }
+}
+
 /// The most records a partition's whole rows are written in: its base and the pieces after it
 ///
 /// An index page's slot counts a partition's pieces in the seven bits its flags byte has free, so a
@@ -1064,6 +1085,10 @@ pub struct ArchiveMap {
     /// foreground reads in there; set once the shard's tables are made, and never on a node that
     /// answers no scans ([F119](../../../../../../docs/src/features/scan-pacing.md))
     pace: OnceCell<(Arc<TablePace>, usize)>,
+    /// Whether this table's merges write fields records, which its shard sets once it has its map:
+    /// a standalone node's always, a cluster node's once the fields wire is activated, and a map no
+    /// shard set never ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+    fields_gate: OnceCell<FieldsGate>,
     /// The bytes and partitions the index holds per tablet, kept as it changes
     ///
     /// A shard's replication report asks for it on every tick, and a pass over a map of millions
@@ -1135,6 +1160,7 @@ impl ArchiveMap {
             index,
             folder: Cell::new(None),
             pace: OnceCell::new(),
+            fields_gate: OnceCell::new(),
             usage: RefCell::new(usage),
             archive_bytes: RefCell::new(state.archive_bytes.into_iter().collect()),
             loaded_archives: RefCell::new(HashMap::with_capacity(1000)),
@@ -1630,6 +1656,33 @@ impl ArchiveMap {
     pub fn set_pace(&self, pace: Arc<TablePace>, slot: usize) {
         // set once as the shard's tables are made, so a second is the same device's again
         let _ = self.pace.set((pace, slot));
+    }
+
+    /// Tell this map whether its merges may write fields records, once its shard has its map (F155)
+    ///
+    /// # Arguments
+    ///
+    /// * `gate` - What decides it
+    pub fn set_fields_gate(&self, gate: FieldsGate) {
+        // set once as the shard starts, so a second is the same node's again
+        let _ = self.fields_gate.set(gate);
+    }
+
+    /// Whether a merge, a pass or an install of this table writes fields records now (F155)
+    ///
+    /// A map no shard gated - one opened offline, by a rehome or a test - writes none, and nor does
+    /// a cluster node before the fields wire is activated, since a build before it cannot read one.
+    #[must_use]
+    pub fn writes_fields(&self) -> bool {
+        // and a test can hold them back to read a table as a build before them wrote it
+        if crate::server::faults::fields_records_held() {
+            return false;
+        }
+        match self.fields_gate.get() {
+            None => false,
+            Some(FieldsGate::Standalone) => true,
+            Some(FieldsGate::Cluster(map)) => map.get().activated_wire >= crate::shared::protocol::FIELDS_WIRE_VERSION,
+        }
     }
 
     /// The pace of the device this table's archives are on, if this node paces its scans

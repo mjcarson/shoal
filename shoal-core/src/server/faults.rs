@@ -381,6 +381,26 @@ pub fn merges_held() -> bool {
     MERGES_HELD.load(Ordering::Acquire)
 }
 
+/// Whether every table's merges, passes and installs are held from writing fields records
+static FIELDS_RECORDS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold every table from writing fields records, or let them write again, so a test reads a table
+/// as a build before them wrote it beside one that has them
+/// ([F155](../../../docs/src/features/listing-fields-apart.md))
+///
+/// # Arguments
+///
+/// * `hold` - Whether to hold them
+pub fn hold_fields_records(hold: bool) {
+    FIELDS_RECORDS_HELD.store(hold, Ordering::Release);
+}
+
+/// Whether a test holds every table from writing fields records
+#[must_use]
+pub fn fields_records_held() -> bool {
+    FIELDS_RECORDS_HELD.load(Ordering::Acquire)
+}
+
 /// Fail the next segment merges before they read anything, so each is tried again
 ///
 /// A merge that fails before it writes is set aside and tried again after a backoff, as an
