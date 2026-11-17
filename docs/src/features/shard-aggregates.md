@@ -19,7 +19,9 @@ let total = client.aggregate_text("SCAN COUNT(*), AVG(vote_average) FROM Movie W
 
 Resident in process, a count of 200,000 rows took 0.120 s where a scan handing them out took 0.174 s. It took 19
 pages of no body, where the scan took 202 pages and 73 MB of answers. Archived, the scan class's pace through the
-device bounds both, and the count saved 4%.
+device bounds both, and the count saved 4%. On the lab's cluster the 970 EVOs' share of device time held both. A count
+of three million archived rows ran at 1.53 times a rows scan's rate, its pages a quarter as many and its nodes' cpu
+0.63 of the rows scan's, and the cell beside it kept its budget. A count of small records was no faster.
 
 ## Context
 
@@ -202,6 +204,9 @@ the first thing a caller asks.
 
 - **A count reads every row.** It is cheaper than a scan of rows by what it does not send or decode, not by what it
   reads. A count kept as a row is still the way to count often ([tradeoffs](../future-work/scans/tradeoffs.md)).
+- **Where its devices' share holds a scan, a count gains little.** On the lab both a rows scan and a count of archived
+  rows took the 970 EVOs' whole share of device time. A count ran at 1.53 times the rate on `Big`, from larger reads
+  and europa's pages, and at 1.02 times on `Keyword`'s small records ([on the lab](#on-the-lab)).
 - **A resident partition is still copied on the loop to be counted.** A count's resident pages pay the encode steps a
   page of rows does
   ([O184](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)).
@@ -272,7 +277,76 @@ Its read and write p99s are within too, the largest change the cluster arm's wri
 
 ### On the lab
 
-<!-- filled from the lab leg -->
+Big's capture on M23's harness and its side cluster `m23`: europa on the Optane at `lead_weight: 2`, titan and
+hyperion on their 970 EVOs, every row read from its archives after a restart. Side A scans `Big` through client pages
+(`--scan-path pages`, M25's default). Side B counts it the same way (`--scan-path count`, `SCAN COUNT(*)`). Both run
+from one worktree at e8db6c68, over eight side-rounds ABBA twice, every scan setting at its default (2026-11-17).
+The predictions were written before the run
+([predictions](../../../shoal-spike-scan/results/f156-lab/predictions.md); [the report](../../../shoal-spike-scan/results/f156-lab/big/report.md)
+and [each device's pace](../../../shoal-spike-scan/results/f156-lab/big/pace.md)). Medians and ranges of four rounds
+a side:
+
+| Figure | A, rows | B, count | B over A | Disjoint |
+| --- | --- | --- | --- | --- |
+| `Big` alone, partitions a second | 61,456 [61,300, 61,560] | 94,128 [93,609, 94,395] | 1.53 | yes |
+| The whole scan of `Big` beside the cell, s | 98.3 [82.1, 106.9] | 72.1 [63.4, 72.4] | 0.73 | yes |
+| Every node's cpu ms a 1,000 partitions, `Big` alone | 92.2 [91.7, 92.4] | 58.1 [58.0, 58.7] | 0.63 | yes |
+| Pages a million partitions, `Big` alone | 1,007 [1,005, 1,007] | 256 [254, 256] | 0.25 | yes |
+| Europa's share of the pages, `Big` alone | 0.431 [0.430, 0.433] | 0.550 [0.547, 0.558] | 1.28 | yes |
+| The Zen1 hosts' partitions a device read, `Big` alone | 23.5 [23.4, 23.5] | 33.4 [33.1, 33.6] | 1.42 | yes |
+| `Keyword` alone, partitions a second | 91,681 [81,580, 92,821] | 93,496 [89,460, 93,832] | 1.02 | no |
+| The cell's inserts a second beside the scan | 1,640 [1,610, 1,701] | 1,695 [1,647, 1,720] | 1.03 | no |
+| The cell's read p99 beside the scan, ms | 4.14 [3.28, 4.58] | 3.52 [3.24, 3.80] | 0.85 | no |
+| The cell's insert p99 beside the scan, ms | 34.9 [32.5, 36.0] | 33.1 [32.2, 34.7] | 0.95 | no |
+| The cell alone, inserts a second | 1,626 [1,597, 1,711] | 1,679 [1,651, 1,683] | 1.03 | no |
+| The Zen1 hosts' steps past 100 µs by the wall alone a 10,000, the cell beside `Big` | 5.9 [3.7, 8.9] | 2.4 [0, 3.5] | 0.40 | yes |
+
+**On the lab both sides are held by the same thing: the scan class's share of the 970 EVOs.** Over `Big` alone
+titan's and hyperion's scans took their whole 75 ms of device time a second on both sides (`scans.device_time`). They
+read about 19 MiB a second each on side A and 22 on side B. That is under the 30 MiB a second each link's share
+allows, so the rows scan was held by its devices, not its links. A count gains only what it reads more cheaply in
+the same share:
+- **More partitions a device read:** 33.4 against 23.5, its reads 40 KiB against 28. Its pages read to their work,
+  four times as far as a page of rows reads before its answer's megabyte.
+- **More of the pages answered by europa,** whose device was not at its share.
+
+Over `Keyword` the share binds harder. Titan's reads of its small records cost about 31 ns of device time a byte, against
+Big's 3.3 to 3.9. So 75 ms of device time buys about 2.3 MiB a second, and a count gains nothing.
+
+In process, where nothing paces a resident scan, a count was 1.45 times as fast. Archived, it was within 4%, as here.
+
+The predictions, held or missed on these figures:
+
+1. **Held: every row is counted once.** The whole scan beside the cell handed out 3,000,000 partitions in every
+   side-A round and counted 3,000,000 in every side-B round, by its event's done mark. The arm of `Big` alone keeps no
+   count for each whole scan, so the event decides it.
+2. **Missed: a count of `Big` alone was 1.53 times the rows scan's rate**, the ranges disjoint, but under the 1.8
+   times and the 95,000 a second predicted. The prediction assumed titan and hyperion were held by their links on
+   side A. They were held by their devices' share, as above. The walk's 131,000 a second (X38) had europa answer
+   0.69 of its pages. A count had it answer 0.55, its device below its share and its byte ceiling, its takes waiting
+   all the same
+   ([O187](../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages)).
+3. **Missed: a count of `Big` beside the cell took 0.73 of the rows scan's time**, 72.1 s against 98.3, disjoint, but
+   not under half nor under 55 s, for the same reason.
+4. **Held: europa answered 0.550 of a count's pages** with `Big` alone, against 0.431 of a rows scan's. That is
+   disjoint, and inside the 0.40 to 0.70 predicted.
+5. **Held: the cell keeps W7's budget beside a count as beside a scan of rows.** Beside a count its read p99 was
+   3.52 ms and its insert p99 33.1 ms, each median inside side A's ranges and the cell's inserts a second no fewer.
+   Its steps past 100 µs by the wall fell to 0.40 of side A's, disjoint.
+6. **Held: a count's pages carry no body.** Every side-B capture's scan bytes were zero, alone and beside the cell. A
+   count took a quarter of the pages: 256 a million partitions against 1,007, and 770 to 791 a whole scan against
+   3,025 to 3,035.
+7. **Missed: a count of `Keyword` alone was 1.02 times its rows scan's rate**, the ranges overlapping, not the 1.2 to
+   1.8 times predicted. Its rows scan sent 8.8 MiB a second, under a third of one link's share. On both sides titan's
+   and hyperion's scans took 72 to 75 ms of their 75 ms of device time a second, reading about 2.3 MiB of small
+   records. The prediction put the bound at the encode steps' copy of resident overlays. It was the devices' share,
+   which a count does not change.
+8. **Held: the cell alone is the same on both sides.** Its inserts were 1,626 against 1,679 a second, its read p99
+   5.09 against 4.69 ms and its insert p99 35.7 against 34.4 ms, none disjoint.
+
+Every round's first arm, the cell alone after the restart, had a few `NotLeader` writes while its groups elected.
+That was 6 to 15 in a warmup and up to 2 in a measured window, on both sides, as in M25's and X38's legs of the same
+capture. No scan arm of any round had one.
 
 ## Tests
 

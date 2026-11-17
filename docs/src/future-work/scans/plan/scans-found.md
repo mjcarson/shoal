@@ -248,6 +248,10 @@ nodes:
     optional: true
     needs: ["F156"]
     docs: ["../../../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions"]
+  - id: "O187"
+    title: "O187 What holds europa's share of a scan through client pages"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages"]
   - id: "I416"
     title: "Item 416: a member whose name failed to resolve once routed by endpoints"
     docs: ["../../../appendix/known-issues.md#416-a-member-whose-address-failed-to-resolve-once-is-routed-through-the-endpoints-until-its-address-changes"]

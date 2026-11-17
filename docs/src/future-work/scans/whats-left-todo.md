@@ -89,9 +89,11 @@ green: a merge writes a fields record beside each row of inline objects and a wa
 wire 19. Items 424 to 426, three defects of inline objects found on the way, were reproduced and fixed first, and
 item 427 filed; all four are the object storage plan's. Its lab run listed a bucket of 16 KiB objects 2.7 times as
 fast for fields alone on titan and found a put's cost within its ranges either side, and filed item 428, a slim
-capture's size, under *Found on the way, any time*. M26 waits on nothing but M25 now, which is done. **Aggregates
-pushed to the shards are under way since 2026-11-17**, drawn down to their steps under
-[Aggregates pushed to the shards](#aggregates-pushed-to-the-shards), with item 429, found while they were planned.
+capture's size, under *Found on the way, any time*. M26 waits on nothing but M25 now, which is done. ~~**Aggregates
+pushed to the shards are under way since 2026-11-17**~~ **Aggregates pushed to the shards are done** (2026-11-17,
+[F156](../../features/shard-aggregates.md)), drawn down to their steps under
+[Aggregates pushed to the shards](#aggregates-pushed-to-the-shards), with items 429 and 430, found and fixed on the
+way. Its lab leg filed O187 under *Found on the way, any time*.
 
 **The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
 on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node
@@ -757,6 +759,15 @@ its partial** (2026-11-17), its box green: its walks read as a page in rows does
 summing each partition's live rows, and the answer carries the partial in its frame. Its review found **item 430**, an
 answer with no body giving its connection's place back before it was written, fixed in the same change
 ([Resolved #430](../../appendix/resolved/empty-answers-hold-their-place.md)), its box green.
+
+**The client's fold, the cluster's rows, SHQL, shoalctl and the bench's `--scan-path count` followed the same day, and
+F156 is done**, every box green. On titan its reference cell stayed within its ranges on every arm. **Its lab leg** counted
+Big on M23's harness against a rows scan of it, ABBA over four rounds a side. It ran at 1.53 times the rate, from a
+quarter of the pages, and the cell kept its budget beside it. Both sides were held by the 970 EVOs' share of device
+time, so a count of Keyword's small records was no faster. It filed
+[O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages): europa answered
+less of a scan through client pages than of X38's walk, below its own share
+([on the lab](../../features/shard-aggregates.md#on-the-lab)).
 
 ```reef
 focus = "aggregates"

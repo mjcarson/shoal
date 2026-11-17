@@ -6323,3 +6323,15 @@ of four with its range:
 | **Blocks** | Nothing |
 | **Tradeoff** | A walk's partitions vector grows with the limit, held until the walk is folded |
 | **Benchmark** | None yet: a count of a table of one-row partitions, its walks a page counted |
+
+### O187. What holds europa's share of a scan through client pages
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [F156](../features/shard-aggregates.md#on-the-lab)'s lab leg (2026-11-17). Nothing is built for it, and nothing waits on it |
+| **Impact** | A scan of the lab's cluster through client pages is held by the Zen1 hosts' share of their 970 EVOs' time, so how soon it ends rests on how much of it europa answers. Over `Big` alone europa's scans read 43 to 51 MiB a second, its device busy about 29 ms of its 75 ms share a second and under half its 100 MiB byte ceiling, and its pages' takes waited all the same, 145 to 167 times a second for 28 to 39 ms each. It answered 0.43 of a rows scan's pages and 0.55 of a count's. X38's walk, through the bench's own driver, had it answer 0.69 at 131,000 partitions a second. Not followed: whether europa's lane runs dry before the Zen1 hosts' do and its streams steal too little (the bench records a tablet taken from another lane only on its own walk's path, never through client pages), or its takes wait their turn behind each other's ([item 355](resolved/scan-pages-served-in-turn.md)), which a take's wait counts too |
+| **Difficulty** | Unknown until its cause is found: the bench's client pages recording their steals first, then each member's streams' idle time and its takes' turns |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | None known. A change to how a client's driver deals or steals moves which copies a scan reads, which [Q38](../future-work/scans/copies-two-ways.md) settled |
+| **Benchmark** | `m23-lab.sh` with `BIG_ONLY=1 AB_SIDES=1`, `ab-report.py big` for each member's share of the pages and `ab-report.py pace` for each device's share |
