@@ -52,15 +52,15 @@ use self::cluster::{ClusterAsk, ClusterState, Judged};
 use super::cancel::{Canceller, ScanPlace};
 use super::{cancel_owed, receive_failed, retriable, routing, ClientMsg, Shoal, ShoalConnectionManager, Waiter};
 use shoal_proto::client::Errors;
-use shoal_proto::shared::checksum::crc64;
+use shoal_proto::shared::aggregates::{AggregateTerm, Aggregates, Partial};
 use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow, PARTITION_LAYOUT};
 use shoal_proto::shared::placement::{tablet_of, TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::protocol::scan::{
     PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
-    ScanPage, ScanTarget, ScanToken, TabletSet, TokenError, CLIENT_CAP_SCANS, SCAN_MAX_CURSORS,
-    SCAN_PAGES_A_CONNECTION,
+    ScanPage, ScanTarget, ScanToken, TabletSet, TokenError, CLIENT_CAP_SCANS, CLIENT_CAP_SCAN_AGGREGATES,
+    SCAN_MAX_CURSORS, SCAN_PAGES_A_CONNECTION,
 };
 use shoal_proto::shared::protocol::ProtocolError;
 use shoal_proto::shared::identity::{NodeId, TableId};
@@ -295,8 +295,14 @@ impl AskFront {
                 return Err(stalled("waiting for a connection with room for it"));
             };
             let (conn, place) = placed?;
-            // a connection not granted scans is sent no scan frame: its server would close it
-            if conn.caps & CLIENT_CAP_SCANS != 0 {
+            // a connection not granted scans is sent no scan frame, nor one not granted aggregates an
+            // aggregate's page: its server would close it (F156)
+            let needs = if page.body == ScanBody::Aggregate {
+                CLIENT_CAP_SCANS | CLIENT_CAP_SCAN_AGGREGATES
+            } else {
+                CLIENT_CAP_SCANS
+            };
+            if conn.caps & needs == needs {
                 break (conn, place);
             }
             // a cluster's node grants scans only once its scans' wire version is activated, so a
@@ -309,8 +315,8 @@ impl AskFront {
                     query_id: Some(page.page),
                     index: None,
                     code: ErrorCode::WireVersion,
-                    msg: "the server granted no scans on this connection: it predates them, its \
-                          cluster has not activated its scans' wire version, or this client takes no \
+                    msg: "the server granted no scans, or no aggregates, on this connection: it predates \
+                          them, its cluster has not activated their wire version, or this client takes no \
                           streams or cancels"
                         .to_owned(),
                 });
@@ -526,6 +532,9 @@ enum PageReader<T> {
     Typed(fn(ScanBody, AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>),
     /// A scan parsed from SHQL: the rows body, into each row's values
     Rows(fn(AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>),
+    /// An aggregate's: no body, its answer's count and values held to the terms its page asked, into one
+    /// partial a page ([F156](../../../../docs/src/features/shard-aggregates.md))
+    Aggregate(fn(&ScanAnswer, &[AggregateTerm]) -> Result<Vec<T>, Errors>),
 }
 
 impl<T> Clone for PageReader<T> {
@@ -549,8 +558,29 @@ impl<T> PageReader<T> {
         match self {
             PageReader::Typed(read) => read(body, bytes, expect),
             PageReader::Rows(read) => read(bytes, expect),
+            PageReader::Aggregate(_) => Err(Errors::Config(
+                "an aggregate's page has no body to read rows from".to_owned(),
+            )),
         }
     }
+}
+
+/// Read an aggregate's page as the partial its answer carries, held to the terms its page asked and to
+/// its table's fields before it is handed on, so no partial a node could not have come to is folded
+/// ([F156](../../../../docs/src/features/shard-aggregates.md))
+///
+/// # Arguments
+///
+/// * `answer` - The page's answer, held to its page already
+/// * `terms` - The terms its page asked
+///
+/// # Errors
+///
+/// A partial no page of the table could have come to, which ends the scan by name.
+fn read_partial<R: ShoalTableSupport>(answer: &ScanAnswer, terms: &[AggregateTerm]) -> Result<Vec<Partial>, Errors> {
+    let partial = Partial::from_answer(answer.rows_out, terms, answer.values.clone(), R::aggregate_kind)
+        .map_err(|why| Errors::Protocol(ProtocolError::MalformedScan(why)))?;
+    Ok(vec![partial])
 }
 
 /// The table a scan reads and what it asks of each row, with the row's type erased
@@ -569,6 +599,8 @@ struct ScanOf<T> {
     limit: Option<u64>,
     /// What reads its pages
     read: PageReader<T>,
+    /// An aggregate's terms, for a scan whose pages are answered as its partials (F156)
+    terms: Option<Vec<AggregateTerm>>,
 }
 
 impl<T> Clone for ScanOf<T> {
@@ -582,6 +614,7 @@ impl<T> Clone for ScanOf<T> {
             partitions: self.partitions,
             limit: self.limit,
             read: self.read,
+            terms: self.terms.clone(),
         }
     }
 }
@@ -705,6 +738,8 @@ pub struct Scan<'a, S: QuerySupport, T> {
     identity: ScanIdentity,
     /// Its spec, archived, as every page carries it
     spec: Arc<Vec<u8>>,
+    /// An aggregate's terms, as every page of one carries them; none for a scan of rows (F156)
+    terms: Arc<Vec<AggregateTerm>>,
     /// The rows a page may hand out, the bytes its answer may reach and the bytes it may read
     bounds: (u32, u32, u32),
     /// The streams with no page in flight
@@ -860,7 +895,83 @@ impl<S: QuerySupport> Shoal<S> {
             partitions: scan.partitions,
             limit: scan.limit,
             read: PageReader::Typed(<P as ScanRow<R>>::read_body),
+            terms: None,
         })
+    }
+
+    /// Aggregate a table: a count of the rows a scan keeps, and each of its terms, a sum, a least or a
+    /// greatest of one field, every page answering its part of them as a partial, with no row handed out
+    /// ([F156](../../../../docs/src/features/shard-aggregates.md))
+    ///
+    /// The scan yields one [`Partial`] a page, each folded once, where a scan of rows hands a page out;
+    /// [`Scan::total`] folds them all. A caller that resumes keeps its own total beside each checkpoint,
+    /// since a checkpoint covers exactly the pages handed out.
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - Which rows it keeps, a table's `{Row}Scan` with no projection, limit or partitions
+    /// * `aggregates` - What it folds them into
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let total = client
+    ///     .aggregate(MovieScan::new(), Aggregates::new().sum(MovieAggregate::Revenue))
+    ///     .start()
+    ///     .await?
+    ///     .total()
+    ///     .await?;
+    /// println!("{} movies earned {:?}", total.rows, total.sum(MovieAggregate::Revenue));
+    /// ```
+    pub fn aggregate<R>(&self, scan: TableScan<R, R>, aggregates: Aggregates<R::Aggregates>) -> ScanBuilder<'_, S, Partial>
+    where
+        R: ShoalTableSupport + ShoalProjection<Row = R>,
+        ScanSpec<R>: RkyvSupport,
+    {
+        let spec = scan.spec();
+        // what a page cannot carry is refused at the scan's start, by name
+        let spec = match aggregates.check() {
+            Ok(()) => RkyvSupport::serialize(&spec)
+                .map(|bytes| bytes.to_vec())
+                .map_err(|error| format!("a scan's filter could not be archived: {error}")),
+            Err(why) => Err(why.to_owned()),
+        };
+        self.scan_of(ScanOf {
+            table: TableScan::<R, R>::table(),
+            table_name: TableScan::<R, R>::table_name(),
+            plain: false,
+            spec,
+            partitions: scan.partitions,
+            limit: scan.limit,
+            read: PageReader::Aggregate(read_partial::<R>),
+            terms: Some(aggregates.terms().to_vec()),
+        })
+    }
+
+    /// Go on with an aggregate from a checkpoint another run of it took, its caller keeping the total of
+    /// the pages before it (F156)
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The checkpoint's bytes
+    /// * `scan` - The same scan the checkpoint was taken from
+    /// * `aggregates` - The same terms
+    ///
+    /// # Errors
+    ///
+    /// A token that is damaged, of a version this client does not read, or taken from another scan or
+    /// other terms, by name, before any page is sent.
+    pub fn resume_aggregate<R>(
+        &self,
+        token: &[u8],
+        scan: TableScan<R, R>,
+        aggregates: Aggregates<R::Aggregates>,
+    ) -> Result<ScanBuilder<'_, S, Partial>, Errors>
+    where
+        R: ShoalTableSupport + ShoalProjection<Row = R>,
+        ScanSpec<R>: RkyvSupport,
+    {
+        self.aggregate(scan, aggregates).resume_from(token)
     }
 
     /// Scan a table by a statement parsed from SHQL, each row handed out as its values
@@ -879,6 +990,7 @@ impl<S: QuerySupport> Shoal<S> {
             partitions: false,
             limit: scan.limit,
             read: PageReader::Rows(scan.read),
+            terms: None,
         })
     }
 
@@ -1151,8 +1263,16 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
                 "a scan with a filter or a projection cannot be answered in partitions".to_owned(),
             ));
         }
+        // an aggregate hands out one partial a page, which no limit cuts and no partition holds (F156)
+        if what.terms.is_some() && (what.partitions || what.limit.is_some()) {
+            return Err(Errors::Config(
+                "an aggregate is answered as partials, never in partitions or under a limit".to_owned(),
+            ));
+        }
         let spec = what.spec.clone().map_err(Errors::Config)?;
-        let body = if what.partitions {
+        let body = if what.terms.is_some() {
+            ScanBody::Aggregate
+        } else if what.partitions {
             ScanBody::Partitions
         } else {
             ScanBody::Rows
@@ -1165,7 +1285,8 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
             cluster,
             target: what.table.0,
             fingerprint,
-            spec_digest: crc64(&spec),
+            // an aggregate's terms are its digest's too, so a token resumes the terms it was folded over
+            spec_digest: ScanIdentity::spec_digest_of(&spec, what.terms.as_deref().unwrap_or_default()),
             layout: if what.partitions { PARTITION_LAYOUT } else { 0 },
         };
         Ok((identity, spec))
@@ -1292,9 +1413,15 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         Ok(Scan {
             client: self.client,
             id: self.id,
+            // an aggregate's page bounds no rows and no answer, which it never hands out (F156)
+            bounds: if self.what.terms.is_some() {
+                (0, 0, self.work)
+            } else {
+                (self.rows, self.answer_bytes, self.work)
+            },
             identity,
             spec: Arc::new(spec),
-            bounds: (self.rows, self.answer_bytes, self.work),
+            terms: Arc::new(self.what.terms.clone().unwrap_or_default()),
             unplaced: TabletSet::new(),
             handed_cursors: cursors.clone(),
             cursors,
@@ -1435,6 +1562,36 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     #[must_use]
     pub fn is_done(&self) -> bool {
         self.done && self.buffer.is_empty()
+    }
+}
+
+impl<'a, S: QuerySupport + Sync> Scan<'a, S, Partial> {
+    /// Fold every page of an aggregate left into one total: the rows its scan kept, and each term
+    /// ([F156](../../../../docs/src/features/shard-aggregates.md))
+    ///
+    /// Each page is folded once, as it is handed out, so a scan that took a checkpoint between its pages
+    /// and is resumed from it folds only the pages after it: its caller adds the total it kept beside the
+    /// checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Whatever ended the scan, by name, or partials that cannot be folded: an integer sum past 128 bits.
+    pub async fn total(&mut self) -> Result<Partial, Errors> {
+        let mut total = Partial::empty(&self.terms);
+        while let Some(page) = self.next_page().await {
+            for partial in page? {
+                total
+                    .fold(&partial)
+                    .map_err(|error| Errors::Config(format!("an aggregate's partials did not fold: {error}")))?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// The terms every page of this aggregate asks, in the order they were asked
+    #[must_use]
+    pub fn terms(&self) -> &[AggregateTerm] {
+        &self.terms
     }
 }
 
@@ -1677,7 +1834,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             tablets: ask.tablets.clone(),
             cursors,
             floors: ask.floors.clone(),
-            terms: Vec::new(),
+            terms: self.terms.as_ref().clone(),
             spec: self.spec.as_ref().clone(),
         }
     }
@@ -1723,7 +1880,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             tablets,
             cursors,
             floors: Vec::new(),
-            terms: Vec::new(),
+            terms: self.terms.as_ref().clone(),
             spec: self.spec.as_ref().clone(),
         }
     }
@@ -1769,6 +1926,10 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             max_body: page_body_bound(page),
             cut: !answer.position.is_empty(),
         };
+        // an aggregate's answer is read from its frame, held to the terms its page asked (F156)
+        if let PageReader::Aggregate(read) = self.read {
+            return read(answer, &page.terms);
+        }
         self.read.read(answer.body, body, &expect)
     }
 
@@ -1782,7 +1943,10 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     /// * `longest` - The longest data frame its body came in
     fn count_page(&mut self, answer: &ScanAnswer, rows: usize, bytes: u64, longest: u32) {
         self.stats.pages += 1;
-        self.stats.rows += rows as u64;
+        // an aggregate's page hands out a partial, never a row (F156)
+        if answer.body != ScanBody::Aggregate {
+            self.stats.rows += rows as u64;
+        }
         self.stats.bytes += bytes;
         self.stats.rows_read += u64::from(answer.rows_read);
         self.stats.cut += u64::from(!answer.position.is_empty());

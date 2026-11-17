@@ -30,12 +30,13 @@ nodes:
     description: "The page task reads as a rows page reads and folds each live row it keeps, its count from the walk's own rows when nothing else is asked."
   - id: "f156-client"
     title: "The client folds the pages it accepts"
-    status: in-progress
+    status: done
     needs: ["f156-page"]
     docs: ["../milestones.md#beside-the-gates"]
     description: "`client.aggregate(..)` yields one partial an accepted page, folded where a rows scan hands its page out, so the checkpoint covers exactly what was folded."
   - id: "f156-cluster"
     title: "Aggregates across a cluster, every row once"
+    status: in-progress
     needs: ["f156-client"]
     docs: ["../milestones.md#beside-the-gates"]
   - id: "f156-shql"

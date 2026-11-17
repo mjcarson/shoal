@@ -10,6 +10,7 @@
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
+use shoal::aggregates::{Aggregates, Number, Partial};
 use shoal::client::{Errors, Shoal};
 use shoal::server::conf::Auth;
 use shoal::shared::auth::Credentials;
@@ -49,8 +50,8 @@ pub struct Film {
     /// The partition key
     #[shoal(partition)]
     pub id: u64,
-    /// The year it came out, which a scan can filter on
-    #[shoal(filter)]
+    /// The year it came out, which a scan can filter on and an aggregate sum
+    #[shoal(filter, aggregate)]
     pub year: u32,
     /// Its title
     pub title: String,
@@ -766,6 +767,88 @@ async fn scan_whole_timed(
         first.get_or_insert(last);
     }
     Ok((got, first.unwrap_or(last), last))
+}
+
+/// Fold an aggregate of the films' years a page at a time, timing its first and last pages
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `streams` - How many pages it asks at once of each executor
+async fn aggregate_whole_timed(
+    client: &Shoal<DriveDbClient>,
+    streams: usize,
+) -> Result<(Partial, Instant, Instant), TestError> {
+    // pages of 64 KiB of work, so a table of 4 MB takes many
+    let mut scan = client
+        .aggregate(FilmScan::new(), Aggregates::new().sum(FilmAggregate::Year))
+        .page(0, 0, 64 << 10)
+        .streams_per_shard(streams)
+        .start()
+        .await?;
+    let mut total = Partial::empty(scan.terms());
+    let (mut first, mut last) = (None, Instant::now());
+    while let Some(partial) = scan.next().await {
+        total.fold(&partial?).expect("partials fold");
+        last = Instant::now();
+        first.get_or_insert(last);
+    }
+    Ok((total, first.unwrap_or(last), last))
+}
+
+/// An aggregate's pages are its principal's as a scan's of rows are: one asking eight pages at once beside
+/// another principal's scan of rows is held to its share of the shard's scan class, and each reads the
+/// table whole ([F156](../../docs/src/features/shard-aggregates.md), [F148](../../docs/src/features/scan-shares.md))
+#[tokio::test]
+async fn an_aggregate_is_held_to_its_principals_share_beside_a_scan() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("left", password)
+        .user("right", password)
+        .grant("left", "Film", Privileges::ALL)
+        .grant("right", "Film", Privileges::ALL);
+    let mut conf = utils::build_config(&temp_dir).auth(auth);
+    conf.resources.cores = Some(1);
+    let mut pool = ShoalPool::<DriveDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let left = Shoal::<DriveDbClient>::with_credentials(&addr, Credentials::scram("left", password)).await?;
+    let right = Shoal::<DriveDbClient>::with_credentials(&addr, Credentials::scram("right", password)).await?;
+    let rows: Vec<Film> = (0..2_000).map(|id| film(id, 2_000)).collect();
+    load(&left, &rows).await?;
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    let years: i128 = rows.iter().map(|row| i128::from(row.year)).sum();
+    // what a node's shards have counted of its clients' pages
+    let client_figures = |pool: &ShoalPool<DriveDb>| {
+        let mut figures = ScanFigures::default();
+        for answer in pool
+            .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+            .expect("the shards answered")
+        {
+            let shard: ScanFigures = serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+            figures.absorb(&shard);
+        }
+        figures.client
+    };
+    // side by side, the aggregate asking eight pages at once and the scan of rows one
+    let (timed_left, timed_right) = tokio::join!(aggregate_whole_timed(&left, 8), scan_whole_timed(&right, 1));
+    let (total, first_left, last_left) = timed_left?;
+    let (got_right, first_right, last_right) = timed_right?;
+    assert_eq!(total.rows, 2_000);
+    assert_eq!(total.sum(FilmAggregate::Year), Some(Number::Int(years)));
+    assert_eq!(ids_once(&got_right), expected);
+    let figures = client_figures(&pool);
+    // the aggregate gave places way to the scan waiting, and neither waited for the other to end
+    assert!(figures.shed_share > 0, "an aggregate asking eight pages at once was never held to its share: {figures:?}");
+    assert!(
+        first_right < last_left && first_left < last_right,
+        "one principal's pages kept the class until they ended: {figures:?}"
+    );
+    assert!(figures.in_aggregates > 0 && figures.in_rows > 0, "{figures:?}");
+    drop(pool);
+    Ok(())
 }
 
 /// Two principals scanning one shard at once share its scan class, and a lone one keeps it whole

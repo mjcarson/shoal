@@ -539,9 +539,10 @@ fn a_client_reads_a_scans_rows_without_an_engine() {
 /// token, with every setting a builder has.
 #[test]
 fn a_client_scans_its_tables_without_an_engine() {
+    use shoal::aggregates::{Aggregates, Partial};
     use shoal::shared::protocol::read::ReadLevel;
     use shoal::{Errors, Shoal};
-    use shoal_client_check::{MovieByKeywordScan, MovieScan, MovieTitle};
+    use shoal_client_check::{MovieAggregate, MovieByKeywordScan, MovieScan, MovieTitle};
     /// Every way a client asks a scan, never run
     async fn drive(client: &Shoal<CheckDbClient>) -> Result<usize, Errors> {
         // an unsorted table's rows, a row at a time
@@ -570,6 +571,18 @@ fn a_client_scans_its_tables_without_an_engine() {
                 rows += 1;
             }
             rows += usize::try_from(scan.stats().pages).unwrap_or(0);
+        }
+        // an aggregate of them: a count, and the sum and greatest of their ids, a partial a page,
+        // folded whole or a page at a time and resumed (F156)
+        let asked = || Aggregates::new().sum(MovieAggregate::Id).max(MovieAggregate::Id);
+        let mut sums = client.aggregate(MovieScan::new(), asked()).start().await?;
+        let total: Partial = sums.total().await?;
+        rows += usize::try_from(total.rows).unwrap_or(0);
+        let _ = (total.average(MovieAggregate::Id), total.max(MovieAggregate::Id), sums.terms());
+        let token = sums.checkpoint();
+        let mut resumed = client.resume_aggregate(&token, MovieScan::new(), asked())?.start().await?;
+        while let Some(partial) = resumed.next().await {
+            rows += usize::try_from(partial?.rows).unwrap_or(0);
         }
         Ok(rows)
     }

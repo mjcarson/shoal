@@ -28,8 +28,8 @@ use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 #[rkyv(derive(Debug))]
 #[shoal_table(db = "CheckDb")]
 pub struct Movie {
-    /// The partition key for this movie
-    #[shoal(partition)]
+    /// The partition key for this movie, which an aggregate may sum
+    #[shoal(partition, aggregate)]
     pub id: u64,
     /// The title of this movie, which can be filtered on
     #[shoal(filter)]
