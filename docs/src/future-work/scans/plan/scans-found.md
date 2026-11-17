@@ -242,6 +242,9 @@ nodes:
   - id: "I422"
     title: "Item 422: the admin walk's refusal names the admins"
     docs: ["../../../appendix/known-issues.md#422-the-admin-walks-refusal-names-the-clusters-admins-to-the-caller-it-refuses"]
+  - id: "I428"
+    title: "Item 428: a slim capture keeps every member's scan figures"
+    docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]
 ---
 # Found on the way, any time
 

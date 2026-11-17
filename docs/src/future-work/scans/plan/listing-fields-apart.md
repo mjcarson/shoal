@@ -56,9 +56,41 @@ nodes:
           points: [[1, 1670, 691], [16, 17179, 842], [64, 66359, 873]]
   - id: "f155-lab"
     title: "F155 on the lab: X19's listing again, and a put's cost"
-    status: in-progress
+    status: done
     needs: ["F155"]
     docs: ["../../../features/listing-fields-apart.md#performance"]
+    acceptance:
+      - feature: { text: "Every entry of every bucket is listed whole and of fields alone in every round, every page of a fields walk saying so (prediction 1)", status: met }
+      - performance: { text: "A put of 1 KiB and of 16 KiB inline objects, one and sixteen in flight, within its ranges either side of F155 (prediction 8)", status: met }
+      - performance: { text: "A get of the same within its ranges either side (prediction 9)", status: met }
+    performance:
+      labels: [Whole, Fields alone]
+      note: "X19's side cluster again on F155's code with X19's listing driver (branch `listing-fields-lab`, 19dd1a2e, never merged), a scan's page a tablet, eight in flight, at the product's pace; L1k and L16k hold 262,144 objects, sixty-four a tablet, and L64k 16,384, four a tablet. Medians of four rounds, whole and fields alone alternating by round; the ranges and the put's A/B are on the feature page (2026-11-17). Device bytes are the member's whole NVMe's."
+      metrics:
+        - name: titan, entries listed a second, by inline size
+          key: listing-rate-titan
+          unit: entries/s
+          x: inline object (KiB)
+          better: higher
+          points: [[1, 7751, 10448], [16, 1871, 4987], [64, 585, 3272]]
+        - name: europa, entries listed a second, by inline size
+          key: listing-rate-europa
+          unit: entries/s
+          x: inline object (KiB)
+          better: higher
+          points: [[1, 51591, 71559], [16, 5996, 26016], [64, 1599, 19474]]
+        - name: titan, device bytes an entry, by inline size
+          key: listing-device-bytes-titan
+          unit: bytes
+          x: inline object (KiB)
+          better: lower
+          points: [[1, 2555, 1428], [16, 18531, 1701], [64, 67284, 715]]
+        - name: europa, device bytes an entry, by inline size
+          key: listing-device-bytes-europa
+          unit: bytes
+          x: inline object (KiB)
+          better: lower
+          points: [[1, 2007, 980], [16, 18565, 2167], [64, 66235, 699]]
 ---
 # A listing's fields kept apart from inline bytes
 

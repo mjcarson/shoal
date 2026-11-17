@@ -187,7 +187,10 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   1,000 either way, until M24's pages cover several tablets ([X19's record](the-edges.md#e3-a-listing-of-inline-objects)).
   The fields are kept apart since [F155](../../features/listing-fields-apart.md) (2026-11-17): in process on the Optane a page a tablet read 842 device bytes an
   entry for fields alone against 17,179 whole at 16 KiB, and its fields record is 320 bytes an entry whatever the
-  object's size; the rate on the lab is F155's record, and M26's exit sets the line.
+  object's size. On the lab ([F155's record](../../features/listing-fields-apart.md#performance)), a page a tablet of a
+  bucket of sixty-four 16 KiB objects a tablet listed 4,987 entries a second a member for fields alone on titan and
+  26,016 on europa, against 1,871 and 5,996 whole, at the product's pace; most of what it read beyond its records was
+  the archive map, read ahead for a next tablet its driver never asked (O181). M26's exit sets the line.
 - **A declared order**: what a get and an insert of a declared-order table may lose against the same
   table placed by its whole key. Set by X21 before M27.
 

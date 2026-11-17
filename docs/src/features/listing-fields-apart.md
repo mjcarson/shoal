@@ -124,8 +124,8 @@ gated as every later one. A cluster node's gate is its own map cell, made first 
 ## Limitations
 
 - **A fields record costs a merge about the bytes of its fields again**, written and synced in the same archive:
-  about 336 bytes a row of one object, beside a whole record of 16,720 at the default threshold. The lab's put A/B
-  measures what a put pays for it.
+  about 336 bytes a row of one object, beside a whole record of 16,720 at the default threshold. On the lab a put paid
+  nothing measurable for it, at 1 KiB or 16 KiB ([Performance](#performance)).
 - **A row merged before 19 is activated has none** until it is rewritten, a pass moves it, or an install writes it.
 - **Resident rows are handed out whole.** A walk of fields alone of a resident partition encodes the row as it is,
   with its bytes, since it costs no device read. M26 decides whether a listing's answer strips them, and where.
@@ -176,7 +176,100 @@ the process's own `read_bytes`. `what_a_listing_reads_an_entry` in `fields_recor
 - **A walk read as many runs either way**, one a tablet that held a row: the device bytes fell, not the reads. At a
   device's pace a listing of large rows gains by its bytes, and one of a row or two a tablet by little, as X19 said.
 
-**On the lab**: X19's listing again, and a put's cost before and after, are below once run.
+**On the lab, the listing** (2026-11-17, `listing-fields-lab.sh`, the predictions written first in
+`shoal-spike-scan/results/listing-fields/predictions.md`): X19's side cluster again, named `lf`, on one build, branch
+`listing-fields-lab` (19dd1a2e, F155's code with X19's listing driver, never merged), the node built for znver1. Three
+buckets of inline objects were filled, sealed into their archives and the cluster restarted: L1k (262,144 of 1 KiB,
+sixty-four a tablet, X19's own), L16k (262,144 of 16 KiB, sixty-four a tablet where X19's held four) and L64k (16,384
+of 64 KiB, four a tablet where X19's held one). Each round walked every tablet of each bucket's object table on titan
+and on europa as a scan's page a tablet, eight in flight, at the product's pace, whole and of fields alone, the order
+alternating by round; four rounds, the tmdb node stopped, the maintenance timers held and every governor at
+performance, all put back and every host identical to its snapshot after. Device bytes are the member's whole NVMe's.
+Medians of the four rounds, with their ranges:
+
+| Member | Inline | Objects | Whole, entries a second | Fields, entries a second | Fields over whole | Disjoint | Whole, device bytes an entry | Fields, device bytes an entry | Device bytes, whole over fields | Whole, bytes beyond its records | Fields, bytes beyond its records |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| titan | 1 KiB | 262,144 | 7,751 [6,849, 7,855] | 10,448 [10,335, 10,693] | 1.35 | yes | 2,555 [2,537, 2,676] | 1,428 [1,139, 1,541] | 1.8 | 1,211 | 1,108 |
+| titan | 16 KiB | 262,144 | 1,871 [1,828, 1,889] | 4,987 [4,743, 5,454] | 2.67 | yes | 18,531 [18,520, 19,249] | 1,701 [1,566, 1,708] | 10.9 | 1,811 | 1,365 |
+| titan | 64 KiB | 16,384 | 585 [579, 588] | 3,272 [1,936, 5,268] | 5.59 | yes | 67,284 [66,251, 73,011] | 715 [715, 715] | 94.0 | 1,412 | 379 |
+| europa | 1 KiB | 262,144 | 51,591 [51,333, 51,913] | 71,559 [71,131, 74,743] | 1.39 | yes | 2,007 [2,004, 2,256] | 980 [978, 981] | 2.0 | 663 | 660 |
+| europa | 16 KiB | 262,144 | 5,996 [5,875, 6,060] | 26,016 [25,833, 26,520] | 4.34 | yes | 18,565 [18,411, 19,038] | 2,167 [1,584, 2,598] | 8.6 | 1,845 | 1,831 |
+| europa | 64 KiB | 16,384 | 1,599 [1,592, 1,607] | 19,474 [13,325, 28,537] | 12.18 | yes | 66,235 [66,235, 66,235] | 699 [699, 699] | 94.8 | 363 | 363 |
+
+"Bytes beyond its records" is the device's bytes an entry less the record bytes the pages handed out an entry: 1,344,
+16,720 and 65,872 whole, 320, 336 and 336 of fields alone.
+
+- **Every entry was listed both ways in every round**, every page of a fields walk said so, and no listing was cut,
+  refused or answered from memory: every partition came from an archive.
+- **A fields listing is faster at every size, and by more the larger the objects**: 1.35 to 1.39 times at 1 KiB, 2.7
+  to 4.3 at 16 KiB and 5.6 to 12 at 64 KiB, every range disjoint. At 16 KiB, X19's case, titan lists 4,987 entries a
+  second against X19's whole walk's 906 of a bucket four times sparser.
+- **The rate gains less than the bytes**: at the pace a page's wait for its device is almost all its wall (titan's
+  whole L16k pages waited 165 ms of 167 at the median, its fields pages 77 of 78), and a device's time for a small
+  read is mostly its latency, so ten times fewer bytes is not ten times less time. Fields alone at 64 KiB split by
+  order, fast in the rounds that walked whole first (4,502 and 5,268 a second on titan, 28,537 and 25,251 on europa)
+  and slow in those that did not (1,936 and 2,042, 13,698 and 13,325): the share learns a byte's cost from the scans'
+  reads before it ([F128](device-time-pace.md)), and after whole walks' large reads it charges a fields walk's small
+  ones less.
+- **Both walks read the same bytes beyond their records on europa**, 660 to 663 an entry of L1k, 1,831 to 1,845 of
+  L16k and 363 of L64k, and within a few hundred on titan at 1 and 16 KiB: a cost of the archive map, which both walks
+  read alike, and not of the records. It is what [O181](../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)
+  describes: this driver asks one tablet at a time, the last first, so each walk's sixteen pages of map read ahead past
+  its tablet are missed by the next. It was not counted (the driver reads no `map_reads`). Where it is paid, it is now
+  most of a fields listing's device bytes: at 16 KiB 1,365 to 1,831 of 1,701 to 2,167. A listing on M26's client pages
+  walks an executor's tablets in ascending order ([F141](scan-pages-over-tablets.md)) and reads ahead for itself.
+- **A whole walk of L1k read 2,555 device bytes an entry on titan, where X19's read 1,514**, for the same bucket: the
+  map's cost above, which X19's build, before [item 392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)
+  read its map ahead, did not pay. At 16 and 64 KiB the whole walks read what X19's did within 2%.
+
+The predictions, judged as written: (1) every entry listed both ways, met. (2) a whole walk within 10% of X19's: met at
+16 and 64 KiB, missed at 1 KiB (+69%, the map). (3) fields under 1,000 device bytes an entry at every size: met on
+europa at 1 and 64 KiB and on titan at 64 KiB, missed elsewhere; under 600 for the dense buckets, missed everywhere
+(the map). (4) titan four times faster at 16 KiB: missed, 2.67 (europa 4.34). (5) at most 1.5 times at 1 KiB: met.
+(6) 1.3 to 3 times at 64 KiB: missed, faster than that, 5.6 and 12. (7) europa's bytes within 10% of titan's: met for
+whole walks at 16 and 64 KiB and fields at 64 KiB, missed at 1 KiB both ways and for fields at 16 KiB; and faster on
+its Optane both ways, met.
+
+**On the lab, a put's cost** (2026-11-17, `stores-lab.sh ab-start ssd rep3`, tag `f155-ssd-rep3`, predictions 8 and 9
+written first in the same file): Shoal alone on the store comparison's SSD leg, three nodes and a pool of three copies,
+the commit before any fields record is written (81e268cb, the gate alone) against F155's last code commit (af4efe55),
+each a clean worktree built for znver1, captured `before after after before` on devices made fresh, both sides'
+inline threshold 16 KiB so that every object was held in its row. Each capture put and got objects of 1 KiB and
+16 KiB at one and sixteen in flight, 1,024 preloaded, four runs of 30 s after 5 s of warmup, caches dropped between.
+Operations a second, the median of every run of a side's two captures, with their ranges; each p99 the median of every
+run's:
+
+| Arm | Before | After | After over before | Ranges | p99 ms, before → after | Device bytes written a byte sent, before → after |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| put 1 KiB, one in flight | 194 [73.0, 199] | 194 [74.5, 199] | 1.00 | overlap | 9.80 → 9.51 | 36.3 → 36.2 |
+| put 1 KiB, sixteen | 1,825 [1,782, 1,887] | 1,819 [874, 1,887] | 1.00 | overlap | 18.6 → 18.8 | 18.9 → 19.1 |
+| put 16 KiB, one | 117 [113, 180] | 123 [112, 184] | 1.05 | overlap | 14.7 → 15.6 | 14.9 → 13.8 |
+| put 16 KiB, sixteen | 1,092 [859, 1,485] | 1,024 [809, 1,487] | 0.94 | overlap | 37.1 → 36.2 | 7.40 → 7.27 |
+| get 1 KiB, one | 1,459 [1,345, 2,034] | 1,424 [1,310, 1,504] | 0.98 | overlap | 8.00 → 8.55 | |
+| get 1 KiB, sixteen | 20,053 [18,108, 23,364] | 20,140 [16,796, 21,114] | 1.00 | overlap | 8.12 → 7.56 | |
+| get 16 KiB, one | 1,846 [1,272, 1,966] | 1,670 [1,276, 1,972] | 0.90 | overlap | 0.93 → 4.29 | |
+| get 16 KiB, sixteen | 12,966 [12,160, 13,913] | 13,210 [12,682, 13,269] | 1.02 | overlap | 2.76 → 3.26 | |
+
+- **Every arm is within its ranges either side**, its operations a second and its p99 both: no difference is a
+  result. The p99 of a 16 KiB get alone moved most, and its runs on each side ran from 0.83 ms to 8.4 or 8.5.
+- **A merge's fields records are not seen in the devices' bytes.** A put's device bytes written a byte sent are
+  within 8% either side, and summed over a whole capture, every arm and every host, the devices wrote 30.1 and 30.7 GiB
+  after against 31.7 and 31.7 before, and read 7.5 and 8.5 GiB against 7.6 and 7.5. A fields record's 336 bytes a row
+  are a quarter of a 1 KiB row's record and a fiftieth of a 16 KiB one's, and a merge's records are a small part of
+  what a replicated put writes: its WAL's syncs write seven to thirty-six device bytes a byte sent.
+- **The gets' device reads are merges and passes left from the puts before them**, on both sides: a host read 100 to
+  305 MiB in five runs of the 1 KiB gets of one after capture, one of the other's and one of a before capture's, and
+  nothing in the rest. The report's device bytes read a byte received for the 1 KiB get alone (0.24 before, 3.63
+  after) is theirs, not a get's: a get reads the whole record, as it did.
+
+The slim captures are committed in `shoal-spike/results/stores-ab/f155-ssd-rep3/` with every member's scan figures
+taken out of each second's sample of the nodes (`server_series[].scans`, 14.7 KB a sample, which no object report
+reads and which made each file 8.9 MB); the reports read them as they read the captures, byte for byte.
+[Item 428](../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second) is the
+slim's.
+
+The predictions, judged as written: (8) puts within their ranges either side at both sizes, met. (9) gets within
+their ranges either side, met.
 
 ## Tests
 

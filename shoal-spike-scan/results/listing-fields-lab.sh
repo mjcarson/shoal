@@ -260,7 +260,8 @@ listing() {
     echo "== $(date -u +%FT%TZ) listing on $li_member, $li_mode, round $li_round"
     # shellcheck disable=SC2086
     lf_cmd list -i "$LAB/inventories/lf.yml" --member "$li_member" --round "$li_round" --pace paced --buckets "$BUCKETS" \
-        --concurrency 8 $li_flag $QUICKFLAG >> "$LAB/cluster/lf-list-r$li_round.jsonl" || die "the $li_mode listing on $li_member failed"
+        --concurrency 8 --deadline-s 900 $li_flag $QUICKFLAG >> "$LAB/cluster/lf-list-r$li_round.jsonl" \
+        || die "the $li_mode listing on $li_member failed"
 }
 
 cmd_cluster() {

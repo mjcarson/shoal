@@ -87,7 +87,9 @@ Next come X21, which prices declared order for M27, and a listing's fields kept 
 pieces of work after M25 sit beside them. **A listing's fields are kept apart since 2026-11-17** ([F155](../../features/listing-fields-apart.md)), its box
 green: a merge writes a fields record beside each row of inline objects and a walk of fields alone reads it, behind
 wire 19. Items 424 to 426, three defects of inline objects found on the way, were reproduced and fixed first, and
-item 427 filed; all four are the object storage plan's. M26 waits on nothing but M25 now, which is done.
+item 427 filed; all four are the object storage plan's. Its lab run listed a bucket of 16 KiB objects 2.7 times as
+fast for fields alone on titan and found a put's cost within its ranges either side, and filed item 428, a slim
+capture's size, under *Found on the way, any time*. M26 waits on nothing but M25 now, which is done.
 
 **The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
 on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node

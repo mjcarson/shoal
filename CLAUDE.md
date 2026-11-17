@@ -160,6 +160,17 @@ cargo test -p shoal --test buckets an_object_rows_fields_are_kept_apart_from_its
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 fields_records_follow_wire_19
 SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12-15 cargo test --release -p shoal --test fields_records -- --ignored --nocapture \
     what_a_listing_reads_an_entry
+# and F155 on the lab (2026-11-17): X19's listing again on F155's code with X19's driver carried over (branch
+# listing-fields-lab in target/lab/listing-fields/wt, never merged), every tablet of L1k, L16k and L64k walked a page a
+# tablet, whole and of fields alone, on titan and europa at the pace, four rounds in about half an hour; and a put's cost,
+# Shoal alone before (81e268cb) and after (af4efe55) on the SSD leg, about an hour and three quarters. F155's page has both
+sh shoal-spike-scan/results/listing-fields-lab.sh snapshot && sh shoal-spike-scan/results/listing-fields-lab.sh build && sh shoal-spike-scan/results/listing-fields-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/listing-fields-lab.sh start   # one round, a tenth of each bucket: every leg runs
+sh shoal-spike-scan/results/listing-fields-lab.sh start           # then status, fetch, verify
+AB_before=<wt> AB_after=<wt> AB_ORDER="before after after before" AB_before_INLINE=16KiB AB_after_INLINE=16KiB \
+    FLAGS="--dataset shoal-spike/results/stores-objects --objects put100,get100 --object-sizes 1KiB,16KiB --concurrency 1,16 \
+    --only put100/,get100/ --preload 1024 --duration 30 --warmup 5 --runs 4 --drop-caches --max-used 80" \
+    sh shoal-spike/results/stores-lab.sh ab-start ssd rep3 f155-ssd-rep3
 # a query released by a partition no archive holds, which a paged map learns by reading a page, logs no
 # warning (item 318): its own binary, since the subscriber that counts the events is process wide
 cargo test -p shoal --test absent_partition_logs

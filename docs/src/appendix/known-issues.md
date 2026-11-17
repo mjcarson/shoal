@@ -838,6 +838,26 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
+### 428. A slim capture keeps every member's scan figures for every second
+
+`shoaladm/src/bench/store.rs`, `slim`
+
+**Low**, a measurement tool's, not the engine's. `shoaladm bench slim` writes a capture again "small enough to commit":
+it drops every run's per-second series of the driver (`series`) unless named, and keeps the nodes' (`server_series`)
+whole. Since [F123](../features/walk-and-scan-counters.md) each second's sample of the nodes carries every member's walk
+and scan figures (`scans`, a `NodeStats::scans` a member), which are about 14.7 KB a sample on three members against
+about 1.6 KB for everything else in it, even where nothing scans: a driver's walk counts its pages, steps and captures.
+So an object A/B of eight arms of four runs slimmed to 8.9 MB a capture (F155's put A/B, 2026-11-17), where F100's of
+fifteen arms had slimmed to 1.1 MB before them, and the store comparison's next leg would slim to as much. No report
+of an object A/B or of the comparison reads them.
+
+**Established by reading a slim capture**, F155's, whose `server_series[].scans` were 7.8 MB of its 8.9 MB.
+F155's slims were committed with those figures taken out by a script, 1.1 MB each, every report reading them the
+same, byte for byte ([F155's performance](../features/listing-fields-apart.md#performance)).
+
+**Fix direction:** drop `scans` from `server_series` too unless the arm's series are kept, as `series` is, or keep only
+a sample's totals of them; a scan's A/B is read from the captures themselves (`ab-report.py`), never from slims.
+
 ### 427. A cluster node with no object store that leads `ObjectMeta` groups never reclaims their striped objects
 
 Every shard reclaims in the bucket `ObjectMeta` groups it leads (`reclaim_targets`,
