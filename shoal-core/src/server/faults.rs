@@ -595,8 +595,11 @@ pub fn row_chunk_shed() -> bool {
 static WALK_TABLETS_REFUSED_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The tablets whose walk pages a test refuses, by table identity and tablet, with the code each is
-/// refused with
-static WALK_TABLETS_REFUSED: Mutex<Vec<(u64, u16, crate::shared::protocol::error::ErrorCode)>> = Mutex::new(Vec::new());
+/// refused with, how many checks of its copy are let through first, and how many are refused after them,
+/// or none for every one
+#[allow(clippy::type_complexity)]
+static WALK_TABLETS_REFUSED: Mutex<Vec<(u64, u16, crate::shared::protocol::error::ErrorCode, u32, Option<u32>)>> =
+    Mutex::new(Vec::new());
 
 /// Refuse every walk page of one tablet of a table by a code, or stop refusing them
 ///
@@ -612,11 +615,36 @@ static WALK_TABLETS_REFUSED: Mutex<Vec<(u64, u16, crate::shared::protocol::error
 /// * `tablet` - The tablet
 /// * `code` - What its pages are refused with, or none to stop refusing them
 pub fn refuse_walk_tablet(table: u64, tablet: u16, code: Option<crate::shared::protocol::error::ErrorCode>) {
+    refuse_walk_tablet_after(table, tablet, code, 0, None);
+}
+
+/// Refuse one tablet's walk pages by a code once some checks of its copy have been let through, or stop
+/// refusing them
+///
+/// What a scan's page that reads a tablet in several walks meets when a later walk is refused, as a copy
+/// that moves or is quarantined under the page would refuse it
+/// ([item 429](../../../docs/src/appendix/resolved/sub-walks-to-the-pages-bound.md)).
+///
+/// # Arguments
+///
+/// * `table` - The table, by its identity
+/// * `tablet` - The tablet
+/// * `code` - What its pages are refused with, or none to stop refusing them
+/// * `through` - How many checks of its copy are let through before the first is refused: a page is
+///   checked at its admission and again at its capture, two a walk read
+/// * `times` - How many checks are refused after them, or none for every one
+pub fn refuse_walk_tablet_after(
+    table: u64,
+    tablet: u16,
+    code: Option<crate::shared::protocol::error::ErrorCode>,
+    through: u32,
+    times: Option<u32>,
+) {
     let mut entries = WALK_TABLETS_REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
     // at most one entry a table and tablet, there while it is refused
-    entries.retain(|(held_table, held_tablet, _)| (*held_table, *held_tablet) != (table, tablet));
+    entries.retain(|(held_table, held_tablet, _, _, _)| (*held_table, *held_tablet) != (table, tablet));
     if let Some(code) = code {
-        entries.push((table, tablet, code));
+        entries.push((table, tablet, code, through, times));
     }
     WALK_TABLETS_REFUSED_ANY.store(!entries.is_empty(), Ordering::Release);
 }
@@ -633,12 +661,23 @@ pub fn walk_tablet_refused(table: u64, tablet: u16) -> Option<crate::shared::pro
     if !WALK_TABLETS_REFUSED_ANY.load(Ordering::Acquire) {
         return None;
     }
-    WALK_TABLETS_REFUSED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|(held_table, held_tablet, _)| (*held_table, *held_tablet) == (table, tablet))
-        .map(|(_, _, code)| *code)
+    let mut entries = WALK_TABLETS_REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, _, code, through, times) = entries
+        .iter_mut()
+        .find(|(held_table, held_tablet, _, _, _)| (*held_table, *held_tablet) == (table, tablet))?;
+    // a page let through counts down to the first refused, and each refused down to the last
+    if *through > 0 {
+        *through -= 1;
+        return None;
+    }
+    match times {
+        Some(0) => None,
+        Some(left) => {
+            *left -= 1;
+            Some(*code)
+        }
+        None => Some(*code),
+    }
 }
 
 /// Whether any table's partition reads are held, so the check costs one load until a test holds one

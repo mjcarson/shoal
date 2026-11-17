@@ -718,6 +718,7 @@
   - [424. A late retry of an inline put made a replaced or deleted object current again](appendix/resolved/inline-put-retry-after-replace.md)
   - [425. An inline object's write in place or append answered offset 0, not where its bytes went](appendix/resolved/inline-write-offset.md)
   - [426. A node with no object store reclaimed nothing, so its inline objects' retired ids and deleted entries were kept forever](appendix/resolved/reclaim-without-a-store.md)
+  - [429. A tablet's walk that stopped at its own bound ended its scan page, as if its deadline had passed](appendix/resolved/sub-walks-to-the-pages-bound.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

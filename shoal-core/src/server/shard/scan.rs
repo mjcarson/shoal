@@ -257,6 +257,24 @@ impl ScanAsk {
             .map(|index| &self.cursors[index])
     }
 
+    /// The bytes a page reads in one walk of a tablet, and draws before it: the fewer of what it has left
+    /// of its answer and of its work, never past a walk's most
+    ///
+    /// One rule for the page's first draw, which its principal's share counts, and for each of its walks,
+    /// so the two never disagree.
+    ///
+    /// # Arguments
+    ///
+    /// * `answered` - The bytes the page's answer holds so far
+    /// * `worked` - The bytes the page has read so far
+    #[must_use]
+    pub fn read_chunk(&self, answered: u64, worked: u64) -> u64 {
+        self.answer_bytes
+            .saturating_sub(answered)
+            .min(self.work.saturating_sub(worked))
+            .clamp(1, SCAN_MAX_BYTES)
+    }
+
     /// Why this page is one no node reads, if it is: a bound of nothing or past its most, no
     /// tablet, or two cursors in one tablet
     fn refusal(&self) -> Option<&'static str> {
@@ -600,6 +618,22 @@ enum TabletRead {
     Refused,
 }
 
+/// What one walk of a page's tablet came to
+enum WalkedTablet {
+    /// Read to its end
+    Done,
+    /// Left part way at this key, and whether it could be read on from there at once: it stopped at a
+    /// bound of its own, inside no partition and short of nothing its device held back (item 429)
+    Left {
+        /// Where it was left
+        key: u64,
+        /// Whether another walk could go on from it at once
+        again: bool,
+    },
+    /// Refused where it stood, by its page's first walk of it alone
+    Refused,
+}
+
 /// Why a page stopped reading its tablets
 enum Stop {
     /// A bound was met, or the page was cut short, before or inside a tablet
@@ -807,7 +841,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                 stopped = Some(Stop::Ended(ended));
                 break;
             }
-            match self.read_tablet(tablet, &mut page).await {
+            match self.read_tablet(tablet, &mut page, deadline).await {
                 // read to its end: covered to its last key, and on to the next
                 Ok(TabletRead::Done) => page.reached = Some(tablet_range(tablet).1),
                 // refused where it stood: named among the refusals, and the page's progress never
@@ -924,7 +958,13 @@ impl<D: ShoalDatabase> PageTask<D> {
             .filter(|need| *need > 0)
     }
 
-    /// Read one tablet's page into the page, within what the page has left
+    /// Read one tablet into the page, within what the page has left: a walk of it, and another from where
+    /// that one stopped for as long as each stops at its own bound and the page meets none of its own
+    ///
+    /// A walk is bounded by the rows the page has left, counted as partitions, and by the fewer of its
+    /// answer bytes and its work left, so a page whose filter keeps few rows would end at its first walk,
+    /// short of its work, if it did not read on
+    /// ([item 429](../../../../docs/src/appendix/resolved/sub-walks-to-the-pages-bound.md)).
     ///
     /// Returns whether the tablet was read to its end, left at a key, or refused where it stood.
     ///
@@ -932,29 +972,77 @@ impl<D: ShoalDatabase> PageTask<D> {
     ///
     /// * `tablet` - The tablet
     /// * `page` - The page so far
+    /// * `deadline` - When the page's time on its shard ends
     ///
     /// # Errors
     ///
     /// Why the page stops here: ended short where it stands if it covered a key, or refused.
-    async fn read_tablet(&mut self, tablet: u16, page: &mut ScanRead) -> Result<TabletRead, Stop> {
-        // what the page has left of its rows, and of its answer and its work together
-        let rows_left = u64::from(self.ask.rows).saturating_sub(page.rows).max(1);
-        let bytes_left = (self.ask.answer_bytes.saturating_sub(page.bytes))
-            .min(self.ask.work.saturating_sub(page.work))
-            .clamp(1, SCAN_MAX_BYTES);
-        let (low, high) = tablet_range(tablet);
+    async fn read_tablet(&mut self, tablet: u16, page: &mut ScanRead, deadline: Instant) -> Result<TabletRead, Stop> {
         // the tablet's cursor, and where the scan stands inside the partition at it, if a page
         // before this one handed that partition out part way (F142)
         let cursor = self.ask.cursor_of(tablet);
-        let resume = cursor
+        let mut after = cursor.map(|cursor| cursor.key);
+        let mut resume = cursor
             .filter(|cursor| !cursor.position.is_empty())
             .map(|cursor| cursor.position.clone());
+        // the key this tablet's last walk left it at, once one has
+        let mut left = None;
+        loop {
+            match self.walk_tablet(tablet, page, after, resume.take(), left).await? {
+                WalkedTablet::Done => return Ok(TabletRead::Done),
+                WalkedTablet::Refused => return Ok(TabletRead::Refused),
+                WalkedTablet::Left { key, again } => {
+                    // read on from where the walk stopped while it stopped at its own bound, moved, and no
+                    // bound of the page is met; the page's progress moves first, so whatever stops the
+                    // next walk ends the page at this key, its rows handed out once
+                    let moved = left.is_none_or(|last| key > last);
+                    if again && moved && self.bound_met(page, deadline).is_none() {
+                        page.reached = Some(key);
+                        after = Some(key);
+                        left = Some(key);
+                        continue;
+                    }
+                    return Ok(TabletRead::Left(key));
+                }
+            }
+        }
+    }
+
+    /// Read one walk of a tablet into the page, within what the page has left
+    ///
+    /// Returns whether the tablet was read to its end, left at a key and whether it could be read on from
+    /// there at once, or refused where it stood. A tablet a walk of this page already read part of is never
+    /// refused: a later walk that cannot read it leaves it where the last one did.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    /// * `page` - The page so far
+    /// * `after` - The last key of the tablet the scan covered, if it covered one
+    /// * `resume` - Where the scan stands inside the partition at `after`, if it handed it out part way
+    /// * `left` - The key this page's last walk of the tablet left it at, if one did
+    ///
+    /// # Errors
+    ///
+    /// Why the page stops here: ended short where it stands if it covered a key, or refused.
+    async fn walk_tablet(
+        &mut self,
+        tablet: u16,
+        page: &mut ScanRead,
+        after: Option<u64>,
+        resume: Option<Vec<u8>>,
+        left: Option<u64>,
+    ) -> Result<WalkedTablet, Stop> {
+        // what the page has left of its rows, and of its answer and its work together
+        let rows_left = u64::from(self.ask.rows).saturating_sub(page.rows).max(1);
+        let bytes_left = self.ask.read_chunk(page.bytes, page.work);
+        let (low, high) = tablet_range(tablet);
         let ask = WalkAsk {
             table: self.ask.table,
             tablet,
             low,
             high,
-            after: cursor.map(|cursor| cursor.key),
+            after,
             // truncation cannot happen: the rows left are held to a page's most
             #[allow(clippy::cast_possible_truncation)]
             limit: rows_left.min(u64::from(WALK_MAX_LIMIT)) as u32,
@@ -1030,12 +1118,16 @@ impl<D: ShoalDatabase> PageTask<D> {
             _ => false,
         };
         if moved {
+            // a tablet this page read part of ends the page where its last walk left it
+            if let Some(key) = left {
+                return Ok(WalkedTablet::Left { key, again: false });
+            }
             page.refusals.push(ScanRefusal {
                 tablet,
                 code: ErrorCode::Unavailable,
             });
             self.refused.push(tablet);
-            return Ok(TabletRead::Refused);
+            return Ok(WalkedTablet::Refused);
         }
         match read {
             Ok(read) => {
@@ -1051,10 +1143,12 @@ impl<D: ShoalDatabase> PageTask<D> {
                     };
                     self.full = true;
                 }
+                // whether it could be read on from where it stopped, judged before its partitions are taken
+                let again = read.can_read_on();
                 // read to its end, or left at a key
                 Ok(match self.take(page, read).await? {
-                    None => TabletRead::Done,
-                    Some(key) => TabletRead::Left(key),
+                    None => WalkedTablet::Done,
+                    Some(key) => WalkedTablet::Left { key, again },
                 })
             }
             // a tablet whose copy cannot be read now is refused alone, and the page goes on
@@ -1064,13 +1158,17 @@ impl<D: ShoalDatabase> PageTask<D> {
                     ErrorCode::StaleTopology | ErrorCode::Quarantined | ErrorCode::Unavailable
                 ) =>
             {
+                // a tablet this page read part of ends the page where its last walk left it
+                if let Some(key) = left {
+                    return Ok(WalkedTablet::Left { key, again: false });
+                }
                 page.refusals.push(ScanRefusal {
                     tablet,
                     code: refusal.code,
                 });
                 // tablets are read in ascending order, so this keeps them so
                 self.refused.push(tablet);
-                Ok(TabletRead::Refused)
+                Ok(WalkedTablet::Refused)
             }
             // the scan budget or the scan class had no room for it
             Err(refusal) if refusal.code == ErrorCode::Shedding => Err(stop(refusal, ScanEnded::Budget)),
@@ -2066,7 +2164,7 @@ where
         // what the page will draw first, counted against its principal before it draws, so the
         // principal's pages being read count as its answers waiting to be written do (item 396)
         let ask = ScanAsk::of_page(&page);
-        let first = ask.answer_bytes.min(ask.work).clamp(1, SCAN_MAX_BYTES);
+        let first = ask.read_chunk(0, 0);
         let Some(reserved) = HeldBytes::reserve(held.clone(), first, most) else {
             self.walks.client.refused += 1;
             self.walks.client.shed += 1;

@@ -43,7 +43,13 @@ not host it.
 The page is admitted on its shard's loop and read by one task in the scan queue. The task asks its
 own loop for each tablet in turn, as a walk's page of that tablet alone, a scan's: from the tablet's
 cursor or its start, bounded by the rows and bytes the page has left. So each tablet is captured from
-the loop's second inbox, encoded in steps and read in waves exactly as a walk's page of it is.
+the loop's second inbox, encoded in steps and read in waves exactly as a walk's page of it is. ~~A walk
+that stops with more of its tablet to read ends the page there.~~ Since
+[item 429](../appendix/resolved/sub-walks-to-the-pages-bound.md) a walk that stopped at a bound of its own
+reads the tablet on. That means its partitions (counted against the page's rows), its bytes or its draw,
+inside no partition and short of nothing its device held back. The page walks the tablet again from where
+the walk stopped while no bound of its own is met, its progress moved before each walk, so a filtered page
+reads to its work.
 
 ### What it answers
 
@@ -116,7 +122,9 @@ is never thrown away for a refusal that names nothing of it. Only a page that co
 refused, by the refusal it met.
 
 **A tablet whose copy cannot be read is refused alone.** `StaleTopology`, `Unavailable` and
-`Quarantined` name a tablet in the answer, and the page goes on to the next, as W4 has it.
+`Quarantined` name a tablet in the answer, and the page goes on to the next, as W4 has it. A tablet a walk
+of the page already read part of is never refused: a later walk's refusal ends the page at the key the last
+walk left it at ([item 429](../appendix/resolved/sub-walks-to-the-pages-bound.md)).
 
 **Bounds are soft by a partition.** The walk hands a partition out whole, so a page passes its rows or
 its bytes by the last one. The step after this one cuts a sorted partition too large for any page.

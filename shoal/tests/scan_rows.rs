@@ -8,6 +8,7 @@
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
+use shoal::server::faults;
 use shoal::server::shard::scan::{ScanAsk, ScanRead};
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::tablet_of;
@@ -459,6 +460,125 @@ async fn a_filter_that_keeps_nothing_still_moves_its_scan() -> Result<(), TestEr
             page.work
         );
     }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A filtered page reads its tablet on past what one walk of it reads, to its work, and never ends as if its
+/// deadline had passed
+/// ([item 429](../../docs/src/appendix/resolved/sub-walks-to-the-pages-bound.md))
+#[tokio::test]
+async fn a_filtered_page_reads_its_tablet_to_its_work() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<RowsDb>(&temp_dir).await?;
+    // 1,500 films of about 3 KiB, every one in one tablet: about 4.5 MiB, past one walk's thousand
+    // partitions and its megabyte of answer
+    let films: Vec<Film> = (0u64..)
+        .filter(|id| tablet_of(Film::get_partition_key_from_values(id)) == 7)
+        .take(1500)
+        .map(|id| Film {
+            body: "b".repeat(3000),
+            ..film(id)
+        })
+        .collect();
+    insert_films(&client, &films).await?;
+    // a fortieth of them kept
+    let filter = FilmFilter {
+        year: Some(vec![1990]),
+        ..Default::default()
+    };
+    let (pages, rows) = Scan::of("Film", bytes_of(&FilmScan::new().filters(filter).spec())).whole::<Film>(&pool);
+    let got: BTreeSet<u64> = rows.iter().map(|(_, row)| row.id).collect();
+    let expected: BTreeSet<u64> = films.iter().filter(|row| row.year == 1990).map(|row| row.id).collect();
+    assert_eq!(rows.len(), expected.len(), "a row was handed out twice");
+    assert_eq!(got, expected);
+    // no page ended as if its deadline had passed, and every page of the tablet but the last read to its
+    // work: its 4.5 MiB in two pages, never a page a walk, the other executor's empty tablets a page apart
+    let ended: Vec<(ScanEnded, u64)> = pages.iter().map(|page| (page.ended, page.work)).collect();
+    assert!(
+        pages.iter().all(|page| page.ended != ScanEnded::Deadline),
+        "a page ended as if its deadline had passed: {ended:?}"
+    );
+    let read: Vec<&ScanRead> = pages.iter().filter(|page| page.work > 0).collect();
+    assert_eq!(read.len(), 2, "the tablet took {} pages: {ended:?}", read.len());
+    assert_eq!(read[0].ended, ScanEnded::Work, "{ended:?}");
+    // past its work by no more than the one walk that crossed it
+    assert!(read[0].work >= 4 << 20 && read[0].work < (4 << 20) + (1 << 20), "{ended:?}");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// Stops refusing a tablet's walks however the test ends
+struct Unrefuse {
+    /// The table, by its identity
+    table: u64,
+    /// The tablet
+    tablet: u16,
+}
+
+impl Drop for Unrefuse {
+    /// Stop refusing
+    fn drop(&mut self) {
+        faults::refuse_walk_tablet(self.table, self.tablet, None);
+    }
+}
+
+/// A page that read part of a tablet and is refused a later walk of it ends where its last walk left the
+/// tablet, naming no refusal, so its rows are handed out once and its scan goes on from there
+/// ([item 429](../../docs/src/appendix/resolved/sub-walks-to-the-pages-bound.md))
+#[tokio::test]
+async fn a_later_walk_refused_ends_its_page_at_the_last_key_it_covered() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<RowsDb>(&temp_dir).await?;
+    // a tablet no other test's film falls in, since a refusal is the whole binary's
+    let others: BTreeSet<usize> = (0u64..20_000)
+        .map(|id| tablet_of(Film::get_partition_key_from_values(&id)))
+        .collect();
+    let at = (0usize..4096).find(|tablet| !others.contains(tablet)).expect("an empty tablet");
+    #[allow(clippy::cast_possible_truncation)]
+    let tablet = at as u16;
+    // 1,500 films of about 3 KiB in it, read in several walks of a page
+    let films: Vec<Film> = (20_000u64..)
+        .filter(|id| tablet_of(Film::get_partition_key_from_values(id)) == at)
+        .take(1500)
+        .map(|id| Film {
+            body: "b".repeat(3000),
+            ..film(id)
+        })
+        .collect();
+    insert_films(&client, &films).await?;
+    // the tablet's second walk refused at its admission, once, as a copy that moved under the page would
+    // refuse it: its first walk's copy is checked at its admission and at its capture
+    let table = TableId::of("Film").0;
+    let _unrefuse = Unrefuse { table, tablet };
+    faults::refuse_walk_tablet_after(table, tablet, Some(ErrorCode::Unavailable), 2, Some(1));
+    let filter = FilmFilter {
+        year: Some(vec![1990]),
+        ..Default::default()
+    };
+    let mut scan = Scan::of("Film", bytes_of(&FilmScan::new().filters(filter).spec()));
+    let mut pages = Vec::new();
+    let mut rows = Vec::new();
+    while !scan.unfinished.is_empty() {
+        let (read, got) = scan.page::<Film>(&pool);
+        rows.extend(got);
+        pages.push(read);
+        assert!(pages.len() < 100, "the scan never ended");
+    }
+    // the page whose second walk was refused ended at what its first read, naming no refusal of the tablet
+    let cut = pages
+        .iter()
+        .find(|page| page.work > 0)
+        .expect("a page read the tablet");
+    assert!(cut.refusals.is_empty(), "a tablet read part of was refused: {:?}", cut.refusals);
+    assert!(cut.work < 2 << 20, "the page read {} bytes, past its first walk", cut.work);
+    // and every film of the year was handed out once
+    let expected: BTreeSet<u64> = films.iter().filter(|row| row.year == 1990).map(|row| row.id).collect();
+    let got: BTreeSet<u64> = rows.iter().map(|(_, row)| row.id).collect();
+    assert_eq!(rows.len(), expected.len(), "a row was handed out twice");
+    assert_eq!(got, expected);
     pool.exit()?;
     drop(client);
     Ok(())

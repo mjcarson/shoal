@@ -749,7 +749,10 @@ asking for it built and committed. Four things were decided with it:
 
 **Item 429** was found while the plan was written and is fixed among the steps, reproduced first. A walk of a page's
 tablet that stops at its own bound ends the whole page, as if its deadline had passed. So a filtered page reads at
-most a megabyte, never its work bound, and a page answered as a partial would end at every walk.
+most a megabyte, never its work bound, and a page answered as a partial would end at every walk. **Fixed**
+(2026-11-17, [Resolved #429](../../appendix/resolved/sub-walks-to-the-pages-bound.md)), its box green: a page reads a
+tablet on, a walk at a time, its progress moved before each, and a later walk's refusal ends the page at the last key
+it covered. The frames and wire 20, and the fields that aggregate, are green too.
 
 ```reef
 focus = "aggregates"

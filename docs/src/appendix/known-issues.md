@@ -838,33 +838,6 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
-### 429. A tablet's walk that stops at its own bound ends its scan page, as if its deadline had passed
-
-`PageTask::run` and `read_tablet` (`shoal-core/src/server/shard/scan.rs`), over the walk's bounds
-(`WalkAsk::limit`, `max_bytes`, `shoal-core/src/server/tables/walk.rs`)
-
-**Low**, a scan's pace and its figures, never what it hands out. A scan page reads each of its tablets as one walk of
-that tablet. `read_tablet` gives the walk two bounds:
-- `limit`: the rows the page has left, but the walk counts partitions against it;
-- `max_bytes`: the smaller of the answer bytes and the work the page has left.
-
-A walk that stops at either bound with more of its tablet to read leaves the tablet part way, and the page ends there.
-The walk's page is not `full`, which is only set for a partition that does not fit or is cut, and no bound of the scan
-page is met, so `run` ends the page `ScanEnded::Deadline`. Its deadline has not passed.
-
-A page whose rows are held to a filter is the case that matters. Its walk reads at most the page's rows in partitions
-or about its answer bytes, 1,000 partitions or 1 MiB at the defaults. The filter keeps few of them, and the page ends
-there, short of its rows, its answer and its 4 MiB of work, labelled as if its time had run out. So a filtered scan of
-large tablets asks about four times the pages its work bound allows, and its figures count every such page as one
-that ran out of time.
-
-**Established by reading the source**, while F156 was planned (2026-11-17): a page answered as a partial would end
-the same way at every walk. Not yet reproduced.
-
-**Fix direction:** read the tablet again from where its walk stopped, while no bound of the page is met and the walk
-stopped at its own bound rather than short, moving the page's progress after every walk, so a refusal of a later walk
-ends the page at the last key it covered.
-
 ### 428. A slim capture keeps every member's scan figures for every second
 
 `shoaladm/src/bench/store.rs`, `slim`

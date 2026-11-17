@@ -6,18 +6,21 @@ docs: ["../milestones.md#beside-the-gates"]
 nodes:
   - id: "f156-wire"
     title: "A page answered as a partial, on the wire, and wire 20"
-    status: in-progress
+    status: done
     docs: ["../milestones.md#beside-the-gates"]
     description: "ScanPage and ScanAnswer carry an aggregate's terms and partials in their reserved bytes, a body of their own; a connection is granted them beside scans, a cluster's once wire 20 is activated."
   - id: "f156-fields"
     title: "Fields that aggregate, named by their position"
+    status: done
     docs: ["../milestones.md#beside-the-gates"]
     description: "`#[shoal(aggregate)]` on a numeric field, a `{Row}Aggregate` enum by declaration position, and no fingerprint moved."
   - id: "I429"
     title: "Item 429: a walk stopped at its own bound ends its page"
-    docs: ["../../../appendix/known-issues.md#429-a-tablets-walk-that-stops-at-its-own-bound-ends-its-scan-page-as-if-its-deadline-had-passed"]
+    status: done
+    docs: ["../../../appendix/resolved/sub-walks-to-the-pages-bound.md"]
   - id: "f156-page"
     title: "A shard folds a page's rows into its partial"
+    status: in-progress
     needs: ["f156-wire", "f156-fields", "I429"]
     docs: ["../milestones.md#beside-the-gates"]
     description: "The page task reads as a rows page reads and folds each live row it keeps, its count from the walk's own rows when nothing else is asked."

@@ -54,7 +54,7 @@ use crate::server::database::ShoalDatabase;
 use crate::server::errors::ShoalError;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
 use crate::server::shard::ShardContact;
-use crate::server::tables::walk::{PageDraws, PartitionBody, WalkBounds, WalkRows, WalkedPartition};
+use crate::server::tables::walk::{PageDraws, PartitionBody, WalkBounds, WalkRows, WalkedPartition, PACED_BOUND};
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, TableId};
 use crate::shared::objects::{Attributes, Floor, Geometry, ObjectEntry, ObjectState};
@@ -452,6 +452,18 @@ impl ListedEntry {
 }
 
 impl WalkPage {
+    /// Whether a scan could read on from where this page stopped at once: it stopped at a bound of its own,
+    /// its partitions, its bytes or what it drew, with more of its range to read and inside no partition
+    ///
+    /// Not a page left before a partition that did not fit or inside one it cut (`full`), nor one its
+    /// device held back past [`PACED_BOUND`]: those end a scan's page where they stand
+    /// ([item 429](../../../../docs/src/appendix/resolved/sub-walks-to-the-pages-bound.md)). A page short
+    /// of its draw reads on by drawing again, and ends by its budget if the budget has no room.
+    #[must_use]
+    pub fn can_read_on(&self) -> bool {
+        self.next.is_some() && !self.full && self.position.is_empty() && self.paced < PACED_BOUND
+    }
+
     /// The page's partitions as an answer's body in partitions, the page's draw going with them
     ///
     /// Takes the partitions and the draw out of the page, leaving its figures - its cursor, its
