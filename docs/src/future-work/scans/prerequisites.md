@@ -286,33 +286,15 @@ while another change had it open.
 Each required row lands at the start of the first gate that needs it, and nothing stops it landing
 sooner. An arrow points from a row to the gate that requires it; dashed is *helps*.
 
-```mermaid
-flowchart LR
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    classDef optional stroke-dasharray: 5 5
-    Bench["✅ The bench's scan kind<br>and scan event"]:::done
-    Class["✅ A scan class on<br>every table shard"]:::done
-    Budget["✅ A budget for transient<br>read buffers"]:::done
-    Pace["✅ Table reads paced by<br>a device's idle time"]:::done
-    Admit["✅ An admission class apart<br>from the drivers'"]:::done
-    Read1["✅ One operation<br>a record read"]:::done
-    Sorted["✅ Merges written<br>in key order"]:::done
-    Counters["✅ Counters of walks,<br>F123 (optional)"]:::done
-    SortKeys["✅ Sort keys of any Ord type,<br>Resolved 207, F131 (optional)"]:::done
-    I241["✅ Item 241<br>(optional)"]:::done
-    M22["✅ M22 The harness<br>and the facts"]:::done
-    M23["✅ M23 The walk<br>rebuilt for load"]:::done
-    Bench --> M22
-    M22 --> M23
-    Class --> M23
-    Budget --> M23
-    Pace --> M23
-    Admit --> M23
-    Read1 --> M23
-    Sorted --> M23
-    Counters -.-> M22
-    SortKeys -.-> M23
-    I241 -.-> M23
+Since 2026-11-16 the diagram is a view of [the scans plan's one graph](whats-left-todo.md):
+W1's rows are a group, open here, with what they feed faded around it. ~~The counters of walks were drawn
+here as an optional row that helps M22.~~ The counters of walks were built as F123, M23's first step, and
+are drawn among [M23's steps](whats-left-todo.md#finishing-m23).
+
+```reef
+focus = "w1"
+direction = "LR"
+page = "whole-plan.md"
 ```
 
 ## Related

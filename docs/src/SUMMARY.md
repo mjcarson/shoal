@@ -347,6 +347,7 @@
       - [A scan paced by its link, on the lab](future-work/scans/link-pace.md)
       - [M25's exit on the lab](future-work/scans/m25-exit.md)
     - [What's left to do](future-work/scans/whats-left-todo.md)
+      - [The whole plan, full width](future-work/scans/whole-plan.md)
   - [Block volumes](future-work/volumes/overview.md)
     - [W14. What has to exist first](future-work/volumes/prerequisites.md)
     - [W15. Lessons from RBD, DRBD, Mayastor and others](future-work/volumes/prior-art.md)

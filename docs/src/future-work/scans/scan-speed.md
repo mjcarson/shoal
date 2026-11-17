@@ -387,32 +387,22 @@ book, and this table named it a second time.
 
 ## The order
 
-The levers and what measures them, against M23. Every box on the first level can start now.
+The levers and what measures them, against M23. ~~Every box on the first level can start now.~~ Since
+2026-11-16 the diagram is two views of [the scans plan's one graph](whats-left-todo.md):
+the levers before M23, every one done, in the group of the work the plan began with, and the two after
+it under *After M23*.
 
-```mermaid
-flowchart LR
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    X16["✅ X16 The walk beside<br>the foreground"]:::done
-    Shed["✅ O139 A shed stream<br>moves on (optional)"]:::done
-    Read1["✅ One operation<br>a record"]:::done
-    Sorted["✅ Merges written<br>in key order"]:::done
-    X37["✅ X37 A tablet's records<br>together, priced"]:::done
-    X17["✅ X17's reads half,<br>profiled"]:::done
-    X18["✅ X18 The ceiling, in bytes<br>and device time"]:::done
-    Q62["✅ Q62 decided"]:::done
-    M23["✅ M23 The walk rebuilt,<br>at its ceiling"]:::done
-    X16 --> X17
-    X16 --> X18
-    Shed -.-> X17
-    X37 --> Q62 --> M23
-    Read1 ---> M23
-    Sorted ---> M23
-    X17 ---> M23
-    X18 ---> M23
-    Blocks["✅ O149 Larger WAL segments:<br>40 MiB the default"]:::done
-    Host["Polled NVMe queues,<br>the WAL apart"]
-    M23 --> Blocks
-    M23 --> Host
+```reef
+focus = "first-gate"
+direction = "LR"
+expand = ["w1"]
+page = "whole-plan.md"
+```
+
+```reef
+focus = "after23"
+direction = "LR"
+page = "whole-plan.md"
 ```
 
 ~~Consolidated or larger merge blocks and polled NVMe queues with the WAL apart were optional, any

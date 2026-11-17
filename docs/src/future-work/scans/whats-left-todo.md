@@ -86,14 +86,26 @@ its exit's rounds, run again on item 423's fix, held W7 as they had held it befo
 Next come X21, which prices declared order for M27, and a listing's fields kept apart, which M26 requires. The three
 pieces of work after M25 sit beside them.
 
+**The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
+on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node
+written once, in the frontmatter of a file under `plan/` beside this page, and every diagram on this page, on
+[W1](prerequisites.md#the-order) and on [W42](scan-speed.md#the-order) is a [reef](whole-plan.md) view of part of
+that one graph, so no two of them can disagree. [The whole plan, full width](whole-plan.md) draws all of it.
+
 **How to read them.**
 
 - An arrow points from a piece of work to what requires it. Things on one level, with no arrow
   between them, can be done in parallel.
-- A green box with a ✅ is done.
-- A box titled *(optional)*, with a dashed border, can be left out without anything built having to
-  change; a dashed arrow means *helps*, not *requires*. Each one's reason is on the page that lists
-  it.
+- A green box ~~with a ✅~~ is done. A box with a blue border is ready: everything it and its groups
+  need is done, so it can start now.
+- A box ~~titled *(optional)*,~~ with a dashed border is optional: it can be left out without anything built
+  having to change; a dashed arrow means *helps*, not *requires*. Each one's reason is on the page that
+  lists it.
+- A box with ▸ is a group, with how many of its boxes are done: ▸ opens it, and an arrow to a group
+  reaches every box in it. A view of one part draws that part's group open and its neighbours faded
+  around it.
+- Click a box for its page, what it needs and what needs it. Hover lights everything upstream and
+  downstream, `/` searches by number or title, and *Full page* opens the whole plan.
 - A box beside a gate lands no later than the start of that gate, and nothing stops it landing
   sooner ([W1](prerequisites.md#the-order)).
 - A box named for an item or an O number is a defect or an optimization found on the way, drawn
@@ -105,38 +117,16 @@ the diagrams draw an arrow only where no longer path already implies it.
 
 ## Before the first gate
 
-Everything in the first box can start now. The spikes after it wait on X16's baseline, which says
-which part of the walk hurts a foreground first.
+~~Everything in the first box can start now. The spikes after it wait on X16's baseline, which says
+which part of the walk hurts a foreground first.~~ The work the plan began with is one group, and all of it
+is done: the contract, W1's rows, a group of their own inside it, and the first spikes. The spikes after
+X16 waited on its baseline, which says which part of the walk hurts a foreground first.
 
-```mermaid
-flowchart LR
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    subgraph now["Can start now, in parallel"]
-        Contract["✅ Agree the contract,<br>P20 to P26"]:::done
-        X16["✅ X16 The walk beside<br>the foreground"]:::done
-        Bench["✅ The bench's scan kind<br>and scan event"]:::done
-        Class["✅ A scan class on<br>every table shard"]:::done
-        Budget["✅ A budget for transient<br>read buffers"]:::done
-        Pace["✅ Table reads paced by<br>a device's idle time"]:::done
-        Admit["✅ An admission class<br>apart from the drivers'"]:::done
-        X20["✅ X20 ScyllaDB's scan path<br>at the source (optional)"]:::done
-        Read1["✅ One operation<br>a record read"]:::done
-        Sorted["✅ Merges written<br>in key order"]:::done
-        X37["✅ X37 A tablet's records<br>together, priced"]:::done
-    end
-    X17["✅ X17 A page rebuilt:<br>its reads"]:::done
-    X17b["✅ X17 A page rebuilt: plan,<br>encodes, positions"]:::done
-    X18["✅ X18 Table reads paced<br>by idle time"]:::done
-    X19["✅ X19 The edges"]:::done
-    M22["✅ M22 The harness<br>and the facts"]:::done
-    X16 --> X17
-    X16 --> X17b
-    X16 --> X18
-    X17 --> X19
-    X17b --> X19
-    Contract --> M22
-    Bench --> M22
-    X16 --> M22
+```reef
+focus = "first-gate"
+direction = "LR"
+expand = ["w1"]
+page = "whole-plan.md"
 ```
 
 The two W1 rows and X37 that [W42](scan-speed.md) added feed M23, on the second diagram. X20 feeds no
@@ -146,44 +136,12 @@ evidence for Q33, Q34 and Q37 ([the record](contract.md#x20-run-evidence-for-q33
 
 ## The gates
 
-```mermaid
-flowchart TB
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    M22["✅ M22 The harness<br>and the facts"]:::done
-    Rows["✅ W1's rows: the scan class,<br>the budget, the pacing,<br>the admission class"]:::done
-    Rows42["✅ W1's rows for M23's rate:<br>one operation a record,<br>merges in key order"]:::done
-    X37["✅ X37 A tablet's records<br>together, priced"]:::done
-    X17["✅ X17 A page rebuilt:<br>its reads"]:::done
-    X17b["✅ X17 A page rebuilt: plan,<br>encodes, positions"]:::done
-    X18["✅ X18 Table reads paced<br>by idle time"]:::done
-    X19["✅ X19 The edges"]:::done
-    Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
-    X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
-    Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
-    X21["X21 Declared order,<br>priced"]
-    X22["X22 The ordered listing,<br>two ways"]
-    M23["✅ M23 The walk rebuilt<br>for load"]:::done
-    M24["✅ M24 Scans on<br>one node"]:::done
-    M25["✅ M25 Scans across<br>a cluster"]:::done
-    M26["M26 Listing a<br>bucket's objects"]
-    M27["M27 Ordered scans<br>by declared order"]
-    M28["M28 The ordered<br>listing"]
-    M22 --> M23 --> M24 --> M25
-    Rows --> M23
-    Rows42 --> M23
-    X37 --> M23
-    X17 --> M23
-    X17b --> M23
-    X18 --> M23
-    X19 --> M24
-    X19 --> M26
-    Q39 --> M24
-    Q39 --> M25
-    M24 --> X38 --> Q38 --> M25
-    M25 --> M26
-    M25 --> X21 --> M27
-    M26 --> M28
-    M27 --> X22 --> M28
+Every group is closed here, so the gates and the questions that close them stand out; ▸ opens one.
+
+```reef
+root = "scans-plan"
+expand = "none"
+page = "whole-plan.md"
 ```
 
 The chain is the claim [the milestones page](milestones.md#the-order-is-a-claim) argues for: the engine
@@ -244,33 +202,10 @@ So the user decided the same day ([the decisions](m23-exit.md#decided-with-the-u
 
 M23 closes, and its box is green on every diagram of this plan.
 
-```mermaid
-flowchart LR
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    Steps["✅ M23's seven steps,<br>F123 to F129"]:::done
-    I346["✅ Item 346: paced reads<br>go to their device together"]:::done
-    I347["✅ Item 347: encode steps<br>bounded by rows"]:::done
-    O146["✅ O146 Sixteen scan<br>reads a device"]:::done
-    O148["✅ O148 A shed stream's<br>wait doubled"]:::done
-    Exit["✅ The exit's rounds<br>on the lab"]:::done
-    Decided["✅ Its open clauses<br>decided with the user"]:::done
-    Count["✅ F130 A loop's steps counted<br>by kind, their own cpu beside"]:::done
-    I350["✅ Item 350: steps of large<br>resident partitions"]:::done
-    I353["✅ Item 353: light steps past<br>100 µs, attributed"]:::done
-    I353f["✅ Item 353's fix: a capture<br>timed by its parts, bounded"]:::done
-    Cell["✅ A cell whose feed does<br>not wrap inside an arm"]:::done
-    I351["✅ Item 351: steady inserts fall<br>75 s into an arm"]:::done
-    Again["✅ The exit's rounds again,<br>a control beside them"]:::done
-    Clauses["✅ Their read and step clauses<br>decided with the user"]:::done
-    M23["✅ M23 The walk rebuilt<br>for load"]:::done
-    Steps --> I346 --> Exit
-    Steps --> I347 --> Exit
-    Steps --> O146 --> Exit
-    Steps --> O148 --> Exit
-    Exit --> Decided
-    Decided --> Count --> I350 --> I353 --> I353f --> Again
-    Decided --> Cell --> I351 --> Again
-    Again --> Clauses --> M23
+```reef
+focus = "m23steps"
+direction = "LR"
+page = "whole-plan.md"
 ```
 
 Counting a loop's steps by kind, a page's capture apart from an encode step, with each step's bytes,
@@ -483,30 +418,10 @@ four rounds as decided with the user: with item 392 fixed it still took the io-w
 to 0.2, but the cell's inserts held at either slice, the ranges overlapping, and a scan's steps were as many. It is
 measured and not taken, and its box is green.
 
-```mermaid
-flowchart LR
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
-    S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
-    S2b["✅ F142 A sorted partition<br>split across pages"]:::done
-    S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
-    S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
-    S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
-    S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
-    Run24["✅ The workspace run, the counts,<br>a security review"]:::done
-    AB24["✅ The reference cell before<br>and after, on a Zen1 host"]:::done
-    Exit24["✅ The exit's rounds<br>on the lab"]:::done
-    I390["✅ Item 390: a resident scan fills<br>its client\'s link"]:::done
-    Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
-    Sweep["✅ The share's sweep<br>on the lab"]:::done
-    I391["✅ Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]:::done
-    I392["✅ Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]:::done
-    Confirm24["✅ The confirmation: the exit's resident<br>half again, beside its twin"]:::done
-    M24["✅ M24 Scans on<br>one node"]:::done
-    S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
-    S6 --> Run24 --> AB24 --> Exit24 --> I390
-    I390 --> Pace --> Sweep --> I391 --> Confirm24 --> M24
-    I392 --> I391
+```reef
+focus = "m24steps"
+direction = "LR"
+page = "whole-plan.md"
 ```
 
 ## Finishing After M24
@@ -622,36 +537,11 @@ read-only twin and the ephemeral get, was within on every figure, the cell's ope
 (`shoal-spike-scan/results/after24-ab/b07a2b9d/`). What came after it changes the client's scan pages, which none of
 those arms asks, a test, and moves two of the client's bookkeeping steps into functions of their own, unchanged.
 
-```mermaid
-flowchart LR
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    M24["✅ M24 Scans on<br>one node"]:::done
-    I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
-    I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
-    I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
-    I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
-    Principal["✅ F148 A scan's share<br>a principal"]:::done
-    I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
-    Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
-    X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
-    Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
-    X40["✅ X40 Saved positions<br>between pages, priced"]:::done
-    Saved["✅ F150 Saved positions<br>between pages"]:::done
-    X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
-    Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
-    Close24["✅ The workspace run, a review,<br>the cell before and after"]:::done
-    subgraph review24["Found by the exit's review"]
-        direction TB
-        I394["✅ Item 394: a paused scan held every<br>other scan's search for a place"]:::done
-        I395["✅ Item 395: a saved position's skip<br>was quadratic on the loop"]:::done
-        I396["✅ Item 396: a principal's burst passed<br>its share of the budget"]:::done
-        I397["✅ Item 397: another frame or a trickle<br>escaped the stall bound"]:::done
-        I398["✅ Item 398: saved positions cost more<br>than their bound said"]:::done
-        I399["✅ Item 399: a body past its reservation<br>grew to a power of two"]:::done
-        I400["✅ Item 400: a reused channel handed on<br>its last query's failure"]:::done
-    end
-    M24 --> I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
-    Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> review24 --> Close24
+```reef
+focus = "after24"
+direction = "LR"
+expand = ["review24"]
+page = "whole-plan.md"
 ```
 
 ## Finishing M25
@@ -825,55 +715,11 @@ version; item 393 shares the page's voter rule; the driver needs the node's page
 item 403; the failure rows and the bench need the driver; the exit needs every step. Items 393 and 401 to 403 leave
 *Found on the way* for their places among these steps, on this page's diagrams and the whole plan's.
 
-```mermaid
-flowchart LR
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    M24["✅ M24 Scans on<br>one node"]:::done
-    Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
-    Amend["✅ The plan's amendments<br>to Q38, drawn"]:::done
-    I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
-    F151["✅ F151 The scans' wire<br>version and grant"]:::done
-    I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
-    F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
-    I393["✅ Item 393: a get at One on a learner's<br>shard is served from its copy"]:::done
-    Deal["✅ The lanes dealt and taken,<br>shared with the bench"]:::done
-    subgraph review152["Found by F152's review"]
-        direction TB
-        I405["✅ Item 405: one principal's waits took<br>every waiting place of a shard"]:::done
-        I406["✅ Item 406: a barrier's apply waited<br>its page's whole deadline"]:::done
-        I407["✅ Item 407: a waited page lost its<br>boundary, figures and deadline"]:::done
-    end
-    F153a["✅ F153 The client knows<br>its cluster"]:::done
-    F153b["✅ F153 The driver over<br>a cluster"]:::done
-    I401["✅ Item 401: with no authentication, one<br>slow reader sheds every client's scans"]:::done
-    I402["✅ Item 402: a client sending no cancels<br>gives a page's place back early"]:::done
-    subgraph review153["Found by F153's review"]
-        direction TB
-        I408["✅ Item 408: a cluster scan spun<br>once a wait had passed"]:::done
-        I409["✅ Item 409: a refused tablet asked<br>again without end, or stranded"]:::done
-        I410["✅ Item 410: a group never learned again,<br>an answer's groups trusted"]:::done
-        I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
-    end
-    Fail["✅ A kill, a move, a restart,<br>held to the oracle"]:::done
-    F154["✅ F154 The bench on<br>client pages"]:::done
-    subgraph review25["Found by M25's security review"]
-        direction TB
-        I412["✅ Item 412: a page left to a connection<br>that ended kept its slot"]:::done
-        I413["✅ Item 413: a stopped reader<br>read too late"]:::done
-        I414["✅ Item 414: a scan took another<br>cluster's map"]:::done
-        I415["✅ Item 415: an answer judged by<br>the groups it named"]:::done
-        I417["✅ Item 417: a floor nothing committed<br>held a waiting place"]:::done
-        I418["✅ Item 418: a page's barriers<br>uncapped"]:::done
-        I419["✅ Item 419: a failed activation<br>lost the scan grants"]:::done
-        I420["✅ Item 420: every connection swept<br>every holder"]:::done
-    end
-    Close25["✅ The workspace run, a review,<br>the cell before and after"]:::done
-    Exit25["✅ The exit's rounds<br>on the lab"]:::done
-    I423["✅ Item 423: a client on its node's host<br>paced as the network's link"]:::done
-    Again25["✅ The rounds again<br>on item 423's fix"]:::done
-    M25["✅ M25 Scans across<br>a cluster"]:::done
-    M24 --> Q38 --> Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> review152 --> F153a --> F153b
-    F153b --> I401 --> I402 --> review153 --> Fail --> F154 --> review25 --> Close25 --> Exit25 --> I423 --> Again25 --> M25
+```reef
+focus = "m25steps"
+direction = "LR"
+expand = ["review152", "review153", "review25"]
+page = "whole-plan.md"
 ```
 
 ## The work beside the gates
@@ -881,147 +727,13 @@ flowchart LR
 None of this is needed by a gate. ~~Every piece of it is planned~~ Every piece of it but the optional
 boxes and what was found on the way is planned, decided with the user on 2026-10-31: each sits after the gate whose work it builds on and where it can first be measured, or
 feeds the gate that lands it ([the milestones page](milestones.md#beside-the-gates) says why each sits
-where it does). The gates are the ones above, drawn left to right.
+where it does). The gates are the ones above, ~~drawn left to right~~ their steps closed here and the groups
+beside them open.
 
-```mermaid
-flowchart LR
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    classDef optional stroke-dasharray: 5 5
-    M23["✅ M23 The walk rebuilt<br>for load"]:::done
-    M24["✅ M24 Scans on<br>one node"]:::done
-    M25["✅ M25 Scans across<br>a cluster"]:::done
-    M26["M26 Listing a<br>bucket's objects"]
-    X19["✅ X19 The edges"]:::done
-    Whole["✅ Whole partitions<br>in answers"]:::done
-    Bounded["✅ Large sorted partitions<br>as bounded records"]:::done
-    I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
-    O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
-    Floor["✅ A scan budget of at least<br>the largest row"]:::done
-    O149["✅ O149 Larger WAL segments:<br>40 MiB the default"]:::done
-    Rate["✅ W12's rate read again<br>at O149's segments"]:::done
-    O147["✅ O147 A shard's io_uring workers<br>off its cpu, own kept"]:::done
-    O170["✅ O170 Every shard's blocking<br>thread on one shard's cpu"]:::done
-    O171["O171 Syncs from fewer cpus,<br>fewer queues (optional)"]:::optional
-    Host["Polled NVMe queues,<br>the WAL apart"]
-    O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
-    O145["✅ O145 Partitions together<br>in a step (optional)"]:::done
-    O150["✅ O150 No merge read of a row<br>an insert replaces (optional)"]:::done
-    O151["✅ O151 WAL syncs bound by a<br>loaded 970 EVO, opt-in (optional)"]:::done
-    O152["✅ O152 A step's own cpu read only<br>past its bound, not taken (optional)"]:::done
-    O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
-    O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
-    O155["✅ O155 Two scan reads a device<br>collapse a scan, a floor (optional)"]:::done
-    Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
-    Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
-    Saved["✅ F150 Saved positions<br>between pages"]:::done
-    Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
-    Principal["✅ F148 A scan's share<br>a principal"]:::done
-    X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
-    X40["✅ X40 Saved positions<br>between pages, priced"]:::done
-    X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
-    I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
-    I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
-    I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
-    I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
-    Agg["Aggregates pushed<br>to the shards"]
-    Coord["A scan coordinated by a<br>node, for thin clients"]
-    Exec["Scan work on executors<br>of its own"]
-    Apart["A listing's fields kept<br>apart from inline bytes"]
-    M23 --> M24 --> M25 --> M26
-    I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
-    I387 --> M25
-    M23 --> O149 --> Rate
-    M23 --> O147 --> O170
-    O147 -.-> O171
-    M23 --> Host
-    M23 -.-> O144
-    M23 -.-> O145
-    M23 -.-> O150
-    M23 -.-> O151
-    M23 -.-> O152
-    M23 -.-> O153
-    M23 -.-> O154
-    M23 -.-> O155
-    Whole --> M24
-    X19 --> Bounded --> I373 --> M24
-    X19 --> O162 --> M24
-    X19 --> Floor --> M24
-    M24 --> X39 --> Cursor
-    M24 --> X41 --> Handoff
-    M24 --> X40 --> Saved
-    M24 --> Helper
-    M24 --> Principal --> I380
-    I386 --> X39
-    I388 --> X39
-    M24 --> I389
-    M25 --> Agg
-    M25 --> Coord
-    M25 --> Exec
-    X19 --> Apart --> M26
-    subgraph found["Found on the way, any time"]
-        direction TB
-        I338["✅ Item 338: a node below its<br>resident floor evicts each check"]:::done
-        I340["✅ Item 340: an archive the map<br>forgot is never deleted"]:::done
-        I349["✅ Item 349: a driver's shed<br>page logged at ERROR"]:::done
-        I352["✅ Item 352: every core probed<br>after each applied batch"]:::done
-        I355["✅ Item 355: a scan's tablet shed<br>for a minute, given up"]:::done
-        I357["✅ Item 357: a preload's inserts<br>shed past every retry"]:::done
-        I358["✅ Item 358: no control leader<br>for 15 s under load"]:::done
-        I359["✅ Item 359: the cell's own climb,<br>not the scan's"]:::done
-        I360["✅ Item 360: M23's exit row<br>names no function"]:::done
-        I361["✅ Item 361: a missing archive<br>fails every archive pass"]:::done
-        I363["Item 363: a copy that lost<br>an archive is not repaired"]
-        I365["Item 365: a projection still<br>needs its partition key"]
-        I366["Item 366: three wire comments<br>wrong, a head unpinned"]
-        I367["Item 367: the partitions<br>micro bench does not compile"]
-        I368["Item 368: a B-tree's count<br>unchecked by bytecheck"]
-        I364["✅ Item 364: a dropped client's<br>last connect logs an ERROR"]:::done
-        I362["✅ Item 362: a bundle its access<br>check refuses ended its node"]:::done
-        I370["✅ Item 370: a partition past half<br>the scan budget shed for ever"]:::done
-        I371["✅ Item 371: a page over dead<br>partitions never moved"]:::done
-        I372["✅ Item 372: a table's encode steps<br>held at a row or two"]:::done
-        I374["✅ Item 374: pages held a read<br>and waited for its copy"]:::done
-        I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done
-        O140["✅ O140 A resident read's tail<br>beside inserts (optional)"]:::done
-        O156["✅ O156 An integer sort key beside<br>a padded string (optional)"]:::done
-        O157["✅ O157 A node's heap on transparent<br>huge pages (optional)"]:::done
-        O158["✅ O158 What openraft holds of<br>every node's floor (optional)"]:::done
-        O159["✅ O159 A segment's checkpoint<br>holds a shard's loop"]:::done
-        O160["O160 A shard's tick and a<br>sealed segment (optional)"]:::optional
-        O161["✅ O161 A WAL batch synced by a flush,<br>not a FUA write (optional)"]:::done
-        O163["O163 A partition refused only<br>once it is read (optional)"]:::optional
-        I375["Item 375: a page of 64 MiB delays<br>a get past 1 ms once a page"]
-        O164["O164 A partition past 128<br>records grows them (optional)"]:::optional
-        O165["O165 A get validates its pieces<br>in one call (optional)"]:::optional
-        O166["O166 A snapshot cut folds a<br>partition in pieces (optional)"]:::optional
-        O167["O167 A merge rewrites every<br>piece (optional)"]:::optional
-        I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
-        O168["O168 A fold over fragments holds<br>every record (optional)"]:::optional
-        O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
-        O172["O172 A split partition under an overlay<br>reads more than its page (optional)"]:::optional
-        I377["Item 377: a resident row past half<br>the scan budget refused"]
-        I378["Item 378: a row past its node's<br>body bound refusable"]
-        I379["Item 379: a bench's restart<br>timed on a survivor"]
-        I381["✅ Item 381: a get that named<br>no key was never answered"]:::done
-        I382["✅ Item 382: a scan in rows held its<br>shard for the rows it dropped"]:::done
-        I383["✅ Item 383: a page given up for no<br>progress was never answered"]:::done
-        I384["✅ Item 384: a scan's patience counted<br>its caller's own pauses"]:::done
-        I385["✅ Item 385: a page looking for its<br>position read past its work"]:::done
-        O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
-        O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
-        O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
-        O176["O176 A scan's spec copied a page<br>and read again a tablet (optional)"]:::optional
-        O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
-        O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
-        O179["✅ O179 A shard holds its cpu through its<br>slice while its fsync waits, not taken (optional)"]:::done
-        O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
-        O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
-        O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
-        O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
-        I416["Item 416: a member whose name failed<br>to resolve once routed by endpoints"]
-        I421["Item 421: users named, none required:<br>an unauthenticated connection holds all"]
-        I422["Item 422: the admin walk's refusal<br>names the admins"]
-    end
+```reef
+root = "scans-plan"
+expand = ["after23", "after23opt", "after24", "after25", "scans-found"]
+page = "whole-plan.md"
 ```
 
 Whole partitions in answers feeds M24, since it changes what an answer carries ~~and lands with it~~; a
@@ -1323,336 +1035,40 @@ Every piece of work above in one diagram, from the contract to the ordered listi
 including the optional ones its own page lists, every spike, every question a gate is closed by, each
 gate, M23's steps and its exit, M24's steps and its exit, [W42](scan-speed.md#the-order)'s levers, the work beside the gates,
 the steps the *After M24* box is built in, M25's steps and its exit, and everything found on the way. W1's optional counters of walks are F123, M23's first step, and its
-optional sort keys of any `Ord` type are Resolved #42, #207 and F131 (2026-11-05). It reads
+optional sort keys of any `Ord` type are Resolved #42, #207 and F131 (2026-11-05). ~~It reads
 top to bottom. A column with a title is a set of boxes with no order among them, and an arrow to its
-title reaches every box in it.
+title reaches every box in it.~~ It reads top to bottom, its groups closed until ▸ opens one, and an arrow
+to a group reaches every box in it. `f` draws it full screen, and [the whole plan, full width](whole-plan.md)
+draws it beside the book's sidebar.
 
-```mermaid
-flowchart TB
-    classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
-    classDef optional stroke-dasharray: 5 5
-    Contract["✅ Agree the contract,<br>P20 to P26"]:::done
-    Bench["✅ The bench's scan kind<br>and scan event"]:::done
-    X16["✅ X16 The walk beside<br>the foreground"]:::done
-    X20["✅ X20 ScyllaDB's scan path<br>at the source (optional)"]:::done
-    X37["✅ X37 A tablet's records<br>together, priced"]:::done
-    Shed["✅ O139 A shed stream<br>moves on (optional)"]:::done
-    Q62["✅ Q62 decided"]:::done
-    subgraph w1["W1's rows for M23"]
-        direction LR
-        Class["✅ A scan class on<br>every table shard"]:::done
-        Budget["✅ A budget for transient<br>read buffers"]:::done
-        Pace["✅ Table reads paced by<br>a device's idle time"]:::done
-        Admit["✅ An admission class<br>apart from the drivers'"]:::done
-        Read1["✅ One operation<br>a record read"]:::done
-        Sorted["✅ Merges written<br>in key order"]:::done
-    end
-    X17["✅ X17 A page rebuilt:<br>its reads"]:::done
-    X17b["✅ X17 A page rebuilt: plan,<br>encodes, positions"]:::done
-    X18["✅ X18 Table reads paced<br>by idle time"]:::done
-    M22["✅ M22 The harness<br>and the facts"]:::done
-    subgraph m23steps["M23's steps and its exit"]
-        F123["✅ F123 A node's walk<br>and scan counters"]:::done
-        F124["✅ F124 A scan's page<br>planned on the loop"]:::done
-        F125["✅ F125 Archive reads<br>in runs, in flight"]:::done
-        F126["✅ F126 Encodes<br>in steps"]:::done
-        F127["✅ F127 Folds in steps,<br>the check at the end"]:::done
-        F128["✅ F128 The pace in<br>device time"]:::done
-        F129["✅ F129 The drivers on<br>the rebuilt walk"]:::done
-        Counted["✅ The workspace run<br>and the counts"]:::done
-        Quick["✅ The exit's<br>quick passes"]:::done
-        I346["✅ Item 346: paced reads<br>go to their device together"]:::done
-        I347["✅ Item 347: encode steps<br>bounded by rows"]:::done
-        O146["✅ O146 Sixteen scan<br>reads a device"]:::done
-        O148["✅ O148 A shed stream's<br>wait doubled"]:::done
-        Rounds["✅ The exit's rounds<br>on the lab"]:::done
-        Decided["✅ Its open clauses<br>decided with the user"]:::done
-        Count["✅ F130 A loop's steps counted<br>by kind, their own cpu beside"]:::done
-        I350["✅ Item 350: steps of large<br>resident partitions"]:::done
-        I353["✅ Item 353: light steps past<br>100 µs, attributed"]:::done
-        I353f["✅ Item 353's fix: a capture<br>timed by its parts, bounded"]:::done
-        Cell["✅ A cell whose feed does<br>not wrap inside an arm"]:::done
-        I351["✅ Item 351: steady inserts fall<br>75 s into an arm"]:::done
-        Again["✅ The exit's rounds again,<br>a control beside them"]:::done
-        Clauses["✅ Their read and step clauses<br>decided with the user"]:::done
-    end
-    SortKeys["✅ Sort keys of any Ord type,<br>Resolved 207, F131 (optional)"]:::done
-    I241["✅ Item 241: a sorted partition<br>digested without its archive<br>(optional)"]:::done
-    M23["✅ M23 The walk rebuilt<br>for load"]:::done
-    subgraph after23["After M23"]
-        direction LR
-        O149["✅ O149 Larger WAL segments:<br>40 MiB the default"]:::done
-        Rate["✅ W12's rate read again<br>at O149's segments"]:::done
-        O147["✅ O147 A shard's io_uring workers<br>off its cpu, own kept"]:::done
-        O170["✅ O170 Every shard's blocking<br>thread on one shard's cpu"]:::done
-        O171["O171 Syncs from fewer cpus,<br>fewer queues (optional)"]:::optional
-        Host["Polled NVMe queues,<br>the WAL apart"]
-        O149 --> Rate
-        O147 --> O170
-        O147 -.-> O171
-    end
-    subgraph after23opt["✅ After M23, optional"]
-        direction LR
-        O144["✅ O144 A page's reads let go<br>as they fold, moot (optional)"]:::done
-        O145["✅ O145 Partitions together<br>in a step (optional)"]:::done
-        O150["✅ O150 No merge read of a row<br>an insert replaces (optional)"]:::done
-        O151["✅ O151 WAL syncs bound by a<br>loaded 970 EVO, opt-in (optional)"]:::done
-        O152["✅ O152 A step's own cpu read only<br>past its bound, not taken (optional)"]:::done
-        O153["✅ O153 Measuring logic behind<br>a feature, not taken (optional)"]:::done
-        O154["✅ O154 A capture's view allocates<br>nothing on the loop (optional)"]:::done
-        O155["✅ O155 Two scan reads a device<br>collapse a scan, a floor (optional)"]:::done
-    end
-    Q35["✅ Q35 What a scan's<br>answer carries"]:::done
-    Q36["✅ Q36 The cursor<br>and the frames"]:::done
-    Whole["✅ Whole partitions<br>in answers"]:::done
-    X19["✅ X19 The edges"]:::done
-    Bounded["✅ Large sorted partitions<br>as bounded records"]:::done
-    I373["✅ Item 373: a page holds its shard<br>through a whole record's verify"]:::done
-    O162["✅ O162 A walked record handed<br>out from its read buffer"]:::done
-    Floor["✅ A scan budget of at least<br>the largest row"]:::done
-    subgraph m24steps["M24's steps and its exit"]
-        S1["✅ F140 The scan frames,<br>the token, the grant's name"]:::done
-        S2["✅ F141 A page over a shard's<br>tablets, and its bounds"]:::done
-    S2b["✅ F142 A sorted partition<br>split across pages"]:::done
-        S3["✅ F143 The answer in rows,<br>a scan struct a table"]:::done
-        S4["✅ F144 The page on the wire:<br>refusals, cancel, the draw"]:::done
-        S5["✅ F145 The client's driver:<br>streams, tokens, split"]:::done
-        S6["✅ F146 SHQL's SCAN, shoalctl,<br>the bench, the example"]:::done
-        Run24["✅ The workspace run, the counts,<br>a security review"]:::done
-        AB24["✅ The reference cell before<br>and after, on a Zen1 host"]:::done
-        Exit24["✅ The exit's rounds<br>on the lab"]:::done
-        I390["✅ Item 390: a resident scan fills<br>its client\'s link"]:::done
-        Pace["✅ F147 A scan's answers<br>paced by its link"]:::done
-        Sweep["✅ The share's sweep<br>on the lab"]:::done
-        I391["✅ Item 391: beside a paced scan, reads wait<br>in the host, inserts on the node"]:::done
-        I392["✅ Item 392: a scan's walk reads the map<br>from the device, unpaced, uncounted"]:::done
-        Confirm24["✅ The confirmation: the exit's resident<br>half again, beside its twin"]:::done
-    end
-    M24["✅ M24 Scans on<br>one node"]:::done
-    subgraph after24["After M24, its steps and its exit"]
-        I388["✅ Item 388: a client allocated a body<br>before its answer was held to its page"]:::done
-        I386["✅ Item 386: a scan asked more pages of a<br>connection than its node serves"]:::done
-        I387["✅ Item 387: a page that refused a tablet<br>answered a key its client refuses"]:::done
-        I389["✅ Item 389: a page in rows shed at<br>a chunk was refused whole"]:::done
-        Principal["✅ F148 A scan's share<br>a principal"]:::done
-        I380["✅ Item 380: a client that never reads<br>holds its scans' draws"]:::done
-        Helper["✅ F149 A helper stepping through<br>keys a caller names"]:::done
-        X39["✅ X39 The next cursor<br>sent ahead, priced"]:::done
-        Cursor["✅ The next cursor sent ahead<br>of a page's rows, not taken"]:::done
-        X40["✅ X40 Saved positions<br>between pages, priced"]:::done
-        Saved["✅ F150 Saved positions<br>between pages"]:::done
-        X41["✅ X41 A scan answer's hop<br>between shards, priced"]:::done
-        Handoff["✅ A scan connection handed<br>to its slot, not taken"]:::done
-        subgraph review24["Found by the exit's review"]
-            direction TB
-            I394["✅ Item 394: a paused scan held every<br>other scan's search for a place"]:::done
-            I395["✅ Item 395: a saved position's skip<br>was quadratic on the loop"]:::done
-            I396["✅ Item 396: a principal's burst passed<br>its share of the budget"]:::done
-            I397["✅ Item 397: another frame or a trickle<br>escaped the stall bound"]:::done
-            I398["✅ Item 398: saved positions cost more<br>than their bound said"]:::done
-            I399["✅ Item 399: a body past its reservation<br>grew to a power of two"]:::done
-            I400["✅ Item 400: a reused channel handed on<br>its last query's failure"]:::done
-        end
-        Close24["✅ The workspace run, a review,<br>the cell before and after"]:::done
-    end
-    X38["✅ X38 Which copies a scan<br>reads, two ways"]:::done
-    Q38["✅ Q38 Which copies a scan<br>reads, and its levels"]:::done
-    Q39["✅ Q39 all includes scan,<br>decided with the user"]:::done
-    subgraph m25steps["M25's steps and its exit"]
-        Amend["✅ The plan's amendments<br>to Q38, drawn"]:::done
-        I403["✅ Item 403: a write dropped part way<br>leaves a frame's rest to the next"]:::done
-        F151["✅ F151 The scans' wire<br>version and grant"]:::done
-        I404["✅ Item 404: a bootstrap's grants<br>commit scan before activation"]:::done
-        F152["✅ F152 A cluster node's page:<br>voters, floors, barriers"]:::done
-        I393["✅ Item 393: a get at One on a learner's<br>shard is served from its copy"]:::done
-        Deal["✅ The lanes dealt and taken,<br>shared with the bench"]:::done
-        I405["✅ Item 405: one principal's waits took<br>every waiting place of a shard"]:::done
-        I406["✅ Item 406: a barrier's apply waited<br>its page's whole deadline"]:::done
-        I407["✅ Item 407: a waited page lost its<br>boundary, figures and deadline"]:::done
-        F153a["✅ F153 The client knows<br>its cluster"]:::done
-        F153b["✅ F153 The driver over<br>a cluster"]:::done
-        I401["✅ Item 401: with no authentication, one<br>slow reader sheds every client's scans"]:::done
-        I402["✅ Item 402: a client sending no cancels<br>gives a page's place back early"]:::done
-        I408["✅ Item 408: a cluster scan spun<br>once a wait had passed"]:::done
-        I409["✅ Item 409: a refused tablet asked<br>again without end, or stranded"]:::done
-        I410["✅ Item 410: a group never learned again,<br>an answer's groups trusted"]:::done
-        I411["✅ Item 411: a page timed late,<br>streams unbounded"]:::done
-        Fail["✅ A kill, a move, a restart,<br>held to the oracle"]:::done
-        F154["✅ F154 The bench on<br>client pages"]:::done
-        I412["✅ Item 412: a page left to a connection<br>that ended kept its slot"]:::done
-        I413["✅ Item 413: a stopped reader<br>read too late"]:::done
-        I414["✅ Item 414: a scan took another<br>cluster's map"]:::done
-        I415["✅ Item 415: an answer judged by<br>the groups it named"]:::done
-        I417["✅ Item 417: a floor nothing committed<br>held a waiting place"]:::done
-        I418["✅ Item 418: a page's barriers<br>uncapped"]:::done
-        I419["✅ Item 419: a failed activation<br>lost the scan grants"]:::done
-        I420["✅ Item 420: every connection swept<br>every holder"]:::done
-        Close25["✅ The workspace run, a review,<br>the cell before and after"]:::done
-        Exit25["✅ The exit's rounds<br>on the lab"]:::done
-        I423["✅ Item 423: a client on its node's host<br>paced as the network's link"]:::done
-        Again25["✅ The rounds again<br>on item 423's fix"]:::done
-    end
-    M25["✅ M25 Scans across<br>a cluster"]:::done
-    subgraph after25["After M25"]
-        direction LR
-        Agg["Aggregates pushed<br>to the shards"]
-        Coord["A scan coordinated by a<br>node, for thin clients"]
-        Exec["Scan work on executors<br>of its own"]
-    end
-    Apart["A listing's fields kept<br>apart from inline bytes"]
-    M26["M26 Listing a<br>bucket's objects"]
-    X21["X21 Declared order,<br>priced"]
-    M27["M27 Ordered scans<br>by declared order"]
-    X22["X22 The ordered listing,<br>two ways"]
-    M28["M28 The ordered<br>listing"]
-    subgraph found["Found on the way, any time"]
-        direction LR
-        I338["✅ Item 338: a node below its<br>resident floor evicts each check"]:::done
-        I340["✅ Item 340: an archive the map<br>forgot is never deleted"]:::done
-        I349["✅ Item 349: a driver's shed<br>page logged at ERROR"]:::done
-        I352["✅ Item 352: every core probed<br>after each applied batch"]:::done
-        I355["✅ Item 355: a scan's tablet shed<br>for a minute, given up"]:::done
-        I357["✅ Item 357: a preload's inserts<br>shed past every retry"]:::done
-        I358["✅ Item 358: no control leader<br>for 15 s under load"]:::done
-        I359["✅ Item 359: the cell's own climb,<br>not the scan's"]:::done
-        I360["✅ Item 360: M23's exit row<br>names no function"]:::done
-        I361["✅ Item 361: a missing archive<br>fails every archive pass"]:::done
-        I363["Item 363: a copy that lost<br>an archive is not repaired"]
-        I365["Item 365: a projection still<br>needs its partition key"]
-        I366["Item 366: three wire comments<br>wrong, a head unpinned"]
-        I367["Item 367: the partitions<br>micro bench does not compile"]
-        I368["Item 368: a B-tree's count<br>unchecked by bytecheck"]
-        I364["✅ Item 364: a dropped client's<br>last connect logs an ERROR"]:::done
-        I362["✅ Item 362: a bundle its access<br>check refuses ended its node"]:::done
-        I370["✅ Item 370: a partition past half<br>the scan budget shed for ever"]:::done
-        I371["✅ Item 371: a page over dead<br>partitions never moved"]:::done
-        I372["✅ Item 372: a table's encode steps<br>held at a row or two"]:::done
-        I374["✅ Item 374: pages held a read<br>and waited for its copy"]:::done
-        I204["✅ Item 204: the stream budget<br>a shard's, not a node's"]:::done
-        O140["✅ O140 A resident read's tail<br>beside inserts (optional)"]:::done
-        O156["✅ O156 An integer sort key beside<br>a padded string (optional)"]:::done
-        O157["✅ O157 A node's heap on transparent<br>huge pages (optional)"]:::done
-        O158["✅ O158 What openraft holds of<br>every node's floor (optional)"]:::done
-        O159["✅ O159 A segment's checkpoint<br>holds a shard's loop"]:::done
-        O160["O160 A shard's tick and a<br>sealed segment (optional)"]:::optional
-        O161["✅ O161 A WAL batch synced by a flush,<br>not a FUA write (optional)"]:::done
-        O163["O163 A partition refused only<br>once it is read (optional)"]:::optional
-        I375["Item 375: a page of 64 MiB delays<br>a get past 1 ms once a page"]
-        O164["O164 A partition past 128<br>records grows them (optional)"]:::optional
-        O165["O165 A get validates its pieces<br>in one call (optional)"]:::optional
-        O166["O166 A snapshot cut folds a<br>partition in pieces (optional)"]:::optional
-        O167["O167 A merge rewrites every<br>piece (optional)"]:::optional
-        I376["✅ Item 376: dead archived bytes<br>counted toward no bound"]:::done
-        O168["O168 A fold over fragments holds<br>every record (optional)"]:::optional
-        O169["O169 A paced walk's reads take<br>longer in flight (optional)"]:::optional
-        O172["O172 A split partition under an overlay<br>reads more than its page (optional)"]:::optional
-        I377["Item 377: a resident row past half<br>the scan budget refused"]
-        I378["Item 378: a row past its node's<br>body bound refusable"]
-        I379["Item 379: a bench's restart<br>timed on a survivor"]
-        I381["✅ Item 381: a get that named<br>no key was never answered"]:::done
-        I382["✅ Item 382: a scan in rows held its<br>shard for the rows it dropped"]:::done
-        I383["✅ Item 383: a page given up for no<br>progress was never answered"]:::done
-        I384["✅ Item 384: a scan's patience counted<br>its caller's own pauses"]:::done
-        I385["✅ Item 385: a page looking for its<br>position read past its work"]:::done
-        O173["O173 A record validated up to three<br>times on a page that cuts it (optional)"]:::optional
-        O174["O174 A loop round trip for every<br>tablet of a page (optional)"]:::optional
-        O175["O175 A body in partitions allocates<br>twice a partition (optional)"]:::optional
-        O176["O176 A scan's spec copied a page<br>and read again a tablet (optional)"]:::optional
-        O177["O177 Small copies a chunk and a row,<br>shoalctl's rows formatted again (optional)"]:::optional
-        O178["O178 A client's connection probes small<br>answers for no loss (optional)"]:::optional
-        O179["✅ O179 A shard holds its cpu through its<br>slice while its fsync waits, not taken (optional)"]:::done
-        O180["O180 A paced resident scan's encode<br>steps past their bound (optional)"]:::optional
-        O181["O181 A walk of one tablet in no key<br>order reads its map ahead (optional)"]:::optional
-        O182["O182 A client's default of one<br>scan stream a shard (optional)"]:::optional
-        O183["O183 A rows page shed at a chunk cuts<br>back further than it needs (optional)"]:::optional
-        I416["Item 416: a member whose name failed<br>to resolve once routed by endpoints"]
-        I421["Item 421: users named, none required:<br>an unauthenticated connection holds all"]
-        I422["Item 422: the admin walk's refusal<br>names the admins"]
-    end
-    subgraph anytime["Optional, any time"]
-        direction LR
-        YCSB["YCSB workload E<br>in shoal-bench (optional)"]:::optional
-    end
-    Contract --> M22
-    Bench --> M22
-    X16 --> M22
-    X16 --> X17
-    X16 --> X17b
-    X16 --> X18
-    Shed -.-> X17
-    X17 --> X19
-    X17b --> X19
-    M22 --> m23steps
-    w1 --> m23steps
-    X17 --> m23steps
-    X17b --> m23steps
-    X18 --> m23steps
-    X37 --> Q62 --> m23steps
-    F124 --> F125 --> F127 --> F129
-    F124 --> F126 --> F127
-    F125 --> F128
-    F123 --> Counted
-    F128 --> Counted
-    F129 --> Counted
-    Counted --> Quick
-    Quick --> I346 --> Rounds
-    Quick --> I347 --> Rounds
-    Quick --> O146 --> Rounds
-    Quick --> O148 --> Rounds
-    Rounds --> Decided
-    Decided --> Count --> I350 --> I353 --> I353f --> Again
-    Decided --> Cell --> I351 --> Again
-    Again --> Clauses --> M23
-    SortKeys -.-> M23
-    I241 -.-> M23
-    M23 --> after23
-    M23 -.-> after23opt
-    M23 --> m24steps
-    M25 --> M26 --> M28
-    Q35 --> m24steps
-    Q36 --> m24steps
-    Q39 --> m24steps
-    Whole --> m24steps
-    X19 --> m24steps
-    X19 --> Bounded --> I373 --> m24steps
-    X19 --> O162 --> m24steps
-    X19 --> Floor --> m24steps
-    S1 --> S2 --> S2b --> S3 --> S4 --> S5 --> S6
-    S6 --> Run24 --> AB24 --> Exit24 --> I390
-    I390 --> Pace --> Sweep --> I391 --> Confirm24
-    I392 --> I391
-    m24steps --> M24
-    M24 --> after24
-    I388 --> I386 --> I387 --> I389 --> Principal --> I380 --> Helper
-    Helper --> X39 --> Cursor --> X40 --> Saved --> X41 --> Handoff --> review24 --> Close24
-    M24 --> X38 --> Q38 --> m25steps
-    Q39 --> m25steps
-    I387 --> m25steps
-    Amend --> I403 --> F151 --> I404 --> F152 --> I393 --> Deal --> I405 --> I406 --> I407 --> F153a --> F153b
-    F153b --> I401 --> I402 --> I408 --> I409 --> I410 --> I411 --> Fail --> F154 --> I412 --> I413 --> I414
-    I414 --> I415 --> I417 --> I418 --> I419 --> I420 --> Close25 --> Exit25 --> I423 --> Again25
-    m25steps --> M25
-    M25 --> after25
-    X19 --> Apart --> M26
-    M25 --> X21 --> M27 --> X22 --> M28
+```reef
+root = "scans-plan"
+height = "80vh"
+page = "whole-plan.md"
 ```
 
 M23's steps are drawn by what each needed, not by the order they were committed in: F123's counters
 needed nothing of the others, and the pace in device time needed the reads in runs it paces. A gate's
 questions are its "closed before it" on [the milestones page](milestones.md#the-gates); X21 and X22
-close Q40 and Q41, and Q37 is asked again with scan work on executors of its own. The parts' diagrams
-above stay beside this one and say the same thing; a change to a box is made on both.
+close Q40 and Q41, and Q37 is asked again with scan work on executors of its own. ~~The parts' diagrams
+above stay beside this one and say the same thing; a change to a box is made on both.~~ The parts' diagrams
+above are views of the same nodes as this one, so they cannot say different things. M25's three reviews are
+groups of their own here, as M25's diagram drew them, where this diagram once drew their items in a line.
 
 ## Keeping it current
 
-**Whoever finishes a piece of work turns its box green in the same change**, with a ✅ at the start of
+**Whoever finishes a piece of work turns its box green in the same change**, ~~with a ✅ at the start of
 its label and `:::done` after it, as the object storage part's boxes were turned
-([its page](../../object-storage/whats-left-todo.md#keeping-it-current)). A piece of work that is added,
-split or dropped is added, split or dropped here too, and an optional one says *(optional)* in its
-title. **Every defect and optimization found on the way is drawn here in the same change that files
-it**, where it belongs, and a gate built in steps is drawn down to them, as M23 is. **Every box is on
-[the whole plan](#the-whole-plan) as well**, and changed there in the same change. The conventions are
-`CLAUDE.md`'s, under *Planning Docs*.
+([its page](../../object-storage/whats-left-todo.md#keeping-it-current))~~ by setting `status: done` on its
+node under `plan/`. A piece of work that is added,
+split or dropped is added, split or dropped ~~here too~~ as a node there, with `needs` for what it requires
+and a `docs` link to the page that says what it is, and an optional one ~~says *(optional)* in its
+title~~ is `optional: true`, with `helps` for what it feeds. **Every defect and optimization found on the way
+is drawn here in the same change that files it**, a node in the group where it belongs, and a gate built in
+steps is drawn down to them, as M23 is. ~~**Every box is on [the whole plan](#the-whole-plan) as well**, and
+changed there in the same change.~~ A node is written once, and every view that shows its group draws it.
+`mdbook-reef check docs` holds every id, arrow and link before a change is committed. The conventions are
+`CLAUDE.md`'s, under *Planning Docs*, and the reef skill's.
 
 ## Related
 

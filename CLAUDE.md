@@ -23,6 +23,11 @@ cargo test
 # Run a specific test
 cargo test <test_name>
 
+# a plan drawn in reef (the scans plan since 2026-11-16): every id, arrow and doc link checked without a
+# build. `mdbook build docs` runs the same preprocessor, so it needs mdbook-reef on the PATH too
+# (`cargo install --path ../reef/crates/mdbook-reef`, or PATH=../reef/target/debug:$PATH)
+mdbook-reef check docs
+
 # the client compiles a schema with no engine in its graph. this is D5's regression test: it
 # fails to resolve `glommio` if a server path creeps back into the client half of #[shoal::db]
 cargo check -p shoal-client-check --no-default-features
@@ -2117,11 +2122,69 @@ Code style is the same as for a fix.
 
 ## Planning Docs
 
-**Every planning doc draws the order of its work as a mermaid diagram**, in the same change that
+**Every planning doc draws the order of its work** ~~as a mermaid diagram~~, in the same change that
 writes the plan. A plan is a chapter or page that lays out work not yet done: prerequisites,
 spikes, milestones. It ends with a page that draws all of it, so a reader can see what can start
 now, what waits on what, and what is already done, without reading every page.
-[What's left to do](docs/src/object-storage/whats-left-todo.md) is the worked example.
+[What's left to do](docs/src/object-storage/whats-left-todo.md) is the worked example. **That page
+ends with one diagram of the whole feature** (rule 11), however many diagrams of its parts come
+before it.
+
+**Since 2026-11-16 the scans plan is drawn in reef**, and a plan moved to reef follows *Plans in reef*
+below; the plans not yet moved (object storage, volumes, filesystem) keep mermaid and *Plans still in
+mermaid*. A plan moves whole, never box by box: `mdbook-reef import <its What's left to do> --out
+<its dir>/plan --root <plan id>` begins it, and the scans plan's move is the example.
+
+### Plans in reef
+
+The `reef` skill (`.claude/skills/reef/`) has every key; these are the book's rules on top of it.
+[Scans' What's left to do](docs/src/future-work/scans/whats-left-todo.md) is the worked example, its
+nodes under `docs/src/future-work/scans/plan/`.
+
+1. **Every piece of work is a node**: prerequisites, spikes, lab work, the questions each gate is
+   closed by, the gates, each gate's steps and exit, the work beside the gates. A node is an entry
+   in its group's `nodes:` list; a group is a file of its own under the plan's `plan/` with `group:`
+   (a gate's steps, the work after a gate, a review's findings). Split work where only part of it
+   waits on something.
+2. **Ids are the book's numbers**, unique across every plan in the book: `F125`, `O146`, `X17`,
+   `M23`, `Q38`, `I346` for item 346; work with no number gets a kebab id naming its gate
+   (`m24-exit`). A title opens with its number (`F147 A scan's answers paced by its link`,
+   `Item 350: ...`).
+3. **`needs` lists only what directly requires it.** Naming a group needs all of it; never name a
+   node's own group, nor an arrow a longer path implies. An order of building that is not a need is
+   not an arrow.
+4. **Mark what is done**: `status: done` on the node in the change that finishes the work, never on a
+   group (a group's status, progress and "ready" are derived), and never delete a finished node.
+   `in-progress` while it is built, `blocked` with the reason in its body.
+5. **Mark what is optional**: `optional: true`, and `helps` (a dashed arrow) for what it feeds, the
+   reason on the page that lists it. Optional work that feeds nothing goes in an "Optional, any
+   time" group.
+6. **Every node links its page** (`docs`, relative to its file): its feature page, its resolved page
+   or its `known-issues.md` or `optimizations.md` entry, its spike's record, its milestone's or
+   question's heading; work with no page of its own links the plan's section that says what it is.
+   Groups too, the root group the chapter's overview and its What's left to do.
+7. **A larger feature is drawn down to its steps**, a group of its steps, its exit and what is left
+   before it closes. A decision that adds, moves or drops work changes the nodes in the same change
+   that records it.
+8. **Every bug and optimization found on the way is a node**, in the change that files it on
+   `known-issues.md` or `optimizations.md`, in the group it blocks or builds on, or in "Found on the
+   way, any time" when no gate waits on it; a defect plain, an unscheduled optimization optional.
+   One that belongs to another plan's work is that plan's node. When it is fixed or applied it is
+   `status: done`; it is never taken off.
+9. **Each part of a What's left to do page is a view**: a ```` ```reef ```` fence with `focus =
+   "<group>"`, or `root` with `expand`. The page ends with the whole plan, `root = "<plan id>"`, in a
+   section of its own before *Keeping it current*, and SUMMARY.md registers a full-width page under
+   it (`layout = "page"`) that every view names as its `page`. A view draws and never defines: a box
+   is written once.
+10. **Acceptance and figures as the skill says**: new work gets `acceptance` before its code, and
+    measured figures go in `performance`, never invented.
+11. **Check it.** `mdbook-reef check docs` after every plan edit and before committing: it fails on
+    an unknown id, a cycle, a duplicate, and a doc link to a missing file or heading. `mdbook build
+    docs` needs `mdbook-reef` on the PATH (`cargo install --path ../reef/crates/mdbook-reef`, or
+    `PATH=../reef/target/debug:$PATH`). Look at a changed view rendered with `mdbook serve docs`, in
+    the navy and the light theme.
+
+### Plans still in mermaid
 
 1. **Draw every piece of work, spikes included.** That means prerequisites, the lab or hardware
    a step needs fitted, each spike, the decisions or gates, and the milestones. Split a spike
@@ -2154,16 +2217,26 @@ now, what waits on what, and what is already done, without reading every page.
 9. **A larger feature is drawn down to its steps.** A milestone or a feature built in several
    steps draws its steps, its exit and whatever is left before it closes, in the order they are
    done, on its plan's diagram page, as [Finishing M23](docs/src/future-work/scans/whats-left-todo.md#finishing-m23)
-   draws M23's. A step finished turns green as rule 4 says; a decision that adds, moves or drops
+   ~~draws~~ drew M23's before the scans plan moved to reef. A step finished turns green as rule 4 says; a decision that adds, moves or drops
    work moves its box in the same change that records the decision.
-10. **Every bug and optimization found on the way goes on that diagram**, in the same change that
-    files it on `known-issues.md` or `optimizations.md`, with its number (`Item 350: ...`,
+10. **Every bug and optimization found on the way goes on that diagram**, and on the whole one, in
+    the same change that files it on `known-issues.md` or `optimizations.md`, with its number (`Item 350: ...`,
     `O147 ...`), never `#`, by rule 7. It goes where it belongs: before the step or gate it blocks,
     after the gate it builds on or is scheduled after, or, when no gate waits on it and none is
     named, in a subgraph of its own, "Found on the way, any time". A defect is a plain box, since
     it is to be fixed; an optimization nobody has scheduled is optional, by rule 5. One that belongs
     to another plan's work goes on that plan's diagram. When it is fixed or applied its box turns
     green; it is never taken off.
+11. **The whole feature in one diagram, at the end of its What's left to do page**, in a section of
+    its own before *Keeping it current*, as [The whole plan](docs/src/future-work/scans/whats-left-todo.md#the-whole-plan)
+    ~~is~~ was before the scans plan moved to reef. Every piece of work in the feature is on it, done or not: prerequisites, optional rows,
+    spikes, the questions each gate is closed by, the gates, each gate's steps and exit, the work
+    beside the gates, and everything found on the way. Every box of the page's other diagrams, and
+    of any diagram elsewhere in the plan, is on it too, and a change to a box is made on both in the
+    same change. It grows down, never sideways, so rule 6's split does not apply to it: draw it
+    `flowchart TB`, and hold boxes with no order among them in a titled subgraph with
+    `direction LR`, which mermaid stacks as one column. A subgraph keeps its own direction only
+    while no box inside it links outside it, so link to the subgraph's id, not to its boxes.
 
 ## Architecture Overview
 
