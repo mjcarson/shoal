@@ -1751,6 +1751,31 @@ python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/m2
 # rounds and controls from a worktree at the fix's commit, into a LAB and an OUT of their own
 CONTROL_EVERY=2 CONTROL_SECS=200 LAB=target/lab/m25-exit/rounds-423 OUT=shoal-spike-scan/results/m25-exit/rounds-423 \
     BUILD=<wt> sh shoal-spike-scan/results/m23-lab.sh start
+# aggregates pushed to the shards (F156): a page answered as an aggregate's partial, its count and terms in its frame
+# and no body; the frames, the fold, a hostile node's partial and SHQL's `SCAN COUNT(*), SUM(f) ... FROM` in shoal-proto;
+# `#[shoal(aggregate)]` moving no fingerprint; raw-socket rows of every refusal, a client that reads nothing and a
+# connection not granted aggregates; the client's totals resident, archived, overlaid, split, resumed and beside another
+# principal's scan; a cluster's every row once, a copy killed under a page, and wire 20's gate; and the bench's
+# `--scan-path count`. `faults::refuse_walk_tablet_after` refuses a tablet's copy after some of its checks
+cargo test -p shoal-proto --lib -- aggregates frame_tests parser::tests::a_scan_names_its_aggregates \
+    parser::tests::an_aggregate_list_that_cannot_be_read_says_where
+cargo test -p shoal --test fingerprint marking_a_field_to_aggregate_moves_no_fingerprint
+cargo test -p shoal --test scan_aggregates
+cargo test -p shoal --test scan_frames -- aggregate an_empty_answer_holds_its_place
+cargo test -p shoal --test scans -- an_aggregate_is_held_to_its_principals_share shql_aggregates
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_aggregate aggregates_are_answered_only_once
+cargo test -p bench-dataset --test scans a_clients_scan_is_driven_and_recorded_a_page_at_a_time
+SHOAL_AGGREGATE_DIR=/optane/f156 taskset -c 12-15 cargo test --release -p shoal --test scan_aggregates -- --ignored \
+    --nocapture what_an_aggregate_costs_beside_a_scan_of_rows
+# a tablet's walk that stops at its own bound reads on in the same page (Resolved #429), its progress moved first, so a
+# later walk's refusal ends the page at the last key it covered; and an answer with no body holds its connection's place
+# until it is written (Resolved #430)
+cargo test -p shoal --test scan_rows -- a_filtered_page_reads_its_tablet_to_its_work a_later_walk_refused
+# and F156 on the lab (2026-11-17): Big's rounds side against side on M23's harness, a scan of rows through client pages
+# (A, `--scan-path pages`) against a count of the same (B, `--scan-path count`), one worktree at the commit, eight
+# side-rounds ABBA twice, run from copies of the scripts in a unit of its own (sudo systemd-run, RefuseManualStop)
+sh target/lab/f156-lab/run/chain.sh
+python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/f156-lab/big/m23
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -2453,7 +2478,14 @@ go through `shoal`.**
     empty one is finished, a client's page reads a voter's copy alone** (`not_a_voter`: its map's spec and its applied
     membership; a driver's walk still reads a learner's), each group at or past its floor and at `Quorum` past a barrier
     (`page_copies`), and **what is waited for is waited for off the loop before the page takes a place**, every group at
-    once and never twice (`wait_for_copies`, `Waited`), four pages waiting a place at most
+    once and never twice (`wait_for_copies`, `Waited`), four pages waiting a place at most. Since
+    [F156](docs/src/features/shard-aggregates.md) a page may be answered as an aggregate's partial
+    (`tables/walk/aggregate.rs`): its walks read as a page in rows reads and **every live row it keeps is counted
+    once and folded into each term where it lies**, a count alone of a scan that keeps every row taking each
+    partition's live rows as the walk counted them; its answer has no body and **holds its connection's place until
+    it is written** (Resolved #430). And since Resolved #429 **a page reads a tablet on, a walk at a time, while each
+    walk stops at its own bound and the page meets none of its own, its progress moved before each walk**, so a later
+    walk's refusal ends the page at the last key it covered and never names a tablet it read part of
   - `pub use shoal_proto::shared` - so the whole of `server/` names the protocol unchanged.
     Depends on `shoal-proto`, and **never** on `shoal-client`
 - **shoal-derive** - Procedural macros. Emits `::shoal::` paths only and depends on no shoal crate
@@ -2602,6 +2634,9 @@ go through `shoal`.**
 - `#[shoal(sort)]` - Sort key (sorted tables only): any `SortKey`, several fields making a tuple, whose archived
   form orders as it does (Resolved #42, #207); chrono's times through `shoal::time` (F131)
 - `#[shoal(filter)]` - Filterable field
+- `#[shoal(aggregate)]` - A field a scan's aggregate may sum, or take the least or greatest of: an integer of up to
+  64 bits, a float, an option of one or an alias of either, named on the wire by its position, so it moves no
+  fingerprint ([F156](docs/src/features/shard-aggregates.md))
 - `#[shoal(update)]` - Updatable field
 - `#[shoal_table(db = "DbName")]` - Links table to database schema
 
@@ -2866,6 +2901,10 @@ go through `shoal`.**
   records only once wire 19 is activated (`FIELDS_WIRE_VERSION`): a build before it ends its intent log at a `Fields`
   frame and cannot follow an index slot's fields bit, so a node rolled back before activation meets none. No frame moved.
   Wire 19
+- Since [F156](docs/src/features/shard-aggregates.md) a cluster answers a page as an aggregate's partial only once wire 20
+  is activated (`AGGREGATE_WIRE_VERSION`): **a connection's grant of `CLIENT_CAP_SCAN_AGGREGATES` is judged once, at its
+  accept, beside scans** (`ScanAnswers`), a standalone node granting it always, and the read relay ends a connection
+  that sends an aggregate's page it was not granted, since a build before it ends one for that body. Wire 20
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this
@@ -2981,6 +3020,11 @@ go through `shoal`.**
   and dropped whole below one; **a floor never lowers** and comes from answers and tokens alone, sent under the group an
   answer named or the route table guesses; **at `Quorum` one page in flight takes a group's barrier**; and **every
   stream takes from its own lane before any steals**. A client pinned to its endpoints is refused a cluster's scan
+- Since [F156](docs/src/features/shard-aggregates.md) `client.aggregate(MovieScan::new(), Aggregates::new().sum(..))` asks
+  a scan whose pages answer partials, `aggregate_shql`/`aggregate_text` SHQL's `SCAN COUNT(*), SUM(f) ... FROM`: **each
+  partial is held to its page's terms and its table's field kinds before anything is folded** (`Partial::from_answer`),
+  **and handed out once, where a scan of rows hands a page out**, so a checkpoint covers exactly what was folded and a
+  caller that resumes keeps its total beside it; `Scan::total` folds every page left
 - Since [F75](docs/src/features/client-cancel.md) a result stream that ends before its answers
   are all in - dropped, timed out, or failed - cancels what it is still owed on every connection
   that owes it (`client/cancel.rs`, `cancel_owed`). A pooled connection's write half is shared
@@ -3057,6 +3101,11 @@ carries the schema fingerprint ([F10](docs/src/features/framing-and-protocol-evo
   since a descriptor is reused once closed, **a connection counts on its link through a guard**, a whole frame asks the
   pace nothing, and loopback is never paced, **nor a connection whose peer is one of the host's own addresses**, which
   rides loopback whichever of them it reached (Resolved #423). A client's scans ride `scan_pool`, apart from the connections its objects use
+- Since [F156](docs/src/features/shard-aggregates.md) a page's body byte may be 2, an aggregate's: its terms (4 bytes each,
+  counted at the head's 66..68) between the positions and the spec, and an answer with **no body, never `STREAMED`**, its
+  count `rows_out` and each term's value (32 bytes, counted at 76..78) between the map and the position, sent only on a
+  connection granted `CLIENT_CAP_SCAN_AGGREGATES` (bit 6). **A term names a field by its position, and every count is
+  capped at sixteen before anything is sized by it**
 - Since [F75](docs/src/features/client-cancel.md) `Cancel` (type 12) is `[8-byte header][16-byte
   bundle id]`, sent only on a connection granted `CLIENT_CAP_CANCEL` and answered with exactly one
   `Error` frame of code `Cancelled` (33). It covers the arrivals of the bundle on its connection
