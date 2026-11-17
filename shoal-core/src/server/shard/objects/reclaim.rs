@@ -55,7 +55,7 @@ use crate::server::database::ShoalDatabase;
 use crate::server::map::{MapCell, TabletMap};
 use crate::server::messages::ServerMsg;
 use crate::server::objects::{Holder, ObjectStore};
-use crate::server::shard::walk::{TabletWalk, WalkAsk};
+use crate::server::shard::walk::{ListedEntry, TabletWalk, WalkAsk};
 use crate::server::shard::ReclaimTarget;
 use crate::shared::devices::SliceId;
 use crate::shared::identity::BucketId;
@@ -335,7 +335,9 @@ where
         pending: &mut BTreeMap<String, u64>,
         held: &mut (u64, u64),
     ) {
-        let mut walk = TabletWalk::<D>::new(self.shard_tx.clone(), WalkAsk::tablet(target.table, tablet));
+        // fields alone: the reclaimer reads no inline bytes, and a listed row is never one it commits
+        // (F155), every commit reading its row strongly first
+        let mut walk = TabletWalk::<D>::new(self.shard_tx.clone(), WalkAsk::tablet(target.table, tablet).fields_only());
         loop {
             // a shed page is asked again by the walk itself (Resolved #345)
             let page = match walk.next().await {
@@ -346,7 +348,7 @@ where
                     return;
                 }
             };
-            let rows = match page.objects::<D>() {
+            let rows = match page.object_fields::<D>() {
                 Ok(rows) => rows,
                 Err(error) => {
                     event!(Level::WARN, msg = "a reclamation's page did not read", tablet, error = ?error);
@@ -356,14 +358,14 @@ where
             // its rows read, the page's buffers are let go before the entries are reclaimed, since a
             // walked record holds the whole buffer its read filled (F134)
             drop(page);
-            for (_, row) in rows {
+            for row in rows {
                 for entry in &row.entries {
                     // the bucket's live objects, counted once on the leader of their group (F93)
-                    if entry.state.live {
+                    if entry.state().live {
                         held.0 += 1;
-                        held.1 += entry.size;
+                        held.1 += entry.size();
                     }
-                    let waiting = self.reclaim_entry(bucket, row.key, entry, forced, seen).await;
+                    let waiting = self.reclaim_entry(bucket, row.row_key, entry, forced, seen).await;
                     *pending.entry(bucket.pool_name.clone()).or_default() += waiting;
                 }
                 glommio::yield_if_needed().await;
@@ -387,13 +389,13 @@ where
         &self,
         bucket: &Bucket<D>,
         key: u64,
-        entry: &ObjectEntry,
+        entry: &ListedEntry,
         forced: bool,
         seen: &mut HashSet<(u64, u128)>,
     ) -> u64 {
         let mut waiting = 0;
         // 1. every retired object past its grace
-        for retired in &entry.state.retired {
+        for retired in &entry.state().retired {
             seen.insert((key, retired.object));
             // stripes are reclaimed through holders, which a node of no store cannot reach: an
             // object held inline has none, and is forgotten wherever it is led (item 426)
@@ -406,7 +408,7 @@ where
                 waiting += 1;
                 continue;
             }
-            match self.reclaim_object(bucket, key, &entry.path, *retired).await {
+            match self.reclaim_object(bucket, key, entry.path(), *retired).await {
                 Ok(true) => {}
                 Ok(false) => {
                     waiting += 1;
@@ -419,17 +421,17 @@ where
             }
         }
         // 2. the oldest floor of a live object, whose stripes' holders only a store reaches
-        if entry.state.live && !entry.floors.is_empty() && self.store().is_none() {
+        if entry.state().live && !entry.floors().is_empty() && self.store().is_none() {
             self.storeless.set(self.storeless.get() + 1);
-        } else if entry.state.live && !entry.floors.is_empty() {
+        } else if entry.state().live && !entry.floors().is_empty() {
             if let Err(why) = self.reclaim_floor(bucket, key, entry).await {
-                event!(Level::DEBUG, msg = "a floor was not reclaimed; the next pass tries again", path = %entry.path, why);
+                event!(Level::DEBUG, msg = "a floor was not reclaimed; the next pass tries again", path = %entry.path(), why);
             }
         }
         // 3. a deleted entry that names nothing, read again since step 1 may have emptied it
-        if !entry.state.live {
-            if let Err(why) = self.remove_deleted(bucket, key, &entry.path).await {
-                event!(Level::DEBUG, msg = "a deleted entry was not removed; the next pass tries again", path = %entry.path, why);
+        if !entry.state().live {
+            if let Err(why) = self.remove_deleted(bucket, key, entry.path()).await {
+                event!(Level::DEBUG, msg = "a deleted entry was not removed; the next pass tries again", path = %entry.path(), why);
             }
         }
         waiting
@@ -987,14 +989,14 @@ where
     /// * `bucket` - The bucket
     /// * `key` - The row's key
     /// * `entry` - The entry, as the walk read it
-    async fn reclaim_floor(&self, bucket: &Bucket<D>, key: u64, entry: &ObjectEntry) -> Result<(), String> {
-        let Some(floor) = entry.floors.iter().min_by_key(|floor| floor.epoch).cloned() else {
+    async fn reclaim_floor(&self, bucket: &Bucket<D>, key: u64, entry: &ListedEntry) -> Result<(), String> {
+        let Some(floor) = entry.floors().iter().min_by_key(|floor| floor.epoch).cloned() else {
             return Ok(());
         };
-        let geometry = entry.geometry;
+        let geometry = entry.geometry();
         let stripe_bytes = u64::from(geometry.stripe_bytes).max(1);
         let width = geometry.width();
-        let reach = entry.extent.max(entry.size).max(entry.put_length);
+        let reach = entry.extent().max(entry.size()).max(entry.put_length());
         // every stripe wholly past the cut, up to the most the object's stripes ever reached
         let first = floor.length.div_ceil(stripe_bytes);
         let last = reach.div_ceil(stripe_bytes);
@@ -1003,7 +1005,7 @@ where
         for batch in stripes.chunks(ROWS_A_READ) {
             let rows = bucket
                 .meta
-                .stripe_rows(bucket.consumer, entry.object, batch)
+                .stripe_rows(bucket.consumer, entry.object(), batch)
                 .await
                 .map_err(|(code, why)| format!("{code}: {why}"))?;
             for stripe in batch {
@@ -1022,7 +1024,7 @@ where
             let cut = floor.length / stripe_bytes;
             let rows = bucket
                 .meta
-                .stripe_rows(bucket.consumer, entry.object, &[cut])
+                .stripe_rows(bucket.consumer, entry.object(), &[cut])
                 .await
                 .map_err(|(code, why)| format!("{code}: {why}"))?;
             if !rows.get(&cut).is_some_and(|row| row.stamp >= floor.epoch) {
@@ -1030,7 +1032,7 @@ where
             }
         }
         if all {
-            self.drop_floor(bucket, key, &entry.path, entry.object, floor).await?;
+            self.drop_floor(bucket, key, entry.path(), entry.object(), floor).await?;
         }
         Ok(())
     }
@@ -1052,7 +1054,7 @@ where
         &self,
         bucket: &Bucket<D>,
         key: u64,
-        entry: &ObjectEntry,
+        entry: &ListedEntry,
         row: Option<&StripeRow>,
         stripe: u64,
         floor: &Floor,
@@ -1060,7 +1062,7 @@ where
     ) -> Result<bool, String> {
         let base = row
             .cloned()
-            .unwrap_or_else(|| StripeRow::put(bucket.consumer, entry.object, stripe, width, 0, key));
+            .unwrap_or_else(|| StripeRow::put(bucket.consumer, entry.object(), stripe, width, 0, key));
         let through = base.sequence;
         match bucket
             .meta
@@ -1076,14 +1078,14 @@ where
         // the committed tombstone is the fact: every holder discards through the sequence read, which
         // only a node with a store reaches, as only one reclaims a floor
         if let (Some(placement), Some(store)) = (&bucket.placement, self.store()) {
-            let pg = placement.pg_of(entry.object, stripe);
+            let pg = placement.pg_of(entry.object(), stripe);
             let views = bucket
                 .meta
                 .read_placements(&[pg])
                 .await
                 .map_err(|(code, why)| format!("{code}: {why}"))?;
             let view = views.get(&pg).cloned().unwrap_or_default();
-            let set = placement.stripe_set_in(pg.1, entry.object, stripe, &view)?;
+            let set = placement.stripe_set_in(pg.1, entry.object(), stripe, &view)?;
             let discards = set
                 .targets
                 .iter()
