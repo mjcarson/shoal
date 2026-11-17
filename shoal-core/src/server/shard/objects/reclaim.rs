@@ -106,8 +106,12 @@ struct Reclaimer<D: ShoalDatabase> {
     shard_tx: kanal::AsyncSender<ServerMsg<D>>,
     /// The shard's map
     map: MapCell,
-    /// The node's object store
-    store: ObjectStore,
+    /// The node's object store, which a node of no object executor never has: it still forgets
+    /// what its inline objects retired and removes their deleted entries (item 426)
+    store: Arc<OnceLock<ObjectStore>>,
+    /// What a pass left because this node has no object store: retired objects with stripes and
+    /// floors, which only a leader with a store can reclaim (item 427)
+    storeless: Cell<u64>,
     /// How long one metadata query may take
     wait: Duration,
     /// How long a retired object is kept for its readers
@@ -129,6 +133,7 @@ struct Reclaimer<D: ShoalDatabase> {
 /// * `shard_tx` - The shard's own channel
 /// * `map` - The shard's map
 /// * `store` - The node's object store, once it starts
+/// * `store_starts` - Whether this node starts an object store at all, which names an object cpu
 /// * `sweeps` - Whether this shard sweeps its node's slices of stray groups
 /// * `every` - How often a pass runs
 /// * `grace` - How long a retired object is kept for its readers
@@ -139,6 +144,7 @@ pub(crate) async fn poll<D: ShoalDatabase>(
     shard_tx: kanal::AsyncSender<ServerMsg<D>>,
     map: MapCell,
     store: Arc<OnceLock<ObjectStore>>,
+    store_starts: bool,
     sweeps: bool,
     every: Duration,
     grace: Duration,
@@ -166,18 +172,20 @@ pub(crate) async fn poll<D: ShoalDatabase>(
         if !installed.members.is_empty() && installed.activated_wire < RECLAIM_WIRE_VERSION {
             continue;
         }
-        // the store starts once the shards answer
+        // a store starts once the shards answer, and its node waits for it; a node of no object
+        // executor never has one, and reclaims at once what needs none (item 426)
         let reclaimer = match &reclaimer {
             Some(reclaimer) => reclaimer.clone(),
             None => {
-                let Some(store) = store.get().cloned() else {
+                if store_starts && store.get().is_none() {
                     continue;
-                };
+                }
                 let made = Rc::new(Reclaimer {
                     client: client.clone(),
                     shard_tx: shard_tx.clone(),
                     map: map.clone(),
-                    store,
+                    store: store.clone(),
+                    storeless: Cell::new(0),
                     wait,
                     grace,
                     first_seen: RefCell::new(HashMap::new()),
@@ -203,6 +211,8 @@ where
     /// * `forced` - Whether a test asked for it, which takes every retired object past its grace
     async fn pass(&self, forced: bool) {
         let started = Instant::now();
+        // what this pass leaves for want of a store is counted afresh
+        self.storeless.set(0);
         let (reply, answer) = futures_channel::oneshot::channel();
         if self.shard_tx.send(ServerMsg::ReclaimTargets { reply }).await.is_err() {
             return;
@@ -231,10 +241,20 @@ where
         for (pool, pending) in pending {
             self.client.set_reclaim_pending(&pool, pending);
         }
-        // and one shard a node sweeps the node's slices of what their groups left there late
+        // and one shard a node sweeps the node's slices of what their groups left there late, which
+        // a node of no store has none of
         let walked = started.elapsed();
-        if self.sweeps {
+        if self.sweeps && self.store().is_some() {
             self.sweep(forced).await;
+        }
+        // stripes only a leader with a store can reclaim are said once a pass, never dropped (item 427)
+        let storeless = self.storeless.get();
+        if storeless > 0 {
+            event!(
+                Level::WARN,
+                msg = "a reclamation pass left retired objects with stripes and floors to a leader with an object store",
+                left = storeless,
+            );
         }
         event!(
             Level::DEBUG,
@@ -243,6 +263,17 @@ where
             ms = started.elapsed().as_millis() as u64,
             swept = self.sweeps,
         );
+    }
+
+    /// The node's object store, none on a node of no object executor (item 426)
+    fn store(&self) -> Option<&ObjectStore> {
+        self.store.get()
+    }
+
+    /// The node's object store, or why what needs one cannot be done here
+    fn needs_store(&self) -> Result<&ObjectStore, String> {
+        self.store()
+            .ok_or_else(|| "this node has no object store, so it reaches no holder".to_string())
     }
 
     /// What a pass needs of a bucket: its queries, its pool and its placement
@@ -364,6 +395,13 @@ where
         // 1. every retired object past its grace
         for retired in &entry.state.retired {
             seen.insert((key, retired.object));
+            // stripes are reclaimed through holders, which a node of no store cannot reach: an
+            // object held inline has none, and is forgotten wherever it is led (item 426)
+            if retired.extent > 0 && self.store().is_none() {
+                waiting += 1;
+                self.storeless.set(self.storeless.get() + 1);
+                continue;
+            }
             if !self.past_grace(key, retired.object, forced) {
                 waiting += 1;
                 continue;
@@ -380,8 +418,10 @@ where
                 }
             }
         }
-        // 2. the oldest floor of a live object
-        if entry.state.live && !entry.floors.is_empty() {
+        // 2. the oldest floor of a live object, whose stripes' holders only a store reaches
+        if entry.state.live && !entry.floors.is_empty() && self.store().is_none() {
+            self.storeless.set(self.storeless.get() + 1);
+        } else if entry.state.live && !entry.floors.is_empty() {
             if let Err(why) = self.reclaim_floor(bucket, key, entry).await {
                 event!(Level::DEBUG, msg = "a floor was not reclaimed; the next pass tries again", path = %entry.path, why);
             }
@@ -410,9 +450,13 @@ where
     ///
     /// * `forced` - Whether a test asked for a pass, which takes every stray group past its grace
     async fn sweep(&self, forced: bool) {
+        // only a node with a store serves slices to sweep
+        let Some(store) = self.store() else {
+            return;
+        };
         let installed = self.map.get();
         let mut found: HashSet<(SliceId, PgKey)> = HashSet::new();
-        for slice in self.store.slices().into_keys() {
+        for slice in store.slices().into_keys() {
             // a slice the map does not place, or whose device serves nothing, is never asked
             let Some((slice_ref, holder)) = Self::slice_ref(&installed, slice) else {
                 event!(Level::DEBUG, msg = "a sweep found a slice the map does not place", ?slice);
@@ -426,7 +470,7 @@ where
             if !serving {
                 continue;
             }
-            let groups = match self.store.groups(slice).await {
+            let groups = match store.groups(slice).await {
                 Ok(groups) => groups,
                 Err(error) => {
                     event!(Level::DEBUG, msg = "a slice's groups did not list; the next pass asks again", slice = %slice_ref, error = ?error);
@@ -562,10 +606,11 @@ where
     /// * `key` - The placement group
     async fn sweep_group(&self, bucket: &Bucket<D>, placement: &Placement, holder: Holder, slice: SliceRef, key: PgKey) -> Result<bool, String> {
         let (consumer, pg) = key;
+        let store = self.needs_store()?;
         // sealed first, so nothing the read below does not see lands there after it
         let seal: u64 = rand::random();
         let scope = SealScope::Group { consumer, pg };
-        match self.store.ask_holder(holder, ChunkRequest::Seal { scope, seal }).await {
+        match store.ask_holder(holder, ChunkRequest::Seal { scope, seal }).await {
             ChunkReply::Done => {}
             other => return Err(format!("slice {slice} did not take its seal: {other:?}")),
         }
@@ -587,7 +632,7 @@ where
             return Ok(false);
         }
         // removed under the seal, which the removal ends
-        match self.store.ask_holder(holder, ChunkRequest::Reclaim { scope, seal }).await {
+        match store.ask_holder(holder, ChunkRequest::Reclaim { scope, seal }).await {
             ChunkReply::Done => Ok(true),
             other => {
                 self.unseal(&sealed, seal).await;
@@ -702,6 +747,7 @@ where
         object: u128,
         round: &[(PgKey, Vec<u64>)],
     ) -> Result<Option<u64>, String> {
+        let store = self.needs_store()?;
         let installed = self.map.get();
         // each group's state, read linearizably at its leader
         let keys: Vec<PgKey> = round.iter().map(|(key, _)| *key).collect();
@@ -731,7 +777,7 @@ where
         }
         let asks = sealed
             .iter()
-            .map(|(holder, scope)| self.store.ask_holder(*holder, ChunkRequest::Seal { scope: *scope, seal }));
+            .map(|(holder, scope)| store.ask_holder(*holder, ChunkRequest::Seal { scope: *scope, seal }));
         let answers = futures::future::join_all(asks).await;
         if answers.iter().any(|answer| *answer != ChunkReply::Done) {
             self.unseal(&sealed, seal).await;
@@ -757,7 +803,7 @@ where
         // removed under the seals
         let reclaims = sealed
             .iter()
-            .map(|(holder, scope)| self.store.ask_holder(*holder, ChunkRequest::Reclaim { scope: *scope, seal }));
+            .map(|(holder, scope)| store.ask_holder(*holder, ChunkRequest::Reclaim { scope: *scope, seal }));
         let answers = futures::future::join_all(reclaims).await;
         if answers.iter().any(|answer| *answer != ChunkReply::Done) {
             // a seal that lapsed under a slow holder: what is left goes next pass
@@ -774,9 +820,13 @@ where
     /// * `sealed` - Each holder and the scope sealed on it
     /// * `seal` - The seal
     async fn unseal(&self, sealed: &[(Holder, SealScope)], seal: u64) {
+        // nothing was sealed on a node of no store
+        let Some(store) = self.store() else {
+            return;
+        };
         let asks = sealed
             .iter()
-            .map(|(holder, scope)| self.store.ask_holder(*holder, ChunkRequest::Unseal { scope: *scope, seal }));
+            .map(|(holder, scope)| store.ask_holder(*holder, ChunkRequest::Unseal { scope: *scope, seal }));
         let _ = futures::future::join_all(asks).await;
     }
 
@@ -1023,8 +1073,9 @@ where
             StripeAnswer::Failed(code, why) => return Err(format!("{code}: {why}")),
             StripeAnswer::Rows(_) | StripeAnswer::Unexpected(_) => return Err("a tombstone answered as a read".to_string()),
         }
-        // the committed tombstone is the fact: every holder discards through the sequence read
-        if let Some(placement) = &bucket.placement {
+        // the committed tombstone is the fact: every holder discards through the sequence read, which
+        // only a node with a store reaches, as only one reclaims a floor
+        if let (Some(placement), Some(store)) = (&bucket.placement, self.store()) {
             let pg = placement.pg_of(entry.object, stripe);
             let views = bucket
                 .meta
@@ -1033,10 +1084,10 @@ where
                 .map_err(|(code, why)| format!("{code}: {why}"))?;
             let view = views.get(&pg).cloned().unwrap_or_default();
             let set = placement.stripe_set_in(pg.1, entry.object, stripe, &view)?;
-            let discards = set.targets.iter().map(|(chunk, holder)| {
-                self.store
-                    .ask_holder(*holder, ChunkRequest::DiscardThrough { chunk: *chunk, through })
-            });
+            let discards = set
+                .targets
+                .iter()
+                .map(|(chunk, holder)| store.ask_holder(*holder, ChunkRequest::DiscardThrough { chunk: *chunk, through }));
             let answers = futures::future::join_all(discards).await;
             let done = answers.iter().filter(|answer| **answer == ChunkReply::Done).count() as u64;
             bucket.meta.client.count_reclaim(&bucket.pool_name, |figures| {

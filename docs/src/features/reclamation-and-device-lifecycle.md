@@ -130,6 +130,14 @@ clock:
 A holder that is down is not waited for. A holder that refuses, or whose seal lapsed, leaves the id
 retired for the next pass, counted `deferred`.
 
+An object held inline has no stripes, so its retirement takes step 6 alone. ~~A node with no object
+store ran no reclaimer at all~~ Since [Resolved #426](../appendix/resolved/reclaim-without-a-store.md) a node
+that names no object cpu runs its reclaimer too, at once: it forgets inline objects' ids and removes
+deleted entries, which need no holder, and leaves a striped object's retirement, a floor and the
+sweep of stray groups to a leader with a store, counted pending and said once a pass at WARN
+([item 427](../appendix/known-issues.md#427-a-cluster-node-with-no-object-store-that-leads-objectmeta-groups-never-reclaims-their-striped-objects)).
+A node that names one waits for its store, as before.
+
 ### Floors
 
 A truncate prunes every older floor whose cut is at or past its own, which hides nothing the new one

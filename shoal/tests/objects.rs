@@ -1772,6 +1772,66 @@ async fn a_replaced_and_a_deleted_object_are_reclaimed_on_one_node() -> Result<(
     Ok(())
 }
 
+/// A node of no devices and no object executor forgets the ids its inline objects' replaces retired
+/// and removes the entries their deletes left, as a node with a store does
+/// ([Resolved #426](../../docs/src/appendix/resolved/reclaim-without-a-store.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_a_store_reclaims_its_inline_objects() -> Result<(), TestError> {
+    use shoal::server::shard::walk::WalkAsk;
+    use shoal::shared::identity::TableId;
+    use shoal::shared::objects::{path_key, MarkerOps, ObjectOps, ObjectRow};
+    use shoal::shared::placement::tablet_of;
+    // a node of no devices, its reclamation walking every tenth of a second with no grace
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::bind_buckets(utils::build_config(&temp_dir), &["Posters"]);
+    conf.storage.object_timings.reclaim_poll =
+        shoal::server::conf::cluster::DurationSpec(Duration::from_millis(100));
+    conf.storage.object_timings.reclaim_grace = shoal::server::conf::cluster::DurationSpec(Duration::ZERO);
+    let mut pool = ShoalPool::<Media>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = Shoal::<MediaClient>::new(&addr).await?;
+    let posters = client.bucket::<Posters>();
+    // one path replaced twice, which retires two ids, and another replaced once then deleted, which
+    // leaves its entry deleted with the ids it retired
+    for seed in 0..3 {
+        posters.put("gone/kept", &bytes(1 << 10, seed)).await?;
+    }
+    posters.put("gone/deleted", &bytes(1 << 10, 7)).await?;
+    posters.put("gone/deleted", &bytes(1 << 10, 8)).await?;
+    posters.delete("gone/deleted").await?;
+    // the rows those paths are kept in, read through a walk of their tablets
+    let ops = MarkerOps::<Posters>::new();
+    let table = TableId::of(<MarkerOps<Posters> as ObjectOps<MediaClient>>::object_table(&ops));
+    // a row is placed by the hash of its key, its path's key
+    let row_of = |path: &str| -> Result<Option<ObjectRow>, TestError> {
+        let key = path_key(path);
+        let placed = <MarkerOps<Posters> as ObjectOps<MediaClient>>::route_key(&ops, key);
+        let page = pool
+            .walk(WalkAsk::tablet(table, tablet_of(placed) as u16))?
+            .expect("a page of a tablet");
+        Ok(page.objects::<Media>()?.into_iter().map(|(_, row)| row).find(|row| row.key == key))
+    };
+    // the replaced ids are forgotten and the deleted entry removed, the live object kept
+    let started = std::time::Instant::now();
+    loop {
+        let kept = row_of("gone/kept")?.and_then(|row| row.entry("gone/kept").cloned());
+        let deleted = row_of("gone/deleted")?.and_then(|row| row.entry("gone/deleted").cloned());
+        let forgotten = kept.as_ref().is_some_and(|entry| entry.state.retired.is_empty());
+        if forgotten && deleted.is_none() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a node without a store kept {kept:?} and {deleted:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(posters.get("gone/kept").await?.1, bytes(1 << 10, 2));
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
 /// A truncate's floor is reclaimed: the stripes past its cut are removed, and the floor goes once
 /// the stripe its cut falls inside is written past it, so an object can be cut far more times
 /// than an entry keeps floors (M20, standalone)

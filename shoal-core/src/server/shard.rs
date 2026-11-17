@@ -7759,6 +7759,9 @@ where
                 self.shard_local_tx.clone(),
                 self.map.clone(),
                 self.object_store.clone(),
+                // a node that names an object cpu waits for its store, and one that names none
+                // reclaims at once what needs no store (item 426)
+                !self.conf.resources.object_cpus.is_empty(),
                 // one shard a node sweeps the node's slices of stray groups (item 253)
                 self.shard_id == 0,
                 self.conf.storage.object_timings.reclaim_poll.duration(),

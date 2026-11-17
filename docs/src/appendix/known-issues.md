@@ -838,6 +838,26 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
+### 427. A cluster node with no object store that leads `ObjectMeta` groups never reclaims their striped objects
+
+Every shard reclaims in the bucket `ObjectMeta` groups it leads (`reclaim_targets`,
+`shoal-core/src/server/shard/placement.rs`), and a striped object's retirement is reclaimed by sealing its holders and
+removing its chunks through the node's object store (`Reclaimer::reclaim_round`,
+`shoal-core/src/server/shard/objects/reclaim.rs`). Nothing ties leading an `ObjectMeta` group to having a store: no conf
+rule needs `resources.object_cpus` on a node of a cluster whose pools have devices, and a group's preferred leader is
+chosen by weight alone. So a node that names no object cpu can lead the group a striped object's entry lives in. Since
+[Resolved #426](resolved/reclaim-without-a-store.md) its reclaimer forgets what needs no store, inline objects' ids and
+deleted entries, and leaves every striped object's retirement and every floor in its groups waiting, counted pending
+and said at WARN once a pass, until a leader with a store takes the group over. Until then those chunks and stripe rows
+are kept: space is held, and nothing is read wrong. Before #426 nothing at all was reclaimed on such a node.
+
+**Established by reading the source**, while fixing item 426. Not reproduced.
+
+**Fix direction:** either prefer, for a bucket's `ObjectMeta` groups, a leader that names an object cpu, which the
+preferred-leader rule could weigh as it weighs a member's `lead_weight`; or have a storeless leader hand a retirement's
+chunk work to a member with a store, as a forward. Refusing the configuration would refuse a node that serves tables
+only beside nodes that serve objects.
+
 ### 422. The admin walk's refusal names the cluster's admins to the caller it refuses
 
 `shoal-core/src/server/shard/walk.rs`, the admin walk's authorization
