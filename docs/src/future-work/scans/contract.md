@@ -374,7 +374,9 @@ filed, which the second decision makes moot for a partition past the budget.
 **Not settled.** These remain open, each M24's or M26's:
 
 - **The sizes**: ~~a record's bound, the scan budget's floor,~~ how a partition's pieces lie in a page and in its answer's chunks. A record's bound is 1 MiB ([F133](../../features/bounded-records.md)), and the scan budget's floor the node's request body bound and a row's slack of 64 KiB ([F135](../../features/scan-budget-floor.md), with the user, 2026-11-08).
-- **What a listing with fields kept apart costs a put and a get**, and the listing's rate, M26's exit.
+- **What a listing with fields kept apart costs a put and a get**, and the listing's rate, M26's exit. Kept apart
+  since [F155](../../features/listing-fields-apart.md) (2026-11-17), the whole record still a get's one read and a put one commit; what a merge's fields record
+  costs a put on the lab is F155's record.
 - ~~**What either body costs a client and a link** (Q35's), at M24's exit.~~ Measured 2026-11-12
   ([M24's exit](m24-exit.md#what-a-row-costs-a-scan-alone)).
 

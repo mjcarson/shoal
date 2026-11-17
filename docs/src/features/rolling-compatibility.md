@@ -29,7 +29,11 @@ that was made before the page was written.
 
 ~~`PROTOCOL_VERSION` is 5~~ ~~`PROTOCOL_VERSION` is 6 since [#155](../appendix/resolved/restore-retry.md)~~
 ~~`PROTOCOL_VERSION` is 7 since~~ ~~`PROTOCOL_VERSION` is 15 since~~ ~~`PROTOCOL_VERSION` is 16 since~~
-~~`PROTOCOL_VERSION` is 17 since~~ `PROTOCOL_VERSION` is 18 since [F151](scan-wire-version.md), whose
+~~`PROTOCOL_VERSION` is 17 since~~ ~~`PROTOCOL_VERSION` is 18 since~~ `PROTOCOL_VERSION` is 19 since
+[F155](listing-fields-apart.md), whose cluster nodes write a bucket's fields records beside its `ObjectMeta` rows
+only once 19 is activated (`FIELDS_WIRE_VERSION`). No frame moved at 19: what moved is each node's own archives,
+which a build before it cannot read, so a build of 19 speaks 18 and a cluster on 18 rolls onto it and can still roll
+back until it activates. 18 came with [F151](scan-wire-version.md), whose
 cluster nodes grant a client's connection scans, and whose control log commits the `scan` privilege, only
 once 18 is activated (`SCAN_WIRE_VERSION`). No frame moved at 18, so a build of 18 speaks 17 and a cluster
 on 17 rolls onto it. 17 came with [Resolved #336](../appendix/resolved/restore-drives-fenced.md), whose
@@ -167,6 +171,7 @@ with it:
 | Chunk files, 15 to 16 | None a 15 cannot serve: no frame moved, and a holder sizes a chunk's file by its class only once 16 is activated, so every file is a whole chunk's. A coordinator of 16 stages a write that takes a chunk past its class whole either way ([F96](chunk-file-classes.md)) | A chunk's file may be shorter than its chunk. A coordinator of 15 would stage units past it, which its holder refuses by name, but a build below 16 is refused at the hello |
 | Control log, 16 to 17 | None a 16 applies otherwise: no frame moved, a progress's term is a field a 16 drops, and until 17 is activated a 17 sets the term aside as a 16 does and takes any member's progress ([Resolved #336](../appendix/resolved/restore-drives-fenced.md)) | A restore's group refuses a drive under an older lead or of a try retried since, never moves its phase back, and answers a drive behind it with the record (`RestoreAhead`); a build below 17 is refused at the hello |
 | Control log and client lane, 17 to 18 | None a 17 applies otherwise: no frame moved, and until 18 is activated an 18 grants no connection scans and commits no grant naming `scan`, its bootstrap's seed held to the same ([F151](scan-wire-version.md), [Resolved #404](../appendix/resolved/seeded-scan-grants.md)) | A cluster's node grants a client's connection `CLIENT_CAP_SCANS` and its control log commits `scan`; a build below 18 is refused at the hello |
+| Archive maps, 18 to 19 | None an 18 cannot read: no frame moved, and until 19 is activated a 19 writes no fields record, so its archive maps hold no `Fields` intent and no index slot's fields bit ([F155](listing-fields-apart.md)) | A node's merges write fields records beside a bucket's rows: a `Fields` intent ends an 18's read of its intent log, and its index pages carry a bit an 18 cannot follow, so a node is never rolled back past it; a build below 19 is refused at the hello. A standalone node writes them from its start, and is never rolled back past 19 once it has merged a bucket's row |
 | Checkpoint and control files | Unchanged at 5 | Unchanged at 5 |
 | Storage marker | Format 3, unchanged | Format 3, unchanged |
 | Client lane | 4, unchanged | 4, unchanged |

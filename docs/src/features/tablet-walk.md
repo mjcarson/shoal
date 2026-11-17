@@ -251,6 +251,8 @@ placement group that holds it.
 
 - **The capture and the archive's view are taken with nothing awaited between them.** An await
   there lets an apply, an eviction or a flush describe another moment than the view.
+- **A page of fields alone hands its `ObjectMeta` rows out only as `ListedRow`s**, which no commit takes
+  ([F155](listing-fields-apart.md)): `WalkPage::objects` refuses such a page.
 - **A partition that is not resident has its current state in its archive.** The walk leans on
   eviction's rule that a partition goes only once its generation is flushed
   ([Compaction](../storage/compaction.md)); a change that evicted earlier would make a page older

@@ -263,6 +263,12 @@ of inline objects keep 0.84× of their 1 KiB rate at 8 KiB, fall to 0.54 to 0.72
 An inline object that a write grows past the threshold is moved to stripes, once, and does
 not move back.
 
+Since [F155](../features/listing-fields-apart.md) a merge writes beside each row of inline objects a fields record,
+the row with its objects' bytes left out, which a listing and the reclaimer read instead; the row is still one
+commit, and a get still reads its whole record. A late retry of an inline put whose object was replaced or deleted
+since is refused `Gone`, as a striped put's is, and a delete retires an inline object's id as it does a striped one's
+([Resolved #424](../appendix/resolved/inline-put-retry-after-replace.md)).
+
 ### Replace and delete
 
 - **Replace.** The new object's id is recorded in the path's entry as a replacement in
@@ -294,7 +300,8 @@ built on it lists a bucket's paths in no order a person would choose.
 
 Listing every object in a bucket is planned since 2026-10-25 on
 [W9](../future-work/scans/bucket-listing.md): unordered at first, as a scan of `ObjectMeta` built on
-this walk, and in path order at a later gate.
+this walk, and in path order at a later gate. Its pages read each row's fields record where it has one
+([F155](../features/listing-fields-apart.md)).
 
 ## Alternatives rejected
 

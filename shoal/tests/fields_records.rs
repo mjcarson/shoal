@@ -471,3 +471,85 @@ async fn a_fields_walk_reads_less_and_hands_out_every_entry() -> Result<(), Test
     stop(pool).await?;
     Ok(())
 }
+
+/// The bytes this process has read from its devices, by its kernel's own count
+fn device_read_bytes() -> u64 {
+    // a direct read is counted where the block layer issues it, which is every read of an archive
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|io| {
+            io.lines()
+                .find_map(|line| line.strip_prefix("read_bytes: ").and_then(|bytes| bytes.trim().parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+/// What a listing of a bucket reads an entry, by walking every tablet of its object table for fields
+/// alone and whole, at three inline sizes: the archived bytes each walk read, the device's bytes, and
+/// its reads, each an entry (F155). A measurement, not a check: run it on a quiet host with its storage
+/// on a filesystem that reads directly, which btrfs does not, so the device's bytes are the reads'
+///
+/// `SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12 cargo test --release -p shoal --test fields_records -- --ignored --nocapture what_a_listing_reads_an_entry`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a listing reads, printed rather than judged"]
+async fn what_a_listing_reads_an_entry() -> Result<(), TestError> {
+    use shoal::server::shard::walk::WalkAsk;
+    use shoal::shared::pools::{PoolSpec, Redundancy};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    println!("| Inline | Entries | Whole, archived bytes an entry | Whole, device bytes an entry | Whole, reads | Fields, archived bytes an entry | Fields, device bytes an entry | Fields, reads | Device bytes, whole over fields |");
+    println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for (size, objects) in [(1usize << 10, 4096u64), (16 << 10, 4096), (64 << 10, 1024)] {
+        // under the directory named, or cargo's own
+        let temp_dir = match std::env::var("SHOAL_FIELDS_DIR") {
+            Ok(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                TempDir::new_in(dir)?
+            }
+            Err(_) => utils::test_dir(),
+        };
+        // one executor, Posters held inline to the size measured
+        let mut conf = utils::build_config(&temp_dir);
+        conf.resources.cores = Some(1);
+        let pool = PoolSpec::new("ssd", Redundancy::Replicas(1)).inline(64 << 10);
+        conf.storage = conf.storage.clone().pool("local", pool).bind("Posters", "local");
+        let mut model = BTreeMap::new();
+        let (client, pool) = utils::start_with_conf::<Media>(conf.clone()).await?;
+        put_all(&client, &mut model, (0..objects).map(|at| (format!("listed/{at:06}"), size, at))).await?;
+        stop(pool).await?;
+        cycle(&conf).await?;
+        // every row archived after a start, the walks asked as a listing's scan pages are
+        let (_client, pool) = utils::start_with_conf::<Media>(conf).await?;
+        let table = TableId::of(object_table());
+        // fields first, so nothing the whole walk read is where the fields walk finds it
+        let mut sides = Vec::new();
+        for fields in [true, false] {
+            let (mut archived, mut reads, mut entries) = (0u64, 0u64, 0u64);
+            let before = device_read_bytes();
+            for tablet in 0..shoal::shared::placement::TABLET_COUNT as u16 {
+                let ask = WalkAsk::tablet(table, tablet).as_scan();
+                let ask = if fields { ask.fields_only() } else { ask };
+                let page = pool.walk(ask)?.expect("a page of a tablet");
+                archived += page.from_archives;
+                reads += page.reads;
+                entries += page.object_fields::<Media>()?.iter().map(|row| row.entries.len() as u64).sum::<u64>();
+            }
+            let device = device_read_bytes().saturating_sub(before);
+            assert_eq!(entries, objects, "every entry walked");
+            sides.push((archived / entries, device / entries, reads));
+        }
+        stop(pool).await?;
+        let (fields, whole) = (sides[0], sides[1]);
+        println!(
+            "| {} KiB | {objects} | {} | {} | {} | {} | {} | {} | {:.1} |",
+            size >> 10,
+            whole.0,
+            whole.1,
+            whole.2,
+            fields.0,
+            fields.1,
+            fields.2,
+            whole.1 as f64 / fields.1.max(1) as f64
+        );
+    }
+    Ok(())
+}

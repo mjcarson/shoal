@@ -84,7 +84,10 @@ which is optional and drawn under *Found on the way*. Nothing is left open befor
 its exit's rounds, run again on item 423's fix, held W7 as they had held it before
 ([the record](m25-exit.md#the-rounds-again-on-item-423s-fix)). Every box of [Finishing M25](#finishing-m25) is green.
 Next come X21, which prices declared order for M27, and a listing's fields kept apart, which M26 requires. The three
-pieces of work after M25 sit beside them.
+pieces of work after M25 sit beside them. **A listing's fields are kept apart since 2026-11-17** ([F155](../../features/listing-fields-apart.md)), its box
+green: a merge writes a fields record beside each row of inline objects and a walk of fields alone reads it, behind
+wire 19. Items 424 to 426, three defects of inline objects found on the way, were reproduced and fixed first, and
+item 427 filed; all four are the object storage plan's. M26 waits on nothing but M25 now, which is done.
 
 **The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
 on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node
@@ -738,7 +741,8 @@ page = "whole-plan.md"
 
 Whole partitions in answers feeds M24, since it changes what an answer carries ~~and lands with it~~; a
 listing's fields kept apart feeds M26 for the same reason, decided by X19 before buckets hold much: **required**
-since X19 reported (2026-11-07), a listing at the default threshold having read 58 times its entries' fields.
+since X19 reported (2026-11-07), a listing at the default threshold having read 58 times its entries' fields, and
+**done** (2026-11-17, [F155](../../features/listing-fields-apart.md)).
 X19's decisions put three more boxes before M24, each required: **large sorted partitions written as records of
 bounded size**, so a page verifies and folds a bounded record at a time, which cures
 [item 373](../../appendix/resolved/whole-record-holds.md),

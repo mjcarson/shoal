@@ -76,10 +76,6 @@ nodes:
     status: done
     needs: ["m25steps"]
     docs: ["../milestones.md#m25-scans-across-a-cluster"]
-  - id: "listing-fields-apart"
-    title: "A listing's fields kept apart from inline bytes"
-    needs: ["X19"]
-    docs: ["../milestones.md#beside-the-gates", "../contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07"]
   - id: "M26"
     title: "M26 Listing a bucket's objects"
     needs: ["M25", "listing-fields-apart"]

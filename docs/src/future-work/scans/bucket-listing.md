@@ -28,8 +28,10 @@ and the ordered one designed for its gate.
 - **A client never names a generated table.** A query of one is refused `GeneratedTable` at the front
   door, whoever asks, before authorization ([F79](../../features/bucket-schema.md)).
 - **The walk already reads object entries.** A walk of `ObjectMeta` reads its rows back as
-  `ObjectRow`s (`walked_object`, `shoal-core/src/server/tables/walk.rs:542`), and the reclaimer walks
-  a bucket's entries to find retired objects ([F92](../../features/reclamation-and-device-lifecycle.md)).
+  `ObjectRow`s (`walked_object`, ~~`shoal-core/src/server/tables/walk.rs:542`~~ `shoal-core/src/server/tables/walk.rs`),
+  and the reclaimer walks a bucket's entries to find retired objects ([F92](../../features/reclamation-and-device-lifecycle.md)).
+  Since [F155](../../features/listing-fields-apart.md) a walk can ask for fields alone, and hands its rows out as
+  `ListedRow`s, which the reclaimer reads.
 - **An object operation has a fixed head for one object**, 56 bytes for a request
   (`shoal-proto/src/shared/protocol/object.rs:60`), and a bucket's handle puts, gets, stats, deletes
   and opens ([F80](../../features/object-wire.md)).
@@ -117,6 +119,16 @@ buckets' objects a tablet as much as their bytes ([its record](the-edges.md#e3-a
 an object's bytes, a covering index or the inline bytes kept apart, ~~is a later gain~~ changes no listing's
 answer, and is M26's first work ([beside the gates](milestones.md#beside-the-gates)).
 
+**Built on 2026-11-17 as [F155](../../features/listing-fields-apart.md)**, with the user's choice of the design. A
+merge writes beside each row of inline objects past twice its fields a **fields record**, the row with its objects'
+inline bytes left out, after its job's whole records in key order; the whole record stays the base every other
+reader reads. M26's listing asks its pages for fields alone (`WalkAsk::fields_only`), which read a row's fields
+record where it has one, its whole record where it has none, and the whole record again where its fields record is
+lost or corrupt, counted. A page's rows reach the object layer only as `ListedEntry`s, which no commit takes. On the
+Optane, in process, a page a tablet read 842 device bytes an entry against 17,179 whole at 16 KiB, and 691 against
+1,670 at 1 KiB ([its performance](../../features/listing-fields-apart.md#performance)). A listing's resident rows are
+handed out whole, which costs no read; whether its answer strips them is M26's.
+
 ### Where it is used
 
 `shoalctl`'s bucket view lists a bucket a page at a time; a loader's command lists a bucket for the
@@ -168,13 +180,16 @@ should make.
 
 ## What it costs
 
-A scan of the bucket's `ObjectMeta`, paced as any scan; whole rows read, inline bytes included; one
-barrier a group at `Quorum`; entries of a few hundred bytes on the wire, never an object's bytes.
+A scan of the bucket's `ObjectMeta`, paced as any scan; ~~whole rows read, inline bytes included~~ each row's
+fields record read where it has one ([F155](../../features/listing-fields-apart.md)); one barrier a group at
+`Quorum`; entries of a few hundred bytes on the wire, never an object's bytes. A merge writes a fields record's
+bytes beside each row of inline objects, about 336 a row of one object.
 
 ## What it breaks
 
 Nothing. No row's format changes for the unordered listing, the front door's refusal of a generated
-table stands, and a bucket's grant gains a privilege it did not have.
+table stands, and a bucket's grant gains a privilege it did not have. F155's fields records change what each
+node's archives hold, behind wire 19, and no row, frame or fingerprint.
 
 ## Invariants to uphold
 

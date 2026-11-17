@@ -345,7 +345,8 @@ table holds.
 - **The sizes are M24's to settle**: a record's bound (1 MiB, settled with F133), ~~the floor's exact size~~ the
   floor's (settled with F135 on 2026-11-08, with the user: the node's request body bound and a row's slack of
   64 KiB, about 64 MiB at the defaults, the row held once), and how a partition's pieces lie in a page.
-- **M26's listing reads fields kept apart**, and its rate is M26's exit to measure.
+- **M26's listing reads fields kept apart**, and its rate is M26's exit to measure. The fields are kept apart since
+  [F155](../../features/listing-fields-apart.md) (2026-11-17), which measured them in process and on the lab.
 - **[Item 374](../../appendix/resolved/scan-draws-held-and-waited.md), found by the listing, is fixed**: pages
   each read a large partition and waited for room for its copy, and were shed with their reads thrown away.
 
@@ -362,7 +363,7 @@ table holds.
   would.** One walk of every tablet a round, of the 16 MiB bucket, shows what an empty tablet adds over the wire.
 - **A listing's speed with fields kept apart is an estimate**, from what an entry's fields archive as (296 to
   312 bytes) and the fit of a paced page's device time to its bytes on one drive, titan's 970 EVO. M26's exit
-  measures it.
+  measures it. [F155](../../features/listing-fields-apart.md) measured X19's walk again with fields kept apart: a fields record is 320 bytes an entry.
 - **A page covered one tablet**, as X19's walk does, so a sparse bucket's rate was its tablets'. M24's pages read
   a shard's tablets in order until a bound, which reads fewer and larger runs.
 - **Every table is the run on item 374's fix.** The runs before it are kept in `results/x19/before374/`. The

@@ -75,7 +75,8 @@ a job, and a cut sorts its records by archive and offset. That is what made it f
 ## Invariants to uphold
 
 - **A merge writes its records in ascending key order**, its whole records and fragments together,
-  so a tablet's records of one merge are one stretch of its block.
+  so a tablet's records of one merge are one stretch of its block. Since [F155](listing-fields-apart.md) its
+  fields records follow as a second stretch, in key order again, so a listing reads them together.
 - **Nothing reads a merge's order but a walk's reads of it.** Every other reader finds a record
   through the map, so the order can move again without a format change, and no reader may come to
   depend on it without saying so here.

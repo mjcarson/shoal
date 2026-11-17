@@ -140,6 +140,26 @@ SHOAL_CHILD_LOG=$PWD/target/child-logs SHOAL_CHILD_LOG_TESTS=<row>,<row> cargo t
 cargo test -p shoal --test objects
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 pool_policy
 cargo test -p bench-dataset --test objects
+# a late retry of an inline put whose object was replaced or deleted since is refused `Gone`, and an inline delete retires
+# its id as a striped one does (Resolved #424); an inline write in place or append says where its bytes went (Resolved
+# #425); and a node of no object store forgets its inline objects' retired ids and removes their deleted entries (Resolved
+# #426), leaving striped retirements to a leader with a store (item 427)
+cargo test -p shoal --test objects -- a_late_retry_of_a_replaced_put_is_refused an_inline_write_says_where_its_bytes_went \
+    a_node_without_a_store_reclaims_its_inline_objects
+# a listing's fields kept apart from inline bytes (F155): a merge writes beside each `ObjectMeta` row of inline objects past
+# twice its fields a fields record, the row with its objects' bytes left out, after its job's whole records in key order; a
+# pass and an install make them, a rehome carries them, a walk of fields alone (`WalkAsk::fields_only`, the admin walk's
+# `fields`) reads them and falls back to the whole record, and a cluster writes none until `activate 19`. The in-process
+# rows, the map's and the page's pins, the walk's reads, the fixture's gate through `FIELDS_RECORDS <table>`, and the ignored
+# measurement, whose storage wants a filesystem that reads directly (`SHOAL_FIELDS_DIR`); one test at a time in its binary,
+# since `faults::hold_fields_records` is process wide
+cargo test -p shoal --test fields_records
+cargo test -p shoal-core --lib -- fs::map::tests fs::index::page::tests fs::sweep walk::reads::tests::a_fields_page \
+    walk::reads::tests::a_lost_or_corrupt
+cargo test -p shoal --test buckets an_object_rows_fields_are_kept_apart_from_its_inline_bytes
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 fields_records_follow_wire_19
+SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12-15 cargo test --release -p shoal --test fields_records -- --ignored --nocapture \
+    what_a_listing_reads_an_entry
 # a query released by a partition no archive holds, which a paged map learns by reading a page, logs no
 # warning (item 318): its own binary, since the subscriber that counts the events is process wide
 cargo test -p shoal --test absent_partition_logs
@@ -2294,6 +2314,14 @@ go through `shoal`.**
     `archives/` of the files no map names (`fs/sweep.rs`), after the rehome and before any shard opens a table:
     **a file is removed only once no map on disk names it, its log replayed and its index read, and never while
     a shard runs**, since a fresh active archive is created before `all_archives` names it.
+    Since [F155](docs/src/features/listing-fields-apart.md) a bucket's `ObjectMeta` partition of one record may have a
+    **fields record** beside it (`ChainEntry::fields`), the row without its inline bytes: **the base is always the whole
+    partition**, so `records()`, `is_single()` and `bytes()` never name it and every get, load, merge, cut, digest,
+    snapshot and backup reads the base; **whatever counts, names or moves an archive's records takes `held_records()`**
+    (the replay, the counters, the gather, the sweep, a rehome); a fields record is made only from the base beside it
+    and dropped by any new base or fragment; only a walk of fields alone reads one, falling back to the base, and its rows
+    reach the object layer only as `ListedEntry`s, which no commit takes; and **no cluster node writes one before wire 19
+    is activated**, gated before a shard makes its tables (`FieldsGate`), a standalone node always.
     Since [F133](docs/src/features/bounded-records.md) a sorted partition past `max_record_bytes` is a base and
     the pieces its rows continue in (`ChainEntry::pieces`): **every reader of a chain reads its pieces** -
     "no fragments" is not "one record", which is `is_single()` - above all the counters and the sweep, or an
@@ -2823,6 +2851,10 @@ go through `shoal`.**
   refused at every replica's apply (`change_grants`) and held out of a bootstrap's seed (`seeded_grants`, Resolved #404),
   which `shoaladm`'s bootstrap grants again once it activated 18. Every node with scans on paces a scan's answers to its
   link's share (F147), a cluster's too. No frame moved. Wire 18
+- Since [F155](docs/src/features/listing-fields-apart.md) a cluster's merges, passes and installs write a bucket's fields
+  records only once wire 19 is activated (`FIELDS_WIRE_VERSION`): a build before it ends its intent log at a `Fields`
+  frame and cannot follow an index slot's fields bit, so a node rolled back before activation meets none. No frame moved.
+  Wire 19
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

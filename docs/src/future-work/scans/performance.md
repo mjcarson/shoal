@@ -185,6 +185,9 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   entry, 30,000 to 45,000 entries a second a member at the same pace~~ by that fit a dense bucket of 64 objects a
   tablet would list about 14,000 a second a member at the same pace, and a sparse one of four a tablet about
   1,000 either way, until M24's pages cover several tablets ([X19's record](the-edges.md#e3-a-listing-of-inline-objects)).
+  The fields are kept apart since [F155](../../features/listing-fields-apart.md) (2026-11-17): in process on the Optane a page a tablet read 842 device bytes an
+  entry for fields alone against 17,179 whole at 16 KiB, and its fields record is 320 bytes an entry whatever the
+  object's size; the rate on the lab is F155's record, and M26's exit sets the line.
 - **A declared order**: what a get and an insert of a declared-order table may lose against the same
   table placed by its whole key. Set by X21 before M27.
 

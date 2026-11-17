@@ -192,7 +192,10 @@ whole first.
   an old frame's root. A new variant whose payload is larger than every old one is boxed.
   `LoggedChain`'s fields never change.
 - **A slot's flags keep bit 0 for `REMOVED` and bits 1 to 7 for the piece count.** A chain that
-  `chain_fits` refuses is never staged: `split_fragments` checks it before it writes a fragment.
+  `chain_fits` refuses is never staged: `split_fragments` checks it before it writes a fragment. Since
+  [F155](listing-fields-apart.md) the top bit of a slot's first-fragment index marks a fields record, which is
+  never a piece: `records()` and `base_records()` never name it, and whatever counts, names or moves an archive's
+  records takes `held_records()`.
 - **`set_partition` is only ever given a record that holds every row.** It ends whatever pieces and
   fragments the partition had.
 - **`ValidatedPieces` is never empty**, and each of its records was validated by

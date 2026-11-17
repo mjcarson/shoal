@@ -37,7 +37,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M23 | ✅ The walk rebuilt for load, the drivers moved onto it, judged by the budget and, since W42, by a scan's own rate and cost, delivered 2026-11-04 (F123 to F130) | Q33, Q34, Q37's default, Q62 | The scan class, the budget, device pacing, an admission class; one operation a record read, merges written in key order |
 | M24 | ✅ Scans on one node: the frames, the client, SHQL, the grant, delivered 2026-11-14 (F140 to F147) | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | ✅ Q38 (settled 2026-11-14, by design and by X38), ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
-| M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | A listing's fields kept apart from inline bytes (X19's decision) |
+| M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | ✅ A listing's fields kept apart from inline bytes (X19's decision; [F155](../../features/listing-fields-apart.md), 2026-11-17) |
 | M27 | Ordered scans by declared order | Q40 | — |
 | M28 | The ordered listing | Q41 | — |
 
@@ -382,7 +382,9 @@ followers beside the same scan forced onto leaders.
 ✅ decided 2026-11-07 with the user ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)).
 At the default 16 KiB a listing read 58 times its entries' fields, so they are kept apart.
 
-**Lands first.** A listing's fields kept apart from an object's inline bytes, required (below).
+**Lands first.** A listing's fields kept apart from an object's inline bytes, required (below). ✅ Built on
+2026-11-17 as [F155](../../features/listing-fields-apart.md): a fields record beside each row of inline objects, which M26's pages read by asking for fields
+alone (`WalkAsk::fields_only`), handing their rows out as `ListedEntry`s no commit takes.
 
 **Delivers.** The `BucketListing` target: live entries, every entry of a row, the listing's projection,
 never an object's bytes; `client.bucket::<M>().list()`; the bucket's `scan` grant; `shoalctl`'s bucket
@@ -538,7 +540,8 @@ found).
 - **A listing's fields kept apart from an object's inline bytes**, so a listing reads less
   ([W9](bucket-listing.md#what-a-listing-reads)); it changes what a bucket stores, so it costs least
   before buckets hold much. X19 measured a listing at the default threshold reading 18,139 device bytes an
-  entry for 312 of fields, 901 entries a second on titan at the pace.
+  entry for 312 of fields, 901 entries a second on titan at the pace. ✅ **Done** (2026-11-17, [F155](../../features/listing-fields-apart.md)): a walk of fields
+  alone read 842 device bytes an entry against 17,179 whole at 16 KiB, in process on the Optane.
 
 ## The order is a claim
 

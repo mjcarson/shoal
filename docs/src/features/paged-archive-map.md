@@ -58,7 +58,9 @@ a `PagedIndex` (`shoal-core/src/server/tables/storage/fs/index/`) in place of th
   any, under a checksum; about 145 partitions a page. A run is written once and never changed.
   Since [F133](bounded-records.md) a slot's later records are its pieces, then its fragments, and
   the seven bits of its flags byte above `REMOVED` count its pieces, so a page written before it
-  reads as it did and a base continues in at most 127 pieces.
+  reads as it did and a base continues in at most 127 pieces. Since [F155](listing-fields-apart.md) the top bit of
+  a slot's first-fragment index says its last later record is its partition's fields record, counted among its later
+  records; a page holds at most 253, so no page written before sets it.
 - **A page cache**, the least recently used pages point lookups read.
 - **The manifest**, `maps/Shard-N`: the runs it is made of, the next run's id, and what the map
   counts (`all_archives`, bytes, partitions and chains per tablet, live bytes per archive).
