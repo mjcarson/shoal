@@ -89,7 +89,9 @@ green: a merge writes a fields record beside each row of inline objects and a wa
 wire 19. Items 424 to 426, three defects of inline objects found on the way, were reproduced and fixed first, and
 item 427 filed; all four are the object storage plan's. Its lab run listed a bucket of 16 KiB objects 2.7 times as
 fast for fields alone on titan and found a put's cost within its ranges either side, and filed item 428, a slim
-capture's size, under *Found on the way, any time*. M26 waits on nothing but M25 now, which is done.
+capture's size, under *Found on the way, any time*. M26 waits on nothing but M25 now, which is done. **Aggregates
+pushed to the shards are under way since 2026-11-17**, drawn down to their steps under
+[Aggregates pushed to the shards](#aggregates-pushed-to-the-shards), with item 429, found while they were planned.
 
 **The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
 on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node
@@ -724,6 +726,34 @@ item 403; the failure rows and the bench need the driver; the exit needs every s
 focus = "m25steps"
 direction = "LR"
 expand = ["review152", "review153", "review25"]
+page = "whole-plan.md"
+```
+
+## Aggregates pushed to the shards
+
+Taken up on 2026-11-17, the first of the three pieces of work after M25, its plan approved the same day with the user
+asking for it built and committed. Four things were decided with it:
+
+- **What a page computes.**
+  - A count of the rows a page kept, and up to sixteen terms, each a sum, a least or a greatest of one field.
+  - Integer fields of up to 64 bits, and options of them, are summed exactly in 128 bits.
+  - Floats are summed in 64-bit floats, whose last bits depend on the order pages are folded in.
+  - An average is the client's: a sum divided by its count.
+- **Which fields.** A field opts in with `#[shoal(aggregate)]`, and a page names it by its position in its row. The
+  fingerprint already pins that position, so marking a field moves no fingerprint, and a node that does not aggregate
+  the field refuses it by name.
+- **The gate is wire 20 and a capability of its own.** A cluster grants it only once wire 20 is activated, as wire 18
+  gated scans, so no member that would end a connection on the new page is ever sent one.
+- **What measures it.** A timing in process, the reference cell before and after on titan, and a lab leg: a count of
+  Big alone and beside the cell, against a rows scan of it.
+
+**Item 429** was found while the plan was written and is fixed among the steps, reproduced first. A walk of a page's
+tablet that stops at its own bound ends the whole page, as if its deadline had passed. So a filtered page reads at
+most a megabyte, never its work bound, and a page answered as a partial would end at every walk.
+
+```reef
+focus = "aggregates"
+direction = "LR"
 page = "whole-plan.md"
 ```
 

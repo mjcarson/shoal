@@ -5,9 +5,6 @@ group: "scans-plan"
 needs: ["M25"]
 docs: ["../milestones.md#beside-the-gates"]
 nodes:
-  - id: "aggregates"
-    title: "Aggregates pushed to the shards"
-    docs: ["../milestones.md#beside-the-gates"]
   - id: "coordinated-scan"
     title: "A scan coordinated by a node, for thin clients"
     docs: ["../milestones.md#beside-the-gates"]
