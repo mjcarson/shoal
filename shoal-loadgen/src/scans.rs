@@ -1304,6 +1304,7 @@ where
                 bytes: None,
                 at_least: walk.floor,
                 class: Some(WalkClass::Scan),
+                fields: None,
             };
             let sent = Instant::now();
             let asked = ask_page(member, ask).await;

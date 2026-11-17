@@ -2148,7 +2148,8 @@ where
             Ok(Some(captured))
         })?;
         // the archive's view of the same range, taken with nothing awaited since the capture
-        let archived = self.storage.archived_walk(bounds.start, end);
+        // a page of fields alone reads a partition's fields record where it has one (F155)
+        let archived = self.storage.archived_walk(bounds.start, end).fields_only(bounds.fields);
         // the view's time, the last of the timed parts, and what the plan and the view took
         clock.ended(CapturePart::View);
         let (delta_entries, runs) = archived.taken();

@@ -1041,10 +1041,163 @@ mod tests {
             plan: scan,
             cut: false,
             resume: None,
+            fields: false,
         };
         // the view a table's walk takes, its cursors reading the map ahead to the page's high end
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high));
         PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
+    }
+
+    /// A scan's page of the table's archived partitions in a range that reads fields records where
+    /// partitions have them, nothing resident (F155)
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map
+    /// * `low` - The first key of the range
+    /// * `high` - The last key of the range
+    fn fields_page_of(map: &Arc<ArchiveMap>, low: u64, high: u64) -> PendingWalk {
+        let bounds = WalkBounds {
+            tablet: 0,
+            start: low,
+            high,
+            limit: 1000,
+            max_bytes: 1 << 20,
+            plan: true,
+            cut: false,
+            resume: None,
+            fields: true,
+        };
+        // the view a table's walk of fields alone takes
+        let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high)).fields_only(true);
+        PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
+    }
+
+    /// Write partitions' whole records and then, after all of them, a fields record beside each one
+    /// named, with one writer as a merge's stretch lies, and set each partition's chain (F155)
+    ///
+    /// Returns each whole record's entry and each fields record's, in the order written.
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map
+    /// * `records` - Each partition's key, its whole record's length, and whether it has a fields
+    ///   record, its whole record's payload written at version 1
+    /// * `size` - Each fields record's length, its payload written at version 2
+    async fn write_with_fields(map: &ArchiveMap, records: &[(u64, usize, bool)], size: usize) -> (Vec<ArchiveEntry>, Vec<ArchiveEntry>) {
+        use crate::server::tables::storage::fs::ChainEntry;
+        let mut writer = map.get_active_writer().await.unwrap();
+        let archive = *map.active.borrow();
+        // every whole record first
+        let mut bases = Vec::with_capacity(records.len());
+        for (key, len, _) in records {
+            let offset = write_record(&mut writer, &payload_of(*key, 1, *len)).await.unwrap();
+            bases.push(ArchiveEntry {
+                key: *key,
+                archive,
+                offset,
+                size: *len,
+            });
+        }
+        // then the fields records of those that have one
+        let mut written = Vec::new();
+        for (base, (_, _, fielded)) in bases.iter().zip(records) {
+            let fields = if *fielded {
+                let offset = write_record(&mut writer, &payload_of(base.key, 2, size)).await.unwrap();
+                let fields = ArchiveEntry {
+                    key: base.key,
+                    archive,
+                    offset,
+                    size,
+                };
+                written.push(fields);
+                Some(fields)
+            } else {
+                None
+            };
+            let old = map.chain_of(base.key).await.unwrap();
+            map.set_chain(ChainEntry::single(*base).with_fields(fields), old.as_ref());
+        }
+        writer.sync().await.unwrap();
+        writer.close().await.unwrap();
+        (bases, written)
+    }
+
+    /// A scan's page of fields alone reads each partition's fields record where it has one, those of
+    /// a merge's stretch in one run, and the whole record of a partition with none; a page of whole
+    /// records reads the bases as it always did (F155)
+    #[test]
+    fn a_fields_page_reads_fields_records_in_runs() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // six partitions' whole records of sixteen kibibytes, and one of a kibibyte with no fields
+            // record, then the six's fields records after them all
+            let records = [10, 20, 30, 40, 50, 60, 70].map(|key| (key, if key == 40 { 1024 } else { 16 << 10 }, key != 40));
+            write_with_fields(&map, &records, 300).await;
+            // fields alone: the fields records at version 2, the partition with none whole at 1
+            let fields = fields_page_of(&map, 0, 1000)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a page of fields alone");
+            assert_eq!(keys_of(&fields, |key| if key == 40 { 1 } else { 2 }), vec![10, 20, 30, 40, 50, 60, 70]);
+            let read: usize = fields.partitions.iter().map(|partition| partition.bytes.len()).sum();
+            assert_eq!(read, 6 * 300 + 1024, "a page of fields alone read more than the fields");
+            assert_eq!(fields.reads, 2, "the stretch of fields records and the whole record, a run each");
+            // whole records: every base at version 1, as before
+            let whole = page_of(&map, 0, 1000, true)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a page of whole records");
+            assert_eq!(keys_of(&whole, |_| 1), vec![10, 20, 30, 40, 50, 60, 70]);
+            let read: usize = whole.partitions.iter().map(|partition| partition.bytes.len()).sum();
+            assert_eq!(read, 6 * (16 << 10) + 1024);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A fields record that fails its checksum, or whose archive is gone while the map names it, is
+    /// read as its whole record, counted and said once: a page of fields alone never fails or leaves
+    /// out a partition for its fields record (F155)
+    #[test]
+    fn a_lost_or_corrupt_fields_record_falls_back_to_its_base() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (conf, map) = archive_map(&temp_dir).await;
+            // the first two with their fields records beside them, the second's flipped on disk, and
+            // the third's whole record alone
+            let (bases, fields) =
+                write_with_fields(&map, &[(10, 8 << 10, true), (20, 8 << 10, true), (30, 8 << 10, false)], 300).await;
+            flip_a_byte(&conf, &fields[1]);
+            // then the third's fields record in an archive of its own, gone before anything reads it
+            *map.active.borrow_mut() = Uuid::new_v4();
+            let mut writer = map.get_active_writer().await.unwrap();
+            let gone = *map.active.borrow();
+            let offset = write_record(&mut writer, &payload_of(30, 2, 300)).await.unwrap();
+            writer.sync().await.unwrap();
+            writer.close().await.unwrap();
+            let lost = ArchiveEntry {
+                key: 30,
+                archive: gone,
+                offset,
+                size: 300,
+            };
+            let old = map.chain_of(30).await.unwrap();
+            map.set_chain(crate::server::tables::storage::fs::ChainEntry::single(bases[2]).with_fields(Some(lost)), old.as_ref());
+            // its file gone and every handle the map held on it let go, as a lost archive is
+            std::fs::remove_file(conf.get_archive_path(TABLE).join(gone.to_string())).unwrap();
+            map.remove_archive(&gone).await;
+            // every partition handed out: the first's fields, the others whole
+            let page = fields_page_of(&map, 0, 1000)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a page of fields alone reads around what it cannot");
+            assert_eq!(keys_of(&page, |key| if key == 10 { 2 } else { 1 }), vec![10, 20, 30]);
+            assert_eq!(map.integrity.fields_fallbacks.get(), 2, "each fall back to a whole record is counted");
+            map.close_all().await.unwrap();
+        });
     }
 
     /// The keys a page handed out, each checked against its payload at a version
@@ -1163,6 +1316,7 @@ mod tests {
                     plan: scan,
                     cut: false,
                     resume: None,
+                    fields: false,
                 };
                 let resident: VecDeque<(u64, Captured)> =
                     (1..=3_000u64).map(|key| (key * 10, Captured::Shadow)).collect();

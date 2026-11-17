@@ -717,6 +717,7 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
             folded.checksum_failures += fs_map.integrity.checksum_failures.get();
             folded.unverified_reads += fs_map.integrity.unverified_reads.get();
             folded.archives_missing += fs_map.integrity.archives_missing.get();
+            folded.fields_fallbacks += fs_map.integrity.fields_fallbacks.get();
         }
         folded
     }

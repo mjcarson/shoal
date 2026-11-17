@@ -57,6 +57,7 @@ use crate::server::shard::ShardContact;
 use crate::server::tables::walk::{PageDraws, PartitionBody, WalkBounds, WalkRows, WalkedPartition};
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, TableId};
+use crate::shared::objects::{Attributes, Floor, Geometry, ObjectEntry, ObjectState};
 use crate::shared::placement::{tablet_range, TABLET_COUNT};
 use crate::server::budget::{Permit, Shed, DRAW_WAIT};
 use crate::server::conf::Scans;
@@ -145,6 +146,11 @@ pub struct WalkAsk {
     /// partitions encoded in steps and its archives read in runs: every page but a backup
     /// archive's, which keeps the capture's whole copies, and a scan's whatever it says (M23)
     pub plan: bool,
+    /// Whether the page reads each archived partition's fields record where it has one, rather than
+    /// its whole record: the row without the bytes it keeps apart, which a listing and the
+    /// reclaimer read, and whose rows reach the object layer only as [`ListedRow`]s
+    /// ([F155](../../../../docs/src/features/listing-fields-apart.md))
+    pub fields: bool,
 }
 
 impl WalkAsk {
@@ -169,7 +175,15 @@ impl WalkAsk {
             at_least: None,
             class: WalkClass::Driver,
             plan: true,
+            fields: false,
         }
+    }
+
+    /// The same page, reading each archived partition's fields record where it has one: what a
+    /// listing reads, every entry's fields and none of its inline bytes (F155)
+    #[must_use]
+    pub fn fields_only(self) -> Self {
+        WalkAsk { fields: true, ..self }
     }
 
     /// The same page, asked as a scan's: admitted by a scan's count, never a driver's
@@ -224,6 +238,7 @@ impl WalkAsk {
             bytes,
             at_least,
             class,
+            fields,
         } = kind
         else {
             return None;
@@ -243,6 +258,8 @@ impl WalkAsk {
             class: class.unwrap_or_default(),
             // and read on the rebuilt walk, as a driver's is since M23
             plan: true,
+            // reading whole records unless it asks for fields alone (F155)
+            fields: fields.unwrap_or(false),
         })
     }
 }
@@ -325,6 +342,115 @@ pub struct WalkPage {
     pub full: bool,
 }
 
+/// One `ObjectMeta` row of a page as a listing and the reclaimer read it: every entry's fields
+/// ([F155](../../../../docs/src/features/listing-fields-apart.md))
+///
+/// Read from a fields record, a row holds none of its objects' inline bytes, so it is never a row a
+/// commit may write back: nothing here converts to an [`ObjectRow`](crate::shared::objects::ObjectRow)
+/// or an [`ObjectEntry`], which every commit of an object's entry takes, and a commit reads its row
+/// strongly first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedRow {
+    /// The partition's key, as the walk handed it out
+    pub key: u64,
+    /// The row's own key, the hash of its paths, which its commits name it by
+    pub row_key: u64,
+    /// The row's version as the walk read it
+    pub version: u64,
+    /// Its entries' fields
+    pub entries: Vec<ListedEntry>,
+}
+
+/// One entry of a [`ListedRow`]: an object's fields, and never its inline bytes (F155)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedEntry(ObjectEntry);
+
+impl ListedEntry {
+    /// The object's path
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.0.path
+    }
+
+    /// The object's id
+    #[must_use]
+    pub fn object(&self) -> u128 {
+        self.0.object
+    }
+
+    /// The object's content version, which its ETag is derived from
+    #[must_use]
+    pub fn content_version(&self) -> u64 {
+        self.0.content_version
+    }
+
+    /// The object's length in bytes
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.0.size
+    }
+
+    /// How much of the object the put that created it wrote, cut by every truncate since
+    #[must_use]
+    pub fn put_length(&self) -> u64 {
+        self.0.put_length
+    }
+
+    /// The most bytes the object's stripes have reached
+    #[must_use]
+    pub fn extent(&self) -> u64 {
+        self.0.extent
+    }
+
+    /// How the object's bytes are laid out
+    #[must_use]
+    pub fn geometry(&self) -> Geometry {
+        self.0.geometry
+    }
+
+    /// The truncate epoch
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.0.epoch
+    }
+
+    /// The floors of truncates whose stripes are not yet reclaimed
+    #[must_use]
+    pub fn floors(&self) -> &[Floor] {
+        &self.0.floors
+    }
+
+    /// Whether the object is live, being replaced, or retired
+    #[must_use]
+    pub fn state(&self) -> &ObjectState {
+        &self.0.state
+    }
+
+    /// Whether the object is held inline, its bytes in its row's whole record
+    #[must_use]
+    pub fn is_inline(&self) -> bool {
+        self.0.inline.is_some()
+    }
+
+    /// When the object was created, in milliseconds since the Unix epoch
+    #[must_use]
+    pub fn created_ms(&self) -> u64 {
+        self.0.created_ms
+    }
+
+    /// When the object was last changed, in milliseconds since the Unix epoch
+    #[must_use]
+    pub fn modified_ms(&self) -> u64 {
+        self.0.modified_ms
+    }
+
+    /// What the object says about itself
+    #[must_use]
+    pub fn attributes(&self) -> &Attributes {
+        &self.0.attributes
+    }
+}
+
 impl WalkPage {
     /// The page's partitions as an answer's body in partitions, the page's draw going with them
     ///
@@ -369,10 +495,49 @@ impl WalkPage {
 
     /// Every partition of a page of a bucket's `ObjectMeta` table, as its key and row (M20)
     ///
+    /// A page of fields alone is refused: its rows hold no inline bytes, and a row read through
+    /// here is one a caller may commit back ([F155](../../../../docs/src/features/listing-fields-apart.md)).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the table is not a bucket's object table, a partition does not read back, or the
+    /// page read fields alone.
+    pub fn objects<D: ShoalDatabase>(&self) -> Result<Vec<(u64, crate::shared::objects::ObjectRow)>, ServerError> {
+        // a row without its inline bytes is never handed out as one a commit could write back
+        if self.ask.fields {
+            return Err(ServerError::GlommioGeneric(
+                "a page of fields alone hands out listed rows, never rows a commit may take".into(),
+            ));
+        }
+        self.object_rows::<D>()
+    }
+
+    /// Every partition of a page of a bucket's `ObjectMeta` table as listed rows: each entry's fields,
+    /// which no commit takes, whether the page read fields records or whole ones (F155)
+    ///
     /// # Errors
     ///
     /// Fails if the table is not a bucket's object table, or a partition does not read back.
-    pub fn objects<D: ShoalDatabase>(&self) -> Result<Vec<(u64, crate::shared::objects::ObjectRow)>, ServerError> {
+    pub fn object_fields<D: ShoalDatabase>(&self) -> Result<Vec<ListedRow>, ServerError> {
+        // a whole row is listed by its fields as a fields record's is
+        Ok(self
+            .object_rows::<D>()?
+            .into_iter()
+            .map(|(key, row)| ListedRow {
+                key,
+                row_key: row.key,
+                version: row.version,
+                entries: row.entries.into_iter().map(ListedEntry).collect(),
+            })
+            .collect())
+    }
+
+    /// Every partition of a page of a bucket's `ObjectMeta` table, decoded as it was read
+    ///
+    /// # Errors
+    ///
+    /// Fails if the table is not a bucket's object table, or a partition does not read back.
+    fn object_rows<D: ShoalDatabase>(&self) -> Result<Vec<(u64, crate::shared::objects::ObjectRow)>, ServerError> {
         // the table, as this schema names it
         let Some(table) = D::table_of_id(self.table) else {
             return Err(ServerError::GlommioGeneric(format!(
@@ -435,6 +600,8 @@ impl WalkPage {
             queued_us: u64::try_from(self.queued.as_micros()).unwrap_or(u64::MAX),
             paced_us: u64::try_from(self.paced.as_micros()).unwrap_or(u64::MAX),
             stripes: (!self.partitions.is_empty()).then_some(stripes).flatten(),
+            // whether `bytes` is what a listing reads: fields records where partitions had them
+            fields: self.ask.fields,
         }
     }
 }
@@ -2015,6 +2182,7 @@ where
             // only a scan's page over several tablets cuts a partition, and it is planned (F142)
             cut: paged && ask.class == WalkClass::Scan,
             resume: resume.map(<[u8]>::to_vec),
+            fields: ask.fields,
         }))
     }
 
@@ -2741,9 +2909,12 @@ mod tests {
             bytes: None,
             at_least: None,
             class,
+            fields: None,
         };
         let bare = WalkAsk::of_admin(&walk(None)).expect("a walk names a page");
         assert_eq!(bare.class, WalkClass::Driver);
+        // and one that names no fields reads whole records (F155)
+        assert!(!bare.fields);
         assert_eq!(bare, WalkAsk::tablet(TableId::of("Item"), 3));
         let scan = WalkAsk::of_admin(&walk(Some(WalkClass::Scan))).expect("a walk names a page");
         assert_eq!(scan, WalkAsk::tablet(TableId::of("Item"), 3).as_scan());

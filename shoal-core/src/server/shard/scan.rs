@@ -964,6 +964,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             at_least: self.need_of(tablet),
             class: WalkClass::Scan,
             plan: true,
+            // a client's scan reads whole records; a bucket's listing, M26's, reads fields (F155)
+            fields: false,
         };
         // a page that covered a key ends short on whatever stops it, and one that covered none
         // is refused by it

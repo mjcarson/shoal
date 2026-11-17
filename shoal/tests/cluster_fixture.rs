@@ -33490,6 +33490,7 @@ async fn a_scan_page_reports_the_boundary_of_its_capture() -> Result<(), Fixture
             bytes: None,
             at_least: None,
             class: Some(WalkClass::Scan),
+            fields: None,
         },
     };
     let page = {
@@ -33566,6 +33567,7 @@ async fn a_walk_needs_an_admin() -> Result<(), FixtureError> {
             bytes: None,
             at_least: None,
             class: None,
+            fields: None,
         },
     };
     // bob holds every table's grant and is no admin, so he may not walk one

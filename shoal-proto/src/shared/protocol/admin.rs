@@ -440,6 +440,15 @@ pub enum AdminKind {
         /// field and takes a scan's page as a driver's, which could shed a driver's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class: Option<WalkClass>,
+        /// Whether the page reads each archived partition's fields record where it has one, its row
+        /// without the bytes it keeps apart, rather than its whole record
+        /// ([F155](../../../../docs/src/features/listing-fields-apart.md))
+        ///
+        /// Left out unless asked for, so every other request is the JSON it was. Only sent to a node
+        /// whose `Members` frame lists `walk_fields`: an older node ignores the field and reads whole
+        /// records, which the answer's own `fields` says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields: Option<bool>,
     },
 }
 
@@ -507,6 +516,16 @@ impl WalkClass {
 /// a few seconds of a busy device's trickle at most still lands well inside an admin read's
 /// deadline ([F116](../../../../docs/src/features/scan-admission.md)).
 pub const SCAN_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether a flag is false, which an answer leaves out (F155)
+///
+/// # Arguments
+///
+/// * `flag` - The flag
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
 
 /// Whether a count is zero, which a field left out at zero is written as
 ///
@@ -584,6 +603,10 @@ pub struct WalkAnswer {
     /// Each partition's stripe row, for a bucket's `StripeMeta` table
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stripes: Option<Vec<WalkedStripe>>,
+    /// Whether the page read fields records where partitions had them, so `bytes` is what a listing
+    /// reads; left out when not, and absent from an answer before F155
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fields: bool,
 }
 
 /// One stripe row a walk of a bucket's `StripeMeta` table handed out
@@ -929,6 +952,7 @@ mod tests {
             bytes: None,
             at_least: None,
             class: None,
+            fields: None,
         };
         assert!(!walk.is_mutation());
         assert_eq!(walk.name(), "walk");
@@ -951,9 +975,20 @@ mod tests {
             bytes: None,
             at_least: None,
             class: None,
+            fields: None,
         };
         let json = serde_json::to_string(&driver).expect("a walk encodes");
         assert!(!json.contains("class"), "{json}");
+        // nor fields, which it does not ask for, so its JSON is the bytes it was before F155
+        assert!(!json.contains("fields"), "{json}");
+        assert_eq!(
+            json,
+            r#"{"Walk":{"table":"Movie","tablet":3,"low":null,"high":null,"after":null,"limit":null,"bytes":null,"at_least":null}}"#
+        );
+        // a listing's says so, and a node reads it as fields alone
+        let listing: AdminKind =
+            serde_json::from_str(r#"{"Walk":{"table":"PostersObjectMeta","tablet":3,"fields":true}}"#).expect("a listing's walk");
+        assert!(matches!(listing, AdminKind::Walk { fields: Some(true), .. }));
         // a scan's says so, in the spelling a person reads
         let scan: AdminKind =
             serde_json::from_str(r#"{"Walk":{"table":"Movie","tablet":3,"class":"scan"}}"#).expect("a scan's walk");
@@ -983,6 +1018,7 @@ mod tests {
                 bytes: None,
                 at_least: None,
                 class: None,
+                fields: None,
             }
         );
         // a request with every bound round trips
@@ -996,6 +1032,7 @@ mod tests {
             bytes: Some(1),
             at_least: Some(77),
             class: Some(WalkClass::Scan),
+            fields: Some(true),
         };
         let json = serde_json::to_vec(&full).expect("a walk encodes");
         assert_eq!(decode_rest::<AdminKind>(&json).expect("a walk decodes"), full);
@@ -1026,6 +1063,7 @@ mod tests {
                 stripe: 2,
                 sequence: 3,
             }]),
+            fields: true,
         };
         let json = serde_json::to_value(&answer).expect("an answer encodes");
         assert_eq!(serde_json::from_value::<WalkAnswer>(json).expect("an answer decodes"), answer);

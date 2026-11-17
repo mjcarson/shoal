@@ -404,3 +404,70 @@ async fn a_rehome_carries_fields_records() -> Result<(), TestError> {
     }
     Ok(())
 }
+
+/// What a listed entry says of its object, every field a listing or the reclaimer reads
+///
+/// # Arguments
+///
+/// * `entry` - The entry
+fn said(entry: &shoal::server::shard::walk::ListedEntry) -> (String, u128, u64, u64, u64, bool, String) {
+    (
+        entry.path().to_string(),
+        entry.object(),
+        entry.size(),
+        entry.content_version(),
+        entry.modified_ms(),
+        entry.is_inline(),
+        format!("{:?}", entry.state()),
+    )
+}
+
+/// A walk of fields alone hands out every entry a walk of whole records does, each saying what it
+/// says, from far fewer archived bytes, and its page never hands its rows out as rows to commit
+/// (F155)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fields_walk_reads_less_and_hands_out_every_entry() -> Result<(), TestError> {
+    use shoal::server::shard::walk::WalkAsk;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir, 1);
+    let mut model = BTreeMap::new();
+    let (client, pool) = utils::start_with_conf::<Media>(conf.clone()).await?;
+    put_all(&client, &mut model, (0..40).map(|at| (format!("big/{at:03}"), INLINE, at))).await?;
+    put_all(&client, &mut model, (0..40).map(|at| (format!("small/{at:03}"), 100, 100 + at))).await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    // after a start every row is archived, none resident
+    let (_client, pool) = utils::start_with_conf::<Media>(conf).await?;
+    let table = TableId::of(object_table());
+    let tablets: BTreeSet<u16> = model.keys().map(|path| shoal::shared::placement::tablet_of(key_of(path)) as u16).collect();
+    let (mut whole_bytes, mut fields_bytes, mut entries) = (0u64, 0u64, 0usize);
+    for tablet in tablets {
+        let whole = pool.walk(WalkAsk::tablet(table, tablet).as_scan())?.expect("a page of whole records");
+        let fields = pool.walk(WalkAsk::tablet(table, tablet).as_scan().fields_only())?.expect("a page of fields alone");
+        // the same entries, each saying the same of its object
+        let listed = |page: &shoal::server::shard::walk::WalkPage| -> Result<Vec<_>, TestError> {
+            Ok(page
+                .object_fields::<Media>()?
+                .iter()
+                .flat_map(|row| row.entries.iter().map(said).collect::<Vec<_>>())
+                .collect())
+        };
+        let listed_fields = listed(&fields)?;
+        assert_eq!(listed(&whole)?, listed_fields, "tablet {tablet}");
+        entries += listed_fields.len();
+        whole_bytes += whole.from_archives;
+        fields_bytes += fields.from_archives;
+        assert!(fields.ask.fields && !whole.ask.fields);
+        // and a fields page's rows are never rows a commit may take
+        assert!(fields.objects::<Media>().is_err(), "a page of fields alone handed out rows to commit");
+        assert!(whole.objects::<Media>().is_ok());
+    }
+    assert_eq!(entries, model.len(), "every entry was listed");
+    assert!(
+        fields_bytes * 10 < whole_bytes,
+        "a walk of fields alone read {fields_bytes} archived bytes against {whole_bytes} whole"
+    );
+    stop(pool).await?;
+    Ok(())
+}

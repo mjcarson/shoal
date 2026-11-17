@@ -416,6 +416,8 @@ pub const ADMIN_READS: &[&str] = &[
     "bucket_stats",
     // a walk's `class`, which an older build ignores and reads as a driver's (F116)
     "walk_class",
+    // a walk's `fields`, which an older build ignores and reads whole records for (F155)
+    "walk_fields",
 ];
 
 /// The admin mutations a `Members` frame advertises: every one this build answers

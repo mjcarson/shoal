@@ -917,6 +917,7 @@ fn walk_bounded(table: &str, tablet: u16, low: Option<u64>, limit: Option<u32>) 
         bytes: None,
         at_least: None,
         class: None,
+        fields: None,
     }
 }
 

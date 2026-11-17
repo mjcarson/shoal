@@ -38,7 +38,7 @@ use rkyv::Archive;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::instrument;
+use tracing::{event, instrument, Level};
 
 pub mod body;
 mod reads;
@@ -105,6 +105,9 @@ pub struct WalkBounds {
     /// Where the page goes on inside the partition at `start`, which an earlier page handed out
     /// part way: its [`Position`]'s bytes, none for a page that starts at a partition's first row
     pub resume: Option<Vec<u8>>,
+    /// Whether the page reads each archived partition's fields record where it has one rather than
+    /// its whole record ([F155](../../../../docs/src/features/listing-fields-apart.md))
+    pub fields: bool,
 }
 
 /// How far into a sorted partition a page got when it handed the partition out part way
@@ -817,6 +820,9 @@ impl RunReads for PageMapReads<'_> {
 pub struct ArchivedWalk {
     /// The map, and its index as it stood when the page began; none for an engine that stores nothing
     inner: Option<(Arc<ArchiveMap>, Scan)>,
+    /// Whether the view hands out each partition's fields record where it has one, as a partition
+    /// of that one record, so the rest of the walk reads it as any record (F155)
+    fields: bool,
 }
 
 impl std::fmt::Debug for ArchivedWalk {
@@ -838,11 +844,54 @@ fn chain_bytes(chain: &ChainEntry) -> u64 {
     chain.bytes()
 }
 
+/// A chain as a page of whole records reads it: as it is
+///
+/// # Arguments
+///
+/// * `chain` - The chain
+fn whole_view_of(chain: ChainEntry) -> ChainEntry {
+    // every record a fold takes
+    chain
+}
+
+/// A chain as a page of fields alone reads it: its fields record where it has one (F155)
+///
+/// # Arguments
+///
+/// * `chain` - The chain
+fn fields_view_of(chain: ChainEntry) -> ChainEntry {
+    // a partition of its fields record, or its whole record where it has none
+    chain.fields_view().unwrap_or(chain)
+}
+
+/// Count and say once that a page of fields alone read a partition's whole record, its fields
+/// record lost or failing its checksum (F155)
+///
+/// # Arguments
+///
+/// * `map` - The table's map
+/// * `key` - The partition
+fn fields_fell_back(map: &ArchiveMap, key: u64) {
+    // counted on the table's map, beside every other read of its archives that went wrong
+    let fell = map.integrity.fields_fallbacks.get() + 1;
+    map.integrity.fields_fallbacks.set(fell);
+    if fell == 1 {
+        event!(
+            Level::WARN,
+            msg = "a fields record could not be read; its whole record was read instead",
+            partition = format!("{key:016x}"),
+        );
+    }
+}
+
 impl ArchivedWalk {
     /// The archived half of a page of an engine that stores nothing
     #[must_use]
     pub fn empty() -> Self {
-        ArchivedWalk { inner: None }
+        ArchivedWalk {
+            inner: None,
+            fields: false,
+        }
     }
 
     /// The archived half of a page, from a map and its view of the page's range
@@ -855,7 +904,26 @@ impl ArchivedWalk {
     pub fn new(map: Arc<ArchiveMap>, scan: Scan) -> Self {
         ArchivedWalk {
             inner: Some((map, scan)),
+            fields: false,
         }
+    }
+
+    /// The same view, handing out each partition's fields record where it has one when the page
+    /// asks for fields alone (F155)
+    ///
+    /// # Arguments
+    ///
+    /// * `fields` - Whether the page reads fields records
+    #[must_use]
+    pub fn fields_only(mut self, fields: bool) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    /// Whether this view hands out fields records (F155)
+    #[must_use]
+    pub fn reads_fields(&self) -> bool {
+        self.fields
     }
 
     /// The archive map's delta entries the view copied and the runs it took a cursor over, none for
@@ -891,10 +959,19 @@ impl ArchivedWalk {
     /// * `reads` - What each read of the map waits for and holds
     async fn next_with<R: RunReads>(&mut self, reads: &mut R) -> Result<Option<(u64, ChainEntry)>, ServerError> {
         // an engine that stores nothing has nothing archived
-        match &mut self.inner {
-            Some((_, scan)) => scan.next_with(reads).await,
-            None => Ok(None),
+        let next = match &mut self.inner {
+            Some((_, scan)) => scan.next_with(reads).await?,
+            None => None,
+        };
+        // a page of fields alone reads a partition's fields record where it has one, as a partition
+        // of that record, and its whole record where it has none (F155)
+        if !self.fields {
+            return Ok(next);
         }
+        Ok(next.map(|(key, chain)| match chain.fields_view() {
+            Some(fields) => (key, fields),
+            None => (key, chain),
+        }))
     }
 
     /// What the view read of its map's runs: reads of the device, their bytes, and the map's pages
@@ -930,8 +1007,27 @@ impl ArchivedWalk {
         // first where the view says, then where the map says now: the one rule every read of a
         // partition by its key keeps, a partition deleted since the page began left out
         // ([Resolved #343](../../../../docs/src/appendix/resolved/moved-partition-read-again.md)),
-        // each record in a buffer of the heap's that may cross with the page (F134)
-        map.read_records_from::<RecordBytes>(key, chain.clone()).await
+        // each record in a buffer of the heap's that may cross with the page (F134); a page of
+        // fields alone follows a moved partition to its fields record (F155)
+        let project = if self.fields { fields_view_of } else { whole_view_of };
+        let read = map.read_records_from_as::<RecordBytes>(key, chain.clone(), project).await;
+        match read {
+            // a fields record lost or failing its checksum is read as its whole record, which is the
+            // whole partition: slower, never a partition failed or missing from the page
+            Err(ServerError::Shoal(ShoalError::CorruptArchive { .. } | ShoalError::ArchiveMissing { .. }))
+                if self.fields =>
+            {
+                let now = map.chain_of(key).await?;
+                match now {
+                    Some(now) if now.fields == Some(chain.base) => {
+                        fields_fell_back(map, key);
+                        map.read_records_from::<RecordBytes>(key, now).await
+                    }
+                    _ => read,
+                }
+            }
+            read => read,
+        }
     }
 
     /// One whole partition of a chain's records: its one record as it lies, or every record folded
@@ -3151,11 +3247,19 @@ impl PendingWalk {
     ) -> Result<Option<ChainRead<RecordBytes>>, ServerError> {
         match state {
             // a record a run read, verified as a read of it alone is
-            ReadState::Record(read) => Ok(Some(ChainRead {
+            ReadState::Record(Ok(read)) => Ok(Some(ChainRead {
                 chain: chain.clone(),
-                base: vec![read?],
+                base: vec![read],
                 fragments: Vec::new(),
             })),
+            // a fields record a run could not read, lost or failing its checksum, is read alone,
+            // which reads its whole record instead: never a partition missing from the page (F155)
+            ReadState::Record(Err(ServerError::Shoal(ShoalError::CorruptArchive { .. } | ShoalError::ArchiveMissing { .. })))
+                if self.archived.reads_fields() =>
+            {
+                self.read(key, chain, page).await
+            }
+            ReadState::Record(Err(error)) => Err(error),
             // a chain the reader read alone, followed if it had moved
             ReadState::Chain(read) => {
                 let (read, reprobed) = read?;
@@ -3554,6 +3658,7 @@ mod capture_tests {
             plan: true,
             cut: false,
             resume: None,
+            fields: false,
         };
         // every key planned, as a planned page names a live partition
         let planned = |_key: u64| -> Result<Option<Captured>, ServerError> {

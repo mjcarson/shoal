@@ -250,6 +250,10 @@ pub struct IntegrityStats {
     /// ([Resolved #361](../../../../docs/src/appendix/resolved/lost-archive-skipped.md))
     #[serde(default)]
     pub archives_missing: u64,
+    /// Pages of fields alone that read a partition's whole record because its fields record was
+    /// lost or failed its checksum ([F155](../../../../docs/src/features/listing-fields-apart.md))
+    #[serde(default)]
+    pub fields_fallbacks: u64,
 }
 
 impl IntegrityStats {
@@ -267,6 +271,7 @@ impl IntegrityStats {
         self.scrub_bytes += other.scrub_bytes;
         self.scrub_partitions += other.scrub_partitions;
         self.archives_missing += other.archives_missing;
+        self.fields_fallbacks += other.fields_fallbacks;
     }
 }
 

@@ -257,6 +257,8 @@ async fn walk_tablet(
             at_least: check.floor,
             // the lab's check of every copy is an operator's walk, a driver's class
             class: None,
+            // of whole records, which every copy holds alike (F155)
+            fields: None,
         };
         let answer = ask_page(&client, kind, &mut walk.retries).await?;
         walk.pages += 1;
@@ -545,6 +547,7 @@ mod tests {
             queued_us: 0,
             paced_us: 0,
             stripes: None,
+            fields: false,
         }
     }
 

@@ -68,6 +68,7 @@ fn page(class: Option<WalkClass>) -> AdminRequest {
             bytes: None,
             at_least: None,
             class,
+            fields: None,
         },
     }
 }
@@ -258,6 +259,7 @@ async fn a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it() -> Result<
             bytes: Some(4 << 20),
             at_least: None,
             class: Some(WalkClass::Scan),
+            fields: None,
         },
     };
     let refused = client.admin(&request).await.expect("an answer").outcome.expect_err("a page past the budget was read");
@@ -319,6 +321,7 @@ async fn walk_tablet_zero(client: &Shoal<AdmitDbClient>, class: Option<WalkClass
                 bytes: None,
                 at_least: None,
                 class,
+                fields: None,
             },
         };
         let answer: WalkAnswer = match client.admin(&request).await.expect("an answer").outcome {

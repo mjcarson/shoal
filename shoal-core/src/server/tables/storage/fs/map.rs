@@ -343,6 +343,9 @@ pub struct IntegrityCounters {
     /// Archives an archive pass found the map naming whose file is not there, each once
     /// ([Resolved #361](../../../../../../docs/src/appendix/resolved/lost-archive-skipped.md))
     pub archives_missing: Cell<u64>,
+    /// Pages of fields alone that read a partition's whole record because its fields record was lost
+    /// or failed its checksum ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+    pub fields_fallbacks: Cell<u64>,
 }
 
 /// An entry for a partitions data in an archive
@@ -1977,7 +1980,26 @@ impl ArchiveMap {
     pub async fn read_records_from<B: RecordRead>(
         &self,
         id: u64,
+        chain: ChainEntry,
+    ) -> Result<(Option<ChainRead<B>>, bool), ServerError> {
+        // the chain as it is, every record a fold takes
+        self.read_records_from_as(id, chain, |chain| chain).await
+    }
+
+    /// Read a partition's records where a view says they are, following it if a pass moved it, the
+    /// chain the map holds now read through the same view: a page of fields alone follows a moved
+    /// partition to its fields record ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The partition's key
+    /// * `chain` - Where the view says its records are, already through `view`
+    /// * `view` - What a page reads of a chain the map holds
+    pub async fn read_records_from_as<B: RecordRead>(
+        &self,
+        id: u64,
         mut chain: ChainEntry,
+        view: fn(ChainEntry) -> ChainEntry,
     ) -> Result<(Option<ChainRead<B>>, bool), ServerError> {
         let mut looked_again = false;
         // where the view says first, then where the map says it moved, a few moves at most
@@ -1986,7 +2008,7 @@ impl ArchiveMap {
                 Ok(read) => return Ok((Some(read), looked_again)),
                 Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
                     looked_again = true;
-                    match self.chain_of(id).await? {
+                    match self.chain_of(id).await?.map(view) {
                         // pruned since the view was taken, so there is nothing to read
                         None => return Ok((None, true)),
                         // the map stands by the records the read missed: lost, not moved
