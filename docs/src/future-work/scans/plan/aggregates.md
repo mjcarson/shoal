@@ -46,7 +46,7 @@ nodes:
     docs: ["../milestones.md#beside-the-gates"]
   - id: "f156-bench"
     title: "The bench counts a table through client pages"
-    status: in-progress
+    status: done
     needs: ["f156-shql"]
     docs: ["../milestones.md#beside-the-gates"]
   - id: "F156"

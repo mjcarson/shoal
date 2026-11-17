@@ -259,11 +259,12 @@ fn scan_copies(raw: &str) -> Result<ScanCopies, String> {
     raw.parse()
 }
 
-/// Parse which way a scan reads a table (F154)
+/// Parse which way a scan reads a table (F154): a client's pages, the admin walk, or a client's count
+/// of its rows where they are (F156)
 ///
 /// # Arguments
 ///
-/// * `raw` - The name: pages or walk
+/// * `raw` - The name: pages, walk or count
 fn scan_path(raw: &str) -> Result<ScanPath, String> {
     raw.parse()
 }
@@ -339,7 +340,9 @@ pub struct BenchRunArgs {
     pub scan_copies: Option<ScanCopies>,
     /// Which way a scan reads a table (F154): pages, a client's scan asking each member's executors
     /// for the copies it dealt them, as a caller that is not an administrator reads it; or walk,
-    /// every member's admin walk, as every run before F154 read it; pages if not given
+    /// every member's admin walk, as every run before F154 read it; or count, a client's
+    /// `SCAN COUNT(*)` of the table, its pages read as a scan's are and none handing a row out (F156);
+    /// pages if not given
     #[clap(long, value_parser = scan_path)]
     pub scan_path: Option<ScanPath>,
     /// The bundle sizes, comma separated
@@ -1018,6 +1021,7 @@ mod tests {
         assert_eq!(spec(&[]).scan_path, ScanPath::Pages);
         assert_eq!(spec(&["--scan-path", "walk"]).scan_path, ScanPath::Walk);
         assert_eq!(spec(&["--scan-path", "pages"]).scan_path, ScanPath::Pages);
+        assert_eq!(spec(&["--scan-path", "count"]).scan_path, ScanPath::Count);
         let words = ["shoaladm", "bench", "run", "--dataset", "d", "--scan-path", "both"];
         assert!(Cli::try_parse_from(words).is_err());
     }

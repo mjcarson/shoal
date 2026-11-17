@@ -1379,6 +1379,17 @@ mod tests {
         assert_eq!("pages".parse::<ScanPath>(), Ok(ScanPath::Pages));
         assert_eq!("walk".parse::<ScanPath>(), Ok(ScanPath::Walk));
         assert!("both".parse::<ScanPath>().is_err());
+        // a count of the rows where they are says so too, and measures something else again (F156)
+        let count = BenchSpec {
+            scan_path: ScanPath::Count,
+            ..old.clone()
+        };
+        let written = serde_yaml::to_string(&count).expect("a spec writes");
+        assert!(written.contains("scan_path: count"), "{written}");
+        let back: BenchSpec = serde_yaml::from_str(&written).expect("a written spec reads back");
+        assert_eq!(back.scan_path, ScanPath::Count);
+        assert_ne!(count.digest(), pages.digest());
+        assert_eq!("count".parse::<ScanPath>(), Ok(ScanPath::Count));
     }
 
     /// An object arm's id is the key every comparison of it joins on, so the ids and the digest

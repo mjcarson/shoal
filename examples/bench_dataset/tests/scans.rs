@@ -278,6 +278,23 @@ async fn a_clients_scan_is_driven_and_recorded_a_page_at_a_time() {
     let whole = pages.scan_whole("Item", 2, 7, &clock, &Arc::new(Mutex::new(Vec::new()))).await;
     assert!(whole.finished, "{whole:?}");
     assert_eq!(whole.partitions, 1000, "{whole:?}");
+    // and counted where its rows are, a page recorded as a scan's is, every item counted and none
+    // handed out (F156)
+    let counted = Arc::new(Mutex::new(Vec::new()));
+    let count = ScanDriver::new(vec![ScanMember {
+        name: "alone".to_string(),
+        node: None,
+        client: client.clone(),
+    }])
+    .with_path(ScanPath::Count, None);
+    let end = count.scan_whole("Item", 2, 7, &clock, &counted).await;
+    assert!(end.finished, "{end:?}");
+    assert!(end.failure.is_none(), "{end:?}");
+    assert_eq!(end.partitions, 1000, "{end:?}");
+    let total = Window::sum(counted.lock().expect("the seconds").iter());
+    let summary = total.summary(end.took);
+    let scan = summary.scan.as_ref().expect("the windows saw the count's pages");
+    assert_eq!((scan.pages, scan.rows, scan.bytes), (end.pages, 1000, 0), "{scan:?}");
     // a table the schema does not have is refused before anything is asked
     let none = scans.scan_once_client("Nope", 2, &clock, &seconds).await;
     assert!(!none.finished);

@@ -217,6 +217,25 @@ pub struct ScanEnd {
     pub failure: Option<String>,
 }
 
+/// How a client's scan ended, with what it handed out or counted before it did
+///
+/// # Arguments
+///
+/// * `started` - When it began
+/// * `finished` - Whether it read every tablet
+/// * `pages` - Its pages
+/// * `rows` - The rows they handed out or counted, which its partitions are counted as
+/// * `failure` - Why it stopped short, if it did
+fn client_end(started: Instant, finished: bool, pages: u64, rows: u64, failure: Option<String>) -> ScanEnd {
+    ScanEnd {
+        finished,
+        pages,
+        partitions: rows,
+        took: started.elapsed(),
+        failure,
+    }
+}
+
 /// Where a scan reads each tablet: the route table, or one member holding every tablet
 enum Routes {
     /// A cluster's routes, by the topology a member pushed
@@ -433,6 +452,10 @@ pub enum ScanPath {
     Walk,
     /// A client's scan, its pages asked of each member's executors on connections of their own
     Pages,
+    /// A client's count of the table's rows, `SCAN COUNT(*)`, its pages asked as a scan's are and each
+    /// answering its part as a partial, no row handed out
+    /// ([F156](../../docs/src/features/shard-aggregates.md))
+    Count,
 }
 
 impl ScanPath {
@@ -462,7 +485,8 @@ impl std::str::FromStr for ScanPath {
         match raw {
             "walk" => Ok(ScanPath::Walk),
             "pages" => Ok(ScanPath::Pages),
-            other => Err(format!("{other:?} is not walk or pages")),
+            "count" => Ok(ScanPath::Count),
+            other => Err(format!("{other:?} is not walk, pages or count")),
         }
     }
 }
@@ -747,6 +771,7 @@ where
         match self.path {
             ScanPath::Walk => self.scan_once(table, streams, seed, clock, seconds).await,
             ScanPath::Pages => self.scan_once_client(table, streams, clock, seconds).await,
+            ScanPath::Count => self.count_once_client(table, streams, clock, seconds).await,
         }
     }
 
@@ -1137,36 +1162,17 @@ where
         S: Sync,
     {
         let started = Instant::now();
-        let kind = OpKind::Supplied(Arc::from(SCAN_KIND));
-        // how the scan ended, with what it handed out before it did
-        let end = |finished: bool, pages: u64, rows: u64, failure: Option<String>| ScanEnd {
-            finished,
-            pages,
-            partitions: rows,
-            took: started.elapsed(),
-            failure,
-        };
         // the client its pages go through: a cluster's routed by topology, or the first member's
-        let Some(client) = self
-            .pages
-            .clone()
-            .or_else(|| self.members.first().map(|member| member.client.clone()))
-        else {
-            return end(false, 0, 0, Some("a scan has no member to ask".to_string()));
+        let Some(client) = self.page_client() else {
+            return client_end(started, false, 0, 0, Some("a scan has no member to ask".to_string()));
         };
         let scan = match S::parse_scan(&format!("SCAN {table}")) {
             Ok(scan) => scan,
-            Err(error) => return end(false, 0, 0, Some(format!("{table} cannot be scanned: {error}"))),
+            Err(error) => {
+                return client_end(started, false, 0, 0, Some(format!("{table} cannot be scanned: {error}")));
+            }
         };
-        // each member's name by its node, and the routes its leaders are judged by
-        let names: BTreeMap<NodeId, String> = self
-            .members
-            .iter()
-            .filter_map(|member| member.node.map(|node| (node, member.name.clone())))
-            .collect();
-        let alone = self.members.first().map_or_else(|| "alone".to_string(), |member| member.name.clone());
-        let table_id = TableId::of(table);
-        let mut running = match client
+        let running = match client
             .scan_shql(scan)
             .copies(self.copies.client_prefer())
             .pages_in_flight(streams.max(1))
@@ -1174,8 +1180,115 @@ where
             .await
         {
             Ok(running) => running,
-            Err(error) => return end(false, 0, 0, Some(format!("{alone}: {error:?}"))),
+            Err(error) => return client_end(started, false, 0, 0, Some(format!("{}: {error:?}", self.alone()))),
         };
+        // a client's scan hands out rows, which its partitions are counted as, as its end counts them
+        self.client_pages(&client, running, table, |page| page.len() as u64, clock, seconds, started)
+            .await
+    }
+
+    /// Count a table once through a client's pages, `SCAN COUNT(*)`, each page answering its part as a
+    /// partial and none handing a row out ([F156](../../docs/src/features/shard-aggregates.md))
+    ///
+    /// The scan's pages are recorded as a scan's of rows are, each page's rows the rows it counted, so a
+    /// count and a scan of the same table read side by side.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table, by name
+    /// * `streams` - How many pages the count has in flight at once
+    /// * `clock` - The arm's clock, which a stopped count is dropped by
+    /// * `seconds` - The windows a page is recorded in, one a second of the clock
+    pub async fn count_once_client(
+        &self,
+        table: &str,
+        streams: usize,
+        clock: &Arc<ArmClock>,
+        seconds: &Arc<Mutex<Vec<Window>>>,
+    ) -> ScanEnd
+    where
+        S: Sync,
+    {
+        let started = Instant::now();
+        let Some(client) = self.page_client() else {
+            return client_end(started, false, 0, 0, Some("a count has no member to ask".to_string()));
+        };
+        let scan = match S::parse_scan(&format!("SCAN COUNT(*) FROM {table}")) {
+            Ok(scan) => scan,
+            Err(error) => {
+                return client_end(started, false, 0, 0, Some(format!("{table} cannot be counted: {error}")));
+            }
+        };
+        let running = match client
+            .aggregate_shql(scan)
+            .copies(self.copies.client_prefer())
+            .pages_in_flight(streams.max(1))
+            .start()
+            .await
+        {
+            Ok(running) => running,
+            Err(error) => return client_end(started, false, 0, 0, Some(format!("{}: {error:?}", self.alone()))),
+        };
+        // each page's partial counts the rows it read, none of them handed out
+        self.client_pages(
+            &client,
+            running,
+            table,
+            |page: &[shoal::aggregates::Partial]| page.iter().map(|partial| partial.rows).sum(),
+            clock,
+            seconds,
+            started,
+        )
+        .await
+    }
+
+    /// The client a scan's pages go through: a cluster's routed by topology, or the first member's
+    fn page_client(&self) -> Option<Arc<Shoal<S>>> {
+        self.pages
+            .clone()
+            .or_else(|| self.members.first().map(|member| member.client.clone()))
+    }
+
+    /// The name a scan's page is recorded under when its member is not known: the first member's
+    fn alone(&self) -> String {
+        self.members.first().map_or_else(|| "alone".to_string(), |member| member.name.clone())
+    }
+
+    /// Read a client's scan to its end page by page, recording each page under the member that answered it
+    /// and whether it led most of the tablets it read
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The client the scan's pages go through
+    /// * `running` - The scan, started
+    /// * `table` - The table, by name
+    /// * `rows_of` - How many rows a page read, handed out or counted
+    /// * `clock` - The arm's clock, which a stopped scan is dropped by
+    /// * `seconds` - The windows a page is recorded in, one a second of the clock
+    /// * `started` - When the scan began
+    #[allow(clippy::too_many_arguments)]
+    async fn client_pages<T>(
+        &self,
+        client: &Shoal<S>,
+        mut running: shoal::client::scans::Scan<'_, S, T>,
+        table: &str,
+        rows_of: impl Fn(&[T]) -> u64,
+        clock: &Arc<ArmClock>,
+        seconds: &Arc<Mutex<Vec<Window>>>,
+        started: Instant,
+    ) -> ScanEnd
+    where
+        S: Sync,
+    {
+        let kind = OpKind::Supplied(Arc::from(SCAN_KIND));
+        // each member's name by its node, and the routes its leaders are judged by
+        let names: BTreeMap<NodeId, String> = self
+            .members
+            .iter()
+            .filter_map(|member| member.node.map(|node| (node, member.name.clone())))
+            .collect();
+        let alone = self.alone();
+        let table_id = TableId::of(table);
         // the leaders a page is judged by, read once its start has heard the client's first map
         let routes = client.topology().as_ref().and_then(RouteTable::from_frame);
         let (mut pages, mut rows, mut bytes) = (0u64, 0u64, 0u64);
@@ -1183,17 +1296,24 @@ where
         loop {
             // a scan stopped part way is dropped, which cancels the pages it has in flight
             if !clock.live() {
-                return end(false, pages, rows, None);
+                return client_end(started, false, pages, rows, None);
             }
             let asked = Instant::now();
             match running.next_page_with_facts().await {
-                None => return end(true, pages, rows, None),
+                None => return client_end(started, true, pages, rows, None),
                 Some(Err(error)) => {
-                    return end(false, pages, rows, Some(format!("a page of the scan was refused: {error:?}")));
+                    return client_end(
+                        started,
+                        false,
+                        pages,
+                        rows,
+                        Some(format!("a page of the scan was refused: {error:?}")),
+                    );
                 }
                 Some(Ok((page, facts))) => {
                     let waited = asked.elapsed();
                     let stats = running.stats();
+                    let read = rows_of(&page);
                     // the member that answered it, and whether it led most of the tablets it read
                     let member = facts.node.map_or_else(
                         || alone.clone(),
@@ -1214,10 +1334,10 @@ where
                         }
                         _ => false,
                     };
-                    // a client's scan hands out rows, which its partitions are counted as, as its end counts them
+                    // its rows, which its partitions are counted as, as its end counts them
                     let figures = PageFigures {
-                        partitions: page.len() as u64,
-                        rows: page.len() as u64,
+                        partitions: read,
+                        rows: read,
                         bytes: stats.bytes.saturating_sub(bytes),
                         led,
                         ..PageFigures::default()
@@ -1243,7 +1363,7 @@ where
                         }
                     });
                     pages += 1;
-                    rows += page.len() as u64;
+                    rows += read;
                 }
             }
         }

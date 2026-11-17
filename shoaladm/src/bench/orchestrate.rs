@@ -2002,8 +2002,11 @@ where
     let scans = if arm.scan.is_some() || arm.event == EventKind::Scan {
         let scans = ScanDriver::new(cluster.scan_members::<S>().await?).with_copies(spec.scan_copies);
         let scans = match spec.scan_path {
-            // a client's pages, a cluster's through a client routed by topology (F154)
-            ScanPath::Pages => scans.with_path(ScanPath::Pages, cluster.scan_client::<S>().await?),
+            // a client's pages, a cluster's through a client routed by topology (F154), its rows handed
+            // out or counted where they are (F156)
+            ScanPath::Pages | ScanPath::Count => {
+                scans.with_path(spec.scan_path, cluster.scan_client::<S>().await?)
+            }
             // the admin walk: a member whose build would take a scan's pages as its drivers' is
             // refused (F116)
             ScanPath::Walk => {
