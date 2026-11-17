@@ -569,7 +569,8 @@ where
             // the rows handed out so far stay, under the refusal that ended the scan
             Err(error) => tab.error = Some(QueryError::plain(format!("Error: {error}"))),
         }
-        tab.content = scan_content(&tab.scan.headers, &tab.scan.rows, done);
+        let headers: Vec<&str> = tab.scan.headers.iter().map(String::as_str).collect();
+        tab.content = scan_content(&headers, &tab.scan.rows, done);
     }
 
     /// Draw a cluster tab's frames, and read the record it follows once more

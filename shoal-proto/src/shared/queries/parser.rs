@@ -1686,6 +1686,10 @@ pub struct ParsedAggregate {
     pub function: AggregateFunction,
     /// The field it is over, as written
     pub field: Option<String>,
+    /// Where its call starts in the statement
+    pub start: usize,
+    /// Where its call ends in the statement, past its closing parenthesis
+    pub end: usize,
 }
 
 impl ParsedAggregate {
@@ -1769,7 +1773,13 @@ fn aggregate_list(input: &mut &str, query: &str) -> Result<Vec<ParsedAggregate>,
         *input = input
             .strip_prefix(')')
             .ok_or_else(|| ShqlParseError::at_position("Expected )", close, query))?;
-        aggregates.push(ParsedAggregate { function, field });
+        let end = query.len() - input.len();
+        aggregates.push(ParsedAggregate {
+            function,
+            field,
+            start,
+            end,
+        });
         if aggregates.len() > MAX_PARSED_AGGREGATES {
             return Err(ShqlParseError::at_position(
                 format!("A scan names at most {MAX_PARSED_AGGREGATES} aggregates"),

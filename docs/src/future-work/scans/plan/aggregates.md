@@ -41,11 +41,12 @@ nodes:
     docs: ["../milestones.md#beside-the-gates"]
   - id: "f156-shql"
     title: "SHQL's aggregates, shoalctl and the example"
-    status: in-progress
+    status: done
     needs: ["f156-client"]
     docs: ["../milestones.md#beside-the-gates"]
   - id: "f156-bench"
     title: "The bench counts a table through client pages"
+    status: in-progress
     needs: ["f156-shql"]
     docs: ["../milestones.md#beside-the-gates"]
   - id: "F156"

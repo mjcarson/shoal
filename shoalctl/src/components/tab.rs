@@ -73,8 +73,8 @@ pub struct ScanView {
     pub alive: Arc<std::sync::atomic::AtomicBool>,
     /// How many pages the view has asked for
     pub wanted: Arc<std::sync::atomic::AtomicU64>,
-    /// The name of each column
-    pub headers: Vec<&'static str>,
+    /// The name of each column: a table's fields, or an aggregate's headings as its statement spelled them
+    pub headers: Vec<String>,
     /// Every row handed out so far
     pub rows: Vec<Vec<String>>,
     /// Whether the scan has ended
@@ -134,6 +134,18 @@ async fn run_scan<S>(
                 .is_ok()
         }
     };
+    // an aggregate is folded whole and drawn as one row of its total (F156)
+    if let Some(aggregate) = scan.aggregate.clone() {
+        let total = match shoal.aggregate_shql(scan).start().await {
+            Ok(mut running) => running.total().await,
+            Err(error) => Err(error),
+        };
+        match total {
+            Ok(total) => send(Ok(vec![aggregate.row(&total)]), true).await,
+            Err(error) => send(Err(format!("{error:?}")), true).await,
+        };
+        return;
+    }
     let mut running = match shoal.scan_shql(scan).start().await {
         Ok(running) => running,
         Err(error) => {
@@ -434,7 +446,11 @@ where
             self.scan = ScanView {
                 alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 wanted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                headers: scan.headers.clone(),
+                // an aggregate's columns are its statement's, a scan's of rows its table's fields (F156)
+                headers: match &scan.aggregate {
+                    Some(aggregate) => aggregate.headings.clone(),
+                    None => scan.headers.iter().map(ToString::to_string).collect(),
+                },
                 rows: Vec::new(),
                 done: false,
             };

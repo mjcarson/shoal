@@ -27,9 +27,13 @@ use rkyv::validation::shared::SharedValidator;
 use rkyv::validation::Validator;
 use rkyv::{Archive, Deserialize, Serialize};
 
+use crate::client::{Errors, ShqlParseError};
+use crate::shared::aggregates::{
+    AggregateFields, AggregateKind, AggregateOp, AggregateTerm, Partial, MAX_AGGREGATE_TERMS,
+};
 use crate::shared::identity::TableId;
 use crate::shared::partitions::PartitionValidator;
-use crate::client::Errors;
+use crate::shared::queries::parser::{AggregateFunction, ParsedAggregate};
 use crate::shared::protocol::scan::{PageExpect, RowsPage, SCAN_MAX_SPEC_BYTES};
 use crate::shared::responses::ArchivedGetRows;
 use crate::shared::traits::{RkyvSupport, ShoalProjection, ShoalTableSupport, TableRowFormat};
@@ -268,6 +272,142 @@ pub struct ShqlScan {
     /// What reads one page's body into its rows' values, refusing all of it unless every chunk
     /// of it is right
     pub read: fn(AlignedVec, &PageExpect) -> Result<Vec<Vec<String>>, Errors>,
+    /// The aggregate it asks instead of rows, for `SCAN <aggregates> FROM <table>`, bound to the table's
+    /// fields ([F156](../../../../docs/src/features/shard-aggregates.md))
+    pub aggregate: Option<ShqlAggregate>,
+}
+
+/// What a column of an aggregate's total reads of it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateColumn {
+    /// `COUNT(*)`: the rows the scan kept
+    Count,
+    /// A sum, a least or a greatest: the term at this index
+    Term(usize),
+    /// `AVG(field)`: the sum at this index over the rows that had a value
+    Average(usize),
+}
+
+/// An aggregate a SCAN statement asks, bound to its table: the terms each page asks, and what each column
+/// the statement named reads of their total (F156)
+#[derive(Debug, Clone)]
+pub struct ShqlAggregate {
+    /// The terms each page asks, each once: an average shares its field's sum
+    pub terms: Vec<AggregateTerm>,
+    /// Each column the statement named, in its order
+    pub columns: Vec<AggregateColumn>,
+    /// Each column's heading, as the statement spelled it: `COUNT(*)`, `SUM(revenue)`
+    pub headings: Vec<String>,
+    /// The kind of number the table's field at a position is, if an aggregate may name it
+    pub kind_of: fn(u16) -> Option<AggregateKind>,
+}
+
+impl ShqlAggregate {
+    /// Bind a statement's aggregates to a table's fields
+    ///
+    /// # Arguments
+    ///
+    /// * `parsed` - The aggregates the statement named, in its order
+    /// * `kind_of` - The kind of number the table's field at a position is, if an aggregate may name it
+    /// * `query` - The statement, for pointing at what cannot be bound
+    ///
+    /// # Errors
+    ///
+    /// A field the table does not aggregate, or more terms than a page carries, each pointing at the
+    /// aggregate that named it.
+    pub fn bind<F: AggregateFields>(
+        parsed: &[ParsedAggregate],
+        kind_of: fn(u16) -> Option<AggregateKind>,
+        query: &str,
+    ) -> Result<Self, ShqlParseError> {
+        let mut terms: Vec<AggregateTerm> = Vec::new();
+        let mut columns = Vec::with_capacity(parsed.len());
+        for aggregate in parsed {
+            // a count is the page's own rows, and every other names a field the table aggregates
+            let op = match aggregate.function {
+                AggregateFunction::Count => {
+                    columns.push(AggregateColumn::Count);
+                    continue;
+                }
+                AggregateFunction::Sum | AggregateFunction::Avg => AggregateOp::Sum,
+                AggregateFunction::Min => AggregateOp::Min,
+                AggregateFunction::Max => AggregateOp::Max,
+            };
+            let name = aggregate.field.as_deref().unwrap_or_default();
+            let field = F::from_name(name).ok_or_else(|| {
+                ShqlParseError::new(
+                    format!(
+                        "'{name}' is no field of this table an aggregate may name: a field is marked \
+                         #[shoal(aggregate)] to be summed, or its least or greatest taken"
+                    ),
+                    aggregate.start,
+                    aggregate.end,
+                    query,
+                )
+            })?;
+            let term = AggregateTerm {
+                op,
+                field: field.position(),
+            };
+            // each term once, an average sharing its field's sum
+            let index = match terms.iter().position(|asked| *asked == term) {
+                Some(index) => index,
+                None => {
+                    if terms.len() == MAX_AGGREGATE_TERMS {
+                        return Err(ShqlParseError::new(
+                            format!("A scan's aggregate asks at most {MAX_AGGREGATE_TERMS} sums, leasts and greatests"),
+                            aggregate.start,
+                            aggregate.end,
+                            query,
+                        ));
+                    }
+                    terms.push(term);
+                    terms.len() - 1
+                }
+            };
+            columns.push(if aggregate.function == AggregateFunction::Avg {
+                AggregateColumn::Average(index)
+            } else {
+                AggregateColumn::Term(index)
+            });
+        }
+        Ok(ShqlAggregate {
+            terms,
+            columns,
+            headings: parsed.iter().map(ParsedAggregate::heading).collect(),
+            kind_of,
+        })
+    }
+
+    /// An aggregate's total as a row of a table of results, a column a heading, `NULL` where a term
+    /// counted no row
+    ///
+    /// # Arguments
+    ///
+    /// * `total` - The total
+    #[must_use]
+    pub fn row(&self, total: &Partial) -> Vec<String> {
+        let null = || "NULL".to_owned();
+        self.columns
+            .iter()
+            .map(|column| match column {
+                AggregateColumn::Count => total.rows.to_string(),
+                AggregateColumn::Term(index) => total
+                    .values
+                    .get(*index)
+                    .and_then(|value| value.value)
+                    .map_or_else(null, |value| value.to_string()),
+                AggregateColumn::Average(index) => match total.values.get(*index) {
+                    // an average over the rows that had a value, rounded as a float is
+                    #[allow(clippy::cast_precision_loss)]
+                    Some(value) if value.counted > 0 => value
+                        .value
+                        .map_or_else(null, |sum| (sum.as_f64() / value.counted as f64).to_string()),
+                    _ => null(),
+                },
+            })
+            .collect()
+    }
 }
 
 /// Read a page's body of whole rows into each row's values as strings

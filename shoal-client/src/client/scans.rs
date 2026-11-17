@@ -52,7 +52,7 @@ use self::cluster::{ClusterAsk, ClusterState, Judged};
 use super::cancel::{Canceller, ScanPlace};
 use super::{cancel_owed, receive_failed, retriable, routing, ClientMsg, Shoal, ShoalConnectionManager, Waiter};
 use shoal_proto::client::Errors;
-use shoal_proto::shared::aggregates::{AggregateTerm, Aggregates, Partial};
+use shoal_proto::shared::aggregates::{AggregateKind, AggregateTerm, Aggregates, Partial};
 use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow, PARTITION_LAYOUT};
 use shoal_proto::shared::placement::{tablet_of, TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
@@ -532,9 +532,14 @@ enum PageReader<T> {
     Typed(fn(ScanBody, AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>),
     /// A scan parsed from SHQL: the rows body, into each row's values
     Rows(fn(AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>),
-    /// An aggregate's: no body, its answer's count and values held to the terms its page asked, into one
-    /// partial a page ([F156](../../../../docs/src/features/shard-aggregates.md))
-    Aggregate(fn(&ScanAnswer, &[AggregateTerm]) -> Result<Vec<T>, Errors>),
+    /// An aggregate's: no body, its answer's count and values held to the terms its page asked and to the
+    /// kind of each field, by the second, into one partial a page
+    /// ([F156](../../../../docs/src/features/shard-aggregates.md))
+    #[allow(clippy::type_complexity)]
+    Aggregate(
+        fn(&ScanAnswer, &[AggregateTerm], fn(u16) -> Option<AggregateKind>) -> Result<Vec<T>, Errors>,
+        fn(u16) -> Option<AggregateKind>,
+    ),
 }
 
 impl<T> Clone for PageReader<T> {
@@ -558,7 +563,7 @@ impl<T> PageReader<T> {
         match self {
             PageReader::Typed(read) => read(body, bytes, expect),
             PageReader::Rows(read) => read(bytes, expect),
-            PageReader::Aggregate(_) => Err(Errors::Config(
+            PageReader::Aggregate(..) => Err(Errors::Config(
                 "an aggregate's page has no body to read rows from".to_owned(),
             )),
         }
@@ -573,12 +578,17 @@ impl<T> PageReader<T> {
 ///
 /// * `answer` - The page's answer, held to its page already
 /// * `terms` - The terms its page asked
+/// * `kind_of` - The kind of number the table's field at a position is, if an aggregate may name it
 ///
 /// # Errors
 ///
 /// A partial no page of the table could have come to, which ends the scan by name.
-fn read_partial<R: ShoalTableSupport>(answer: &ScanAnswer, terms: &[AggregateTerm]) -> Result<Vec<Partial>, Errors> {
-    let partial = Partial::from_answer(answer.rows_out, terms, answer.values.clone(), R::aggregate_kind)
+fn read_partial(
+    answer: &ScanAnswer,
+    terms: &[AggregateTerm],
+    kind_of: fn(u16) -> Option<AggregateKind>,
+) -> Result<Vec<Partial>, Errors> {
+    let partial = Partial::from_answer(answer.rows_out, terms, answer.values.clone(), kind_of)
         .map_err(|why| Errors::Protocol(ProtocolError::MalformedScan(why)))?;
     Ok(vec![partial])
 }
@@ -943,7 +953,7 @@ impl<S: QuerySupport> Shoal<S> {
             spec,
             partitions: scan.partitions,
             limit: scan.limit,
-            read: PageReader::Aggregate(read_partial::<R>),
+            read: PageReader::Aggregate(read_partial, R::aggregate_kind),
             terms: Some(aggregates.terms().to_vec()),
         })
     }
@@ -980,13 +990,19 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// * `scan` - The scan, from `QuerySupport::parse_scan`
     pub fn scan_shql(&self, scan: ShqlScan) -> ScanBuilder<'_, S, Vec<String>> {
+        // an aggregate hands out its total, never rows, and is asked by `aggregate_shql`, refused at the
+        // scan's start by name (F156)
+        let spec = match scan.aggregate {
+            None => Ok(scan.spec),
+            Some(_) => Err("a SCAN of aggregates hands out a total, not rows: ask it with aggregate_shql".to_owned()),
+        };
         self.scan_of(ScanOf {
             table: scan.table,
             table_name: scan.table_name,
             // a parsed scan names no filter exactly when its spec is the plain one; it is asked
             // in rows either way, so nothing here turns on which
             plain: false,
-            spec: Ok(scan.spec),
+            spec,
             partitions: false,
             limit: scan.limit,
             read: PageReader::Rows(scan.read),
@@ -1004,7 +1020,56 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// A statement that is not a well formed scan of one of the schema's tables.
     pub fn scan_text(&self, query: &str) -> Result<ScanBuilder<'_, S, Vec<String>>, Errors> {
-        Ok(self.scan_shql(S::parse_scan(query)?))
+        let scan = S::parse_scan(query)?;
+        // an aggregate's statement is asked by `aggregate_text` (F156)
+        if scan.aggregate.is_some() {
+            return Err(Errors::Config(
+                "a SCAN of aggregates hands out a total, not rows: ask it with aggregate_text".to_owned(),
+            ));
+        }
+        Ok(self.scan_shql(scan))
+    }
+
+    /// Aggregate a table by a statement parsed from SHQL: `SCAN COUNT(*), SUM(f) ... FROM <table>`, a
+    /// partial a page, which [`ShqlAggregate::row`](shoal_proto::shared::queries::ShqlAggregate::row)
+    /// draws as a row of its columns ([F156](../../../../docs/src/features/shard-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The statement, from `QuerySupport::parse_scan`, naming aggregates
+    pub fn aggregate_shql(&self, scan: ShqlScan) -> ScanBuilder<'_, S, Partial> {
+        // a statement of rows is asked by `scan_shql`, refused at the start by name
+        let (spec, terms, kind_of) = match scan.aggregate {
+            Some(aggregate) => (Ok(scan.spec), aggregate.terms, aggregate.kind_of),
+            None => (
+                Err("a SCAN of rows names no aggregate: ask it with scan_shql".to_owned()),
+                Vec::new(),
+                (|_| None) as fn(u16) -> Option<AggregateKind>,
+            ),
+        };
+        self.scan_of(ScanOf {
+            table: scan.table,
+            table_name: scan.table_name,
+            plain: false,
+            spec,
+            partitions: false,
+            limit: scan.limit,
+            read: PageReader::Aggregate(read_partial, kind_of),
+            terms: Some(terms),
+        })
+    }
+
+    /// Aggregate a table by a SHQL `SCAN` statement of aggregates
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE ...]`
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a well formed aggregate of one of the schema's tables.
+    pub fn aggregate_text(&self, query: &str) -> Result<ScanBuilder<'_, S, Partial>, Errors> {
+        Ok(self.aggregate_shql(S::parse_scan(query)?))
     }
 
     /// A scan about to be started, with every setting at its default
@@ -1927,8 +1992,8 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             cut: !answer.position.is_empty(),
         };
         // an aggregate's answer is read from its frame, held to the terms its page asked (F156)
-        if let PageReader::Aggregate(read) = self.read {
-            return read(answer, &page.terms);
+        if let PageReader::Aggregate(read, kind_of) = self.read {
+            return read(answer, &page.terms, kind_of);
         }
         self.read.read(answer.body, body, &expect)
     }

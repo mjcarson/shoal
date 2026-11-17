@@ -1649,6 +1649,66 @@ async fn shql_scan_names_filters_and_refuses_a_key() -> Result<(), TestError> {
     Ok(())
 }
 
+/// SHQL's `SCAN` of aggregates binds each to its table's fields, folds its total where the rows are, and
+/// draws it as a row of the statement's columns; one that names a field that does not aggregate or a limit
+/// is refused where it is written, and each kind of statement is refused by the other's call
+/// ([F156](../../docs/src/features/shard-aggregates.md))
+#[tokio::test]
+async fn shql_aggregates_bind_to_their_tables_fields_and_draw_a_total() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 400, 500).await?;
+    let query = "SCAN COUNT(*), SUM(year), AVG(year), MIN(year), MAX(year) FROM Film WHERE year IN (1985, 1986);";
+    let scan = DriveDbClient::parse_scan(query).expect("an aggregate parses");
+    let aggregate = scan.aggregate.clone().expect("an aggregate's statement");
+    // an average shares its field's sum, so three terms answer five columns
+    assert_eq!(aggregate.terms.len(), 3);
+    assert_eq!(
+        aggregate.headings,
+        vec!["COUNT(*)", "SUM(year)", "AVG(year)", "MIN(year)", "MAX(year)"]
+    );
+    let total = client.aggregate_shql(scan).start().await?.total().await?;
+    let kept: Vec<u64> = rows
+        .iter()
+        .filter(|row| row.year == 1985 || row.year == 1986)
+        .map(|row| u64::from(row.year))
+        .collect();
+    let sum: u64 = kept.iter().sum();
+    #[allow(clippy::cast_precision_loss)]
+    let average = sum as f64 / kept.len() as f64;
+    assert_eq!(
+        aggregate.row(&total),
+        vec![
+            kept.len().to_string(),
+            sum.to_string(),
+            average.to_string(),
+            "1985".to_owned(),
+            "1986".to_owned()
+        ]
+    );
+    // the same as text, every row
+    let all = client.aggregate_text("SCAN COUNT(*) FROM Film")?.start().await?.total().await?;
+    assert_eq!(all.rows, 400);
+    // a field that does not aggregate, and a limit, are refused where they are written
+    for (query, why) in [
+        ("SCAN SUM(title) FROM Film", "no field of this table an aggregate may name"),
+        ("SCAN MAX(nope) FROM Film", "no field of this table an aggregate may name"),
+        ("SCAN COUNT(*) FROM Film LIMIT 3", "no LIMIT"),
+        ("SCAN COUNT(*) FROM Films", "Unknown table"),
+    ] {
+        let refused = DriveDbClient::parse_scan(query).expect_err(query);
+        assert!(refused.to_string().contains(why), "{query}: {refused}");
+    }
+    // a statement of aggregates is no scan of rows, and a scan of rows no aggregate
+    assert!(matches!(client.scan_text("SCAN COUNT(*) FROM Film"), Err(Errors::Config(_))));
+    let rows_scan = DriveDbClient::parse_scan("SCAN COUNT(*) FROM Film").expect("an aggregate parses");
+    assert!(matches!(client.scan_shql(rows_scan).start().await, Err(Errors::Config(_))));
+    let plain = DriveDbClient::parse_scan("SCAN Film").expect("a scan parses");
+    assert!(matches!(client.aggregate_shql(plain).start().await, Err(Errors::Config(_))));
+    drop(pool);
+    Ok(())
+}
+
 /// A scan's body under kernel TLS is written in pieces: no data frame of it is longer than
 /// `SCAN_DATA_FRAME_BYTES`, with TLS and without
 #[tokio::test(flavor = "multi_thread")]

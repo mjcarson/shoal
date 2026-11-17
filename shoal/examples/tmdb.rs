@@ -5,7 +5,7 @@
 //! ```
 //!
 //! No config file, no dataset, no flags. The example starts a server against a temporary
-//! directory, writes a dozen movies into it, and reads them back five different ways.
+//! directory, writes a dozen movies into it, and reads them back six different ways.
 //!
 //! # What it shows, in the order it shows it
 //!
@@ -17,6 +17,9 @@
 //! 4. **SHQL.** The same query, written as text and parsed.
 //! 5. **A scan.** Every row of a table, read a page at a time with no key named, typed and as SHQL's
 //!    `SCAN`.
+//! 6. **An aggregate.** A count, an average and a least, each page answering its part where the rows are
+//!    and the client folding them, typed and as `SCAN COUNT(*), AVG(..) FROM ..`
+//!    ([F156](../../docs/src/features/shard-aggregates.md)).
 //!
 //! # What it used to be
 //!
@@ -38,6 +41,7 @@ use shoal::server::conf::{
 use shoal::server::tables::storage::fs::conf::{
     FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf,
 };
+use shoal::aggregates::Aggregates;
 use shoal::shared::queries::Queries;
 use shoal::{
     Conf, Errors, FileSystem, PersistentSortedTable, PersistentUnsortedTable, Shoal, ShoalPool,
@@ -61,13 +65,14 @@ pub struct Movie {
     /// The title, which a get can filter on
     #[shoal(filter)]
     pub title: String,
-    /// The year it came out, which a get can filter on
-    #[shoal(filter)]
+    /// The year it came out, which a get can filter on and a scan's aggregate take the least of
+    #[shoal(filter, aggregate)]
     pub year: u64,
     /// A one line summary, which an update can change
     #[shoal(update)]
     pub tagline: String,
-    /// Its average rating out of ten
+    /// Its average rating out of ten, which a scan's aggregate can average
+    #[shoal(aggregate)]
     pub vote_average: f64,
 }
 
@@ -447,10 +452,33 @@ async fn read_with_a_scan(client: &Shoal<TmdbClient>) -> Result<(), Errors> {
         println!("  {table:<16} {count}");
     }
     println!();
+    println!("-- the same counted where the rows are, and their average rating, as aggregates --");
+    // each page answers its count and its sums, never its rows, and the client folds them (F156)
+    let total = client
+        .aggregate(MovieScan::new(), Aggregates::new().avg(MovieAggregate::VoteAverage).min(MovieAggregate::Year))
+        .start()
+        .await?
+        .total()
+        .await?;
+    println!(
+        "  {} movies, rated {:.2} on average, the earliest from {}",
+        total.rows,
+        total.average(MovieAggregate::VoteAverage).unwrap_or_default(),
+        total.min(MovieAggregate::Year).map_or_else(String::new, |year| year.to_string()),
+    );
+    // and as text: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE ...]`
+    let statement = "SCAN COUNT(*), AVG(vote_average), MAX(year) FROM Movie WHERE year = 1979";
+    let scan = <TmdbClient as shoal::shared::traits::QuerySupport>::parse_scan(statement)?;
+    let aggregate = scan.aggregate.clone().expect("a statement of aggregates");
+    let total = client.aggregate_shql(scan).start().await?.total().await?;
+    println!("  {statement}");
+    println!("  {:?}", aggregate.headings);
+    println!("  {:?}", aggregate.row(&total));
+    println!();
     Ok(())
 }
 
-/// Starts a server, writes some movies, and reads them back five ways
+/// Starts a server, writes some movies, and reads them back six ways
 #[tokio::main]
 async fn main() -> Result<(), Errors> {
     // a temporary directory under `target/`, not `/tmp`
