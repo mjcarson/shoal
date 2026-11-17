@@ -4463,6 +4463,36 @@ where
             .detach();
             return None;
         }
+        // a count of a table's fields records, read from its map off the loop, on any node (F155)
+        if let ReplicationVerb::FieldsRecords { table } = verb {
+            let Some(name) = D::table_of_id(table) else {
+                return Some(Err(format!("no table has identity {table}")));
+            };
+            let Some(map) = self.table_map.archive_map(name) else {
+                return Some(Ok(serde_json::json!({ "partitions": 0, "fields": 0 })));
+            };
+            let reply = reply.clone();
+            glommio::spawn_local(async move {
+                // every partition the map names, and those with a fields record beside their base
+                let mut counts = (0u64, 0u64);
+                let mut scan = map.scan_all();
+                let scanned = loop {
+                    match scan.next().await {
+                        Ok(Some((_, chain))) => {
+                            counts.0 += 1;
+                            counts.1 += u64::from(chain.fields.is_some());
+                        }
+                        Ok(None) => break Ok(()),
+                        Err(error) => break Err(format!("{error:?}")),
+                    }
+                };
+                drop(scan);
+                let answer = scanned.map(|()| serde_json::json!({ "partitions": counts.0, "fields": counts.1 }));
+                let _ = reply.send(answer);
+            })
+            .detach();
+            return None;
+        }
         let Some(replication) = self.replication.as_mut() else {
             return Some(Err("this node hosts no tablet groups".to_string()));
         };
@@ -4474,6 +4504,9 @@ where
             }
             ReplicationVerb::Cut { .. } => {
                 unreachable!("a cut is answered before the groups are looked up")
+            }
+            ReplicationVerb::FieldsRecords { .. } => {
+                unreachable!("a count of fields records is answered before the groups are looked up")
             }
             ReplicationVerb::Rotate => {
                 replication.wal.rotate();

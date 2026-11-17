@@ -2481,6 +2481,25 @@ where
             .map_err(|error| format!("{error:?}")),
         // the hashed applied state of a table, with every group's applied index, over every
         // shard ([F40](../../docs/src/features/replication.md))
+        // how many partitions of a table every shard's map names, and how many have a fields
+        // record beside them, summed (F155)
+        "FIELDS_RECORDS" => match parts.next() {
+            Some(table) => {
+                let table = shoal::shared::identity::TableId::of(table);
+                pool.replication_verb(shoal::server::replication::ReplicationVerb::FieldsRecords { table })
+                    .map_err(|error| format!("{error:?}"))
+                    .and_then(|answers| {
+                        let mut counts = (0u64, 0u64);
+                        for answer in answers {
+                            let value = answer?;
+                            counts.0 += value["partitions"].as_u64().unwrap_or(0);
+                            counts.1 += value["fields"].as_u64().unwrap_or(0);
+                        }
+                        Ok(serde_json::json!({ "partitions": counts.0, "fields": counts.1 }))
+                    })
+            }
+            None => Err("FIELDS_RECORDS needs a table".to_string()),
+        },
         "DIGEST" => match parts.next() {
             Some(table) => {
                 let table = shoal::shared::identity::TableId::of(table);
@@ -34017,6 +34036,124 @@ async fn chunk_files_take_their_class_once_wire_16_is_activated() -> Result<(), 
             let expected = if version >= CLASS_WIRE_VERSION { class } else { whole };
             assert_eq!(lengths, vec![expected], "node {node} at wire {version}");
         }
+    }
+    Ok(())
+}
+
+/// F155's `fields_records_follow_wire_19`. Below wire 19 no member writes a fields record, so a node
+/// rolled back to a build before F155 meets none in its archives; once 19 is activated every member's
+/// merges write one beside each row of objects held inline, and a member left behind its groups'
+/// purge point gains one for every row its snapshot installs, those merged before 19 too (F155)
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_records_follow_wire_19() -> Result<(), FixtureError> {
+    use shoal::shared::pools::{BindingSpec, PoolsConf};
+    use shoal::shared::protocol::{FIELDS_WIRE_VERSION, SCAN_WIRE_VERSION};
+    let table = format!("{}ObjectMeta", cluster::schema::OBJECT_BUCKET);
+    // the replicated cluster, its groups purged after a few dozen entries, activated to the wire
+    // before F155's and no further
+    let mut pools = PoolsConf::default();
+    pools.pools.insert("fast".to_string(), three_copies());
+    pools.buckets.insert(cluster::schema::OBJECT_BUCKET.to_string(), BindingSpec { pool: "fast".to_string() });
+    let mut builder = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .pools(pools)
+        .checkpoint_entries(8)
+        .retained_entries(64);
+    for node in 0..3 {
+        builder = builder.host(node, format!("h{node}")).devices(node, &[("d0", "ssd", 1)]);
+    }
+    let mut cluster = builder.start().await?;
+    cluster.wait_voters(0, 3)?;
+    // how many partitions of the object table a node's maps name, and how many have a fields record
+    let counts = |cluster: &mut Cluster, node: usize| -> Result<(u64, u64), FixtureError> {
+        let answer = cluster.node_mut(node).command(&format!("FIELDS_RECORDS {table}"))?;
+        Ok((
+            answer["ok"]["partitions"].as_u64().unwrap_or(0),
+            answer["ok"]["fields"].as_u64().unwrap_or(0),
+        ))
+    };
+    // every member's rows merged into its archives, compacting until each names them all
+    let merged = |cluster: &mut Cluster, nodes: &[usize], written: u64| -> Result<(), FixtureError> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut behind = Vec::new();
+            for node in nodes {
+                compact_now(cluster, *node, &table)?;
+                let (partitions, _) = counts(cluster, *node)?;
+                if partitions < written {
+                    behind.push((*node, partitions));
+                }
+            }
+            if behind.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(FixtureError::NotReady(format!("rows never merged: {behind:?} of {written}")));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let mut written = 0u64;
+    for version in [SCAN_WIRE_VERSION, FIELDS_WIRE_VERSION] {
+        let activated = cluster.node_mut(0).command(&format!("ACTIVATE {version}"))?;
+        assert!(activated["ok"]["version"].is_number(), "{activated}");
+        for node in 0..3 {
+            wait_activated(&mut cluster, node, version, Duration::from_secs(30))?;
+        }
+        // sixteen objects at the default threshold, held inline in their rows
+        let client = objects_client(&addr).await?;
+        for at in 0..16u64 {
+            let bytes = object_bytes(16 << 10, u64::from(version) * 100 + at);
+            put_when_ready(&client, &format!("w{version}/{at:02}"), &bytes, Duration::from_secs(60)).await?;
+        }
+        written += 16;
+        merged(&mut cluster, &[0, 1, 2], written)?;
+        for node in 0..3 {
+            let (partitions, fields) = counts(&mut cluster, node)?;
+            if version < FIELDS_WIRE_VERSION {
+                assert_eq!(fields, 0, "node {node} wrote a fields record at wire {version} of {partitions}");
+            } else {
+                assert!(fields >= 16, "node {node} wrote {fields} fields records at wire {version} of {partitions}");
+                assert!(fields < partitions, "node {node} gave rows merged before 19 a fields record: {fields} of {partitions}");
+            }
+        }
+    }
+    // a member left behind its object groups' purge point, the objects written past it
+    let seen = applied_by_group(&groups_of(&mut cluster, 2)?, &table);
+    cluster.kill(2)?;
+    let client = objects_client(&addr).await?;
+    for at in 0..300u64 {
+        put_when_ready(&client, &format!("behind/{at:03}"), &object_bytes(16 << 10, 7_000 + at), Duration::from_secs(60)).await?;
+    }
+    written += 300;
+    wait_purged_past(&mut cluster, &[0, 1], &table, &seen, Duration::from_secs(90))?;
+    // back: what it installs is written with the fields records a merge writes, every row of it
+    cluster.restart(2, NodeKind::Server)?;
+    cluster.wait_joined(&[2])?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], &table, Duration::from_secs(90))?;
+    wait_not_installing(&mut cluster, 2, Duration::from_secs(10))?;
+    let stats = snapshots_of(&mut cluster, 2)?;
+    assert!(stats["installed"].as_u64().unwrap_or(0) >= 1, "node two installed nothing: {stats}");
+    merged(&mut cluster, &[0, 1, 2], written)?;
+    let (_, survivor) = counts(&mut cluster, 0)?;
+    let (partitions, installed) = counts(&mut cluster, 2)?;
+    assert!(
+        installed > written - 16,
+        "node two's install gave no row merged before 19 a fields record: {installed} of {partitions}, node zero {survivor}"
+    );
+    // and every object reads back through the member that installed them
+    let back = objects_client(cluster.node(2).endpoints.client).await?;
+    for at in [0u64, 15] {
+        let (_, read) = back.bucket::<cluster::schema::Reels>().get(&format!("w{SCAN_WIRE_VERSION}/{at:02}")).await
+            .map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+        assert!(read == object_bytes(16 << 10, u64::from(SCAN_WIRE_VERSION) * 100 + at));
+    }
+    for at in [0u64, 299] {
+        let (_, read) = back.bucket::<cluster::schema::Reels>().get(&format!("behind/{at:03}")).await
+            .map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+        assert!(read == object_bytes(16 << 10, 7_000 + at));
     }
     Ok(())
 }

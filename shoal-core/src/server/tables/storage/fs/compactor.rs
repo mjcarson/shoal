@@ -141,6 +141,116 @@ macro_rules! stage_map_intent {
 /// archive and writes what it staged, so its memory is bounded by this and not by the job.
 const STAGED_MAP_LIMIT: usize = 4 << 20;
 
+/// The most bytes of fields records a job holds before it writes them, past which it writes the
+/// ones it holds and goes on with its whole records
+///
+/// A job writes its fields records after its whole records, so a listing reads them together; one
+/// over many inline objects holds about a quarter of its bytes in them, so it writes them in
+/// stretches of this rather than holding a segment's worth
+/// ([F155](../../../../../../docs/src/features/listing-fields-apart.md)).
+const FIELDS_STRETCH_BYTES: usize = 4 << 20;
+
+/// The fields records a job has made and not yet written: each beside the base record it was made
+/// from, in the order the job wrote those bases, which is key order (F155)
+#[derive(Debug, Default)]
+struct FieldsStretch {
+    /// Each base record and its partition's fields record, archived
+    pending: Vec<(ArchiveEntry, rkyv::util::AlignedVec)>,
+    /// The bytes they hold
+    bytes: usize,
+}
+
+impl FieldsStretch {
+    /// Hold a partition's fields record until the stretch is written
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The base record it was made from
+    /// * `fields` - Its fields record
+    fn push(&mut self, base: ArchiveEntry, fields: rkyv::util::AlignedVec) {
+        // counted, so a job writes what it holds once it holds enough
+        self.bytes += fields.len();
+        self.pending.push((base, fields));
+    }
+
+    /// Whether it holds enough to be written now
+    fn is_full(&self) -> bool {
+        self.bytes >= FIELDS_STRETCH_BYTES
+    }
+
+    /// Everything it holds, taken, in the order it was pushed
+    fn take(&mut self) -> Vec<(ArchiveEntry, rkyv::util::AlignedVec)> {
+        // emptied, so the next push begins a stretch again
+        self.bytes = 0;
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Forget everything it holds, for a job given up before its stretch was written
+    fn clear(&mut self) {
+        self.bytes = 0;
+        self.pending.clear();
+    }
+}
+
+/// A partition's fields record, when it is worth keeping beside its whole record: at most half of
+/// it, so a listing of fields alone reads at most about twice its fields from any row (F155)
+///
+/// # Arguments
+///
+/// * `fields` - The fields record made, if one was
+/// * `whole` - The bytes of the whole record it was made beside
+fn fields_worth_keeping(fields: Option<rkyv::util::AlignedVec>, whole: usize) -> Option<rkyv::util::AlignedVec> {
+    // a row whose bytes kept apart are fewer than its fields reads as cheaply whole
+    fields.filter(|fields| fields.len().saturating_mul(2) <= whole)
+}
+
+/// Point a map at the whole records a job wrote, each beside the fields record the job wrote for it,
+/// over what the map held (F155)
+///
+/// Every path that writes whole records repoints through here - a merge, a pass and an install - so
+/// a fields record is only ever set beside the base it was made from.
+///
+/// # Arguments
+///
+/// * `map` - The map
+/// * `entries` - The whole records written, drained
+/// * `fields` - The fields records written, by partition, drained
+/// * `olds` - What the map held for each partition before the job
+fn repoint_whole(
+    map: &ArchiveMap,
+    entries: &mut Vec<(u64, ArchiveEntry)>,
+    fields: &mut HashMap<u64, ArchiveEntry>,
+    olds: &HashMap<u64, ChainEntry>,
+) {
+    // each whole record, with its fields record when the job wrote one
+    for (id, entry) in entries.drain(..) {
+        match fields.remove(&id) {
+            Some(written) => map.set_chain(ChainEntry::single(entry).with_fields(Some(written)), olds.get(&id)),
+            None => map.set_partition(id, entry, olds.get(&id)),
+        }
+    }
+    // a fields record is only ever made beside a whole record of the same job
+    debug_assert!(fields.is_empty(), "a job wrote a fields record beside no whole record");
+    fields.clear();
+}
+
+/// The fields record of a partition read back whole, which a pass makes for each one it moves (F155)
+///
+/// # Arguments
+///
+/// * `record` - The partition's whole record, as it was read
+fn fields_of_record<T: IntentReadSupport<R>, R: PartitionKeySupport>(
+    record: &[u8],
+) -> Result<Option<rkyv::util::AlignedVec>, ServerError> {
+    // a record is decoded where rkyv accepts it, which a read off sixteen is copied to
+    if (record.as_ptr() as usize).is_multiple_of(16) {
+        return T::decode(record)?.fields_record();
+    }
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(record.len());
+    aligned.extend_from_slice(record);
+    T::decode(&aligned)?.fields_record()
+}
+
 /// Write a job's staged map intents to the intent log, once the records they name are durable
 ///
 /// The archive is synced first, so nothing in the intent log ever names a record the archive
@@ -499,6 +609,12 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     max_record_bytes: usize,
     /// The entries to add to our archive map after syncing writes
     entries: Vec<(u64, ArchiveEntry)>,
+    /// The fields records of the job in progress waiting to be written after its whole records
+    /// ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+    stretch: FieldsStretch,
+    /// The fields records the job in progress wrote, by partition, each set beside the whole record
+    /// it was made from when the job repoints the map
+    fields: HashMap<u64, ArchiveEntry>,
     /// The partitions that were pruned and so must be dropped from our archive map
     removals: Vec<u64>,
     /// The map intents of the job in progress, framed and not yet written to the intent log
@@ -580,6 +696,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             fragment_max_chain: conf.throughput_sensitive.fragment_max_chain,
             max_record_bytes: conf.throughput_sensitive.record_bound(),
             entries: Vec::with_capacity(capacity),
+            stretch: FieldsStretch::default(),
+            fields: HashMap::new(),
             removals: Vec::with_capacity(capacity),
             staged: Vec::new(),
             jobs_rx: KeptReceiver::new(jobs_rx),
@@ -867,13 +985,16 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             )
             .collect();
         order.sort_unstable_by_key(|(key, _, _)| *key);
+        // whether this job makes fields records beside the whole records it writes, read once (F155)
+        let keeps_fields = T::KEEPS_FIELDS_APART && self.map.writes_fields();
         // write all of our compacted partitions to disk, each a whole partition or a fragment
         for (key, partition, fragment) in order {
             if fragment {
                 self.phases.fragments += 1;
-                // the chain as the map had it when the job began, its pieces kept; the compactor
-                // is the only writer of this map
-                let Some(mut chain) = self.olds.get(&key).cloned() else {
+                // the chain as the map had it when the job began, its pieces kept and its fields record
+                // dropped, since a fields record describes a base with nothing over it (F155); the
+                // compactor is the only writer of this map
+                let Some(mut chain) = self.olds.get(&key).cloned().map(|chain| chain.with_fields(None)) else {
                     // a partition the map lost since the split cannot take a fragment over nothing
                     return Err(ServerError::GlommioGeneric(format!(
                         "partition {key} lost its archive entry between a merge's split and its write"
@@ -899,6 +1020,13 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 continue;
             }
             self.phases.written += 1;
+            // a row that keeps bytes apart has its fields record made before its whole record takes
+            // the partition (F155)
+            let fields = if keeps_fields {
+                partition.fields_record()?
+            } else {
+                None
+            };
             // serialize this partition as the records it is written in: one, or a base and the
             // pieces a large sorted one's rows continue in, each at most a record's bound
             let records = partition.into_records(self.max_record_bytes)?;
@@ -916,6 +1044,14 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             .await?;
             // a whole record is set as an entry, a partition in pieces as its chain
             if chain.pieces.is_empty() {
+                // its fields record, kept when it is at most half the whole one, waits for the
+                // stretch after the job's whole records, written early once the job holds enough
+                if let Some(fields) = fields_worth_keeping(fields, chain.base.size) {
+                    self.stretch.push(chain.base, fields);
+                    if self.stretch.is_full() {
+                        self.flush_fields(active_id).await?;
+                    }
+                }
                 self.entries.push((key, chain.base));
             } else {
                 self.phases.pieces += chain.pieces.len() as u64;
@@ -938,6 +1074,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 );
             }
         }
+        // the job's fields records after its whole records, so a listing reads them together (F155)
+        self.flush_fields(active_id).await?;
         // or here, every record written and nothing synced, if it never did
         crate::server::replication::install::crash_point::hit(
             crate::server::replication::install::CrashPoint::MidCompaction,
@@ -955,11 +1093,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         self.phases.write += started.elapsed();
         // flush our current writers
         self.sync_job().await?;
-        // add the archive entries for the data we just synced, each over what the map held
-        for (id, entry) in self.entries.drain(..) {
-            // add this entry to our shared map
-            self.map.set_partition(id, entry, self.olds.get(&id));
-        }
+        // add the archive entries for the data we just synced, each over what the map held and each
+        // with the fields record the job wrote beside it (F155)
+        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &self.olds);
         // and the chains a fragment was appended to, and the partitions written in pieces
         for chain in self.chains.drain(..) {
             let old = self.olds.get(&chain.base.key);
@@ -975,6 +1111,36 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // flush the map's delta into a run if it is due, and begin its log again if that is
         self.settle_map().await?;
         Ok(to_mark)
+    }
+
+    /// Write the fields records a job holds, in the order their bases were written, and stage each
+    /// partition's chain with its fields record behind them
+    /// ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+    ///
+    /// A chain's `Fields` intent is staged after its base's own `Entry`, so a crash between the two
+    /// leaves the base alone, which a listing reads whole.
+    ///
+    /// # Arguments
+    ///
+    /// * `active` - The active archive the records are written to
+    async fn flush_fields(&mut self, active: Uuid) -> Result<(), ServerError> {
+        for (base, record) in self.stretch.take() {
+            // the fields record, a record of its own in the active archive
+            let offset = write_record(active_writer(&mut self.writer, &self.map).await?, &record).await?;
+            let fields = ArchiveEntry {
+                key: base.key,
+                archive: active,
+                offset,
+                size: record.len(),
+            };
+            // its chain staged for the log once the records are durable, and kept for the repoint
+            let chain = ChainEntry::single(base).with_fields(Some(fields));
+            stage_intent(&mut self.staged, &MapIntent::of_chain(&chain))?;
+            bound_staged(&mut self.writer, &mut self.map_writer, &mut self.staged).await?;
+            self.fields.insert(base.key, fields);
+            self.phases.fields += 1;
+        }
+        Ok(())
     }
 
     /// Flush the map's delta into a run once it is due, and begin its intent log again once that is
@@ -1634,6 +1800,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         let active_id = *self.map.active.borrow();
         let mut written: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut first = true;
+        // whether this install makes fields records beside what it writes, as a merge would (F155)
+        let keeps_fields = T::KEEPS_FIELDS_APART && self.map.writes_fields();
         while let Some((key, bytes)) = reader.next_record().await? {
             // a record has to be a whole partition of this table's row type: validated as the
             // archive it will be read back as, at its alignment
@@ -1653,7 +1821,13 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // behind them, so an installed record carries a checksum whatever the sender's archive
             // did and its intent never reaches the log before it; a partition past a record's
             // bound is written in pieces as a merge writes it, so an installed copy holds no
-            // record a reader verifies or folds whole (F133)
+            // record a reader verifies or folds whole (F133), and gains the fields record a merge
+            // would write beside it, since a snapshot carries whole partitions alone (F155)
+            let fields = if keeps_fields {
+                T::decode(&aligned)?.fields_record()?
+            } else {
+                None
+            };
             let records = if T::CUTS_RECORDS && bytes.len() > self.max_record_bytes {
                 T::decode(&aligned)?.into_records(self.max_record_bytes)?
             } else {
@@ -1670,6 +1844,13 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             )
             .await?;
             if chain.pieces.is_empty() {
+                // its fields record after the install's whole records, as a merge's
+                if let Some(fields) = fields_worth_keeping(fields, chain.base.size) {
+                    self.stretch.push(chain.base, fields);
+                    if self.stretch.is_full() {
+                        self.flush_fields(active_id).await?;
+                    }
+                }
                 self.entries.push((key, chain.base));
             } else {
                 self.chains.push(chain);
@@ -1681,6 +1862,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 crash_point::held().await;
             }
         }
+        // the install's fields records after its whole records (F155)
+        self.flush_fields(active_id).await?;
         let trailer = reader.trailer().await?;
         reader.close().await?;
         // what the map holds for the covered tablets, which every record installed replaces
@@ -1701,9 +1884,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         }
         // the data, then the map intent log, durable before the map is repointed
         self.sync_job().await?;
-        for (id, entry) in self.entries.drain(..) {
-            self.map.set_partition(id, entry, olds.get(&id));
-        }
+        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &olds);
         // and every partition installed in pieces
         for chain in self.chains.drain(..) {
             let old = olds.get(&chain.base.key);
@@ -1997,6 +2178,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // ([O68](../../../../../../docs/src/appendix/optimizations.md#o68-every-archive-compaction-copies-the-shards-whole-partition-index))
         let wanted: HashSet<Uuid> = chosen.iter().map(|(id, ..)| *id).collect();
         let mut gathered = self.map.gather(&wanted).await?;
+        // whether this pass makes a fields record beside each whole record it moves, as a merge
+        // would: a moved partition's is made again from its base, and an old one gains one (F155)
+        let keeps_fields = T::KEEPS_FIELDS_APART && self.map.writes_fields();
         // what the map held for every partition this pass moves, which its repoint replaces
         let mut olds: HashMap<u64, ChainEntry> = HashMap::new();
         let mut chosen = chosen.into_iter();
@@ -2052,9 +2236,15 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 // into the records a merge writes it in
                 let (writer, map, map_writer, staged) =
                     (&mut self.writer, &self.map, &mut self.map_writer, &mut self.staged);
+                let mut fields = None;
                 let moved = match read {
                     Moved::Records(records) => {
                         copied += records.iter().map(|record| record.len() as u64).sum::<u64>();
+                        // a partition of one record has its fields record made from it again, never
+                        // copied, so it is always made from the base beside it (F155)
+                        if keeps_fields && records.len() == 1 {
+                            fields = fields_of_record::<T, R>(&records[0])?;
+                        }
                         write_records(writer, map, map_writer, staged, active_id, key, &records).await?
                     }
                     Moved::Folded(folded) if T::CUTS_RECORDS && folded.len() > self.max_record_bytes => {
@@ -2068,6 +2258,13 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     }
                 };
                 if moved.pieces.is_empty() {
+                    // its fields record after the pass's whole records, as a merge's
+                    if let Some(fields) = fields_worth_keeping(fields, moved.base.size) {
+                        self.stretch.push(moved.base, fields);
+                        if self.stretch.is_full() {
+                            self.flush_fields(active_id).await?;
+                        }
+                    }
                     self.entries.push((key, moved.base));
                 } else {
                     self.chains.push(moved);
@@ -2157,6 +2354,16 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 let entry = stage_map_intent!(self.staged, intent, Entry);
                 // a long rewrite writes what it staged early, its records first
                 bound_staged(&mut self.writer, &mut self.map_writer, &mut self.staged).await?;
+                // a record of a row that keeps bytes apart gains its fields record as it moves, so
+                // archives written before fields records converge on them (F155)
+                if keeps_fields {
+                    if let Some(fields) = fields_worth_keeping(fields_of_record::<T, R>(&read[..])?, entry.size) {
+                        self.stretch.push(entry, fields);
+                        if self.stretch.is_full() {
+                            self.flush_fields(active_id).await?;
+                        }
+                    }
+                }
                 // add this entry to our entries list
                 self.entries.push((entry.key, entry));
                 olds.insert(entry.key, old);
@@ -2204,17 +2411,18 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         if self.entries.is_empty() && self.chains.is_empty() && old_paths.is_empty() {
             return Ok(more);
         }
+        // the pass's fields records after its whole records, as a merge writes them (F155)
+        let active_id = *self.map.active.borrow();
+        self.flush_fields(active_id).await?;
         // flush our current writers
         self.sync_job().await?;
         // calculate the stats for this round of compaction
         let post_compaction = written_to(self.writer.as_ref()).saturating_sub(start_pos);
         // log out total amount of compacted data
         event!(Level::INFO, post_compaction, precompaction);
-        // add the archive entries for the data we just synced, each over what the map held
-        for (id, entry) in self.entries.drain(..) {
-            // add this entry to our shared map
-            self.map.set_partition(id, entry, olds.get(&id));
-        }
+        // add the archive entries for the data we just synced, each over what the map held and each
+        // with the fields record the pass made beside it (F155)
+        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &olds);
         // and every partition the pass wrote in pieces, over what the map held
         for chain in self.chains.drain(..) {
             let old = olds.get(&chain.base.key);
@@ -2311,6 +2519,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         self.changes.clear();
         self.loaded.clear();
         self.entries.clear();
+        self.stretch.clear();
+        self.fields.clear();
         self.removals.clear();
         self.fragments.clear();
         self.chains.clear();
@@ -2630,6 +2840,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     written = phases.written,
                     fragments = phases.fragments,
                     pieces = phases.pieces,
+                    fields = phases.fields,
                     write_ms = phases.write.as_millis() as u64,
                     sync_ms = phases.sync.as_millis() as u64,
                     fold_ms = phases.fold.as_millis() as u64,
@@ -2729,6 +2940,9 @@ struct JobPhases {
     /// The pieces the partitions it wrote whole continue in after their bases
     /// ([F133](../../../../../../docs/src/features/bounded-records.md))
     pieces: u64,
+    /// The fields records written beside the partitions it wrote whole
+    /// ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+    fields: u64,
     /// Serializing and writing them, with any early syncs of staged intents
     write: Duration,
     /// Syncing the archive and the map's intent log at the job's end

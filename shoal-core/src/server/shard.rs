@@ -3736,6 +3736,16 @@ where
         let lru = Arc::new(RefCell::new(crate::server::memory::EvictionList::unbounded()));
         // get the channels for this shards channel on this node
         let (shard_local_tx, shard_local_rx) = comms.get_shards_channels(shard_id)?;
+        // a cluster node's map, made before its tables, so every table's merges are gated by the map
+        // the node holds from its start, and one at the start is gated as every later one is: a
+        // standalone node's write fields records always, a cluster node's once the fields wire is
+        // activated, which a build before it cannot read (F155)
+        let cluster_map = peer_setup.as_ref().map(|setup| MapCell::new(setup.initial_map.clone()));
+        let fields_gate = match &cluster_map {
+            Some(map) => crate::server::tables::storage::fs::map::FieldsGate::Cluster(map.clone()),
+            None => crate::server::tables::storage::fs::map::FieldsGate::Standalone,
+        };
+        table_map.gate_fields_every(&fields_gate);
         // build our shards tables
         let tables = D::new(
             &info.name,
@@ -3760,7 +3770,10 @@ where
         // no placement yet holds a ring of its own shards it routes nothing against
         let (ring, replica_ring, placed, routes, map, local) = match &peer_setup {
             Some(setup) => {
-                let map = MapCell::new(setup.initial_map.clone());
+                // the cell the tables' gate holds, so the map pushed to it is the one they read
+                let map = cluster_map
+                    .clone()
+                    .unwrap_or_else(|| MapCell::new(setup.initial_map.clone()));
                 let mut local = setup.local.clone();
                 local.cluster = local.cluster.or(setup.initial_map.cluster);
                 // whether the placement names this node, which decides the groups it hosts
@@ -3807,13 +3820,6 @@ where
                 (ring.clone(), ring, true, true, map, None)
             }
         };
-        // every table's merges write fields records on a standalone node, and on a cluster node once
-        // the map it holds has the fields wire activated, which a build before it cannot read (F155)
-        let fields_gate = match &peer_setup {
-            Some(_) => crate::server::tables::storage::fs::map::FieldsGate::Cluster(map.clone()),
-            None => crate::server::tables::storage::fs::map::FieldsGate::Standalone,
-        };
-        table_map.gate_fields_every(&fields_gate);
         // the object lane, which `start` tells every shard of (F80)
         let (meta_client, meta_client_rx) = objects::MetaClient::new(shard_id);
         // what every principal may do to each table: the committed grants and admins on a

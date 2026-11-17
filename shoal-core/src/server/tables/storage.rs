@@ -646,19 +646,29 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
 pub struct FullArchiveMap<N: TableNameSupport> {
     /// The map of archive for each table
     map: RefCell<HashMap<N, ArchiveMapKinds>>,
+    /// Whether the shard's merges write fields records, given to every table's map as it is made,
+    /// so a merge at the start is gated as every later one is
+    /// ([F155](../../../docs/src/features/listing-fields-apart.md))
+    fields_gate: RefCell<Option<crate::server::tables::storage::fs::map::FieldsGate>>,
 }
 
 impl<N: TableNameSupport> Default for FullArchiveMap<N> {
     fn default() -> Self {
         FullArchiveMap {
             map: RefCell::new(HashMap::default()),
+            fields_gate: RefCell::new(None),
         }
     }
 }
 
 impl<N: TableNameSupport> FullArchiveMap<N> {
-    /// Insert a new archive map into our full archive map
+    /// Insert a new archive map into our full archive map, giving it the shard's fields gate
     pub fn insert(&self, table_name: N, map: ArchiveMapKinds) {
+        // a table made after the gate was decided is gated as the ones before it (F155)
+        if let Some(gate) = self.fields_gate.borrow().as_ref() {
+            let ArchiveMapKinds::FileSystem(fs_map) = &map;
+            fs_map.set_fields_gate(gate.clone());
+        }
         self.map.borrow_mut().insert(table_name, map);
     }
 
@@ -680,13 +690,14 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
     }
 
     /// Tell every table's archives whether their merges write fields records, which their shard
-    /// decides once it has its map ([F155](../../../docs/src/features/listing-fields-apart.md))
+    /// decides before it makes its tables ([F155](../../../docs/src/features/listing-fields-apart.md))
     ///
     /// # Arguments
     ///
     /// * `gate` - A standalone node's, or a cluster node's map
     pub fn gate_fields_every(&self, gate: &crate::server::tables::storage::fs::map::FieldsGate) {
-        // the same gate for every table of the shard
+        // kept for every table made after this, and given to every one made before
+        *self.fields_gate.borrow_mut() = Some(gate.clone());
         for map in self.map.borrow().values() {
             let ArchiveMapKinds::FileSystem(fs_map) = map;
             fs_map.set_fields_gate(gate.clone());
@@ -727,6 +738,18 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
             return fs::TabletUsage::default();
         };
         fs_map.tablet_usage()
+    }
+
+    /// A table's archive map, if the table has one
+    ///
+    /// # Arguments
+    ///
+    /// * `table_name` - The table
+    #[must_use]
+    pub fn archive_map(&self, table_name: N) -> Option<Arc<fs::ArchiveMap>> {
+        let map = self.map.borrow();
+        let ArchiveMapKinds::FileSystem(fs_map) = map.get(&table_name)?;
+        Some(fs_map.clone())
     }
 
     /// The bytes every table's archive map index holds, estimated from their capacities

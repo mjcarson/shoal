@@ -1025,6 +1025,12 @@ pub enum ReplicationVerb {
         /// The tablets
         tablets: Vec<u16>,
     },
+    /// How many partitions of a table this shard's map names, and how many have a fields record
+    /// beside them ([F155](../../../../docs/src/features/listing-fields-apart.md))
+    FieldsRecords {
+        /// The table
+        table: TableId,
+    },
     /// Force the WAL into a new segment
     Rotate,
     /// Hand every resolved segment to the compactors now, and say how many were
