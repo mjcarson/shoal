@@ -7,11 +7,13 @@
 //! - **a [`ScanPage`]** is a fixed head of [`SCAN_PAGE_HEAD_LEN`] bytes - the page's id, the
 //!   scan's, the table and its fingerprint, the body it asks for and its bounds - then a bitmap of
 //!   the tablets it may read, a cursor for each it left part way, its groups' floors, the cursors'
-//!   positions, and the table's archived scan spec;
+//!   positions, an aggregate's terms, and the table's archived scan spec;
 //! - **a [`ScanAnswer`]** is the page's id, a fixed head of [`SCAN_ANSWER_HEAD_LEN`] bytes - why
 //!   the page ended, the last key it covered, what its body holds and what it read - then its
-//!   groups, the tablets it refused, and the position it reached inside a partition it split. Its
-//!   body, a run of chunks ([`super::ChunkHead`]), follows in data frames under the page's id.
+//!   groups, the tablets it refused, an aggregate's values, and the position it reached inside a
+//!   partition it split. Its body, a run of chunks ([`super::ChunkHead`]), follows in data frames
+//!   under the page's id; a page answered as an aggregate has none
+//!   ([F156](../../../../../docs/src/features/shard-aggregates.md)).
 //!
 //! Neither head is an archive: every field is little-endian at a fixed offset, as an object
 //! operation's is, so a build reads one with no schema in hand.
@@ -37,6 +39,10 @@ use super::super::error::ErrorCode;
 use super::super::read::ReadLevel;
 use super::super::{Flags, Header, MessageType, ProtocolError, HEADER_LEN, QUERY_ID_LEN};
 use super::CHUNK_MIN_BYTES;
+use crate::shared::aggregates::{
+    terms_len, write_terms, AggregateTerm, TermValue, AGGREGATE_TERM_BYTES, AGGREGATE_VALUE_BYTES,
+    MAX_AGGREGATE_TERMS,
+};
 use crate::shared::partitions::PARTITION_LAYOUT;
 use crate::shared::placement::{tablet_of, tablet_range, TABLET_BITS, TABLET_COUNT};
 
@@ -47,6 +53,15 @@ use crate::shared::placement::{tablet_of, tablet_range, TABLET_BITS, TABLET_COUN
 /// [`super::super::cancel::CLIENT_CAP_CANCEL`], so a page its client dropped stops at its next
 /// step rather than being read to its end.
 pub const CLIENT_CAP_SCANS: u8 = 1 << 5;
+
+/// The client sends pages answered as an aggregate's partials and reads their answers
+/// ([F156](../../../../../docs/src/features/shard-aggregates.md))
+///
+/// Spent from the hello's capability byte after the scans' bit. A server grants it only beside
+/// [`CLIENT_CAP_SCANS`], and a cluster's only once it activated
+/// [`AGGREGATE_WIRE_VERSION`](super::super::AGGREGATE_WIRE_VERSION), since a node built before it ends a
+/// connection that sends it such a page: a client sends one only on a connection granted this.
+pub const CLIENT_CAP_SCAN_AGGREGATES: u8 = 1 << 6;
 
 /// The bytes of a page's fixed head, after the frame header
 pub const SCAN_PAGE_HEAD_LEN: usize = 96;
@@ -126,6 +141,7 @@ pub const MAX_SCAN_PAGE_FRAME: usize = SCAN_PAGE_HEAD_LEN
     + SCAN_MAX_CURSORS * SCAN_CURSOR_BYTES
     + SCAN_MAX_FLOORS * SCAN_FLOOR_BYTES
     + SCAN_MAX_CURSORS * SCAN_MAX_POSITION_BYTES
+    + MAX_AGGREGATE_TERMS * AGGREGATE_TERM_BYTES
     + SCAN_MAX_SPEC_BYTES;
 
 /// The most bytes of an answer's frame after its header and id: its head and every section full
@@ -133,6 +149,7 @@ pub const MAX_SCAN_ANSWER_FRAME: usize = SCAN_ANSWER_HEAD_LEN
     + SCAN_MAX_FLOORS * SCAN_FLOOR_BYTES
     + TABLET_COUNT * SCAN_REFUSAL_BYTES
     + TABLET_COUNT
+    + MAX_AGGREGATE_TERMS * AGGREGATE_VALUE_BYTES
     + SCAN_MAX_POSITION_BYTES;
 
 /// The bytes one refused tablet takes in an answer: the tablet and its code
@@ -189,6 +206,9 @@ pub enum ScanBody {
     Rows = 0,
     /// The table's partitions as the walk hands them out, for an unfiltered, unprojected scan
     Partitions = 1,
+    /// No rows: a count of the rows the filter kept and each of an aggregate's terms over them, in the
+    /// answer's head and sections alone ([F156](../../../../../docs/src/features/shard-aggregates.md))
+    Aggregate = 2,
 }
 
 impl ScanBody {
@@ -205,6 +225,7 @@ impl ScanBody {
         match raw {
             0 => Ok(ScanBody::Rows),
             1 => Ok(ScanBody::Partitions),
+            2 => Ok(ScanBody::Aggregate),
             _ => Err(ProtocolError::MalformedScan(
                 "a scan names a body this build does not read",
             )),
@@ -716,6 +737,9 @@ pub struct ScanPage {
     pub cursors: Vec<ScanCursor>,
     /// The scan's floors, ascending by group, each group once
     pub floors: Vec<ScanFloor>,
+    /// An aggregate's terms, each a sum, a least or a greatest of one field, which only a page answered
+    /// as an aggregate carries, at most [`MAX_AGGREGATE_TERMS`]
+    pub terms: Vec<AggregateTerm>,
     /// The table's archived scan spec: its filter and its projection
     pub spec: Vec<u8>,
 }
@@ -751,6 +775,10 @@ impl ScanPage {
     /// [item 387](../../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md)).
     #[must_use]
     pub const fn body_bound(&self) -> u64 {
+        // a page answered as an aggregate has no body: everything it answers is in its frame
+        if matches!(self.body, ScanBody::Aggregate) {
+            return 0;
+        }
         // a row's 64 MiB past twice the answer, the most a node's frame admits of one
         let bound = self.answer_bound() as u64 * 2 + 64 * 1024 * 1024;
         if bound < SCAN_BODY_BOUND {
@@ -818,6 +846,27 @@ impl ScanPage {
                 "the scan asks a page for more rows than a page may hand out",
             ));
         }
+        // a page answered as an aggregate hands out no row and carries no answer bytes, so it bounds
+        // neither, and asks each term once
+        if self.body == ScanBody::Aggregate {
+            if self.rows != 0 || self.answer_bytes != 0 {
+                return Some((
+                    ErrorCode::InvalidRequest,
+                    "an aggregate's page bounds rows or answer bytes it never hands out",
+                ));
+            }
+            let twice = self
+                .terms
+                .iter()
+                .enumerate()
+                .any(|(index, term)| self.terms[..index].contains(term));
+            if twice {
+                return Some((
+                    ErrorCode::InvalidRequest,
+                    "an aggregate's page asks one term twice",
+                ));
+            }
+        }
         if self.answer_bytes > SCAN_MAX_ANSWER_BYTES {
             return Some((
                 ErrorCode::InvalidRequest,
@@ -851,6 +900,7 @@ impl ScanPage {
             + self.cursors.len() * SCAN_CURSOR_BYTES
             + self.floors.len() * SCAN_FLOOR_BYTES
             + positions_len(&self.cursors)
+            + terms_len(self.terms.len())
             + self.spec.len();
         let header = Header::new(
             MessageType::ScanPage,
@@ -877,8 +927,8 @@ impl ScanPage {
         {
             bytes.extend_from_slice(&(self.cursors.len() as u16).to_le_bytes());
             bytes.extend_from_slice(&(self.floors.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(&(self.terms.len() as u16).to_le_bytes());
         }
-        bytes.extend_from_slice(&[0u8; 2]);
         bytes.extend_from_slice(&self.rows.to_le_bytes());
         bytes.extend_from_slice(&self.answer_bytes.to_le_bytes());
         bytes.extend_from_slice(&self.work.to_le_bytes());
@@ -892,6 +942,7 @@ impl ScanPage {
         write_cursors(&mut bytes, &self.cursors);
         write_floors(&mut bytes, &self.floors);
         write_positions(&mut bytes, &self.cursors);
+        write_terms(&mut bytes, &self.terms);
         bytes.extend_from_slice(&self.spec);
         Ok(bytes)
     }
@@ -940,6 +991,7 @@ impl ScanPage {
         let flags = u16::from_le_bytes([body[60], body[61]]);
         let cursors = usize::from(u16::from_le_bytes([body[62], body[63]]));
         let floors = usize::from(u16::from_le_bytes([body[64], body[65]]));
+        let terms = usize::from(u16::from_le_bytes([body[66], body[67]]));
         let rows = le_u32(&body[68..72]);
         let answer_bytes = le_u32(&body[72..76]);
         let work = le_u32(&body[76..80]);
@@ -951,7 +1003,7 @@ impl ScanPage {
                 "a scan's page sets a flag this build does not read",
             ));
         }
-        if body[66..68].iter().chain(&body[88..96]).any(|byte| *byte != 0) {
+        if body[88..96].iter().any(|byte| *byte != 0) {
             return Err(ProtocolError::MalformedScan(
                 "a scan's page sets a reserved byte",
             ));
@@ -965,6 +1017,12 @@ impl ScanPage {
         if spec_len > SCAN_MAX_SPEC_BYTES {
             return Err(ProtocolError::MalformedScan(
                 "a scan's spec is longer than a page may carry",
+            ));
+        }
+        // an aggregate's terms, which only a page answered as one carries
+        if terms > MAX_AGGREGATE_TERMS || (terms != 0 && scan_body != ScanBody::Aggregate) {
+            return Err(ProtocolError::MalformedScan(
+                "a scan's page counts more terms than a page carries, or terms on a page that is no aggregate",
             ));
         }
         let mut read = ScanPage {
@@ -985,6 +1043,7 @@ impl ScanPage {
             tablets: TabletSet::new(),
             cursors: Vec::new(),
             floors: Vec::new(),
+            terms: Vec::new(),
             spec: Vec::new(),
         };
         // tablets cut by another count of bits size the bitmap otherwise: the head alone is
@@ -1004,8 +1063,25 @@ impl ScanPage {
         let (read_cursors, read_floors, taken) = read_sections(rest, cursors, floors)?;
         read.cursors = read_cursors;
         read.floors = read_floors;
-        // and the spec fills what is left exactly
+        // then the terms, padded to sixteen with zeros
         let rest = &rest[taken..];
+        let padded = terms_len(terms);
+        if rest.len() < padded {
+            return Err(ProtocolError::MalformedScan(
+                "a scan's terms do not fit its frame",
+            ));
+        }
+        read.terms = rest[..terms * AGGREGATE_TERM_BYTES]
+            .chunks_exact(AGGREGATE_TERM_BYTES)
+            .map(AggregateTerm::read)
+            .collect::<Result<_, _>>()?;
+        if rest[terms * AGGREGATE_TERM_BYTES..padded].iter().any(|byte| *byte != 0) {
+            return Err(ProtocolError::MalformedScan(
+                "a scan's terms are padded with something other than zeros",
+            ));
+        }
+        // and the spec fills what is left exactly
+        let rest = &rest[padded..];
         if rest.len() != spec_len {
             return Err(ProtocolError::MalformedScan(
                 "a scan's page's sections do not fill its frame",
@@ -1037,6 +1113,14 @@ impl ScanPage {
         if self.spec.len() > SCAN_MAX_SPEC_BYTES {
             return Err(ProtocolError::MalformedScan(
                 "a scan's spec is longer than a page may carry",
+            ));
+        }
+        // terms are an aggregate's alone, and no more of them than a page carries
+        if self.terms.len() > MAX_AGGREGATE_TERMS
+            || (!self.terms.is_empty() && self.body != ScanBody::Aggregate)
+        {
+            return Err(ProtocolError::MalformedScan(
+                "a scan's page carries more terms than a page may, or terms on a page that is no aggregate",
             ));
         }
         // a page of other tablet bits carries no section this build reads
@@ -1076,6 +1160,9 @@ pub struct ScanAnswer {
     /// With a page that asked for its groups, each requested tablet's group as its index in
     /// `groups`, ascending by tablet, or [`SCAN_MAP_REFUSED`]
     pub map: Option<Vec<u8>>,
+    /// With a page answered as an aggregate, what each of its terms came to over the rows the page kept,
+    /// in the order the page asked them; its count is `rows_out`
+    pub values: Vec<TermValue>,
     /// How many chunks the body holds
     pub chunks: u32,
     /// The partition layout of a body in partitions, and zero for rows
@@ -1121,6 +1208,7 @@ impl ScanAnswer {
             groups: Vec::new(),
             refusals: Vec::new(),
             map: None,
+            values: Vec::new(),
             chunks: 0,
             layout: 0,
             body_len: 0,
@@ -1186,6 +1274,7 @@ impl ScanAnswer {
             + self.refusals.len() * SCAN_REFUSAL_BYTES
             + map_len
             + pad8(map_len)
+            + self.values.len() * AGGREGATE_VALUE_BYTES
             + self.position.len();
         let mut bytes = Vec::with_capacity(body_len);
         // the fixed head
@@ -1219,7 +1308,10 @@ impl ScanAnswer {
         bytes.extend_from_slice(&self.from_memory.to_le_bytes());
         bytes.extend_from_slice(&self.from_archives.to_le_bytes());
         bytes.extend_from_slice(&self.on_shard_us.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 4]);
+        // the values' count was judged against its cap, which fits sixteen bits
+        #[allow(clippy::cast_possible_truncation)]
+        bytes.extend_from_slice(&(self.values.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 2]);
         // the sections
         write_floors(&mut bytes, &self.groups);
         for refusal in &self.refusals {
@@ -1229,6 +1321,9 @@ impl ScanAnswer {
         if let Some(map) = &self.map {
             bytes.extend_from_slice(map);
             bytes.resize(bytes.len() + pad8(map.len()), 0);
+        }
+        for value in &self.values {
+            value.write(&mut bytes);
         }
         bytes.extend_from_slice(&self.position);
         Ok(bytes)
@@ -1281,7 +1376,8 @@ impl ScanAnswer {
                 "a scan's answer sets a flag this build does not read",
             ));
         }
-        if rest[76..80].iter().any(|byte| *byte != 0) {
+        let values = usize::from(u16::from_le_bytes([rest[76], rest[77]]));
+        if rest[78..80].iter().any(|byte| *byte != 0) {
             return Err(ProtocolError::MalformedScan(
                 "a scan's answer sets a reserved byte",
             ));
@@ -1290,6 +1386,7 @@ impl ScanAnswer {
         if groups > SCAN_MAX_FLOORS
             || refusals > TABLET_COUNT
             || map_len > TABLET_COUNT
+            || values > MAX_AGGREGATE_TERMS
             || position_len > SCAN_MAX_POSITION_BYTES
         {
             return Err(ProtocolError::MalformedScan(
@@ -1307,8 +1404,9 @@ impl ScanAnswer {
         let groups_len = groups * SCAN_FLOOR_BYTES;
         let refusals_len = refusals * SCAN_REFUSAL_BYTES;
         let map_padded = map_len + pad8(map_len);
+        let values_len = values * AGGREGATE_VALUE_BYTES;
         let sections = &rest[SCAN_ANSWER_HEAD_LEN..];
-        if sections.len() != groups_len + refusals_len + map_padded + position_len {
+        if sections.len() != groups_len + refusals_len + map_padded + values_len + position_len {
             return Err(ProtocolError::MalformedScan(
                 "a scan's answer's sections do not fill its frame",
             ));
@@ -1336,16 +1434,22 @@ impl ScanAnswer {
                 "a scan's answer's map is padded with something other than zeros",
             ));
         }
+        let values_at = map_at + map_padded;
+        let read_values = sections[values_at..values_at + values_len]
+            .chunks_exact(AGGREGATE_VALUE_BYTES)
+            .map(TermValue::read)
+            .collect::<Result<_, _>>()?;
         let answer = ScanAnswer {
             page,
             ended,
             body,
             tablet_bits,
             reached: (flags & ANSWER_REACHED != 0).then_some(reached),
-            position: sections[map_at + map_padded..].to_vec(),
+            position: sections[values_at + values_len..].to_vec(),
             groups: read_groups,
             refusals: read_refusals,
             map: mapped.then(|| sections[map_at..map_at + map_len].to_vec()),
+            values: read_values,
             chunks,
             layout,
             body_len,
@@ -1383,9 +1487,22 @@ impl ScanAnswer {
             || self.refusals.len() > TABLET_COUNT
             || self.position.len() > SCAN_MAX_POSITION_BYTES
             || self.map.as_ref().is_some_and(|map| map.len() > TABLET_COUNT)
+            || self.values.len() > MAX_AGGREGATE_TERMS
         {
             return Err(ProtocolError::MalformedScan(
                 "a scan's answer holds more than an answer may carry",
+            ));
+        }
+        // an aggregate's answer has no body, and only it holds values
+        if self.body == ScanBody::Aggregate {
+            if self.body_len != 0 || self.chunks != 0 {
+                return Err(ProtocolError::MalformedScan(
+                    "an aggregate's answer carries a body",
+                ));
+            }
+        } else if !self.values.is_empty() {
+            return Err(ProtocolError::MalformedScan(
+                "a scan's answer that is no aggregate's holds an aggregate's values",
             ));
         }
         // a layout is named exactly by a body in partitions
@@ -1407,7 +1524,8 @@ impl ScanAnswer {
             && (self.body_len != 0
                 || self.partitions_out != 0
                 || self.rows_out != 0
-                || !self.position.is_empty())
+                || !self.position.is_empty()
+                || self.values.iter().any(|value| *value != TermValue::default()))
         {
             return Err(ProtocolError::MalformedScan(
                 "a scan's answer hands out rows of a page that covered nothing",
@@ -1484,6 +1602,10 @@ impl ScanAnswer {
         }
         if self.body_len > max_body {
             return Err("the answer's body is longer than the page allows");
+        }
+        // an aggregate's answer holds a value for each term its page asked, and no more
+        if self.values.len() != asked.terms.len() {
+            return Err("the answer holds another number of values than its page asked terms");
         }
         // every refused tablet is one the page asked
         if self

@@ -1244,6 +1244,13 @@ where
                     "a scan with a filter or a projection cannot be answered in partitions",
                 ));
             }
+            // no page of this build is answered as an aggregate's partial yet
+            (ScanBody::Aggregate, _) => {
+                return Err(WalkRefusal::new(
+                    ErrorCode::InvalidRequest,
+                    "this node answers no page as an aggregate",
+                ));
+            }
             _ => {}
         }
         // each tablet's host on this node: this executor's are read, the rest refused by name

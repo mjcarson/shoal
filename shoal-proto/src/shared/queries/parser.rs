@@ -1615,6 +1615,10 @@ impl ParsedSelect {
 /// `SELECT` that forgets its partition key is still an error and never quietly a scan
 /// ([F146](../../../../docs/src/features/shql-scan.md)). Whether a condition names a filter field
 /// is a question only the generated binder can answer, as for a select.
+///
+/// `SCAN <aggregate>, ... FROM <table> [WHERE <filter conditions>][;]` asks an aggregate instead, each
+/// page answering its part of it ([F156](../../../../docs/src/features/shard-aggregates.md)): `COUNT(*)`,
+/// and `SUM`, `MIN`, `MAX` or `AVG` of a field. Whether a field aggregates is the binder's to say too.
 #[derive(Debug, Clone)]
 pub struct ParsedScan {
     /// The name of the table this scan reads
@@ -1623,6 +1627,174 @@ pub struct ParsedScan {
     pub conditions: Vec<WhereClause>,
     /// Optional limit on the number of rows to hand out
     pub limit: Option<usize>,
+    /// The aggregates it asks, in the order written, or none for a scan of rows
+    pub aggregates: Vec<ParsedAggregate>,
+}
+
+/// What one aggregate of a SCAN statement computes
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AggregateFunction {
+    /// `COUNT(*)`: the rows the scan keeps
+    Count,
+    /// `SUM(field)`: the sum of a field's values
+    Sum,
+    /// `MIN(field)`: the least of them
+    Min,
+    /// `MAX(field)`: the greatest of them
+    Max,
+    /// `AVG(field)`: their sum over the rows that had one
+    Avg,
+}
+
+impl AggregateFunction {
+    /// The function a name spells, ignoring case
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            ("COUNT", AggregateFunction::Count),
+            ("SUM", AggregateFunction::Sum),
+            ("MIN", AggregateFunction::Min),
+            ("MAX", AggregateFunction::Max),
+            ("AVG", AggregateFunction::Avg),
+        ]
+        .into_iter()
+        .find(|(spelled, _)| spelled.eq_ignore_ascii_case(name))
+        .map(|(_, function)| function)
+    }
+
+    /// The function's name, as SHQL spells it
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            AggregateFunction::Count => "COUNT",
+            AggregateFunction::Sum => "SUM",
+            AggregateFunction::Min => "MIN",
+            AggregateFunction::Max => "MAX",
+            AggregateFunction::Avg => "AVG",
+        }
+    }
+}
+
+/// One aggregate a SCAN statement asks: a function, and the field it is over, none for `COUNT(*)`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ParsedAggregate {
+    /// What it computes
+    pub function: AggregateFunction,
+    /// The field it is over, as written
+    pub field: Option<String>,
+}
+
+impl ParsedAggregate {
+    /// The aggregate as SHQL spells it, a column's heading
+    #[must_use]
+    pub fn heading(&self) -> String {
+        format!(
+            "{}({})",
+            self.function.name(),
+            self.field.as_deref().unwrap_or("*")
+        )
+    }
+}
+
+/// The most aggregates one SCAN statement may name, past any page's terms, so a statement is refused here
+/// rather than read without end
+const MAX_PARSED_AGGREGATES: usize = 64;
+
+/// Parse the aggregates a SCAN statement asks, up to and through its `FROM`
+///
+/// # Arguments
+///
+/// * `input` - The statement from its first aggregate on
+/// * `query` - The whole statement, for pointing at errors
+///
+/// # Errors
+///
+/// A function it does not know, a field where `COUNT` takes `*` or a `*` where another takes a field, an
+/// unclosed call, too many aggregates, or no `FROM` after them, each pointing at where it went wrong.
+fn aggregate_list(input: &mut &str, query: &str) -> Result<Vec<ParsedAggregate>, ShqlParseError> {
+    let mut aggregates = Vec::new();
+    loop {
+        let _ = ws.parse_next(input);
+        // the function's name, one of the five
+        let start = query.len() - input.len();
+        let name = identifier.parse_next(input).map_err(|_| {
+            ShqlParseError::at_position("Expected COUNT, SUM, MIN, MAX or AVG", start, query)
+        })?;
+        let function = AggregateFunction::from_name(&name).ok_or_else(|| {
+            ShqlParseError::at_position(
+                format!("{name} is not COUNT, SUM, MIN, MAX or AVG"),
+                start,
+                query,
+            )
+        })?;
+        // its argument in parentheses: a star for a count, a field for every other
+        let _ = ws.parse_next(input);
+        let open = query.len() - input.len();
+        *input = input
+            .strip_prefix('(')
+            .ok_or_else(|| ShqlParseError::at_position(format!("Expected ( after {name}"), open, query))?;
+        let _ = ws.parse_next(input);
+        let argument = query.len() - input.len();
+        let field = if let Some(rest) = input.strip_prefix('*') {
+            *input = rest;
+            None
+        } else {
+            Some(identifier.parse_next(input).map_err(|_| {
+                ShqlParseError::at_position("Expected a field or *", argument, query)
+            })?)
+        };
+        match (function, &field) {
+            (AggregateFunction::Count, Some(_)) => {
+                return Err(ShqlParseError::at_position(
+                    "COUNT takes only *: every row the scan keeps",
+                    argument,
+                    query,
+                ));
+            }
+            (AggregateFunction::Count, None) | (_, Some(_)) => {}
+            (_, None) => {
+                return Err(ShqlParseError::at_position(
+                    format!("{} takes a field, not *", function.name()),
+                    argument,
+                    query,
+                ));
+            }
+        }
+        let _ = ws.parse_next(input);
+        let close = query.len() - input.len();
+        *input = input
+            .strip_prefix(')')
+            .ok_or_else(|| ShqlParseError::at_position("Expected )", close, query))?;
+        aggregates.push(ParsedAggregate { function, field });
+        if aggregates.len() > MAX_PARSED_AGGREGATES {
+            return Err(ShqlParseError::at_position(
+                format!("A scan names at most {MAX_PARSED_AGGREGATES} aggregates"),
+                start,
+                query,
+            ));
+        }
+        // another after a comma, or the end of the list
+        let _ = ws.parse_next(input);
+        match input.strip_prefix(',') {
+            Some(rest) => *input = rest,
+            None => break,
+        }
+    }
+    // the table they are of
+    let from = query.len() - input.len();
+    if !starts_with_keyword(input, "FROM") {
+        return Err(ShqlParseError::at_position(
+            "Expected FROM <table> after the aggregates",
+            from,
+            query,
+        ));
+    }
+    *input = &input["FROM".len()..];
+    Ok(aggregates)
 }
 
 /// Whether a statement is a SCAN, by its first keyword
@@ -1662,6 +1834,16 @@ impl ParsedScan {
         }
         parsable = &parsable["SCAN".len()..];
         let _ = ws.parse_next(&mut parsable);
+        // an aggregate's list, known by the parenthesis after its first name, which a table's name never has
+        let aggregates = {
+            let mut probe = parsable;
+            if identifier.parse_next(&mut probe).is_ok() && probe.trim_start().starts_with('(') {
+                aggregate_list(&mut parsable, query)?
+            } else {
+                Vec::new()
+            }
+        };
+        let _ = ws.parse_next(&mut parsable);
         // the table it reads
         let table_start = query.len() - parsable.len();
         let table_name = identifier.parse_next(&mut parsable).map_err(|e| {
@@ -1679,6 +1861,14 @@ impl ParsedScan {
         // it fall through and get reported as trailing input
         let limit = if starts_with_keyword(parsable, "LIMIT") {
             let limit_start = query.len() - parsable.len();
+            // an aggregate hands out one total, which no limit cuts
+            if !aggregates.is_empty() {
+                return Err(ShqlParseError::at_position(
+                    "An aggregate takes no LIMIT: it hands out one total",
+                    limit_start,
+                    query,
+                ));
+            }
             let parsed_limit = limit_clause(&mut parsable).map_err(|e| {
                 ShqlParseError::at_position(
                     format!("Error parsing LIMIT clause: {}", e),
@@ -1705,6 +1895,7 @@ impl ParsedScan {
             table_name,
             conditions,
             limit,
+            aggregates,
         })
     }
 }

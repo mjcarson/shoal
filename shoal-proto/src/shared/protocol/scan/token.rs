@@ -26,6 +26,7 @@ use super::frames::{
     ScanCursor, ScanFloor, ScanTarget, TabletSet, SCAN_CURSOR_BYTES, SCAN_FLOOR_BYTES,
     SCAN_TABLETS_BYTES,
 };
+use crate::shared::aggregates::{write_terms, AggregateTerm};
 use crate::shared::checksum::crc64;
 use crate::shared::placement::{TABLET_BITS, TABLET_COUNT};
 
@@ -113,10 +114,37 @@ pub struct ScanIdentity {
     pub target: u64,
     /// The table's fingerprint, or the bucket's
     pub fingerprint: u64,
-    /// The CRC-64/NVME of the scan's archived spec
+    /// The CRC-64/NVME of the scan's archived spec, and of an aggregate's terms after it
+    /// ([`ScanIdentity::spec_digest_of`])
     pub spec_digest: u64,
     /// The partition layout a scan in partitions reads, and zero otherwise
     pub layout: u64,
+}
+
+impl ScanIdentity {
+    /// The digest an identity holds of what a scan asks: the CRC-64/NVME of its archived spec, and of an
+    /// aggregate's terms after it ([F156](../../../../../docs/src/features/shard-aggregates.md))
+    ///
+    /// A scan that asks no term is digested as its spec alone, as every token before aggregates was, so an
+    /// old token resumes as it did; one whose terms differ from its token's is refused
+    /// [`TokenError::WrongSpec`], since its partial was folded over other terms.
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - The scan's archived spec
+    /// * `terms` - An aggregate's terms, or none
+    #[must_use]
+    pub fn spec_digest_of(spec: &[u8], terms: &[AggregateTerm]) -> u64 {
+        // no term, the spec alone
+        if terms.is_empty() {
+            return crc64(spec);
+        }
+        // the spec, then the terms as a page carries them
+        let mut bytes = Vec::with_capacity(spec.len() + terms.len() * 4 + 16);
+        bytes.extend_from_slice(spec);
+        write_terms(&mut bytes, terms);
+        crc64(&bytes)
+    }
 }
 
 /// A scan's resume token

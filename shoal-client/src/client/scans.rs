@@ -476,6 +476,10 @@ where
                 .iter()
                 .map(P::from_row)
                 .collect()),
+            // an aggregate's page answers no rows, and is never read as a page of them
+            ScanBody::Aggregate => Err(Errors::Config(
+                "an aggregate's page has no rows to read".to_string(),
+            )),
         }
     }
 }
@@ -1673,6 +1677,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             tablets: ask.tablets.clone(),
             cursors,
             floors: ask.floors.clone(),
+            terms: Vec::new(),
             spec: self.spec.as_ref().clone(),
         }
     }
@@ -1718,6 +1723,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             tablets,
             cursors,
             floors: Vec::new(),
+            terms: Vec::new(),
             spec: self.spec.as_ref().clone(),
         }
     }

@@ -1003,3 +1003,63 @@ fn tracks_positions_across_multibyte_values() {
         "'café'"
     );
 }
+
+#[test]
+/// A SCAN statement names an aggregate's list before FROM, each a function and its argument, and a scan of
+/// rows is read as it was ([F156](../../../../../docs/src/features/shard-aggregates.md))
+fn a_scan_names_its_aggregates_before_from() {
+    let parsed =
+        ParsedScan::new("scan count(*), SUM(revenue) , Min( runtime ),MAX(budget), avg(revenue) FROM Movie WHERE title = 'x';")
+            .unwrap();
+    assert_eq!(parsed.table_name, "Movie");
+    assert_eq!(parsed.conditions.len(), 1);
+    assert_eq!(parsed.limit, None);
+    let named: Vec<_> = parsed
+        .aggregates
+        .iter()
+        .map(|aggregate| (aggregate.function, aggregate.field.as_deref()))
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            (AggregateFunction::Count, None),
+            (AggregateFunction::Sum, Some("revenue")),
+            (AggregateFunction::Min, Some("runtime")),
+            (AggregateFunction::Max, Some("budget")),
+            (AggregateFunction::Avg, Some("revenue")),
+        ]
+    );
+    assert_eq!(parsed.aggregates[0].heading(), "COUNT(*)");
+    assert_eq!(parsed.aggregates[3].heading(), "MAX(budget)");
+    // a scan of rows names none, and a table called Count is a table
+    let rows = ParsedScan::new("SCAN Count WHERE title = 'x' LIMIT 3").unwrap();
+    assert_eq!(rows.table_name, "Count");
+    assert!(rows.aggregates.is_empty());
+    assert_eq!(rows.limit, Some(3));
+    assert!(ParsedScan::new("SCAN count").unwrap().aggregates.is_empty());
+}
+
+#[test]
+/// An aggregate's list that cannot be read says where, and an aggregate takes no LIMIT
+fn an_aggregate_list_that_cannot_be_read_says_where() {
+    for (statement, says) in [
+        ("SCAN COUNT(*) Movie", "FROM"),
+        ("SCAN COUNT(title) FROM Movie", "COUNT takes only *"),
+        ("SCAN SUM(*) FROM Movie", "SUM takes a field"),
+        ("SCAN MEDIAN(x) FROM Movie", "is not COUNT"),
+        ("SCAN SUM(x FROM Movie", "Expected )"),
+        ("SCAN SUM() FROM Movie", "Expected a field or *"),
+        ("SCAN COUNT(*), FROM Movie", "FROM is not COUNT"),
+        ("SCAN COUNT(*), 7 FROM Movie", "Expected COUNT"),
+        ("SCAN COUNT(*) FROM Movie LIMIT 4", "no LIMIT"),
+        ("SCAN COUNT(*) FROM", "Expected FROM <table>"),
+        ("SCAN COUNT(*) FROM  ;", "Expected SCAN <table>"),
+    ] {
+        let message = ParsedScan::new(statement).unwrap_err().to_string();
+        assert!(message.contains(says), "{statement:?} said {message:?}");
+    }
+    // past the most a statement may name
+    let many = vec!["COUNT(*)"; 65].join(", ");
+    let message = ParsedScan::new(&format!("SCAN {many} FROM Movie")).unwrap_err().to_string();
+    assert!(message.contains("at most 64"), "{message}");
+}

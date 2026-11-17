@@ -143,6 +143,7 @@ fn page_of(ask: &ClusterAsk) -> ScanPage {
         tablets: ask.tablets.clone(),
         cursors: Vec::new(),
         floors: ask.floors.clone(),
+        terms: Vec::new(),
         spec: Vec::new(),
     }
 }

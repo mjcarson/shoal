@@ -201,7 +201,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// moved, so the older reader is kept and a cluster upgrades in place; what changes is each node's
 /// own archive, so no node of a cluster writes a fields record until [`FIELDS_WIRE_VERSION`] is
 /// activated, and a node rolled back before then meets none.
-pub const PROTOCOL_VERSION: u8 = 19;
+///
+/// Went to 20 when a scan's page came to be answered as an aggregate's partial
+/// ([F156](../../../docs/src/features/shard-aggregates.md)): a body, a section of terms and a section of
+/// values a build before it ends a connection for. No peer frame moved, so the older reader is kept and a
+/// cluster upgrades in place: no node of a cluster grants a connection aggregates until
+/// [`AGGREGATE_WIRE_VERSION`] is activated, so no member that would end the connection is ever sent one.
+pub const PROTOCOL_VERSION: u8 = 20;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -269,6 +275,12 @@ pub const SCAN_WIRE_VERSION: u8 = 18;
 /// ([F155](../../../docs/src/features/listing-fields-apart.md)). A standalone node, which no build
 /// shares an archive with, writes them from its start.
 pub const FIELDS_WIRE_VERSION: u8 = 19;
+
+/// The wire version a cluster answers a scan's page as an aggregate's partial at: below it no node grants a
+/// connection `CLIENT_CAP_SCAN_AGGREGATES`, so no client sends such a page to a member built before it, which
+/// would end the connection ([F156](../../../docs/src/features/shard-aggregates.md)). A standalone node
+/// grants it from its start.
+pub const AGGREGATE_WIRE_VERSION: u8 = 20;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

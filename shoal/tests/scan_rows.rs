@@ -218,6 +218,7 @@ impl Scan {
             tablets: self.unfinished.clone(),
             cursors: self.cursors.values().cloned().collect(),
             floors: Vec::new(),
+            terms: Vec::new(),
             spec: self.spec.clone(),
         }
     }

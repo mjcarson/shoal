@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use super::frames::*;
 use super::token::*;
+use crate::shared::aggregates::{AggregateOp, AggregateTerm, Number, TermValue};
 use crate::shared::partitions::PARTITION_LAYOUT;
 use crate::shared::placement::{tablet_range, TABLET_COUNT};
 use crate::shared::protocol::error::ErrorCode;
@@ -51,6 +52,7 @@ fn page() -> ScanPage {
                 position: vec![0xaa; 21],
             },
         ],
+        terms: Vec::new(),
         floors: vec![
             ScanFloor {
                 group: 10,
@@ -83,6 +85,7 @@ fn answer() -> ScanAnswer {
             code: ErrorCode::HostedElsewhere,
         }],
         map: Some(vec![0, 0, SCAN_MAP_REFUSED]),
+        values: Vec::new(),
         chunks: 3,
         layout: PARTITION_LAYOUT,
         body_len: 4096,
@@ -94,6 +97,56 @@ fn answer() -> ScanAnswer {
         from_archives: 3000,
         on_shard_us: 1234,
     }
+}
+
+/// The page of an aggregate over tablets 3, 4 and 4095: a count and three terms over two fields, filtered
+fn aggregate_page() -> ScanPage {
+    let mut asked = page();
+    asked.body = ScanBody::Aggregate;
+    asked.layout = 0;
+    asked.rows = 0;
+    asked.answer_bytes = 0;
+    asked.terms = vec![
+        AggregateTerm {
+            op: AggregateOp::Sum,
+            field: 2,
+        },
+        AggregateTerm {
+            op: AggregateOp::Min,
+            field: 2,
+        },
+        AggregateTerm {
+            op: AggregateOp::Max,
+            field: 9,
+        },
+    ];
+    asked
+}
+
+/// The answer an aggregate's page might get: 4095 refused, stopped inside tablet 4, its count and three
+/// values in its frame and no body
+fn aggregate_answer() -> ScanAnswer {
+    let mut answered = answer();
+    answered.body = ScanBody::Aggregate;
+    answered.layout = 0;
+    answered.chunks = 0;
+    answered.body_len = 0;
+    answered.partitions_out = 0;
+    answered.values = vec![
+        TermValue {
+            counted: 38,
+            value: Some(Number::Int(-1_000_000)),
+        },
+        TermValue {
+            counted: 38,
+            value: Some(Number::Int(-77)),
+        },
+        TermValue {
+            counted: 12,
+            value: Some(Number::Float(2.5)),
+        },
+    ];
+    answered
 }
 
 /// A token of a scan that left tablets 3, 4 and 4095 unfinished
@@ -207,7 +260,7 @@ fn the_scan_frames_heads_are_pinned_by_their_bytes() {
     // the most a page's frame can be, which a server holds a frame to before it reads it
     assert_eq!(
         MAX_SCAN_PAGE_FRAME,
-        96 + 512 + 64 * 16 + 255 * 16 + 64 * 1024 + 64 * 1024
+        96 + 512 + 64 * 16 + 255 * 16 + 64 * 1024 + 16 * 4 + 64 * 1024
     );
 
     // an answer: its header, the page's id, then the head
@@ -247,6 +300,11 @@ fn the_scan_frames_heads_are_pinned_by_their_bytes() {
     assert_eq!(&head[100..108], &[0, 0, 255, 0, 0, 0, 0, 0]);
     assert_eq!(&head[108..113], &[0xbb; 5]);
     assert_eq!(head.len(), 113);
+    // the most an answer's frame can be: its head and every section full
+    assert_eq!(
+        MAX_SCAN_ANSWER_FRAME,
+        80 + 255 * 16 + 4096 * 4 + 4096 + 16 * 32 + 1024
+    );
 
     // a token: its head, the bitmap, the sections, the check
     let kept = token().encode();
@@ -382,7 +440,7 @@ fn a_page_that_cannot_be_right_is_malformed() {
     assert!(malformed(|frame| frame[2] |= 0x80));
     // a kind, a level or a body nothing reads
     assert!(malformed(|frame| frame[head + 56] = 3));
-    assert!(malformed(|frame| frame[head + 58] = 2));
+    assert!(malformed(|frame| frame[head + 58] = 3));
     assert!(read_page(&{
         let mut frame = page().encode(MAX_FRAME).unwrap();
         frame[head + 57] = 9;
@@ -466,7 +524,7 @@ fn an_answer_that_cannot_be_right_is_malformed() {
     // an end or a body nothing reads, a flag, a reserved byte, a header flag
     assert!(malformed(|frame| frame[head] = 0));
     assert!(malformed(|frame| frame[head] = 7));
-    assert!(malformed(|frame| frame[head + 1] = 2));
+    assert!(malformed(|frame| frame[head + 1] = 3));
     assert!(malformed(|frame| frame[head + 3] |= 4));
     assert!(malformed(|frame| frame[head + 79] = 1));
     assert!(malformed(|frame| frame[2] |= 0x40));
@@ -632,6 +690,15 @@ fn a_resume_token_that_does_not_check_is_refused_by_name() {
     assert_eq!(other(|scan| scan.spec_digest += 1), Err(TokenError::WrongSpec));
     assert_eq!(other(|scan| scan.level = None), Err(TokenError::WrongSpec));
     assert_eq!(other(|scan| scan.body = ScanBody::Rows), Err(TokenError::WrongSpec));
+    // an aggregate's terms are its digest's, a scan of none its spec's alone as before aggregates
+    let terms = aggregate_page().terms;
+    let spec = page().spec;
+    assert_eq!(ScanIdentity::spec_digest_of(&spec, &[]), crate::shared::checksum::crc64(&spec));
+    assert_ne!(ScanIdentity::spec_digest_of(&spec, &terms), ScanIdentity::spec_digest_of(&spec, &[]));
+    assert_ne!(
+        ScanIdentity::spec_digest_of(&spec, &terms),
+        ScanIdentity::spec_digest_of(&spec, &terms[..2])
+    );
     // each refusal says what it is
     assert!(TokenError::WrongSpec.to_string().contains("filter"));
     assert!(TokenError::UnknownVersion(2).to_string().contains("version 2"));
@@ -640,39 +707,197 @@ fn a_resume_token_that_does_not_check_is_refused_by_name() {
 /// No byte of a page, an answer or a token, flipped or cut, panics the build that reads it
 #[test]
 fn every_byte_of_a_scan_frame_flipped_never_panics() {
-    let asked = page().encode(MAX_FRAME).unwrap();
-    let answered = answer().encode(MAX_FRAME).unwrap();
-    for bit in 0..8 {
-        for at in HEADER_LEN..asked.len() {
-            let mut frame = asked.clone();
-            frame[at] ^= 1 << bit;
-            if let Ok(read) = read_page(&frame) {
-                // what still reads is something this build could have written
-                let _ = read.refusal();
-                assert_eq!(read_page(&read.encode(MAX_FRAME).unwrap()).unwrap(), read);
+    // a page and an answer in partitions, and an aggregate's
+    for (asked, answered) in [(page(), answer()), (aggregate_page(), aggregate_answer())] {
+        let asked = asked.encode(MAX_FRAME).unwrap();
+        let answered = answered.encode(MAX_FRAME).unwrap();
+        for bit in 0..8 {
+            for at in HEADER_LEN..asked.len() {
+                let mut frame = asked.clone();
+                frame[at] ^= 1 << bit;
+                if let Ok(read) = read_page(&frame) {
+                    // what still reads is something this build could have written
+                    let _ = read.refusal();
+                    assert_eq!(read_page(&read.encode(MAX_FRAME).unwrap()).unwrap(), read);
+                }
+            }
+            for at in HEADER_LEN + 16..answered.len() {
+                let mut frame = answered.clone();
+                frame[at] ^= 1 << bit;
+                if let Ok(read) = read_answer(&frame) {
+                    let _ = read.check_against(&page(), u64::MAX);
+                    let _ = read.check_against(&aggregate_page(), u64::MAX);
+                    let _ = read.finished(&page());
+                    let _ = read.cursor();
+                }
             }
         }
-        for at in HEADER_LEN + 16..answered.len() {
-            let mut frame = answered.clone();
-            frame[at] ^= 1 << bit;
-            if let Ok(read) = read_answer(&frame) {
-                let _ = read.check_against(&page(), u64::MAX);
-                let _ = read.finished(&page());
-                let _ = read.cursor();
-            }
+        // every length a frame could be cut to
+        for len in HEADER_LEN..asked.len() {
+            let mut frame = asked[..len].to_vec();
+            frame[4..8].copy_from_slice(&((len - HEADER_LEN) as u32).to_le_bytes());
+            assert!(read_page(&frame).is_err());
+        }
+        for len in HEADER_LEN + 16..answered.len() {
+            let mut frame = answered[..len].to_vec();
+            frame[4..8].copy_from_slice(&((len - HEADER_LEN) as u32).to_le_bytes());
+            assert!(read_answer(&frame).is_err());
         }
     }
-    // every length a frame could be cut to
-    for len in HEADER_LEN..asked.len() {
-        let mut frame = asked[..len].to_vec();
-        frame[4..8].copy_from_slice(&((len - HEADER_LEN) as u32).to_le_bytes());
-        assert!(read_page(&frame).is_err());
+}
+
+/// An aggregate's page carries its terms between the positions and the spec, and its answer its values
+/// between the map and the position, its count the head's rows and no body
+/// ([F156](../../../../../docs/src/features/shard-aggregates.md))
+#[test]
+fn an_aggregates_page_and_answer_are_pinned_by_their_bytes() {
+    let asked = aggregate_page();
+    let frame = asked.encode(MAX_FRAME).unwrap();
+    let head = &frame[HEADER_LEN..];
+    assert_eq!(head[58], 2, "the body: an aggregate");
+    assert_eq!(&head[48..56], &[0u8; 8], "no layout");
+    assert_eq!(&head[66..68], &3u16.to_le_bytes(), "the terms");
+    assert_eq!(&head[68..76], &[0u8; 8], "no rows nor answer bytes");
+    // the terms after the positions, an op, a reserved byte and a field's position each, padded to sixteen
+    assert_eq!(&head[704..708], &[1, 0, 2, 0]);
+    assert_eq!(&head[708..712], &[2, 0, 2, 0]);
+    assert_eq!(&head[712..716], &[3, 0, 9, 0]);
+    assert_eq!(&head[716..720], &[0u8; 4]);
+    // and the spec after them, still filling the frame
+    assert_eq!(&head[720..768], &[0xcd; 48]);
+    assert_eq!(head.len(), 768);
+    assert_eq!(read_page(&frame).unwrap(), asked);
+    // an aggregate has no body to hold an answer to
+    assert_eq!(asked.body_bound(), 0);
+    assert_eq!(asked.refusal(), None);
+
+    let answered = aggregate_answer();
+    let frame = answered.encode(MAX_FRAME).unwrap();
+    let header = Header::decode(frame[..HEADER_LEN].try_into().unwrap(), MAX_FRAME).unwrap();
+    assert!(!header.flags.contains(Flags::STREAMED), "no body, no stream");
+    let head = &frame[HEADER_LEN + 16..];
+    assert_eq!(head[1], 2, "the body: an aggregate");
+    assert_eq!(&head[12..16], &[0u8; 4], "no chunks");
+    assert_eq!(&head[32..40], &[0u8; 8], "no body");
+    assert_eq!(&head[44..48], &40u32.to_le_bytes(), "the count: the rows the page kept");
+    assert_eq!(&head[76..78], &3u16.to_le_bytes(), "the values");
+    assert_eq!(&head[78..80], &[0, 0]);
+    // the groups, the refusals and the map as before, then a value of 32 bytes a term, then the position
+    let values = &head[108..204];
+    assert_eq!(&values[0..16], &(-1_000_000i128).to_le_bytes());
+    assert_eq!(&values[16..24], &38u64.to_le_bytes());
+    assert_eq!(values[24], 1, "a value");
+    assert_eq!(&values[25..32], &[0u8; 7]);
+    assert_eq!(&values[64..72], &2.5f64.to_bits().to_le_bytes());
+    assert_eq!(&values[72..80], &[0u8; 8]);
+    assert_eq!(values[88], 0b11, "a float's value");
+    assert_eq!(&head[204..209], &[0xbb; 5]);
+    assert_eq!(head.len(), 209);
+    let read = read_answer(&frame).unwrap();
+    assert_eq!(read, answered);
+    assert_eq!(read.check_against(&asked, asked.body_bound()), Ok(()));
+}
+
+/// An aggregate's page or answer that cannot be right is malformed, and one this build does not serve is
+/// refused by name
+#[test]
+fn an_aggregates_frame_that_cannot_be_right_is_refused() {
+    /// Whether an aggregate's page's frame, changed, is refused as malformed
+    fn malformed_page(change: impl FnOnce(&mut Vec<u8>)) -> bool {
+        let mut frame = aggregate_page().encode(MAX_FRAME).unwrap();
+        change(&mut frame);
+        let len = (frame.len() - HEADER_LEN) as u32;
+        frame[4..8].copy_from_slice(&len.to_le_bytes());
+        matches!(
+            read_page(&frame),
+            Err(ProtocolError::MalformedScan(_) | ProtocolError::BodyTooShort { .. })
+        )
     }
-    for len in HEADER_LEN + 16..answered.len() {
-        let mut frame = answered[..len].to_vec();
-        frame[4..8].copy_from_slice(&((len - HEADER_LEN) as u32).to_le_bytes());
-        assert!(read_answer(&frame).is_err());
+    /// Whether an aggregate's answer's frame, changed, is refused as malformed
+    fn malformed_answer(change: impl FnOnce(&mut Vec<u8>)) -> bool {
+        let mut frame = aggregate_answer().encode(MAX_FRAME).unwrap();
+        change(&mut frame);
+        let len = (frame.len() - HEADER_LEN) as u32;
+        frame[4..8].copy_from_slice(&len.to_le_bytes());
+        matches!(
+            read_answer(&frame),
+            Err(ProtocolError::MalformedScan(_) | ProtocolError::BodyTooShort { .. })
+        )
     }
+    let head = HEADER_LEN;
+    assert!(!malformed_page(|_| {}));
+    // more terms than a page carries, counted before anything is sized by them
+    assert!(malformed_page(|frame| frame[head + 66..head + 68].copy_from_slice(&17u16.to_le_bytes())));
+    // a count that claims a term more than the frame holds, and one fewer
+    assert!(malformed_page(|frame| frame[head + 66] = 5));
+    assert!(malformed_page(|frame| frame[head + 66] = 2));
+    // an op nothing reads, a term's reserved byte, padding that is not zeros
+    assert!(malformed_page(|frame| frame[head + 704] = 4));
+    assert!(malformed_page(|frame| frame[head + 705] = 1));
+    assert!(malformed_page(|frame| frame[head + 719] = 1));
+    // terms on a page in rows
+    assert!(malformed_page(|frame| frame[head + 58] = 0));
+    // a client of this build writes none of them
+    let mut asked = aggregate_page();
+    asked.body = ScanBody::Rows;
+    assert!(asked.encode(MAX_FRAME).is_err(), "terms on rows");
+    let mut asked = aggregate_page();
+    asked.terms = vec![asked.terms[0]; 17];
+    assert!(asked.encode(MAX_FRAME).is_err(), "seventeen terms");
+    // well formed, and refused by name: a bound it never hands out, a term asked twice
+    for change in [
+        |page: &mut ScanPage| page.rows = 10,
+        |page: &mut ScanPage| page.answer_bytes = 10,
+        |page: &mut ScanPage| page.terms.push(page.terms[0]),
+    ] {
+        let mut asked = aggregate_page();
+        change(&mut asked);
+        let read = read_page(&asked.encode(MAX_FRAME).unwrap()).unwrap();
+        assert_eq!(read.refusal().map(|(code, _)| code), Some(ErrorCode::InvalidRequest));
+    }
+    // a count alone asks no term, and is served
+    let mut count = aggregate_page();
+    count.terms.clear();
+    assert_eq!(read_page(&count.encode(MAX_FRAME).unwrap()).unwrap(), count);
+    assert_eq!(count.refusal(), None);
+
+    let head = HEADER_LEN + 16;
+    assert!(!malformed_answer(|_| {}));
+    // more values than a page carries terms, a count that claims one more or one fewer
+    assert!(malformed_answer(|frame| frame[head + 76..head + 78].copy_from_slice(&17u16.to_le_bytes())));
+    assert!(malformed_answer(|frame| frame[head + 76] = 4));
+    assert!(malformed_answer(|frame| frame[head + 76] = 2));
+    // a reserved byte, and a value's flag, its reserved bytes and a float's high bytes
+    assert!(malformed_answer(|frame| frame[head + 78] = 1));
+    assert!(malformed_answer(|frame| frame[head + 108 + 24] |= 4));
+    assert!(malformed_answer(|frame| frame[head + 108 + 31] = 1));
+    assert!(malformed_answer(|frame| frame[head + 108 + 64 + 12] = 1));
+    // a body on an aggregate's answer, with its stream opened or not
+    assert!(malformed_answer(|frame| frame[head + 32..head + 40].copy_from_slice(&64u64.to_le_bytes())));
+    // values on an answer in rows
+    assert!(malformed_answer(|frame| frame[head + 1] = 0));
+    // a server of this build writes none of them
+    let mut answered = aggregate_answer();
+    answered.body_len = 64;
+    answered.chunks = 1;
+    assert!(answered.encode(MAX_FRAME).is_err(), "a body");
+    let mut answered = aggregate_answer();
+    answered.body = ScanBody::Rows;
+    assert!(answered.encode(MAX_FRAME).is_err(), "values in rows");
+    let mut answered = aggregate_answer();
+    answered.reached = None;
+    answered.rows_out = 0;
+    assert!(answered.encode(MAX_FRAME).is_err(), "values of nothing covered");
+    // an answer of nothing covered holds every term empty
+    let mut nothing = ScanAnswer::empty(v7(1), ScanBody::Aggregate, ScanEnded::Deadline);
+    nothing.values = vec![TermValue::default(); 3];
+    assert_eq!(read_answer(&nothing.encode(MAX_FRAME).unwrap()).unwrap(), nothing);
+    // and checked against its page: a value a term, no more and no fewer
+    let asked = aggregate_page();
+    let mut fewer = aggregate_answer();
+    fewer.values.pop();
+    assert!(fewer.check_against(&asked, 0).is_err());
+    assert!(answer().check_against(&asked, u64::MAX).is_err(), "rows for an aggregate");
 }
 
 /// A set of tablets is the bitmap a frame carries, read in ascending order

@@ -31843,6 +31843,7 @@ fn note_page(
         tablets: set,
         cursors: Vec::new(),
         floors,
+        terms: Vec::new(),
         spec: plain_note_spec(),
     }
 }

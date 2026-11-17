@@ -321,6 +321,7 @@ fn page_of(body: ScanBody, spec: Vec<u8>) -> ScanPage {
         tablets: TabletSet::all(),
         cursors: Vec::new(),
         floors: Vec::new(),
+        terms: Vec::new(),
         spec,
     }
 }
@@ -453,6 +454,7 @@ async fn scan(sock: &mut TcpStream, body: ScanBody, answer_bytes: u32) -> Result
                 .expect("a body in partitions a client reads")
                 .into_rows()
                 .expect("rows"),
+            ScanBody::Aggregate => panic!("a scan of rows asked for an aggregate"),
         };
         films.extend(rows);
         for tablet in answer.finished(&page).iter() {
