@@ -241,6 +241,7 @@ notes of #253's and F94's runs name only some of their failures.
 | ws25 | the workspace with the scans plan's *After M24* box ([F148](../features/scan-shares.md) to [F150](../features/saved-positions.md), items 380, 386 to 389 and 394 to 400) on `b07a2b9d`, as ws1, for its exit | 2026-11-15 | 1 of 3,284: `a_paused_scan_holds_no_places_its_answers_left`, Outcome, which failed alone too about one run in eleven: [item 394](resolved/scan-place-search-on-its-own.md)'s first fix ([Left the page](#left-the-page)) |
 | ws26 | the workspace with [item 394](resolved/scan-place-search-on-its-own.md)'s fix finished on `f6041767`, as ws1, for the *After M24* exit | 2026-11-15 | 1 of 3,284: `two_principals_share_a_shards_scan_class`, Fixture, the row's own premise ([Left the page](#left-the-page)); passing 30 runs of 30 alone, and 14 of 20 failing beside 40 busy loops |
 | F157s | `cargo test -p shoal-core --lib -- step_clock` while [F157](../features/scan-cpu-by-part.md)'s first step was built, a `cargo check` of the edit running beside it | 2026-11-18 | 1 of 5: `a_captures_parts_are_timed_where_they_end`, Fixture, the row's own wall-clock premise ([Left the page](#left-the-page)); passing three times after, and three times alone |
+| ws27 | the workspace with [F157](../features/scan-cpu-by-part.md) and [X42](../future-work/scans/scan-executors-priced.md) on `28ae83fa`'s tree, as ws1, before its commit | 2026-11-18 | 0 of 3,400 |
 
 ## Left the page
 
