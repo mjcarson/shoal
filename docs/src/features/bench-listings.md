@@ -50,7 +50,9 @@ event calls `scan_whole`, so naming a bucket with `--event-table` lists it.
   dataset's objects at their described sizes, once a size, as an object arm's preload does (`--preload` and
   `--preload-file` say how many).
 - **A run that lists its buckets chooses its workloads.** Naming buckets to list runs no default table workloads and
-  no default object mixes.
+  no default object mixes, and a run whose `scan` event lists a bucket runs no default object mixes either
+  (`BenchSpec::takes_default_objects`), since their puts would change the bucket under its listing. M26's exit's quick
+  pass found it: its captures of the cell beside a listing ran the default mixes too.
 
 ## Design choices
 
@@ -94,6 +96,7 @@ Nothing on a node's path: a list arm is a client's listing. What a listing costs
 | Test | What breaks if it is reverted |
 | --- | --- |
 | `a_spec_naming_no_listing_keeps_its_digest` (`shoal-loadgen/src/spec.rs`) | A spec naming no bucket moves its digest, or one naming a bucket gains no `list/` arm |
+| `a_listing_by_the_scan_event_takes_no_default_object_mix` (`shoal-loadgen/src/spec.rs`) | A run whose scan event lists a bucket puts into it with the default object mixes while it lists it, or one whose event names a table loses them |
 | `a_list_kind_drives_a_buckets_listing` (`examples/bench_dataset/tests/scans.rs`) | A bucket arm does not list, its pages are not counted under their member, or a listing misses or repeats an image, by either path |
 | `a_listing_run_writes_a_capture` (`examples/bench_dataset/tests/objects.rs`) | `--list-buckets` runs no list arm, runs the default object mixes beside it, or lists an empty bucket |
 

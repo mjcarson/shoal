@@ -816,6 +816,22 @@ impl ArmPlan {
 }
 
 impl BenchSpec {
+    /// Whether the run takes the default object mixes: its dataset describes a bucket, it names no mix,
+    /// and it lists no bucket, by an arm of its own or by its `scan` event, since a mix's puts would change
+    /// a bucket while it is listed ([F80](../../docs/src/features/object-wire.md),
+    /// [F161](../../docs/src/features/bench-listings.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `describes_objects` - Whether the run's dataset describes any bucket's objects
+    /// * `is_bucket` - Whether a name is a bucket's and no table's, as the schema says
+    #[must_use]
+    pub fn takes_default_objects(&self, describes_objects: bool, is_bucket: impl Fn(&str) -> bool) -> bool {
+        // a bucket the scan event lists, which a mix would put into under its listing
+        let event_lists = self.events.contains(&EventKind::Scan) && self.event_table.as_deref().is_some_and(&is_bucket);
+        describes_objects && self.objects.is_empty() && self.list_buckets.is_empty() && !event_lists
+    }
+
     /// How much of a file is loaded before anything is measured: its own preload, or the spec's
     /// ([F104](../../docs/src/features/memory-in-a-capture.md))
     ///
@@ -1345,6 +1361,34 @@ mod tests {
             ..arms
         };
         assert!(zero.problems().iter().any(|problem| problem.contains("streams")));
+    }
+
+    /// A run whose dataset describes a bucket takes the default object mixes unless it names one or
+    /// lists a bucket, by an arm of its own or by its scan event, whose listing a mix's puts would change
+    /// ([F161](../../docs/src/features/bench-listings.md))
+    #[test]
+    fn a_listing_by_the_scan_event_takes_no_default_object_mix() {
+        let spec = BenchSpec {
+            dataset: "data".into(),
+            workloads: vec!["rw50".parse().unwrap()],
+            events: vec![EventKind::None, EventKind::Scan],
+            ..BenchSpec::default()
+        };
+        let is_bucket = |name: &str| name == "Posters";
+        // a dataset that describes a bucket and a run naming no mix takes the defaults (F80)
+        assert!(spec.takes_default_objects(true, is_bucket));
+        assert!(!spec.takes_default_objects(false, is_bucket));
+        // the scan event naming a table keeps them, and naming a bucket, which it then lists, drops them
+        let table = BenchSpec { event_table: Some("Item".to_string()), ..spec.clone() };
+        assert!(table.takes_default_objects(true, is_bucket));
+        let bucket = BenchSpec { event_table: Some("Posters".to_string()), ..spec.clone() };
+        assert!(!bucket.takes_default_objects(true, is_bucket));
+        // a bucket named for an event the run does not ask is not listed, so the defaults stay
+        let no_scan = BenchSpec { events: vec![EventKind::None], ..bucket.clone() };
+        assert!(no_scan.takes_default_objects(true, is_bucket));
+        // and a bucket listed by an arm of its own drops them, as a mix named does
+        let listed = BenchSpec { list_buckets: vec!["Posters".to_string()], ..spec.clone() };
+        assert!(!listed.takes_default_objects(true, is_bucket));
     }
 
     /// A spec that lists no bucket is written and digested as one from before list arms was, and one
