@@ -21,6 +21,7 @@ use shoal::{
 };
 
 pub mod exit;
+pub mod listlab;
 
 /// The foreground's table: one row of about a kibibyte a partition, kept resident
 #[derive(

@@ -47,6 +47,16 @@ path = "src/bin/m24_node.rs"
 name = "m24-exit"
 path = "src/bin/m24_exit.rs"
 
+# The node of M26's exit: the reference cell beside two buckets to list, the side cluster's `server:`
+[[bin]]
+name = "m26-node"
+path = "src/bin/m26_node.rs"
+
+# M26's exit's admin program: every `shoaladm` command, `bench run` among them, for its schema
+[[bin]]
+name = "m26"
+path = "src/bin/m26.rs"
+
 [features]
 # the node's loop profile, an attribution build for O140 (`shoal-core`'s `loop-profile`)
 loop-profile = ["shoal/loop-profile"]

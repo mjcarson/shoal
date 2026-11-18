@@ -1806,6 +1806,15 @@ cargo test -p shoal --test listings shql_list_lists_a_bucket_as_text
 cargo test -p shoal-loadgen --lib a_spec_naming_no_listing_keeps_its_digest
 cargo test -p bench-dataset --test scans a_list_kind_drives_a_buckets_listing
 cargo test -p bench-dataset --test objects a_listing_run_writes_a_capture
+# M26's exit on the lab (2026-11-18): the reference cell beside a listing of a bucket of inline objects and of one of
+# striped objects on a side cluster `m26` (shoal-spike-scan's ListLab, its `m26-node` and `m26`), each listed alone, four
+# rounds, a pool device a host made for the run and removed after it; the tmdb node, timers and governors held and put
+# back. Its worktree is target/lab/m26-exit/wt, its glommio, openraft and base2histogram linked beside it. The record is
+# docs/src/future-work/scans/m26-exit.md, the predictions shoal-spike-scan/results/m26-exit/predictions.md
+sh shoal-spike-scan/results/m26-exit-lab.sh snapshot && sh shoal-spike-scan/results/m26-exit-lab.sh build \
+    && sh shoal-spike-scan/results/m26-exit-lab.sh data && sh shoal-spike-scan/results/m26-exit-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/m26-exit-lab.sh start   # one round, short arms, a tenth of each bucket
+sh shoal-spike-scan/results/m26-exit-lab.sh start           # then status, stop, fetch, verify
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
