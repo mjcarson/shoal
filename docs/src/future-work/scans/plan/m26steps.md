@@ -70,15 +70,16 @@ nodes:
       - unit: { text: "A client with no engine lists a bucket", test: "shoal-client-check/tests/client_half.rs::a_client_lists_a_bucket", status: met }
   - id: "m26-cluster"
     title: "A listing across a cluster, held to its promises"
+    status: done
     needs: ["F159"]
-    docs: ["../bucket-listing.md#what-a-listing-promises"]
+    docs: ["../../../features/client-listing.md#tests"]
     description:
       why: "Nothing showed a listing of a real cluster keeps S3's promises for writes acknowledged before it began, or lists each object once through a kill under its pages."
-      what: "Fixture rows list a replicated bucket after acknowledged puts and deletes, below and past wire 21, and through a copy killed under a page, each object listed once."
+      what: "Fixture rows list a replicated bucket after acknowledged puts and deletes beside a writer, below and past wire 21, and through a copy killed under a page, each object listed once."
     acceptance:
-      - integration: { text: "At `Quorum` every put acknowledged before the listing began is listed and no object whose delete was (a_quorum_listing_sees_every_acknowledged_put_and_no_acknowledged_delete)" }
-      - integration: { text: "A cluster refuses a listing by name until wire 21 is activated" }
-      - integration: { text: "A listing through a copy killed under its page lists every object once" }
+      - integration: { text: "At `Quorum` every put acknowledged before the listing began is listed and no object whose delete was", test: "shoal/tests/cluster_fixture.rs::a_quorum_listing_sees_every_acknowledged_put_and_no_acknowledged_delete", status: met }
+      - integration: { text: "A cluster refuses a listing by name until wire 21 is activated", test: "shoal/tests/cluster_fixture.rs::a_cluster_answers_no_listing_before_its_activation", status: met }
+      - integration: { text: "A listing through a copy killed under its page lists every object once", test: "shoal/tests/cluster_fixture.rs::a_listing_survives_a_copy_killed_under_a_page", status: met }
   - id: "F160"
     title: "F160 LIST in SHQL and shoalctl's bucket view"
     needs: ["F159"]

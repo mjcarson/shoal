@@ -37941,3 +37941,253 @@ async fn a_narrowed_scrub_moves_no_groups_schedule() -> Result<(), FixtureError>
     );
     Ok(())
 }
+
+/// A client of the object schema that routes by topology through one node, holding a frame that places
+/// something, which a listing of a cluster needs ([F159](../../docs/src/features/client-listing.md))
+///
+/// # Arguments
+///
+/// * `addr` - The one node's client endpoint
+async fn objects_routed(addr: &str) -> Result<Shoal<cluster::schema::ObjectDbClient>, FixtureError> {
+    let client = Shoal::<cluster::schema::ObjectDbClient>::builder()
+        .endpoint(addr)
+        .routing(Routing::Topology)
+        .build()
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("a routed object client: {error:?}")))?;
+    // a frame that places something, whichever version that turns out to be
+    let mut seen = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        seen = tokio::time::timeout(Duration::from_secs(30), client.topology_changed(seen))
+            .await
+            .map_err(|_| FixtureError::NotReady("the client was pushed no topology".to_string()))??;
+        if client.topology().is_some_and(|topology| !topology.placement.is_empty()) {
+            return Ok(client);
+        }
+        if Instant::now() > deadline {
+            return Err(FixtureError::NotReady("the client was pushed no placement".to_string()));
+        }
+    }
+}
+
+/// Every object of a listing of Reels, with the facts of every page that handed them out
+///
+/// # Arguments
+///
+/// * `listing` - The listing, started
+async fn listed_pages(
+    listing: &mut shoal::client::scans::Scan<'_, cluster::schema::ObjectDbClient, shoal::client::ListedObject>,
+) -> Result<Vec<(shoal::client::ListedObject, shoal::client::scans::PageFacts)>, FixtureError> {
+    let mut listed = Vec::new();
+    while let Some(page) = listing.next_page_with_facts().await {
+        let (objects, facts) = page.map_err(|error| FixtureError::NotReady(format!("a listing's page: {error:?}")))?;
+        listed.extend(objects.into_iter().map(|object| (object, facts.clone())));
+    }
+    Ok(listed)
+}
+
+/// Every path a listing handed out, failing if any was handed out twice
+///
+/// # Arguments
+///
+/// * `listed` - The listing's objects
+fn listed_once<'a>(listed: impl IntoIterator<Item = &'a shoal::client::ListedObject>) -> std::collections::BTreeSet<String> {
+    let mut paths = std::collections::BTreeSet::new();
+    for object in listed {
+        assert!(paths.insert(object.path.clone()), "{} was listed twice", object.path);
+    }
+    paths
+}
+
+/// At `Quorum`, its default, a listing of a cluster's bucket lists every object whose put was acknowledged
+/// before it began and none whose delete was, and lists an object put or deleted while it runs at most once
+///
+/// W9's `a_quorum_listing_sees_every_acknowledged_put_and_no_acknowledged_delete`, S3's list-after-write and
+/// list-after-delete for writes acknowledged before a listing began (P22,
+/// [F159](../../docs/src/features/client-listing.md)). Three nodes at a factor of three; puts and deletes
+/// through every node pinned to its endpoint, then a listing through a routed client while a writer puts
+/// and deletes others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quorum_listing_sees_every_acknowledged_put_and_no_acknowledged_delete() -> Result<(), FixtureError> {
+    let cluster = replicated_cluster(three_copies(), |builder| builder).await?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let clients = [
+        objects_client(cluster.node(0).endpoints.client).await?,
+        objects_client(cluster.node(1).endpoints.client).await?,
+        objects_client(cluster.node(2).endpoints.client).await?,
+    ];
+    put_when_ready(&clients[0], "before/ready", &object_bytes(100, 1), Duration::from_secs(90)).await?;
+    // acknowledged before the listing: puts through every node, some deleted again
+    let mut live = std::collections::BTreeSet::from(["before/ready".to_string()]);
+    let mut deleted = std::collections::BTreeSet::new();
+    for at in 0..150u64 {
+        let path = format!("before/{at:03}");
+        clients[at as usize % 3].bucket::<cluster::schema::Reels>().put(&path, &object_bytes(200, at)).await.map_err(ok)?;
+        live.insert(path);
+    }
+    for at in (0..150u64).step_by(7) {
+        let path = format!("before/{at:03}");
+        assert!(clients[(at as usize + 1) % 3].bucket::<cluster::schema::Reels>().delete(&path).await.map_err(ok)?);
+        live.remove(&path);
+        deleted.insert(path);
+    }
+    // the listing, beside a writer that puts and deletes others while it runs
+    let lister = objects_routed(&cluster.node(1).endpoints.client.to_string()).await?;
+    let mut listing = lister.bucket::<cluster::schema::Reels>().list().page(16, 0, 0).start().await.map_err(ok)?;
+    let writer = {
+        let addr = cluster.node(2).endpoints.client.to_string();
+        tokio::spawn(async move {
+            let client = objects_client(addr).await?;
+            let mut during = Vec::new();
+            for at in 0..60u64 {
+                let path = format!("during/{at:03}");
+                client.bucket::<cluster::schema::Reels>().put(&path, &object_bytes(150, 900 + at)).await.map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+                during.push(path);
+            }
+            Ok::<_, FixtureError>(during)
+        })
+    };
+    let listed = listed_pages(&mut listing).await?;
+    drop(listing);
+    let during = writer.await.map_err(|error| FixtureError::NotReady(format!("the writer: {error}")))??;
+    let paths = listed_once(listed.iter().map(|(object, _)| object));
+    // every put acknowledged before it began, and none deleted before it began
+    let missed: Vec<&String> = live.difference(&paths).collect();
+    assert!(missed.is_empty(), "a listing missed puts acknowledged before it began: {missed:?}");
+    let shown: Vec<&String> = deleted.intersection(&paths).collect();
+    assert!(shown.is_empty(), "a listing showed objects deleted before it began: {shown:?}");
+    // and nothing it lists that was never put
+    let during: std::collections::BTreeSet<String> = during.into_iter().collect();
+    for path in &paths {
+        assert!(live.contains(path) || during.contains(path), "{path} was listed and never put");
+    }
+    // every page read at `Quorum`, and answered over the cluster's members
+    let answered: std::collections::BTreeSet<_> = listed.iter().filter_map(|(_, facts)| facts.node).collect();
+    assert!(answered.len() >= 2, "a listing of three copies was answered by {answered:?}");
+    Ok(())
+}
+
+/// Activate a wire version on a cluster and wait for every node's map to carry it
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `version` - The version
+fn activate_to(cluster: &mut Cluster, version: u8) -> Result<(), FixtureError> {
+    // the activation is committed through the control group, then carried by every node's map
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {version}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    for node in 0..cluster.len() {
+        wait_activated(cluster, node, version, Duration::from_secs(30))?;
+    }
+    Ok(())
+}
+
+/// A cluster lists no bucket before its listings' wire version is activated, and lists one once it is
+/// ([F158](../../docs/src/features/bucket-listing-on-the-shard.md))
+///
+/// Three nodes whose pool binds Reels, activated to the aggregates' version, 20, the one before
+/// listings: a listing is refused `WireVersion` by name while every object reads; once 21 is activated
+/// the same client lists every object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_answers_no_listing_before_its_activation() -> Result<(), FixtureError> {
+    use shoal::shared::pools::{BindingSpec, PoolsConf};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::{AGGREGATE_WIRE_VERSION, LISTING_WIRE_VERSION};
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let mut pools = PoolsConf::default();
+    pools.pools.insert("fast".to_string(), three_copies());
+    pools.buckets.insert(cluster::schema::OBJECT_BUCKET.to_string(), BindingSpec { pool: "fast".to_string() });
+    let mut builder = Cluster::builder().cluster(3, CoreClaim::Count(1)).replication_factor(3).pools(pools);
+    for node in 0..3 {
+        builder = builder.host(node, format!("h{node}")).devices(node, &[("d0", "ssd", 1)]);
+    }
+    let mut cluster = builder.start().await?;
+    cluster.wait_voters(0, 3)?;
+    activate_to(&mut cluster, AGGREGATE_WIRE_VERSION)?;
+    let writer = objects_client(cluster.node(0).endpoints.client).await?;
+    put_when_ready(&writer, "gated/0", &object_bytes(100, 0), Duration::from_secs(90)).await?;
+    for at in 1..20u64 {
+        writer.bucket::<cluster::schema::Reels>().put(&format!("gated/{at}"), &object_bytes(100, at)).await.map_err(ok)?;
+    }
+    // below the version: refused by name, while every object still reads
+    let lister = objects_routed(&cluster.node(1).endpoints.client.to_string()).await?;
+    let mut listing = lister.bucket::<cluster::schema::Reels>().list().start().await.map_err(ok)?;
+    let below = listing.next_page().await;
+    assert!(
+        matches!(&below, Some(Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. }))),
+        "a listing of a cluster below its listings' wire version was answered {:?}",
+        below.map(|page| page.map(|objects| objects.len()))
+    );
+    drop(listing);
+    assert_eq!(writer.bucket::<cluster::schema::Reels>().get("gated/7").await.map_err(ok)?.1, object_bytes(100, 7));
+    // once it is activated the same client lists every object
+    activate_to(&mut cluster, LISTING_WIRE_VERSION)?;
+    let mut listing = lister.bucket::<cluster::schema::Reels>().list().start().await.map_err(ok)?;
+    let listed = listed_pages(&mut listing).await?;
+    drop(listing);
+    assert_eq!(listed_once(listed.iter().map(|(object, _)| object)).len(), 20);
+    Ok(())
+}
+
+/// A listing whose page was in flight on a copy that was killed lists its tablets from the other copies,
+/// every object once ([F159](../../docs/src/features/client-listing.md))
+///
+/// Three nodes at a factor of three, one shard each, sixty objects held inline. Node one holds every page
+/// of the bucket's object table it is asked before its reads; a listing in pages of four is read until one
+/// of its pages waits there, and node one is killed under it. The listing reads on from the other copies,
+/// lists every object once, counts the refusal, and has no page answered by node one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_survives_a_copy_killed_under_a_page() -> Result<(), FixtureError> {
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = replicated_cluster(three_copies(), |builder| builder.detector_interval_ms(200)).await?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let writer = objects_client(cluster.node(0).endpoints.client).await?;
+    put_when_ready(&writer, "killed/00", &object_bytes(120, 0), Duration::from_secs(90)).await?;
+    for at in 1..60u64 {
+        writer.bucket::<cluster::schema::Reels>().put(&format!("killed/{at:02}"), &object_bytes(120, at)).await.map_err(ok)?;
+    }
+    let victim = cluster.node_ids()[1].clone();
+    // node one holds every listing page before its reads
+    let objects = format!("{}ObjectMeta", cluster::schema::OBJECT_BUCKET);
+    let held = cluster.node_mut(1).command(&format!("HOLD_WALK_READS {objects} scan on"))?;
+    assert!(held.get("ok").is_some(), "{held}");
+    let lister = objects_routed(&cluster.node(0).endpoints.client.to_string()).await?;
+    let mut listing = lister
+        .bucket::<cluster::schema::Reels>()
+        .list()
+        .copies(Prefer::Voters)
+        .page(4, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    // read until a page of it waits on node one, then node one is killed under it
+    let mut listed = Vec::new();
+    loop {
+        let waiting = cluster.node_mut(1).command(&format!("HOLD_WALK_READS {objects} scan status"))?["ok"]["waiting"]
+            .as_u64()
+            .unwrap_or(0);
+        if waiting > 0 {
+            break;
+        }
+        match listing.next_page_with_facts().await {
+            Some(page) => {
+                let (objects, facts) = page.map_err(ok)?;
+                listed.extend(objects.into_iter().map(|object| (object, facts.clone())));
+            }
+            None => panic!("the listing ended before any page of it reached node one"),
+        }
+    }
+    cluster.kill(1)?;
+    listed.extend(listed_pages(&mut listing).await?);
+    let stats = listing.stats();
+    drop(listing);
+    assert_eq!(listed_once(listed.iter().map(|(object, _)| object)).len(), 60, "{stats:?}");
+    assert!(stats.refused > 0, "the killed copy's page was never asked again: {stats:?}");
+    assert!(
+        listed.iter().all(|(_, facts)| facts.node.map(|node| node.to_string()) != Some(victim.clone())),
+        "a page was answered by the killed copy"
+    );
+    Ok(())
+}

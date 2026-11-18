@@ -1795,6 +1795,8 @@ cargo test -p shoal --test listings
 cargo test -p shoal-client-check --test client_half a_client_lists_a_bucket
 SHOAL_LISTING_DIR=/optane/f158 taskset -c 12-15 cargo test --release -p shoal --test listings -- --ignored --nocapture \
     what_a_listing_costs_an_entry
+# and a cluster's listing of Reels: S3's promise at `Quorum` beside a writer, the wire 21 gate, a copy killed under a page
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_quorum_listing a_cluster_answers_no_listing a_listing_survives
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

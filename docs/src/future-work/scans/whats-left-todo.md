@@ -874,7 +874,9 @@ kind of their own, a page's rows bound counting entries; and a listing reads at 
 listing's page under the bucket's `scan` grant, its walks reading fields records and its resident rows captured as their
 fields, each live entry projected where it lies; `client.bucket::<M>().list()` lists every live object once through the
 scan driver, at `Quorum` unless asked. In process a resident listing of 16 KiB objects ran 1.37 times as fast as with its
-rows captured whole.
+rows captured whole. **The cluster's rows are in** (2026-11-18), their box green: at `Quorum` a listing beside a
+writer lists every put acknowledged before it began and no delete, a cluster below wire 21 refuses one by name, and
+a listing through a copy killed under its page lists every object once.
 
 The steps are drawn in the order they are built. Only these arrows are needs: the shard's page needs the frames;
 the client needs the shard's page; the cluster's rows, SHQL and the bench need the client; the review needs all

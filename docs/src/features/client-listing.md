@@ -108,6 +108,9 @@ Nothing new on a scan's path: a listing's pages are a scan's. What a listing cos
 | `a_listing_resumes_from_its_checkpoint` (`listings.rs`) | A resumed listing misses or repeats an object, or its token resumes a table's scan |
 | `a_listing_of_an_undeclared_bucket_is_refused_by_name` (`listings.rs`) | An undeclared bucket's listing is sent, or refused as a table |
 | `a_client_lists_a_bucket` (`shoal-client-check/tests/client_half.rs`) | A listing needs the engine to compile |
+| `a_quorum_listing_sees_every_acknowledged_put_and_no_acknowledged_delete` (`shoal/tests/cluster_fixture.rs`) | A listing of a cluster at its default level misses a put or shows a delete acknowledged before it began, lists an object twice or one never put, or is answered by one member alone |
+| `a_cluster_answers_no_listing_before_its_activation` (`cluster_fixture.rs`) | A cluster lists a bucket below wire 21, or not once it is activated |
+| `a_listing_survives_a_copy_killed_under_a_page` (`cluster_fixture.rs`) | A listing loses or repeats objects when a copy dies under its page, or reads the dead copy |
 
 ## Related
 
