@@ -82,14 +82,15 @@ nodes:
       - integration: { text: "A listing through a copy killed under its page lists every object once", test: "shoal/tests/cluster_fixture.rs::a_listing_survives_a_copy_killed_under_a_page", status: met }
   - id: "F160"
     title: "F160 LIST in SHQL and shoalctl's bucket view"
+    status: done
     needs: ["F159"]
-    docs: ["../api.md#shql-and-shoalctl"]
+    docs: ["../../../features/shql-list.md"]
     description:
       why: "shoalctl's query tab could scan a table but not list a bucket, and SHQL had no statement that names a bucket."
       what: "`LIST <Bucket> [LIMIT n]` lists a bucket by name, in shoalctl a page at a time as `SCAN` is, each object's path, size, ETag, modified time and content type."
     acceptance:
-      - unit: { text: "`LIST` names its bucket and an optional limit, and anything after them is refused where it starts" }
-      - integration: { text: "A bucket listed by SHQL hands out each live object's fields as text" }
+      - unit: { text: "`LIST` names its bucket and an optional limit, and anything after them is refused where it starts", test: "shoal-proto/src/shared/queries/parser/tests.rs::a_list_names_its_bucket_and_limit", status: met }
+      - integration: { text: "A bucket listed by SHQL hands out each live object's fields as text, held to its limit", test: "shoal/tests/listings.rs::shql_list_lists_a_bucket_as_text", status: met }
   - id: "F161"
     title: "F161 The bench's list kind and a listing beside a load"
     needs: ["F159"]

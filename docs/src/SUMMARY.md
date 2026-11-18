@@ -224,6 +224,7 @@
   - [F157. A scan's cpu by its part](features/scan-cpu-by-part.md)
   - [F158. A bucket's listing on the shard](features/bucket-listing-on-the-shard.md)
   - [F159. A client's listing](features/client-listing.md)
+  - [F160. `LIST` in SHQL, and shoalctl's bucket view](features/shql-list.md)
 
 # Direction
 

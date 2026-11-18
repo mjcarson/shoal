@@ -1909,3 +1909,93 @@ impl ParsedScan {
         })
     }
 }
+
+/// Whether a statement is a LIST, by its first keyword
+/// ([F160](../../../../docs/src/features/shql-list.md))
+///
+/// # Arguments
+///
+/// * `query` - The statement
+#[must_use]
+pub fn is_list(query: &str) -> bool {
+    starts_with_keyword(query.trim_start(), "LIST")
+}
+
+/// A SHQL `LIST <bucket> [LIMIT n][;]` statement, before its bucket is bound to a schema's
+/// ([F160](../../../../docs/src/features/shql-list.md))
+///
+/// A listing of a bucket's live objects, a page at a time, in no order: a statement of its own, as
+/// `SCAN` is, naming a bucket by its marker's name and nothing a table has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedList {
+    /// The name of the bucket this lists, its marker's
+    pub bucket_name: String,
+    /// Where the bucket's name starts in the statement, and where it ends, for an error naming it
+    pub bucket_span: (usize, usize),
+    /// Optional limit on the number of objects to hand out
+    pub limit: Option<usize>,
+}
+
+impl ParsedList {
+    /// Parse a complete SHQL LIST statement
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement to parse
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a listing, names no bucket, has a malformed LIMIT clause, or has
+    /// anything after it, each pointing at where it went wrong.
+    pub fn new(query: &str) -> Result<Self, ShqlParseError> {
+        // create a mutable str for winnow to consume as it parses
+        let mut parsable = query;
+        // parse and consume any leading whitespace before the LIST keyword
+        ws.parse_next(&mut parsable)
+            .map_err(|e| ShqlParseError::at_position(format!("Parse error: {}", e), 0, query))?;
+        // the keyword itself, as a whole word
+        if !starts_with_keyword(parsable, "LIST") {
+            return Err(ShqlParseError::at_position(
+                "Expected LIST <bucket>",
+                query.len() - parsable.len(),
+                query,
+            ));
+        }
+        parsable = &parsable["LIST".len()..];
+        let _ = ws.parse_next(&mut parsable);
+        // the bucket it lists
+        let bucket_start = query.len() - parsable.len();
+        let bucket_name = identifier.parse_next(&mut parsable).map_err(|e| {
+            ShqlParseError::at_position(format!("Expected LIST <bucket>: {}", e), bucket_start, query)
+        })?;
+        let bucket_end = query.len() - parsable.len();
+        let _ = ws.parse_next(&mut parsable);
+        // parse a LIMIT clause if one is present, reporting a malformed one rather than letting it
+        // fall through and get reported as trailing input
+        let limit = if starts_with_keyword(parsable, "LIMIT") {
+            let limit_start = query.len() - parsable.len();
+            let parsed_limit = limit_clause(&mut parsable).map_err(|e| {
+                ShqlParseError::at_position(format!("Error parsing LIMIT clause: {}", e), limit_start, query)
+            })?;
+            Some(parsed_limit)
+        } else {
+            None
+        };
+        // an optional semicolon, and nothing after it
+        let _ = ws.parse_next(&mut parsable);
+        let _ = opt::<_, _, winnow::error::ContextError, _>(";").parse_next(&mut parsable);
+        let _ = ws.parse_next(&mut parsable);
+        if !parsable.is_empty() {
+            return Err(ShqlParseError::at_position(
+                format!("Unexpected trailing input: '{}'", parsable),
+                query.len() - parsable.len(),
+                query,
+            ));
+        }
+        Ok(ParsedList {
+            bucket_name,
+            bucket_span: (bucket_start, bucket_end),
+            limit,
+        })
+    }
+}

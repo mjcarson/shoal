@@ -66,7 +66,7 @@ use shoal_proto::shared::protocol::scan::{
 use shoal_proto::shared::protocol::ProtocolError;
 use shoal_proto::shared::identity::{BucketId, NodeId, TableId};
 use shoal_proto::shared::scan_lanes::Prefer;
-use shoal_proto::shared::queries::{ScanSpec, ShqlScan, TableScan};
+use shoal_proto::shared::queries::{ScanSpec, ShqlList, ShqlScan, TableScan};
 use shoal_proto::shared::responses::ArchivedGetRows;
 use shoal_proto::shared::traits::{QuerySupport, RkyvSupport, ShoalProjection, ShoalTableSupport};
 
@@ -611,6 +611,21 @@ fn read_listing(body: AlignedVec, expect: &PageExpect) -> Result<Vec<ListedObjec
         .map_err(|error| Errors::Config(format!("a listing's entry could not be read: {error}")))
 }
 
+/// Read a listing's page into each entry's values as SHQL's `LIST` shows them: its path, size,
+/// ETag, modified time and content type ([F160](../../../../docs/src/features/shql-list.md))
+///
+/// # Arguments
+///
+/// * `body` - The page's body, in a buffer aligned to sixteen
+/// * `expect` - What the answer's head says of it, and what its page may hold
+///
+/// # Errors
+///
+/// A body that is not what its answer describes, none of its entries handed out.
+fn read_listing_text(body: AlignedVec, expect: &PageExpect) -> Result<Vec<Vec<String>>, Errors> {
+    Ok(read_listing(body, expect)?.iter().map(ShqlList::row).collect())
+}
+
 /// The table a scan reads and what it asks of each row, with the row's type erased
 struct ScanOf<T> {
     /// What its pages name: a table, or a bucket's listing
@@ -1066,6 +1081,30 @@ impl<S: QuerySupport> Shoal<S> {
             read: PageReader::Rows(read),
             terms: None,
         })
+    }
+
+    /// List a bucket by a SHQL `LIST` statement, each object handed out as its path, size, ETag,
+    /// modified time and content type
+    /// ([F160](../../../../docs/src/features/shql-list.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `list` - The statement, from `ShqlList::parse`
+    pub fn list_shql(&self, list: ShqlList) -> ScanBuilder<'_, S, Vec<String>> {
+        self.listing_as(list.bucket, list.limit, read_listing_text)
+    }
+
+    /// List a bucket by a SHQL `LIST <Bucket> [LIMIT n]` statement, each object as its values (F160)
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement
+    ///
+    /// # Errors
+    ///
+    /// A statement that does not parse, or names a bucket this client's schema does not declare.
+    pub fn list_text(&self, query: &str) -> Result<ScanBuilder<'_, S, Vec<String>>, Errors> {
+        Ok(self.list_shql(ShqlList::parse::<S>(query)?))
     }
 
     /// Scan a table by a statement parsed from SHQL, each row handed out as its values

@@ -431,3 +431,68 @@ where
     let page = RowsPage::<R>::read(body, expect)?;
     Ok(page.rows().map(TableRowFormat::row_values).collect())
 }
+
+/// A SHQL `LIST <bucket> [LIMIT n]` statement bound to a schema's bucket, each object it hands out
+/// drawn as a row of [`ShqlList::HEADERS`] ([F160](../../../../docs/src/features/shql-list.md))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShqlList {
+    /// The bucket it lists
+    pub bucket: crate::shared::identity::BucketId,
+    /// The bucket's name, its marker's
+    pub bucket_name: &'static str,
+    /// The most objects it hands out, none for every one
+    pub limit: Option<u64>,
+}
+
+impl ShqlList {
+    /// The name of each column a listed object's values come under
+    pub const HEADERS: [&'static str; 5] = ["path", "size", "etag", "modified_ms", "content_type"];
+
+    /// Parse a `LIST` statement and bind it to one of a schema's buckets by name
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement
+    ///
+    /// # Errors
+    ///
+    /// A statement that does not parse, or names a bucket the schema does not declare, pointing at
+    /// the bucket's name.
+    pub fn parse<S: crate::shared::traits::QuerySupport>(query: &str) -> Result<Self, ShqlParseError> {
+        let parsed = crate::shared::queries::parser::ParsedList::new(query)?;
+        // the bucket by its marker's name, among those the schema declares
+        let Some((bucket_name, bucket)) = S::bucket_ids()
+            .into_iter()
+            .find(|(name, _)| *name == parsed.bucket_name)
+        else {
+            let (start, end) = parsed.bucket_span;
+            return Err(ShqlParseError::new(
+                format!("Unknown bucket '{}'", parsed.bucket_name),
+                start,
+                end,
+                query,
+            ));
+        };
+        Ok(ShqlList {
+            bucket,
+            bucket_name,
+            limit: parsed.limit.map(|limit| limit as u64),
+        })
+    }
+
+    /// A listed object as a row of [`ShqlList::HEADERS`]
+    ///
+    /// # Arguments
+    ///
+    /// * `object` - The object
+    #[must_use]
+    pub fn row(object: &crate::shared::listing::ListedObject) -> Vec<String> {
+        vec![
+            object.path.clone(),
+            object.size.to_string(),
+            object.etag(),
+            object.modified_ms.to_string(),
+            object.content_type.clone(),
+        ]
+    }
+}

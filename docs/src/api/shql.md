@@ -229,6 +229,10 @@ inside a conjunction.
   and `parse` refuses a `SCAN`. A `SCAN` of aggregates is known by the parenthesis after its first name
   (`ParsedAggregate`), bound to the table's fields by the generated binder (`ShqlAggregate::bind`) and asked
   by `aggregate_shql` or `aggregate_text`, never `scan_shql` ([F156](../features/shard-aggregates.md)).
+  Since [F160](../features/shql-list.md) a bucket is listed by a statement of its own too,
+  `LIST <bucket> [LIMIT n]`, parsed by `ParsedList::new` and bound to a bucket the schema declares by
+  `ShqlList::parse`, each object a row of `path`, `size`, `etag`, `modified_ms` and `content_type`, asked by
+  `list_shql` or `list_text`.
 
 ## The two-stage pipeline
 

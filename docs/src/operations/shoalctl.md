@@ -387,7 +387,8 @@ at a time: scroll down to the end of what is drawn for the next page. `SELECT * 
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
 then fails to bind because `title` is a filter, not the partition key. `SCAN COUNT(*), AVG(vote_average)
 FROM Movie` counts and averages where the rows are and draws the total as one row under its headings
-([F156](../features/shard-aggregates.md)).
+([F156](../features/shard-aggregates.md)). `LIST Posters` lists a bucket's live objects the same way, a page at a
+time, each its path, size, ETag, modified time and content type ([F160](../features/shql-list.md)).
 
 **Strings use single quotes, and a quote inside one is written twice.** `'Fight Club'` is a
 string; `"Fight Club"` is not. ~~There is no escape syntax, so a value containing a single quote
@@ -574,7 +575,8 @@ rows.
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. Its paging has not been driven
   by hand yet. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
-  ([F156](../features/shard-aggregates.md)).
+  ([F156](../features/shard-aggregates.md)). `LIST <bucket> [LIMIT n]` browses a bucket the same way since
+  [F160](../features/shql-list.md), its paging driven by hand no more than a scan's, and neither is completed.
 - Dead `next`/`prev` methods.
 - The query round trip blocks the UI despite being spawned.
 - No connection retry or reconnect if the server goes away; a cluster tab whose poll fails

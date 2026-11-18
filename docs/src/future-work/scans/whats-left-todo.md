@@ -876,7 +876,9 @@ fields, each live entry projected where it lies; `client.bucket::<M>().list()` l
 scan driver, at `Quorum` unless asked. In process a resident listing of 16 KiB objects ran 1.37 times as fast as with its
 rows captured whole. **The cluster's rows are in** (2026-11-18), their box green: at `Quorum` a listing beside a
 writer lists every put acknowledged before it began and no delete, a cluster below wire 21 refuses one by name, and
-a listing through a copy killed under its page lists every object once.
+a listing through a copy killed under its page lists every object once. **F160 is built** (2026-11-18), its box green
+([F160](../../features/shql-list.md)): SHQL's `LIST <Bucket> [LIMIT n]` lists a bucket by name, and shoalctl's query tab
+shows it a page at a time as it shows a `SCAN`.
 
 The steps are drawn in the order they are built. Only these arrows are needs: the shard's page needs the frames;
 the client needs the shard's page; the cluster's rows, SHQL and the bench need the client; the review needs all

@@ -579,6 +579,54 @@ async fn a_listing_of_an_undeclared_bucket_is_refused_by_name() -> Result<(), Te
     stop(pool).await
 }
 
+/// A bucket listed by SHQL's `LIST` hands out each live object's path, size, ETag, modified time and
+/// content type as text, held to its limit, and a bucket the schema does not declare is refused by name
+/// ([F160](../../docs/src/features/shql-list.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn shql_list_lists_a_bucket_as_text() -> Result<(), TestError> {
+    use shoal::shared::queries::ShqlList;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    let posters = client.bucket::<Posters>();
+    for at in 0..30u64 {
+        posters.put(&format!("shql/{at:02}"), &bytes(10 + at as usize, at)).await?;
+    }
+    // every object, each row its stat's values under the statement's headers
+    let mut listing = client.list_text("list Posters;")?.start().await?;
+    let mut rows = Vec::new();
+    while let Some(row) = listing.next().await {
+        rows.push(row?);
+    }
+    drop(listing);
+    assert_eq!(rows.len(), 30);
+    for row in &rows {
+        assert_eq!(row.len(), ShqlList::HEADERS.len());
+        let stat = posters.stat(&row[0]).await?;
+        assert_eq!(row[1], stat.size.to_string());
+        assert_eq!(row[2], stat.etag());
+        assert_eq!(row[3], stat.modified_ms.to_string());
+    }
+    // held to its limit
+    let mut limited = client.list_text("LIST Posters LIMIT 7")?.start().await?;
+    let mut seen = 0;
+    while let Some(row) = limited.next().await {
+        row?;
+        seen += 1;
+    }
+    drop(limited);
+    assert_eq!(seen, 7);
+    // a bucket the schema does not declare, by name, and a table is no bucket
+    for statement in ["LIST Stills", "LIST Movie"] {
+        match client.list_text(statement) {
+            Err(error) => assert!(format!("{error:?}").contains("Unknown bucket"), "{statement}: {error:?}"),
+            Ok(_) => panic!("{statement} was listed"),
+        }
+    }
+    drop(client);
+    stop(pool).await
+}
+
 /// One listing measured
 struct Measured {
     /// What was measured

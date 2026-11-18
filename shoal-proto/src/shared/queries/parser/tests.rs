@@ -1063,3 +1063,24 @@ fn an_aggregate_list_that_cannot_be_read_says_where() {
     let message = ParsedScan::new(&format!("SCAN {many} FROM Movie")).unwrap_err().to_string();
     assert!(message.contains("at most 64"), "{message}");
 }
+
+/// A `LIST` names its bucket and an optional limit, whatever the keywords' case, and anything else is
+/// refused where it starts ([F160](../../../../../docs/src/features/shql-list.md))
+#[test]
+fn a_list_names_its_bucket_and_limit() {
+    assert!(is_list("  list Posters") && !is_list("LISTED Posters") && !is_list("SCAN Posters"));
+    let plain = ParsedList::new("LIST Posters").unwrap();
+    assert_eq!((plain.bucket_name.as_str(), plain.limit, plain.bucket_span), ("Posters", None, (5, 12)));
+    let limited = ParsedList::new("list Posters limit 25;").unwrap();
+    assert_eq!((limited.bucket_name.as_str(), limited.limit), ("Posters", Some(25)));
+    // no bucket, a malformed limit, a clause a listing has none of, and trailing input
+    for (statement, at) in [
+        ("LIST", 0),
+        ("LIST Posters LIMIT x", 13),
+        ("LIST Posters WHERE path = 'a'", 13),
+        ("LIST Posters LIMIT 3 extra", 21),
+    ] {
+        let error: ShqlParseError = ParsedList::new(statement).unwrap_err();
+        assert_eq!(error.start, at, "{statement}: {error}");
+    }
+}

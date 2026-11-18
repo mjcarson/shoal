@@ -146,13 +146,77 @@ async fn run_scan<S>(
         };
         return;
     }
-    let mut running = match shoal.scan_shql(scan).start().await {
+    let running = match shoal.scan_shql(scan).start().await {
         Ok(running) => running,
         Err(error) => {
             send(Err(format!("{error:?}")), true).await;
             return;
         }
     };
+    show_pages(running, &view, send).await;
+}
+
+/// Run a tab's listing of a bucket: a page of its objects, then another each time the view asks,
+/// until it ends or is stopped ([F160](../../../docs/src/features/shql-list.md))
+///
+/// # Arguments
+///
+/// * `shoal` - The client to list through
+/// * `tab_id` - The tab the pages are shown in
+/// * `list` - The listing, as SHQL parsed it
+/// * `view` - The tab's view of it: whether it is still wanted, and how many pages are
+/// * `app_tx` - Where the pages go
+async fn run_list<S>(
+    shoal: Arc<Shoal<S>>,
+    tab_id: Uuid,
+    list: shoal::shared::queries::ShqlList,
+    view: ScanView,
+    app_tx: AsyncSender<AppEvent<S>>,
+) where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    // one page of the listing sent to the app, as a scan's is
+    let send = |rows: Result<Vec<Vec<String>>, String>, done: bool| {
+        let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
+        async move {
+            app_tx
+                .send(AppEvent::ScanPage {
+                    tab_id,
+                    alive,
+                    rows,
+                    done,
+                })
+                .await
+                .is_ok()
+        }
+    };
+    let running = match shoal.list_shql(list).start().await {
+        Ok(running) => running,
+        Err(error) => {
+            send(Err(format!("{error:?}")), true).await;
+            return;
+        }
+    };
+    show_pages(running, &view, send).await;
+}
+
+/// Show a running scan's or listing's pages: one, then another each time the view asks, until it ends
+/// or is stopped; a stopped one is dropped here, which cancels the pages it has in flight
+///
+/// # Arguments
+///
+/// * `running` - The scan, started
+/// * `view` - The tab's view of it
+/// * `send` - What sends a page to the app, false once nobody takes them
+async fn show_pages<S, F, Fut>(
+    mut running: shoal::client::scans::Scan<'_, S, Vec<String>>,
+    view: &ScanView,
+    send: F,
+) where
+    S: QuerySupport + Send + Sync + 'static,
+    F: Fn(Result<Vec<Vec<String>>, String>, bool) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     // the first page is asked for by the query itself
     let mut served = 0u64;
     loop {
@@ -433,6 +497,36 @@ where
         }
         // whatever this tab was scanning, it is scanning no longer
         self.scan.stop();
+        // a LIST is a statement of its own, a bucket's objects shown a page at a time as a scan's rows
+        // are (F160)
+        if parser::is_list(&self.query) {
+            let list = match shoal::shared::queries::ShqlList::parse::<S>(&self.query) {
+                Ok(list) => list,
+                Err(e) => {
+                    self.error = Some(QueryError::parse(&e));
+                    return;
+                }
+            };
+            // a view of its own, so a page of the scan before it is told apart and dropped
+            self.scan = ScanView {
+                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                wanted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                headers: shoal::shared::queries::ShqlList::HEADERS.iter().map(ToString::to_string).collect(),
+                rows: Vec::new(),
+                done: false,
+            };
+            self.content = format!("listing {}...", list.bucket_name);
+            self.error = None;
+            self.scroll_y = 0;
+            tokio::task::spawn(run_list::<S>(
+                shoal.clone(),
+                self.id,
+                list,
+                self.scan.clone(),
+                app_tx.clone(),
+            ));
+            return;
+        }
         // a SCAN is a statement of its own, shown a page at a time
         if parser::is_scan(&self.query) {
             let scan = match S::parse_scan(&self.query) {

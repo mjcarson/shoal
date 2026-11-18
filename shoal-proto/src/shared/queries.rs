@@ -15,7 +15,7 @@ use crate::client::ShqlParseError;
 use super::traits::{QuerySupport, RkyvSupport};
 
 pub use condition::*;
-pub use scan::{shql_rows, AggregateColumn, ScanSpec, ShqlAggregate, ShqlScan, TableScan};
+pub use scan::{shql_rows, AggregateColumn, ScanSpec, ShqlAggregate, ShqlList, ShqlScan, TableScan};
 pub use sorted::*;
 pub use unsorted::*;
 

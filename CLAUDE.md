@@ -1797,6 +1797,9 @@ SHOAL_LISTING_DIR=/optane/f158 taskset -c 12-15 cargo test --release -p shoal --
     what_a_listing_costs_an_entry
 # and a cluster's listing of Reels: S3's promise at `Quorum` beside a writer, the wire 21 gate, a copy killed under a page
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_quorum_listing a_cluster_answers_no_listing a_listing_survives
+# and SHQL's `LIST <Bucket> [LIMIT n]` (F160), which shoalctl's query tab pages through as it pages a `SCAN`
+cargo test -p shoal-proto --lib a_list_names_its_bucket_and_limit
+cargo test -p shoal --test listings shql_list_lists_a_bucket_as_text
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
