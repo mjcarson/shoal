@@ -48,7 +48,7 @@ ROUND_FROM=${ROUND_FROM:-1}
 # the buckets: how many objects each describes, and their sizes
 INLINE_OBJECTS=${INLINE_OBJECTS:-262144}
 INLINE_SIZE=${INLINE_SIZE:-16KiB}
-STRIPED_OBJECTS=${STRIPED_OBJECTS:-65536}
+STRIPED_OBJECTS=${STRIPED_OBJECTS:-262144}
 STRIPED_SIZE=${STRIPED_SIZE:-64KiB}
 DRIVER_CPUS=12-15,28-31
 EVENT_TIMEOUT=${EVENT_TIMEOUT:-1200}
@@ -58,14 +58,15 @@ SETTLE=30
 LATER="--attach --yes-write --preload 0% --preload-file Cell=100000 --preload-file Inline=0% --preload-file Striped=0%"
 # the load: the cell's first rows, every described object, a few seconds of reads and a listing of each bucket
 LOAD_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=100000 --preload-file Inline=100% --preload-file Striped=100%"
-LOAD="--workloads read100 --bundles 1 --tables Cell:1 --list-buckets Inline,Striped --duration 5 --warmup 1 --runs 1"
+LOAD="--workloads read100 --bundles 1 --tables Cell:1 --list-buckets Inline,Striped --concurrency 64 --duration 5 \
+--warmup 1 --runs 1"
 COMMON="--preloaded --yes-events --workloads rw50 --bundles 1 --tables Cell:1 --on-exhaust wrap \
 --event-at 30 --event-timeout $EVENT_TIMEOUT --runs 1"
 TIMES="--duration 60 --warmup 100"
 ALONE="--preloaded --list-buckets Inline,Striped --runs 1"
 if [ -n "${QUICK:-}" ]; then
     INLINE_OBJECTS=${QUICK_INLINE:-26214}
-    STRIPED_OBJECTS=${QUICK_STRIPED:-6553}
+    STRIPED_OBJECTS=${QUICK_STRIPED:-26214}
     TIMES="--duration 15 --warmup 5"
     LIST_SECS=20
 fi

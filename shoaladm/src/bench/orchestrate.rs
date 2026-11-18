@@ -958,7 +958,9 @@ where
                 );
             }
             let current = objects.as_ref().expect("the object driver was just made");
-            if let Some((seconds, took)) = current.preload(None, 8, progress).await {
+            // the puts in flight at once, the most the spec's object concurrency names and never under eight
+            let in_flight = spec.concurrency.iter().copied().max().unwrap_or(8).max(8);
+            if let Some((seconds, took)) = current.preload(None, in_flight, progress).await {
                 let summary = Window::sum(&seconds).summary(took);
                 let failed: u64 = summary.every_kind().map(|(_, kind)| kind.failed()).sum();
                 if failed > 0 {

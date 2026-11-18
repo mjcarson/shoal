@@ -48,7 +48,7 @@ event calls `scan_whole`, so naming a bucket with `--event-table` lists it.
   describes objects of (`<Bucket>.yaml`); a scan arm's must be a table.
 - **It fills the bucket first.** Before a list arm or a listing event's clock starts, the object driver puts the
   dataset's objects at their described sizes, once a size, as an object arm's preload does (`--preload` and
-  `--preload-file` say how many).
+  `--preload-file` say how many), as many in flight as the largest `--concurrency` names and never fewer than eight.
 - **A run that lists its buckets chooses its workloads.** Naming buckets to list runs no default table workloads and
   no default object mixes, and a run whose `scan` event lists a bucket runs no default object mixes either
   (`BenchSpec::takes_default_objects`), since their puts would change the bucket under its listing. M26's exit's quick
