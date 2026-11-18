@@ -1925,6 +1925,11 @@ pub struct ScanPageFigures {
     pub not_voter: u64,
     /// The pages shed because their shard held as many waiting on floors and barriers as it holds
     pub shed_waiting: u64,
+    /// Of the pages answered in rows, those of a bucket's listing
+    /// ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    pub listings: u64,
+    /// The entries those listings handed out, among `rows`
+    pub entries_listed: u64,
 }
 
 impl ScanPageFigures {
@@ -1961,6 +1966,8 @@ impl ScanPageFigures {
         self.floors_refused += other.floors_refused;
         self.not_voter += other.not_voter;
         self.shed_waiting += other.shed_waiting;
+        self.listings += other.listings;
+        self.entries_listed += other.entries_listed;
     }
 }
 
@@ -3398,6 +3405,21 @@ mod tests {
         // a class's figures from a build before them, as written then
         let before: WalkClassFigures = serde_json::from_str(r#"{"pages":4,"map_reads":2}"#).expect("read without them");
         assert_eq!((before.pages, before.map_reads, before.merge_cpu_ns, before.task_cpu_ns), (4, 2, 0, 0));
+    }
+
+    /// A node's listings are its shards' summed, and figures from a build before them read as none
+    /// ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    #[test]
+    fn a_nodes_listings_are_its_shards_summed() {
+        let mut one = ScanPageFigures::default();
+        (one.answered, one.in_rows, one.listings, one.rows, one.entries_listed) = (3, 3, 2, 50, 40);
+        let mut two = ScanPageFigures::default();
+        (two.answered, two.in_rows, two.listings, two.rows, two.entries_listed) = (1, 1, 1, 7, 7);
+        one.absorb(&two);
+        assert_eq!((one.listings, one.entries_listed, one.in_rows, one.rows), (3, 47, 4, 57));
+        // a shard's pages from a build before listings, as written then
+        let before: ScanPageFigures = serde_json::from_str(r#"{"answered":4,"in_rows":4}"#).expect("read without them");
+        assert_eq!((before.answered, before.listings, before.entries_listed), (4, 0, 0));
     }
 
     /// A node's links' paces are its own, which every shard reads alike, so its figures keep the

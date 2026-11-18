@@ -222,6 +222,8 @@
   - [F155. A listing's fields kept apart from inline bytes](features/listing-fields-apart.md)
   - [F156. Aggregates pushed to the shards](features/shard-aggregates.md)
   - [F157. A scan's cpu by its part](features/scan-cpu-by-part.md)
+  - [F158. A bucket's listing on the shard](features/bucket-listing-on-the-shard.md)
+  - [F159. A client's listing](features/client-listing.md)
 
 # Direction
 

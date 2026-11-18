@@ -64,8 +64,34 @@ where
     ///
     /// Refuses a layout named for rows, the body's length and every chunk that breaks a rule, by
     /// name and by where, and every root that does not validate.
-    #[allow(clippy::too_many_lines)]
     pub fn read(body: AlignedVec, expect: &PageExpect) -> Result<Self, PartitionBodyError> {
+        // a table's rows, each as its table's validation left it
+        Self::read_as(body, expect, ChunkKind::Rows, |_| Ok(()))
+    }
+
+    /// Read a body of chunks of one kind of rows, each row held to a check of its own, refusing all
+    /// of it unless every chunk and every row is right
+    ///
+    /// What a listing's entries are read by too, as chunks of their own kind
+    /// ([F158](../../../../../docs/src/features/bucket-listing-on-the-shard.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The body, landed at the start of a buffer aligned to sixteen
+    /// * `expect` - What the answer's head says of it, and what its page may hold
+    /// * `kind` - The kind every chunk of it is
+    /// * `check` - What each row is held to once its chunk validated
+    ///
+    /// # Errors
+    ///
+    /// As [`RowsPage::read`], and a row its check refuses, by name and by where.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn read_as(
+        body: AlignedVec,
+        expect: &PageExpect,
+        kind: ChunkKind,
+        check: impl Fn(&<P as Archive>::Archived) -> Result<(), &'static str>,
+    ) -> Result<Self, PartitionBodyError> {
         // an answer in rows names no partition layout: its rows' layout is its table's own
         if expect.layout != 0 {
             return Err(PartitionBodyError::UnknownLayout {
@@ -129,9 +155,10 @@ where
             if body[root_end..end].iter().any(|byte| *byte != 0) {
                 return malformed(chunk, offset, "a chunk's padding is not zero");
             }
-            // what the head says of itself: rows, never a partition or a piece of one
-            if head.kind != ChunkKind::Rows {
-                return malformed(chunk, offset, "a chunk of partitions in an answer in rows");
+            // what the head says of itself: the answer's kind of rows, never a partition, a piece of
+            // one, or rows of another kind
+            if head.kind != kind {
+                return malformed(chunk, offset, "a chunk of another kind than its answer's");
             }
             if head.rows == 0 {
                 return malformed(chunk, offset, "a chunk holds no rows");
@@ -181,6 +208,10 @@ where
             }
             if covered != u64::from(head.rows) {
                 return malformed(chunk, offset, "a chunk's groups do not cover exactly its rows");
+            }
+            // and every row to what its kind may hold
+            if let Some(why) = got.rows.iter().find_map(|row| check(row).err()) {
+                return malformed(chunk, offset, why);
             }
             // a chunk that ends a partition names the last one it holds rows of
             if head.is_through() && previous != Some(head.through) {

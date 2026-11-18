@@ -14,7 +14,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
 use shoal::server::conf::{Conf, LinkSpeed, Share};
 use shoal::server::faults;
-use shoal::shared::identity::TableId;
+use shoal::shared::identity::{BucketId, TableId};
 use shoal::shared::partitions::PARTITION_LAYOUT;
 use shoal::shared::protocol::admin::WalkClass;
 use shoal::shared::protocol::auth::AuthMechanisms;
@@ -593,13 +593,17 @@ async fn partitions_are_refused_with_a_filter_a_projection_or_a_listing() -> Res
     // partitions with a filter, and with a projection
     refused.push((page_of(ScanBody::Partitions, filtered.clone()), ErrorCode::InvalidRequest));
     refused.push((page_of(ScanBody::Partitions, projected.clone()), ErrorCode::InvalidRequest));
-    // a listing, which no node answers yet, in partitions or in rows
+    // a listing in partitions or with a spec, which a listing is never answered with or reads, and one
+    // of a bucket this schema does not declare (F158)
     let mut listing = page_of(ScanBody::Partitions, plain());
     listing.kind = ScanTarget::Listing;
     refused.push((listing, ErrorCode::InvalidRequest));
     let mut listing = page_of(ScanBody::Rows, plain());
     listing.kind = ScanTarget::Listing;
     refused.push((listing, ErrorCode::InvalidRequest));
+    let mut listing = page_of(ScanBody::Rows, Vec::new());
+    (listing.kind, listing.target) = (ScanTarget::Listing, BucketId::of("Posters").0);
+    refused.push((listing, ErrorCode::UnknownOperation));
     // another build's table, a bound past its most, a table nobody declared, a spec of no table
     let mut other = page_of(ScanBody::Rows, plain());
     other.fingerprint ^= 1;

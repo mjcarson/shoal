@@ -379,6 +379,39 @@ fn a_page_naming_no_bound_takes_the_defaults() {
     assert_eq!(page().rows_bound(), 500);
 }
 
+/// A listing's page is asked of a node in rows with no spec, and refused by name with a spec, in
+/// partitions or as an aggregate, never as a broken frame
+/// ([F158](../../../../../docs/src/features/bucket-listing-on-the-shard.md))
+#[test]
+fn a_listings_page_takes_no_spec_partitions_or_terms() {
+    // a listing: a bucket's id, in rows, with no spec
+    let listing = || {
+        let mut asked = page();
+        asked.kind = ScanTarget::Listing;
+        asked.body = ScanBody::Rows;
+        asked.layout = 0;
+        asked.spec = Vec::new();
+        asked
+    };
+    let read = read_page(&listing().encode(MAX_FRAME).unwrap()).unwrap();
+    assert_eq!((read.kind, read.refusal()), (ScanTarget::Listing, None));
+    // a filter or a projection
+    let mut asked = listing();
+    asked.spec = vec![0xcd; 48];
+    let read = read_page(&asked.encode(MAX_FRAME).unwrap()).unwrap();
+    assert_eq!(read.refusal().map(|(code, _)| code), Some(ErrorCode::InvalidRequest));
+    // partitions
+    let mut asked = listing();
+    (asked.body, asked.layout) = (ScanBody::Partitions, PARTITION_LAYOUT);
+    let read = read_page(&asked.encode(MAX_FRAME).unwrap()).unwrap();
+    assert_eq!(read.refusal().map(|(code, _)| code), Some(ErrorCode::InvalidRequest));
+    // an aggregate's count
+    let mut asked = listing();
+    (asked.body, asked.rows, asked.answer_bytes) = (ScanBody::Aggregate, 0, 0);
+    let read = read_page(&asked.encode(MAX_FRAME).unwrap()).unwrap();
+    assert_eq!(read.refusal().map(|(code, _)| code), Some(ErrorCode::InvalidRequest));
+}
+
 /// A well formed page no node of this build serves is refused by name, never as a broken frame
 #[test]
 fn a_page_this_build_does_not_serve_is_refused_by_name() {
@@ -387,7 +420,6 @@ fn a_page_this_build_does_not_serve_is_refused_by_name() {
         |page: &mut ScanPage| page.rows = SCAN_MAX_ROWS + 1,
         |page: &mut ScanPage| page.answer_bytes = SCAN_MAX_ANSWER_BYTES + 1,
         |page: &mut ScanPage| page.work = SCAN_MAX_WORK_BYTES + 1,
-        |page: &mut ScanPage| page.kind = ScanTarget::Listing,
     ] {
         let mut asked = page();
         past(&mut asked);

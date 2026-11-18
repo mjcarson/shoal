@@ -14,40 +14,60 @@ nodes:
       what: "A listing is a scan page of kind 2 naming the bucket's id, answered in entries, fingerprinted with its layout and gated by wire 21; shoalctl lists by SHQL's `LIST`."
   - id: "m26-frames"
     title: "A listing's frames: entries, its fingerprint, wire 21"
+    status: done
     needs: ["m26-plan"]
-    docs: ["../bucket-listing.md#on-the-wire"]
+    docs: ["../../../features/bucket-listing-on-the-shard.md#on-the-wire"]
     description:
       why: "No frame carried a listing's answer: a page of kind 2 was refused by every build, and no type held an entry's fields apart from the engine's row."
       what: "`ListedObject` is a listing's entry in `shoal-proto`, its archived bytes pinned by `LISTING_LAYOUT`; an answer carries them in chunks of kind 4, and wire 21 gates them on a cluster."
     acceptance:
-      - unit: { text: "A listing's entries archive as their pinned bytes, and the listing's fingerprint mixes in its layout" }
-      - unit: { text: "A listing's page with a spec, partitions or terms is refused by name, and one without is asked of a node" }
-      - unit: { text: "A listing's answer whose chunks are not entries, or whose entries do not validate, hands out no entry" }
+      - unit: { text: "A listing's entries archive as their pinned bytes, and the listing's fingerprint mixes in its layout", test: "shoal-proto/src/shared/listing.rs::a_listed_objects_bytes_are_pinned", status: met }
+      - unit: { text: "A listing's page with a spec, partitions or terms is refused by name, and one without is asked of a node", test: "shoal-proto/src/shared/protocol/scan/frame_tests.rs::a_listings_page_takes_no_spec_partitions_or_terms", status: met }
+      - unit: { text: "A listing's answer whose chunks are not entries, or whose entries do not validate, hands out no entry", test: "shoal-proto/src/shared/protocol/scan/listing.rs::a_listing_chunk_that_does_not_validate_hands_out_no_entry", status: met }
   - id: "F158"
     title: "F158 A bucket's listing on the shard"
+    status: done
     needs: ["m26-frames"]
-    docs: ["../bucket-listing.md#a-listing-is-a-scan-with-a-target"]
+    docs: ["../../../features/bucket-listing-on-the-shard.md"]
     description:
       why: "A node had no page that reads a bucket's `ObjectMeta` rows for a client: every scan of a generated table is refused, and the fields walk's rows were decoded whole, inline bytes and all."
-      what: "A node answers a listing's page under the bucket's `scan` grant, reading its rows' fields records and handing out each live entry's fields where they lie, never an object's bytes."
+      what: "A node answers a listing's page under the bucket's `scan` grant, reading its rows' fields records, resident rows captured as their fields, and handing out each live entry's fields, never an object's bytes."
     acceptance:
-      - integration: { text: "A page of kind 2 naming a bucket is answered in entries of its live objects alone" }
-      - integration: { text: "A principal with `read` on the bucket and not `scan` is refused by name (a_listing_needs_the_buckets_scan_grant)" }
-      - integration: { text: "A query or a scan naming `ObjectMeta` is still refused `GeneratedTable` (a_generated_table_is_still_refused_by_name)" }
-      - integration: { text: "Entries of inline objects carry no bytes, resident or archived (a_listing_never_carries_an_objects_bytes)" }
-      - performance: { text: "Entries a second and device bytes an entry, resident and archived, measured in process (what_a_listing_costs_an_entry)" }
+      - integration: { text: "A page of kind 2 naming a bucket is answered in entries of its live objects alone, counted as a listing", test: "shoal/tests/listings.rs::a_listing_page_is_answered_in_entries_of_live_objects", status: met }
+      - integration: { text: "A principal with `read` on the bucket and not `scan` is refused by name", test: "shoal/tests/listings.rs::a_listing_needs_the_buckets_scan_grant", status: met }
+      - integration: { text: "A query or a scan naming `ObjectMeta` is still refused `GeneratedTable`", test: "shoal/tests/listings.rs::a_generated_table_is_still_refused_by_name", status: met }
+      - integration: { text: "Entries of inline objects carry no bytes, resident or archived", test: "shoal/tests/listings.rs::a_listing_never_carries_an_objects_bytes", status: met }
+      - performance: { text: "A resident listing of 16 KiB inline objects runs faster with its rows captured as their fields than whole", metric: "listing-16k-resident", at-least: 400000 }
+    performance:
+      labels: ["Whole", "Fields"]
+      note: "In process on europa (Ryzen 9 7945HX, powersave, taskset -c 12-15), the Optane's XFS, 20,000 resident inline objects, four listings a side alternating; medians and ranges (`what_a_listing_costs_an_entry`)."
+      metrics:
+        - name: "16 KiB resident, entries a second"
+          key: "listing-16k-resident"
+          better: higher
+          before: [326034, 300824, 355249]
+          after: [448127, 407720, 449665]
+        - name: "16 KiB resident, bytes copied on the loop an entry"
+          better: lower
+          before: 16744
+          after: 320
+        - name: "1 KiB resident, entries a second"
+          better: higher
+          before: [469686, 434729, 556451]
+          after: [561264, 386534, 564426]
   - id: "F159"
     title: "F159 A client's listing"
+    status: done
     needs: ["F158"]
-    docs: ["../bucket-listing.md#what-a-listing-promises"]
+    docs: ["../../../features/client-listing.md"]
     description:
       why: "A client had no call that lists a bucket: its handle reached one object by its exact path, and the scan driver knew tables alone."
       what: "`client.bucket::<M>().list()` lists every live object of a bucket once, at `Quorum` unless asked otherwise, resumable from its token, through the scan driver on a node or a cluster."
     acceptance:
-      - integration: { text: "Every live object of a bucket, each once, across every tablet (a_listing_lists_every_live_object_once)" }
-      - integration: { text: "Two paths of one row, both listed (colliding_paths_are_each_listed)" }
-      - integration: { text: "A listing resumed from its checkpoint lists every object once" }
-      - unit: { text: "A client with no engine lists a bucket" }
+      - integration: { text: "Every live object of a bucket, each once, across every tablet, resident and archived", test: "shoal/tests/listings.rs::a_listing_lists_every_live_object_once", status: met }
+      - integration: { text: "Two paths of one row, both listed", test: "shoal/tests/listings.rs::colliding_paths_are_each_listed", status: met }
+      - integration: { text: "A listing resumed from its checkpoint lists every object once", test: "shoal/tests/listings.rs::a_listing_resumes_from_its_checkpoint", status: met }
+      - unit: { text: "A client with no engine lists a bucket", test: "shoal-client-check/tests/client_half.rs::a_client_lists_a_bucket", status: met }
   - id: "m26-cluster"
     title: "A listing across a cluster, held to its promises"
     needs: ["F159"]

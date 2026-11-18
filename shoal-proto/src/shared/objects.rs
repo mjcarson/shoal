@@ -134,6 +134,23 @@ pub fn path_key(path: &str) -> u64 {
     gxhash::gxhash64(path.as_bytes(), PATH_KEY_SEED)
 }
 
+/// An object's ETag: its id and the version every change of its content moves, in hex
+///
+/// Derived, never a hash of the object's bytes ([Q32](../../../docs/src/object-storage/contract.md#q32-and-q14-q20-q28-in-part-ceph-and-s3-at-the-source-2026-10-05)):
+/// a change of content moves the version and a replacement mints a new id, so either changes the
+/// ETag, and a change of attributes alone moves neither. A stat and a listing both derive it here,
+/// so a listed object's ETag is its stat's (M26). Opaque to a caller, which compares it whole.
+///
+/// # Arguments
+///
+/// * `object` - The object's id
+/// * `content_version` - The object's content version
+#[must_use]
+pub fn etag(object: u128, content_version: u64) -> String {
+    // the id at its full width, so two objects never share an ETag, then the version
+    format!("{object:032x}-{content_version:x}")
+}
+
 /// The partition key of a stripe's `StripeMeta` row: its consumer, its object and its index
 ///
 /// Exactly what the generated row hashes - each partition field in declaration order through
@@ -1171,6 +1188,15 @@ pub trait ObjectQueries: BucketRows {
     ///
     /// * `row` - The archived row, validated
     fn object_row(row: &<Self::ObjectMeta as Archive>::Archived) -> ObjectRow;
+
+    /// An `ObjectMeta` row's entries where they lie archived: what a listing reads each live object's
+    /// fields from, copying none of them it does not hand out
+    /// ([F158](../../../docs/src/features/bucket-listing-on-the-shard.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The archived row, validated
+    fn object_entries(row: &<Self::ObjectMeta as Archive>::Archived) -> &rkyv::vec::ArchivedVec<ArchivedObjectEntry>;
 
     /// Validate a `StripeMeta` answer's bytes and read what it came back as
     ///

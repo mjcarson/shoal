@@ -2166,27 +2166,10 @@ where
         .with_parts(parts))
     }
 
-    /// One encode step of a planned partition, as a fresh lookup of its key finds it (M23)
-    ///
-    /// An unsorted partition is one row, which a step takes whole: serialized if it is loaded, or
-    /// its archive's bytes shared if it is held as them, nothing of it copied on the loop
-    /// ([W5](../../../../docs/src/future-work/scans/tablet-reader.md#4-encode-resident-partitions-in-steps-on-the-loop)).
-    ///
-    /// # Arguments
-    ///
-    /// * `entry` - The partition, as the table holds it
-    ///
-    /// # Errors
-    ///
-    /// Fails if a loaded partition cannot be serialized.
-    fn walk_step(entry: &MaybeLoaded<UnsortedPartition<R>>) -> Result<Captured, ServerError> {
-        Self::walk_row(entry)
-    }
-
     /// An encode step of some planned partitions, each as a fresh lookup of its key finds it: one
-    /// row each, the first as [`walk_step`](Self::walk_step) takes it and each after it whole into
-    /// the room the step has left, or not at all; their archives' views are their page's to take
-    /// after the step, never the step's (M23, [F137](../../../../docs/src/features/encode-steps-together.md))
+    /// row each, the first taken whole as [`walk_row`](Self::walk_row) takes it and each after it
+    /// whole into the room the step has left, or not at all; their archives' views are their page's
+    /// to take after the step, never the step's (M23, [F137](../../../../docs/src/features/encode-steps-together.md))
     ///
     /// # Arguments
     ///
@@ -2207,7 +2190,7 @@ where
             batch,
             out,
             |key| map.and_then(|map| map.get(&key)),
-            |entry, _| Self::walk_step(entry),
+            |entry, _| Self::walk_row(entry, batch.fields),
             |entry, room| {
                 // a deleted row hides its archived copy and needs no room
                 let live = match entry {
@@ -2228,28 +2211,41 @@ where
                 if bytes > room.bytes {
                     return Ok(EncodeFit::Untaken { by_rows: false });
                 }
-                Ok(EncodeFit::Taken(Self::walk_row(entry)?, 1))
+                Ok(EncodeFit::Taken(Self::walk_row(entry, batch.fields)?, 1))
             },
         )
     }
 
-    /// One planned row as an encode step takes it: a loaded one serialized whole, one held as its
-    /// archive's bytes shared, a deleted one a shadow (M23)
+    /// One planned row as an encode step takes it: a loaded one serialized whole, or as its fields
+    /// for a page of fields alone, one held as its archive's bytes shared, a deleted one a shadow
+    /// (M23, [F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    ///
+    /// An unsorted partition is one row, which a step takes whole, nothing of it copied on the loop
+    /// but a loaded row's serialization
+    /// ([W5](../../../../docs/src/future-work/scans/tablet-reader.md#4-encode-resident-partitions-in-steps-on-the-loop)).
+    /// A page of fields alone reads none of the bytes a row keeps apart, resident or archived, so a
+    /// listing's resident row of inline objects is never serialized with their bytes.
     ///
     /// # Arguments
     ///
     /// * `entry` - The partition, as the table holds it
+    /// * `fields` - Whether the page reads fields alone
     ///
     /// # Errors
     ///
     /// Fails if a loaded partition cannot be serialized.
-    fn walk_row(entry: &MaybeLoaded<UnsortedPartition<R>>) -> Result<Captured, ServerError> {
+    fn walk_row(entry: &MaybeLoaded<UnsortedPartition<R>>, fields: bool) -> Result<Captured, ServerError> {
         // a deleted row hides its archived copy either way
         match entry {
             MaybeLoaded::Loaded { partition, .. } => match &partition.row {
-                MaybeRow::Row(_) => Ok(Captured::Whole {
+                MaybeRow::Row(row) => Ok(Captured::Whole {
                     rows: 1,
-                    bytes: RkyvSupport::serialize(&**partition)?,
+                    // its fields for a page of fields alone, where it keeps any bytes apart, the
+                    // same partition as its fields record holds it (F155, F158)
+                    bytes: match (fields && !crate::server::faults::resident_whole()).then(|| row.fields_apart()).flatten() {
+                        Some(apart) => RkyvSupport::serialize(&UnsortedPartition::new(partition.key, apart))?,
+                        None => RkyvSupport::serialize(&**partition)?,
+                    },
                     strip: false,
                 }),
                 MaybeRow::Tombstone => Ok(Captured::Shadow),

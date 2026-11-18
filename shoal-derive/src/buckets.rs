@@ -457,6 +457,17 @@ fn add_rows(stream: &mut proc_macro2::TokenStream, schema: &Schema, bucket: &Buc
                 }
             }
 
+            /// An object metadata row's entries where they lie archived, which a listing reads
+            ///
+            /// # Arguments
+            ///
+            /// * `row` - The archived row, validated
+            fn object_entries(
+                row: &<#objects as ::shoal::rkyv::Archive>::Archived,
+            ) -> &::shoal::rkyv::vec::ArchivedVec<::shoal::shared::objects::ArchivedObjectEntry> {
+                &row.entries
+            }
+
             /// Validate a stripe metadata answer's bytes and read what it came back as
             ///
             /// # Arguments

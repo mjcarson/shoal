@@ -89,14 +89,14 @@ let days = ReadingScan::under(ReadingPlacement { sensor: 7 })
 let mut readings = client.scan(days).level(ReadLevel::Quorum).start().await?;
 ```
 
-**A bucket lists** through its handle ([W9](bucket-listing.md)):
+**A bucket lists** through its handle ([W9](bucket-listing.md)), built as [F159](../../features/client-listing.md):
 
 ```rust
 // every live poster, as path, size, ETag, modified time and content type
 let mut listing = client.bucket::<Posters>().list().start().await?;
 while let Some(object) = listing.next().await {
     let object = object?;
-    println!("{} {} {}", object.path, object.size, object.etag);
+    println!("{} {} {}", object.path, object.size, object.etag());
 }
 ```
 
@@ -183,7 +183,8 @@ A node counts its scans in its figures: pages admitted and shed, by cause; parti
 and handed out; bytes read from archives and from memory; the scan budget in use; the longest step a
 scan held a loop for; and listings beside scans. `shoaladm stats` draws them, and a bench capture keeps
 them for every member ([W12](performance.md)). Since [F123](../../features/walk-and-scan-counters.md)
-(2026-10-31, M23's first step) every one is counted but the listings, which M26 adds: a driver's
+(2026-10-31, M23's first step) every one is counted ~~but the listings, which M26 adds~~, and since
+[F158](../../features/bucket-listing-on-the-shard.md) the listings too, `listings` and `entries_listed`: a driver's
 pages and a scan's apart, steps past 100 µs, 1 ms and 10 ms, in `NodeStats.scans`. Since
 [F130](../../features/loop-steps-by-kind.md) (2026-11-01) each step is counted by its kind, a capture
 apart from an encode step, with its own cpu beside its wall.

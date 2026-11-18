@@ -577,6 +577,17 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#stripes => Some(::shoal::server::tables::walk::walked_stripe::<#marker>(bytes)),
         }
     });
+    // build our listing arms, one for each bucket's object table, which a listing alone reads (F158)
+    let scan_listing_arms = schema.buckets.iter().map(|bucket| {
+        let marker = &bucket.marker;
+        let objects = &bucket.objects;
+        quote! {
+            #table_names_ident::#objects => Box::pin(async move {
+                ::shoal::server::tables::walk::listing::encode::<#marker>(partitions, open, body, budget, steps, given_up)
+                    .await
+            }),
+        }
+    });
     // build our walked object arms, one for each bucket's object table (M20)
     let walked_object_arms = schema.buckets.iter().map(|bucket| {
         let marker = &bucket.marker;
@@ -963,6 +974,28 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             ) -> ::shoal::server::tables::walk::rows::Encoding<'a> {
                 match table {
                     #(#scan_rows_arms)*
+                }
+            }
+
+            /// Write some of a listing's partitions of a bucket's object table into its answer (F158)
+            #[allow(clippy::too_many_arguments, unreachable_patterns, unused_variables)]
+            fn scan_listing<'a>(
+                table: Self::TableNames,
+                partitions: &'a [::shoal::server::tables::walk::WalkedPartition],
+                open: bool,
+                body: &'a mut ::shoal::server::tables::walk::rows::RowsBody,
+                budget: &'a ::std::sync::Arc<::shoal::server::budget::Budget>,
+                steps: &'a mut ::shoal::server::steps::Steps,
+                given_up: &'a dyn Fn() -> bool,
+            ) -> ::shoal::server::tables::walk::rows::Encoding<'a> {
+                match table {
+                    #(#scan_listing_arms)*
+                    // a listing reads a bucket's object table and nothing else
+                    _ => Box::pin(async move {
+                        Err(::shoal::server::ServerError::GlommioGeneric(
+                            "a listing reads a bucket's object table alone".into(),
+                        ))
+                    }),
                 }
             }
 

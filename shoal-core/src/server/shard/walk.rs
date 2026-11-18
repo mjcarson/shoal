@@ -1862,6 +1862,7 @@ where
         let batch = crate::server::tables::walk::EncodeBatch {
             tablet: ask.tablet,
             keys: &ask.keys,
+            fields: ask.fields,
             piece: crate::server::tables::walk::PieceAsk {
                 after: ask.after.take(),
                 bytes: STEP as u64,

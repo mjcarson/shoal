@@ -47,6 +47,8 @@ use shoal_proto::shared::traits::QuerySupport;
 use uuid::Uuid;
 
 use super::messages::ClientMsg;
+use super::scans::ScanBuilder;
+use shoal_proto::shared::listing::ListedObject;
 use super::{
     node_conn, outcome_unknown, receive_failed, retriable, routing, settle, Checked, Shoal,
     RETRY_BACKOFF_MAX, RETRY_BACKOFF_MIN,
@@ -84,6 +86,12 @@ pub struct ObjectInfo {
 }
 
 impl ObjectInfo {
+    /// The object's ETag, derived from its id and its content version, as a listing's is (M26)
+    #[must_use]
+    pub fn etag(&self) -> String {
+        shoal_proto::shared::objects::etag(self.object, self.content_version)
+    }
+
     /// What an answer says the object is
     ///
     /// # Arguments
@@ -229,6 +237,42 @@ impl<'a, S: QuerySupport> Objects<'a, S> {
     #[must_use]
     pub fn id(&self) -> BucketId {
         self.bucket
+    }
+
+    /// List every live object of the bucket, once each, as its fields and none of its bytes, in no
+    /// order a person would choose ([F159](../../../../docs/src/features/client-listing.md))
+    ///
+    /// A listing is a scan of the bucket's metadata a page at a time, with every knob a scan has: its
+    /// level, its tablets, its parts, its patience and a checkpoint it resumes from. It reads at
+    /// `Quorum` unless its level is named, so it lists every object whose put was acknowledged before
+    /// it began and none whose delete was. It needs `scan` on the bucket, which `read` never grants.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let mut listing = client.bucket::<Posters>().list().start().await?;
+    /// while let Some(object) = listing.next().await {
+    ///     let object = object?;
+    ///     println!("{} {} {}", object.path, object.size, object.etag());
+    /// }
+    /// ```
+    #[must_use]
+    pub fn list(&self) -> ScanBuilder<'a, S, ListedObject> {
+        self.client.listing(self.bucket)
+    }
+
+    /// Go on with a listing of the bucket from a checkpoint another run of it took (F159)
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The checkpoint's bytes
+    ///
+    /// # Errors
+    ///
+    /// A token that is damaged, of a version this client does not read, or taken from another
+    /// bucket's listing or another scan, by name, before any page is sent.
+    pub fn resume_listing(&self, token: &[u8]) -> Result<ScanBuilder<'a, S, ListedObject>, Errors> {
+        self.list().resume_from(token)
     }
 
     /// Retry every operation through this handle for this long under its identity

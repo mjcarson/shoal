@@ -69,7 +69,8 @@ use crate::server::tables::walk::rows::RowsBody;
 use crate::server::tables::walk::{PartitionBody, WalkedPartition};
 use crate::shared::aggregates::{AggregateTerm, MAX_AGGREGATE_TERMS};
 use crate::server::ServerError;
-use crate::shared::identity::{GroupId, NodeId, ShardAddr, TableId};
+use crate::shared::identity::{BucketId, GroupId, NodeId, ShardAddr, TableId};
+use crate::shared::listing::listing_fingerprint;
 use crate::shared::placement::tablet_range;
 use crate::shared::protocol::read::ReadLevel;
 use crate::shared::protocol::admin::{WalkClass, SCAN_MAX_BYTES, WALK_MAX_LIMIT};
@@ -141,11 +142,43 @@ pub struct ScanAsk {
     /// An aggregate's terms, for a page answered as its partial: each a sum, a least or a greatest of one
     /// field ([F156](../../../../docs/src/features/shard-aggregates.md))
     pub terms: Vec<AggregateTerm>,
+    /// Whether the page is a bucket's listing: its table the bucket's `ObjectMeta`, read for its fields
+    /// alone and answered in entries ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    pub listing: bool,
 }
 
 /// The rows bound of a page answered as an aggregate's partial: none it can meet, since it hands out no
 /// row, and the count its answer carries never passes its field (F156)
 pub const AGGREGATE_ROWS: u32 = u32::MAX;
+
+/// The bucket a listing names: its name, its place among the schema's buckets, and the `ObjectMeta`
+/// table its objects are listed from, or none for a bucket the schema does not declare
+/// ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+///
+/// # Arguments
+///
+/// * `bucket` - The bucket's identity, as a listing's page names it
+fn listed_bucket<D: ShoalDatabase>(bucket: BucketId) -> Option<(&'static str, usize, TableId)> {
+    // the bucket's queries name its object table, as an object operation finds it
+    let ops = <D::ClientType as QuerySupport>::object_queries(bucket)?;
+    let position = <D::ClientType as QuerySupport>::bucket_names()
+        .iter()
+        .position(|name| *name == ops.name())?;
+    Some((ops.name(), position, TableId::of(ops.object_table())))
+}
+
+/// Whether a table is a bucket's `ObjectMeta`, the one kind of table a listing reads (F158)
+///
+/// # Arguments
+///
+/// * `table` - The table
+fn lists<D: ShoalDatabase>(table: D::TableNames) -> bool {
+    // the table's bucket names its object table, which has to be this one
+    table
+        .bucket()
+        .and_then(|bucket| listed_bucket::<D>(BucketId::of(bucket)))
+        .is_some_and(|(_, _, objects)| objects == table.table_id())
+}
 
 /// Why an aggregate's terms are ones a table cannot fold, if they are: a term naming a field the table does
 /// not aggregate, or one asked twice ([F156](../../../../docs/src/features/shard-aggregates.md))
@@ -192,6 +225,7 @@ impl ScanAsk {
             level: None,
             floors: Vec::new(),
             terms: Vec::new(),
+            listing: false,
         }
     }
 
@@ -272,7 +306,22 @@ impl ScanAsk {
             level: page.level,
             floors: page.floors.clone(),
             terms: page.terms.clone(),
+            listing: false,
         }
+    }
+
+    /// The same page as a bucket's listing of the `ObjectMeta` table the bucket's id named, answered
+    /// in entries ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `objects` - The bucket's `ObjectMeta` table
+    #[must_use]
+    pub fn listing(mut self, objects: TableId) -> Self {
+        self.table = objects;
+        self.body = ScanBody::Rows;
+        self.listing = true;
+        self
     }
 
     /// The floor the page names for a group, if it names one
@@ -345,6 +394,10 @@ impl ScanAsk {
         };
         if self.rows == 0 || self.rows > most_rows {
             return Some("the page's rows are none or past what a page may hand out");
+        }
+        // a listing is answered in entries, and reads no filter, projection or aggregate (F158)
+        if self.listing && (self.body != ScanBody::Rows || !self.spec.is_empty() || !self.terms.is_empty()) {
+            return Some("a listing is answered in entries, and takes no filter, projection, partitions or aggregate");
         }
         if self.terms.len() > MAX_AGGREGATE_TERMS || (!self.terms.is_empty() && self.body != ScanBody::Aggregate) {
             return Some("the page's aggregate asks more terms than a page carries, or terms of a page that is no aggregate");
@@ -1135,8 +1188,9 @@ impl<D: ShoalDatabase> PageTask<D> {
             at_least: self.need_of(tablet),
             class: WalkClass::Scan,
             plan: true,
-            // a client's scan reads whole records; a bucket's listing, M26's, reads fields (F155)
-            fields: false,
+            // a client's scan reads whole records, and a bucket's listing its rows' fields records,
+            // never an inline object's bytes (F155, F158)
+            fields: self.ask.listing,
         };
         // a page that covered a key ends short on whatever stops it, and one that covered none
         // is refused by it
@@ -1303,17 +1357,23 @@ impl<D: ShoalDatabase> PageTask<D> {
             let watch = self.progress.clone();
             let given_up = move || watch.as_deref().is_some_and(PageWatch::is_abandoned);
             let open = !page.position.is_empty();
-            let wrote = D::scan_rows(
-                self.table,
-                &self.ask.spec,
-                &read.partitions,
-                open,
-                body,
-                &self.budget,
-                &mut self.steps,
-                &given_up,
-            )
-            .await;
+            // a listing's entries, or a table's rows, written into the same body (F158)
+            let wrote = if self.ask.listing {
+                D::scan_listing(self.table, &read.partitions, open, body, &self.budget, &mut self.steps, &given_up)
+                    .await
+            } else {
+                D::scan_rows(
+                    self.table,
+                    &self.ask.spec,
+                    &read.partitions,
+                    open,
+                    body,
+                    &self.budget,
+                    &mut self.steps,
+                    &given_up,
+                )
+                .await
+            };
             match wrote {
                 Ok(Ok(())) => {}
                 // a chunk the budget shed: the body back to the last partition it holds whole, and
@@ -1419,9 +1479,17 @@ where
         if let Some(why) = call.ask.refusal() {
             return Err(WalkRefusal::new(ErrorCode::InvalidRequest, why));
         }
+        // a listing reads a bucket's object table alone, and its rows by their fields: no spec of it is
+        // read, and no other table is listed (F158)
+        if call.ask.listing && !lists::<D>(table) {
+            return Err(WalkRefusal::new(
+                ErrorCode::InvalidRequest,
+                "a listing reads a bucket's object table alone",
+            ));
+        }
         // the spec is its table's filter and projection, and only a scan that keeps every row and
         // every field is answered in partitions (F143)
-        let plain = match call.ask.spec.is_empty() {
+        let plain = match call.ask.spec.is_empty() || call.ask.listing {
             true => None,
             false => Some(
                 D::scan_plain(table, &call.ask.spec)
@@ -1429,6 +1497,8 @@ where
             ),
         };
         match (call.ask.body, plain) {
+            // a listing names no spec, and is answered in its entries (F158)
+            (ScanBody::Rows, None) if call.ask.listing => {}
             (ScanBody::Rows, None) => {
                 return Err(WalkRefusal::new(
                     ErrorCode::InvalidRequest,
@@ -2053,6 +2123,8 @@ pub struct Served {
     pub ended: Option<ScanEnded>,
     /// What it was answered as: rows, partitions or an aggregate's partial
     pub body: ScanBody,
+    /// Whether it was a bucket's listing, answered in entries (F158)
+    pub listing: bool,
     /// The rows it handed out
     pub rows: u64,
     /// The bytes of its body
@@ -2179,16 +2251,19 @@ where
 {
     /// Whether this node answers a page a connection sent, and by what name if not
     ///
-    /// In the order a page is refused in: a listing and tablets cut otherwise, which name no
-    /// table; a table this schema does not have; a bucket's generated table, before anything says
-    /// who asks; a table not committed; a principal without `scan` on it; a fingerprint that is
-    /// not the table's; and then what the page asks of any node.
+    /// In the order a page is refused in: tablets cut otherwise, and a listing that asks for more
+    /// than its entries, which name no table; a bucket's listing, judged by its bucket
+    /// ([`Shard::judge_listing`]); a table this schema does not have; a bucket's generated table,
+    /// before anything says who asks; a table not committed; a principal without `scan` on it; a
+    /// fingerprint that is not the table's; and then what the page asks of any node.
+    ///
+    /// Returns the table the page reads: its own, or a listing's bucket's `ObjectMeta`.
     ///
     /// # Arguments
     ///
     /// * `client` - The connection
     /// * `page` - The page
-    fn judge_scan(&self, client: Uuid, page: &ScanPage) -> Result<(), (ErrorCode, String)> {
+    fn judge_scan(&self, client: Uuid, page: &ScanPage) -> Result<TableId, (ErrorCode, String)> {
         // a cluster answers no scan before its scans' wire version, and grants no connection one
         // until it is activated; a connection that has the grant is past it for its life (F151)
         if self.local.is_some() {
@@ -2209,6 +2284,10 @@ where
             if let Some((code, why)) = page.refusal() {
                 return Err((code, why.to_owned()));
             }
+        }
+        // a listing names its bucket, never the table it reads (F158)
+        if page.kind == ScanTarget::Listing {
+            return self.judge_listing(client, page);
         }
         let table_id = TableId(page.target);
         let Some(table) = D::table_of_id(table_id) else {
@@ -2277,7 +2356,81 @@ where
                 return Err((ErrorCode::InvalidRequest, format!("{name}: {why}")));
             }
         }
-        Ok(())
+        Ok(table_id)
+    }
+
+    /// Whether this node answers a bucket's listing a connection sent, and by what name if not
+    /// ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    ///
+    /// In the order a listing is refused in: a cluster that has not activated its listings' wire
+    /// version; a bucket this schema does not declare; one whose tables are not committed; a
+    /// principal without `scan` on the bucket, which `read` never grants; a fingerprint that is not
+    /// the listing's; and then what the page asks of any node.
+    ///
+    /// Returns the bucket's `ObjectMeta` table, which the listing reads.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `page` - The page, a listing
+    fn judge_listing(&self, client: Uuid, page: &ScanPage) -> Result<TableId, (ErrorCode, String)> {
+        // a cluster lists only once every member answers a listing (F158)
+        if self.local.is_some() {
+            let activated = self.map.get().activated_wire;
+            if activated < crate::shared::protocol::LISTING_WIRE_VERSION {
+                return Err((
+                    ErrorCode::WireVersion,
+                    format!(
+                        "this cluster lists no bucket until its listings' wire version, {}, is activated: it \
+                         has activated {activated}",
+                        crate::shared::protocol::LISTING_WIRE_VERSION
+                    ),
+                ));
+            }
+        }
+        // the bucket the page names, and the table its objects are listed from
+        let bucket = BucketId(page.target);
+        let Some((name, position, objects)) = listed_bucket::<D>(bucket) else {
+            return Err((
+                ErrorCode::UnknownOperation,
+                format!("this schema declares no bucket with the identity {bucket}"),
+            ));
+        };
+        let Some(table) = D::table_of_id(objects) else {
+            return Err((
+                ErrorCode::UnknownOperation,
+                format!("this schema has no object table for bucket {name}"),
+            ));
+        };
+        if self.uncommitted.get(table.position()).copied().unwrap_or(false) {
+            return Err((
+                ErrorCode::UncommittedTable,
+                format!("bucket {name} is not in the cluster's committed schema yet"),
+            ));
+        }
+        // a listing reads a bucket whole, which reading its objects by path never grants
+        if let Some(access) = self.restricted_access(client) {
+            let held = access.on_bucket(position);
+            if !held.contains(Privileges::SCAN) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                return Err((
+                    ErrorCode::Unauthorized,
+                    format!("{principal} may not list bucket {name}: it holds {held} on it"),
+                ));
+            }
+        }
+        // the client's build of the bucket's rows and of a listing's entries is the node's
+        let expected = <D::ClientType as QuerySupport>::table_fingerprint_of(objects).map(listing_fingerprint);
+        if expected != Some(page.fingerprint) {
+            return Err((
+                ErrorCode::WrongFingerprint,
+                format!("the listing's fingerprint of bucket {name} is not this node's"),
+            ));
+        }
+        if let Some((code, why)) = page.refusal() {
+            return Err((code, why.to_owned()));
+        }
+        Ok(objects)
     }
 
     /// Answer a page of a scan a connection sent: judge it, draw for it in its turn, have the
@@ -2299,14 +2452,17 @@ where
         self.next_attempt += 1;
         let id = page.page;
         // what is refused here is answered here, once, by name
-        if let Err((code, why)) = self.judge_scan(client, &page) {
-            self.walks.client.refused += 1;
-            if code == ErrorCode::Unauthorized {
-                self.walks.client.unauthorized += 1;
+        let table = match self.judge_scan(client, &page) {
+            Ok(table) => table,
+            Err((code, why)) => {
+                self.walks.client.refused += 1;
+                if code == ErrorCode::Unauthorized {
+                    self.walks.client.unauthorized += 1;
+                }
+                let _ = reply_tx.send(objects::failure_reply(id, code, &why, attempt, &span)).await;
+                return;
             }
-            let _ = reply_tx.send(objects::failure_reply(id, code, &why, attempt, &span)).await;
-            return;
-        }
+        };
         // who the page is for: its principal's answered and unwritten pages may hold its share of the
         // scan budget at most, so one tenant's connections that read nothing leave the rest to every
         // other's ([F148](../../../../docs/src/features/scan-shares.md))
@@ -2318,7 +2474,11 @@ where
         let most = self.scans.budget.limit() / PRINCIPAL_HELD_SHARE;
         // what the page will draw first, counted against its principal before it draws, so the
         // principal's pages being read count as its answers waiting to be written do (item 396)
-        let ask = ScanAsk::of_page(&page);
+        let ask = match page.kind {
+            // a listing reads the bucket's object table its judgment found (F158)
+            ScanTarget::Listing => ScanAsk::of_page(&page).listing(table),
+            ScanTarget::Table => ScanAsk::of_page(&page),
+        };
         let first = ask.read_chunk(0, 0);
         let Some(reserved) = HeldBytes::reserve(held.clone(), first, most) else {
             self.walks.client.refused += 1;
@@ -2374,6 +2534,7 @@ where
             Serve::Admitted(owed) => owed,
         };
         let body = ask.body;
+        let listing = ask.listing;
         let budget = self.scans.budget.clone();
         let loop_tx = self.shard_local_tx.clone();
         // a page that makes no progress for a whole query deadline is given up
@@ -2421,6 +2582,7 @@ where
                 page: id,
                 ended: None,
                 body,
+                listing,
                 rows: 0,
                 bytes: 0,
                 tablets_refused: 0,
@@ -2483,6 +2645,11 @@ where
             figures.rows += served.rows;
             figures.bytes += served.bytes;
             figures.tablets_refused += served.tablets_refused;
+            // a listing's pages and the entries they handed out, beside a table's (F158)
+            if served.listing {
+                figures.listings += 1;
+                figures.entries_listed += served.rows;
+            }
         }
         if let Some(code) = served.refused {
             figures.refused += 1;

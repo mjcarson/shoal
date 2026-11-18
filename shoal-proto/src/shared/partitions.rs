@@ -44,7 +44,7 @@ pub type PartitionValidator<'a> = rkyv::api::high::HighValidator<'a, rkyv::ranco
 pub const PARTITION_LAYOUT_VERSION: u64 = 1;
 
 /// The first byte of an archived `1u32`: 1 when archives are little-endian, 0 when big
-const BYTE_ORDER: u8 = {
+pub(crate) const BYTE_ORDER: u8 = {
     // an archived one, read back as the bytes it was laid out in
     let one = ArchivedU32::from_native(1);
     // SAFETY: an archived u32 is four bytes of no padding whatever rkyv's features, and every

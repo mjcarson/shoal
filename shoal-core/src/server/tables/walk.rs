@@ -42,6 +42,7 @@ use tracing::{event, instrument, Level};
 
 pub mod aggregate;
 pub mod body;
+pub mod listing;
 mod reads;
 pub mod rows;
 
@@ -1300,6 +1301,9 @@ pub struct EncodeAsk {
     /// Its page's class, which the encoder names: a scan's step waits for its loop's second
     /// inbox, and a driver's is taken in order with the messages beside it (M23)
     pub class: crate::shared::protocol::admin::WalkClass,
+    /// Whether its page reads fields alone, so a resident row that keeps bytes apart is captured as
+    /// its fields, never with them ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    pub fields: bool,
 }
 
 /// What an encode step asks its table for: the first of some planned partitions as today's step
@@ -1310,6 +1314,9 @@ pub struct EncodeBatch<'a> {
     pub tablet: u16,
     /// Their keys, in key order
     pub keys: &'a [u64],
+    /// Whether their page reads fields alone, so a resident row that keeps bytes apart is captured as
+    /// its fields (F158)
+    pub fields: bool,
     /// What the step asks of the first: its rows past the last piece's, a step's bytes and the rows
     /// its table's steps have shown the step's time holds, and the copy's deadline; what is left of
     /// the bytes, of the rows a step takes whole and of the time bounds every key after it
@@ -1555,6 +1562,8 @@ impl PendingWalk {
             answers,
             reply,
             class: crate::shared::protocol::admin::WalkClass::Scan,
+            // a page of fields alone has its resident rows captured as their fields (F158)
+            fields: self.bounds.fields,
         };
         if !(encoder.0)(ask).await {
             return Err(ServerError::GlommioGeneric("the loop is gone before a planned partition's step".into()));
@@ -3820,6 +3829,7 @@ mod batch_tests {
         EncodeBatch {
             tablet: 0,
             keys,
+            fields: false,
             piece: PieceAsk {
                 after: None,
                 bytes: 64 << 10,

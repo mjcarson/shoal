@@ -69,6 +69,7 @@ use shoal_proto::shared::routes::RouteTable;
 pub use messages::SendOptions;
 pub use steps::{KeyRows, KeySteps, KEY_STEP_CHUNK, KEY_STEP_WINDOW};
 pub use objects::{BucketHandle, ObjectFile, ObjectInfo, Objects, PutOptions, DEFAULT_OBJECT_RETRY};
+pub use shoal_proto::shared::listing::ListedObject;
 use messages::{BatchStamps, ClientMsg, ClientStamps, Framing};
 pub use shoal_proto::client::{
     ChannelError, ConnectError, Errors, FromShoal, QuerySuceededOpts, ShqlParseError,

@@ -478,6 +478,32 @@ where
         given_up: &'a dyn Fn() -> bool,
     ) -> crate::server::tables::walk::rows::Encoding<'a>;
 
+    /// Write some of a listing's partitions of a bucket's `ObjectMeta` table into its answer: each
+    /// live entry's fields as a `ListedObject`, never an object's bytes
+    /// ([F158](../../../docs/src/features/bucket-listing-on-the-shard.md))
+    ///
+    /// Every other table refuses: a listing reads a bucket's object table alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table, a bucket's `ObjectMeta`
+    /// * `partitions` - The partitions, as the walk handed them out, in key order
+    /// * `open` - Whether the page stopped inside the last of them
+    /// * `body` - The page's answer so far
+    /// * `budget` - The node's scan budget, which each chunk is drawn from before it is made
+    /// * `steps` - The page's steps, taken for every entry and after every chunk
+    /// * `given_up` - Whether the page's waiter gave it up
+    #[allow(clippy::too_many_arguments)]
+    fn scan_listing<'a>(
+        table: Self::TableNames,
+        partitions: &'a [crate::server::tables::walk::WalkedPartition],
+        open: bool,
+        body: &'a mut crate::server::tables::walk::rows::RowsBody,
+        budget: &'a std::sync::Arc<crate::server::budget::Budget>,
+        steps: &'a mut crate::server::steps::Steps,
+        given_up: &'a dyn Fn() -> bool,
+    ) -> crate::server::tables::walk::rows::Encoding<'a>;
+
     /// Whether a scan's spec of a table names a projection, which a page answered as an aggregate may
     /// not ([F156](../../../docs/src/features/shard-aggregates.md))
     ///

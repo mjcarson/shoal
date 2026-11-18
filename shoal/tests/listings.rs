@@ -1,0 +1,714 @@
+//! A bucket's listing, end to end through a node (M26: [F158](../../docs/src/features/bucket-listing-on-the-shard.md),
+//! [F159](../../docs/src/features/client-listing.md))
+//!
+//! W9's acceptance rows that a standalone node can show: every live object listed once, colliding
+//! paths each, never an object's bytes, the bucket's `scan` grant, and a generated table still
+//! refused by name ([W9](../../docs/src/future-work/scans/bucket-listing.md#acceptance-tests)). The
+//! cluster's rows, `Quorum`'s promise among them, are the cluster fixture's.
+
+// a database struct and a bucket's marker are named as types and never built
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use rkyv::util::AlignedVec;
+use shoal::client::{Errors, ListedObject, Shoal};
+use shoal::server::conf::{Auth, Conf};
+use shoal::server::faults;
+use shoal::server::ShoalPool;
+use shoal::shared::auth::Credentials;
+use shoal::shared::grants::Privileges;
+use shoal::shared::identity::{BucketId, TableId};
+use shoal::shared::listing::listing_fingerprint;
+use shoal::shared::objects::{Attributes, BucketRows};
+use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::scan::{
+    ListingPage, PageExpect, ScanAnswer, ScanBody, ScanEnded, ScanPage, ScanTarget, TabletSet, SCAN_MAX_ANSWER_BYTES,
+};
+use shoal::shared::protocol::stats::ScanFigures;
+use shoal::shared::traits::QuerySupport;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+mod utils;
+
+use utils::TestError;
+
+/// A schema of one table and one bucket
+mod media {
+    use deepsize2::DeepSizeOf;
+    use rkyv::{Archive, Deserialize, Serialize};
+    use shoal::storage::FileSystem;
+    use shoal::tables::{Bucket, PersistentUnsortedTable};
+    use shoal_derive::{db, ShoalUnsortedTable};
+
+    /// A movie, keyed by its id
+    #[derive(
+        Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf,
+    )]
+    #[rkyv(derive(Debug))]
+    #[shoal_table(db = "Media")]
+    pub struct Movie {
+        /// The movie's id
+        #[shoal(partition)]
+        pub id: u64,
+        /// Its title
+        #[shoal(update)]
+        pub title: String,
+    }
+
+    /// Names the bucket our posters are kept in
+    pub struct Posters;
+
+    /// The database our media service is built on
+    #[db]
+    pub struct Media {
+        /// The movies we know about
+        pub movies: PersistentUnsortedTable<Movie, FileSystem>,
+        /// The posters for those movies
+        pub posters: Bucket<Posters>,
+    }
+}
+
+use media::{Media, MediaClient, Movie, MovieGet, Posters, PostersObjectMetaGet, PostersObjectMetaScan};
+
+/// The lock every test takes a turn by: some arm process-wide faults
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Take a turn
+fn turn() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Bytes that differ at every offset, so a byte of one object found anywhere shows
+///
+/// # Arguments
+///
+/// * `len` - How many
+/// * `seed` - What makes them this object's
+fn bytes(len: usize, seed: u64) -> Vec<u8> {
+    (0..len)
+        .map(|at| (at as u64).wrapping_mul(31).wrapping_add(seed.wrapping_mul(7)) as u8 ^ 0x5a)
+        .collect()
+}
+
+/// A node of the media schema at a configuration, and a client of it
+///
+/// # Arguments
+///
+/// * `conf` - The node's configuration
+async fn start(conf: Conf) -> Result<(ShoalPool<Media>, Shoal<MediaClient>, String), TestError> {
+    let mut pool = ShoalPool::<Media>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = Shoal::<MediaClient>::new(&addr).await?;
+    Ok((pool, client, addr))
+}
+
+/// A configuration of the media schema over a directory, Posters bound to a local pool held inline
+///
+/// # Arguments
+///
+/// * `dir` - The node's storage
+fn conf_of(dir: &TempDir) -> Conf {
+    utils::bind_buckets(utils::build_config(dir), &["Posters"])
+}
+
+/// Stop a node and let its port go, its rows archived by the next start's merge
+///
+/// # Arguments
+///
+/// * `pool` - The node
+async fn stop(pool: ShoalPool<Media>) -> Result<(), TestError> {
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(())
+}
+
+/// Every object of a listing, read to its end through the client
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn list_all(client: &Shoal<MediaClient>) -> Result<Vec<ListedObject>, Errors> {
+    let mut listing = client.bucket::<Posters>().list().start().await?;
+    let mut got = Vec::new();
+    while let Some(object) = listing.next().await {
+        got.push(object?);
+    }
+    Ok(got)
+}
+
+/// Every path a listing handed out, failing if any was handed out twice
+///
+/// # Arguments
+///
+/// * `listed` - The listing's objects
+fn paths_once(listed: &[ListedObject]) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for object in listed {
+        assert!(paths.insert(object.path.clone()), "{} was listed twice", object.path);
+    }
+    paths
+}
+
+/// The `ObjectMeta` table Posters' objects are listed from
+fn objects_table() -> TableId {
+    TableId::of(MediaClient::object_queries(Posters::id()).expect("Posters is declared").object_table())
+}
+
+/// A listing's page of Posters over some tablets, at its defaults
+///
+/// # Arguments
+///
+/// * `tablets` - The tablets it may read
+fn listing_page(tablets: TabletSet) -> ScanPage {
+    ScanPage {
+        page: Uuid::now_v7(),
+        scan: Uuid::now_v7(),
+        target: Posters::id().0,
+        fingerprint: listing_fingerprint(MediaClient::table_fingerprint_of(objects_table()).expect("its fingerprint")),
+        layout: 0,
+        kind: ScanTarget::Listing,
+        level: None,
+        body: ScanBody::Rows,
+        tablet_bits: 12,
+        groups: false,
+        rows: 0,
+        answer_bytes: 0,
+        work: 0,
+        deadline_ms: 0,
+        tablets,
+        cursors: Vec::new(),
+        floors: Vec::new(),
+        terms: Vec::new(),
+        spec: Vec::new(),
+    }
+}
+
+/// What a listing's answer says of its body, for a client's reader
+///
+/// # Arguments
+///
+/// * `answer` - The answer's head
+fn expect_of(answer: &ScanAnswer) -> PageExpect {
+    PageExpect {
+        layout: answer.layout,
+        body_len: answer.body_len,
+        chunks: answer.chunks,
+        partitions: answer.partitions_out,
+        rows: answer.rows_out,
+        reached: answer.reached,
+        max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
+        cut: !answer.position.is_empty(),
+    }
+}
+
+/// List Posters through raw pages, each executor's tablets a page, every body kept
+///
+/// A page is read by the executor hosting its lowest tablet and refuses the rest as another
+/// executor's, which the next page asks; every page here is expected to read its tablets to their end.
+///
+/// # Arguments
+///
+/// * `client` - The client its pages go through
+async fn list_raw(client: &Shoal<MediaClient>) -> Result<(Vec<ListedObject>, Vec<AlignedVec>), TestError> {
+    let mut left = TabletSet::all();
+    let (mut listed, mut bodies) = (Vec::new(), Vec::new());
+    while !left.is_empty() {
+        let (answer, body) = client.ask_scan_page(&listing_page(left.clone())).await?;
+        assert_eq!(answer.ended, ScanEnded::Tablets, "a page of a few objects reads its tablets to their end");
+        let page = ListingPage::read(body.clone(), &expect_of(&answer)).expect("a listing's page a client reads");
+        listed.extend(page.into_entries().expect("its entries"));
+        bodies.push(body);
+        // what another executor hosts is asked next
+        let refused: TabletSet = answer
+            .refusals
+            .iter()
+            .filter(|refusal| refusal.code == ErrorCode::HostedElsewhere)
+            .map(|refusal| refusal.tablet)
+            .collect();
+        assert!(refused.len() < left.len(), "a page read none of its tablets");
+        left = refused;
+    }
+    Ok((listed, bodies))
+}
+
+/// A node's scan figures, its shards' summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn figures(pool: &ShoalPool<Media>) -> ScanFigures {
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures = serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// Whether a run of bytes of one object lies anywhere in a body
+///
+/// # Arguments
+///
+/// * `body` - The body
+/// * `run` - The bytes
+fn holds(body: &[u8], run: &[u8]) -> bool {
+    body.windows(run.len()).any(|window| window == run)
+}
+
+/// A page of kind 2 naming a bucket is answered in entries of its live objects alone, a deleted
+/// object's entry read and never listed, and its node counts it as a listing
+/// ([F158](../../docs/src/features/bucket-listing-on-the-shard.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_page_is_answered_in_entries_of_live_objects() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    let posters = client.bucket::<Posters>();
+    let typed = Attributes {
+        content_type: "image/png".to_owned(),
+        ..Attributes::default()
+    };
+    for at in 0..3u64 {
+        let options = shoal::client::PutOptions::default().attributes(typed.clone());
+        posters.put_with(&format!("raw/{at}"), &bytes(500, at), &options).await?;
+    }
+    assert!(posters.delete("raw/1").await?);
+    let before = figures(&pool).client;
+    let (listed, _) = list_raw(&client).await?;
+    let paths = paths_once(&listed);
+    assert_eq!(paths, BTreeSet::from(["raw/0".to_owned(), "raw/2".to_owned()]));
+    // each entry is its object's stat, its ETag the stat's
+    for object in &listed {
+        let stat = posters.stat(&object.path).await?;
+        assert_eq!((object.object, object.content_version, object.size), (stat.object, stat.content_version, 500));
+        assert_eq!((object.created_ms, object.modified_ms), (stat.created_ms, stat.modified_ms));
+        assert_eq!(object.content_type, "image/png");
+        assert_eq!(object.etag(), stat.etag());
+    }
+    // counted as listings beside the node's other scans, an entry each
+    let after = figures(&pool).client;
+    assert!(after.listings > before.listings, "no listing was counted");
+    assert_eq!(after.entries_listed - before.entries_listed, 2);
+    drop(client);
+    stop(pool).await
+}
+
+/// Every live object of a bucket is listed once, across every tablet: a replaced object as its new
+/// one, a deleted one not at all, resident and again once every row is archived
+///
+/// W9's `a_listing_lists_every_live_object_once` ([F159](../../docs/src/features/client-listing.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_lists_every_live_object_once() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    let posters = client.bucket::<Posters>();
+    // what the bucket holds, by path: each object's id and size
+    let mut model = BTreeMap::new();
+    for at in 0..400u64 {
+        let path = format!("{:02x}/poster-{at}", at % 37);
+        let put = posters.put(&path, &bytes(64 + at as usize, at)).await?;
+        model.insert(path, (put.object, put.size));
+    }
+    // some replaced, some deleted
+    for at in (0..400u64).step_by(9) {
+        let path = format!("{:02x}/poster-{at}", at % 37);
+        let put = posters.put(&path, &bytes(32, at + 1_000)).await?;
+        model.insert(path, (put.object, put.size));
+    }
+    for at in (3..400u64).step_by(11) {
+        let path = format!("{:02x}/poster-{at}", at % 37);
+        assert!(posters.delete(&path).await?);
+        model.remove(&path);
+    }
+    // resident, then after a restart that archives every row
+    let check = |listed: Vec<ListedObject>, when: &str| {
+        let paths = paths_once(&listed);
+        assert_eq!(paths.len(), model.len(), "every live object, {when}");
+        for object in &listed {
+            let (id, size) = model.get(&object.path).unwrap_or_else(|| panic!("{} is not live, {when}", object.path));
+            assert_eq!((object.object, object.size), (*id, *size), "{}, {when}", object.path);
+        }
+    };
+    check(list_all(&client).await?, "resident");
+    drop(client);
+    stop(pool).await?;
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    check(list_all(&client).await?, "archived");
+    drop(client);
+    stop(pool).await
+}
+
+/// Entries of inline objects carry no bytes: no run of any object's bytes is in any listing's body,
+/// resident or archived, and a listing's entries hold its fields alone
+///
+/// W9's `a_listing_never_carries_an_objects_bytes` ([F158](../../docs/src/features/bucket-listing-on-the-shard.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_never_carries_an_objects_bytes() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    let posters = client.bucket::<Posters>();
+    let mut held = Vec::new();
+    for at in 0..40u64 {
+        let object = bytes(8 << 10, at);
+        posters.put(&format!("inline/{at}"), &object).await?;
+        held.push(object);
+    }
+    // a run of every object's bytes, from inside it, which an entry's fields could not hold by chance
+    let runs: Vec<&[u8]> = held.iter().map(|object| &object[1_000..1_064]).collect();
+    let judge = |bodies: &[AlignedVec], listed: &[ListedObject], when: &str| {
+        assert_eq!(paths_once(listed).len(), held.len(), "every object, {when}");
+        for body in bodies {
+            for run in &runs {
+                assert!(!holds(body, run), "a listing's body carried an object's bytes, {when}");
+            }
+        }
+    };
+    let (listed, bodies) = list_raw(&client).await?;
+    judge(&bodies, &listed, "resident");
+    drop(client);
+    stop(pool).await?;
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    let (listed, bodies) = list_raw(&client).await?;
+    judge(&bodies, &listed, "archived");
+    drop(client);
+    stop(pool).await
+}
+
+/// Two paths of one row are both listed, and a deleted one of them is not
+///
+/// W9's `colliding_paths_are_each_listed`. A 64 bit hash does not collide on demand, so the node's
+/// object layer is told to put every path under a prefix in one row (`faults::force_path_key`).
+#[tokio::test(flavor = "multi_thread")]
+async fn colliding_paths_are_each_listed() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    faults::force_path_key("collide/", 0xc011_1de5);
+    let posters = client.bucket::<Posters>();
+    for path in ["collide/a", "collide/b", "collide/c", "apart"] {
+        posters.put(path, &bytes(100, 1)).await?;
+    }
+    let listed = list_all(&client).await?;
+    let want = BTreeSet::from(["apart", "collide/a", "collide/b", "collide/c"].map(str::to_owned));
+    assert_eq!(paths_once(&listed), want);
+    assert!(posters.delete("collide/b").await?);
+    let listed = list_all(&client).await?;
+    let want = BTreeSet::from(["apart", "collide/a", "collide/c"].map(str::to_owned));
+    assert_eq!(paths_once(&listed), want);
+    faults::clear_path_keys();
+    drop(client);
+    stop(pool).await
+}
+
+/// A principal with `read` on the bucket and not `scan` is refused a listing by name; `scan` lists,
+/// and so does `all`; and a principal holding `scan` on another bucket's table lists nothing
+///
+/// W9's `a_listing_needs_the_buckets_scan_grant` ([F158](../../docs/src/features/bucket-listing-on-the-shard.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_needs_the_buckets_scan_grant() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("reader", password)
+        .user("lister", password)
+        .user("owner", password)
+        .user("movies", password)
+        .grant_bucket("reader", "Posters", Privileges::READ)
+        .grant_bucket("lister", "Posters", Privileges::SCAN)
+        .grant_bucket("owner", "Posters", Privileges::ALL)
+        .grant("movies", "Movie", Privileges::ALL);
+    let (pool, _, addr) = {
+        let conf = conf_of(&temp_dir).auth(auth);
+        let mut pool = ShoalPool::<Media>::start(conf)?;
+        let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+        (pool, (), addr)
+    };
+    let connect = |user: &'static str| {
+        let addr = addr.clone();
+        async move { Shoal::<MediaClient>::with_credentials(&addr, Credentials::scram(user, password)).await }
+    };
+    let owner = connect("owner").await?;
+    for at in 0..20u64 {
+        owner.bucket::<Posters>().put(&format!("granted/{at}"), &bytes(100, at)).await?;
+    }
+    // a reader gets an object by its path, and is refused a listing of the same bucket by name
+    let reader = connect("reader").await?;
+    assert_eq!(reader.bucket::<Posters>().get("granted/7").await?.1, bytes(100, 7));
+    for user in ["reader", "movies"] {
+        let client = connect(user).await?;
+        match list_all(&client).await {
+            Err(Errors::Server { code, msg, .. }) => {
+                assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+                assert!(msg.contains("list") && msg.contains("Posters"), "{msg}");
+            }
+            other => panic!("{user}'s listing was not refused: {:?}", other.map(|listed| listed.len())),
+        }
+    }
+    // `scan` lists, and so does `all`
+    for user in ["lister", "owner"] {
+        let client = connect(user).await?;
+        assert_eq!(paths_once(&list_all(&client).await?).len(), 20, "{user} could not list");
+    }
+    // and a listing's grant reaches nothing else: the lister reads no object by its path
+    let lister = connect("lister").await?;
+    assert!(lister.bucket::<Posters>().get("granted/7").await.is_err());
+    drop(pool);
+    Ok(())
+}
+
+/// A query or a scan naming a bucket's `ObjectMeta` is still refused `GeneratedTable` by name, while
+/// its listing is answered
+///
+/// W9's `a_generated_table_is_still_refused_by_name`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_table_is_still_refused_by_name() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    client.bucket::<Posters>().put("generated/one", &bytes(100, 1)).await?;
+    // a get of the generated table, beside one of the declared table
+    let bundle = client
+        .query()
+        .add(PostersObjectMetaGet::new(vec![shoal::shared::objects::path_key("generated/one")]))
+        .add(MovieGet::new(vec![1]));
+    let mut answers = client.send(bundle).await?;
+    let mut codes = Vec::new();
+    while let Some(answer) = answers.next().await? {
+        codes.push(answer.error().map(|error| error.code()));
+    }
+    assert_eq!(codes, vec![Some(ErrorCode::GeneratedTable), None]);
+    // a scan of it, typed and as a page naming the table
+    let mut scan = client.scan(PostersObjectMetaScan::new()).start().await?;
+    assert!(matches!(
+        scan.next().await,
+        Some(Err(Errors::Server { code: ErrorCode::GeneratedTable, .. }))
+    ));
+    drop(scan);
+    let mut page = listing_page(TabletSet::all());
+    (page.kind, page.target) = (ScanTarget::Table, objects_table().0);
+    page.fingerprint = MediaClient::table_fingerprint_of(objects_table()).expect("its fingerprint");
+    match client.ask_scan_page(&page).await {
+        Err(Errors::Server { code, .. }) => assert_eq!(code, ErrorCode::GeneratedTable),
+        other => panic!("a page naming a generated table was not refused: {:?}", other.map(|got| got.0.rows_out)),
+    }
+    // SHQL never names it either
+    assert!(MediaClient::parse_scan("SCAN PostersObjectMeta").is_err());
+    // and the bucket's listing is answered
+    assert_eq!(paths_once(&list_all(&client).await?).len(), 1);
+    let _ = Movie {
+        id: 1,
+        title: String::new(),
+    };
+    drop(client);
+    stop(pool).await
+}
+
+/// A listing resumed from its checkpoint lists every object once, those handed out before it and
+/// after it together, and a token of a listing is refused for a scan of a table
+/// ([F159](../../docs/src/features/client-listing.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_resumes_from_its_checkpoint() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, addr) = start(conf_of(&temp_dir)).await?;
+    let posters = client.bucket::<Posters>();
+    for at in 0..300u64 {
+        posters.put(&format!("resume/{at:03}"), &bytes(50, at)).await?;
+    }
+    // a listing of small pages, stopped after a few of them
+    let mut first = posters.list().page(25, 0, 0).start().await?;
+    let mut handed = Vec::new();
+    for _ in 0..3 {
+        if let Some(page) = first.next_page().await {
+            handed.extend(page?);
+        }
+    }
+    let token = first.checkpoint();
+    drop(first);
+    assert!(!handed.is_empty() && handed.len() < 300, "{} handed out before the checkpoint", handed.len());
+    // the rest from the token, on a fresh client
+    let other = Shoal::<MediaClient>::new(&addr).await?;
+    let mut rest = other.bucket::<Posters>().resume_listing(&token)?.start().await?;
+    while let Some(object) = rest.next().await {
+        handed.push(object?);
+    }
+    drop(rest);
+    assert_eq!(paths_once(&handed).len(), 300);
+    // a listing's token names its bucket, never a table
+    assert!(other.resume(&token, media::MovieScan::new()).is_err());
+    drop((client, other));
+    stop(pool).await
+}
+
+/// A bucket this client's schema does not declare is refused by name before anything is sent, and a
+/// page naming one is refused by the node by name too
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_of_an_undeclared_bucket_is_refused_by_name() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    match client.listing(BucketId::of("Stills")).start().await {
+        Err(Errors::Config(why)) => assert!(why.contains("no bucket"), "{why}"),
+        other => panic!("an undeclared bucket was listed: {:?}", other.map(|_| ())),
+    }
+    let mut page = listing_page(TabletSet::all());
+    page.target = BucketId::of("Stills").0;
+    match client.ask_scan_page(&page).await {
+        Err(Errors::Server { code, .. }) => assert_eq!(code, ErrorCode::UnknownOperation),
+        other => panic!("a page naming an undeclared bucket was answered: {:?}", other.map(|got| got.0.rows_out)),
+    }
+    // and one whose fingerprint is not the node's listing's
+    let mut page = listing_page(TabletSet::all());
+    page.fingerprint ^= 1;
+    match client.ask_scan_page(&page).await {
+        Err(Errors::Server { code, .. }) => assert_eq!(code, ErrorCode::WrongFingerprint),
+        other => panic!("a page of another listing's build was answered: {:?}", other.map(|got| got.0.rows_out)),
+    }
+    drop(client);
+    stop(pool).await
+}
+
+/// One listing measured
+struct Measured {
+    /// What was measured
+    label: &'static str,
+    /// The objects it listed
+    entries: u64,
+    /// How long it took
+    took: Duration,
+    /// The bytes its pages copied off their loops from resident rows
+    copied: u64,
+    /// The bytes its walks handed its pages, from memory and archives
+    handed: u64,
+    /// The bytes the process read from its devices meanwhile
+    device: u64,
+    /// The listing's pages
+    pages: u64,
+}
+
+/// The bytes this process has read from its devices, as the block layer counts them
+fn device_read_bytes() -> u64 {
+    // a direct read is counted where the block layer issues it, which is every read of an archive
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|io| {
+            io.lines()
+                .find_map(|line| line.strip_prefix("read_bytes: ").and_then(|bytes| bytes.trim().parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+/// List a bucket once, timed, with what its pages read
+///
+/// # Arguments
+///
+/// * `label` - What is measured
+/// * `pool` - The node
+/// * `client` - The client
+async fn measure(label: &'static str, pool: &ShoalPool<Media>, client: &Shoal<MediaClient>) -> Result<Measured, TestError> {
+    let (before, device) = (figures(pool), device_read_bytes());
+    let began = Instant::now();
+    let listed = list_all(client).await?;
+    let took = began.elapsed();
+    let after = figures(pool);
+    Ok(Measured {
+        label,
+        entries: listed.len() as u64,
+        took,
+        copied: after.scan.resident_bytes.saturating_sub(before.scan.resident_bytes),
+        handed: after.scan.bytes.saturating_sub(before.scan.bytes),
+        device: device_read_bytes().saturating_sub(device),
+        pages: after.client.listings.saturating_sub(before.client.listings),
+    })
+}
+
+/// The median of some figures and their range, as `median (low..high)`
+///
+/// # Arguments
+///
+/// * `figures` - The figures
+fn spread(mut figures: Vec<f64>) -> String {
+    figures.sort_by(f64::total_cmp);
+    let median = figures[figures.len() / 2];
+    format!("{median:.0} ({:.0}..{:.0})", figures[0], figures[figures.len() - 1])
+}
+
+/// What a listing costs an entry in process: entries a second, and the bytes its pages copied off their
+/// loops, were handed by their walks and read from the device an entry, at 1 KiB and 16 KiB inline;
+/// resident with rows captured as their fields and whole as before F158, four of each alternating, and
+/// archived after a restart ([F158](../../docs/src/features/bucket-listing-on-the-shard.md#performance)).
+/// A measurement, not a check: run it on a quiet host with its storage on a filesystem that reads
+/// directly, which btrfs does not
+///
+/// `SHOAL_LISTING_DIR=/optane/f158 taskset -c 12-15 cargo test --release -p shoal --test listings -- --ignored --nocapture what_a_listing_costs_an_entry`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a listing costs, printed rather than judged"]
+async fn what_a_listing_costs_an_entry() -> Result<(), TestError> {
+    use shoal::shared::pools::{PoolSpec, Redundancy};
+    let _turn = turn();
+    println!("| Inline | Objects | Read | Entries a second | Copied on the loop an entry | Walked an entry | Device bytes an entry | Pages |");
+    println!("| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |");
+    for (size, objects) in [(1usize << 10, 20_000u64), (16 << 10, 20_000)] {
+        // under the directory named, or cargo's own
+        let temp_dir = match std::env::var("SHOAL_LISTING_DIR") {
+            Ok(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                TempDir::new_in(dir)?
+            }
+            Err(_) => utils::test_dir(),
+        };
+        // room for every row resident, so the resident listings read none from a device
+        let mut conf = utils::build_config(&temp_dir);
+        conf.resources = conf.resources.clone().memory("4GiB").expect("a node's memory");
+        let held = PoolSpec::new("ssd", Redundancy::Replicas(1)).inline(64 << 10);
+        conf.storage = conf.storage.clone().pool("local", held).bind("Posters", "local");
+        let (pool, client, _) = start(conf.clone()).await?;
+        let posters = client.bucket::<Posters>();
+        for at in 0..objects {
+            posters.put(&format!("{:02x}/cost-{at:06}", at % 251), &bytes(size, at)).await?;
+        }
+        // resident: fields and whole alternating, the first of each round alternating too
+        let mut sides: BTreeMap<&'static str, Vec<Measured>> = BTreeMap::new();
+        for whole in [false, true, true, false, false, true, true, false] {
+            faults::capture_resident_whole(whole);
+            let label = if whole { "resident, whole" } else { "resident, fields" };
+            sides.entry(label).or_default().push(measure(label, &pool, &client).await?);
+        }
+        faults::capture_resident_whole(false);
+        drop(client);
+        stop(pool).await?;
+        // archived: every row on disk after a restart, its first listing read from its device
+        let (pool, client, _) = start(conf).await?;
+        sides.entry("archived").or_default().push(measure("archived", &pool, &client).await?);
+        for (label, runs) in sides {
+            for run in &runs {
+                assert_eq!(run.entries, objects, "every object listed");
+            }
+            let each = |of: fn(&Measured) -> u64| spread(runs.iter().map(|run| (of(run) / run.entries) as f64).collect());
+            println!(
+                "| {} KiB | {objects} | {label} ({} runs) | {} | {} | {} | {} | {} |",
+                size >> 10,
+                runs.len(),
+                spread(runs.iter().map(|run| run.entries as f64 / run.took.as_secs_f64()).collect()),
+                each(|run| run.copied),
+                each(|run| run.handed),
+                each(|run| run.device),
+                spread(runs.iter().map(|run| run.pages as f64).collect()),
+            );
+        }
+        drop(client);
+        stop(pool).await?;
+    }
+    Ok(())
+}

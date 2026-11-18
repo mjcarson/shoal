@@ -9,6 +9,7 @@ pub mod devices;
 pub mod domains;
 pub mod grants;
 pub mod identity;
+pub mod listing;
 pub mod lineage;
 pub mod objects;
 pub mod partitions;

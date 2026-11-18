@@ -207,7 +207,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// values a build before it ends a connection for. No peer frame moved, so the older reader is kept and a
 /// cluster upgrades in place: no node of a cluster grants a connection aggregates until
 /// [`AGGREGATE_WIRE_VERSION`] is activated, so no member that would end the connection is ever sent one.
-pub const PROTOCOL_VERSION: u8 = 20;
+///
+/// Went to 21 when a scan's page came to list a bucket's objects
+/// ([F158](../../../docs/src/features/bucket-listing-on-the-shard.md)): a page of kind 2 naming the bucket,
+/// answered in chunks of entries. No frame moved and a build before it refuses such a page by name and keeps
+/// its connection, so the older reader is kept and a cluster upgrades in place; no node of a cluster answers
+/// a listing until [`LISTING_WIRE_VERSION`] is activated, so no listing meets a member that refuses it.
+pub const PROTOCOL_VERSION: u8 = 21;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -281,6 +287,11 @@ pub const FIELDS_WIRE_VERSION: u8 = 19;
 /// would end the connection ([F156](../../../docs/src/features/shard-aggregates.md)). A standalone node
 /// grants it from its start.
 pub const AGGREGATE_WIRE_VERSION: u8 = 20;
+
+/// The wire version a cluster lists a bucket's objects at: below it every node refuses a listing's page by
+/// name, so no listing reads some members and is refused by others in a rolling upgrade
+/// ([F158](../../../docs/src/features/bucket-listing-on-the-shard.md)). A standalone node lists from its start.
+pub const LISTING_WIRE_VERSION: u8 = 21;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

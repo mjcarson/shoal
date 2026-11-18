@@ -27,6 +27,7 @@
 //! is refused by name and none of it is read.
 
 pub mod frames;
+pub mod listing;
 pub mod rows;
 pub mod token;
 
@@ -41,6 +42,7 @@ pub use frames::{
     SCAN_MAX_POSITION_BYTES, SCAN_MAX_ROWS, SCAN_MAX_SPEC_BYTES, SCAN_MAX_WORK_BYTES,
     SCAN_PAGES_A_CONNECTION, SCAN_PAGE_HEAD_LEN,
 };
+pub use listing::ListingPage;
 pub use rows::RowsPage;
 pub use token::{ScanIdentity, ScanToken, TokenError};
 
@@ -92,6 +94,9 @@ pub enum ChunkKind {
     Partition = 2,
     /// A piece of a sorted partition, only in an answer in partitions
     Piece = 3,
+    /// A listing's entries (`GetRows<ListedObject>`), only in a listing's answer
+    /// ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    Entries = 4,
 }
 
 impl ChunkKind {
@@ -105,6 +110,7 @@ impl ChunkKind {
             1 => Some(ChunkKind::Rows),
             2 => Some(ChunkKind::Partition),
             3 => Some(ChunkKind::Piece),
+            4 => Some(ChunkKind::Entries),
             _ => None,
         }
     }
@@ -195,6 +201,22 @@ impl ChunkHead {
             kind: ChunkKind::Rows,
             flags: if through.is_some() { CHUNK_THROUGH } else { 0 },
             through: through.unwrap_or(0),
+        }
+    }
+
+    /// The head of a chunk of a listing's entries ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `length` - Its root's bytes
+    /// * `entries` - The entries in it
+    /// * `through` - The last key whose entries end in this chunk, none when it ends inside the
+    ///   only row it holds entries of
+    pub fn entries(length: u32, entries: u32, through: Option<u64>) -> Self {
+        // a chunk of entries is a chunk of rows of another kind
+        ChunkHead {
+            kind: ChunkKind::Entries,
+            ..ChunkHead::rows(length, entries, through)
         }
     }
 
@@ -538,7 +560,7 @@ impl<R: PartitionedRow> PartitionPage<R> {
                 return malformed(chunk, offset, "a chunk holds no rows");
             }
             match head.kind {
-                ChunkKind::Rows => {
+                ChunkKind::Rows | ChunkKind::Entries => {
                     return malformed(chunk, offset, "a chunk of rows in an answer in partitions");
                 }
                 ChunkKind::Partition => {
@@ -967,9 +989,10 @@ mod tests {
             (
                 ChunkKind::Rows as u8,
                 ChunkKind::Partition as u8,
-                ChunkKind::Piece as u8
+                ChunkKind::Piece as u8,
+                ChunkKind::Entries as u8
             ),
-            (1, 2, 3)
+            (1, 2, 3, 4)
         );
         assert_eq!((CHUNK_THROUGH, CHUNK_MORE), (1, 2));
         assert_eq!((CHUNK_HEAD_LEN, CHUNK_ALIGN, CHUNK_MIN_BYTES), (32, 16, 48));
@@ -984,7 +1007,7 @@ mod tests {
         bad[9] = 1 << 2;
         assert!(ChunkHead::decode(&bad).is_err());
         let mut bad = raw;
-        bad[8] = 4;
+        bad[8] = 5;
         assert!(ChunkHead::decode(&bad).is_err());
     }
 

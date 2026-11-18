@@ -124,7 +124,7 @@ byte.
 | 32..40 | Target | The table's `TableId`, or a listing's `BucketId` ([W9](bucket-listing.md)) |
 | 40..48 | Fingerprint | The table's own (`table_fingerprint_of`), or the bucket's; one that is not the node's is refused `WrongFingerprint` |
 | 48..56 | Layout | The `PARTITION_LAYOUT` the client reads, when it asks for partitions, and zero otherwise; a layout the node does not write is refused `UnknownLayout` before anything is read |
-| 56 | Target kind | 1 a table, 2 a bucket's listing, refused by name before [M26](milestones.md#m26-listing-a-buckets-objects) |
+| 56 | Target kind | 1 a table, 2 a bucket's listing, ~~refused by name before [M26](milestones.md#m26-listing-a-buckets-objects)~~ answered since M26 in entries, its target the bucket's `BucketId` and its fingerprint the listing's, with no spec, partitions or terms ([F158](../../features/bucket-listing-on-the-shard.md)) |
 | 57 | Level | `ReadLevel::from_byte`: 0 the table's policy, 1 `One`, 2 `Quorum` ([C6](../../distributed/reads.md)). Since [Q38](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14) the client resolves the policy once, at the scan's start, and sends 1 or 2 on every page; a node resolves a 0 from its committed policy, as it resolves a get's |
 | 58 | Body | 0 rows, 1 partitions ([below](#the-body-rows-or-partitions-on-request)), 2 an aggregate's partial, no body at all ([F156](../../features/shard-aggregates.md)) |
 | 59 | Tablet bits | `TABLET_BITS`, 12. A node whose tablets are cut otherwise refuses the page by name, so a later split of tablets is a value here and not a frame; since F140 such a page is read no further than its head, since the bitmap's length follows the bits |
@@ -211,7 +211,7 @@ where it lies, never copied first.
 | --- | --- | --- |
 | 0..4 | Length | The root's bytes, its padding apart: ~~at most 64 KiB unless the chunk holds one row~~ in an answer in rows ~~at most 64 KiB unless the chunk holds one row~~ about 64 KiB, filled by what its rows hold where they lie, since a chunk's size is known only once it is made ([F143](../../features/scan-rows.md)), and held by a client to its body alone; in one in partitions bounded by its body alone, since the walk hands an archived partition out whole and cuts a piece at a step's 64 KiB in memory and a row past it ([F132](../../features/whole-partitions-in-answers.md#design-choices)) |
 | 4..8 | Rows | The rows in it |
-| 8 | Kind | 1 rows (`GetRows<P>`), 2 a whole partition, 3 a piece of a sorted partition; rows only in an answer in rows, the others only in one in partitions |
+| 8 | Kind | 1 rows (`GetRows<P>`), 2 a whole partition, 3 a piece of a sorted partition; rows only in an answer in rows, the others only in one in partitions. Since M26 4, a listing's entries (`GetRows<ListedObject>`), only in a listing's answer ([F158](../../features/bucket-listing-on-the-shard.md)) |
 | 9 | Flags | Bit 0 `THROUGH`: a partition's last row is in this chunk; bit 1 `MORE`: a piece with more of its partition after it. Every other bit zero |
 | 10..16 | Reserved | Zero |
 | 16..24 | Through | With `THROUGH`, the last key whose rows end in this chunk: ascending chunk by chunk, never past `reached` |
@@ -228,8 +228,9 @@ to another stream's frame between a page's ([W7](isolation.md#network)).
 
 #### Refusals and malformed frames
 
-As built ([F144](../../features/scan-pages-on-the-wire.md)), in this order: a listing or other tablet
-bits (`InvalidRequest`), a table the schema does not have (`UnknownOperation`), a bucket's generated
+As built ([F144](../../features/scan-pages-on-the-wire.md)), in this order: ~~a listing or~~ other tablet
+bits (`InvalidRequest`), and since M26 a listing with a spec, in partitions or as an aggregate (`InvalidRequest`), a
+listing then judged by its bucket ([F158](../../features/bucket-listing-on-the-shard.md#on-the-shard)), a table the schema does not have (`UnknownOperation`), a bucket's generated
 table (`GeneratedTable`), then those below, a spec that is not its table's (`InvalidRequest`, by name
 and not by ending the connection), and one more page than a connection may have in flight, eight
 (`Shedding`). A page under an id its connection has in flight is told `InvalidRequest` and its

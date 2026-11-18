@@ -57,13 +57,14 @@ use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow, PARTIT
 use shoal_proto::shared::placement::{tablet_of, TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
+use shoal_proto::shared::listing::{listing_fingerprint, ListedObject};
 use shoal_proto::shared::protocol::scan::{
-    PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
+    ListingPage, PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
     ScanPage, ScanTarget, ScanToken, TabletSet, TokenError, CLIENT_CAP_SCANS, CLIENT_CAP_SCAN_AGGREGATES,
     SCAN_MAX_CURSORS, SCAN_PAGES_A_CONNECTION,
 };
 use shoal_proto::shared::protocol::ProtocolError;
-use shoal_proto::shared::identity::{NodeId, TableId};
+use shoal_proto::shared::identity::{BucketId, NodeId, TableId};
 use shoal_proto::shared::scan_lanes::Prefer;
 use shoal_proto::shared::queries::{ScanSpec, ShqlScan, TableScan};
 use shoal_proto::shared::responses::ArchivedGetRows;
@@ -593,9 +594,32 @@ fn read_partial(
     Ok(vec![partial])
 }
 
+/// Read a listing's page into its entries, refusing all of it unless every chunk is of entries and
+/// every entry one a put could have made ([F159](../../../../docs/src/features/client-listing.md))
+///
+/// # Arguments
+///
+/// * `body` - The page's body, in a buffer aligned to sixteen
+/// * `expect` - What the answer's head says of it, and what its page may hold
+///
+/// # Errors
+///
+/// A body that is not what its answer describes, none of its entries handed out.
+fn read_listing(body: AlignedVec, expect: &PageExpect) -> Result<Vec<ListedObject>, Errors> {
+    ListingPage::read(body, expect)?
+        .into_entries()
+        .map_err(|error| Errors::Config(format!("a listing's entry could not be read: {error}")))
+}
+
 /// The table a scan reads and what it asks of each row, with the row's type erased
 struct ScanOf<T> {
-    /// The table
+    /// What its pages name: a table, or a bucket's listing
+    /// ([F159](../../../../docs/src/features/client-listing.md))
+    kind: ScanTarget,
+    /// The identity its pages name: the table's, or a listing's bucket's
+    target: u64,
+    /// The table, which its pages are routed and their floors kept by: a listing's bucket's
+    /// `ObjectMeta`
     table: TableId,
     /// The table's name
     table_name: &'static str,
@@ -617,6 +641,8 @@ impl<T> Clone for ScanOf<T> {
     /// The same scan again
     fn clone(&self) -> Self {
         ScanOf {
+            kind: self.kind,
+            target: self.target,
             table: self.table,
             table_name: self.table_name,
             spec: self.spec.clone(),
@@ -896,6 +922,8 @@ impl<S: QuerySupport> Shoal<S> {
     {
         let spec = scan.spec();
         self.scan_of(ScanOf {
+            kind: ScanTarget::Table,
+            target: TableScan::<R, P>::table().0,
             table: TableScan::<R, P>::table(),
             table_name: TableScan::<R, P>::table_name(),
             plain: spec.is_plain(),
@@ -947,6 +975,8 @@ impl<S: QuerySupport> Shoal<S> {
             Err(why) => Err(why.to_owned()),
         };
         self.scan_of(ScanOf {
+            kind: ScanTarget::Table,
+            target: TableScan::<R, R>::table().0,
             table: TableScan::<R, R>::table(),
             table_name: TableScan::<R, R>::table_name(),
             plain: false,
@@ -984,6 +1014,60 @@ impl<S: QuerySupport> Shoal<S> {
         self.aggregate(scan, aggregates).resume_from(token)
     }
 
+    /// List a bucket by its identity: every live object of it, once each, as its fields and none of
+    /// its bytes, in no order across tablets
+    /// ([F159](../../../../docs/src/features/client-listing.md))
+    ///
+    /// What [`Objects::list`](super::objects::Objects::list) and a bucket's handle list through, for a
+    /// caller that holds a bucket's id and not its marker. A listing reads at `Quorum` unless its level
+    /// is named, so it lists every object whose put was acknowledged before it began and none whose
+    /// delete was. A bucket this client's schema does not declare is refused by name at its start.
+    ///
+    /// # Arguments
+    ///
+    /// * `bucket` - The bucket's identity
+    pub fn listing(&self, bucket: BucketId) -> ScanBuilder<'_, S, ListedObject> {
+        self.listing_as(bucket, None, read_listing)
+    }
+
+    /// List a bucket, each object read by a reader of a listing's pages (F159)
+    ///
+    /// # Arguments
+    ///
+    /// * `bucket` - The bucket's identity
+    /// * `limit` - The most objects it hands out, if it is held to any
+    /// * `read` - What reads each page's body into what the listing hands out
+    fn listing_as<T>(
+        &self,
+        bucket: BucketId,
+        limit: Option<u64>,
+        read: fn(AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>,
+    ) -> ScanBuilder<'_, S, T> {
+        // the bucket's object table, which its pages are routed by and its listing reads
+        let ops = S::object_queries(bucket);
+        let (table, table_name, spec) = match ops {
+            Some(ops) => (TableId::of(ops.object_table()), ops.name(), Ok(Vec::new())),
+            // refused by name at its start, before anything is sent
+            None => (
+                TableId(0),
+                "?",
+                Err(format!("this client's schema declares no bucket with the identity {bucket}")),
+            ),
+        };
+        self.scan_of(ScanOf {
+            kind: ScanTarget::Listing,
+            target: bucket.0,
+            table,
+            table_name,
+            spec,
+            plain: false,
+            partitions: false,
+            limit,
+            read: PageReader::Rows(read),
+            terms: None,
+        })
+    }
+
     /// Scan a table by a statement parsed from SHQL, each row handed out as its values
     ///
     /// # Arguments
@@ -997,6 +1081,8 @@ impl<S: QuerySupport> Shoal<S> {
             Some(_) => Err("a SCAN of aggregates hands out a total, not rows: ask it with aggregate_shql".to_owned()),
         };
         self.scan_of(ScanOf {
+            kind: ScanTarget::Table,
+            target: scan.table.0,
             table: scan.table,
             table_name: scan.table_name,
             // a parsed scan names no filter exactly when its spec is the plain one; it is asked
@@ -1048,6 +1134,8 @@ impl<S: QuerySupport> Shoal<S> {
             ),
         };
         self.scan_of(ScanOf {
+            kind: ScanTarget::Table,
+            target: scan.table.0,
             table: scan.table,
             table_name: scan.table_name,
             plain: false,
@@ -1316,11 +1404,19 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
     /// a filter or a projection.
     fn identity(&self, cluster: Uuid, level: Option<ReadLevel>) -> Result<(ScanIdentity, Vec<u8>), Errors> {
         let what = &self.what;
+        // what this scan cannot ask is refused first, by its own name: a listing of a bucket this
+        // client's schema does not declare names no table to look up
+        let spec = what.spec.clone().map_err(Errors::Config)?;
         let Some(fingerprint) = S::table_fingerprint_of(what.table) else {
             return Err(Errors::Config(format!(
                 "this client's schema has no table {}",
                 what.table_name
             )));
+        };
+        // a listing's is its bucket's rows' and its entries' layout together (F158)
+        let fingerprint = match what.kind {
+            ScanTarget::Table => fingerprint,
+            ScanTarget::Listing => listing_fingerprint(fingerprint),
         };
         // partitions are a scan of whole rows' alone, refused here before a node refuses it
         if what.partitions && !what.plain {
@@ -1334,7 +1430,6 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
                 "an aggregate is answered as partials, never in partitions or under a limit".to_owned(),
             ));
         }
-        let spec = what.spec.clone().map_err(Errors::Config)?;
         let body = if what.terms.is_some() {
             ScanBody::Aggregate
         } else if what.partitions {
@@ -1343,12 +1438,12 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
             ScanBody::Rows
         };
         let identity = ScanIdentity {
-            kind: ScanTarget::Table,
+            kind: what.kind,
             level,
             body,
             // a standalone node is no cluster's, and is named nil
             cluster,
-            target: what.table.0,
+            target: what.target,
             fingerprint,
             // an aggregate's terms are its digest's too, so a token resumes the terms it was folded over
             spec_digest: ScanIdentity::spec_digest_of(&spec, what.terms.as_deref().unwrap_or_default()),
@@ -1424,6 +1519,9 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         // a cluster's scan reads at one level throughout, its table's policy unless named, resolved
         // once here so a policy changed under it changes none of its pages (Q38)
         let level = match &routes {
+            // a listing reads at `Quorum` unless asked otherwise, so it lists every object whose put was
+            // acknowledged before it began and none whose delete was, whatever the table's policy (F159)
+            Some(_) if self.what.kind == ScanTarget::Listing => Some(self.level.unwrap_or(ReadLevel::Quorum)),
             Some(routes) => Some(self.level.unwrap_or(if routes.strong_reads(self.what.table) {
                 ReadLevel::Quorum
             } else {

@@ -32,7 +32,7 @@ use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::steps::{Steps, STEP};
 use crate::server::ServerError;
 use crate::shared::partitions::{ArchivedPartition, PartitionedRow};
-use crate::shared::protocol::scan::{padding_of, ChunkHead, CHUNK_HEAD_LEN};
+use crate::shared::protocol::scan::{padding_of, ChunkHead, ChunkKind, CHUNK_HEAD_LEN};
 use crate::shared::queries::ScanSpec;
 use crate::shared::responses::{GetRows, RowGroup};
 use crate::shared::row_ref::RowRef;
@@ -49,27 +49,27 @@ static PADDING: [u8; 16] = [0u8; 16];
 #[derive(Debug, Default)]
 pub struct RowsBody {
     /// Each chunk's head, encoded
-    heads: Vec<[u8; CHUNK_HEAD_LEN]>,
+    pub(super) heads: Vec<[u8; CHUNK_HEAD_LEN]>,
     /// Each chunk's root, a get's answer of some rows
-    roots: Vec<AlignedVec>,
+    pub(super) roots: Vec<AlignedVec>,
     /// The body's bytes, heads and padding included
-    len: u64,
+    pub(super) len: u64,
     /// The rows it hands out
-    rows: u64,
+    pub(super) rows: u64,
     /// The distinct partitions its rows came from
-    partitions: u32,
+    pub(super) partitions: u32,
     /// The last partition a row of it came from
-    last: Option<u64>,
+    pub(super) last: Option<u64>,
     /// The rows read to make it, before the filter
-    rows_read: u64,
+    pub(super) rows_read: u64,
     /// The partitions read to make it, those the filter left nothing of among them
-    partitions_read: u32,
+    pub(super) partitions_read: u32,
     /// The last partition read
-    last_read: Option<u64>,
+    pub(super) last_read: Option<u64>,
     /// What its chunks drew from the scan budget, given back when it is dropped
-    drawn: Vec<Permit>,
+    pub(super) drawn: Vec<Permit>,
     /// The bytes of work its page's steps were told of while it was made
-    stepped: u64,
+    pub(super) stepped: u64,
     /// Where it stood at the last partition it holds whole, which a page shed part way is cut
     /// back to ([item 389](../../../../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md))
     whole: Whole,
@@ -184,7 +184,7 @@ impl RowsBody {
     /// # Arguments
     ///
     /// * `key` - The last partition of the tablet being written it holds whole, none at its start
-    fn mark_whole(&mut self, key: Option<u64>) {
+    pub(super) fn mark_whole(&mut self, key: Option<u64>) {
         self.whole = Whole {
             chunks: self.heads.len(),
             drawn: self.drawn.len(),
@@ -419,7 +419,7 @@ where
             limit: budget.limit(),
         }));
     }
-    let mut permit = match budget.draw_until(room, DRAW_WAIT, given_up).await {
+    let permit = match budget.draw_until(room, DRAW_WAIT, given_up).await {
         Ok(permit) => permit,
         Err(shed) => return Ok(Err(shed)),
     };
@@ -440,36 +440,97 @@ where
     let root = rkyv::to_bytes::<rkyv::rancor::Error>(&got)
         .map_err(|error| ServerError::GlommioGeneric(format!("a scan's rows could not be serialized: {error}")))?;
     drop(got);
-    // what it drew past what it came to goes back, and what it came to past its draw is drawn
-    let held = root.len() as u64 + CHUNK_HEAD_LEN as u64 + 16;
-    let mut more = None;
-    if held > permit.bytes() {
-        match budget.draw_until(held - permit.bytes(), DRAW_WAIT, given_up).await {
-            Ok(extra) => more = Some(extra),
-            Err(shed) => return Ok(Err(shed)),
+    // placed into the body as a chunk of rows
+    let placed = Chunk {
+        root,
+        count,
+        groups: &chunk.groups,
+        through,
+        kind: ChunkKind::Rows,
+    };
+    body.place(placed, permit, budget, steps, given_up).await
+}
+
+/// A chunk made and about to be placed into a page's body: its root, and what its head says of it
+pub(super) struct Chunk<'a> {
+    /// Its root, serialized
+    pub root: AlignedVec,
+    /// The rows in it
+    pub count: usize,
+    /// The partitions its rows came from, in order
+    pub groups: &'a [RowGroup],
+    /// The key it ends, if it ends one
+    pub through: Option<u64>,
+    /// What its root holds
+    pub kind: ChunkKind,
+}
+
+impl RowsBody {
+    /// Place a chunk into the body: what it came to past its draw drawn, or its draw cut to what it
+    /// came to, its head made, its partitions counted once each and a step taken for it
+    ///
+    /// Returns what the scan budget shed, if the chunk came to more than its draw and found no room.
+    ///
+    /// # Arguments
+    ///
+    /// * `chunk` - The chunk
+    /// * `permit` - What its draw before it was made came to
+    /// * `budget` - The node's scan budget
+    /// * `steps` - The page's steps
+    /// * `given_up` - Whether the page's waiter gave it up
+    ///
+    /// # Errors
+    ///
+    /// Fails if the chunk's root is past what a chunk can hold.
+    pub(super) async fn place(
+        &mut self,
+        chunk: Chunk<'_>,
+        mut permit: Permit,
+        budget: &Arc<Budget>,
+        steps: &mut Steps,
+        given_up: &dyn Fn() -> bool,
+    ) -> Result<Result<(), Shed>, ServerError> {
+        let Chunk {
+            root,
+            count,
+            groups,
+            through,
+            kind,
+        } = chunk;
+        // what it drew past what it came to goes back, and what it came to past its draw is drawn
+        let held = root.len() as u64 + CHUNK_HEAD_LEN as u64 + 16;
+        let mut more = None;
+        if held > permit.bytes() {
+            match budget.draw_until(held - permit.bytes(), DRAW_WAIT, given_up).await {
+                Ok(extra) => more = Some(extra),
+                Err(shed) => return Ok(Err(shed)),
+            }
+        } else {
+            permit.shrink_to(held);
         }
-    } else {
-        permit.shrink_to(held);
-    }
-    let length = u32::try_from(root.len())
-        .map_err(|_| ServerError::GlommioGeneric("a scan's chunk of rows is past what a chunk can hold".into()))?;
-    let head = ChunkHead::rows(length, u32::try_from(count).unwrap_or(u32::MAX), through);
-    // the partitions it hands rows of, one that goes on from the chunk before counted once
-    for group in &chunk.groups {
-        if body.last != Some(group.partition) {
-            body.partitions += 1;
-            body.last = Some(group.partition);
+        let length = u32::try_from(root.len())
+            .map_err(|_| ServerError::GlommioGeneric("a scan's chunk is past what a chunk can hold".into()))?;
+        let head = ChunkHead {
+            kind,
+            ..ChunkHead::rows(length, u32::try_from(count).unwrap_or(u32::MAX), through)
+        };
+        // the partitions it hands rows of, one that goes on from the chunk before counted once
+        for group in groups {
+            if self.last != Some(group.partition) {
+                self.partitions += 1;
+                self.last = Some(group.partition);
+            }
         }
+        self.len += CHUNK_HEAD_LEN as u64 + head.padded();
+        self.rows += count as u64;
+        self.heads.push(head.encode());
+        self.drawn.push(permit);
+        self.drawn.extend(more);
+        let made = root.len();
+        self.roots.push(root);
+        // the chunk's work counted into a step, which a scan's page yields at
+        self.stepped += made as u64;
+        steps.take(made).await;
+        Ok(Ok(()))
     }
-    body.len += CHUNK_HEAD_LEN as u64 + head.padded();
-    body.rows += count as u64;
-    body.heads.push(head.encode());
-    body.drawn.push(permit);
-    body.drawn.extend(more);
-    let made = root.len();
-    body.roots.push(root);
-    // the chunk's work counted into a step, which a scan's page yields at
-    body.stepped += made as u64;
-    steps.take(made).await;
-    Ok(Ok(()))
 }

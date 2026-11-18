@@ -173,7 +173,8 @@ pub const SCAN_MAP_REFUSED: u8 = 255;
 pub enum ScanTarget {
     /// A table's rows
     Table = 1,
-    /// A bucket's listing, which no build answers before M26
+    /// A bucket's listing, its target the bucket's id: answered since M26 in entries of its live objects,
+    /// and by no build before it ([F158](../../../../../docs/src/features/bucket-listing-on-the-shard.md))
     Listing = 2,
 }
 
@@ -815,9 +816,9 @@ impl ScanPage {
     /// Why a node refuses this page by name whatever its table, if it does
     ///
     /// What a well formed page can ask that no node of this build serves: tablets cut by another
-    /// count of bits, a listing, a layout this build does not write, a bound past its most. The
-    /// table's own refusals - its grant, its fingerprint, a filter with partitions - are the
-    /// server's, which knows the table.
+    /// count of bits, a listing that asks for more than its entries, a layout this build does not
+    /// write, a bound past its most. The table's own refusals - its grant, its fingerprint, a filter
+    /// with partitions - are the server's, which knows the table.
     #[must_use]
     pub fn refusal(&self) -> Option<(ErrorCode, &'static str)> {
         if u32::from(self.tablet_bits) != TABLET_BITS {
@@ -826,10 +827,12 @@ impl ScanPage {
                 "the scan cuts tablets by another count of bits than this node does",
             ));
         }
-        if self.kind == ScanTarget::Listing {
+        // a listing is answered in entries and takes no filter, projection, partitions or aggregate,
+        // so no spec is read for one (F158)
+        if self.kind == ScanTarget::Listing && (self.body != ScanBody::Rows || !self.spec.is_empty()) {
             return Some((
                 ErrorCode::InvalidRequest,
-                "this node answers no listing of a bucket",
+                "a listing is answered in entries, and takes no filter, projection, partitions or aggregate",
             ));
         }
         // a layout is named exactly when partitions are asked for, which decode held; the

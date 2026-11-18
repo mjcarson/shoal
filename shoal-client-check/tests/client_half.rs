@@ -590,6 +590,48 @@ fn a_client_scans_its_tables_without_an_engine() {
     let _ = drive;
 }
 
+/// A client lists a bucket with no engine linked ([F159](../../docs/src/features/client-listing.md))
+///
+/// There is no node here to list, so that this compiles is the check: a bucket listed by its handle
+/// and by its id, an entry's fields and its ETag read, a page at a time, resumed from a token, and a
+/// listing's entry read from a page of its own kind by the client's reader.
+#[test]
+fn a_client_lists_a_bucket() {
+    use shoal::client::ListedObject;
+    use shoal::shared::objects::BucketRows;
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::{Errors, Shoal};
+    /// Every way a client lists a bucket, never run
+    async fn list(client: &Shoal<CheckDbClient>) -> Result<usize, Errors> {
+        // by its handle, an object at a time, at `One`
+        let mut listing = client.bucket::<Posters>().list().level(ReadLevel::One).start().await?;
+        let mut objects = 0;
+        while let Some(object) = listing.next().await {
+            let object: ListedObject = object?;
+            let _ = (object.etag(), object.path, object.size, object.modified_ms, object.content_type);
+            objects += 1;
+        }
+        // resumed from its checkpoint, by the bucket's id, a page at a time
+        let token = listing.checkpoint();
+        drop(listing);
+        let mut rest = client.objects(Posters::id()).resume_listing(&token)?.start().await?;
+        while let Some(page) = rest.next_page().await {
+            objects += page?.len();
+        }
+        drop(rest);
+        // and by its id alone, cut in parts
+        for part in client.listing(Posters::id()).split(2) {
+            let mut part = part.start().await?;
+            while part.next().await.transpose()?.is_some() {
+                objects += 1;
+            }
+        }
+        Ok(objects)
+    }
+    // naming it is what compiles it
+    let _ = list;
+}
+
 /// A client steps through keys a caller names in a build with no engine
 /// ([F149](../../docs/src/features/key-steps.md))
 ///

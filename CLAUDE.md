@@ -1785,6 +1785,16 @@ cargo test -p shoal-proto --lib a_pages_own_cpu_is_its_shards_summed
 cargo test -p shoal --test scans a_scans_pages_count_their_merges_and_tasks_own_cpu
 SHOAL_SCAN_CPU_DIR=/optane/f157 taskset -c 12-15 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture \
     where_a_scans_cpu_lands
+# a bucket's listing (M26: F158, F159): a scan page of kind 2 naming a bucket's id, admitted by `scan` on the bucket, its
+# fingerprint its `ObjectMeta` table's mixed with `LISTING_LAYOUT`, read by fields records and answered in entries of kind 4
+# (`ListedObject`), a cluster's past wire 21; `client.bucket::<M>().list()` and `Shoal::listing(id)`. The entry, the frames and
+# the reader in shoal-proto, the node's rows and the client's against a node in process, the client half with no engine, and
+# the ignored timing, which sets resident rows captured as their fields beside whole (`faults::capture_resident_whole`)
+cargo test -p shoal-proto --lib -- listing a_listings_page_takes_no_spec a_nodes_listings_are_its_shards_summed
+cargo test -p shoal --test listings
+cargo test -p shoal-client-check --test client_half a_client_lists_a_bucket
+SHOAL_LISTING_DIR=/optane/f158 taskset -c 12-15 cargo test --release -p shoal --test listings -- --ignored --nocapture \
+    what_a_listing_costs_an_entry
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -2914,6 +2924,15 @@ go through `shoal`.**
   is activated (`AGGREGATE_WIRE_VERSION`): **a connection's grant of `CLIENT_CAP_SCAN_AGGREGATES` is judged once, at its
   accept, beside scans** (`ScanAnswers`), a standalone node granting it always, and the read relay ends a connection
   that sends an aggregate's page it was not granted, since a build before it ends one for that body. Wire 20
+- Since [F158](docs/src/features/bucket-listing-on-the-shard.md) a cluster lists a bucket only once wire 21 is activated
+  (`LISTING_WIRE_VERSION`), a standalone node always. A listing is a scan page of kind 2: **its target is the bucket's
+  `BucketId`, never its generated table** (`judge_listing` maps it, a page of kind 1 naming the table still refused
+  `GeneratedTable`), **it is admitted by `scan` on the bucket**, which `read` never grants, and its fingerprint is
+  `listing_fingerprint` of its `ObjectMeta` table's. Its walks read fields alone, a resident row captured as its fields
+  (`EncodeAsk::fields`), and **only `ListedObject::from_archived` makes an entry**, of a live one's fields and never its
+  bytes, metadata or tags, in chunks of kind 4 riding the rows body (`RowsBody::place`). **`LISTING_LAYOUT_VERSION` moves
+  with any change to a `ListedObject`'s archived bytes.** No capability bit: an older build refuses a page of kind 2 by
+  name and keeps its connection. Wire 21
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

@@ -556,6 +556,28 @@ pub fn walk_reads_waiting() -> u64 {
     WALK_READS_WAITING.load(Ordering::Acquire)
 }
 
+/// Whether a page of fields alone captures a resident row whole, as every page did before F158
+static RESIDENT_WHOLE: AtomicBool = AtomicBool::new(false);
+
+/// Have a page of fields alone capture each resident row whole again, inline bytes and all, or stop
+///
+/// Since [F158](../../../docs/src/features/bucket-listing-on-the-shard.md) a listing's resident row of
+/// inline objects is captured as its fields; this puts the capture back as it was, so a measurement
+/// in process sets the two side by side. Process wide: a test that sets it takes a turn.
+///
+/// # Arguments
+///
+/// * `whole` - Whether resident rows are captured whole
+pub fn capture_resident_whole(whole: bool) {
+    RESIDENT_WHOLE.store(whole, Ordering::Release);
+}
+
+/// Whether a page of fields alone captures its resident rows whole, as a test asked
+#[must_use]
+pub fn resident_whole() -> bool {
+    RESIDENT_WHOLE.load(Ordering::Acquire)
+}
+
 /// How many draws of a scan's chunks of rows go on before one is shed, plus one; zero for none
 static ROW_CHUNK_SHED_IN: AtomicU64 = AtomicU64::new(0);
 

@@ -48,8 +48,11 @@ and the ordered one designed for its gate.
 
 ### A listing is a scan with a target
 
-**`client.bucket::<M>().list()` drives a scan of the bucket's `ObjectMeta`** with the target
-`BucketListing`, through the same frames, the same driver and the same reader as any scan
+**Built** (2026-11-18) as [F158](../../features/bucket-listing-on-the-shard.md), the node's half, and
+[F159](../../features/client-listing.md), the client's; M26 is delivered once its exit is run on the lab.
+
+**`client.bucket::<M>().list()` drives a scan of the bucket's `ObjectMeta`** with ~~the target
+`BucketListing`~~ a page of kind 2, `Listing`, naming the bucket's id, through the same frames, the same driver and the same reader as any scan
 ([W4](cursor-and-pages.md), [W6](distribution.md), [W5](tablet-reader.md)). Naming the generated table
 is still refused at the front door; a listing is the one way in, and it reaches only what a listing
 answers. The shard reads each row's entries and keeps:
@@ -76,7 +79,7 @@ sequenceDiagram
     participant C as client calling bucket.list()
     participant S as hosting shard
     participant M as its ObjectMeta tablets
-    C->>S: ScanPage: target BucketListing(Posters), tablets, floors
+    C->>S: ScanPage: kind 2 Listing, Posters' id, tablets, floors
     Note over S: admit: the bucket's scan grant, the scan class
     opt Quorum, a group's first page
         Note over S: one barrier from the group's leader
@@ -101,8 +104,9 @@ copy's committed state, and may miss a recent put.
 
 ### On the wire
 
-A listing rides the scan frames, its target `BucketListing` with the bucket's id and fingerprint
-([W4](cursor-and-pages.md#the-request-scanpage)). It is not a new kind of `ObjectOp`: that head
+A listing rides the scan frames, ~~its target `BucketListing` with the bucket's id and fingerprint~~ a page of kind 2
+naming the bucket's id, with the listing's fingerprint, its table's mixed with the entries' layout
+([W4](cursor-and-pages.md#the-request-scanpage), [F158](../../features/bucket-listing-on-the-shard.md#on-the-wire)). It is not a new kind of `ObjectOp`: that head
 describes one object and has no room for tablets, cursors or floors, and a second paging scheme would
 be a second set of invariants.
 
@@ -142,8 +146,11 @@ reader reads. M26's listing asks its pages for fields alone (`WalkAsk::fields_on
 record where it has one, its whole record where it has none, and the whole record again where its fields record is
 lost or corrupt, counted. A page's rows reach the object layer only as `ListedEntry`s, which no commit takes. On the
 Optane, in process, a page a tablet read 842 device bytes an entry against 17,179 whole at 16 KiB, and 691 against
-1,670 at 1 KiB ([its performance](../../features/listing-fields-apart.md#performance)). A listing's resident rows are
-handed out whole, which costs no read; whether its answer strips them is M26's.
+1,670 at 1 KiB ([its performance](../../features/listing-fields-apart.md#performance)). ~~A listing's resident rows are
+handed out whole, which costs no read; whether its answer strips them is M26's.~~ Since
+[F158](../../features/bucket-listing-on-the-shard.md#on-the-shard) a page of fields alone captures a resident row as its
+fields too, and a listing's answer carries entries alone: in process a resident listing of 16 KiB objects ran 1.37 times
+as fast as with its rows captured whole, copying 320 bytes an entry off its loop against 16,744.
 
 ### Where it is used
 
