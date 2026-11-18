@@ -8,9 +8,6 @@ nodes:
   - id: "coordinated-scan"
     title: "A scan coordinated by a node, for thin clients"
     docs: ["../milestones.md#beside-the-gates"]
-  - id: "scan-executors"
-    title: "Scan work on executors of its own"
-    docs: ["../milestones.md#beside-the-gates", "../isolation.md#cpu"]
 ---
 # After M25
 

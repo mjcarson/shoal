@@ -93,7 +93,9 @@ capture's size, under *Found on the way, any time*. M26 waits on nothing but M25
 pushed to the shards are under way since 2026-11-17**~~ **Aggregates pushed to the shards are done** (2026-11-17,
 [F156](../../features/shard-aggregates.md)), drawn down to their steps under
 [Aggregates pushed to the shards](#aggregates-pushed-to-the-shards), with items 429 and 430, found and fixed on the
-way. Its lab leg filed O187 under *Found on the way, any time*.
+way. Its lab leg filed O187 under *Found on the way, any time*. **Scan work on executors of its own is under way
+since 2026-11-18**, Q37 asked again, drawn down to its steps under
+[Scan work on executors of its own](#scan-work-on-executors-of-its-own).
 
 **The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
 on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node
@@ -771,6 +773,56 @@ less of a scan through client pages than of X38's walk, below its own share
 
 ```reef
 focus = "aggregates"
+direction = "LR"
+page = "whole-plan.md"
+```
+
+## Scan work on executors of its own
+
+Taken up on 2026-11-18, the second of the three pieces of work after M25, its plan approved the same day with the user
+asking for it built and committed. It asks [Q37](contract.md#questions-to-answer) again: whether a scan's work stays on
+the table shards, under its paces, or moves to executors of its own.
+
+**Why now.** Every scan the lab ran since M23 was held by its device's share of busy time or its link's share, never by
+cpu, and beside those the cell kept W7's budget. One kind of scan was held by neither: a scan of resident rows with a
+filter or a projection, which reads every row and sends almost nothing. On titan it read about 430,000 rows a second,
+kept every shard about 37% busy against the control's 8%, and moved the cell's read p99 3.19 times
+([link-pace.md](link-pace.md#the-sweep)). That sweep's own figures put about 1.35 µs a row on the loops' capture and
+encode steps and about 2 µs more on the shards elsewhere, most of it the page's work on its rows in the scan queue.
+
+**The seam.** A page's task asks its shard's loop for each tablet's walk and then validates, filters, projects and
+encodes the rows the walk handed it, or folds them into an aggregate's partial
+([W5](tablet-reader.md#5-fold-filter-project-and-encode-in-the-scan-queue) wrote those functions to take owned bytes
+for this reason). Everything the task holds crosses threads, so it can run elsewhere while its walks stay where the
+rows are.
+
+Three things were decided with it:
+
+- **What moves.** The page's task, carrying its rows' validation, filter, projection and encoding and an aggregate's
+  folds. The walk stays on the shards: its reads, its merge and folds, and its resident partitions' copies on the loop.
+  A walk on executors of its own, with files of its own, is planned only if a measurement shows the walk binds.
+- **Build, then measure**, as [F139](../../features/io-workers-off-the-shards.md) was: an opt-in,
+  `resources.scan_cpus`, naming no cpu by default, so a node's scans stay on its shards unless an operator gives
+  them a cpu. Where a scan's cpu lands is measured in process first, and the lab judges it by a rule written before
+  the run.
+- **Two lab legs**, side against side over four rounds, predictions written first: titan alone on M24's exit
+  harness, the cell beside a filtered, a projected and a paced scan of resident rows and the scans alone; and the
+  cluster on M23's harness, the cell beside whole scans of Big and Keyword.
+
+**What an executor costs**, asked by the user before the plan was approved:
+
+- A cpu thread, never a shard's: a scan cpu a shard holds is refused by name. On M23's layout of the lab the control
+  core's other thread is idle, and where none is free an operator lowers `cores`.
+- On the Zen1 hosts a free thread shares its core with something, the control thread or a shard, which the lab's
+  cell figures include.
+- Next to nothing idle: an executor parks on its ring, and its ring memory, a few MiB, comes out of `node_memory`.
+- A wake across cores each way a tablet; [X41](answer-hop-priced.md) priced a hop of a page's bytes at about 1.07
+  times its cpu.
+- A rate cap: one executor's cpu caps a scan's work on its rows, where on the shards it spreads over every shard.
+  The lab reads it with the scans alone.
+
+```reef
+focus = "scan-executors"
 direction = "LR"
 page = "whole-plan.md"
 ```
