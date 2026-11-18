@@ -29514,6 +29514,38 @@ fn fail_with_admission_held(cluster: &mut Cluster, wait: Duration) -> Result<(),
     Ok(())
 }
 
+/// Every placement group a leading copy holds whose missed record names a stripe, with its positions,
+/// so a row whose puts left a position missed says which, and on what device (item 369)
+///
+/// # Arguments
+///
+/// * `cluster` - A cluster of three nodes
+fn missed_records(cluster: &mut Cluster) -> Result<Vec<String>, FixtureError> {
+    let mut found = Vec::new();
+    for node in 0..3 {
+        // every group this node's copies hold a placement state for, from each shard
+        let groups = cluster.node_mut(node).command("PLACEMENT")?;
+        for (id, group) in groups["ok"].as_object().into_iter().flatten() {
+            // a leader's copy alone, which the pool's figures count
+            if group["leads"] != true {
+                continue;
+            }
+            for entry in group["placement"]["groups"].as_array().into_iter().flatten() {
+                // a placement group whose record names a stripe, kept whole: its positions and its record
+                let missed = entry[1]["record"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|part| part["stripes"].as_array().is_some_and(|stripes| !stripes.is_empty()));
+                if missed {
+                    found.push(format!("node {node}, group {id}: {entry}"));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// A placement group that holds nothing moves off a failed device without an arrival's slot, so no
 /// put after the moves places on it (item 250)
 ///
@@ -29541,6 +29573,8 @@ async fn an_empty_group_moves_off_a_failed_device_without_a_slot() -> Result<(),
         let put = put_when_ready(&client, &format!("after-{index}.bin"), &object_bytes(1 << 20, 1300 + index), Duration::from_secs(60)).await?;
         objects.insert(put.object);
     }
+    // what the puts left missed, read before a rebuild can mend it, to name it if the count moved (item 369)
+    let missed_at_puts = missed_records(&mut cluster)?;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let on_failed: Vec<u128> = chunk_labels_on(&cluster, 2, "d0")
         .keys()
@@ -29549,7 +29583,17 @@ async fn an_empty_group_moves_off_a_failed_device_without_a_slot() -> Result<(),
         .collect();
     assert!(on_failed.is_empty(), "{} puts after the moves placed a chunk on the failed device", on_failed.len());
     let after = marked(&admin_read(&mut cluster, 0, "PoolStatus")?);
-    assert_eq!(after, before, "16 puts after the moves left {} positions missed", after - before);
+    // a position missed is named with its group's positions and the failed device, so a slow holder is told
+    // apart from a put placed on the failed device (item 369)
+    if after != before {
+        let failed = device_id(&cluster, 2, "d0");
+        let missed_now = missed_records(&mut cluster)?;
+        panic!(
+            "16 puts after the moves left {} positions missed; the failed device is {failed}; missed as the puts \
+             ended: {missed_at_puts:#?}; missed now: {missed_now:#?}",
+            after - before
+        );
+    }
     Ok(())
 }
 

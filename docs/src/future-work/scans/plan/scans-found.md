@@ -287,6 +287,12 @@ nodes:
     description:
       why: "A row a get left resident as its archive's bytes is shared whole by a listing's page, so its inline bytes count against the page's work and draw: at 16 KiB 78 pages against 23."
       what: "A listing of recently read rows costs its pages no more than one of rows captured as their fields, by one of three ways measured beside the cell first."
+  - id: "I432"
+    title: "Item 432: a fixture cluster's initialization finds no control leader under load"
+    docs: ["../../../appendix/known-issues.md#432-a-fixture-clusters-initialization-under-load-finds-no-control-leader-for-fifteen-seconds-both-voters-reachable"]
+    description:
+      why: "Under a workspace run's load a fixture cluster of two voters, both reachable, elected no control leader for the fifteen seconds its initialization is asked again for, three times in three rows since the last fix of the kind."
+      what: "The fixture prints every voter's control metrics when its initialization finds no leader, the rows that met it are looped with their logs kept, and the cause is fixed."
   - id: "I428"
     title: "Item 428: a slim capture keeps every member's scan figures"
     docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]
