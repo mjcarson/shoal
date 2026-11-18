@@ -535,8 +535,12 @@ found).
   accepts, behind wire 20, typed and as SHQL's `SCAN COUNT(*) ... FROM`. Items 429 and 430 were found and fixed
   with it.
 - **A scan coordinated by a node**, for a client that is not Rust ([Q42](contract.md#questions-to-answer)).
-- **Scan work on executors of their own**, Q37 asked again then ([W7](isolation.md#cpu)); X17's and
-  X18's cpu a partition at a ceiling's rate gave no reason to move it sooner.
+- ✅ **Scan work on executors of their own**, Q37 asked again then ([W7](isolation.md#cpu)); X17's and
+  X18's cpu a partition at a ceiling's rate gave no reason to move it sooner. **Settled** (2026-11-18,
+  [X42](scan-executors-priced.md)): measured, not taken. A page's task, the part an executor of its own could run, was
+  a tenth of a resident scan's cost to its shards and a twentieth of an archived one's, so a scan's work stays on its
+  shards ([Q37's record](contract.md#q37-asked-again-scan-work-stays-on-the-shards-2026-11-18)), and
+  [F157](../../features/scan-cpu-by-part.md)'s figures that found it stay.
 
 **Before M26**, decided by [X19](spikes.md#x19-the-edges), which prices a listing's bytes, ✅ **required** since
 2026-11-07, with the user:

@@ -1039,7 +1039,7 @@ impl Walks {
     }
 
     /// Count a scan page's task's own cpu on this shard
-    /// ([F157](../../../../docs/src/features/scan-executors.md))
+    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
     ///
     /// # Arguments
     ///

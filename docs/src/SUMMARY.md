@@ -221,6 +221,7 @@
   - [F154. The bench scans through client pages](features/bench-client-scans.md)
   - [F155. A listing's fields kept apart from inline bytes](features/listing-fields-apart.md)
   - [F156. Aggregates pushed to the shards](features/shard-aggregates.md)
+  - [F157. A scan's cpu by its part](features/scan-cpu-by-part.md)
 
 # Direction
 
@@ -343,6 +344,7 @@
       - [X39. The next cursor sent ahead, priced](future-work/scans/cursor-sent-ahead.md)
       - [X40. Saved positions between pages, priced](future-work/scans/saved-positions-priced.md)
       - [X41. A scan answer's hop between shards, priced](future-work/scans/answer-hop-priced.md)
+      - [X42. Scan work on executors of its own, priced](future-work/scans/scan-executors-priced.md)
     - [Milestones](future-work/scans/milestones.md)
       - [M23's exit on the lab](future-work/scans/m23-exit.md)
       - [M24's exit on the lab](future-work/scans/m24-exit.md)

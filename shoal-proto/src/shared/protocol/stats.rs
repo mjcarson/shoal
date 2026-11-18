@@ -1730,7 +1730,7 @@ pub struct WalkClassFigures {
     /// The pages' merges' and their wave readers' own cpu on their shards, in nanoseconds: every
     /// poll of a page's merge, folds and reads in its shard's scan or medium queue, apart from its
     /// loop steps, which `captures` and `encodes` count
-    /// ([F157](../../../../docs/src/features/scan-executors.md)); zero from a build before it
+    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md)); zero from a build before it
     pub merge_cpu_ns: u64,
     /// The scan pages' tasks' own cpu on their shards, in nanoseconds: each tablet's walk asked and
     /// waited for, and the rows it handed validated, held to the filter, projected and encoded, or
@@ -3376,7 +3376,7 @@ mod tests {
 
     /// The pages' own cpu off their loops, their merges' and their tasks', is every shard's summed,
     /// and a class's figures from a build before it read as none of it
-    /// ([F157](../../../../docs/src/features/scan-executors.md))
+    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
     #[test]
     fn a_pages_own_cpu_is_its_shards_summed() {
         // two shards' scan classes, and a driver's merge

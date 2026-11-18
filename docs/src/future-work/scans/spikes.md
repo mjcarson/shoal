@@ -48,6 +48,7 @@ filesystem.
 | ✅ X39 | The next cursor sent ahead, priced, [reported](cursor-sent-ahead.md): measured, not taken | Whether W4's later gain is kept, by the user's decision of 2026-11-15 | Items 386 and 388 | ~~A day to build, half a day on the lab~~ Done 2026-11-15 |
 | ✅ X40 | Saved positions between pages, priced, [reported](saved-positions-priced.md): built as F150 | Whether W5's optional row is built | M24 | ~~An afternoon~~ Done 2026-11-15 |
 | ✅ X41 | A scan answer's hop between shards, priced, [reported](answer-hop-priced.md): measured, not taken | Whether W6's hand-off is built | M24 | ~~An afternoon to build, half a day on the lab~~ Done 2026-11-15, in process |
+| ✅ X42 | Scan work on executors of its own, priced, [reported](scan-executors-priced.md): measured, not taken | Q37, asked again after M25 | M25, F157's figures | Done 2026-11-18, in process |
 
 ## The spikes
 
@@ -272,6 +273,28 @@ nothing has priced a scan's.
 | **Records** | By kind of write: the cpu a gibibyte, its share of a core at the scan's rate, and the scan's rate |
 | **Depends on** | M24, done |
 | **Cost** | An afternoon to build, half a day on the lab. A guess |
+
+### X42. Scan work on executors of its own, priced
+
+**Reported 2026-11-18** ([the record](scan-executors-priced.md)): **measured, not taken.** In process on europa, a scan
+page's task, what an executor of its own could run, was 8 to 11% of a resident scan's cost to its shards' threads and
+3 to 5% of an archived one's; the loop's encode steps were about half of a resident scan's and the walk's merge about a
+quarter. No scan executor is built, and Q37 is settled: a scan's work stays on its table shards.
+
+Taken up on 2026-11-18 as a feature, scan work on executors of its own, after M25 as the plan placed it, and made a spike
+at its second step, which measured first where a scan's cpu lands and found the answer there. The plan's lab legs, the
+cell beside titan's resident scans and Big and Keyword across the cluster with a scan executor on each node, were not
+run.
+
+| Field | |
+| --- | --- |
+| **Question** | How much of a scan's cpu on its table shards could an executor of its own take off them, as Q37 asks again after M25? |
+| **What would change the design** | Written into the plan before the measurement: if a page's task, the part an executor of its own runs, is under a fifth of a scan's cpu on its shards on every way of reading a table, the build stops and the choice goes to the user. It was, and the user settled Q37 on it |
+| **Method** | [F157](../../features/scan-cpu-by-part.md)'s figures, a page's loop steps, merge and readers and task each by its own cpu, beside every thread's time on its cpu: a standalone node in process on europa, two shards, 200,000 rows of a kibibyte read four ways, resident and archived, three runs a way (`where_a_scans_cpu_lands`) |
+| **Where** | europa, its Optane |
+| **Records** | Each part's cpu a row, the shards' threads' a row, and the task's share of them |
+| **Depends on** | M25, done; F157 |
+| **Cost** | A morning |
 
 ## What has to be on the record before each gate
 

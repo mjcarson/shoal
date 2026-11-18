@@ -576,7 +576,7 @@ pub struct WalkRows {
     /// at it (F142)
     pub full: bool,
     /// Its wave readers' own cpu by the page's end, in nanoseconds, which its merge's own is counted
-    /// beside ([F157](../../../../docs/src/features/scan-executors.md))
+    /// beside ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
     pub reader_cpu_ns: u64,
 }
 

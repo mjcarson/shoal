@@ -19,7 +19,8 @@ decisions were taken with the user on 2026-10-29, after X20:
 - **The goal is the ceiling, reached cheaply**: few device reads and little cpu a partition. What
   ScyllaDB reads past the ceiling stays [X18](spikes.md#x18-table-reads-paced-by-idle-time)'s ceiling
   and [Q37](contract.md#questions-to-answer)'s cores of their own to decide, priced by the
-  foreground's tail.
+  foreground's tail. Q37 was asked again after M25 and settled on the shards
+  ([X42](scan-executors-priced.md), 2026-11-18).
 
 It is W42 because W numbers are shared by the future work's plans and never reused
 ([Future work](../overview.md#numbering)).
@@ -291,7 +292,10 @@ own. Both say that work at that rate on the shards costs the foreground. Whether
 a scan past its ceiling is X18's, which now measures against a walk fast enough to reach it, and
 states the ceiling in device time as well as bytes: at one record a read, 100 MiB a second is about
 100,000 reads, half a 970 EVO's; in runs of twelve records, about 8,400. Whether a scan at a device's
-full speed gets cores of its own is Q37's, asked again after M25 as it was.
+full speed gets cores of its own is Q37's, asked again after M25 as it was. **Asked and settled on the shards**
+([X42](scan-executors-priced.md), 2026-11-18): the part of a scan an executor of its own could run, its page's work
+on its rows, is a tenth of a resident scan's cost to its shards, and the loop's encode steps and the walk's merge, which
+hold most of it, stay with the rows they read.
 
 ## Alternatives rejected
 

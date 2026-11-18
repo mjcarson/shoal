@@ -1,0 +1,372 @@
+//! Where a scan's cpu lands on its node, part by part
+//! ([F157](../../docs/src/features/scan-cpu-by-part.md)): the measurement that priced scan work on
+//! executors of its own and asked Q37 again
+//! ([X42](../../docs/src/future-work/scans/scan-executors-priced.md))
+
+use deepsize2::DeepSizeOf;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::client::Shoal;
+use shoal::server::conf::Conf;
+use shoal::shared::protocol::stats::ScanFigures;
+use shoal::storage::FileSystem;
+use shoal::tables::PersistentUnsortedTable;
+use shoal::ShoalPool;
+use shoal_derive::{db, ShoalProjection, ShoalUnsortedTable};
+use std::time::{Duration, Instant};
+
+mod utils;
+
+use utils::TestError;
+
+/// An item of about a kibibyte, which a scan can filter on its kind and project to its title
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "ExecDb")]
+pub struct Item {
+    /// The partition key
+    #[shoal(partition)]
+    pub id: u64,
+    /// One of a hundred kinds, which a scan can filter on and an aggregate sum
+    #[shoal(filter, aggregate)]
+    pub kind: u32,
+    /// Its title
+    pub title: String,
+    /// Some bytes, so a row has a size
+    pub body: String,
+}
+
+/// An item's title alone
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, Eq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "Item")]
+pub struct ItemTitle {
+    /// The item
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its title
+    pub title: String,
+}
+
+/// A schema of one table
+#[db]
+pub struct ExecDb {
+    /// The table the scans read
+    #[shoal(projections(ItemTitle))]
+    pub items: PersistentUnsortedTable<Item, FileSystem>,
+}
+
+/// An item of a kind its id gives, a hundred kinds in turn
+///
+/// # Arguments
+///
+/// * `id` - The item
+fn item(id: u64) -> Item {
+    Item {
+        id,
+        // truncation cannot happen: the remainder is under a hundred
+        #[allow(clippy::cast_possible_truncation)]
+        kind: (id % 100) as u32,
+        title: format!("item {id}"),
+        body: "i".repeat(1_000),
+    }
+}
+
+/// Write items through the client, a bundle at a time
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `rows` - The items
+async fn insert_items(client: &Shoal<ExecDbClient>, rows: &[Item]) -> Result<(), TestError> {
+    for chunk in rows.chunks(500) {
+        let mut bundle = client.query();
+        for row in chunk {
+            bundle = bundle.add(row.clone());
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write failed");
+        }
+    }
+    Ok(())
+}
+
+/// Every shard's scan figures, summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn walks(pool: &ShoalPool<ExecDb>) -> ScanFigures {
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// Every thread of this process's time on its cpu by its name, in nanoseconds, from each thread's
+/// `schedstat`: the node's shards, its other executors and the client's runtime alike
+fn threads_cpu() -> std::collections::BTreeMap<String, u64> {
+    let mut by_name = std::collections::BTreeMap::new();
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return by_name;
+    };
+    for task in tasks.flatten() {
+        let path = task.path();
+        // a thread that ended between the listing and the reads is skipped
+        let (Ok(name), Ok(schedstat)) = (
+            std::fs::read_to_string(path.join("comm")),
+            std::fs::read_to_string(path.join("schedstat")),
+        ) else {
+            continue;
+        };
+        // its time on its cpu is the first of schedstat's three figures
+        let on_cpu: u64 = schedstat.split_whitespace().next().and_then(|first| first.parse().ok()).unwrap_or(0);
+        *by_name.entry(name.trim().to_string()).or_insert(0) += on_cpu;
+    }
+    by_name
+}
+
+/// What one run of a way of reading the table cost its node: its wall time, and the own cpu of each
+/// part of its pages, every shard's summed, in nanoseconds
+#[derive(Debug, Clone, Copy, Default)]
+struct Cost {
+    /// The run's wall time
+    took: Duration,
+    /// Its loop steps, captures and encode steps, on the shards' loops
+    steps_ns: u64,
+    /// Its pages' merges and wave readers in the shards' scan queues
+    merge_ns: u64,
+    /// Its pages' tasks, on the shards
+    task_ns: u64,
+    /// Everything the node's shards' threads spent on their cpus across the run
+    threads_ns: u64,
+}
+
+impl Cost {
+    /// A run's cost, from the node's figures before and after it
+    ///
+    /// # Arguments
+    ///
+    /// * `took` - The run's wall time
+    /// * `before` - The node's figures before it
+    /// * `after` - Its figures after
+    fn between(took: Duration, before: &ScanFigures, after: &ScanFigures) -> Self {
+        // the scan class's own parts, each the later figure less the earlier
+        let steps = |figures: &ScanFigures| figures.scan.captures.all.cpu_ns + figures.scan.encodes.all.cpu_ns;
+        Cost {
+            took,
+            steps_ns: steps(after) - steps(before),
+            merge_ns: after.scan.merge_cpu_ns - before.scan.merge_cpu_ns,
+            task_ns: after.scan.task_cpu_ns - before.scan.task_cpu_ns,
+            threads_ns: 0,
+        }
+    }
+}
+
+/// One way of reading the table: a run's rows read, as a caller reading the table reads them
+type Way<'a> = Box<dyn Fn(&'a Shoal<ExecDbClient>) -> futures::future::LocalBoxFuture<'a, Result<u64, TestError>> + 'a>;
+
+/// The ways a scan reads the table: every row handed out, a filter keeping one kind in a hundred,
+/// each row's title alone, and a count
+fn ways<'a>() -> Vec<(&'static str, Way<'a>)> {
+    vec![
+        (
+            "rows",
+            Box::new(|client: &'a Shoal<ExecDbClient>| {
+                Box::pin(async move {
+                    let mut scan = client.scan(ItemScan::new()).start().await?;
+                    let mut read = 0u64;
+                    while let Some(page) = scan.next_page().await {
+                        read += page?.len() as u64;
+                    }
+                    Ok(read)
+                })
+            }),
+        ),
+        (
+            "filtered, one kind in a hundred",
+            Box::new(|client: &'a Shoal<ExecDbClient>| {
+                Box::pin(async move {
+                    let filter = ItemFilter {
+                        kind: Some(vec![1]),
+                        ..Default::default()
+                    };
+                    let mut scan = client.scan(ItemScan::new().filters(filter)).start().await?;
+                    let mut read = 0u64;
+                    while let Some(page) = scan.next_page().await {
+                        read += page?.len() as u64;
+                    }
+                    Ok(read)
+                })
+            }),
+        ),
+        (
+            "projected to its title",
+            Box::new(|client: &'a Shoal<ExecDbClient>| {
+                Box::pin(async move {
+                    let mut scan = client.scan(ItemScan::new().projection::<ItemTitle>()).start().await?;
+                    let mut read = 0u64;
+                    while let Some(page) = scan.next_page().await {
+                        read += page?.len() as u64;
+                    }
+                    Ok(read)
+                })
+            }),
+        ),
+        (
+            "a sum of every row's kind",
+            Box::new(|client: &'a Shoal<ExecDbClient>| {
+                Box::pin(async move {
+                    let asked = shoal::aggregates::Aggregates::new().sum(ItemAggregate::Kind);
+                    let mut running = client.aggregate(ItemScan::new(), asked).start().await?;
+                    let total = running.total().await?;
+                    Ok(total.rows)
+                })
+            }),
+        ),
+    ]
+}
+
+/// The median of some runs of a way by their wall time, with that run's cost
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `client` - Its client
+/// * `way` - The way
+/// * `runs` - How many runs
+async fn median<'a>(
+    pool: &ShoalPool<ExecDb>,
+    client: &'a Shoal<ExecDbClient>,
+    way: &Way<'a>,
+    runs: usize,
+) -> Result<(Cost, u64), TestError> {
+    let mut costs = Vec::with_capacity(runs);
+    let mut read = 0;
+    for _ in 0..runs {
+        let before = walks(pool);
+        let threads = threads_cpu();
+        let started = Instant::now();
+        read = way(client).await?;
+        let took = started.elapsed();
+        let after = walks(pool);
+        // what each named thread spent across the run, its name's threads summed
+        let mut spent: Vec<(String, u64)> = threads_cpu()
+            .into_iter()
+            .map(|(name, nanos)| {
+                let was = threads.get(&name).copied().unwrap_or(0);
+                (name, nanos.saturating_sub(was))
+            })
+            .filter(|(_, nanos)| *nanos > 1_000_000)
+            .collect();
+        spent.sort_by(|left, right| right.1.cmp(&left.1));
+        // the shards are the node's pool of executors, which glommio names `unnamed-` and a number
+        let mut cost = Cost::between(took, &before, &after);
+        cost.threads_ns = spent.iter().filter(|(name, _)| name.starts_with("unnamed-")).map(|(_, nanos)| nanos).sum();
+        costs.push((cost, spent));
+    }
+    costs.sort_by_key(|(cost, _)| cost.took);
+    let (cost, spent) = costs.swap_remove(runs / 2);
+    // the threads of the median run, every one past a millisecond on its cpu
+    let threads: Vec<String> = spent.iter().map(|(name, nanos)| format!("{name} {:.1} ms", *nanos as f64 / 1e6)).collect();
+    eprintln!("    threads: {}", threads.join(", "));
+    Ok((cost, read))
+}
+
+/// Print one way's row of the measurement's table
+///
+/// # Arguments
+///
+/// * `state` - Whether the rows were resident or archived
+/// * `way` - How they were read
+/// * `rows` - The rows every way read
+/// * `cost` - Its median run's cost
+fn print_way(state: &str, way: &str, rows: u64, cost: &Cost) {
+    // each part a row, and the task's share of what the shards spent
+    #[allow(clippy::cast_precision_loss)]
+    let per_row = |nanos: u64| nanos as f64 / rows as f64;
+    // the tasks' share of everything the shards' threads spent, the counted parts and the rest
+    #[allow(clippy::cast_precision_loss)]
+    let share = if cost.threads_ns == 0 { 0.0 } else { cost.task_ns as f64 * 100.0 / cost.threads_ns as f64 };
+    #[allow(clippy::cast_precision_loss)]
+    let rate = rows as f64 / cost.took.as_secs_f64();
+    println!(
+        "| {state} | {way} | {:.3} | {rate:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {share:.0}% |",
+        cost.took.as_secs_f64(),
+        per_row(cost.steps_ns),
+        per_row(cost.merge_ns),
+        per_row(cost.task_ns),
+        per_row(cost.threads_ns),
+    );
+}
+
+/// Start a node at a configuration
+///
+/// # Arguments
+///
+/// * `conf` - The node's configuration
+async fn start(conf: Conf) -> Result<(Shoal<ExecDbClient>, ShoalPool<ExecDb>), TestError> {
+    utils::start_with_conf::<ExecDb>(conf).await
+}
+
+/// Where a scan's cpu lands on its node, resident and archived, read four ways: every row handed
+/// out, a filter keeping one kind in a hundred, a projection, and a sum. Each part of its pages
+/// counted by its own cpu a row: the shards' loop steps, the pages' merges and wave readers in their
+/// scan queues, and the pages' tasks, whose work on each row is what a scan executor would take off
+/// the shards (X42), and every thread's own time on its cpu beside them, which says what the counted
+/// parts leave out. A measurement, not a check: run it on a quiet host in release, its storage on a
+/// filesystem that reads directly
+///
+/// `SHOAL_SCAN_CPU_DIR=/optane/f157 taskset -c 12-15 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture where_a_scans_cpu_lands`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of where a scan's cpu lands, printed rather than judged"]
+async fn where_a_scans_cpu_lands() -> Result<(), TestError> {
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_SCAN_CPU_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    let rows: Vec<Item> = (0..200_000).map(item).collect();
+    let count = rows.len() as u64;
+    println!(
+        "| State | Way | Median seconds | Rows a second | Loop steps, ns a row | Merges, ns a row | Tasks, ns a row | Shards' threads, ns a row | Tasks' share |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    // resident: room for every row, so the reads are of memory; archived: a restart that evicts
+    // what it archived
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 2 << 30;
+    let (client, pool) = start(conf.clone()).await?;
+    insert_items(&client, &rows).await?;
+    let mut node = Some((client, pool));
+    for state in ["resident", "archived"] {
+        if state == "archived" {
+            let (client, pool) = node.take().expect("a node");
+            pool.exit()?;
+            drop(client);
+            conf.resources.memory = 1;
+            node = Some(start(conf.clone()).await?);
+        }
+        let (client, pool) = node.as_ref().expect("a node");
+        for (way, read) in ways() {
+            let (cost, read) = median(pool, client, &read, 3).await?;
+            // every row read once, the filter's hundredth kept
+            let expected = if way.starts_with("filtered") { count / 100 } else { count };
+            assert_eq!(read, expected, "{state} {way}");
+            print_way(state, way, count, &cost);
+        }
+    }
+    let (client, pool) = node.take().expect("a node");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}

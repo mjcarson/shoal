@@ -1613,7 +1613,7 @@ fn scan_figures(pool: &ShoalPool<DriveDb>) -> ScanFigures {
 
 /// A scan's pages count their merges' own cpu and their tasks' own cpu on their shards, each read
 /// across its polls alone, so a scan that read every film spent some of each, and none of it is
-/// counted as a driver's ([F157](../../docs/src/features/scan-executors.md))
+/// counted as a driver's ([F157](../../docs/src/features/scan-cpu-by-part.md))
 #[tokio::test]
 async fn a_scans_pages_count_their_merges_and_tasks_own_cpu() -> Result<(), TestError> {
     let _turn = turn();

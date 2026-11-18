@@ -131,6 +131,13 @@ times ([W42](scan-speed.md#past-the-ceiling)). That is the strongest
 counter to running scans on the shards at all, and it is [Q37](contract.md#questions-to-answer): the
 functions that fold, filter and encode take owned bytes, so they can move once a measurement says
 they should ([W5](tablet-reader.md#5-fold-filter-project-and-encode-in-the-scan-queue)).
+**Measured after M25, and they stay** ([X42](scan-executors-priced.md), 2026-11-18): a page's task, the part an
+executor of its own could run, was 8 to 11% of a resident scan's cost to its shards and 3 to 5% of an archived one's,
+in process on europa. Most of the rest is the loop's encode steps and the walk's merge, which a scan executor could not
+take without the walk, so Q37 is settled on the shards
+([the record](contract.md#q37-asked-again-scan-work-stays-on-the-shards-2026-11-18)) and what costs them is filed to
+be made cheaper there ([O188](../../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond),
+[O189](../../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows)).
 
 ### Memory
 
@@ -321,11 +328,13 @@ behind them.
 **A fixed rate.** X12 found a fixed byte rate both too slow when the device is idle and too fast when
 it is not. Idle time with a ceiling and a trickle replaces it.
 
-**Cores of their own for scans, now.** It is what the object store did, and it would cost a scan
+**Cores of their own for scans, ~~now~~.** It is what the object store did, and it would cost a scan
 nothing on the table's tail. It would also cost a node cores, and a scan's rows belong to the table
 shards: a scan executor would need the shards' files and partitions, or their bytes hopped across.
 The cpu-heavy functions are written so they could move; whether they should is [Q37](contract.md#questions-to-answer),
-measured first.
+measured first. **Measured after M25 and rejected** ([X42](scan-executors-priced.md), 2026-11-18): the part that
+could move, a page's task over the bytes its walk hands it, was a tenth of a resident scan's cost to its shards and a
+twentieth of an archived one's, for a cpu thread a node would give up.
 
 **A timeout on a scan's pages instead of pacing.** A timeout bounds how long a page takes, not what it
 costs the queries beside it.

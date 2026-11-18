@@ -229,7 +229,7 @@ struct ReaderFigures {
     /// How long the readers waited for their device
     paced: Cell<Duration>,
     /// The readers' own cpu, in nanoseconds, every poll of each wave's reader counted as it ends
-    /// ([F157](../../../../../docs/src/features/scan-executors.md))
+    /// ([F157](../../../../../docs/src/features/scan-cpu-by-part.md))
     cpu_ns: Cell<u64>,
 }
 
@@ -438,7 +438,7 @@ impl PageReads {
     }
 
     /// The page's readers' own cpu so far, in nanoseconds
-    /// ([F157](../../../../../docs/src/features/scan-executors.md))
+    /// ([F157](../../../../../docs/src/features/scan-cpu-by-part.md))
     #[must_use]
     pub(super) fn cpu_ns(&self) -> u64 {
         // a page that read no wave spent nothing reading

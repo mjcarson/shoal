@@ -6335,3 +6335,27 @@ of four with its range:
 | **Blocks** | Nothing |
 | **Tradeoff** | None known. A change to how a client's driver deals or steals moves which copies a scan reads, which [Q38](../future-work/scans/copies-two-ways.md) settled |
 | **Benchmark** | `m23-lab.sh` with `BIG_ONLY=1 AB_SIDES=1`, `ab-report.py big` for each member's share of the pages and `ab-report.py pace` for each device's share |
+
+### O188. A resident partition's encode step costs its loop about half a microsecond
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [X42](../future-work/scans/scan-executors-priced.md) (2026-11-18), which settled [Q37](../future-work/scans/contract.md#q37-asked-again-scan-work-stays-on-the-shards-2026-11-18) on it: what costs a scan's shards is to be made cheaper on them, not moved off them. Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** in process on europa, two shards, 200,000 rows of a kibibyte, each its own partition: a resident scan's loop steps, its captures and encode steps, cost 518 to 549 ns of their loops' own cpu a row by F130's clock, every way of reading the table alike, about half of everything the shards' threads spent on the scan (1,177 to 1,599 ns a row). The step copies each planned partition off the loop as its archived form ([F126](../features/encodes-in-steps.md), [F137](../features/encode-steps-together.md)), so a table of one row a partition pays a step's fixed costs for every row: the lookup of its key, its serialization and the answer's message. Titan's shards spent about 2.8 times europa's a row on the same kind of scan, and its loop steps took 1.35 µs a row in [the link-pace sweep](../future-work/scans/link-pace.md#the-sweep), where a filtered resident scan moved the cell's read p99 3.19 times |
+| **Difficulty** | Unknown until profiled: a `perf` of a shard's loop during the measurement's resident ways, a step's cost split into its lookup, its serialization and its message, and a table of many rows a partition beside it |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | Not yet known. A step that took more partitions at once would hold its loop longer, which [item 347](resolved/encode-steps-by-rows.md)'s and item 350's bounds hold under 50 µs and 25 µs |
+| **Benchmark** | `where_a_scans_cpu_lands` (`shoal/tests/scan_cpu.rs`, ignored): its resident ways' loop steps a row, before and after, and titan's resident arms on M24's exit harness (`PACE_ONLY=1`, `filtered` and `projected`) for the cell beside them |
+
+### O189. A scan page's merge costs more a partition than its work on its rows
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [X42](../future-work/scans/scan-executors-priced.md) (2026-11-18). Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** in process on europa, the same table of a row a partition: a scan page's merge, `PendingWalk::finish` with its wave readers, spent 370 to 390 ns of its shard's cpu a resident row and 1,244 to 1,296 ns an archived one by [F157](../features/scan-cpu-by-part.md)'s clock, against 93 to 230 ns for the page's task to validate, filter, project and encode the same rows. Resident, it takes each partition the loop encoded: a draw and a release on the scan budget, the encode step's answer awaited and its bookkeeping. Archived, it reads, verifies and hands out each record of its waves. And an archived scan's shards spent about 3,350 ns a row outside every counted part, the reactor's reads and its wakes while the device's share paced the page |
+| **Difficulty** | Unknown until profiled: the merge's own cpu a partition split by what it awaits and what it does between, resident and archived, and the reactor's share of an archived scan's |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | Not yet known. The merge's draws, its read's checks and its order are what F118, F120 and W5 rest on, and none is traded without its reason weighed |
+| **Benchmark** | `where_a_scans_cpu_lands`: its merges a row and its shards' threads a row, resident and archived, before and after |

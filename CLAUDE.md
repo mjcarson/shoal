@@ -1776,6 +1776,15 @@ cargo test -p shoal --test scan_rows -- a_filtered_page_reads_its_tablet_to_its_
 # side-rounds ABBA twice, run from copies of the scripts in a unit of its own (sudo systemd-run, RefuseManualStop)
 sh target/lab/f156-lab/run/chain.sh
 python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/f156-lab/big/m23
+# a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
+# merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
+# measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row
+# beside every shard thread's time on its cpu, resident and archived, four ways
+cargo test -p shoal-core --lib step_clock
+cargo test -p shoal-proto --lib a_pages_own_cpu_is_its_shards_summed
+cargo test -p shoal --test scans a_scans_pages_count_their_merges_and_tasks_own_cpu
+SHOAL_SCAN_CPU_DIR=/optane/f157 taskset -c 12-15 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture \
+    where_a_scans_cpu_lands
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

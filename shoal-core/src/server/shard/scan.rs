@@ -645,7 +645,7 @@ pub struct Scanned {
     /// Who the page was for, whose place in its shard's scan class goes back with the page's (F148)
     pub principal: ScanPrincipal,
     /// The page's task's own cpu across its polls, in nanoseconds
-    /// ([F157](../../../../docs/src/features/scan-executors.md))
+    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
     pub cpu_ns: u64,
 }
 

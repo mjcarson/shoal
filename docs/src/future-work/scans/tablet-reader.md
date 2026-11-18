@@ -223,7 +223,9 @@ still ends its page in time.
 asking; a page's row bound is a bound, not a limit.
 
 These functions take owned bytes and return owned chunks. Nothing in them reaches a table, so a later
-change could run them on an executor of its own ([Q37](contract.md#questions-to-answer)).
+change could run them on an executor of its own ([Q37](contract.md#questions-to-answer)). ~~could~~ It was priced
+after M25 and not taken ([X42](scan-executors-priced.md), 2026-11-18): they were 3 to 11% of a scan's cost to its
+shards, so they run in the scan queue as they always did.
 
 ✅ The folds built as [F127](../../features/folds-in-steps.md) (2026-10-31), M23's fifth step: a planned
 partition that needs a fold is folded over its archive in archived form, a step of the scan queue at a

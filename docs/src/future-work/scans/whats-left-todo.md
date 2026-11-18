@@ -93,9 +93,11 @@ capture's size, under *Found on the way, any time*. M26 waits on nothing but M25
 pushed to the shards are under way since 2026-11-17**~~ **Aggregates pushed to the shards are done** (2026-11-17,
 [F156](../../features/shard-aggregates.md)), drawn down to their steps under
 [Aggregates pushed to the shards](#aggregates-pushed-to-the-shards), with items 429 and 430, found and fixed on the
-way. Its lab leg filed O187 under *Found on the way, any time*. **Scan work on executors of its own is under way
-since 2026-11-18**, Q37 asked again, drawn down to its steps under
-[Scan work on executors of its own](#scan-work-on-executors-of-its-own).
+way. Its lab leg filed O187 under *Found on the way, any time*. ~~**Scan work on executors of its own is under way
+since 2026-11-18**~~ **Scan work on executors of its own was measured and not taken** (2026-11-18,
+[X42](scan-executors-priced.md)), Q37 asked again and settled on the shards, drawn under
+[Scan work on executors of its own](#scan-work-on-executors-of-its-own); its figures are
+[F157](../../features/scan-cpu-by-part.md), and it filed O188 and O189 under *Found on the way, any time*.
 
 **The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
 on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node
@@ -788,7 +790,8 @@ cpu, and beside those the cell kept W7's budget. One kind of scan was held by ne
 filter or a projection, which reads every row and sends almost nothing. On titan it read about 430,000 rows a second,
 kept every shard about 37% busy against the control's 8%, and moved the cell's read p99 3.19 times
 ([link-pace.md](link-pace.md#the-sweep)). That sweep's own figures put about 1.35 µs a row on the loops' capture and
-encode steps and about 2 µs more on the shards elsewhere, most of it the page's work on its rows in the scan queue.
+encode steps and about 2 µs more on the shards elsewhere, ~~most of it the page's work on its rows in the scan queue~~
+which the plan took to be mostly the page's work on its rows in the scan queue. It was not, as its second step found.
 
 **The seam.** A page's task asks its shard's loop for each tablet's walk and then validates, filters, projects and
 encodes the rows the walk handed it, or folds them into an aggregate's partial
@@ -805,6 +808,9 @@ Three things were decided with it:
   `resources.scan_cpus`, naming no cpu by default, so a node's scans stay on its shards unless an operator gives
   them a cpu. Where a scan's cpu lands is measured in process first, and the lab judges it by a rule written before
   the run.
+- **On the shards stays a mode of its own**, the user added the same day: a node that names no scan cpu runs its
+  scans exactly as before, in each shard's scan queue, which suits a node of few cores or one whose scans are rare
+  or wait on nothing. Whatever the lab finds, a scan cpu is never required and the engine's default names none.
 - **Two lab legs**, side against side over four rounds, predictions written first: titan alone on M24's exit
   harness, the cell beside a filtered, a projected and a paced scan of resident rows and the scans alone; and the
   cluster on M23's harness, the cell beside whole scans of Big and Keyword.
@@ -820,6 +826,20 @@ Three things were decided with it:
   times its cpu.
 - A rate cap: one executor's cpu caps a scan's work on its rows, where on the shards it spreads over every shard.
   The lab reads it with the scans alone.
+
+**Its first step** (2026-11-18), its box green, counts a page's parts by their own cpu: its merge and wave readers and
+a scan page's task, each across their polls alone, beside F130's loop steps
+([F157](../../features/scan-cpu-by-part.md)). **Its second**, the measurement in process on europa, found the task 8 to
+11% of a resident scan's cost to its shards' threads and 3 to 5% of an archived one's
+([X42](scan-executors-priced.md)). The loop's encode steps held about half of a resident scan's cost and the walk's
+merge about a quarter, and neither can leave the shards without the walk. The plan's rule stopped the build there, a
+task under a fifth of a scan's cost on every way, and **the user settled Q37 on the measurement the same day**: a
+scan's work stays on its shards, no scan executor is built, and the lab's legs are not run
+([the record](contract.md#q37-asked-again-scan-work-stays-on-the-shards-2026-11-18)). The steps that would have built
+the executors are dropped from the plan, F157 is the figures, X42 the measurement, and Q37's box green. It filed
+[O188](../../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
+and [O189](../../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows),
+the encode steps and the merge, under *Found on the way, any time*.
 
 ```reef
 focus = "scan-executors"
@@ -1156,7 +1176,7 @@ page = "whole-plan.md"
 M23's steps are drawn by what each needed, not by the order they were committed in: F123's counters
 needed nothing of the others, and the pace in device time needed the reads in runs it paces. A gate's
 questions are its "closed before it" on [the milestones page](milestones.md#the-gates); X21 and X22
-close Q40 and Q41, and Q37 is asked again with scan work on executors of its own. ~~The parts' diagrams
+close Q40 and Q41, and ~~Q37 is asked again with scan work on executors of its own~~ X42 asked Q37 again and settled it on the shards (2026-11-18). ~~The parts' diagrams
 above stay beside this one and say the same thing; a change to a box is made on both.~~ The parts' diagrams
 above are views of the same nodes as this one, so they cannot say different things. M25's three reviews are
 groups of their own here, as M25's diagram drew them, where this diagram once drew their items in a line.

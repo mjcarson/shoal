@@ -1190,7 +1190,7 @@ where
         /// How long they took
         read: std::time::Duration,
         /// The page's merge's own cpu across its polls, in nanoseconds, its readers' apart
-        /// ([F157](../../../docs/src/features/scan-executors.md))
+        /// ([F157](../../../docs/src/features/scan-cpu-by-part.md))
         cpu_ns: u64,
     },
     ReplicationVerb {

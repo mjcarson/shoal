@@ -34,7 +34,7 @@
 //! and 0.34 µs on europa.
 //!
 //! **A future's own cpu is read across each of its polls alone**
-//! ([F157](../../../docs/src/features/scan-executors.md)): a task that awaits holds no clock across
+//! ([F157](../../../docs/src/features/scan-cpu-by-part.md)): a task that awaits holds no clock across
 //! the await, so its waits for I/O, a timer or another thread are never its cpu, and the tasks its
 //! executor runs between its polls are theirs. The thread's clock is read at each poll's start and
 //! end, two system calls a poll; a poll of a scan's work is a step of 64 KiB, or the part of one
@@ -252,7 +252,7 @@ fn poll_timed<F: Future + Unpin>(inner: &mut F, context: &mut Context<'_>) -> (P
 }
 
 /// A future whose own cpu is summed across its polls, and said beside its output
-/// ([F157](../../../docs/src/features/scan-executors.md))
+/// ([F157](../../../docs/src/features/scan-cpu-by-part.md))
 ///
 /// Its waits are never counted: between two polls it holds no clock, so what its thread did then,
 /// another task's work or nothing, is not its own.
@@ -299,7 +299,7 @@ impl<F: Future + Unpin> Future for PolledCpu<F> {
 
 /// A future whose own cpu is handed to a count at every poll, so what it took is counted even if it
 /// is dropped before it ends, as a page's wave reader is when its page ends
-/// ([F157](../../../docs/src/features/scan-executors.md))
+/// ([F157](../../../docs/src/features/scan-cpu-by-part.md))
 pub struct CountedCpu<F, C> {
     /// The future
     inner: F,
@@ -545,7 +545,7 @@ mod tests {
     /// A future's own cpu is what its polls spent: neither its wait on a timer nor the work of a
     /// task its executor ran between its polls is counted, and a counted future hands each poll's
     /// cpu over as it goes, so one dropped before it ends has its polls counted
-    /// ([F157](../../../docs/src/features/scan-executors.md))
+    /// ([F157](../../../docs/src/features/scan-cpu-by-part.md))
     #[test]
     fn a_futures_own_cpu_leaves_out_its_waits_and_other_tasks() {
         glommio::LocalExecutorBuilder::default()

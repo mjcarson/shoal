@@ -252,6 +252,18 @@ nodes:
     title: "O187 What holds europa's share of a scan through client pages"
     optional: true
     docs: ["../../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages"]
+  - id: "O188"
+    title: "O188 A resident partition's encode step costs its loop half a microsecond"
+    optional: true
+    needs: ["X42"]
+    docs: ["../../../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond"]
+    description: "A resident partition's encode step made cheaper on its loop, profiled first, so a resident scan, filtered or not, costs its shards less."
+  - id: "O189"
+    title: "O189 A scan page's merge costs more a partition than its rows' work"
+    optional: true
+    needs: ["X42"]
+    docs: ["../../../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows"]
+    description: "A scan page's merge made cheaper a partition, resident and archived, profiled first, with the reactor's share of an archived scan's cost read beside it."
   - id: "I416"
     title: "Item 416: a member whose name failed to resolve once routed by endpoints"
     docs: ["../../../appendix/known-issues.md#416-a-member-whose-address-failed-to-resolve-once-is-routed-through-the-endpoints-until-its-address-changes"]

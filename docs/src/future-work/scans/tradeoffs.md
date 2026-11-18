@@ -40,7 +40,8 @@ tablet through an admin read ([F87](../../features/tablet-walk.md)).
 7. **A scan's speed has a ceiling**, near 100 MiB/s ~~a node~~ a device on the table shards by
    default. Faster would cost the foreground's tail or cores of its own, and is a decision of its own
    ([Q37](contract.md#questions-to-answer)). ScyllaDB's unpaced scan read 4.6 times that a node and
-   doubled its foreground's tail ([W42](scan-speed.md)).
+   doubled its foreground's tail ([W42](scan-speed.md)). Cores of its own were priced after M25 and not taken: the
+   part they could run is a tenth of a scan's cost to its shards ([X42](scan-executors-priced.md)).
 8. **A declared order is fixed when its table is made.** Changing the placement fields, the order
    fields or the spread is a new table filled from a scan of the old ([W8](declared-order.md#the-lineage)).
 9. **A placement value is one group's writes and one tablet's bytes.** A large value needs a spread,
