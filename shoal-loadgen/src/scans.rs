@@ -118,10 +118,12 @@ const TOPOLOGY_WAIT: Duration = Duration::from_secs(5);
 /// it looks at the clock again
 const QUEUE_WAIT: Duration = Duration::from_millis(50);
 
-/// A scan arm: one table scanned whole, again and again, with this many pages in flight
+/// A scan arm: one table scanned whole, or one bucket listed whole, again and again, with this many
+/// pages in flight
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanArm {
-    /// The table, by the name the schema spells it
+    /// The table, by the name the schema spells it, or a bucket by its marker's, which is listed
+    /// ([F161](../../docs/src/features/bench-listings.md))
     pub table: String,
     /// How many pages are in flight, or none for two a shard of every member
     pub streams: Option<usize>,
@@ -748,11 +750,13 @@ where
         self.path
     }
 
-    /// Scan a table whole once by this driver's path: its members' admin walks, or a client's pages
+    /// Scan a table whole once by this driver's path: its members' admin walks, or a client's pages;
+    /// or list a bucket whole, through a client's pages whatever the path, since no walk lists one
+    /// ([F161](../../docs/src/features/bench-listings.md))
     ///
     /// # Arguments
     ///
-    /// * `table` - The table, by the name the schema spells it
+    /// * `table` - The table, by the name the schema spells it, or a bucket by its marker's
     /// * `streams` - How many pages are in flight
     /// * `seed` - What a walk's tablets' order is drawn from; a client's scan draws its own
     /// * `clock` - The arm's clock
@@ -768,6 +772,10 @@ where
     where
         S: Sync,
     {
+        // a bucket's name is never a table's: a listing of it, a scan of its live objects (F161)
+        if S::bucket_names().contains(&table) {
+            return self.list_once_client(table, streams, clock, seconds).await;
+        }
         match self.path {
             ScanPath::Walk => self.scan_once(table, streams, seed, clock, seconds).await,
             ScanPath::Pages => self.scan_once_client(table, streams, clock, seconds).await,
@@ -1240,6 +1248,50 @@ where
             started,
         )
         .await
+    }
+
+    /// List a bucket once through a client's pages, every page recorded under the member that answered it
+    /// and whether it led most of the tablets it read, its entries counted as its rows
+    /// ([F161](../../docs/src/features/bench-listings.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `bucket` - The bucket, by its marker's name
+    /// * `streams` - How many pages the listing has in flight at once
+    /// * `clock` - The arm's clock, which a stopped listing is dropped by
+    /// * `seconds` - The windows a page is recorded in, one a second of the clock
+    pub async fn list_once_client(
+        &self,
+        bucket: &str,
+        streams: usize,
+        clock: &Arc<ArmClock>,
+        seconds: &Arc<Mutex<Vec<Window>>>,
+    ) -> ScanEnd
+    where
+        S: Sync,
+    {
+        let started = Instant::now();
+        let Some(client) = self.page_client() else {
+            return client_end(started, false, 0, 0, Some("a listing has no member to ask".to_string()));
+        };
+        // the bucket by its name, and the table its pages read, which their leaders are judged by
+        let Some((_, id)) = S::bucket_ids().into_iter().find(|(name, _)| *name == bucket) else {
+            return client_end(started, false, 0, 0, Some(format!("{bucket} is not a bucket of this schema")));
+        };
+        let objects = S::object_queries(id).map_or(bucket, |ops| ops.object_table());
+        let running = match client
+            .listing(id)
+            .copies(self.copies.client_prefer())
+            .pages_in_flight(streams.max(1))
+            .start()
+            .await
+        {
+            Ok(running) => running,
+            Err(error) => return client_end(started, false, 0, 0, Some(format!("{}: {error:?}", self.alone()))),
+        };
+        // a listing hands out entries, which its rows and partitions are counted as
+        self.client_pages(&client, running, objects, |page| page.len() as u64, clock, seconds, started)
+            .await
     }
 
     /// The client a scan's pages go through: a cluster's routed by topology, or the first member's

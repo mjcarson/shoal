@@ -461,3 +461,56 @@ async fn a_paced_stream_runs_beside_an_object_arm() {
     assert_eq!((verify.lost, verify.misread), (0, 0), "{verify:?}");
     drop(pool);
 }
+
+/// `shoaladm bench run --list-buckets` over a described dataset puts its objects and runs a list arm of
+/// whole listings, its pages counted as a scan arm's, every object counted as a row
+/// ([F161](../../../docs/src/features/bench-listings.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_run_writes_a_capture() {
+    let storage = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut pool = ShoalPool::<Catalog>::start(conf(storage.path())).expect("the node starts");
+    let addr = pool
+        .ready(Duration::from_secs(30))
+        .expect("the node is ready")
+        .to_string();
+    let out = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dataset = format!("{}/dataset-objects", env!("CARGO_MANIFEST_DIR"));
+    let dir = out.path().join("listings").display().to_string();
+    bench(&[
+        "run",
+        "--addr",
+        &addr,
+        "--dataset",
+        &dataset,
+        "--list-buckets",
+        "Images",
+        "--scan-streams",
+        "2",
+        "--preload",
+        "100%",
+        "--duration",
+        "2",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+        "--yes-write",
+        "--allow-dirty",
+        "--basic",
+        "--out",
+        &dir,
+    ])
+    .await
+    .expect("the run finishes");
+    let capture = Capture::read(&out.path().join("listings")).expect("a capture");
+    assert!(capture.complete, "{:?}", capture.error);
+    let ids: Vec<&str> = capture.arms.iter().map(|arm| arm.id.0.as_str()).collect();
+    assert_eq!(ids, ["list/Images/c2/none"]);
+    let scan = capture.arms[0].runs[0]
+        .measured
+        .scan
+        .clone()
+        .expect("the arm's windows saw the listing's pages");
+    assert!(scan.pages > 0 && scan.rows >= 400, "{scan:?}");
+    drop(pool);
+}

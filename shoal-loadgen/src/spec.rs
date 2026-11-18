@@ -662,6 +662,11 @@ pub struct BenchSpec {
     /// such a spec's digest is what it was
     #[serde(default = "ScanPath::recorded_default", skip_serializing_if = "ScanPath::is_walk")]
     pub scan_path: ScanPath,
+    /// The buckets a list arm lists whole, each an arm of whole listings back to back, by its marker's
+    /// name ([F161](../../docs/src/features/bench-listings.md)); left out when none, so no earlier spec's
+    /// digest moves
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub list_buckets: Vec<String>,
 }
 
 /// What is done between an arm that wrote and the next ([F94](../../docs/src/features/bench-object-endpoints.md))
@@ -751,6 +756,7 @@ impl Default for BenchSpec {
             scan_streams: Vec::new(),
             scan_copies: ScanCopies::Rotated,
             scan_path: ScanPath::Pages,
+            list_buckets: Vec::new(),
         }
     }
 }
@@ -829,9 +835,9 @@ impl BenchSpec {
         if self.dataset.as_os_str().is_empty() {
             problems.push("no dataset folder was given (--dataset)".to_string());
         }
-        if self.workloads.is_empty() && self.objects.is_empty() && self.scan_tables.is_empty() {
+        if self.workloads.is_empty() && self.objects.is_empty() && self.scan_tables.is_empty() && self.list_buckets.is_empty() {
             problems.push(
-                "no workload was given (--workloads, --objects for a bucket, or --scan-tables)".to_string(),
+                "no workload was given (--workloads, --objects for a bucket, --scan-tables or --list-buckets)".to_string(),
             );
         }
         if self.concurrency.contains(&0) {
@@ -842,6 +848,9 @@ impl BenchSpec {
         }
         if self.scan_tables.iter().any(|table| table.is_empty() || table.contains('/')) {
             problems.push("a scanned table's name must be non-empty and have no '/'".to_string());
+        }
+        if self.list_buckets.iter().any(|bucket| bucket.is_empty() || bucket.contains('/')) {
+            problems.push("a listed bucket's name must be non-empty and have no '/'".to_string());
         }
         if self.bundles.is_empty() || self.bundles.contains(&0) {
             problems.push("every bundle size must be at least 1".to_string());
@@ -1107,6 +1116,44 @@ impl BenchSpec {
                 }
             }
         }
+        // the list arms after the scans': `list/{bucket}[/c{n}][/{override}]/{event}`, a scan arm of a
+        // bucket's listing, which a scan driver lists by its name (F161)
+        for event in self.events.iter().filter(|event| event.fits_scans()) {
+            for over in &overrides {
+                for bucket in &self.list_buckets {
+                    for stream in &streams {
+                        let mut id = format!("list/{bucket}");
+                        if let Some(stream) = stream {
+                            id.push_str(&format!("/c{stream}"));
+                        }
+                        if let Some(over) = over {
+                            id.push_str(&format!("/{}", over.name));
+                        }
+                        id.push_str(&format!("/{}", event.as_str()));
+                        steady.push(ArmPlan {
+                            id: ArmId(id),
+                            // a listing reads, and writes nothing, as an arm's reset reads it
+                            workload: Workload {
+                                name: "list".to_string(),
+                                read: 100,
+                                insert: 0,
+                                kinds: BTreeMap::new(),
+                            },
+                            bundle: 1,
+                            in_flight: stream.unwrap_or(0),
+                            overrides: over.cloned(),
+                            event: *event,
+                            run: 0,
+                            object: None,
+                            scan: Some(ScanArm {
+                                table: bucket.clone(),
+                                streams: *stream,
+                            }),
+                        });
+                    }
+                }
+            }
+        }
         // each run, rotated by its index within each group
         let mut arms = Vec::new();
         for run in 0..self.runs {
@@ -1296,6 +1343,44 @@ mod tests {
             ..arms
         };
         assert!(zero.problems().iter().any(|problem| problem.contains("streams")));
+    }
+
+    /// A spec that lists no bucket is written and digested as one from before list arms was, and one
+    /// that lists a bucket gains an arm `list/{bucket}` of its own and moves its digest, every other
+    /// arm as it was ([F161](../../docs/src/features/bench-listings.md))
+    #[test]
+    fn a_spec_naming_no_listing_keeps_its_digest() {
+        let spec = BenchSpec {
+            dataset: "data".into(),
+            workloads: vec!["rw50".parse().unwrap()],
+            events: vec![EventKind::None, EventKind::Scan],
+            ..BenchSpec::default()
+        };
+        // no bucket listed is left out of the written spec, and moves no digest
+        let written = serde_yaml::to_string(&spec).expect("a spec writes");
+        assert!(!written.contains("list_buckets"), "{written}");
+        let read: BenchSpec = serde_yaml::from_str(&written).expect("a spec reads back");
+        assert_eq!(read.digest(), spec.digest());
+        // one listed is an arm of its own, its id `list/{bucket}`, and moves the digest
+        let listed = BenchSpec {
+            list_buckets: vec!["Posters".to_string()],
+            ..spec.clone()
+        };
+        assert_ne!(listed.digest(), spec.digest());
+        let ids: Vec<String> = listed.arms().iter().map(|arm| arm.id.0.clone()).collect();
+        assert!(ids.contains(&"list/Posters/none".to_string()), "{ids:?}");
+        assert!(!ids.iter().any(|id| id.starts_with("list/") && id.ends_with("/scan")), "{ids:?}");
+        let arm = listed.arms().into_iter().find(|arm| arm.id.0 == "list/Posters/none").expect("the list arm");
+        assert_eq!(arm.scan.map(|scan| scan.table), Some("Posters".to_string()));
+        // every other arm is as it was
+        let before: Vec<String> = spec.arms().iter().map(|arm| arm.id.0.clone()).collect();
+        assert!(before.iter().all(|id| ids.contains(id)), "{before:?} against {ids:?}");
+        // and a bucket's name is held as a table's is
+        let bad = BenchSpec {
+            list_buckets: vec!["a/b".to_string()],
+            ..spec
+        };
+        assert!(bad.problems().iter().any(|problem| problem.contains("listed bucket")));
     }
 
     /// A spec that names no copies for its scans reads them as every scan before X38 did and keeps

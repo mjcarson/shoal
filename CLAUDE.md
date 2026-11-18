@@ -1800,6 +1800,12 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_quorum_listing 
 # and SHQL's `LIST <Bucket> [LIMIT n]` (F160), which shoalctl's query tab pages through as it pages a `SCAN`
 cargo test -p shoal-proto --lib a_list_names_its_bucket_and_limit
 cargo test -p shoal --test listings shql_list_lists_a_bucket_as_text
+# and the bench's list kind (F161): `--list-buckets` arms `list/{Bucket}` of whole listings through a client's pages, the
+# `scan` event listing a bucket `--event-table` names, the bucket's dataset objects put first; a spec naming none keeps
+# its digest
+cargo test -p shoal-loadgen --lib a_spec_naming_no_listing_keeps_its_digest
+cargo test -p bench-dataset --test scans a_list_kind_drives_a_buckets_listing
+cargo test -p bench-dataset --test objects a_listing_run_writes_a_capture
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

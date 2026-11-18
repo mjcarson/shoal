@@ -93,14 +93,16 @@ nodes:
       - integration: { text: "A bucket listed by SHQL hands out each live object's fields as text, held to its limit", test: "shoal/tests/listings.rs::shql_list_lists_a_bucket_as_text", status: met }
   - id: "F161"
     title: "F161 The bench's list kind and a listing beside a load"
+    status: done
     needs: ["F159"]
-    docs: ["../performance.md#what-the-driver-gains"]
+    docs: ["../../../features/bench-listings.md"]
     description:
       why: "`shoaladm bench` could scan a table whole and beside a load, but had no arm or event that lists a bucket, which M26's exit measures."
       what: "`--list-buckets` makes arms of whole listings, `list/{Bucket}/none`, each page recorded under its member, and the `scan` event lists a bucket `--event-table` names."
     acceptance:
-      - integration: { text: "A bucket arm lists, counting entries (a_list_kind_drives_a_buckets_listing)" }
-      - unit: { text: "A spec naming no bucket to list keeps its digest" }
+      - integration: { text: "A bucket arm lists, counting entries", test: "examples/bench_dataset/tests/scans.rs::a_list_kind_drives_a_buckets_listing", status: met }
+      - integration: { text: "A run naming buckets to list puts their objects and runs list arms alone", test: "examples/bench_dataset/tests/objects.rs::a_listing_run_writes_a_capture", status: met }
+      - unit: { text: "A spec naming no bucket to list keeps its digest", test: "shoal-loadgen/src/spec.rs::a_spec_naming_no_listing_keeps_its_digest", status: met }
   - id: "m26-close"
     title: "The workspace run, a review, the cell before and after"
     needs: ["m26-cluster", "F160", "F161"]

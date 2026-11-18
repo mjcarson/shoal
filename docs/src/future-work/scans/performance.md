@@ -63,8 +63,8 @@ pairs.
 - **A scan operation kind** ✅ ([F115](../../features/bench-scans.md)): one operation is a whole scan, timed
   page by page, its rows and bytes counted in every window, so an arm of scans alone measures a scan's
   own rate. Built as an arm of its own, `scan/{Table}[/c{n}]/none`, since a supplied kind is one query.
-- **A `list` kind** for a bucket's arms, the same for a listing.
-- **A `scan` event** ✅ for a table ([F115](../../features/bench-scans.md)), a listing's at M26, appended to `EventKind`: a full scan of a named table or a listing of a named
+- **A `list` kind** for a bucket's arms, the same for a listing. ✅ Built at M26 ([F161](../../features/bench-listings.md)): `--list-buckets` makes an arm `list/{Bucket}[/c{n}]/none` of whole listings, each page recorded under its member, its entries counted as its rows.
+- **A `scan` event** ✅ for a table ([F115](../../features/bench-scans.md)), ~~a listing's at M26~~ and since M26 ✅ a listing's, `--event-table` naming a bucket ([F161](../../features/bench-listings.md)), appended to `EventKind`: a full scan of a named table or a listing of a named
   bucket is asked for at `--event-at` beside the main load, and the run is cut at its marks by
   `cut_background`, from when it was asked for to when it finished. The arm is
   `{mix}/b{bundle}/scan`, such as `rw50/b1/scan`.

@@ -301,3 +301,60 @@ async fn a_clients_scan_is_driven_and_recorded_a_page_at_a_time() {
     assert!(none.failure.as_deref().is_some_and(|why| why.contains("Unknown table")), "{none:?}");
     drop(pool);
 }
+
+/// A bucket arm lists, counting entries: every described image put, a list arm's whole listings back to
+/// back, each page recorded under its member with its entries as its rows, and one listing handing out
+/// every image once, by the client's path and by the walk's, which lists through a client too
+///
+/// W12's `a_list_kind_drives_a_buckets_listing` ([F161](../../../docs/src/features/bench-listings.md)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_kind_drives_a_buckets_listing() {
+    use shoal_loadgen::objects::ObjectDriver;
+    use shoal_loadgen::window::OpKind;
+    let _turn = serial();
+    let dir = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (pool, client, _driver) = preloaded(&dir).await;
+    // every image the description names, put and acknowledged
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dataset-objects");
+    let described = Dataset::open::<CatalogClient>(&root).expect("the described dataset opens");
+    let puts = ObjectDriver::new(vec![client.clone()], described.objects.clone(), 100.0);
+    let (seconds, _) = puts.preload(None, 8, &Progress::none()).await.expect("a first preload puts objects");
+    let put = Window::sum(&seconds);
+    let put = put.kind(&OpKind::Supplied(Arc::from("put"))).expect("puts were recorded");
+    assert_eq!((put.total(), put.failed()), (400, 0), "{:?}", put.errors);
+    let alone = || {
+        vec![ScanMember {
+            name: "alone".to_string(),
+            node: None,
+            client: client.clone(),
+        }]
+    };
+    // a list arm, whole listings back to back for two seconds
+    let scans = ScanDriver::new(alone()).with_path(ScanPath::Pages, None);
+    let arm = ScanArm {
+        table: "Images".to_string(),
+        streams: Some(2),
+    };
+    let clock = ArmClock::start(Duration::from_secs(2));
+    let outcome = scans
+        .run_arm(&arm, Duration::ZERO, Duration::from_secs(2), 7, "list/Images/c2/none/0", clock, &Progress::none())
+        .await;
+    let summary = Window::sum(&outcome.seconds).summary(Duration::from_secs(2));
+    let scan = summary.scan.as_ref().expect("the windows saw the listing's pages");
+    assert!(scan.scans >= 1, "no listing ended within the arm: {scan:?}");
+    assert!(scan.rows >= 400 * scan.scans, "{scan:?}");
+    assert_eq!(summary.kinds[SCAN_KIND].ok, scan.pages);
+    assert_eq!(scan.members.get("alone").map(|member| member.pages), Some(scan.pages), "{:?}", scan.members);
+    // one listing hands out every image once, by the client's path and by the walk's
+    for driver in [ScanDriver::new(alone()).with_path(ScanPath::Pages, None), ScanDriver::new(alone())] {
+        let clock = ArmClock::start(Duration::from_secs(120));
+        let end = driver.scan_whole("Images", 2, 7, &clock, &Arc::new(Mutex::new(Vec::new()))).await;
+        assert!(end.finished && end.failure.is_none(), "{end:?}");
+        assert_eq!(end.partitions, 400, "{end:?}");
+    }
+    // and a bucket the schema does not declare is no listing
+    let clock = ArmClock::start(Duration::from_secs(120));
+    let none = scans.list_once_client("Nope", 2, &clock, &Arc::new(Mutex::new(Vec::new()))).await;
+    assert!(none.failure.as_deref().is_some_and(|why| why.contains("not a bucket")), "{none:?}");
+    drop(pool);
+}

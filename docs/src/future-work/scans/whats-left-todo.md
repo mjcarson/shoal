@@ -878,7 +878,9 @@ rows captured whole. **The cluster's rows are in** (2026-11-18), their box green
 writer lists every put acknowledged before it began and no delete, a cluster below wire 21 refuses one by name, and
 a listing through a copy killed under its page lists every object once. **F160 is built** (2026-11-18), its box green
 ([F160](../../features/shql-list.md)): SHQL's `LIST <Bucket> [LIMIT n]` lists a bucket by name, and shoalctl's query tab
-shows it a page at a time as it shows a `SCAN`.
+shows it a page at a time as it shows a `SCAN`. **F161 is built** (2026-11-18), its box green
+([F161](../../features/bench-listings.md)): `--list-buckets` makes arms of whole listings and the `scan` event lists a
+bucket `--event-table` names, each page recorded under its member.
 
 The steps are drawn in the order they are built. Only these arrows are needs: the shard's page needs the frames;
 the client needs the shard's page; the cluster's rows, SHQL and the bench need the client; the review needs all

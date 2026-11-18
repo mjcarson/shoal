@@ -765,9 +765,23 @@ where
     if event_scan == Some(None) {
         bail!("the scan event needs a table to scan: --event-table, or a dataset with a table in it");
     }
+    // a bucket's name lists it, a list arm's or the scan event's, whose objects are the dataset's (F161)
+    let buckets = S::bucket_names();
     for table in spec.scan_tables.iter().chain(event_scan.iter().flatten()) {
-        if !served.contains(&table.as_str()) {
-            bail!("{table} is not a table of this schema, whose tables are {}", served.join(", "));
+        if !served.contains(&table.as_str()) && !buckets.contains(&table.as_str()) {
+            bail!(
+                "{table} is not a table or a bucket of this schema, whose tables are {} and buckets {}",
+                served.join(", "),
+                buckets.join(", ")
+            );
+        }
+    }
+    for bucket in &spec.list_buckets {
+        if !buckets.contains(&bucket.as_str()) {
+            bail!("{bucket} is not a bucket of this schema, whose buckets are {}", buckets.join(", "));
+        }
+        if !ctx.dataset.objects.iter().any(|objects| objects.bucket == *bucket) {
+            bail!("{bucket} is listed but the dataset describes none of its objects: give it a {bucket}.yaml");
         }
     }
     // the paced stream's table is one of the dataset's, and not the only one unless object arms
@@ -913,6 +927,36 @@ where
                 let admin = deployment.any_member_as_admin::<S>(&record).await?;
                 let plan = event_plan::<S>(ctx, &cluster, arm, &admin).await?;
                 super::events::set_aside(&plan, &admin, progress).await?;
+            }
+        }
+        // a listing's bucket, a list arm's or the scan event's, holds the dataset's objects at their
+        // described sizes before its clock starts, as an object arm's buckets do (F161)
+        let lists = |name: &str| S::bucket_names().contains(&name);
+        let listed = arm.scan.as_ref().is_some_and(|scan| lists(&scan.table))
+            || (arm.event == EventKind::Scan && spec.event_table.as_deref().is_some_and(lists));
+        if listed && arm.object.is_none() {
+            if objects.is_none() {
+                let clients = cluster.clients::<S>(spec.routing).await?;
+                let preloads = spec
+                    .preload_files
+                    .iter()
+                    .map(|(bucket, preload)| (bucket.clone(), ObjectPreload::from(*preload)))
+                    .collect();
+                objects = Some(
+                    ObjectDriver::new(clients, ctx.dataset.objects.clone(), ObjectPreload::from(spec.preload))
+                        .preloading(preloads)
+                        .reading_at(spec.read_level),
+                );
+            }
+            let current = objects.as_ref().expect("the object driver was just made");
+            if let Some((seconds, took)) = current.preload(None, 8, progress).await {
+                let summary = Window::sum(&seconds).summary(took);
+                let failed: u64 = summary.every_kind().map(|(_, kind)| kind.failed()).sum();
+                if failed > 0 {
+                    bail!("the listing's object preload failed {failed} puts: {:?}", summary.kinds);
+                }
+                let ok: u64 = summary.every_kind().map(|(_, kind)| kind.ok).sum();
+                progress.log(format!("preloaded {ok} objects to list in {:.1}s", took.as_secs_f64()));
             }
         }
         // an object arm's buckets, over a client of every member, with its size's objects put
@@ -2013,7 +2057,16 @@ where
                 if let Some(why) = scans.refuses().await {
                     bail!("{} cannot scan: {why}", arm.id);
                 }
-                scans
+                // no walk lists a bucket: a listing's pages go through a client routed by topology
+                // whatever the path (F161)
+                let lists = |name: &str| S::bucket_names().contains(&name);
+                let listed = arm.scan.as_ref().is_some_and(|scan| lists(&scan.table))
+                    || (arm.event == EventKind::Scan && spec.event_table.as_deref().is_some_and(lists));
+                if listed {
+                    scans.with_path(ScanPath::Walk, cluster.scan_client::<S>().await?)
+                } else {
+                    scans
+                }
             }
         };
         Some(Arc::new(scans))

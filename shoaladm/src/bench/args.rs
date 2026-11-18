@@ -327,6 +327,11 @@ pub struct BenchRunArgs {
     /// spells: each an arm of whole scans back to back, every tablet walked from a holder (F115)
     #[clap(long, value_parser = list::<String>)]
     pub scan_tables: Option<List<String>>,
+    /// The buckets listed whole as arms of their own, comma separated, by their markers' names: each
+    /// an arm of whole listings back to back, `list/{Bucket}`, through a client's pages, its dataset's
+    /// objects put at their described sizes first (F161)
+    #[clap(long, value_parser = list::<String>)]
+    pub list_buckets: Option<List<String>>,
     /// How many pages a scan keeps in flight, comma separated: each a value a scan arm runs at,
     /// and the first the `scan` event's; two a shard of every member if not given
     #[clap(long, value_parser = list::<usize>)]
@@ -576,6 +581,9 @@ impl BenchRunArgs {
         if let Some(List(tables)) = &self.scan_tables {
             spec.scan_tables.clone_from(tables);
         }
+        if let Some(List(buckets)) = &self.list_buckets {
+            spec.list_buckets.clone_from(buckets);
+        }
         if let Some(List(streams)) = &self.scan_streams {
             spec.scan_streams.clone_from(streams);
         }
@@ -646,8 +654,16 @@ impl BenchRunArgs {
     ///
     /// When the spec file cannot be read or is not YAML.
     pub fn workloads_chosen(&self) -> color_eyre::Result<bool> {
-        // the table workloads named, or the object mixes, which choose a run of objects (F80)
-        Ok(self.tables_named()? || self.objects_named()?)
+        // the table workloads named, or the object mixes, which choose a run of objects (F80), or the
+        // buckets to list, which choose a run of listings (F161)
+        Ok(self.tables_named()? || self.objects_named()? || self.listings_named()?)
+    }
+
+    /// Whether this run names buckets to list as arms of their own, by the flag or in its spec file
+    /// (F161)
+    pub fn listings_named(&self) -> color_eyre::Result<bool> {
+        // the flag names them outright, and a spec file by its key
+        Ok(self.list_buckets.is_some() || self.spec_names(&["list_buckets"])?)
     }
 
     /// Whether this run names its table workloads, by the flag or in its spec file
@@ -665,8 +681,10 @@ impl BenchRunArgs {
     /// Whether this run names tables to scan as arms of their own, by the flag or in its spec
     /// file (F115)
     pub fn scans_named(&self) -> color_eyre::Result<bool> {
-        // the flag names them outright, and a spec file by its key
-        Ok(self.scan_tables.is_some() || self.spec_names(&["scan_tables"])?)
+        // the flag names them outright, and a spec file by its key; a bucket listed is a scan arm (F161)
+        Ok(self.scan_tables.is_some()
+            || self.list_buckets.is_some()
+            || self.spec_names(&["scan_tables", "list_buckets"])?)
     }
 
     /// Whether the spec file has any of these keys, whatever it lists under them

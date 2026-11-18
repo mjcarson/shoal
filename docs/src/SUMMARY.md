@@ -225,6 +225,7 @@
   - [F158. A bucket's listing on the shard](features/bucket-listing-on-the-shard.md)
   - [F159. A client's listing](features/client-listing.md)
   - [F160. `LIST` in SHQL, and shoalctl's bucket view](features/shql-list.md)
+  - [F161. The bench's list kind, and a listing beside a load](features/bench-listings.md)
 
 # Direction
 
