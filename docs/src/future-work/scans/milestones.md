@@ -378,6 +378,23 @@ followers beside the same scan forced onto leaders.
 
 ### M26. Listing a bucket's objects
 
+**Delivered** (2026-11-18), as [F158](../../features/bucket-listing-on-the-shard.md) to
+[F161](../../features/bench-listings.md). It brought:
+
+- a listing as a scan page of kind 2 naming the bucket's id, never its generated table, admitted by the bucket's `scan`
+  grant and answered in entries of its live objects, their stat fields and none of their bytes, behind wire 21;
+- resident rows of a page of fields alone captured as their fields, so a listing copies no inline bytes on the loop;
+- `client.bucket::<M>().list()`, every live object once at `Quorum` unless asked, resumable, through the cluster's
+  scan driver;
+- SHQL's `LIST <Bucket> [LIMIT n]`, which shoalctl's query tab pages through;
+- the bench's `--list-buckets` arms and a listing by the `scan` event.
+
+Its reviews found no defect a client or a peer reaches; their low findings were fixed, and item 431 and O190 filed.
+Its exit was run on the lab ([the record](m26-exit.md)), and it closed on the decision taken with the user
+([2026-11-18](m26-exit.md#decided-with-the-user-2026-11-18)): delivered with predictions 6 and 7 recorded as missed and
+[O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job),
+a listing of inline objects reading its fields records a few at a time, left open and optional.
+
 **Closed before it.** What a listing reads against the inline threshold, by [X19](spikes.md#x19-the-edges):
 ✅ decided 2026-11-07 with the user ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)).
 At the default 16 KiB a listing read 58 times its entries' fields, so they are kept apart.
@@ -397,7 +414,7 @@ the medians beside a listing of either bucket, beside `Inline` by a hair; the cl
 16 KiB inline objects and 95,020 of striped ones; and the reference cell on titan was within before and after. Two
 predictions of a listing's cost a device read missed, filed as
 [O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job),
-and are with the user before M26 is delivered.
+~~and are with the user before M26 is delivered~~ and M26 was delivered with them recorded, as decided with the user.
 
 **Delivers.** ~~The `BucketListing` target~~ A scan page of kind 2 naming the bucket's id (W9, as planned): live entries, every entry of a row, the listing's projection,
 never an object's bytes; `client.bucket::<M>().list()`; the bucket's `scan` grant; `shoalctl`'s bucket

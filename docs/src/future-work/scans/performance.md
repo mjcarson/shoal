@@ -190,7 +190,13 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   object's size. On the lab ([F155's record](../../features/listing-fields-apart.md#performance)), a page a tablet of a
   bucket of sixty-four 16 KiB objects a tablet listed 4,987 entries a second a member for fields alone on titan and
   26,016 on europa, against 1,871 and 5,996 whole, at the product's pace; most of what it read beyond its records was
-  the archive map, read ahead for a next tablet its driver never asked (O181). M26's exit sets the line.
+  the archive map, read ahead for a next tablet its driver never asked (O181). ~~M26's exit sets the line.~~ ✅ Set by
+  [M26's exit](m26-exit.md) (2026-11-18): a client's listing of a cluster of three, its pages over every executor's
+  tablets, lists 26,463 entries a second [25,964, 27,201] of a bucket of 262,144 objects of 16 KiB held inline, every
+  row archived, and 95,020 of one of 64 KiB objects held as stripes, at the product's pace, beside which the cell kept
+  W7's budget at the medians. Inline's read 1,268 device bytes an entry on the 970 EVOs, three entries a read, its
+  fields records lying in about one merge job's stretch a row
+  ([O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
 - **A declared order**: what a get and an insert of a declared-order table may lose against the same
   table placed by its whole key. Set by X21 before M27.
 

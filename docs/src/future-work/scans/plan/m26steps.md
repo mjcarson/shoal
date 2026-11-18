@@ -113,12 +113,12 @@ nodes:
       what: "The workspace passes whole, every finding of the reviews is fixed or filed, and on titan the reference cell is within its ranges against the commit before M26."
   - id: "m26-exit"
     title: "The exit's rounds on the lab"
-    status: in-progress
+    status: done
     needs: ["m26-close"]
     docs: ["../m26-exit.md", "../milestones.md#m26-listing-a-buckets-objects"]
     performance:
       labels: ["Inline", "Striped"]
-      note: "Four rounds on the side cluster `m26` (europa and the Zen1 hosts titan and hyperion), 262,144 objects a bucket, 16 KiB held inline and 64 KiB as stripes, each listed alone for 120 s after a restart; medians and ranges ([the record](../m26-exit.md)). Run 2026-11-18; predictions 6 and 7 missed, with the user."
+      note: "Four rounds on the side cluster `m26` (europa and the Zen1 hosts titan and hyperion), 262,144 objects a bucket, 16 KiB held inline and 64 KiB as stripes, each listed alone for 120 s after a restart; medians and ranges ([the record](../m26-exit.md)). Run 2026-11-18; predictions 6 and 7 missed, and M26 was delivered with them recorded, as decided with the user."
       metrics:
         - name: "Listed alone, entries a second"
           better: higher

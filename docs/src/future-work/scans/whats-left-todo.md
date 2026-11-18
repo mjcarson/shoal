@@ -905,7 +905,9 @@ beside `Inline` by a hair, and the cluster listed 26,463 entries a second of 16 
 striped ones. Predictions 6 and 7, of a listing's cost a device read, missed: a tablet's fields records lie in about
 one merge job's stretch a row, filed as
 [O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job).
-They are with the user before M26 is delivered.
+~~They are with the user before M26 is delivered.~~ **M26 is delivered** (2026-11-18), as decided with the user
+([the record](m26-exit.md#decided-with-the-user-2026-11-18)): its two misses recorded as they are, and O191 left
+open and optional.
 
 The steps are drawn in the order they are built. Only these arrows are needs: the shard's page needs the frames;
 the client needs the shard's page; the cluster's rows, SHQL and the bench need the client; the review needs all

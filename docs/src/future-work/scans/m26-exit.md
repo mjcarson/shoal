@@ -27,7 +27,7 @@ and of one of objects held as stripes, and each listed alone.
   differs is how they lie on the device. `Inline`'s fields records came from about one merge job a row, a few to a
   read, where `Striped`'s rows lie together; and 57% of `Striped`'s rows on the Zen1 hosts were still resident after the
   restart. Filed as [O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job),
-  and [for the user to decide](#for-the-user-to-decide).
+  left open and optional, as [decided with the user](#decided-with-the-user-2026-11-18).
 - **The reference cell is unchanged by M26** on titan, every figure of four arms within before and after
   ([below](#the-reference-cell-before-and-after)).
 
@@ -212,12 +212,16 @@ records cost a page the same bytes walked; what separates two buckets is how the
 large inline objects is the worst case for that, since its rows fill the WAL fastest and so are cut into the most merge
 jobs: O191 is where a listing of it would gain.
 
-## For the user to decide
+## Decided with the user, 2026-11-18
 
 Predictions 6 and 7 missed, both of what a listing of inline objects costs a device read, and the plan asked for any
 miss to be taken to the user before M26 is delivered. The figures say the listing is correct, within W7's budget at the
 medians, and at 26,463 entries a second for 16 KiB inline objects past its own prediction of 15,000; the misses are a
 cost of where fields records lie, filed as O191.
+
+**M26 is delivered**, its two misses recorded as they are, and **O191 is left open and optional**, to be measured on this
+exit's harness before any of its three ways is taken. The other choices put to the user were to take O191 before
+delivering and to run the rounds again with a control of the cell's own drift first.
 
 ## Limitations
 
