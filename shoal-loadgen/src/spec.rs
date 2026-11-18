@@ -1109,6 +1109,7 @@ impl BenchSpec {
                             scan: Some(ScanArm {
                                 table: table.clone(),
                                 streams: *stream,
+                                list: false,
                             }),
                         };
                         steady.push(arm);
@@ -1148,6 +1149,7 @@ impl BenchSpec {
                             scan: Some(ScanArm {
                                 table: bucket.clone(),
                                 streams: *stream,
+                                list: true,
                             }),
                         });
                     }
@@ -1371,7 +1373,7 @@ mod tests {
         assert!(ids.contains(&"list/Posters/none".to_string()), "{ids:?}");
         assert!(!ids.iter().any(|id| id.starts_with("list/") && id.ends_with("/scan")), "{ids:?}");
         let arm = listed.arms().into_iter().find(|arm| arm.id.0 == "list/Posters/none").expect("the list arm");
-        assert_eq!(arm.scan.map(|scan| scan.table), Some("Posters".to_string()));
+        assert_eq!(arm.scan.map(|scan| (scan.table, scan.list)), Some(("Posters".to_string(), true)));
         // every other arm is as it was
         let before: Vec<String> = spec.arms().iter().map(|arm| arm.id.0.clone()).collect();
         assert!(before.iter().all(|id| ids.contains(id)), "{before:?} against {ids:?}");

@@ -6359,3 +6359,15 @@ of four with its range:
 | **Blocks** | Nothing |
 | **Tradeoff** | Not yet known. The merge's draws, its read's checks and its order are what F118, F120 and W5 rest on, and none is traded without its reason weighed |
 | **Benchmark** | `where_a_scans_cpu_lands`: its merges a row and its shards' threads a row, resident and archived, before and after |
+
+### O190. A listing shares a recently read row whole, its inline bytes counted against its page
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by M26's review (2026-11-18). Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** in process on europa (`what_a_listing_costs_an_entry`, the Optane, 20,000 inline objects a node of two shards). A get leaves the row it read resident as its archive's bytes (`MaybeLoaded::Accessible`), and a page of fields alone shares such a row whole, uncopied, since [F158](../features/bucket-listing-on-the-shard.md) captures only a loaded row as its fields. So a listing of objects of 16 KiB that were each read since the last restart walked 16,090 bytes an entry against 320 for rows captured as their fields, took 78 pages against 23, and listed 309,195 entries a second against 419,104 (389,277 to 466,808), the rate of rows captured whole. It copied about 12 bytes an entry on its loop. Each page's work bound counts the whole rows, and its draw holds them from the scan budget, so beside other listings or scans it sheds sooner. At 1 KiB it walked 1,019 bytes an entry and took no more pages |
+| **Difficulty** | Low to place, unknown to judge. Three ways: plan an accessible row of a page of fields alone as archived where its chain has a fields record, so the walk reads the 320 bytes from its device rather than sharing 16 KiB of memory; capture it as its fields on the loop, deserializing the whole row to strip it, which costs the loop a copy of its bytes; or count a shared record against a page's work and draw by its fields' bytes alone, since sharing allocates nothing |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | The first trades a device read for memory already held, which a cold device makes dearer than the bytes it saves; the second spends the loop's time, which W7's step clause bounds, for a draw; the third lets a page hold more than its draw says while the row stays resident. Each needs a listing beside the cell measured before it is taken |
+| **Benchmark** | `what_a_listing_costs_an_entry`'s `resident, read` leg against its `resident, fields` leg: entries a second, bytes walked an entry and pages, at 1 KiB and 16 KiB |

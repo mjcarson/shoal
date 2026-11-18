@@ -838,6 +838,29 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
+### 431. A client holds no scanned row or listed entry to the tablet or the row it came under
+
+`shoal-proto/src/shared/protocol/scan/rows.rs`, `RowsPage::read_as`; `shoal-proto/src/shared/listing.rs`,
+`ArchivedListedObject::check`
+
+**Low**: a node that answers a client's pages is trusted for what they hold. A client's reader holds a page's body to
+its answer and to what a put or a row could be: every chunk validated, its groups' keys ascending and never past the
+page's `reached`, and since M26 every listed entry a path a put admits. It never holds a group's key to a tablet the
+page asked, and never a listed entry's path to its row's key (the row is keyed by the route key of the path's hash,
+`ObjectOps::route_key(path_key(path))`). So a hostile or broken node answering one tablet could hand out rows of a key
+in another member's tablet, or entries of paths whose rows other members hold: a scan of a cluster would hand those
+out twice, and a listing would list an object the node invented. A node can already answer a row's fields with any
+value it likes, so this widens nothing a client trusts a node for, but it is a check of a page's shape the reader could
+make. Found by M26's security review (2026-11-18).
+
+**Established by reading the source.** Not reproduced.
+
+**Fix direction:** hold every group's key to a tablet the page asked, in `RowsPage::read_as` for rows and entries
+alike; and hold each listed entry to its row by the route key of its path's hash, passing the group's key into the
+entry's check. The second cannot be made while a test forces a path's key on the node
+(`faults::force_path_key`), which `colliding_paths_are_each_listed` needs: a fault the client could be told of, or a
+test that collides paths another way, first.
+
 ### 428. A slim capture keeps every member's scan figures for every second
 
 `shoaladm/src/bench/store.rs`, `slim`

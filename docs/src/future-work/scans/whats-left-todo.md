@@ -880,7 +880,13 @@ a listing through a copy killed under its page lists every object once. **F160 i
 ([F160](../../features/shql-list.md)): SHQL's `LIST <Bucket> [LIMIT n]` lists a bucket by name, and shoalctl's query tab
 shows it a page at a time as it shows a `SCAN`. **F161 is built** (2026-11-18), its box green
 ([F161](../../features/bench-listings.md)): `--list-buckets` makes arms of whole listings and the `scan` event lists a
-bucket `--event-table` names, each page recorded under its member.
+bucket `--event-table` names, each page recorded under its member. **Its reviews are done** (2026-11-18): a fresh
+reader of its correctness and one of its security found no defect a client or a peer reaches. Their low findings were
+fixed: a listing's chunk lets its entries go before it waits for room, a list arm says it lists, and a scan arm's
+table is a table. The rest were filed: [item 431](../../appendix/known-issues.md#431-a-client-holds-no-scanned-row-or-listed-entry-to-the-tablet-or-the-row-it-came-under),
+a client that holds no row of a page to where it came from, and
+[O190](../../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page),
+a recently read row shared whole, measured in process, both under *Found on the way, any time*.
 
 The steps are drawn in the order they are built. Only these arrows are needs: the shard's page needs the frames;
 the client needs the shard's page; the cluster's rows, SHQL and the bench need the client; the review needs all

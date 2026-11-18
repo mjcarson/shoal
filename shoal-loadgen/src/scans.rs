@@ -127,6 +127,10 @@ pub struct ScanArm {
     pub table: String,
     /// How many pages are in flight, or none for two a shard of every member
     pub streams: Option<usize>,
+    /// Whether it lists the bucket `table` names, rather than scanning a table (F161); left out when
+    /// false, so no earlier arm's record moves
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list: bool,
 }
 
 /// Which copies a whole scan reads its tablets from, and how it shares them out over the members
@@ -772,8 +776,8 @@ where
     where
         S: Sync,
     {
-        // a bucket's name is never a table's: a listing of it, a scan of its live objects (F161)
-        if S::bucket_names().contains(&table) {
+        // a name no table has and a bucket does: a listing of it, a scan of its live objects (F161)
+        if !S::table_names().contains(&table) && S::bucket_names().contains(&table) {
             return self.list_once_client(table, streams, clock, seconds).await;
         }
         match self.path {
@@ -1605,7 +1609,12 @@ where
         let mut round = 0u64;
         while clock.live() {
             let draw = Seeded::stream(seed, &format!("{stream_name}/{round}")).next_u64();
-            let end = self.scan_whole(&arm.table, streams, draw, &clock, &seconds).await;
+            // a list arm lists its bucket, whatever a table may be called (F161)
+            let end = if arm.list {
+                self.list_once_client(&arm.table, streams, &clock, &seconds).await
+            } else {
+                self.scan_whole(&arm.table, streams, draw, &clock, &seconds).await
+            };
             round += 1;
             if end.finished {
                 record_whole(&seconds, &clock, end.took);

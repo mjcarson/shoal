@@ -131,7 +131,8 @@ leaves is [below](#what-q31-left-for-later).
 ### A listing index and an S3 gateway
 
 Out of scope by the decisions of 2026-10-02, ~~and not designed~~ and designed since 2026-10-25 as
-a plan: an unordered listing of a bucket first, then this index or an ordered `ObjectMeta` for a
+a plan: an unordered listing of a bucket first, ~~then~~ built at M26 ([F158](../features/bucket-listing-on-the-shard.md),
+[F159](../features/client-listing.md)), then this index or an ordered `ObjectMeta` for a
 later ordered one ([W9](../future-work/scans/bucket-listing.md)).
 [X14](../object-storage/ceph-and-s3-sources.md#what-the-metadata-must-keep-possible) recorded
 what the metadata leaves room for, and the shape each would take, so that neither needs a

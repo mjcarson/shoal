@@ -273,6 +273,20 @@ nodes:
   - id: "I422"
     title: "Item 422: the admin walk's refusal names the admins"
     docs: ["../../../appendix/known-issues.md#422-the-admin-walks-refusal-names-the-clusters-admins-to-the-caller-it-refuses"]
+  - id: "I431"
+    title: "Item 431: a client holds no scanned row or listed entry to where it came from"
+    docs: ["../../../appendix/known-issues.md#431-a-client-holds-no-scanned-row-or-listed-entry-to-the-tablet-or-the-row-it-came-under"]
+    description:
+      why: "A client's reader never holds a page's row to a tablet the page asked, nor a listed entry's path to its row's key, so a hostile node could have a scan hand a row out twice or a listing list an object it invented."
+      what: "Every group's key is held to a tablet its page asked, and every listed entry to its row by the route key of its path's hash, before anything of the page is handed out."
+  - id: "O190"
+    title: "O190 A listing shares a recently read row whole"
+    optional: true
+    needs: ["F158"]
+    docs: ["../../../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page"]
+    description:
+      why: "A row a get left resident as its archive's bytes is shared whole by a listing's page, so its inline bytes count against the page's work and draw: at 16 KiB 78 pages against 23."
+      what: "A listing of recently read rows costs its pages no more than one of rows captured as their fields, by one of three ways measured beside the cell first."
   - id: "I428"
     title: "Item 428: a slim capture keeps every member's scan figures"
     docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]

@@ -275,6 +275,10 @@ impl ScanAsk {
 
     /// The page a scan's frame asks for, its bounds the frame's or their defaults
     ///
+    /// A listing's frame names its bucket's id, which only its schema maps to the table it reads: the page
+    /// is marked a listing here, and [`ScanAsk::listing`] gives it its table once its bucket is judged, as
+    /// `judge_listing` finds it (F158). Until then its table is no table's, and it is refused by name.
+    ///
     /// # Arguments
     ///
     /// * `page` - The frame, as a client sent it
@@ -306,7 +310,8 @@ impl ScanAsk {
             level: page.level,
             floors: page.floors.clone(),
             terms: page.terms.clone(),
-            listing: false,
+            // a listing's, whose table its bucket's judgment names (F158)
+            listing: page.kind == ScanTarget::Listing,
         }
     }
 

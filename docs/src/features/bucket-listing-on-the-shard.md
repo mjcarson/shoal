@@ -158,15 +158,28 @@ entries they handed out, both among `in_rows` and `rows`. A build before them re
 - **Every object of a bucket is read whatever is asked**, a bucket of mostly deleted objects included, until a merge
   rewrites their rows.
 - **A row's entries are handed out together.** A row of many colliding paths may take a page past its rows bound by
-  that row's entries. Colliding paths need a 64-bit hash collision, so this is a bound in principle only.
+  that row's entries. Colliding paths need a 64-bit hash collision, so this is a bound in principle only. A row grown
+  past the scan budget that way, or one read whole with no fields record, would be refused `ResponseTooLarge` at every
+  listing, the class of [Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md), now reachable by
+  any principal who may write the bucket; a writer would need many paths of one key under the frozen seed.
+- **A grant of `all`, or one on `*`, lists a bucket once wire 21 is activated**, since `all` includes `scan`
+  ([Q39](../future-work/scans/contract.md#questions-to-answer)). An operator who wants a loader to put and get by path
+  and never list grants it `[read, write]`, and audits its grants before activating 21.
+- **A client holds no listed entry to the row it came under** ([item 431](../appendix/known-issues.md#431-a-client-holds-no-scanned-row-or-listed-entry-to-the-tablet-or-the-row-it-came-under)):
+  a node that answers its pages is trusted for what they hold, as it is for a scan's rows.
+- **A recently read row is shared whole**: a row a get left resident as its archive's bytes is handed out whole, its
+  inline bytes counted against its page's work and draw, though none is copied
+  ([O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)).
+- **One entry no put could have made stops a listing**: a client refuses the whole page, and asks it again to the same
+  end. Only a row written past a put's bounds holds one.
 - **The S3 endpoint of the bench has no listing**, and nothing serves S3's `ListObjectsV2`: the ordered listing is
   what S3 promises.
 
 ## Invariants to uphold
 
 - **A listing never carries an object's bytes.** Only `ListedObject::from_archived` (or `of`) makes an entry, and
-  neither copies inline bytes, user metadata or tags. A page of fields alone captures a resident row as its fields,
-  never whole, unless a test asks it to.
+  neither copies inline bytes, user metadata or tags. A page of fields alone captures a loaded row as its fields,
+  never whole, unless a test asks it to; a row held as its archive's bytes is shared whole and uncopied (O190).
 - **A listing hands out only live entries**, `state.live`, an object being written over a live one as the live one.
 - **Every entry of a row is listed**, and a row's entries never span pages.
 - **A client never names a generated table**: a listing's page names its bucket, the node maps it to the table, and
@@ -209,6 +222,13 @@ What it says:
   12,000 entries a second. Each entry read 400 and 783 device bytes, its fields record and the map's runs around it,
   against F155's 691 and 842 for walks of one tablet at a time.
 - **An entry is 320 bytes walked** at either size, the fields record F155 measured.
+
+A second run the same day added a leg its review asked for: every object got once after the restart, so each row is
+resident as its archive's bytes (`MaybeLoaded::Accessible`), which a page of fields alone shares whole. At 16 KiB that
+listing walked 16,090 bytes an entry, took 78 pages and ran at 309,195 entries a second, where the same run's rows
+captured as their fields walked 320, took 23 and ran at 419,104 (389,277 to 466,808): a recently read row costs a page
+what a row captured whole does, in its work and its draw, though nothing is copied. It is filed as
+[O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page).
 
 The lab's figures, the cell beside a listing of a cluster's bucket and entries a second a member, are M26's exit's.
 

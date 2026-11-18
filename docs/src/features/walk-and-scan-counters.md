@@ -70,7 +70,9 @@ capture keeps every member's figures in its server samples beside its object wor
 - **A scan page shed before it reaches its loop is counted by the budget alone**: an operator's scan
   page draws its bytes off the loop, and one the budget had no room for never reaches a shard to be
   counted by its class.
-- **No listing beside scans yet**: W10 names listings in a node's figures, which M26's listing adds.
+- ~~**No listing beside scans yet**: W10 names listings in a node's figures, which M26's listing adds.~~ Since
+  [F158](bucket-listing-on-the-shard.md) a client's listing pages are counted beside its scans' (`listings`,
+  `entries_listed`).
 - ~~**Steps are captures only** until M23's fourth step encodes resident partitions in steps of their
   own; the figure counts both once it does.~~ Since [F124](scan-page-planned.md) a planned partition's
   encode is counted as a step too, and since [F126](encodes-in-steps.md) each is at most 64 KiB of it.

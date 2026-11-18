@@ -694,8 +694,9 @@ fn spread(mut figures: Vec<f64>) -> String {
 
 /// What a listing costs an entry in process: entries a second, and the bytes its pages copied off their
 /// loops, were handed by their walks and read from the device an entry, at 1 KiB and 16 KiB inline;
-/// resident with rows captured as their fields and whole as before F158, four of each alternating, and
-/// archived after a restart ([F158](../../docs/src/features/bucket-listing-on-the-shard.md#performance)).
+/// resident with rows captured as their fields and whole as before F158, four of each alternating,
+/// archived after a restart, and resident again as their archives' bytes once every object was read
+/// ([F158](../../docs/src/features/bucket-listing-on-the-shard.md#performance), O190).
 /// A measurement, not a check: run it on a quiet host with its storage on a filesystem that reads
 /// directly, which btrfs does not
 ///
@@ -739,6 +740,12 @@ async fn what_a_listing_costs_an_entry() -> Result<(), TestError> {
         // archived: every row on disk after a restart, its first listing read from its device
         let (pool, client, _) = start(conf).await?;
         sides.entry("archived").or_default().push(measure("archived", &pool, &client).await?);
+        // read: every object got once, so its row is held as its archive's bytes, which a page shares whole
+        let posters = client.bucket::<Posters>();
+        for at in 0..objects {
+            posters.get(&format!("{:02x}/cost-{at:06}", at % 251)).await?;
+        }
+        sides.entry("resident, read").or_default().push(measure("resident, read", &pool, &client).await?);
         for (label, runs) in sides {
             for run in &runs {
                 assert_eq!(run.entries, objects, "every object listed");

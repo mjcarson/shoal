@@ -208,11 +208,14 @@ async fn flush(
     };
     let root: AlignedVec = rkyv::to_bytes::<rkyv::rancor::Error>(&got)
         .map_err(|error| ServerError::GlommioGeneric(format!("a listing's entries could not be serialized: {error}")))?;
+    // the entries let go before the chunk is placed, which may wait for room and yield a step
+    let GetRows { rows, groups } = got;
+    drop(rows);
     // placed into the body as a chunk of entries
     let placed = Chunk {
         root,
         count,
-        groups: &got.groups,
+        groups: &groups,
         through,
         kind: ChunkKind::Entries,
     };

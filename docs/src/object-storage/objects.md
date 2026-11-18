@@ -285,9 +285,13 @@ since is refused `Gone`, as a striped put's is, and a delete retires an inline o
 
 ### What an unsorted table cannot do
 
-It cannot list. A bucket's paths are scattered over 4096 tablets by their hashes, no query
-enumerates a tablet, and nothing orders one path against another. By the decision of
-2026-10-02 the first version does not try: an object is reached by its exact path.
+~~It cannot list.~~ It lists in no order. A bucket's paths are scattered over 4096 tablets by their hashes, ~~no query
+enumerates a tablet,~~ and nothing orders one path against another. By the decision of
+2026-10-02 the first version ~~does not try~~ did not try: an object is reached by its exact path. Since
+[M26](../future-work/scans/milestones.md#m26-listing-a-buckets-objects) a bucket is listed whole by a scan of its
+`ObjectMeta` table, every live object once in hash order, its fields and none of its bytes
+([F158](../features/bucket-listing-on-the-shard.md), [F159](../features/client-listing.md)); a listing in path order
+is [M28](../future-work/scans/milestones.md#m28-the-ordered-listing)'s.
 
 What must not be precluded is an ordered index added later
 ([Q32](contract.md#questions-to-answer)). The design leaves room in two ways: every change to

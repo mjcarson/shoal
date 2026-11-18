@@ -86,6 +86,9 @@ function, so a listed object's ETag is its stat's. `shoal::client::ListedObject`
 - **`.after(token)` takes session tokens of the `ObjectMeta` table**, which no object operation hands a caller, so a
   listing is held after its writes by `Quorum` alone.
 - **A client pinned to its endpoints cannot list a cluster**, as it cannot scan one.
+- **A listing hands one principal's paths to another, verbatim.** A put admits any UTF-8 path, so a path may hold a
+  terminal's escape sequences, newlines or `..`: a caller that prints listed paths, or writes files by them, escapes
+  or checks them first. shoalctl's renderer strips control characters.
 
 ## Invariants to uphold
 

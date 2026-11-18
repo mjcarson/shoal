@@ -206,6 +206,7 @@ async fn a_scan_kind_times_a_whole_scan_page_by_page() {
     let arm = ScanArm {
         table: "Item".to_string(),
         streams: Some(4),
+        list: false,
     };
     let duration = end.took * 2 + Duration::from_secs(1);
     let clock = ArmClock::start(duration);
@@ -334,6 +335,7 @@ async fn a_list_kind_drives_a_buckets_listing() {
     let arm = ScanArm {
         table: "Images".to_string(),
         streams: Some(2),
+        list: true,
     };
     let clock = ArmClock::start(Duration::from_secs(2));
     let outcome = scans

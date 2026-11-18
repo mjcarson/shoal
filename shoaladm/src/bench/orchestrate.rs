@@ -765,15 +765,24 @@ where
     if event_scan == Some(None) {
         bail!("the scan event needs a table to scan: --event-table, or a dataset with a table in it");
     }
-    // a bucket's name lists it, a list arm's or the scan event's, whose objects are the dataset's (F161)
+    // a scan arm's table is one of the schema's, and the scan event's a table or a bucket it lists, whose
+    // objects are the dataset's (F161)
     let buckets = S::bucket_names();
-    for table in spec.scan_tables.iter().chain(event_scan.iter().flatten()) {
+    for table in &spec.scan_tables {
+        if !served.contains(&table.as_str()) {
+            bail!("{table} is not a table of this schema, whose tables are {}", served.join(", "));
+        }
+    }
+    for table in event_scan.iter().flatten() {
         if !served.contains(&table.as_str()) && !buckets.contains(&table.as_str()) {
             bail!(
                 "{table} is not a table or a bucket of this schema, whose tables are {} and buckets {}",
                 served.join(", "),
                 buckets.join(", ")
             );
+        }
+        if buckets.contains(&table.as_str()) && !ctx.dataset.objects.iter().any(|objects| objects.bucket == *table) {
+            bail!("the scan event lists {table} but the dataset describes none of its objects: give it a {table}.yaml");
         }
     }
     for bucket in &spec.list_buckets {
@@ -931,8 +940,8 @@ where
         }
         // a listing's bucket, a list arm's or the scan event's, holds the dataset's objects at their
         // described sizes before its clock starts, as an object arm's buckets do (F161)
-        let lists = |name: &str| S::bucket_names().contains(&name);
-        let listed = arm.scan.as_ref().is_some_and(|scan| lists(&scan.table))
+        let lists = |name: &str| !S::table_names().contains(&name) && S::bucket_names().contains(&name);
+        let listed = arm.scan.as_ref().is_some_and(|scan| scan.list)
             || (arm.event == EventKind::Scan && spec.event_table.as_deref().is_some_and(lists));
         if listed && arm.object.is_none() {
             if objects.is_none() {
@@ -2054,17 +2063,17 @@ where
             // the admin walk: a member whose build would take a scan's pages as its drivers' is
             // refused (F116)
             ScanPath::Walk => {
-                if let Some(why) = scans.refuses().await {
-                    bail!("{} cannot scan: {why}", arm.id);
-                }
                 // no walk lists a bucket: a listing's pages go through a client routed by topology
-                // whatever the path (F161)
-                let lists = |name: &str| S::bucket_names().contains(&name);
-                let listed = arm.scan.as_ref().is_some_and(|scan| lists(&scan.table))
+                // whatever the path, and need no member to walk (F161)
+                let lists = |name: &str| !S::table_names().contains(&name) && S::bucket_names().contains(&name);
+                let listed = arm.scan.as_ref().is_some_and(|scan| scan.list)
                     || (arm.event == EventKind::Scan && spec.event_table.as_deref().is_some_and(lists));
                 if listed {
                     scans.with_path(ScanPath::Walk, cluster.scan_client::<S>().await?)
                 } else {
+                    if let Some(why) = scans.refuses().await {
+                        bail!("{} cannot scan: {why}", arm.id);
+                    }
                     scans
                 }
             }

@@ -419,6 +419,12 @@ replaying one requires the base partition.
 becomes `-inactive-<generation>` and awaits compaction. Confusingly, the archive map has its
 own separate intent log. See [The Intent Log](../storage/intent-log.md).
 
+**Listing** (of a bucket) — A scan of a bucket's `ObjectMeta` table whose pages name the bucket's id, never its
+generated table, and answer each live object's fields as a `ListedObject` (path, id, content version, size, times,
+content type) and none of its bytes, in chunks of their own kind; every live object once, in hash order, under the
+bucket's `scan` grant, at `Quorum` unless asked ([F158](../features/bucket-listing-on-the-shard.md),
+[F159](../features/client-listing.md)). Asked by `client.bucket::<M>().list()` or SHQL's `LIST`, behind wire 21.
+
 **Loaded** — A partition state: fully deserialized in memory, tagged with the generation it
 was last modified in.
 

@@ -27,11 +27,11 @@ comma separated). It is left out of a spec that names none, so no earlier spec's
 `a_spec_naming_no_listing_keeps_its_digest` holds that.
 
 **The arms.** A bucket listed is an arm `list/{bucket}[/c{n}][/{override}]/{event}`, after the scan arms. Its
-workload is named `list`, and it is a `ScanArm` whose `table` is the bucket's name. `--scan-streams` gives its pages in
-flight, as a scan arm's.
+workload is named `list`, and it is a `ScanArm` whose `table` is the bucket's name and whose `list` says so, left out of
+a scan arm's record. `--scan-streams` gives its pages in flight, as a scan arm's. `--scan-tables` names tables alone.
 
-**The driver.** `ScanDriver::scan_whole` tells a bucket's name from a table's by `QuerySupport::bucket_names()`, and
-lists one by `list_once_client`:
+**The driver.** A list arm lists by `ScanDriver::list_once_client`, and `ScanDriver::scan_whole`, which the `scan` event
+asks, lists a name no table of the schema has and a bucket does:
 
 - through `Shoal::listing` ([F159](client-listing.md)), its copies the spec's and its pages in flight its streams;
 - its pages recorded by F154's `client_pages`, under the member that answered each and whether it led most of the
@@ -44,8 +44,8 @@ event calls `scan_whole`, so naming a bucket with `--event-table` lists it.
 
 **The orchestrator.**
 
-- **It judges the names.** A listed bucket, or the event's, must be one the schema declares, and a listed bucket must
-  be one the dataset describes objects of (`<Bucket>.yaml`).
+- **It judges the names.** A listed bucket, or the event's, must be one the schema declares and one the dataset
+  describes objects of (`<Bucket>.yaml`); a scan arm's must be a table.
 - **It fills the bucket first.** Before a list arm or a listing event's clock starts, the object driver puts the
   dataset's objects at their described sizes, once a size, as an object arm's preload does (`--preload` and
   `--preload-file` say how many).
@@ -75,6 +75,8 @@ event calls `scan_whole`, so naming a bucket with `--event-table` lists it.
   which is [M28](../future-work/scans/milestones.md#m28-the-ordered-listing)'s.
 - **A list arm's windows count entries as rows and partitions alike**, since a client's listing hands out entries and
   says nothing of the rows they came from.
+- **A listing's preload puts every described bucket's objects**, the object driver's preload being of every bucket at
+  a size, not only the one listed.
 
 ## Invariants to uphold
 
