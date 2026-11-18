@@ -386,7 +386,13 @@ At the default 16 KiB a listing read 58 times its entries' fields, so they are k
 2026-11-17 as [F155](../../features/listing-fields-apart.md): a fields record beside each row of inline objects, which M26's pages read by asking for fields
 alone (`WalkAsk::fields_only`), handing their rows out as `ListedEntry`s no commit takes.
 
-**Delivers.** The `BucketListing` target: live entries, every entry of a row, the listing's projection,
+**Under way since 2026-11-18**, its plan approved with the user the same day and drawn down to its steps under
+[Finishing M26](whats-left-todo.md#finishing-m26). Three things were decided with it: M26 is delivered only once its
+lab exit is run, as M24 and M25 were; shoalctl's bucket view is SHQL's `LIST <Bucket> [LIMIT n]`; and a cluster
+answers a listing only once wire 21 is activated. W9 records what the plan fixed of the frames
+([as planned](bucket-listing.md#as-planned-at-m26s-start-2026-11-18)).
+
+**Delivers.** ~~The `BucketListing` target~~ A scan page of kind 2 naming the bucket's id (W9, as planned): live entries, every entry of a row, the listing's projection,
 never an object's bytes; `client.bucket::<M>().list()`; the bucket's `scan` grant; `shoalctl`'s bucket
 listing; the bench's `list` kind ([W9](bucket-listing.md)).
 

@@ -78,7 +78,8 @@ nodes:
     docs: ["../milestones.md#m25-scans-across-a-cluster"]
   - id: "M26"
     title: "M26 Listing a bucket's objects"
-    needs: ["M25", "listing-fields-apart"]
+    status: in-progress
+    needs: ["m26steps"]
     docs: ["../milestones.md#m26-listing-a-buckets-objects"]
   - id: "X21"
     title: "X21 Declared order, priced"

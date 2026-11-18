@@ -98,6 +98,8 @@ since 2026-11-18**~~ **Scan work on executors of its own was measured and not ta
 [X42](scan-executors-priced.md)), Q37 asked again and settled on the shards, drawn under
 [Scan work on executors of its own](#scan-work-on-executors-of-its-own); its figures are
 [F157](../../features/scan-cpu-by-part.md), and it filed O188 and O189 under *Found on the way, any time*.
+**M26 is under way since 2026-11-18**, its plan approved with the user the same day and drawn down to its steps
+under [Finishing M26](#finishing-m26).
 
 **The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
 on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node
@@ -843,6 +845,36 @@ the encode steps and the merge, under *Found on the way, any time*.
 
 ```reef
 focus = "scan-executors"
+direction = "LR"
+page = "whole-plan.md"
+```
+
+## Finishing M26
+
+M26 was taken up on 2026-11-18, its plan approved the same day, the user asking for it built and committed with
+its performance, security and stability in mind. Everything it waited on is done: M25's scans across a cluster,
+and F155's fields records, which a walk of fields alone reads. Three things were decided with the plan:
+
+- **M26 is delivered only once its lab exit is run**, as M24 and M25 were: the cell beside a listing of a bucket
+  of inline objects and of one of striped objects on M23's harness, each listing alone, with controls, and the
+  reference cell before and after on titan.
+- **shoalctl's bucket view is SHQL's `LIST <Bucket> [LIMIT n]`**, run in its query tab as `SCAN` is, a page at a
+  time.
+- **A cluster answers a listing only once wire 21 is activated**, as wire 18 gated scans and wire 20 aggregates.
+  No capability bit is needed: a node of an older build refuses a listing's page by name and keeps its
+  connection.
+
+The plan fixed what W9 named in outline ([as planned](bucket-listing.md#as-planned-at-m26s-start-2026-11-18)): a
+listing is a scan page of kind 2 naming the bucket's id, never its generated table, with no spec; its fingerprint
+is its `ObjectMeta` table's mixed with the listing's layout; its answer carries `ListedObject`s in chunks of a
+kind of their own, a page's rows bound counting entries; and a listing reads at `Quorum` unless asked otherwise.
+
+The steps are drawn in the order they are built. Only these arrows are needs: the shard's page needs the frames;
+the client needs the shard's page; the cluster's rows, SHQL and the bench need the client; the review needs all
+of them, and the exit the review.
+
+```reef
+focus = "m26steps"
 direction = "LR"
 page = "whole-plan.md"
 ```

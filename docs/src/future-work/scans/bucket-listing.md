@@ -106,6 +106,22 @@ A listing rides the scan frames, its target `BucketListing` with the bucket's id
 describes one object and has no room for tablets, cursors or floors, and a second paging scheme would
 be a second set of invariants.
 
+### As planned at M26's start (2026-11-18)
+
+M26's plan, approved with the user, fixed what this page named in outline:
+
+| Part | As planned |
+| --- | --- |
+| The target | A `ScanPage` of kind 2, `Listing`, whose target is the bucket's `BucketId`: a client never names the bucket's generated table, which a page of kind 1 is still refused `GeneratedTable` for |
+| The fingerprint | The listing's: its `ObjectMeta` table's fingerprint mixed with `LISTING_LAYOUT`, a version of the entry's archived bytes moved by hand and pinned by a golden test, as `PARTITION_LAYOUT` is. A client whose bucket rows or entries differ from the node's is refused `WrongFingerprint` by name |
+| What it asks | Rows (body 0), no spec, no terms: a filter, a projection, partitions or an aggregate of a listing is refused by name |
+| The answer | The rows body's frame, its chunks of a kind of their own, 4, each `GetRows<ListedObject>`: only in a listing's answer, never a table's. A page's rows bound counts entries, 1,000 unless asked, and a row's entries are never split across pages |
+| An entry | `ListedObject`: the path, the object's id and content version, its size, its created and modified times and its content type. Its ETag is `etag(object, content_version)`, the one function a stat's `ObjectInfo::etag` calls too. User metadata and tags are not carried |
+| The level | `Quorum` unless the caller asks for `One`, whatever the `ObjectMeta` table's policy |
+| The gate | Wire 21, `LISTING_WIRE_VERSION`: a cluster answers a listing only once it is activated. No capability bit, since a node of an older build refuses a page of kind 2 by name and keeps its connection |
+| What it reads | Fields records (F155), each live entry's fields read where they lie and copied into its entry, a resident row captured as its fields rather than whole, measured before it is kept |
+| By name | SHQL's `LIST <Bucket> [LIMIT n]`, which shoalctl's query tab runs a page at a time as it runs `SCAN` |
+
 ### What a listing reads
 
 ~~**A listing reads whole rows, inline bytes and all.**~~ **A listing reads its entries' fields kept apart
