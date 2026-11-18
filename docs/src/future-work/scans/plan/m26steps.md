@@ -105,6 +105,7 @@ nodes:
       - unit: { text: "A spec naming no bucket to list keeps its digest", test: "shoal-loadgen/src/spec.rs::a_spec_naming_no_listing_keeps_its_digest", status: met }
   - id: "m26-close"
     title: "The workspace run, a review, the cell before and after"
+    status: done
     needs: ["m26-cluster", "F160", "F161"]
     docs: ["../whats-left-todo.md#finishing-m26"]
     description:

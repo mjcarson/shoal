@@ -888,6 +888,16 @@ a client that holds no row of a page to where it came from, and
 [O190](../../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page),
 a recently read row shared whole, measured in process, both under *Found on the way, any time*.
 
+**Its workspace run and the cell before and after are in** (2026-11-18), and with them its review's box. The
+workspace passed whole but for two fixture rows under its load, each passing again alone: item 369's second, whose
+row now names what it missed, and a cluster's initialization finding no control leader, filed as
+[item 432](../../appendix/known-issues.md#432-a-fixture-clusters-initialization-under-load-finds-no-control-leader-for-fifteen-seconds-both-voters-reachable).
+On titan (Zen1, the performance governor) a znver1 `shoal-workload` at `a9a054ec`, the commit before M26, ran
+against one at `8bb6430e`, over eight rounds each of the same four arms as M25's. Every figure was within on every
+arm: the cell's operations were 0.993 times and its read p99 1.003, the read-only twin's operations 0.986, the
+ephemeral get's 0.969, and the cluster arm's operations 1.004 and its read p99 0.991
+(`shoal-spike-scan/results/m26-ab/8bb6430e/`).
+
 The steps are drawn in the order they are built. Only these arrows are needs: the shard's page needs the frames;
 the client needs the shard's page; the cluster's rows, SHQL and the bench need the client; the review needs all
 of them, and the exit the review.
