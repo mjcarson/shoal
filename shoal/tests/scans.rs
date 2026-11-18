@@ -1593,6 +1593,59 @@ async fn a_get_with_no_keys_is_still_refused() -> Result<(), TestError> {
     Ok(())
 }
 
+/// Every shard's scan figures, summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn scan_figures(pool: &ShoalPool<DriveDb>) -> ScanFigures {
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// A scan's pages count their merges' own cpu and their tasks' own cpu on their shards, each read
+/// across its polls alone, so a scan that read every film spent some of each, and none of it is
+/// counted as a driver's ([F157](../../docs/src/features/scan-executors.md))
+#[tokio::test]
+async fn a_scans_pages_count_their_merges_and_tasks_own_cpu() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 2_000, 1_000).await?;
+    let before = scan_figures(&pool);
+    // a scan of every film, and one whose filter keeps none, which reads every row as much
+    let got = scan_whole(&client).await?;
+    assert_eq!(ids_once(&got).len(), rows.len());
+    let filter = FilmFilter {
+        year: Some(vec![1]),
+        ..Default::default()
+    };
+    let mut none = client.scan(FilmScan::new().filters(filter)).start().await?;
+    while let Some(row) = none.next().await {
+        panic!("a filter of no year kept {:?}", row?.id);
+    }
+    let after = scan_figures(&pool);
+    let (merges, tasks) = (
+        after.scan.merge_cpu_ns - before.scan.merge_cpu_ns,
+        after.scan.task_cpu_ns - before.scan.task_cpu_ns,
+    );
+    // each part spent something on its shards' cpus, never a second for 4,000 rows
+    assert!(merges > 0 && tasks > 0, "merges {merges} ns and tasks {tasks} ns over two scans");
+    assert!(tasks < 1_000_000_000 && merges < 1_000_000_000, "merges {merges} ns and tasks {tasks} ns");
+    // and a driver read nothing, so neither counted a driver's work
+    assert_eq!(after.driver.task_cpu_ns, 0);
+    assert_eq!(after.driver.merge_cpu_ns, before.driver.merge_cpu_ns);
+    drop(pool);
+    Ok(())
+}
+
 /// SHQL's `SCAN` names a table, filters by its filter fields, keeps a limit, and refuses a key;
 /// `SELECT` without a key is still an error and never a scan
 #[tokio::test]

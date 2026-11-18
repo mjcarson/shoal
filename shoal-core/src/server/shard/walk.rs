@@ -65,7 +65,7 @@ use crate::server::faults;
 use crate::server::scan_shares::{FairShare, PrincipalHolds, ScanPrincipal};
 use crate::server::scans::{OwedPage, PagePace, PageWatch};
 use crate::shared::protocol::scan::SCAN_PAGES_A_CONNECTION;
-use crate::server::step_clock::StepClock;
+use crate::server::step_clock::{PolledCpu, StepClock};
 use crate::server::steps::{Steps, STEP};
 use crate::shared::protocol::admin::{
     AdminError, AdminKind, AdminOutcome, AdminRequest, AdminResponse, WalkAnswer, WalkClass, WalkedStripe,
@@ -1036,6 +1036,18 @@ impl Walks {
             WalkClass::Driver => &mut self.figures.driver,
             WalkClass::Scan => &mut self.figures.scan,
         }
+    }
+
+    /// Count a scan page's task's own cpu on this shard
+    /// ([F157](../../../../docs/src/features/scan-executors.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `cpu_ns` - What the task spent across its polls, in nanoseconds
+    pub(super) fn count_task_cpu(&mut self, cpu_ns: u64) {
+        // only a scan's pages have a task of their own
+        let figures = &mut self.figures.scan;
+        figures.task_cpu_ns = figures.task_cpu_ns.saturating_add(cpu_ns);
     }
 
     /// Count a page of a class refused: its class's shed, or any refusal but the budget's, which
@@ -2094,12 +2106,15 @@ where
                 })
                 .await;
                 let started = Instant::now();
-                let outcome = pending.finish(steps, draws, pace).await;
+                // the merge's own cpu read across its polls alone, so its waits for reads, credit
+                // and encode steps are never counted as its work (F157)
+                let (outcome, cpu_ns) = PolledCpu::new(Box::pin(pending.finish(steps, draws, pace))).await;
                 let _ = loop_tx
                     .send(ServerMsg::Walked {
                         call: id,
                         outcome,
                         read: started.elapsed(),
+                        cpu_ns,
                     })
                     .await;
             },
@@ -2336,17 +2351,23 @@ where
     /// * `id` - The page's number
     /// * `outcome` - What its reads came to
     /// * `read` - How long they took
+    /// * `cpu_ns` - Its merge's own cpu, in nanoseconds (F157)
     #[instrument(name = "Shard::handle_walked", skip(self, outcome), err(Debug))]
     pub(super) async fn handle_walked(
         &mut self,
         id: u64,
         outcome: Result<WalkRows, ServerError>,
         read: Duration,
+        cpu_ns: u64,
     ) -> Result<(), ServerError> {
         // a page nobody is waiting on any more has nothing to answer
         let Some(flight) = self.walks.flight.remove(&id) else {
             return Ok(());
         };
+        // what its merge and its readers spent on this shard's cpu, whatever the page came to (F157)
+        let readers_ns = outcome.as_ref().map_or(0, |rows| rows.reader_cpu_ns);
+        let figures = self.walks.class_figures(flight.ask.class);
+        figures.merge_cpu_ns = figures.merge_cpu_ns.saturating_add(cpu_ns).saturating_add(readers_ns);
         // the copy checked before what the reads came to: a page whose copy began an install or
         // was quarantined while it read is refused whatever they found, since they may have met
         // the install's files, and nothing it read is taken as a fault of the copy as it is now

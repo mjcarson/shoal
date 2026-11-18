@@ -6,11 +6,12 @@ docs: ["../whats-left-todo.md#scan-work-on-executors-of-its-own", "../isolation.
 nodes:
   - id: "f157-polled-cpu"
     title: "A page's parts timed by their own cpu"
-    status: in-progress
+    status: done
     docs: ["../whats-left-todo.md#scan-work-on-executors-of-its-own"]
     description: "A future's own cpu, read across each poll alone, around the walk's merge in the shard's scan queue and a page's rows or aggregate work wherever it runs, counted in the scan class's figures beside F130's loop steps."
   - id: "f157-diagnosis"
     title: "Where a scan's cpu lands on its shards, in process"
+    status: in-progress
     needs: ["f157-polled-cpu"]
     docs: ["../whats-left-todo.md#scan-work-on-executors-of-its-own"]
     description: "An ignored timing on europa's Optane: resident rows, filtered, projected, a count and archived rows, each part's own cpu a row on the shards, and again with a scan executor once pages run on one."

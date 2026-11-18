@@ -1727,6 +1727,15 @@ pub struct WalkClassFigures {
     /// The maps' pages the pages took from the scans' cache, read ahead by an earlier page of their
     /// walk, with no read (item 392)
     pub map_cached: u64,
+    /// The pages' merges' and their wave readers' own cpu on their shards, in nanoseconds: every
+    /// poll of a page's merge, folds and reads in its shard's scan or medium queue, apart from its
+    /// loop steps, which `captures` and `encodes` count
+    /// ([F157](../../../../docs/src/features/scan-executors.md)); zero from a build before it
+    pub merge_cpu_ns: u64,
+    /// The scan pages' tasks' own cpu on their shards, in nanoseconds: each tablet's walk asked and
+    /// waited for, and the rows it handed validated, held to the filter, projected and encoded, or
+    /// folded into an aggregate (F157); zero for a driver's pages and from a build before it
+    pub task_cpu_ns: u64,
 }
 
 impl WalkClassFigures {
@@ -1791,6 +1800,9 @@ impl WalkClassFigures {
         self.map_reads += other.map_reads;
         self.map_bytes += other.map_bytes;
         self.map_cached += other.map_cached;
+        // and the pages' own cpu off their loops (F157)
+        self.merge_cpu_ns = self.merge_cpu_ns.saturating_add(other.merge_cpu_ns);
+        self.task_cpu_ns = self.task_cpu_ns.saturating_add(other.task_cpu_ns);
     }
 }
 
@@ -3360,6 +3372,32 @@ mod tests {
         // and a node that walked nothing leaves them out of its frame
         let written = serde_json::to_string(&read).expect("written");
         assert!(!written.contains("\"scans\""), "{written}");
+    }
+
+    /// The pages' own cpu off their loops, their merges' and their tasks', is every shard's summed,
+    /// and a class's figures from a build before it read as none of it
+    /// ([F157](../../../../docs/src/features/scan-executors.md))
+    #[test]
+    fn a_pages_own_cpu_is_its_shards_summed() {
+        // two shards' scan classes, and a driver's merge
+        let mut one = ScanFigures::default();
+        (one.scan.merge_cpu_ns, one.scan.task_cpu_ns, one.driver.merge_cpu_ns) = (5_000, 7_000, 300);
+        let mut two = ScanFigures::default();
+        (two.scan.merge_cpu_ns, two.scan.task_cpu_ns) = (1_000, 2_000);
+        let mut node = one;
+        node.absorb(&two);
+        assert_eq!((node.scan.merge_cpu_ns, node.scan.task_cpu_ns), (6_000, 9_000));
+        assert_eq!((node.driver.merge_cpu_ns, node.driver.task_cpu_ns), (300, 0));
+        // a sum that would pass the largest count stays there
+        let mut full = WalkClassFigures {
+            task_cpu_ns: u64::MAX - 1,
+            ..WalkClassFigures::default()
+        };
+        full.absorb(&node.scan);
+        assert_eq!(full.task_cpu_ns, u64::MAX);
+        // a class's figures from a build before them, as written then
+        let before: WalkClassFigures = serde_json::from_str(r#"{"pages":4,"map_reads":2}"#).expect("read without them");
+        assert_eq!((before.pages, before.map_reads, before.merge_cpu_ns, before.task_cpu_ns), (4, 2, 0, 0));
     }
 
     /// A node's links' paces are its own, which every shard reads alike, so its figures keep the

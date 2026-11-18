@@ -4028,6 +4028,12 @@ tail moving beside a scan while no loop step passes its bound: `Steps::take` wou
 between its offers, restarting at each await of `PendingWalk::finish`, and carry the figures back
 with the page's outcome to be counted on the loop, as F123's counts are.
 
+**In part since [F157](../features/scan-executors.md)** (2026-11-18): a page's merge, its wave readers and a scan
+page's task are each timed by their own cpu across their polls alone (`PolledCpu`, `CountedCpu`), so an await is
+never counted, and their sums are a class's `merge_cpu_ns` and `task_cpu_ns`. A poll is the work between two
+yields, so what is left is counting each poll as a step, its length beside the step clause's bound, which the sums
+do not say.
+
 ## A node's huge pages, a deployment's choice
 
 Left out of [O157](optimizations.md#o157-a-nodes-heap-on-transparent-huge-pages) (2026-11-06), whose A/B

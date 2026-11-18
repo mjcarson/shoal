@@ -7996,8 +7996,13 @@ where
                 // a page of a scan over some of this node's tablets, and one whose task has ended
                 ServerMsg::Scan(call) => self.handle_scan(*call),
                 ServerMsg::Scanned(scanned) => self.handle_scanned(*scanned),
-                ServerMsg::Walked { call, outcome, read } => {
-                    self.handle_walked(call, outcome, read).await?;
+                ServerMsg::Walked {
+                    call,
+                    outcome,
+                    read,
+                    cpu_ns,
+                } => {
+                    self.handle_walked(call, outcome, read, cpu_ns).await?;
                 }
                 // a planned page's partition: a scan's encoded as a step of the second inbox, and a
                 // driver's now, in order with what is queued beside it, so recovery never waits for

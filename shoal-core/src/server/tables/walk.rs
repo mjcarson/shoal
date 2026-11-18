@@ -575,6 +575,9 @@ pub struct WalkRows {
     /// Whether the page ended because the next partition did not fit what it had left, or was cut
     /// at it (F142)
     pub full: bool,
+    /// Its wave readers' own cpu by the page's end, in nanoseconds, which its merge's own is counted
+    /// beside ([F157](../../../../docs/src/features/scan-executors.md))
+    pub reader_cpu_ns: u64,
 }
 
 /// What a scan page has drawn from its node's scan budget, drawn again as its reads pass it
@@ -3183,6 +3186,8 @@ impl PendingWalk {
         page.drawn = draws.map(|draws| draws.permits).unwrap_or_default();
         page.paced = pace.map_or_else(Default::default, PagePace::waited) + self.reads.paced();
         page.reads += self.reads.issued();
+        // and what its readers spent on their own cpu (F157)
+        page.reader_cpu_ns = self.reads.cpu_ns();
         // and what its view read of its map (item 392)
         (page.map_reads, page.map_bytes, page.map_cached) = self.archived.map_reads();
         page

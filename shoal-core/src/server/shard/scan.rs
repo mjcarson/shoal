@@ -62,6 +62,7 @@ use crate::server::messages::{ReadWaits, ServerMsg};
 use crate::server::replication::{DataConfig, GroupMachine};
 use crate::server::scan_shares::{HeldBytes, ScanPrincipal, PRINCIPAL_HELD_SHARE};
 use crate::server::scans::{OwedPage, PageWatch};
+use crate::server::step_clock::PolledCpu;
 use crate::server::steps::Steps;
 use crate::server::tables::walk::aggregate::AggregateBody;
 use crate::server::tables::walk::rows::RowsBody;
@@ -643,6 +644,9 @@ pub struct Scanned {
     pub watch: Option<Arc<PageWatch>>,
     /// Who the page was for, whose place in its shard's scan class goes back with the page's (F148)
     pub principal: ScanPrincipal,
+    /// The page's task's own cpu across its polls, in nanoseconds
+    /// ([F157](../../../../docs/src/features/scan-executors.md))
+    pub cpu_ns: u64,
 }
 
 /// One admitted page, read by a task in the scan queue
@@ -1586,13 +1590,16 @@ where
         let principal = call.principal.clone();
         let spawned = glommio::spawn_local_into(
             async move {
-                let outcome = task.run().await;
+                // the task's own cpu read across its polls alone, its waits for its walks never
+                // counted as its work (F157)
+                let (outcome, cpu_ns) = PolledCpu::new(Box::pin(task.run())).await;
                 let _ = loop_tx
                     .send(ServerMsg::Scanned(Box::new(Scanned {
                         reply,
                         outcome,
                         watch,
                         principal,
+                        cpu_ns,
                     })))
                     .await;
             },
@@ -2014,6 +2021,8 @@ where
     #[instrument(name = "Shard::handle_scanned", skip_all)]
     pub(super) fn handle_scanned(&mut self, scanned: Scanned) {
         self.walks.pages = self.walks.pages.saturating_sub(1);
+        // what its task spent on this shard's cpu, whatever the page came to (F157)
+        self.walks.count_task_cpu(scanned.cpu_ns);
         // and its principal's place with it (F148)
         self.walks.shares.release(&scanned.principal);
         // a page its waiter gave up answers nobody, its draws dropping with it here (item 355)

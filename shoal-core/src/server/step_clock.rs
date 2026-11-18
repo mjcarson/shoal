@@ -32,7 +32,17 @@
 //! before the clock starts and, only for a step past 100 µs by the wall, after it stops, so neither
 //! read is inside the time a step is judged on: one more system call a step, 0.40 µs on a Zen1 host
 //! and 0.34 µs on europa.
+//!
+//! **A future's own cpu is read across each of its polls alone**
+//! ([F157](../../../docs/src/features/scan-executors.md)): a task that awaits holds no clock across
+//! the await, so its waits for I/O, a timer or another thread are never its cpu, and the tasks its
+//! executor runs between its polls are theirs. The thread's clock is read at each poll's start and
+//! end, two system calls a poll; a poll of a scan's work is a step of 64 KiB, or the part of one
+//! before an await, so the reads are a few parts in a thousand of what it times.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::shared::protocol::stats::{CapturePart, CaptureParts, KernelEvents, StepSample, STEP_BOUNDS_US};
@@ -212,6 +222,119 @@ impl StepTime {
             bytes,
             kernel: self.kernel,
         }
+    }
+}
+
+/// Poll a future once and say how much of its thread's own cpu the poll took, in nanoseconds
+///
+/// The cpu is read after the wall at the start and before it at the end, so its interval lies
+/// inside the wall's, and it is clamped besides; a poll whose thread's cpu could not be read counts
+/// its wall, as a [`StepClock`] does, so a poll is never taken for less than it may have held.
+///
+/// # Arguments
+///
+/// * `inner` - The future
+/// * `context` - The poll's context
+fn poll_timed<F: Future + Unpin>(inner: &mut F, context: &mut Context<'_>) -> (Poll<F::Output>, u64) {
+    // the wall first, so the cpu's interval lies inside the wall's
+    let wall = Instant::now();
+    let began = thread_cpu_ns();
+    let polled = Pin::new(inner).poll(context);
+    // the cpu first at the end, so its interval ends inside the wall's
+    let ended = thread_cpu_ns();
+    let wall_ns = u64::try_from(wall.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    // the thread's own share of the poll, never past its wall; the wall itself if either read failed
+    let cpu_ns = match (began, ended) {
+        (Some(began), Some(ended)) => ended.saturating_sub(began).min(wall_ns),
+        _ => wall_ns,
+    };
+    (polled, cpu_ns)
+}
+
+/// A future whose own cpu is summed across its polls, and said beside its output
+/// ([F157](../../../docs/src/features/scan-executors.md))
+///
+/// Its waits are never counted: between two polls it holds no clock, so what its thread did then,
+/// another task's work or nothing, is not its own.
+#[derive(Debug)]
+pub struct PolledCpu<F> {
+    /// The future
+    inner: F,
+    /// Its own cpu so far, in nanoseconds
+    cpu_ns: u64,
+}
+
+impl<F: Future + Unpin> PolledCpu<F> {
+    /// Time a future's own cpu
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - The future, boxed if it is not `Unpin`
+    #[must_use]
+    pub fn new(inner: F) -> Self {
+        PolledCpu { inner, cpu_ns: 0 }
+    }
+}
+
+impl<F: Future + Unpin> Future for PolledCpu<F> {
+    /// The future's output, and its own cpu across every poll in nanoseconds
+    type Output = (F::Output, u64);
+
+    /// Poll the future, its cpu read around the poll alone
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The poll's context
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // nothing in it is pinned in place: the inner future is Unpin
+        let this = self.get_mut();
+        let (polled, cpu_ns) = poll_timed(&mut this.inner, context);
+        this.cpu_ns = this.cpu_ns.saturating_add(cpu_ns);
+        match polled {
+            Poll::Ready(output) => Poll::Ready((output, this.cpu_ns)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// A future whose own cpu is handed to a count at every poll, so what it took is counted even if it
+/// is dropped before it ends, as a page's wave reader is when its page ends
+/// ([F157](../../../docs/src/features/scan-executors.md))
+pub struct CountedCpu<F, C> {
+    /// The future
+    inner: F,
+    /// What each poll's own cpu is handed to, in nanoseconds
+    count: C,
+}
+
+impl<F: Future + Unpin, C: FnMut(u64) + Unpin> CountedCpu<F, C> {
+    /// Count a future's own cpu as it is polled
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - The future, boxed if it is not `Unpin`
+    /// * `count` - What each poll's own cpu is handed to
+    #[must_use]
+    pub fn new(inner: F, count: C) -> Self {
+        CountedCpu { inner, count }
+    }
+}
+
+impl<F: Future + Unpin, C: FnMut(u64) + Unpin> Future for CountedCpu<F, C> {
+    /// The future's output
+    type Output = F::Output;
+
+    /// Poll the future, its cpu read around the poll alone and handed to the count
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The poll's context
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // nothing in it is pinned in place: the inner future and the count are Unpin
+        let this = self.get_mut();
+        let (polled, cpu_ns) = poll_timed(&mut this.inner, context);
+        (this.count)(cpu_ns);
+        polled
     }
 }
 
@@ -406,24 +529,91 @@ mod tests {
         assert_eq!(u128::from(sample.wall_ns), slept.wall.as_nanos());
     }
 
+    /// Spin on the calling thread until its own cpu has moved some time
+    ///
+    /// # Arguments
+    ///
+    /// * `nanos` - How much of its own cpu to spend
+    fn spin_cpu(nanos: u64) {
+        // the thread's clock is read until it has moved that far
+        let began = thread_cpu_ns().expect("the thread's cpu clock reads");
+        while thread_cpu_ns().expect("the thread's cpu clock reads") < began + nanos {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// A future's own cpu is what its polls spent: neither its wait on a timer nor the work of a
+    /// task its executor ran between its polls is counted, and a counted future hands each poll's
+    /// cpu over as it goes, so one dropped before it ends has its polls counted
+    /// ([F157](../../../docs/src/features/scan-executors.md))
+    #[test]
+    fn a_futures_own_cpu_leaves_out_its_waits_and_other_tasks() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                // another task that spins 10 ms while the timed one waits on its timer
+                let other = glommio::spawn_local(async {
+                    glommio::timer::sleep(Duration::from_millis(2)).await;
+                    spin_cpu(10_000_000);
+                });
+                // 3 ms of its own, a 20 ms wait, then 2 ms more
+                let timed = super::PolledCpu::new(Box::pin(async {
+                    spin_cpu(3_000_000);
+                    glommio::timer::sleep(Duration::from_millis(20)).await;
+                    spin_cpu(2_000_000);
+                    7
+                }));
+                let (output, cpu_ns) = timed.await;
+                other.await;
+                assert_eq!(output, 7);
+                // its 5 ms and the clocks' own reads, never the other task's 10 ms nor its wait
+                assert!(cpu_ns >= 5_000_000, "5 ms of its own counted {cpu_ns} ns");
+                assert!(cpu_ns < 8_000_000, "5 ms of its own beside 10 ms of another's counted {cpu_ns} ns");
+                // a counted future dropped at its wait has its first poll's cpu counted already
+                let counted = std::rc::Rc::new(std::cell::Cell::new(0u64));
+                let sink = counted.clone();
+                let dropped = glommio::spawn_local(super::CountedCpu::new(
+                    Box::pin(async {
+                        spin_cpu(2_000_000);
+                        glommio::timer::sleep(Duration::from_secs(60)).await;
+                    }),
+                    move |nanos| sink.set(sink.get() + nanos),
+                ));
+                glommio::timer::sleep(Duration::from_millis(5)).await;
+                drop(dropped);
+                assert!(counted.get() >= 2_000_000, "a first poll of 2 ms counted {} ns", counted.get());
+                assert!(counted.get() < 4_000_000, "a first poll of 2 ms counted {} ns", counted.get());
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
     /// A capture's parts are each timed from where the last one ended, so the time a part spends is
     /// counted in it and no other, and the capture says what its plan and its view took
     /// ([item 353](../../../docs/src/appendix/resolved/capture-allocations.md))
     #[test]
     fn a_captures_parts_are_timed_where_they_end() {
         // a capture whose plan spins 2 ms by the wall and whose keys and view do nothing
-        let mut clock = CaptureClock::start();
-        clock.ended(CapturePart::Keys);
-        let began = Instant::now();
-        while began.elapsed() < Duration::from_millis(2) {
-            std::hint::spin_loop();
-        }
-        clock.ended(CapturePart::Plan);
-        clock.ended(CapturePart::View);
-        let parts = clock.parts(3, 40, 2, (1_000, 2_000));
+        let capture = || {
+            let mut clock = CaptureClock::start();
+            clock.ended(CapturePart::Keys);
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_millis(2) {
+                std::hint::spin_loop();
+            }
+            clock.ended(CapturePart::Plan);
+            clock.ended(CapturePart::View);
+            clock.parts(3, 40, 2, (1_000, 2_000))
+        };
+        // a part is timed by the wall, so a thread the kernel switched out inside a part that does
+        // nothing counts the switch in it: tried until one capture's empty parts were left alone,
+        // as a loaded host's build beside the test once held one 1.7 ms (F157's run)
+        let parts = (0..100)
+            .map(|_| capture())
+            .find(|parts| parts.keys_ns < 1_000_000 && parts.view_ns < 1_000_000)
+            .expect("a capture whose empty parts took under 1 ms in 100 tries");
         // its plan held it, and the parts that did nothing took far less
         assert!(parts.plan_ns >= 2_000_000, "a plan of 2 ms counted {} ns", parts.plan_ns);
-        assert!(parts.keys_ns < 1_000_000 && parts.view_ns < 1_000_000, "{parts:?}");
         assert_eq!(parts.held_by(), CapturePart::Plan);
         // one capture, with what it planned and its view took, its rest its step's to say
         assert_eq!((parts.captures, parts.planned, parts.delta_entries, parts.runs), (1, 3, 40, 2));

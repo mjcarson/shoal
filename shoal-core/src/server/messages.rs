@@ -1189,6 +1189,9 @@ where
         outcome: Result<crate::server::tables::walk::WalkRows, crate::server::ServerError>,
         /// How long they took
         read: std::time::Duration,
+        /// The page's merge's own cpu across its polls, in nanoseconds, its readers' apart
+        /// ([F157](../../../docs/src/features/scan-executors.md))
+        cpu_ns: u64,
     },
     ReplicationVerb {
         /// What to do

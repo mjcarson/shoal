@@ -58,6 +58,7 @@ use crate::server::budget::Shed;
 use crate::server::errors::ShoalError;
 use crate::server::faults;
 use crate::server::scans::{PageWatch, PagePace};
+use crate::server::step_clock::CountedCpu;
 use crate::server::tables::partitions::RecordBytes;
 use crate::server::tables::storage::fs::index::RunReads;
 use crate::server::tables::storage::fs::map::{run_ranges, ArchiveEntry};
@@ -227,6 +228,9 @@ struct ReaderFigures {
     issued: Cell<u64>,
     /// How long the readers waited for their device
     paced: Cell<Duration>,
+    /// The readers' own cpu, in nanoseconds, every poll of each wave's reader counted as it ends
+    /// ([F157](../../../../../docs/src/features/scan-executors.md))
+    cpu_ns: Cell<u64>,
 }
 
 /// A page's archive reads: the partitions it looked ahead to, and the wave being read
@@ -431,6 +435,14 @@ impl PageReads {
     pub(super) fn paced(&self) -> Duration {
         // a page that read no wave waited for nothing
         self.figures.as_ref().map_or(Duration::ZERO, |figures| figures.paced.get())
+    }
+
+    /// The page's readers' own cpu so far, in nanoseconds
+    /// ([F157](../../../../../docs/src/features/scan-executors.md))
+    #[must_use]
+    pub(super) fn cpu_ns(&self) -> u64 {
+        // a page that read no wave spent nothing reading
+        self.figures.as_ref().map_or(0, |figures| figures.cpu_ns.get())
     }
 }
 
@@ -641,15 +653,20 @@ impl PendingWalk {
         }
         // its reader set going off the merge, the wave before it done with
         let (answers, answered) = futures::channel::mpsc::unbounded();
+        // made with the page's first wave (O154)
+        let figures = self.reads.figures.get_or_insert_with(Rc::default).clone();
         let reader = read_wave(
             map,
             entries.into(),
             issue.into_iter().map(|(_, issue)| issue).collect(),
             pace.as_deref().map(PagePace::beside),
             answers,
-            // made with the page's first wave (O154)
-            self.reads.figures.get_or_insert_with(Rc::default).clone(),
+            figures.clone(),
         );
+        // its own cpu counted at every poll, so a reader its page drops still says what it took (F157)
+        let reader = CountedCpu::new(Box::pin(reader), move |nanos| {
+            figures.cpu_ns.set(figures.cpu_ns.get().saturating_add(nanos));
+        });
         self.reads.slots = slots;
         self.reads.answers = Some(answered);
         self.reads.reader = Some(glommio::spawn_local(reader));
