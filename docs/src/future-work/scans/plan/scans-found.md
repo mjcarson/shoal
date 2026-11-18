@@ -293,6 +293,14 @@ nodes:
     description:
       why: "Under a workspace run's load a fixture cluster of two voters, both reachable, elected no control leader for the fifteen seconds its initialization is asked again for, three times in three rows since the last fix of the kind."
       what: "The fixture prints every voter's control metrics when its initialization finds no leader, the rows that met it are looped with their logs kept, and the cause is fixed."
+  - id: "O191"
+    title: "O191 A listing of inline objects reads its fields records a few at a time"
+    optional: true
+    needs: ["m26-exit"]
+    docs: ["../../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job"]
+    description:
+      why: "M26's exit listed 16 KiB inline objects at 3.0 entries a device read and 1,268 device bytes an entry on the Zen1 hosts, against 336 walked, since each merge job writes less than one row a tablet and a tablet's fields records lie in about 64 jobs' stretches."
+      what: "A listing of inline objects reads its fields records many to a read, by one of three ways measured on M26's exit's harness first."
   - id: "I428"
     title: "Item 428: a slim capture keeps every member's scan figures"
     docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]

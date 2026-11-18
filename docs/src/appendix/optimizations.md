@@ -6371,3 +6371,15 @@ of four with its range:
 | **Blocks** | Nothing |
 | **Tradeoff** | The first trades a device read for memory already held, which a cold device makes dearer than the bytes it saves; the second spends the loop's time, which W7's step clause bounds, for a draw; the third lets a page hold more than its draw says while the row stays resident. Each needs a listing beside the cell measured before it is taken |
 | **Benchmark** | `what_a_listing_costs_an_entry`'s `resident, read` leg against its `resident, fields` leg: entries a second, bytes walked an entry and pages, at 1 KiB and 16 KiB |
+
+### O191. A listing of inline objects reads its fields records a few at a time, scattered by merge job
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [M26's exit](../future-work/scans/m26-exit.md) (2026-11-18). Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** on the lab, four rounds of a cluster of three listing 262,144 objects of 16 KiB held inline, every row archived after a restart: the listing read 1,335 and 1,207 device bytes an entry on titan's and hyperion's 970 EVOs and 1,016 on europa's Optane, where each entry walked 336 bytes. It read 3.0 entries a device read on the Zen1 hosts and 3.5 on europa, and its map 377, 367 and 302 bytes an entry. A bucket of 262,144 objects of 64 KiB held as stripes, whose rows walk the same 336 bytes an entry whole, read 21.7 archived entries a read and 194 map bytes an entry on the Zen1 hosts. A listing is paced by its devices' share of busy time ([F128](../features/device-time-pace.md)), so Inline listed alone at 26,463 entries a second [26,000, 27,200] and Striped at 95,000 [94,000, 98,100], part of that because 57% of Striped's rows on the Zen1 hosts were still resident. The cause by reading: a WAL segment of 40 MiB holds about 2,500 rows of 16 KiB objects, so each merge job writes less than one row a tablet, and F155 writes a job's fields records together after its whole records. A tablet's 64 fields records are then spread over about 64 jobs' stretches, each read alone in 4 KiB, and its map holds a run for each |
+| **Difficulty** | Unknown. Three ways: an archive pass that gathers a tablet's fields records into one stretch, as a merge gathers its job's; a page's wave reading across a larger gap between a tablet's fields records ([F125](../features/page-reads-in-runs.md)'s run gap, 4 KiB); or fields records written per tablet into a file of their own |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A pass that gathers fields records rewrites bytes no get reads; a wider gap reads whole records' bytes between fields records, which is what F155 set them apart to avoid; a file of fields records moves F155's invariants (the base is always the whole partition, a fields record dropped by any new base) onto two files. Each is measured by M26's exit's harness before it is taken |
+| **Benchmark** | M26's exit's `list/Inline/none` (`m26-exit-lab.sh`, `m26-exit-report.py`): device bytes an entry, entries a read and map bytes an entry by host, and entries a second |

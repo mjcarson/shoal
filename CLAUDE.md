@@ -1815,6 +1815,7 @@ sh shoal-spike-scan/results/m26-exit-lab.sh snapshot && sh shoal-spike-scan/resu
     && sh shoal-spike-scan/results/m26-exit-lab.sh data && sh shoal-spike-scan/results/m26-exit-lab.sh check
 QUICK=1 sh shoal-spike-scan/results/m26-exit-lab.sh start   # one round, short arms, a tenth of each bucket
 sh shoal-spike-scan/results/m26-exit-lab.sh start           # then status, stop, fetch, verify
+python3 -I shoal-spike-scan/results/m26-exit-report.py shoal-spike-scan/results/m26-exit/captures > shoal-spike-scan/results/m26-exit/report.md
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

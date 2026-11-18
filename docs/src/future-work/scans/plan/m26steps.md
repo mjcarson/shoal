@@ -113,8 +113,24 @@ nodes:
       what: "The workspace passes whole, every finding of the reviews is fixed or filed, and on titan the reference cell is within its ranges against the commit before M26."
   - id: "m26-exit"
     title: "The exit's rounds on the lab"
+    status: in-progress
     needs: ["m26-close"]
-    docs: ["../milestones.md#m26-listing-a-buckets-objects"]
+    docs: ["../m26-exit.md", "../milestones.md#m26-listing-a-buckets-objects"]
+    performance:
+      labels: ["Inline", "Striped"]
+      note: "Four rounds on the side cluster `m26` (europa and the Zen1 hosts titan and hyperion), 262,144 objects a bucket, 16 KiB held inline and 64 KiB as stripes, each listed alone for 120 s after a restart; medians and ranges ([the record](../m26-exit.md)). Run 2026-11-18; predictions 6 and 7 missed, with the user."
+      metrics:
+        - name: "Listed alone, entries a second"
+          better: higher
+          before: [26463, 25964, 27201]
+          after: [95020, 93952, 98119]
+        - name: "Device bytes an entry, the Zen1 hosts"
+          before: [1268, 1250, 1280]
+          after: [462, 456, 483]
+        - name: "Archived entries a device read, titan"
+          better: higher
+          before: 3.02
+          after: 21.7
     description:
       why: "Nobody knew whether the cell keeps W7's budget beside a listing of a cluster's bucket, or how many entries a second a member lists of inline and of striped objects."
       what: "Once run, M23's harness has listed a bucket of inline objects and one of striped objects beside the cell and alone, every object once, and M26 is delivered on its record."

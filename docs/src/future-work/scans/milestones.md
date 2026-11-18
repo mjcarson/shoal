@@ -392,6 +392,13 @@ lab exit is run, as M24 and M25 were; shoalctl's bucket view is SHQL's `LIST <Bu
 answers a listing only once wire 21 is activated. W9 records what the plan fixed of the frames
 ([as planned](bucket-listing.md#as-planned-at-m26s-start-2026-11-18)).
 
+**Its exit was run on 2026-11-18** ([the record](m26-exit.md)): every listing listed every object once; W7's budget held at
+the medians beside a listing of either bucket, beside `Inline` by a hair; the cluster listed 26,463 entries a second of
+16 KiB inline objects and 95,020 of striped ones; and the reference cell on titan was within before and after. Two
+predictions of a listing's cost a device read missed, filed as
+[O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job),
+and are with the user before M26 is delivered.
+
 **Delivers.** ~~The `BucketListing` target~~ A scan page of kind 2 naming the bucket's id (W9, as planned): live entries, every entry of a row, the listing's projection,
 never an object's bytes; `client.bucket::<M>().list()`; the bucket's `scan` grant; `shoalctl`'s bucket
 listing; the bench's `list` kind ([W9](bucket-listing.md)).

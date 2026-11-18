@@ -898,6 +898,15 @@ arm: the cell's operations were 0.993 times and its read p99 1.003, the read-onl
 ephemeral get's 0.969, and the cluster arm's operations 1.004 and its read p99 0.991
 (`shoal-spike-scan/results/m26-ab/8bb6430e/`).
 
+**The exit's rounds are run** (2026-11-18, [the record](m26-exit.md)), after three quick passes that fixed the bench's
+default object mixes beside a listing by its event and a listing's preload's concurrency, and sized `Striped` as
+`Inline`. Every listing listed every object once, W7's budget held at the medians beside a listing of either bucket,
+beside `Inline` by a hair, and the cluster listed 26,463 entries a second of 16 KiB inline objects and 95,020 of
+striped ones. Predictions 6 and 7, of a listing's cost a device read, missed: a tablet's fields records lie in about
+one merge job's stretch a row, filed as
+[O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job).
+They are with the user before M26 is delivered.
+
 The steps are drawn in the order they are built. Only these arrows are needs: the shard's page needs the frames;
 the client needs the shard's page; the cluster's rows, SHQL and the bench need the client; the review needs all
 of them, and the exit the review.

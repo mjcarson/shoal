@@ -1,0 +1,51 @@
+# M26's exit's side cluster on the lab, written by m26-exit-lab.sh: ListLab on M23's hosts and cores, a node's
+# memory 6Gi, every scan setting the product's default; Inline held inline, Striped on a pool device a host
+name: m26
+server: /home/mcarson/projects/claude/shoal-object-store/target/lab/m26-exit/wt/target/deploy/release/m26-node
+ports:
+  client: 12730
+  peer: 12731
+  control: 12732
+replication_factor: 3
+control_voters: 3
+groups:
+  bd795i:
+    storage:
+      latency: /optane/shoal-m26
+    resources:
+      cores: 6
+      memory: 6Gi
+      control_core_shared: false
+      object_cpus: [16]
+    devices:
+      - {path: /optane/shoal-m26-pool, class: ssd}
+    wal_commit_delay: 3ms
+    lead_weight: 2
+  v1000:
+    storage:
+      latency: /xfs/shoal-m26
+    resources:
+      cores: 5
+      memory: 6Gi
+      control_core_shared: false
+      object_cpus: [1]
+    devices:
+      - {path: /xfs/shoal-m26-pool, class: ssd}
+    wal_commit_delay: 2ms
+tracing: Warn
+user: shoal
+admin: admin
+pools:
+  held: {class: ssd, redundancy: {replicas: 3}, inline: 16KiB}
+  fast: {class: ssd, redundancy: {replicas: 3}, failure_domain: host, inline: 0}
+buckets:
+  Inline: {pool: held}
+  Striped: {pool: fast}
+nodes:
+- name: europa
+  address: 172.16.2.10
+  group: bd795i
+- name: titan
+  group: v1000
+- name: hyperion
+  group: v1000

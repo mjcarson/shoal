@@ -85,6 +85,13 @@ def round_figures(rounds, objects):
             if alone:
                 for kind in ("read", "insert"):
                     M23.put(rows, "cell alone", f"{kind} p99 ms", round_, M23.p99(alone["measured"], kind))
+                    M23.put(rows, "cell alone", f"{kind}s a second", round_, (alone["measured"].get(kind) or {}).get("per_sec"))
+                # how busy each host's devices were under the cell alone, which the load before it leaves behind
+                for name, members in M23.GROUPS:
+                    secs = M23.device_secs(alone, members)
+                    if secs:
+                        M23.put(rows, "cell alone", f"{name} device busy ms a second, beside {bucket}", round_,
+                                M23.device_sum(alone, "busy_ms", members) / len(members) / secs)
             M23.put(rows, key, "Resident evictions in the capture", round_, M23.evicted_by_resident(capture))
             steps = M23.scan_steps(capture)
             if steps:
@@ -104,6 +111,10 @@ def round_figures(rounds, objects):
                 if b and d:
                     M23.put(rows, key, f"{kind} p99 during / before", round_, d / b)
                     M23.put(rows, key, f"{kind} p99 within W7's budget (1 yes)", round_, int(M23.budget(b, d)))
+                # beside the cell's own drift over a long arm, as M23's report reads it: during over the mean of its
+                # before and after, which a listing that finished leaves the after window free of
+                if b and d and a:
+                    M23.put(rows, key, f"{kind} p99 during / mean of before and after", round_, d / ((b + a) / 2))
                 M23.put(rows, key, f"{kind}s a second before", round_, ((before or {}).get(kind) or {}).get("per_sec"))
                 M23.put(rows, key, f"{kind}s a second during", round_, ((during or {}).get(kind) or {}).get("per_sec"))
             scan = run["measured"].get("scan") or {}

@@ -432,16 +432,18 @@ cmd_status() {
 # every capture slimmed into the results by the exit's build, the cell's series kept beside a listing
 cmd_fetch() {
     mkdir -p "$OUT/captures"
+    # absolute, since the admin program runs from the worktree's project
+    fe_out=$(cd "$OUT/captures" && pwd)
     for dir in "$LAB"/captures/m26-*/; do
         [ -d "$dir" ] || continue
         name=$(basename "$dir")
         case $name in
             *-inline | *-striped)
-                m26_cmd bench slim "$dir" --keep-series rw50/b1/scan -o "$OUT/captures/$name.json" > /dev/null || die "$name did not slim" ;;
-            *) m26_cmd bench slim "$dir" -o "$OUT/captures/$name.json" > /dev/null || die "$name did not slim" ;;
+                m26_cmd bench slim "$dir" --keep-series rw50/b1/scan -o "$fe_out/$name.json" > /dev/null || die "$name did not slim" ;;
+            *) m26_cmd bench slim "$dir" -o "$fe_out/$name.json" > /dev/null || die "$name did not slim" ;;
         esac
     done
-    ls "$OUT/captures" | wc -l
+    ls "$fe_out" | wc -l
 }
 
 case ${1:-} in
