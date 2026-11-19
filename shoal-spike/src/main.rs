@@ -98,6 +98,7 @@ mod device;
 mod driver;
 mod figures;
 mod hop;
+mod order;
 mod placement;
 mod store;
 mod stream;
@@ -1298,6 +1299,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("hop") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         hop::main(&args);
+        return;
+    }
+    // X21's placement values over tablets, pure as X2's simulation is
+    if std::env::args().nth(1).as_deref() == Some("order") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        order::main(&args);
         return;
     }
     // so does X2's placement simulation, which is pure

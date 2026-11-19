@@ -794,6 +794,14 @@ CARGO_TARGET_DIR=target/lab/x2/znver1 RUSTFLAGS="-C target-cpu=znver1" cargo bui
 target/lab/x2/znver1/release/shoal-spike placement lookups --core 2 --label znver1   # on the host
 target/lab/x2/znver1/release/shoal-spike fanout                                      # on the host
 
+# the X21 simulation: a declared order's placement values, uniform and Zipf 0.9, 1.1 and 1.3, spread 1 to 4096 a
+# value, over the lab's three nodes and larger, each value's writes split evenly over its buckets and the tablets
+# dealt to groups by the product's `owner_of`. Pure and seeded like X2's (35 seconds on europa's 32 threads, the
+# same bytes on any count of them); its tables are in shoal-spike/results/x21-spread.md and on
+# docs/src/future-work/scans/declared-order-priced.md
+cargo test -p shoal-spike order::
+cargo run -p shoal-spike --release -- order > shoal-spike/results/x21-spread.md
+
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
 # whole chunk against a slot of a shared file, the journal, a partial write journalled against
 # cloned (FICLONERANGE), removing, listing a placement group cold, a unit read cold, fragmentation
