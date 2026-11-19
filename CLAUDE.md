@@ -801,6 +801,19 @@ target/lab/x2/znver1/release/shoal-spike fanout                                 
 # docs/src/future-work/scans/declared-order-priced.md
 cargo test -p shoal-spike order::
 cargo run -p shoal-spike --release -- order > shoal-spike/results/x21-spread.md
+# and X21's spike build (branch x21-spike in target/lab/x21/wt-spike, never merged, its glommio, openraft and
+# base2histogram linked beside it): an order index kept at a declared-order table's apply and committed by
+# generation with each segment's merge, and `x21`, whose legs run a cluster of one in process. x21-host.sh is
+# copied to europa or titan and run in a unit there (writes on four sides, rw50 and update100, an entry timed,
+# ordered pages over four layouts), the tmdb node, timers and governor held and put back; `start cluster` runs
+# the side cluster `x21`'s side-rounds, the index switched by a drop-in (SHOAL_SPIKE_ORDER), ABBA twice.
+# x21-report.py slims the captures and prints the record's tables, docs/src/future-work/scans/declared-order-priced.md
+sh shoal-spike-scan/results/x21-lab.sh snapshot && sh shoal-spike-scan/results/x21-lab.sh build && sh shoal-spike-scan/results/x21-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/x21-lab.sh start-host europa   # every in-process leg once; then titan
+sh shoal-spike-scan/results/x21-lab.sh start-host europa && sh shoal-spike-scan/results/x21-lab.sh start-host titan
+sh shoal-spike-scan/results/x21-lab.sh data && sh shoal-spike-scan/results/x21-lab.sh start cluster   # once both are done
+sh shoal-spike-scan/results/x21-lab.sh fetch-host titan && sh shoal-spike-scan/results/x21-lab.sh fetch && sh shoal-spike-scan/results/x21-lab.sh verify
+python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/x21 > shoal-spike-scan/results/x21/report.md
 
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
 # whole chunk against a slot of a shared file, the journal, a partial write journalled against

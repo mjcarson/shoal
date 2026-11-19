@@ -1,0 +1,309 @@
+"""X21's report: declared order, priced (docs/src/future-work/scans/spikes.md, X21).
+
+    python3 -I shoal-spike-scan/results/x21-report.py slim target/lab/x21/captures shoal-spike-scan/results/x21/cluster
+    python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/x21 > shoal-spike-scan/results/x21/report.md
+
+`slim` keeps of every capture what the report reads: each arm's measured inserts and reads and the nodes'
+provenance. `report` reads every host's in-process records (`<host>/writes-*.jsonl`, `timed-*.jsonl`,
+`pages-*.jsonl`) and the cluster's slim captures and figures, and prints every table of the record with the
+three rules judged as they were written before the run (`x21/predictions.md`).
+"""
+
+import json
+import os
+import statistics
+import sys
+
+# the sides of a writes leg, in the order a table prints them
+SIDES = ["placed", "off", "on", "probe"]
+
+# rule 1's p99 bound against the whole key's table: max(1.10 times, plus 0.1 ms)
+def p99_bound(placed_us):
+    """The p99 an indexed side may reach, in microseconds"""
+    return max(1.10 * placed_us, placed_us + 100.0)
+
+
+def lines(path):
+    """Every record of a JSON lines file, none if it is not there"""
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip().startswith("{")]
+
+
+def spread(values):
+    """A median and a range, as the record prints them, from figures of each round"""
+    values = [v for v in values if v is not None]
+    if not values:
+        return None
+    return (statistics.median(values), min(values), max(values))
+
+
+def fmt(triple, digits=0, scale=1.0):
+    """A median and its range as text"""
+    if triple is None:
+        return "-"
+    med, lo, hi = (v * scale for v in triple)
+    return f"{med:,.{digits}f} [{lo:,.{digits}f}, {hi:,.{digits}f}]"
+
+
+def overlap(a, b):
+    """Whether two ranges overlap"""
+    return a is not None and b is not None and a[1] <= b[2] and b[1] <= a[2]
+
+
+def slim(captures, out):
+    """Keep of every capture each arm's measured figures and the nodes' provenance"""
+    os.makedirs(out, exist_ok=True)
+    for name in sorted(os.listdir(captures)):
+        path = os.path.join(captures, name, "bench.json")
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            capture = json.load(f)
+        arms = []
+        for arm in capture.get("arms", []):
+            for run in arm.get("runs", []):
+                measured = run.get("measured") or {}
+                keep = {"secs": measured.get("secs")}
+                for kind in ("insert", "read", "update"):
+                    figure = measured.get(kind)
+                    if figure:
+                        keep[kind] = {
+                            "ok": figure.get("ok"),
+                            "per_sec": figure.get("per_sec"),
+                            "latency": figure.get("latency"),
+                            "retried": figure.get("retried"),
+                            "errors": figure.get("errors"),
+                        }
+                arms.append({"id": arm.get("id"), "workload": arm.get("workload"), "run": run.get("run"), "measured": keep})
+        nodes = (capture.get("provenance") or {}).get("nodes")
+        slim_capture = {"label": capture.get("label"), "complete": capture.get("complete"), "error": capture.get("error"),
+                        "nodes": nodes, "arms": arms}
+        with open(os.path.join(out, name + ".json"), "w") as f:
+            json.dump(slim_capture, f, indent=1)
+    print(f"slimmed {len(os.listdir(out))} captures into {out}")
+
+
+def hosts_of(results):
+    """The hosts whose in-process records are in the results"""
+    return [h for h in ("europa", "titan") if os.path.isdir(os.path.join(results, h))]
+
+
+def writes_report(results, out):
+    """The writes legs: every arm on every side, each host's, and rule 1 judged"""
+    out.append("## Writes in process\n")
+    out.append("A cluster of one in process, every write through a tablet group's apply. Medians over the rounds, "
+               "the range in brackets. Inserts a second; latencies in microseconds.\n")
+    verdicts = []
+    for host in hosts_of(results):
+        out.append(f"### {host}\n")
+        for arm in ("insert100", "insert256", "rw50", "update100"):
+            records = lines(os.path.join(results, host, f"writes-{arm}.jsonl"))
+            if not records:
+                continue
+            kind = "update" if arm == "update100" else "insert"
+            out.append(f"#### {arm}\n")
+            out.append(f"| Side | Rounds | {kind}s a second | {kind} p50 | {kind} p99 | get p99 | entries a write | "
+                       f"commits | commit ms, longest | run bytes an entry | delta peak MiB | steps past 100 µs | disk bytes written a write |")
+            out.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            by_side = {}
+            for side in SIDES:
+                rows = [r for r in records if r.get("side") == side]
+                if not rows:
+                    continue
+                writes = [r.get(f"{kind}_count") or 0 for r in rows]
+                stats = {
+                    "rate": spread([r.get(f"{kind}_per_sec") for r in rows]),
+                    "p50": spread([r.get(f"{kind}_p50_us") for r in rows]),
+                    "p99": spread([r.get(f"{kind}_p99_us") for r in rows]),
+                    "get_p99": spread([r.get("get_p99_us") for r in rows]),
+                    "entries": spread([(r.get("new", 0) + r.get("rewritten", 0) + r.get("removed", 0)) / max(w, 1) for r, w in zip(rows, writes)]),
+                    "commits": spread([r.get("commits") for r in rows]),
+                    "commit_max": spread([r.get("commit_max_ns", 0) / 1e6 for r in rows]),
+                    "run_bytes": spread([r.get("run_bytes", 0) / max(r.get("committed", 0), 1) for r in rows]),
+                    "delta_peak": spread([r.get("delta_peak", 0) / 2**20 for r in rows]),
+                    "steps_past": spread([r.get("steps_past", 0) for r in rows]),
+                    "disk": spread([r.get("disk_write_bytes", 0) / max(w, 1) for r, w in zip(rows, writes)]),
+                }
+                by_side[side] = stats
+                out.append(f"| {side} | {len(rows)} | {fmt(stats['rate'])} | {fmt(stats['p50'])} | {fmt(stats['p99'])} | "
+                           f"{fmt(stats['get_p99'])} | {fmt(stats['entries'], 2)} | {fmt(stats['commits'])} | {fmt(stats['commit_max'], 1)} | "
+                           f"{fmt(stats['run_bytes'], 1)} | {fmt(stats['delta_peak'], 1)} | {fmt(stats['steps_past'])} | {fmt(stats['disk'])} |")
+            out.append("")
+            # rule 1, the p99 clause at depth 32 and the saturation clause at 256, the indexed side against the whole key's
+            placed, on = by_side.get("placed"), by_side.get("on")
+            if placed and on:
+                if arm in ("insert100", "rw50", "update100"):
+                    for figure in ("p99", "get_p99"):
+                        if placed[figure] is None or on[figure] is None:
+                            continue
+                        bound = p99_bound(placed[figure][0])
+                        held = on[figure][0] <= bound
+                        verdicts.append(f"- {host} {arm} {figure.replace('_', ' ')}: on {on[figure][0]:,.0f} µs against a bound of "
+                                        f"{bound:,.0f} (placed {placed[figure][0]:,.0f}): {'held' if held else 'missed'}, "
+                                        f"ranges {'overlapping' if overlap(on[figure], placed[figure]) else 'disjoint'}")
+                if arm == "insert256":
+                    share = on["rate"][0] / placed["rate"][0]
+                    verdicts.append(f"- {host} insert256: on {on['rate'][0]:,.0f} inserts a second, {share:.3f} of placed's "
+                                    f"{placed['rate'][0]:,.0f}: {'held' if share >= 0.90 else 'missed'}, ranges "
+                                    f"{'overlapping' if overlap(on['rate'], placed['rate']) else 'disjoint'}")
+                if on["steps_past"] is not None:
+                    verdicts.append(f"- {host} {arm}: the index's steps past 100 µs of their own cpu, at most {on['steps_past'][2]:.0f} a run")
+    if verdicts:
+        out.append("### Rule 1, judged\n")
+        out.extend(verdicts)
+        out.append("")
+
+
+def timed_report(results, out):
+    """An entry's cost at apply, timed, and the probe's outcomes"""
+    out.append("## An entry's cost at apply\n")
+    out.append("insert100 with each apply's index work timed (two clock reads an entry, so these arms are not the "
+               "writes legs' figures). The probe looks each insert's encoding up in memory alone.\n")
+    out.append("| Host | Side | Rounds | ns an entry | probes absent | found | would read a page |")
+    out.append("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    for host in hosts_of(results):
+        records = lines(os.path.join(results, host, "timed-insert100.jsonl"))
+        for side in ("on", "probe"):
+            rows = [r for r in records if r.get("side") == side]
+            if not rows:
+                continue
+            ns = spread([r.get("apply_ns", 0) / max(r.get("apply_timed", 0), 1) for r in rows])
+            probes = [r.get("probe_absent", 0) + r.get("probe_found", 0) + r.get("probe_unknown", 0) for r in rows]
+            share = lambda name: spread([r.get(name, 0) / p for r, p in zip(rows, probes) if p]) if any(probes) else None
+            out.append(f"| {host} | {side} | {len(rows)} | {fmt(ns)} | {fmt(share('probe_absent'), 4)} | "
+                       f"{fmt(share('probe_found'), 4)} | {fmt(share('probe_unknown'), 4)} |")
+    out.append("")
+
+
+def pages_report(results, out):
+    """The pages legs: every arm of every layout, each host's, and rule 2 judged"""
+    out.append("## Ordered pages in process\n")
+    out.append("Pages of 100 days of a sensor, its partitions archived after two restarts, or resident before them. "
+               "Device time a partition is the whole device's busy milliseconds over the partitions read, and the paced "
+               "rate what the product's share of 75 ms a second would let through at it.\n")
+    verdicts = []
+    for host in hosts_of(results):
+        out.append(f"### {host}\n")
+        for layout, place in (("day", "ssd"), ("day", "mixed"), ("day", "disk"), ("sensor", "mixed")):
+            records = [r for r in lines(os.path.join(results, host, f"pages-{layout}-{place}.jsonl")) if r.get("leg") == "pages"]
+            if not records:
+                continue
+            out.append(f"#### {layout}-major, {place}\n")
+            out.append("| State | Arm | In flight | Rounds | pages a second | partitions a second | page p50 µs | page p99 µs | "
+                       "device reads a partition | device ms a partition | paced partitions a second | index pages a page |")
+            out.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            keys = sorted({(r["state"], r["arm"], r["in_flight"]) for r in records}, key=lambda k: (k[0] != "resident", k[1], k[2]))
+            for state, arm, in_flight in keys:
+                rows = [r for r in records if (r["state"], r["arm"], r["in_flight"]) == (state, arm, in_flight)]
+                device = "disk" if place in ("mixed", "disk") else "ssd"
+                rate = spread([r.get("rows_per_sec") for r in rows])
+                reads = spread([r.get(f"{device}_reads", 0) / max(r.get("rows", 0), 1) for r in rows])
+                busy = spread([r.get(f"{device}_busy_ms", 0) / max(r.get("rows", 0), 1) for r in rows])
+                paced = spread([75.0 / (r.get(f"{device}_busy_ms", 0) / max(r.get("rows", 0), 1)) if r.get(f"{device}_busy_ms") else None for r in rows])
+                index = spread([r.get("index_page_reads", 0) / max(r.get("pages", 0), 1) for r in rows])
+                out.append(f"| {state} | {arm} | {in_flight} | {len(rows)} | {fmt(spread([r.get('pages_per_sec') for r in rows]), 1)} | "
+                           f"{fmt(rate)} | {fmt(spread([r.get('page_p50_us') for r in rows]))} | {fmt(spread([r.get('page_p99_us') for r in rows]))} | "
+                           f"{fmt(reads, 2)} | {fmt(busy, 3)} | {fmt(paced)} | {fmt(index, 1)} |")
+                missing = sum(r.get("missing", 0) for r in rows)
+                if missing:
+                    verdicts.append(f"- {host} {layout} {place} {state} {arm}@{in_flight}: {missing} partitions missing")
+                # rule 2: a non-covering page of archived partitions on a disk, day-major, one page in flight
+                if layout == "day" and place in ("mixed", "disk") and state == "archived" and arm in ("each", "planned") and in_flight == 1:
+                    slow = rate is not None and rate[0] < 1000
+                    verdicts.append(f"- {host} day-major {place} {arm}@1: {rate[0]:,.0f} partitions a second: "
+                                    f"{'slow, rule 2 met' if slow else 'not slow'}")
+            out.append("")
+    if verdicts:
+        out.append("### Rule 2, judged\n")
+        out.extend(verdicts)
+        out.append("")
+
+
+def cluster_report(results, out):
+    """The side cluster's side-rounds: each table's inserts and mixture, the index off and on"""
+    cluster = os.path.join(results, "cluster")
+    if not os.path.isdir(cluster):
+        return
+    out.append("## On the side cluster\n")
+    out.append("Medians over the side-rounds of each table's arm, the range in brackets; latencies in milliseconds.\n")
+    figures = {}
+    for name in sorted(os.listdir(cluster)):
+        if not name.endswith(".json"):
+            continue
+        with open(os.path.join(cluster, name)) as f:
+            capture = json.load(f)
+        parts = name[:-5].split("-")
+        if len(parts) < 4 or parts[3] not in ("Placed", "Ordered"):
+            continue
+        side, table = parts[2], parts[3]
+        for arm in capture["arms"]:
+            measured = arm["measured"]
+            for kind in ("insert", "read"):
+                figure = measured.get(kind)
+                # a kind the arm made none of, an insert arm's reads, is no row
+                if not figure or not figure.get("latency") or not figure.get("ok"):
+                    continue
+                key = (arm["workload"], kind, table, side)
+                figures.setdefault(key, []).append((figure["per_sec"], figure["latency"]["p50_ms"], figure["latency"]["p99_ms"]))
+    out.append("| Workload | Kind | Table | Index | Side-rounds | a second | p50 ms | p99 ms |")
+    out.append("| --- | --- | --- | --- | ---: | ---: | ---: | ---: |")
+    verdicts = []
+    for key in sorted(figures):
+        rows = figures[key]
+        out.append(f"| {key[0]} | {key[1]} | {key[2]} | {key[3]} | {len(rows)} | {fmt(spread([r[0] for r in rows]))} | "
+                   f"{fmt(spread([r[1] for r in rows]), 2)} | {fmt(spread([r[2] for r in rows]), 2)} |")
+    for workload in ("insert100", "rw50"):
+        for kind in ("insert", "read"):
+            placed = figures.get((workload, kind, "Placed", "on"))
+            ordered = figures.get((workload, kind, "Ordered", "on"))
+            if not placed or not ordered:
+                continue
+            p_placed, p_ordered = spread([r[2] for r in placed]), spread([r[2] for r in ordered])
+            bound = p99_bound(p_placed[0] * 1000.0) / 1000.0
+            verdicts.append(f"- {workload} {kind} p99, index on: Ordered {p_ordered[0]:.2f} ms against a bound of {bound:.2f} "
+                            f"(Placed {p_placed[0]:.2f}): {'held' if p_ordered[0] <= bound else 'missed'}, ranges "
+                            f"{'overlapping' if overlap(p_ordered, p_placed) else 'disjoint'}")
+    out.append("")
+    if verdicts:
+        out.append("### Rule 1 on the cluster, judged\n")
+        out.extend(verdicts)
+        out.append("")
+    # every node's figures as its journal had them at the end of each side-round
+    out.append("### The nodes' index figures at each side-round's end\n")
+    out.append("| Side-round | Host | Mode | commits | committed | merges | delta peak MiB | steps past 100 µs |")
+    out.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    for name in sorted(os.listdir(cluster)):
+        if "-figures-" not in name:
+            continue
+        with open(os.path.join(cluster, name)) as f:
+            text = f.read().strip()
+        if not text:
+            continue
+        mode = text.split("mode=")[1].split()[0] if "mode=" in text else "?"
+        body = json.loads(text[text.index("{"):])
+        prefix, host = name[:-4].split("-figures-")
+        out.append(f"| {prefix} | {host} | {mode} | {body.get('commits')} | {body.get('committed')} | {body.get('merges')} | "
+                   f"{body.get('delta_peak', 0) / 2**20:.1f} | {body.get('steps_past')} |")
+    out.append("")
+
+
+def report(results):
+    """Every table of the record"""
+    out = ["# X21: the record's tables\n", f"From `{results}`, by `x21-report.py`.\n"]
+    writes_report(results, out)
+    timed_report(results, out)
+    pages_report(results, out)
+    cluster_report(results, out)
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "slim" and len(sys.argv) == 4:
+        slim(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] == "report":
+        report(sys.argv[2])
+    else:
+        print(__doc__)
+        sys.exit(2)
