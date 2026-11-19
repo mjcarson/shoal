@@ -919,6 +919,47 @@ direction = "LR"
 page = "whole-plan.md"
 ```
 
+## Declared order, priced
+
+Taken up on 2026-11-19, its plan approved the same day with the user asking for it built and committed with its
+performance, security and stability in mind. [X21](spikes.md#x21-declared-order-priced) prices what
+[W8](declared-order.md) prefers for a declared order, an index in each tablet kept at apply and committed with
+the archive map, before M27 builds it: what an entry costs a write at apply and at compaction, ordered pages a
+second, covering and not, and how skewed placement values fall over 4096 tablets with and without spread. It
+settles nothing by itself: [Q40](contract.md#questions-to-answer) is the user's, on its record.
+
+Three things were decided with it:
+
+- **Measured in process and on a cluster**: a cluster of one in process on europa (its Optane and its disk) and
+  titan (its 970 EVO and its disk), where an index's cost to a shard is read apart from replication, and a side
+  cluster of the lab's three hosts through `shoaladm bench`, the index switched on and off by a unit drop-in,
+  for an insert's and a get's p99 through replication.
+- **Q40 goes to the user** once the evidence and the rules' outcomes are recorded, as Q37 did on X42.
+- **The writes rule gains a saturation clause**: a review of the plan found that the p99 at depth 32 is the
+  WAL's fsync, which an index costing a microsecond an apply cannot move, so the rule also holds inserts a
+  second at depth 256 within 10% of the same table placed by its whole key, with no loop step past 100 µs
+  that table does not have.
+
+**The rules**, written before any run with the predictions (`shoal-spike-scan/results/x21/predictions.md`):
+
+| Rule | Met when | Then |
+| --- | --- | --- |
+| Writes, W12's declared-order line | An indexed table's insert and get p99 at depth 32 within `max(1.10 ×, + 0.1 ms)` of the same table placed by its whole key, and its inserts a second at depth 256 within 10%, the ranges overlapping, with no loop step past 100 µs the other lacks | Missed: the index's delta or runs are redesigned before M27 |
+| Pages | A non-covering page of 100 archived partitions on a disk, laid out day-major, reads under 1,000 partitions a second, unpaced, one page in flight | Covering is the default for an order's fields |
+| Skew | The hottest group's load past twice the mean at spread one, Zipf 1.1 over 100,000 values, on the lab's 18 groups and on 50 nodes of 24 shards | A default spread, or a refusal of a declaration without one; the smallest spread that evens it named |
+
+**Its steps**: the simulation is pure and stays in the tree, as X2's did (`shoal-spike order`); the index is a
+spike build on a branch never merged, `x21-spike`, as X17's and X19's were: the derive's `place`, `order` and
+`cover`, an index of each table's partitions by their encodings kept at apply on the cluster's path, committed
+by generation at each compaction job so its runs never hold a write its archives do not, and an ordered page
+read one read a partition and planned as a scan's wave is.
+
+```reef
+focus = "x21steps"
+direction = "LR"
+page = "whole-plan.md"
+```
+
 ## The work beside the gates
 
 None of this is needed by a gate. ~~Every piece of it is planned~~ Every piece of it but the optional

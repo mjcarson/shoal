@@ -83,11 +83,19 @@ nodes:
     docs: ["../milestones.md#m26-listing-a-buckets-objects"]
   - id: "X21"
     title: "X21 Declared order, priced"
-    needs: ["M25"]
+    status: in-progress
+    needs: ["x21steps"]
     docs: ["../spikes.md#x21-declared-order-priced"]
+  - id: "Q40"
+    title: "Q40 How a declared order is kept"
+    needs: ["X21"]
+    docs: ["../contract.md#questions-to-answer"]
+    description:
+      why: "M27 cannot build an ordered scan until it is decided how a declared order is kept: W8 prefers an index in each tablet, maintained at apply, which nothing has priced."
+      what: "Once settled with the user on X21's record, M27 knows how its index is kept, whether covering is the default, and what spread a declaration needs."
   - id: "M27"
     title: "M27 Ordered scans by declared order"
-    needs: ["X21"]
+    needs: ["Q40"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
   - id: "X22"
     title: "X22 The ordered listing, two ways"
