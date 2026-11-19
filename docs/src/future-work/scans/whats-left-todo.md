@@ -98,8 +98,10 @@ since 2026-11-18**~~ **Scan work on executors of its own was measured and not ta
 [X42](scan-executors-priced.md)), Q37 asked again and settled on the shards, drawn under
 [Scan work on executors of its own](#scan-work-on-executors-of-its-own); its figures are
 [F157](../../features/scan-cpu-by-part.md), and it filed O188 and O189 under *Found on the way, any time*.
-**M26 is under way since 2026-11-18**, its plan approved with the user the same day and drawn down to its steps
-under [Finishing M26](#finishing-m26).
+~~**M26 is under way since 2026-11-18**~~ **M26 was delivered on 2026-11-18**, its plan approved with the user the
+same day and drawn down to its steps under [Finishing M26](#finishing-m26). **X21 reported on 2026-11-19**
+([the record](declared-order-priced.md)), drawn under [Declared order, priced](#declared-order-priced), and Q40 was
+settled on it with the user: M27 waits on nothing now but its own first step, the order index redesigned.
 
 **The diagrams are views of one graph** since 2026-11-16. ~~Each was a mermaid flowchart, every box drawn again
 on each diagram that showed it and on the whole plan, and kept in step by hand.~~ Each piece of work is a node
@@ -960,6 +962,26 @@ direction = "LR"
 page = "whole-plan.md"
 ```
 
+**Reported 2026-11-19** ([the record](declared-order-priced.md)): **rule 1 missed, rules 2 and 3 met.** An entry
+cost its apply about a microsecond on europa and three on titan and the index 2.7 to 3.8% of a saturated shard's
+inserts, but beside the same table placed by its whole key the indexed one missed the writes rule on both hosts,
+its commits holding a shard past 100 µs, and an entry's merges cost a write more than its apply; on the side
+cluster nothing a client sees moved. A non-covering page on a disk read 299 to 429 partitions a second, a seek
+each; at Zipf 1.1 the hottest group carried 3.10 times the mean on the lab and 162 on 50 nodes of 24 shards at
+spread one. It filed [O192](../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll),
+a segment's merge holding its shard for milliseconds a poll with no index anywhere, under *Found on the way, any
+time*.
+
+**Q40 was settled with the user** the same day ([the record](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)):
+
+- **The index in each tablet, at apply, redesigned first**: M27's first step merges its runs over a page's bytes
+  in place a page a poll, rewrites an entry fewer times and allocates less a delta entry, and is held to
+  [W12](performance.md#the-budgets)'s declared-order line on X21's legs before the rest of M27 is built. It is
+  drawn as M27's need.
+- **An ordered scan answers from its index by default**, its order's and its covered fields; whole rows are its
+  opt-in, a seek a partition on a disk.
+- **A declaration that names no spread is refused**; a spread of one is a choice it may name.
+
 ## The work beside the gates
 
 None of this is needed by a gate. ~~Every piece of it is planned~~ Every piece of it but the optional
@@ -1288,8 +1310,8 @@ page = "whole-plan.md"
 
 M23's steps are drawn by what each needed, not by the order they were committed in: F123's counters
 needed nothing of the others, and the pace in device time needed the reads in runs it paces. A gate's
-questions are its "closed before it" on [the milestones page](milestones.md#the-gates); X21 and X22
-close Q40 and Q41, and ~~Q37 is asked again with scan work on executors of its own~~ X42 asked Q37 again and settled it on the shards (2026-11-18). ~~The parts' diagrams
+questions are its "closed before it" on [the milestones page](milestones.md#the-gates); ~~X21 and X22
+close Q40 and Q41~~ X21 closed Q40 with the user (2026-11-19) and X22 closes Q41, and ~~Q37 is asked again with scan work on executors of its own~~ X42 asked Q37 again and settled it on the shards (2026-11-18). ~~The parts' diagrams
 above stay beside this one and say the same thing; a change to a box is made on both.~~ The parts' diagrams
 above are views of the same nodes as this one, so they cannot say different things. M25's three reviews are
 groups of their own here, as M25's diagram drew them, where this diagram once drew their items in a line.

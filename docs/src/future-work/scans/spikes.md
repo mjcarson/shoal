@@ -41,7 +41,7 @@ filesystem.
 | ✅ X18 | Table reads paced by idle time, [reported](table-reads-paced.md) | Q34, Q37 | X16 | ~~Days~~ Done 2026-10-30 |
 | ✅ X19 | The edges, [reported](the-edges.md) | ~~Q36, and~~ What M24 and M26 must bound, and whether M24 splits a sorted partition across pages (Q36 settled without it on 2026-11-06, with the user) | X17 | ~~Days~~ Done 2026-11-07 |
 | ✅ X20 | ScyllaDB's scan path, at the source *(optional)*, [read and run](scylladb-scan-sources.md) | W3's readings | Nothing | ~~Days~~ Done 2026-10-29 |
-| X21 | Declared order, priced | Q40 | M25 | A week |
+| ✅ X21 | Declared order, priced, [reported](declared-order-priced.md): rule 1 missed, rules 2 and 3 met | Q40, settled with the user 2026-11-19 | M25 | ~~A week~~ Done 2026-11-19 |
 | X22 | The ordered listing, two ways | Q41 | M27 | A week |
 | ✅ X37 | A tablet's records together, priced, [reported](tablet-records-together.md) | Q62 | X16 | ~~Days~~ Done 2026-10-30 |
 | ✅ X38 | Which copies a scan reads, two ways, [reported](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | ~~An afternoon to build, a day on the lab~~ Done 2026-11-14 |
@@ -148,6 +148,20 @@ timeout. Recorded on W13 as [evidence for Q33, Q34 and Q37](contract.md#x20-run-
 | **Cost** | Days |
 
 ### X21. Declared order, priced
+
+**Reported 2026-11-19** ([the record](declared-order-priced.md)): **rule 1 missed, rules 2 and 3 met.** An entry cost
+its apply about a microsecond on europa and three on titan, and the index 2.7 to 3.8% of a saturated shard's inserts;
+but beside the same table placed by its whole key the indexed table missed the writes rule on both hosts, its commits
+holding a shard past 100 µs where that table takes no such step, and an entry's merges, three to six rewrites in 40 s,
+cost a write more than its apply. On the side cluster nothing a client sees moved. A non-covering page on a disk read
+299 to 429 partitions a second, a seek each, and at Zipf 1.1 the hottest group carried 3.10 times the mean on the lab
+and 162 on 50 nodes of 24 shards at spread one. Q40 is settled on it with the user
+([the record](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)): the index kept at apply, redesigned as M27's
+first step and judged again; an ordered scan answering from it by default; a declaration naming its spread or refused.
+It found [O192](../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll).
+
+Taken up on 2026-11-19 after M25, as the plan placed it, with a cluster leg beside the in-process ones and a
+saturation clause added to the writes rule, both the user's. The simulation spread to 4,096, past the 64 below.
 
 | Field | |
 | --- | --- |
@@ -304,7 +318,7 @@ run.
 | M24 | ~~Q35 and Q36, by X17, X19 and design~~ Q35 settled 2026-11-06 by X17 and design, with the user ([the record](contract.md#q35-what-a-scans-answer-carries-2026-11-06)), and Q36 the same day by design, with the user's leave to settle it before X19 ([the record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)); ~~X19's bounds, and whether a sorted partition is split across pages~~ X19's bounds and the split, decided 2026-11-07 with the user ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
 | M25 | ~~Q38 by design, settled in part on 2026-11-14~~ Q38 settled 2026-11-14 ([the record](contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14)), by design and its copy choice by X38, the user's decision the same day: followers then leaders; and ~~Q39 with the user~~ Q39 settled with the user on 2026-11-10, ahead of M24's grant: `all` includes `scan` |
 | M26 | ~~What a listing reads, by X19~~ Decided 2026-11-07 by X19 and the user: a listing's fields kept apart from inline bytes, required before M26 ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
-| M27 | Q40, by X21 |
+| M27 | ~~Q40, by X21~~ Q40 settled 2026-11-19 by X21, with the user ([the record](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)): the index redesigned as M27's first step, an ordered scan answering from it by default, a declaration naming its spread |
 | M28 | Q41, by X22 |
 
 ## Related

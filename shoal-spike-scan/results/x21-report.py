@@ -52,6 +52,18 @@ def overlap(a, b):
     return a is not None and b is not None and a[1] <= b[2] and b[1] <= a[2]
 
 
+def beside_off(on, off, placed, figure):
+    """The same table without its index beside both, so a rule's gap is told apart into the index's and the placement's"""
+    # no side without the index, nothing to tell apart
+    if not off or off.get(figure) is None or on.get(figure) is None or placed.get(figure) is None:
+        return ""
+    # the index's own part, on against off, and the placement's, off against the whole key's
+    index = on[figure][0] / off[figure][0]
+    placing = off[figure][0] / placed[figure][0]
+    return (f"; on {index:.3f} of off, ranges {'overlapping' if overlap(on[figure], off[figure]) else 'disjoint'}, "
+            f"and off {placing:.3f} of placed, ranges {'overlapping' if overlap(off[figure], placed[figure]) else 'disjoint'}")
+
+
 def slim(captures, out):
     """Keep of every capture each arm's measured figures and the nodes' provenance"""
     os.makedirs(out, exist_ok=True)
@@ -90,6 +102,12 @@ def hosts_of(results):
     return [h for h in ("europa", "titan") if os.path.isdir(os.path.join(results, h))]
 
 
+def job(record, name):
+    """A record's figure of its compaction jobs: the declared-order table's set, or every other table's"""
+    figures = record.get(name) or [0, 0, 0]
+    return figures[1] if record.get("side") != "placed" else figures[2]
+
+
 def writes_report(results, out):
     """The writes legs: every arm on every side, each host's, and rule 1 judged"""
     out.append("## Writes in process\n")
@@ -105,8 +123,9 @@ def writes_report(results, out):
             kind = "update" if arm == "update100" else "insert"
             out.append(f"#### {arm}\n")
             out.append(f"| Side | Rounds | {kind}s a second | {kind} p50 | {kind} p99 | get p99 | entries a write | "
-                       f"commits | commit ms, longest | run bytes an entry | delta peak MiB | steps past 100 µs | disk bytes written a write |")
-            out.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+                       f"commits | commit ms, longest | run bytes an entry | delta peak MiB | commit polls past 100 µs | longest commit poll µs | "
+                       f"job polls past 100 µs | longest job poll µs | job cpu ns a write | disk bytes written a write |")
+            out.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             by_side = {}
             for side in SIDES:
                 rows = [r for r in records if r.get("side") == side]
@@ -123,33 +142,53 @@ def writes_report(results, out):
                     "commit_max": spread([r.get("commit_max_ns", 0) / 1e6 for r in rows]),
                     "run_bytes": spread([r.get("run_bytes", 0) / max(r.get("committed", 0), 1) for r in rows]),
                     "delta_peak": spread([r.get("delta_peak", 0) / 2**20 for r in rows]),
-                    "steps_past": spread([r.get("steps_past", 0) for r in rows]),
+                    # the index's commits' polls past 100 µs of their own cpu, and its longest
+                    "steps_past": spread([(r.get("polls_past") or [0, 0, 0])[0] for r in rows]),
+                    "poll_max": spread([(r.get("poll_max_cpu_ns") or [0, 0, 0])[0] / 1000.0 for r in rows]),
+                    # the compaction jobs' polls past 100 µs, the declared-order table's or the whole key's, and the longest
+                    "job_past": spread([job(r, "polls_past") for r in rows]),
+                    "job_max": spread([job(r, "poll_max_cpu_ns") / 1000.0 for r in rows]),
+                    "job_cpu": spread([job(r, "poll_cpu_ns") / max(w, 1) for r, w in zip(rows, writes)]),
                     "disk": spread([r.get("disk_write_bytes", 0) / max(w, 1) for r, w in zip(rows, writes)]),
                 }
                 by_side[side] = stats
                 out.append(f"| {side} | {len(rows)} | {fmt(stats['rate'])} | {fmt(stats['p50'])} | {fmt(stats['p99'])} | "
                            f"{fmt(stats['get_p99'])} | {fmt(stats['entries'], 2)} | {fmt(stats['commits'])} | {fmt(stats['commit_max'], 1)} | "
-                           f"{fmt(stats['run_bytes'], 1)} | {fmt(stats['delta_peak'], 1)} | {fmt(stats['steps_past'])} | {fmt(stats['disk'])} |")
+                           f"{fmt(stats['run_bytes'], 1)} | {fmt(stats['delta_peak'], 1)} | {fmt(stats['steps_past'])} | {fmt(stats['poll_max'])} | "
+                           f"{fmt(stats['job_past'])} | {fmt(stats['job_max'])} | {fmt(stats['job_cpu'])} | {fmt(stats['disk'])} |")
             out.append("")
             # rule 1, the p99 clause at depth 32 and the saturation clause at 256, the indexed side against the whole key's
-            placed, on = by_side.get("placed"), by_side.get("on")
+            placed, on, off = by_side.get("placed"), by_side.get("on"), by_side.get("off")
             if placed and on:
                 if arm in ("insert100", "rw50", "update100"):
                     for figure in ("p99", "get_p99"):
                         if placed[figure] is None or on[figure] is None:
                             continue
                         bound = p99_bound(placed[figure][0])
-                        held = on[figure][0] <= bound
+                        # the clause as written: within the bound at the median and the ranges overlapping, both
+                        within, overlapping = on[figure][0] <= bound, overlap(on[figure], placed[figure])
                         verdicts.append(f"- {host} {arm} {figure.replace('_', ' ')}: on {on[figure][0]:,.0f} µs against a bound of "
-                                        f"{bound:,.0f} (placed {placed[figure][0]:,.0f}): {'held' if held else 'missed'}, "
-                                        f"ranges {'overlapping' if overlap(on[figure], placed[figure]) else 'disjoint'}")
+                                        f"{bound:,.0f} (placed {placed[figure][0]:,.0f}), {'within' if within else 'past'} it at the "
+                                        f"median, ranges {'overlapping' if overlapping else 'disjoint'}: "
+                                        f"**{'held' if within and overlapping else 'missed'}**{beside_off(on, off, placed, figure)}")
                 if arm == "insert256":
                     share = on["rate"][0] / placed["rate"][0]
+                    within, overlapping = share >= 0.90, overlap(on["rate"], placed["rate"])
                     verdicts.append(f"- {host} insert256: on {on['rate'][0]:,.0f} inserts a second, {share:.3f} of placed's "
-                                    f"{placed['rate'][0]:,.0f}: {'held' if share >= 0.90 else 'missed'}, ranges "
-                                    f"{'overlapping' if overlap(on['rate'], placed['rate']) else 'disjoint'}")
-                if on["steps_past"] is not None:
-                    verdicts.append(f"- {host} {arm}: the index's steps past 100 µs of their own cpu, at most {on['steps_past'][2]:.0f} a run")
+                                    f"{placed['rate'][0]:,.0f}, {'within' if within else 'past'} 10% at the median, ranges "
+                                    f"{'overlapping' if overlapping else 'disjoint'}: "
+                                    f"**{'held' if within and overlapping else 'missed'}**{beside_off(on, off, placed, 'rate')}")
+                if on["steps_past"] is not None and placed["job_past"] is not None:
+                    # the step clause as written: a commit is a step the whole key's table never takes, so any of its
+                    # polls past 100 µs is one placed does not have, whatever placed's own jobs hold
+                    new_steps = on["steps_past"][2] > 0
+                    rounds = [r for r in records if r.get("side") == "on"]
+                    with_steps = sum(1 for r in rounds if (r.get("polls_past") or [0, 0, 0])[0] > 0)
+                    verdicts.append(f"- {host} {arm}: the index's commit polls past 100 µs of their own cpu {on['steps_past'][0]:.0f} a run "
+                                    f"(the longest {on['poll_max'][2]:,.0f} µs, in {with_steps} of {len(rounds)} rounds), steps placed does not have: "
+                                    f"**{'missed' if new_steps else 'held'}**; its table's job polls past 100 µs, those commits inside "
+                                    f"them, {on['job_past'][0]:,.0f} against placed's {placed['job_past'][0]:,.0f}, the longest "
+                                    f"{on['job_max'][2]:,.0f} µs against {placed['job_max'][2]:,.0f}")
     if verdicts:
         out.append("### Rule 1, judged\n")
         out.extend(verdicts)
@@ -262,9 +301,19 @@ def cluster_report(results, out):
                 continue
             p_placed, p_ordered = spread([r[2] for r in placed]), spread([r[2] for r in ordered])
             bound = p99_bound(p_placed[0] * 1000.0) / 1000.0
+            # the clause as written: within the bound at the median and the ranges overlapping, both
+            within, overlapping = p_ordered[0] <= bound, overlap(p_ordered, p_placed)
+            # a range wholly below the whole key's misses the clause as written, and is said to lie below, never above
+            below = "" if overlapping or p_ordered[2] >= p_placed[1] else " as written, the indexed side's range wholly below Placed's"
             verdicts.append(f"- {workload} {kind} p99, index on: Ordered {p_ordered[0]:.2f} ms against a bound of {bound:.2f} "
-                            f"(Placed {p_placed[0]:.2f}): {'held' if p_ordered[0] <= bound else 'missed'}, ranges "
-                            f"{'overlapping' if overlap(p_ordered, p_placed) else 'disjoint'}")
+                            f"(Placed {p_placed[0]:.2f}), {'within' if within else 'past'} it at the median, ranges "
+                            f"{'overlapping' if overlapping else 'disjoint'}: **{'held' if within and overlapping else 'missed'}**{below}")
+            # and the same table with its index off, the cluster's control for the placement alone
+            unindexed = figures.get((workload, kind, "Ordered", "off"))
+            if unindexed:
+                p_off = spread([r[2] for r in unindexed])
+                verdicts.append(f"  - Ordered with its index off {p_off[0]:.2f} ms: on {p_ordered[0] / p_off[0]:.3f} of it, ranges "
+                                f"{'overlapping' if overlap(p_ordered, p_off) else 'disjoint'}")
     out.append("")
     if verdicts:
         out.append("### Rule 1 on the cluster, judged\n")
@@ -272,8 +321,11 @@ def cluster_report(results, out):
         out.append("")
     # every node's figures as its journal had them at the end of each side-round
     out.append("### The nodes' index figures at each side-round's end\n")
-    out.append("| Side-round | Host | Mode | commits | committed | merges | delta peak MiB | steps past 100 µs |")
-    out.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    out.append("The polls are timed by their own cpu: a commit's, then each table's compaction jobs, the commits inside "
+               "Ordered's, so Placed's jobs are the same cluster's control.\n")
+    out.append("| Side-round | Host | Mode | commits | committed | merges | delta peak MiB | commit polls past 100 µs | "
+               "longest commit poll µs | Ordered's job polls past | longest ms | Placed's job polls past | longest ms |")
+    out.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for name in sorted(os.listdir(cluster)):
         if "-figures-" not in name:
             continue
@@ -284,8 +336,12 @@ def cluster_report(results, out):
         mode = text.split("mode=")[1].split()[0] if "mode=" in text else "?"
         body = json.loads(text[text.index("{"):])
         prefix, host = name[:-4].split("-figures-")
+        # the poll sets: 0 the index's commits, 1 the declared-order table's jobs, 2 every other table's
+        past = body.get("polls_past") or [0, 0, 0]
+        longest = body.get("poll_max_cpu") or [0, 0, 0]
         out.append(f"| {prefix} | {host} | {mode} | {body.get('commits')} | {body.get('committed')} | {body.get('merges')} | "
-                   f"{body.get('delta_peak', 0) / 2**20:.1f} | {body.get('steps_past')} |")
+                   f"{body.get('delta_peak', 0) / 2**20:.1f} | {past[0]} | {longest[0] / 1000.0:,.0f} | {past[1]:,} | "
+                   f"{longest[1] / 1e6:.1f} | {past[2]:,} | {longest[2] / 1e6:.1f} |")
     out.append("")
 
 

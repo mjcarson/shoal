@@ -136,7 +136,7 @@ only through its listing. A declared order adds three attributes and one on the 
 | `#[shoal(partition, place)]` | A leading partition field | Its hash places the partition |
 | `#[shoal(partition, order)]` | Every other partition field | Its encoding orders partitions under one placement value; `order = desc` reverses it |
 | `#[shoal(order, cover)]` | Any field | Kept in the order index, so a page of covered fields reads no partition |
-| `#[shoal_table(..., spread = N)]` | The table | One placement value over N tablets |
+| `#[shoal_table(..., spread = N)]` | The table | One placement value over N tablets; required of a declared order, `spread = 1` a choice it names ([Q40](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)) |
 
 ### Grants
 

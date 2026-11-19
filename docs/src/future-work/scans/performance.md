@@ -198,7 +198,12 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   fields records lying in about one merge job's stretch a row
   ([O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
 - **A declared order**: what a get and an insert of a declared-order table may lose against the same
-  table placed by its whole key. Set by X21 before M27.
+  table placed by its whole key. ~~Set by X21 before M27~~ Set by [X21](declared-order-priced.md) on 2026-11-19
+  ([Q40](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)): its insert and get p99 at 32 in flight within
+  `max(1.10 × placed, placed + 0.1 ms)` at the median, the ranges overlapping; its inserts a second at 256 within 10% of
+  the whole key's, the ranges overlapping; and no loop step past 100 µs the whole key's table does not take. X21's
+  spike missed it, europa's p99 1.114 of the whole key's and both hosts' saturated rate 0.918 and 0.967, the index's own
+  part 2.7 to 3.8%, so M27's first step redesigns the index and is judged by this line before the rest is built.
 
 ### Where it runs
 

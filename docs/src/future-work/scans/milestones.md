@@ -38,7 +38,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M24 | ✅ Scans on one node: the frames, the client, SHQL, the grant, delivered 2026-11-14 (F140 to F147) | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | ✅ Q38 (settled 2026-11-14, by design and by X38), ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | ✅ A listing's fields kept apart from inline bytes (X19's decision; [F155](../../features/listing-fields-apart.md), 2026-11-17) |
-| M27 | Ordered scans by declared order | Q40 | — |
+| M27 | Ordered scans by declared order | ✅ Q40 (settled 2026-11-19, by X21) | The order index redesigned and judged again, its first step (Q40's decision) |
 | M28 | The ordered listing | Q41 | — |
 
 ## The gates
@@ -430,7 +430,16 @@ inline objects and one of striped ones.
 
 ### M27. Ordered scans by declared order
 
-**Closed before it.** Q40, how a declared order is kept, by [X21](spikes.md#x21-declared-order-priced).
+**Closed before it.** ~~Q40, how a declared order is kept, by [X21](spikes.md#x21-declared-order-priced).~~ Q40,
+settled 2026-11-19 by [X21](declared-order-priced.md) with the user
+([the record](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)): the index in each tablet at apply; an ordered
+scan answering from it, its order's and covered fields, unless it asks for whole rows; a declaration that names no spread
+refused.
+
+**Its first step.** The index's delta and runs redesigned, since X21's spike missed W12's declared-order line: a merge of
+runs walking a page's bytes in place and yielding after each page, fewer rewrites of an entry, a delta whose entry is
+not two allocations. It is held to that line on X21's legs, in process on europa and titan, before the rest of M27 is
+built.
 
 **Delivers.** The `place`, `order` and `cover` attributes and a table's `spread`; `OrderedKey` and the
 derive's encodings; the order index in each tablet, kept at apply and compaction and carried by an
@@ -440,7 +449,8 @@ merges in the driver; generated placement and order types ([W8](declared-order.m
 **Acceptance.** [W8](declared-order.md#acceptance-tests)'s M27 rows.
 
 **Evidence/exit.** X21's prices confirmed on what was built: gets and inserts of a declared-order table
-beside the same table placed by its whole key, and ordered pages a second, covering and not.
+beside the same table placed by its whole key, held to [W12](performance.md#the-budgets)'s declared-order line, and
+ordered pages a second, covering and not.
 
 *Not at this gate*: an ordered listing.
 
@@ -595,7 +605,7 @@ The order above argues for itself:
 - **Ordered scans before the ordered listing.** Every way to list in path order stands on W8's index.
 
 Two places in it are convenience, not dependency: M26 needs M25 and nothing after it, and M27 could
-start beside M26 once X21 reports.
+start beside M26 once X21 reports, which it did on 2026-11-19, after M26.
 
 ## Related
 

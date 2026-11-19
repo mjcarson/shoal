@@ -254,8 +254,10 @@ None for hash order. Declared order's are [W8](declared-order.md#prerequisites)'
 
 The cost of a scan's order is a page's selection of its keys, measured with the page itself
 ([X17](spikes.md#x17-a-page-rebuilt)). Declared order's concentration, how evenly placement values
-fall over 4096 tablets under skew and what spread does about it, is simulated by
-[X21](spikes.md#x21-declared-order-priced).
+fall over 4096 tablets under skew and what spread does about it, ~~is~~ was simulated by
+[X21](spikes.md#x21-declared-order-priced), reported 2026-11-19 ([the record](declared-order-priced.md)):
+at Zipf 1.1 a group 3.1 times the mean on the lab at spread one and 162 times on 50 nodes of 24 shards, so a
+declaration names its spread or is refused.
 
 ## Acceptance tests
 

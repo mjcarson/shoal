@@ -32,6 +32,9 @@ PAGE_ROUNDS=${PAGE_ROUNDS:-4}
 LEGS=$(echo "${LEGS:-writes mixes timed pages}" | tr ',' ' ')
 QF=
 [ -n "${QUICK:-}" ] && QF=--quick && WRITE_ROUNDS=1 && MIX_ROUNDS=1 && PAGE_ROUNDS=1 && REST=2
+# the allocator's purge delay every deployed node's unit runs with (shoaladm's ALLOCATOR_PURGE_DELAY_MS, item 353's
+# fix), so the driver's node frees and faults memory as a node does, not inside its steps
+export MIMALLOC_PURGE_DELAY=100
 OUTDIR=$DIR/runs
 mkdir -p "$OUTDIR"
 case $SSD in *x21*) ;; *) echo "SSD=$SSD is not an x21 scratch directory" >&2; exit 1 ;; esac

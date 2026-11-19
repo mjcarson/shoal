@@ -155,7 +155,7 @@ None.
 Each cost above that is a number is measured where its page says: the foreground beside a scan by
 [W12](performance.md), the reader's steps by [X17](spikes.md#x17-a-page-rebuilt), the ceiling by
 [X18](spikes.md#x18-table-reads-paced-by-idle-time), a listing's bytes by [X19](the-edges.md), measured 2026-11-07,
-and a declared order by [X21](spikes.md#x21-declared-order-priced).
+and a declared order by [X21](spikes.md#x21-declared-order-priced), reported 2026-11-19 ([the record](declared-order-priced.md)).
 
 ## Acceptance tests
 

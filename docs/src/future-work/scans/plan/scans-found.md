@@ -301,6 +301,14 @@ nodes:
     description:
       why: "M26's exit listed 16 KiB inline objects at 3.0 entries a device read and 1,268 device bytes an entry on the Zen1 hosts, against 336 walked, since each merge job writes less than one row a tablet and a tablet's fields records lie in about 64 jobs' stretches."
       what: "A listing of inline objects reads its fields records many to a read, by one of three ways measured on M26's exit's harness first."
+  - id: "O192"
+    title: "O192 A segment's merge holds its shard's thread for milliseconds a poll"
+    optional: true
+    needs: ["X21"]
+    docs: ["../../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll"]
+    description:
+      why: "X21 timed every poll of a compaction job by its own cpu: half of a table's job polls ran past 100 µs, the longest 16 to 33 ms in process and 42 to 138 ms on the side cluster's Zen1 hosts, since a merge writes a segment's sorted partitions through a stream writer that yields only when a buffer waits."
+      what: "A segment's merge ends each poll at its task queue's 100 µs goal, a yield a partition or a bound on the bytes a poll, measured on X21's writes leg and the cell's inserts first."
   - id: "I428"
     title: "Item 428: a slim capture keeps every member's scan figures"
     docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]

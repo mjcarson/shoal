@@ -343,6 +343,7 @@
       - [X18. Table reads paced by idle time](future-work/scans/table-reads-paced.md)
       - [X19. The edges](future-work/scans/the-edges.md)
       - [X20. ScyllaDB's scan path, read at the source](future-work/scans/scylladb-scan-sources.md)
+      - [X21. Declared order, priced](future-work/scans/declared-order-priced.md)
       - [X37. A tablet's records together, priced](future-work/scans/tablet-records-together.md)
       - [X38. Which copies a scan reads, two ways](future-work/scans/copies-two-ways.md)
       - [X39. The next cursor sent ahead, priced](future-work/scans/cursor-sent-ahead.md)

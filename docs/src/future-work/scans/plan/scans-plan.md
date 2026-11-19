@@ -83,19 +83,27 @@ nodes:
     docs: ["../milestones.md#m26-listing-a-buckets-objects"]
   - id: "X21"
     title: "X21 Declared order, priced"
-    status: in-progress
+    status: done
     needs: ["x21steps"]
-    docs: ["../spikes.md#x21-declared-order-priced"]
+    docs: ["../declared-order-priced.md", "../spikes.md#x21-declared-order-priced"]
   - id: "Q40"
     title: "Q40 How a declared order is kept"
+    status: done
     needs: ["X21"]
-    docs: ["../contract.md#questions-to-answer"]
+    docs: ["../contract.md#q40-how-a-declared-order-is-kept-2026-11-19"]
     description:
       why: "M27 cannot build an ordered scan until it is decided how a declared order is kept: W8 prefers an index in each tablet, maintained at apply, which nothing has priced."
-      what: "Once settled with the user on X21's record, M27 knows how its index is kept, whether covering is the default, and what spread a declaration needs."
+      what: "Settled with the user on X21's record: the index in each tablet at apply, redesigned as M27's first step; an ordered scan answers from it unless it asks for whole rows; a declaration that names no spread is refused."
+  - id: "m27-index"
+    title: "M27's first step: the order index redesigned, judged again"
+    needs: ["Q40"]
+    docs: ["../milestones.md#m27-ordered-scans-by-declared-order", "../declared-order.md#the-order-index"]
+    description:
+      why: "X21's spike of W8's index missed W12's declared-order line: its merges parsed sixteen of a run's pages into owned entries a poll, rewrote each entry three to six times in 40 s, and held a shard past 100 µs where the whole key's table takes no such step."
+      what: "The index's runs merged over a page's bytes in place a page a poll, an entry rewritten fewer times and its delta entry fewer allocations, held to W12's declared-order line on X21's legs before the rest of M27 is built."
   - id: "M27"
     title: "M27 Ordered scans by declared order"
-    needs: ["Q40"]
+    needs: ["m27-index"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
   - id: "X22"
     title: "X22 The ordered listing, two ways"

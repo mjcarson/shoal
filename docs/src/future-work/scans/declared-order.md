@@ -61,7 +61,10 @@ The rules:
 - **Every other partition field orders**, in declaration order, each ascending unless it says
   `order = desc`, at least one.
 - **`spread = N`** on the table, a power of two, scatters one placement value's partitions over N
-  tablets ([below](#spread)). Without it, N is one.
+  tablets ([below](#spread)). ~~Without it, N is one.~~ **A declaration that names no spread is refused by name**
+  ([Q40](contract.md#q40-how-a-declared-order-is-kept-2026-11-19), 2026-11-19, by [X21](declared-order-priced.md)):
+  `spread = 1` is a choice a schema may name, and the spread that evens a load depends on the cluster's size, so no
+  default fits every one.
 - **An order field's type implements `OrderedKey`.** The derive implements it for the integers,
   `bool`, `String`, `Uuid`, `u128` and fixed byte arrays; a schema implements it for a type of its own.
 
@@ -120,7 +123,8 @@ flowchart LR
 
 **Each tablet of a table with a declared order keeps an index from a partition's encoding to its
 `u64`**, optionally covering fields a schema names (`#[shoal(order, cover)]` on a field) so an ordered
-page that asks for those fields only is answered from the index alone.
+page that asks for those fields only is answered from the index alone. Since Q40
+([the record](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)) that is an ordered scan's default.
 
 - **Maintained at apply, in the same group.** A command that makes a partition adds its entry, and
   one that removes the partition's last row removes it, in the same apply as the row, on every copy.
@@ -129,7 +133,11 @@ page that asks for those fields only is answered from the index alone.
 - **Kept as the archive map is.** A delta in memory, runs on disk keyed by bytes rather than by a
   `u64`, flushed in the same compaction step that commits the archive map, so at every checkpoint the
   index and the archives agree. It reuses the paged index's runs and page cache
-  ([F76](../../features/paged-archive-map.md)) with a key of bytes.
+  ([F76](../../features/paged-archive-map.md)) with a key of bytes. **Redesigned first**, by Q40: X21's spike of
+  this missed [W12](performance.md#the-budgets)'s declared-order line, its merges parsing a run's pages into owned
+  entries sixteen at a poll and rewriting each entry three to six times in 40 s, so M27's first step is a merge that
+  walks a page's bytes in place and yields after each page, fewer rewrites of an entry, and a delta whose entry is not
+  two allocations, held to that line on X21's legs before the rest of M27 is built.
 - **Carried wherever a tablet's data goes.** A snapshot's install, a backup's restore, a move and a
   rehome carry the index's runs or build them again from the rows they install; a scrub's light pass
   checks that every live partition of a tablet has one entry and every entry one partition.
@@ -147,7 +155,10 @@ stream for each ([W6](distribution.md#ordered-scans-and-spread)). The shard seek
 the placement value's encoding followed by the lower bound, walks it in byte order while it is below
 the upper bound, and hands each partition out in that order, resident or archived, through the same
 reader as any scan ([W5](tablet-reader.md)). A covering index answers a projection of covered fields
-without reading a partition. The cursor is the last encoding handed out, carried in ~~the open cursor's
+without reading a partition. **An ordered scan answers from the index by default**, each entry's order fields and
+covered fields, and reads a partition only when it asks for whole rows (Q40, 2026-11-19): on a disk such a page reads
+a seek a partition however its reads are planned, X21's 300 to 430 partitions a second, about 30 at a scan's share of
+its device. The cursor is the last encoding handed out, carried in ~~the open cursor's
 reserved suffix~~ its tablet's cursor's reserved position, which
 [Q36](contract.md#q36-the-cursor-and-the-frames-2026-11-06) keeps for an ordered scan's encoding as for
 a split partition's sort key ([W4](cursor-and-pages.md#the-cursor-and-the-resume-token)); the floor is
@@ -227,15 +238,33 @@ need not have one, and an order nobody declared would put an index on every tabl
 
 ## What it costs
 
+[X21](declared-order-priced.md) priced each of these on a spike's index (2026-11-19); its figures are a spike's,
+an upper bound where the product would do the same work more cheaply.
+
 - **A write that makes or removes a partition** adds or removes one index entry in the same apply;
-  a write to an existing partition costs nothing more.
+  ~~a write to an existing partition costs nothing more~~. X21: an entry cost its apply about 0.9 µs of a
+  shard's cpu on europa and 2.8 µs on a Zen1 host, its encoding, two allocations and a tree's insert. **A write to an
+  existing partition costs nothing more only while the partition is resident and live and its covered fields are
+  unchanged**: an update of a covered field rewrites its entry (every one of X21's did), and an insert over a
+  partition that is not resident upserts its entry blind, since knowing it exists takes the index's runs. The
+  collision check below needs the same: X21's probe found a new key absent from the delta and the runs' filters in
+  memory 98.5 to 99.4 times in 100, and the rest would read an index page, which an apply cannot do without parking.
 - **Memory and disk**: the index's delta in memory until a flush, and its runs on disk, an encoding and
-  eight bytes a partition, plus any covered fields.
-- **Compaction**: the index's runs are merged with the archive map's.
+  eight bytes a partition, plus any covered fields. X21: 36 bytes of run an entry for a `u64` placing, a `u32`
+  ordering and a covered `f64`; the delta's peak 12.3 MiB over four shards inserting 110,000 rows a second.
+- **Compaction**: the index's runs are merged with the archive map's. X21: **an entry costs its merges more than its
+  apply**, 0.5 to 2.6 µs a write, a quarter to three fifths of the segment's job without it, since the map's merge rule
+  rewrote every entry three to six times in 40 s; and the spike's merges, parsing sixteen pages a poll, held a shard
+  past 100 µs of its own cpu where its jobs did not.
 - **An ordered page reads in index order**, which is not the order archives lie in: a page that is not
-  covering reads its partitions at random, unless they are resident.
+  covering reads its partitions at random, unless they are resident. X21: on a disk, a seek a partition however its
+  reads are planned, 300 to 430 partitions a second unpaced and about 30 at a scan's share of its device; a covering
+  page of 100 entries read 2.5 to 3 index pages.
 - **A placement value is one group's writes**, one leader's commits; spread divides it and multiplies
-  an ordered page's tablets by the same N.
+  an ordered page's tablets by the same N. X21: at Zipf 1.1 over 100,000 values the hottest group carried 3.1 times
+  the mean's writes on the lab's 18 groups and 162 times on 1,200; spreads of 4, 32 and 1,024 held it at twice the
+  mean on 18, 72 and 1,200 groups. **A load written in its order's order gains nothing from spread**: its current
+  writes share one encoding, so one bucket.
 - **Fewer hash bits for identity inside a tablet**, collisions found and refused rather than silent.
 - **Every path that moves a tablet's data carries the index**: install, restore, move, rehome, scrub.
 
@@ -256,7 +285,8 @@ declaration are untouched, their hash, their tablets, their maps and their froze
 ## Prerequisites
 
 Scans across a cluster, [M25](milestones.md#m25-scans-across-a-cluster), and [X21](spikes.md#x21-declared-order-priced),
-which prices the index before it is built ([Q40](contract.md#questions-to-answer)).
+which prices the index before it is built ([Q40](contract.md#questions-to-answer)), ✅ reported and Q40 settled on it
+2026-11-19 ([the record](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)).
 
 ## How it would be measured
 
@@ -275,7 +305,8 @@ gets of a declared-order table beside the same table placed by its whole key.
 | `a_spread_scan_merges_its_buckets_in_order` | M27 | N tablets' streams merged hand out one order, each partition once |
 | `a_colliding_key_is_refused_by_name` | M27 | Two keys with one identity in one tablet: the second is refused `KeyCollision` |
 | `the_index_survives_an_install_a_move_and_a_restore` | M27 | Each path that moves a tablet's data leaves an index that agrees with its rows |
-| `a_covering_page_reads_no_partition` | M27 | A projection of covered fields is answered from the index alone |
+| `a_covering_page_reads_no_partition` | M27 | A projection of covered fields is answered from the index alone, and an ordered scan that asks for no whole rows is one (Q40) |
+| `a_declaration_without_a_spread_is_refused` | M27 | A declared order that names no spread is refused by name where it is declared, and `spread = 1` named is not (Q40) |
 
 ## Related
 

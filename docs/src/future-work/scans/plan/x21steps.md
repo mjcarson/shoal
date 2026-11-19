@@ -14,6 +14,7 @@ nodes:
       what: "Three rules (writes, pages, skew) and numbered predictions are committed before any run, the writes rule with a saturation clause the user added."
   - id: "x21-sim"
     title: "X21 Placement values over tablets, simulated"
+    status: done
     needs: ["x21-rules"]
     docs: ["../whats-left-todo.md#declared-order-priced"]
     description:
@@ -21,6 +22,7 @@ nodes:
       what: "A pure, seeded simulation prints every group's, leader's and member's share under uniform and Zipf values, spread 1 to 4,096, the same on every host."
   - id: "x21-build"
     title: "X21 An order index in one table, a spike build"
+    status: done
     needs: ["x21-rules"]
     docs: ["../whats-left-todo.md#declared-order-priced"]
     description:
@@ -28,6 +30,7 @@ nodes:
       what: "On a branch never merged: the derive's place, order and cover, an index kept at apply and committed by generation with each compaction job, and ordered pages read two ways."
   - id: "x21-inproc"
     title: "X21's legs in process, europa and titan"
+    status: done
     needs: ["x21-build"]
     docs: ["../whats-left-todo.md#declared-order-priced"]
     description:
@@ -35,6 +38,7 @@ nodes:
       what: "A cluster of one in process on each host prices an entry's cpu, a job's commit, writes at depth 32 and 256, and ordered pages covering and not."
   - id: "x21-cluster"
     title: "X21's leg on a side cluster"
+    status: done
     needs: ["x21-build"]
     docs: ["../whats-left-todo.md#declared-order-priced"]
     description:
