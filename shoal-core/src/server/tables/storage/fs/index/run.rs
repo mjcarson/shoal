@@ -144,7 +144,10 @@ impl Run {
         let trailer = &last[PAGE_SIZE - TRAILER_LEN..];
         let word = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap_or([0; 8]));
         let (offset, len, checksum, magic) = (word(0), word(8), word(16), word(24));
-        if magic != RUN_MAGIC || offset + len > size {
+        // the footer within the file, summed without overflow: a trailer whose sum wrapped once read a
+        // footer at an offset past the file, or one sized by the wrap, which no allocation holds
+        // ([Resolved #433](../../../../../../../docs/src/appendix/resolved/run-trailer-overflow.md))
+        if magic != RUN_MAGIC || offset.checked_add(len).is_none_or(|end| end > size) {
             file.close().await?;
             return Err(Self::corrupt(&path, "its trailer is not a run's"));
         }

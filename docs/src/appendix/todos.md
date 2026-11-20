@@ -4089,3 +4089,22 @@ it, and a token would have to be judged against a total nobody signs.
 Left out of F156. shoalctl folds an aggregate whole and draws its total once, so a long count shows nothing until it
 ends; a running total redrawn a page at a time would show it moving. And the query box's completion
 (`parser/complete.rs`) knows nothing of `SCAN`, its aggregates or their fields, as it knew nothing of `SCAN` before.
+
+## M27: the rest of the order index
+
+Left by [F162](../features/order-index-storage.md), the order index's storage built as M27's first step, for the rest
+of [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order). F162 is a module nothing calls yet:
+
+- **The apply and the commit point.** A declared-order table's apply puts and removes its entries, encoded into a
+  buffer kept, never allocated, and each compaction job commits `Through::Generation(g)` once, after
+  `write_partition` or in its empty branch and before `send_mark_evictables`, a failure there fatal to the job; a fold
+  of intent logs commits `Through::All`, since its generations are positions. Merges run after the job, never inside
+  its settle. X21's lab branch places it so; the product does not yet.
+- **An install clears its tablet's entries before it applies its log again.** A repair's install applies a group's
+  log again under its frames' old generations, and an entry it puts under an old generation takes precedence over a
+  run a later generation's entry was committed to until the install's apply reaches that generation.
+- **A volatile group's entries.** A volatile group's rows never reach archives, and its entries would reach runs
+  under every design: either its tables keep no index, or its runs are dropped with its rows.
+- **The standalone path's generations**, which its intent logs number from one at every start.
+- **Carried wherever a tablet's data goes**: an install, a restore, a move, a rehome and a scrub, as W8 requires.
+- **A budget for the delta**, which F162 counts and does not bound.

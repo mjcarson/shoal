@@ -1710,6 +1710,30 @@ mod tests {
         });
     }
 
+    /// A run whose trailer names a footer by an offset and a length whose sum overflows is refused as
+    /// corrupt, never a panic, nor a read sized by what the overflow left
+    /// ([Resolved #433](../../../../../../../docs/src/appendix/resolved/run-trailer-overflow.md))
+    #[test]
+    fn a_trailer_whose_footer_overflows_is_refused() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            // one page, its trailer's footer offset eight bytes short of the end of the offsets
+            for (offset, len) in [(u64::MAX - (1 << 40) + 8, 1u64 << 40), (u64::MAX - 7, 16u64)] {
+                let path = temp_dir.path().join(format!("Shard-0.run-{len}"));
+                let mut page = vec![0u8; 4096];
+                let trailer = &mut page[4096 - 32..];
+                trailer[0..8].copy_from_slice(&offset.to_le_bytes());
+                trailer[8..16].copy_from_slice(&len.to_le_bytes());
+                trailer[24..32].copy_from_slice(b"SHOALRUN");
+                std::fs::write(&path, &page).expect("a run");
+                match super::run::Run::open(path, 1).await {
+                    Err(ServerError::Shoal(ShoalError::MapCorruption { .. })) => (),
+                    other => panic!("a trailer naming a footer past the file opened as {other:?}"),
+                }
+            }
+        });
+    }
+
     /// What the index holds in memory is bounded by its settings, not by how many partitions it
     /// names, apart from a filter of about a byte and a quarter a key; and every key is found
     ///

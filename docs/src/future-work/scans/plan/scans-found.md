@@ -312,6 +312,21 @@ nodes:
   - id: "I428"
     title: "Item 428: a slim capture keeps every member's scan figures"
     docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]
+  - id: "I433"
+    title: "Item 433: a run's trailer whose footer offset and length overflowed was read"
+    status: done
+    docs: ["../../../appendix/resolved/run-trailer-overflow.md"]
+    description:
+      why: "F76's run open summed its trailer's footer offset and length unguarded, so a corrupt trailer panicked a debug build and had a release build read past off_t or ask glommio for a terabyte's buffer."
+      what: "The sum is checked, and a run whose trailer names a footer past its file is refused as corrupt, never read."
+  - id: "O193"
+    title: "O193 An order index's runs grow as the log of its commits"
+    optional: true
+    needs: ["F162"]
+    docs: ["../../../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits"]
+    description:
+      why: "F162 merges by tiering, three runs a level, so a long-lived index holds 14 runs after 1,000 commits and 24 after 100,000, each a covering page's index read and a probe's false positives."
+      what: "An index of many commits holds fewer runs, by a log behind its delta or lazy leveling with a size ratio, measured on X21's pages and writes legs first."
 ---
 # Found on the way, any time
 

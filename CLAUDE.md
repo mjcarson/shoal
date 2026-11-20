@@ -814,6 +814,16 @@ sh shoal-spike-scan/results/x21-lab.sh start-host europa && sh shoal-spike-scan/
 sh shoal-spike-scan/results/x21-lab.sh data && sh shoal-spike-scan/results/x21-lab.sh start cluster   # once both are done
 sh shoal-spike-scan/results/x21-lab.sh fetch-host titan && sh shoal-spike-scan/results/x21-lab.sh fetch && sh shoal-spike-scan/results/x21-lab.sh verify
 python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/x21 > shoal-spike-scan/results/x21/report.md
+# the order index's storage (F162, M27's first step): a delta map a generation, slotted pages walked in place, runs merged by
+# tiering, every step yielding within 20 µs of the wall; nothing calls it until the rest of M27. Its timing commits a million
+# entries and merges them, each poll's own cpu read, its files where SHOAL_ORDER_INDEX_DIR names (an XFS, as a node's map root
+# is: the repository's btrfs closes a file far more dearly); titan's figures came from a znver1 build of the same test binary
+# run in a unit with LimitMEMLOCK=infinity, as the lab's legs run
+cargo test -p shoal-core --lib order_index::
+SHOAL_ORDER_INDEX_DIR=/optane/f162 taskset -c 12 cargo test --release -p shoal-core --lib -- --ignored --nocapture \
+    the_longest_poll_of_a_merge
+# a run of the paged map whose trailer's footer offset and length overflow when summed is refused, never read (Resolved #433)
+cargo test -p shoal-core --lib a_trailer_whose_footer_overflows_is_refused
 
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
 # whole chunk against a slot of a shared file, the journal, a partial write journalled against

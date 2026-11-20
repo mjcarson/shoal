@@ -226,6 +226,7 @@
   - [F159. A client's listing](features/client-listing.md)
   - [F160. `LIST` in SHQL, and shoalctl's bucket view](features/shql-list.md)
   - [F161. The bench's list kind, and a listing beside a load](features/bench-listings.md)
+  - [F162. The order index's storage](features/order-index-storage.md)
 
 # Direction
 
@@ -729,6 +730,7 @@
   - [426. A node with no object store reclaimed nothing, so its inline objects' retired ids and deleted entries were kept forever](appendix/resolved/reclaim-without-a-store.md)
   - [429. A tablet's walk that stopped at its own bound ended its scan page, as if its deadline had passed](appendix/resolved/sub-walks-to-the-pages-bound.md)
   - [430. A scan's answer with no body gave its connection's place back before it was written](appendix/resolved/empty-answers-hold-their-place.md)
+  - [433. A run's trailer whose footer offset and length overflowed when summed was read, not refused](appendix/resolved/run-trailer-overflow.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

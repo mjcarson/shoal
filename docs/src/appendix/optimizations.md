@@ -6395,3 +6395,15 @@ of four with its range:
 | **Blocks** | Nothing. It **raises** every write's tail on a shard that merges, which W12's write budgets and a declared order's ([X21](../future-work/scans/declared-order-priced.md)) are judged beside |
 | **Tradeoff** | A job that yields every 100 µs takes longer from its start to its settle, so its segment is held longer and its rows stay resident longer; a yield a partition costs a clock read each. Measured on the cell's insert p99 and p99.9 and a segment's merge time before it is taken |
 | **Benchmark** | X21's writes leg on its `placed` side (`x21-host.sh`, `x21-report.py`): job polls past 100 µs and the longest, beside insert p99 and p99.9, before and after; and the cell's `insert100` on the lab (`m23-lab.sh`, `CELL_ONLY=1`) |
+
+### O193. An order index's runs grow as the log of its commits
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [F162](../features/order-index-storage.md#limitations) (2026-11-20), M27's first step. Nothing is built for it, and nothing waits on it |
+| **Impact** | **Simulated, not measured on a node.** F162 merges an order index's runs by tiering, four of a level into one of the next, which rewrites an entry once a level: 3.0 times over 64 commits of one size and 5.7 over 10,000, where X21's spike's rule rewrote 4.7 to 6.2 in 40 s. It holds three runs a level: 14 after 1,000 commits, 19 after 10,000 and 24 after 100,000. A covering ordered page reads an index page from each run whose span covers its value, 2.5 to 3.1 pages over X21's few runs, so up to several times that over many; and each run's filter adds its false positives, under one in a hundred at 12 bits a key as F162's filter test holds them, to a probe's unknowns, which M27's collision check would read a page for |
+| **Difficulty** | Moderate. Two levers, alone or together: a log behind the delta, flushed into runs only at a size cap, as the archive map's intent log is, so a run holds thirty or more commits and the levels are fewer; or lazy leveling with a size ratio, the oldest run alone at the bottom and absorbing the level above it only when that level is full, which the simulation priced at about the same rewrites and two runs fewer a level. A fixed cap on the runs was simulated and rejected (F162's alternatives) |
+| **Depends on** | M27 wiring the index, so a node's commits are what make its runs |
+| **Blocks** | Nothing. It **raises** a covering ordered page's index reads on a long-lived node and a probe's unknowns |
+| **Tradeoff** | A log costs a write of every entry at its commit and the delta's memory until its flush; fewer runs cost rewrites at the bottom. Both trade write cpu, which X21's rule 1 judges, for read pages, which its rule 2 does |
+| **Benchmark** | X21's pages leg on F162's lab branch (covering pages' index reads by run count) beside its writes leg (`x21-host.sh`, `x21-report.py`), on an index of many commits |

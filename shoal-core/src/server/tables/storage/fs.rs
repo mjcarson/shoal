@@ -27,6 +27,7 @@ pub mod conf;
 pub(crate) mod index;
 mod loader;
 pub(crate) mod map;
+pub mod order_index;
 pub(crate) mod reader;
 mod stream;
 #[cfg(test)]

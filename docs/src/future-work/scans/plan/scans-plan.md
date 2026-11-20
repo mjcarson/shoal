@@ -96,7 +96,7 @@ nodes:
       what: "Settled with the user on X21's record: the index in each tablet at apply, redesigned as M27's first step; an ordered scan answers from it unless it asks for whole rows; a declaration that names no spread is refused."
   - id: "m27-index"
     title: "M27's first step: the order index redesigned, judged again"
-    needs: ["Q40"]
+    needs: ["m27indexsteps"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order", "../declared-order.md#the-order-index"]
     description:
       why: "X21's spike of W8's index missed W12's declared-order line: its merges parsed sixteen of a run's pages into owned entries a poll, rewrote each entry three to six times in 40 s, and held a shard past 100 µs where the whole key's table takes no such step."
