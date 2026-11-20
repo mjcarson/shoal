@@ -29,6 +29,12 @@ pub const MAX_PROBES: u32 = 7;
 /// its four pages faulted in, which a chunk of 64 KiB took 20 to 30 µs of the shard's cpu to do on europa
 pub const CHUNK_WORDS: usize = 2048;
 
+/// The most chunks an index keeps for the next run's filter once a run is retired: 16 MiB
+pub const POOLED_CHUNKS: usize = 1_024;
+
+/// Chunks of retired runs' filters, kept for the next run's filter so a run's writer allocates none
+pub type ChunkPool = Vec<Box<[u64]>>;
+
 /// The hash of an encoding a filter is fed
 ///
 /// # Arguments
@@ -120,37 +126,49 @@ impl Filter {
         self.chunks.len() == self.words().div_ceil(CHUNK_WORDS)
     }
 
-    /// Make the next chunk of its words, zeroed and its pages touched: one step's work, a chunk at most
-    /// 16 KiB
+    /// Make the next chunk of its words, zeroed and its pages touched: one step's work, a chunk of
+    /// 16 KiB, the last as whole as the rest
     ///
-    /// The zeros are written, never left to the allocator: a zeroed allocation of fresh memory leaves
-    /// its pages unmapped until first written, and a step that inserts the first hundred keys into a fresh
-    /// filter then takes a page fault for nearly every one, which held a commit's step 110 µs of its own
-    /// cpu on europa.
-    pub fn make_chunk(&mut self) {
-        // the words the next chunk holds, the last perhaps short
-        let made = self.chunks.len() * CHUNK_WORDS;
-        let words = self.words().saturating_sub(made).min(CHUNK_WORDS);
-        if words > 0 {
-            // the zeros written here rather than by a zeroed allocation, which would leave the pages unmapped
-            #[allow(clippy::slow_vector_initialization)]
-            let mut chunk: Vec<u64> = Vec::with_capacity(words);
-            chunk.resize(words, 0);
-            // a write to each page, so none is left for an insert to fault in
-            for page in chunk.chunks_mut(512) {
-                // SAFETY: none needed: a volatile write of a zero over a zero is the write that maps the page
-                unsafe { std::ptr::write_volatile(page.as_mut_ptr(), 0) };
-            }
-            self.chunks.push(chunk.into_boxed_slice());
+    /// A chunk a retired run gave back is zeroed where it lies, its pages long mapped; a new one is zeroed
+    /// by writes, never left to the allocator: a zeroed allocation of fresh memory leaves its pages unmapped
+    /// until first written, and a step that inserts the first hundred keys into a fresh filter then takes a
+    /// page fault for nearly every one, which held a commit's step 110 µs of its own cpu on europa.
+    ///
+    /// # Arguments
+    ///
+    /// * `spare` - A chunk to reuse, if the index's pool held one
+    pub fn make_chunk(&mut self, spare: Option<Box<[u64]>>) {
+        // nothing to make once every word has a chunk
+        if self.is_made() {
+            return;
         }
+        let chunk = match spare {
+            Some(mut chunk) if chunk.len() == CHUNK_WORDS => {
+                chunk.fill(0);
+                chunk
+            }
+            _ => {
+                // the zeros written here rather than by a zeroed allocation, which would leave the pages unmapped
+                #[allow(clippy::slow_vector_initialization)]
+                let mut chunk: Vec<u64> = Vec::with_capacity(CHUNK_WORDS);
+                chunk.resize(CHUNK_WORDS, 0);
+                // a write to each page, so none is left for an insert to fault in
+                for page in chunk.chunks_mut(512) {
+                    // SAFETY: none needed: a volatile write of a zero over a zero is the write that maps the page
+                    unsafe { std::ptr::write_volatile(page.as_mut_ptr(), 0) };
+                }
+                chunk.into_boxed_slice()
+            }
+        };
+        self.chunks.push(chunk);
     }
 
-    /// Let the last chunk of its words go, for a run being closed: false once none is left
+    /// Take the last chunk of its words, for a run being closed to give back to its index's pool
     ///
     /// A filter a chunk short rules nothing out, so a probe of a run half let go is never wrong.
-    pub fn drop_chunk(&mut self) -> bool {
-        // the last made, dropped here
-        self.chunks.pop().is_some()
+    pub fn take_chunk(&mut self) -> Option<Box<[u64]>> {
+        // the last made
+        self.chunks.pop()
     }
 
     /// A word of the filter, for a run's filter pages
@@ -173,7 +191,7 @@ impl Filter {
     pub fn set_word(&mut self, word: usize, value: u64) {
         // words are set in order, so a new chunk is made only at a chunk's first word
         if word / CHUNK_WORDS == self.chunks.len() {
-            self.make_chunk();
+            self.make_chunk(None);
         }
         self.chunks[word / CHUNK_WORDS][word % CHUNK_WORDS] = value;
     }
@@ -257,7 +275,7 @@ mod tests {
         assert!(filter.words() > 2 * CHUNK_WORDS, "the filter spans chunks");
         assert!(filter.may_contain(1), "a filter not yet made rules nothing out");
         while !filter.is_made() {
-            filter.make_chunk();
+            filter.make_chunk(None);
         }
         for key in 0..keys {
             filter.insert(key_hash(&key.to_be_bytes()));

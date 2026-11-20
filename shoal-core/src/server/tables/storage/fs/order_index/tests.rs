@@ -325,6 +325,16 @@ fn an_inline_entry_allocates_nothing_beyond_its_trees_nodes() {
         let long = vec![3u8; 64];
         let ((), made) = crate::server::alloc_count::allocations_of(|| index.put(&long, 1, &[], 1).expect("a long put"));
         assert!((1..=2).contains(&made), "a long key allocated {made} times");
+        // a commit gives its maps' leaves back to the pool, and the next generation's puts take them: only its
+        // vectors of leaves and first keys grow
+        index.commit(Through::All).await.expect("a commit");
+        assert!(index.figures().pooled_leaves > 10_000 / 32, "{:?}", index.figures());
+        let ((), made) = crate::server::alloc_count::allocations_of(|| {
+            for (at, encoding) in keys.iter().enumerate() {
+                index.put(encoding, at as u64, &[2; 8], 2).expect("a put of the next generation");
+            }
+        });
+        assert!(made <= 40, "10,000 puts from a full pool allocated {made} times");
         index.close().await.expect("a close");
     });
 }

@@ -18,11 +18,12 @@
 use futures::AsyncWriteExt;
 use glommio::io::{DmaFile, DmaStreamWriter, DmaStreamWriterBuilder, OpenOptions, ReadResult};
 use glommio::GlommioError;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use tracing::{event, Level};
 
-use super::filter::{key_hash, Filter, BLOCK_WORDS, MAX_PROBES};
+use super::filter::{key_hash, ChunkPool, Filter, BLOCK_WORDS, MAX_PROBES, POOLED_CHUNKS};
 use super::key::{admit, EntryRef, MAX_KEY};
 use super::merge::Budget;
 use super::page::{check_head, seal, PageBuilder, PageView, HEAD, KIND_DATA, KIND_DIRECTORY, KIND_FILTER, KIND_TRAILER, PAGE};
@@ -330,19 +331,28 @@ impl OrderRun {
         })
     }
 
-    /// Close its file, if nothing else holds it, and let its memory go a chunk of its filter a step
+    /// Close its file, if nothing else holds it, and give its filter's chunks back to its index's pool a
+    /// step at a time, letting go of any past the pool's bound
     ///
     /// # Arguments
     ///
     /// * `budget` - The budget its steps yield by
-    pub async fn close(self, budget: &mut Budget) -> Result<(), ServerError> {
+    /// * `chunks` - The index's pool of filter chunks
+    pub async fn close(self, budget: &mut Budget, chunks: &RefCell<ChunkPool>) -> Result<(), ServerError> {
         // the last holder closes the file through the ring
         let OrderRun { file, keys, ends, mut filter, .. } = self;
         let closed = file.close_rc().await;
-        // its directory, then its filter a chunk at a time: a merged run's filter is megabytes, and a free
-        // of all of it at once is an allocator's whole trim in one step
+        // its directory, then its filter a chunk at a time: a merged run's filter is megabytes, kept for the
+        // next writer rather than freed, since a free of all of it is an allocator's trim and purge in one step
         drop((keys, ends));
-        while filter.drop_chunk() {
+        while let Some(chunk) = filter.take_chunk() {
+            // the pool's borrow ends with its block, before the step is checked
+            {
+                let mut pool = chunks.borrow_mut();
+                if pool.len() < POOLED_CHUNKS {
+                    pool.push(chunk);
+                }
+            }
             budget.spend().await;
         }
         closed?;
@@ -526,14 +536,24 @@ impl RunWriter {
     /// * `keys` - The most keys it will hold, which sizes its filter
     /// * `pages` - About how many pages it will hold, which sizes its directory
     /// * `budget` - The budget its steps yield by
-    pub async fn create(path: PathBuf, id: u64, level: u8, keys: u64, pages: usize, budget: &mut Budget) -> Result<Self, ServerError> {
+    /// * `chunks` - The index's pool of filter chunks, which the filter takes from first
+    pub async fn create(
+        path: PathBuf,
+        id: u64,
+        level: u8,
+        keys: u64,
+        pages: usize,
+        budget: &mut Budget,
+        chunks: &RefCell<ChunkPool>,
+    ) -> Result<Self, ServerError> {
         // written once: a file already there is somebody else's
         let file = OpenOptions::new().create_new(true).write(true).dma_open(&path).await?;
         let writer = DmaStreamWriterBuilder::new(file).with_buffer_size(WRITE_BUFFER).build();
-        // the filter's words made zeroed, a chunk a step, before any key is pushed
+        // the filter's words made zeroed, a chunk a step, from the pool's chunks before any new one
         let mut filter = Filter::sized(keys);
         while !filter.is_made() {
-            filter.make_chunk();
+            let spare = chunks.borrow_mut().pop();
+            filter.make_chunk(spare);
             budget.spend().await;
         }
         // and the shard given up before the first page is filled, so the writer's own buffers made below and

@@ -25,6 +25,7 @@
 //! Nothing calls it yet: the rest of M27 wires it to a table's apply, its compactions and every path
 //! that moves a tablet's data. Its lab branch, never merged, wires it into X21's harness to judge it.
 
+mod delta;
 mod filter;
 mod key;
 mod manifest;
@@ -40,7 +41,6 @@ pub use merge::{FAN_IN, STEP};
 use glommio::sync::Semaphore;
 use lru::LruCache;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tracing::{event, instrument, Level};
 
-use filter::key_hash;
+use delta::{Cursor, DeltaTree, LeafPool};
+use filter::{key_hash, ChunkPool};
 use key::{admit, Cover, EntryRef, OrderKey, OrderValue};
 use manifest::Manifest;
 use merge::{merge_runs, plan, Budget, CHECK_ENTRIES};
@@ -70,8 +71,8 @@ const REMOVALS_A_RANGE: usize = 1024;
 /// The most entries a step of a commit walks of its sealed maps, whether or not they fill a page
 const STEP_ENTRIES: usize = 4096;
 
-/// The entries a step of a commit's drain drops between reads of its clock
-const DRAIN_STEP: usize = 64;
+/// The leaves a step of a commit's drain gives back between reads of its clock: 64 entries at most each
+const DRAIN_LEAVES: usize = 4;
 
 /// The pages ranges and probes read, checked, kept by run and page: a run's id is never taken again, so a
 /// page of a retired run is never asked for again and ages out
@@ -179,6 +180,10 @@ pub struct OrderFigures {
     pub page_hits: u64,
     /// Times a commit or a merge gave its shard up
     pub yields: u64,
+    /// Leaves the pool holds for the next maps
+    pub pooled_leaves: u64,
+    /// Filter chunks the pool holds for the next runs
+    pub pooled_chunks: u64,
 }
 
 /// One generation's entries not yet in a run
@@ -191,7 +196,7 @@ struct DeltaMap {
     /// Whether a commit has taken it to write: a put of its generation makes another map
     sealed: bool,
     /// Its entries by encoding
-    entries: BTreeMap<OrderKey, OrderValue>,
+    entries: DeltaTree,
     /// The bytes its entries are charged
     bytes: u64,
 }
@@ -433,6 +438,10 @@ pub struct OrderIndex {
     next_run: Cell<u64>,
     /// The pages ranges and probes read, checked, by run and page
     cache: RefCell<PageCache>,
+    /// Leaves drained maps gave back, which a new map's inserts take before allocating any
+    leaves: RefCell<LeafPool>,
+    /// Chunks of retired runs' filters, which a new run's filter takes before allocating any
+    chunks: RefCell<ChunkPool>,
     /// One commit at a time, the next waiting for it rather than skipping
     commits: Semaphore,
     /// One install at a time: the runs computed, saved and installed together
@@ -471,6 +480,8 @@ impl OrderIndex {
             retired: RefCell::new(Vec::new()),
             next_run: Cell::new(1),
             cache: RefCell::new(LruCache::new(NonZeroUsize::new(CACHE_PAGES).unwrap_or(NonZeroUsize::MIN))),
+            leaves: RefCell::new(LeafPool::new()),
+            chunks: RefCell::new(ChunkPool::new()),
             commits: Semaphore::new(1),
             installs: Semaphore::new(1),
             merging: Cell::new(false),
@@ -488,7 +499,7 @@ impl OrderIndex {
             let opened = match OrderRun::open(path.clone(), *id, &mut budget).await {
                 Ok(run) if run.level == *level => Ok(run),
                 Ok(run) => {
-                    let _ = run.close(&mut budget).await;
+                    let _ = run.close(&mut budget, &index.chunks).await;
                     Err(corrupt(&path, "a run of another level than its manifest names"))
                 }
                 Err(error) => Err(error),
@@ -499,7 +510,7 @@ impl OrderIndex {
                     // every run opened so far closed before the index is refused
                     for run in runs {
                         if let Ok(run) = Rc::try_unwrap(run) {
-                            let _ = run.close(&mut budget).await;
+                            let _ = run.close(&mut budget, &index.chunks).await;
                         }
                     }
                     return Err(error);
@@ -576,10 +587,15 @@ impl OrderIndex {
         self.step.set(step);
     }
 
-    /// Its figures, counted since it was opened
+    /// Its figures, counted since it was opened, with what its pools hold now
     #[must_use]
     pub fn figures(&self) -> OrderFigures {
-        *self.figures.borrow()
+        // the counts kept, and the pools read as they stand
+        OrderFigures {
+            pooled_leaves: self.leaves.borrow().len() as u64,
+            pooled_chunks: self.chunks.borrow().len() as u64,
+            ..*self.figures.borrow()
+        }
     }
 
     /// Keep a live partition's entry, in the map of its write's generation
@@ -649,7 +665,7 @@ impl OrderIndex {
                     generation,
                     seq,
                     sealed: false,
-                    entries: BTreeMap::new(),
+                    entries: self.leaves.borrow_mut().take_tree(),
                     bytes: 0,
                 },
             );
@@ -659,7 +675,7 @@ impl OrderIndex {
         let added = value.heap_bytes() as u64;
         let key_heap = OrderKey::heap_bytes_of(key) as u64;
         let map = &mut deltas.maps[at];
-        let (before, after) = match map.entries.insert(OrderKey::new(key), value) {
+        let (before, after) = match map.entries.insert(key, value, &mut self.leaves.borrow_mut()) {
             Some(old) => (map.bytes, map.bytes.saturating_sub(old.heap_bytes() as u64) + added),
             None => (map.bytes, map.bytes + ENTRY_CHARGE + key_heap + added),
         };
@@ -806,16 +822,22 @@ impl OrderIndex {
         {
             let deltas = self.deltas.borrow();
             for (rank, map) in deltas.maps.iter().rev().enumerate() {
-                let mut entries = map.entries.range::<[u8], _>((Bound::Included(lower), Bound::Excluded(upper)));
+                // its entries from the lower bound, up to the upper one or its share
+                let mut cursor = map.entries.seek(Bound::Included(lower));
                 let mut copied = 0usize;
                 let mut last: Option<&[u8]> = None;
-                for (key, value) in entries.by_ref().take(share) {
+                while let Some((key, value)) = map.entries.at(cursor) {
+                    if key.as_bytes() >= upper || copied == share {
+                        break;
+                    }
                     copy_entry(out, key.as_bytes(), value, rank);
                     copied += 1;
                     last = Some(key.as_bytes());
+                    cursor = map.entries.next(cursor);
                 }
+                let more = map.entries.at(cursor).is_some_and(|(key, _)| key.as_bytes() < upper);
                 // a map with more past its share bounds what the range may answer
-                if let (true, Some(last)) = (copied == share && entries.next().is_some(), last) {
+                if let (true, Some(last)) = (copied == share && more, last) {
                     if !horizon || last < out.horizon.as_slice() {
                         out.horizon.clear();
                         out.horizon.extend_from_slice(last);
@@ -974,7 +996,7 @@ impl OrderIndex {
         // truncation cannot happen: a commit's pages are bounded by its entries
         #[allow(clippy::cast_possible_truncation)]
         let pages = (keys as usize).div_ceil(64);
-        let mut writer = RunWriter::create(self.run_path(id), id, 0, keys, pages, &mut budget).await?;
+        let mut writer = RunWriter::create(self.run_path(id), id, 0, keys, pages, &mut budget, &self.chunks).await?;
         if let Err(error) = self.write_sealed(&mut writer, &mut budget).await {
             writer.abandon().await;
             return Err(error);
@@ -1030,7 +1052,7 @@ impl OrderIndex {
         drop(run);
         // the maps taken, dropped a step at a time
         for map in sealed {
-            drain(map.entries, &mut budget).await;
+            drain(map.entries, &self.leaves, &mut budget).await;
         }
         self.reap().await;
         self.figures.borrow_mut().yields += budget.yields();
@@ -1040,49 +1062,44 @@ impl OrderIndex {
         })
     }
 
-    /// Write every sealed map's entries into a run in key order, the newest map's of each key kept:
-    /// a page a step, each step's entries walked under one borrow of the maps and sought again from the
-    /// last key the next step, so no borrow is held across a write
+    /// Write every sealed map's entries into a run in key order, the newest map's of each key kept, a
+    /// page a step: each map walked by a cursor kept from step to step, under one borrow of the maps a step
+    /// and none across a write, which a sealed map cannot change between
     ///
     /// # Arguments
     ///
     /// * `writer` - The run
     /// * `budget` - The budget its steps yield by
     async fn write_sealed(&self, writer: &mut RunWriter, budget: &mut Budget) -> Result<(), ServerError> {
-        // the last key written, which the next step seeks past
-        let mut after: Vec<u8> = Vec::with_capacity(MAX_KEY);
-        let mut begun = false;
+        // every sealed map by when it was made, newest first, each walked from its first entry
+        let mut walks: Vec<(u64, Cursor)> = {
+            let deltas = self.deltas.borrow();
+            deltas.maps.iter().rev().filter(|map| map.sealed).map(|map| (map.seq, map.entries.start())).collect()
+        };
         loop {
             let (mut full, mut done) = (false, false);
             {
-                // every sealed map from past the last key, newest first
+                // the sealed maps this step walks, found again by when each was made
                 let deltas = self.deltas.borrow();
-                let lower = if begun {
-                    Bound::Excluded(after.as_slice())
-                } else {
-                    Bound::Unbounded
-                };
-                let mut iters: Vec<_> = deltas
-                    .maps
+                let maps: Vec<&DeltaTree> = walks
                     .iter()
-                    .rev()
-                    .filter(|map| map.sealed)
-                    .map(|map| map.entries.range::<[u8], _>((lower, Bound::Unbounded)))
+                    .filter_map(|(seq, _)| deltas.maps.iter().find(|map| map.seq == *seq).map(|map| &map.entries))
                     .collect();
-                let mut heads: Vec<Option<(&OrderKey, &OrderValue)>> = iters.iter_mut().map(Iterator::next).collect();
+                if maps.len() != walks.len() {
+                    return Err(ServerError::GlommioGeneric("an order index's sealed map was taken during its commit".to_string()));
+                }
                 let mut walked = 0usize;
-                let mut last: Option<&OrderKey> = None;
                 loop {
                     // the least key any map is at, the newest map's on a tie
-                    let mut least: Option<usize> = None;
-                    for (at, head) in heads.iter().enumerate() {
-                        if let Some((key, _)) = head {
-                            if least.and_then(|least| heads[least]).is_none_or(|(held, _)| *key < held) {
-                                least = Some(at);
+                    let mut least: Option<(usize, &OrderKey, &OrderValue)> = None;
+                    for (at, ((_, cursor), map)) in walks.iter().zip(&maps).enumerate() {
+                        if let Some((key, value)) = map.at(*cursor) {
+                            if least.is_none_or(|(_, held, _)| key < held) {
+                                least = Some((at, key, value));
                             }
                         }
                     }
-                    let Some((key, value)) = least.and_then(|least| heads[least]) else {
+                    let Some((_, key, value)) = least else {
                         done = true;
                         break;
                     };
@@ -1091,11 +1108,10 @@ impl OrderIndex {
                         full = true;
                         break;
                     }
-                    last = Some(key);
                     // every map at that key steps past it, older maps' copies shadowed
-                    for (at, head) in heads.iter_mut().enumerate() {
-                        if head.is_some_and(|(held, _)| held == key) {
-                            *head = iters[at].next();
+                    for ((_, cursor), map) in walks.iter_mut().zip(&maps) {
+                        if map.at(*cursor).is_some_and(|(held, _)| held == key) {
+                            *cursor = map.next(*cursor);
                         }
                     }
                     // a step's length read every few entries, and the borrow let go once it has run
@@ -1103,11 +1119,6 @@ impl OrderIndex {
                     if walked >= STEP_ENTRIES || (walked.is_multiple_of(CHECK_ENTRIES) && budget.due()) {
                         break;
                     }
-                }
-                if let Some(last) = last {
-                    after.clear();
-                    after.extend_from_slice(last.as_bytes());
-                    begun = true;
                 }
             }
             if done {
@@ -1159,7 +1170,7 @@ impl OrderIndex {
         let pages: usize = inputs.iter().map(|run| run.pages as usize).sum::<usize>() + inputs.len();
         let id = self.take_run_id();
         let mut budget = Budget::new(self.step.get());
-        let mut writer = RunWriter::create(self.run_path(id), id, step.level, keys, pages, &mut budget).await?;
+        let mut writer = RunWriter::create(self.run_path(id), id, step.level, keys, pages, &mut budget, &self.chunks).await?;
         if let Err(error) = merge_runs(&inputs, &mut writer, into_oldest, &mut budget).await {
             writer.abandon().await;
             return Err(error);
@@ -1252,7 +1263,7 @@ impl OrderIndex {
         // closed if nothing else holds it, which nothing does before it is installed
         let path = run.path.clone();
         if let Ok(run) = Rc::try_unwrap(run) {
-            let _ = run.close(&mut Budget::new(self.step.get())).await;
+            let _ = run.close(&mut Budget::new(self.step.get()), &self.chunks).await;
         }
         if let Err(error) = glommio::io::remove(&path).await {
             event!(Level::WARN, msg = "an order index run no manifest names was not removed", path = %path.display(), %error);
@@ -1277,7 +1288,7 @@ impl OrderIndex {
         for run in ready {
             if let Ok(run) = Rc::try_unwrap(run) {
                 let path = run.path.clone();
-                if let Err(error) = run.close(&mut budget).await {
+                if let Err(error) = run.close(&mut budget, &self.chunks).await {
                     event!(Level::WARN, msg = "a retired order index run was not closed", %error);
                 }
                 // no manifest names it, so a crash before this leaves a file the next open removes
@@ -1306,7 +1317,7 @@ impl OrderIndex {
         let mut budget = Budget::new(self.step.get());
         for run in runs {
             match Rc::try_unwrap(run) {
-                Ok(run) => run.close(&mut budget).await?,
+                Ok(run) => run.close(&mut budget, &self.chunks).await?,
                 Err(run) => {
                     event!(Level::WARN, msg = "an order index run was held past its index's close", id = run.id);
                 }
@@ -1317,7 +1328,7 @@ impl OrderIndex {
             match Rc::try_unwrap(run) {
                 Ok(run) => {
                     let path = run.path.clone();
-                    run.close(&mut budget).await?;
+                    run.close(&mut budget, &self.chunks).await?;
                     glommio::io::remove(&path).await?;
                 }
                 Err(run) => {
@@ -1370,23 +1381,24 @@ fn copy_entry(out: &mut RangeRead, key: &[u8], value: &OrderValue, rank: usize) 
     });
 }
 
-/// Drop a map's entries a step at a time, giving the shard up within the budget
+/// Give a map's leaves back to its index's pool a few at a time, giving the shard up within the budget
+///
+/// Nothing is freed but an entry's heap bytes past its inline bound and leaves past the pool's bound: a
+/// drain that freed a generation's tree whole had the allocator retire and purge its pages in a step,
+/// 67 to 226 µs of a shard's own cpu on europa.
 ///
 /// # Arguments
 ///
 /// * `entries` - The map
+/// * `leaves` - The index's pool
 /// * `budget` - The budget its steps yield by
-async fn drain(entries: BTreeMap<OrderKey, OrderValue>, budget: &mut Budget) {
-    // the tree's nodes freed as its entries are taken, a step's worth at a time
-    let mut entries = entries.into_iter();
-    loop {
-        for _ in 0..DRAIN_STEP {
-            if entries.next().is_none() {
-                return;
-            }
-        }
+async fn drain(mut entries: DeltaTree, leaves: &RefCell<LeafPool>, budget: &mut Budget) {
+    // a few leaves a step, under a borrow of the pool that ends before the step is checked
+    while entries.drain_into(&mut leaves.borrow_mut(), DRAIN_LEAVES) {
         budget.spend().await;
     }
+    // and the emptied tree's arenas kept for the next map
+    entries.retire(&mut leaves.borrow_mut());
 }
 
 // a page is what the index's cache charges a run's read

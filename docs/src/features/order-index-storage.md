@@ -52,9 +52,15 @@ product's code and judge it through a lab branch.
 - **A delta map a generation, its entries inline.**
   - An `OrderKey` holds up to 30 bytes in place. An `OrderValue` holds an identity and up to 22 bytes of cover. A
     declared order's encoding is its tablet's two bytes and its placement and order fields, fourteen bytes for a
-    `u64` placing and a `u32` ordering, so an entry fits in the tree's own slots.
-  - **A put allocates nothing beyond the tree's nodes.**
+    `u64` placing and a `u32` ordering, so an entry fits in its leaf's own slots.
   - Maps are kept in order of generation and then of when they were made, and a read gives the newest precedence.
+- **Each map is a B+ tree whose nodes are pooled** (`delta.rs`).
+  - Its leaves hold up to 32 entries, linked in key order. Its internal nodes hold up to 32 children.
+  - Every node's vectors come from the index's pool and go back to it when the map is drained, and so do the
+    tree's own arenas.
+  - **Once the pool holds a generation's nodes, an apply allocates nothing and a drain frees nothing.** The pool
+    grows to the largest generation's map, in chunks that never move, up to 256 MiB of leaves.
+  - A split moves at most one node's entries, whatever the map holds.
 - **A commit seals, writes, saves, then installs.**
   - It waits for one under way and never skips.
   - It seals every map at or below its point, and takes any a failed commit left sealed. It writes them into one
@@ -62,7 +68,7 @@ product's code and judge it through a lab branch.
     its maps again from the last key written.
   - It syncs the run and saves a manifest naming it. Only then does it install the run and take the maps, with
     nothing awaited between, so a read finds every entry in a map or a run throughout.
-  - It drops the maps it took 64 entries a step.
+  - It gives the maps' leaves back to the pool four a step.
   - A failure removes the run's file and leaves the maps sealed and readable for the commit that retries it.
 - **Slotted pages, checked once and walked in place.**
   - A page keeps its entries' offsets at its end. A page read from a device is checked whole once: its checksum,
@@ -79,7 +85,8 @@ product's code and judge it through a lab branch.
   checks it before the run's directory, touching one cache line.
   - Its words are held in chunks of 16 KiB, each made in a step of its own with its pages written, so no insert
     takes a page fault.
-  - A run being closed lets its filter go a chunk a step.
+  - A run being closed gives its filter's chunks back to the index's pool a chunk a step, up to 16 MiB of them.
+    The next writer zeroes them where they lie, so a filter's chunks are seldom allocated.
 - **Runs merge by tiering: four of a level into one of the next.**
   - A commit's run is level 0, and levels never fall from the newest run to the oldest.
   - An entry is rewritten once a level, about log4 of its commits: 3.0 times over 64 commits of one size, 5.7 over
@@ -115,7 +122,17 @@ product's code and judge it through a lab branch.
 - **A commit that skips while one is under way, as X21's spike's did.** The job that skipped reports done with its
   entries in memory alone, while its segment may be purged.
 - **An iterator over a sealed map held across awaits.** It would pin the map's `Rc`, so the map could not be taken
-  whole once its run is installed.
+  whole once its run is installed. A commit keeps a cursor into each sealed map from step to step instead, plain
+  indices, since nothing changes a sealed map.
+- **A `BTreeMap` for each delta map.** A commit's drain dropped a generation's tree, about 3,200 nodes for 35,000
+  entries, and the allocator retired the pages they emptied and purged them in whatever call came next. On europa's
+  in-process writes leg at 256 in flight, X21's harness's QUICK pass, a drain's step held its shard 67 to 226 µs
+  of its own cpu, and 25 to 108 µs with the allocator's purging turned off.
+- **A sorted vector of first keys over pooled leaves.** It was tried before the B+ tree. Every split inserted into
+  the map's whole list of leaves, and the pool's one vector doubled in a drain's step. A put cost 230 ns on europa,
+  where a `BTreeMap`'s cost 150, and a commit's first poll ran to 87 µs.
+- **Leaves of 16 entries.** A 250,000-entry map then needed more leaves than the pool's first bound of 8,192, and
+  its drain freed the rest: titan's commits ran to 144 µs.
 - **A yield at every page, as the plan first had it.** A page is about 110 entries at 110 ns of cpu each on
   europa, so the yields would cost more than they save. A budget of the wall, read every 16 entries, holds a poll
   as short.
@@ -149,6 +166,11 @@ product's code and judge it through a lab branch.
   inside every bound measured, but not off the shard.
 - **The delta is charged, not bounded.** Its bytes are counted (`figures().delta_bytes`), and nothing holds a
   table's maps to a budget before its commits catch up.
+- **The pools are memory kept.** An index keeps the nodes its largest generation's map needed, up to 256 MiB of
+  leaves, and up to 16 MiB of filter chunks. Nothing gives them back to the allocator while the index is open, and
+  `figures().pooled_leaves` and `pooled_chunks` count them.
+- **A put costs a B+ tree's pointer chase.** On europa it costs about 220 ns by the wall, where a `BTreeMap`'s
+  cost about 155. On titan it costs 374 to 385 ns, under the `BTreeMap`'s 415 to 425.
 
 ## Invariants to uphold
 
@@ -174,18 +196,24 @@ unlimited as the lab's are, its node running.
 
 | | europa (Zen 4) | titan (Zen1) |
 | --- | ---: | ---: |
-| a put, ns an entry by the wall | 149 to 164 | 415 to 425 |
-| a commit, ns of cpu an entry | 47 to 51 | 142 to 148 |
-| a merge, ns of cpu an entry rewritten | 109 to 114 | 314 to 316 |
-| the longest poll of a commit, µs of its own cpu | 27 to 41 | 43 to 62 |
-| the longest poll of a merge, µs of its own cpu | 36 to 48 | 52 to 63 |
+| a put, ns an entry by the wall | 217 to 225 | 374 to 385 |
+| a commit, ns of cpu an entry | 42 to 44 | 107 to 111 |
+| a merge, ns of cpu an entry rewritten | 115 to 118 | 312 to 319 |
+| the longest poll of a commit, µs of its own cpu | 25 to 50 | 34 to 50 |
+| the longest poll of a merge, µs of its own cpu | 35 to 47 | 52 to 65 |
 
 X21's spike's apply cost 920 ns an entry on europa and 2,835 on titan, timed with two clock reads. Its commits'
 longest polls were 0.5 to 1.5 ms.
 
-Two causes of long polls were found and taken out while measuring this, each named under Design choices above:
+These are the B+ tree's figures. The `BTreeMap` delta F162 was first committed with (b3b5c23c) measured a put at
+149 to 164 ns and 415 to 425 ns, and a commit's longest poll at 27 to 41 and 43 to 62 µs. Its drain's long polls
+showed only at 256 in flight on X21's harness.
+
+Four causes of long polls were found and taken out while measuring this, each named under Design choices above:
 - a fresh filter's pages faulted in by its first inserts, 110 µs in one poll;
-- a merged-away run's extents freed at its close, 96 µs.
+- a merged-away run's extents freed at its close, 96 µs;
+- a drained `BTreeMap`'s nodes freed whole, 67 to 226 µs in X21's harness;
+- a pool's vector grown in a drain's step, and leaves past its bound freed, 72 to 144 µs.
 
 Beside those were:
 - an executor's first large commit, its first stream writer's buffers and its first filter's pages made in it, 111 to
@@ -205,7 +233,9 @@ step's judgment ([M27's first step](../future-work/scans/whats-left-todo.md#m27s
 | `a_failed_commit_keeps_its_entries_for_its_retry` | A commit that fails leaves its entries unreadable, a file behind, or nothing for its retry |
 | `a_run_no_manifest_names_is_removed_at_open` | A crash's run or temp manifest survives an open, or another shard's file is touched |
 | `a_corrupt_run_is_refused_where_it_is_read` | A run whose trailer, directory or filter was changed is opened, or a changed data page is read |
-| `an_inline_entry_allocates_nothing_beyond_its_trees_nodes` | A put or an overwrite allocates for an inline entry |
+| `an_inline_entry_allocates_nothing_beyond_its_trees_nodes` | A put or an overwrite allocates for an inline entry, or a generation's puts after a commit allocate past their tree's arenas |
+| `a_map_agrees_with_a_btree_by_lookup_and_walk` (`delta.rs`) | A delta map's lookups or walks from a bound disagree with a `BTreeMap`'s, or it does not give every leaf back |
+| `a_map_from_a_full_pool_allocates_nothing` (`delta.rs`) | A map built from a pool a map of its size filled allocates |
 | `an_entry_at_its_bounds_round_trips_and_past_them_is_refused` | The longest key and cover do not round-trip, or one past them is kept |
 | `a_range_stops_at_its_share_and_resumes` | A range passes over removals without bound, or a run's entries shadowed by the delta are answered |
 | `a_commit_and_a_merge_give_the_shard_up_a_page_at_a_time` | A commit or a merge writes more than a page between polls at a step of zero |

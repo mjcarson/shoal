@@ -998,9 +998,11 @@ decided with it:
 
 Its steps: the rules and predictions written first, the index's storage
 ([F162](../../features/order-index-storage.md)), and the lab branch and its legs. **F162 was built on 2026-11-20**: a
-delta map a generation whose inline entries allocate nothing beyond the tree's nodes, slotted pages walked in place,
-runs merged by tiering, four of a level into one of the next, and every step yielding within 20 µs of the wall, its
-longest poll over a million entries' commits and merge 48 µs on europa and 63 on titan. Its design review found
+delta map a generation, slotted pages walked in place, runs merged by tiering, four of a level into one of the next,
+and every step yielding within 20 µs of the wall. The QUICK pass of X21's legs found its `BTreeMap` delta's drain
+holding a shard 67 to 226 µs at 256 in flight, freed whole, so each map is now a B+ tree whose nodes are pooled: an
+apply allocates nothing and a drain frees nothing. Its longest poll over a million entries' commits and merge is 50 µs
+on europa and 65 on titan. Its design review found
 [item 433](../../appendix/resolved/run-trailer-overflow.md), F76's run trailer read unchecked, fixed in the same
 change, and it filed [O193](../../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits),
 an order index's runs growing as the log of its commits, under *Found on the way, any time*.
