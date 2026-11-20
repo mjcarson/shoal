@@ -13,6 +13,11 @@
 #   sh shoal-spike-scan/results/x21-lab.sh start cluster              # the side cluster's rounds, in a unit
 #   sh shoal-spike-scan/results/x21-lab.sh status | stop | fetch | verify
 #
+# M27's first step runs the in-process legs again on F162's index (the lab branch m27-index-lab, never merged):
+#
+#   LAB=target/lab/m27-index SPIKE=target/lab/m27-index/wt OUT=shoal-spike-scan/results/m27-index HDIR=/var/tmp/m27-index \
+#       sh shoal-spike-scan/results/x21-lab.sh start-host europa   # and titan; then fetch-host each
+#
 # The build is branch x21-spike's in target/lab/x21/wt-spike (spike code, never merged): an order index in
 # a declared-order table's apply and compaction, and the driver `x21`. In process, on europa and on titan:
 # a cluster of one in the driver's own process (x21-host.sh, copied to the host and run in a unit there).
@@ -38,7 +43,8 @@ SNAP=$LAB/snap
 CHANGES=$OUT/x21-host-changes.txt
 DATASET=${DATASET:-$LAB/dataset}
 HOSTS="europa titan hyperion"
-HDIR=/var/tmp/x21
+# where a host's run lives: its driver, its script, its records and its log; another run's own keeps the last one's
+HDIR=${HDIR:-/var/tmp/x21}
 NODE_DROPIN=/etc/systemd/system/shoal-x21.service.d
 # the cluster's side-rounds: the index off and on, ABBA twice
 AB_ORDER=${AB_ORDER:-off on on off off on on off}

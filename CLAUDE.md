@@ -824,6 +824,16 @@ SHOAL_ORDER_INDEX_DIR=/optane/f162 taskset -c 12 cargo test --release -p shoal-c
     the_longest_poll_of_a_merge
 # a run of the paged map whose trailer's footer offset and length overflow when summed is refused, never read (Resolved #433)
 cargo test -p shoal-core --lib a_trailer_whose_footer_overflows_is_refused
+# and M27's first step judged on X21's in-process legs (2026-11-20): the lab branch m27-index-lab (never merged) in
+# target/lab/m27-index/wt puts X21's harness on F162, its commit once a job and its merges after; x21-lab.sh runs every leg on
+# europa and titan as X21's did, HDIR keeping their records apart from X21's, and x21-report.py sets the indexed side beside
+# the spike's own records. The predictions are shoal-spike-scan/results/m27-index/predictions.md
+LAB=$PWD/target/lab/m27-index SPIKE=$PWD/target/lab/m27-index/wt OUT=shoal-spike-scan/results/m27-index HDIR=/var/tmp/m27-index \
+    sh shoal-spike-scan/results/x21-lab.sh build      # and snapshot, check; QUICK=1 start-host europa | titan first
+LAB=$PWD/target/lab/m27-index SPIKE=$PWD/target/lab/m27-index/wt OUT=shoal-spike-scan/results/m27-index HDIR=/var/tmp/m27-index \
+    sh shoal-spike-scan/results/x21-lab.sh start-host europa   # and titan at once; then status-host, fetch-host, verify
+python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/x21 \
+    --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/report.md
 
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
 # whole chunk against a slot of a shared file, the journal, a partial write journalled against

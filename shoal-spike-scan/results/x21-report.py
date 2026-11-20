@@ -2,11 +2,15 @@
 
     python3 -I shoal-spike-scan/results/x21-report.py slim target/lab/x21/captures shoal-spike-scan/results/x21/cluster
     python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/x21 > shoal-spike-scan/results/x21/report.md
+    python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/x21 \
+        --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/report.md
 
 `slim` keeps of every capture what the report reads: each arm's measured inserts and reads and the nodes'
 provenance. `report` reads every host's in-process records (`<host>/writes-*.jsonl`, `timed-*.jsonl`,
 `pages-*.jsonl`) and the cluster's slim captures and figures, and prints every table of the record with the
-three rules judged as they were written before the run (`x21/predictions.md`).
+three rules judged as they were written before the run (`x21/predictions.md`). With `--spike`, M27's first step's
+records (F162's index on X21's harness) are set beside the spike's own, side by side on the indexed side
+(`m27-index/predictions.md`).
 """
 
 import json
@@ -108,7 +112,43 @@ def job(record, name):
     return figures[1] if record.get("side") != "placed" else figures[2]
 
 
-def writes_report(results, out):
+def side_stats(rows, kind):
+    """One side's figures over its rounds of an arm, each a median and a range"""
+    writes = [r.get(f"{kind}_count") or 0 for r in rows]
+    # a rewrite an entry: the entries merges read over those commits wrote, or their bytes where entries were not kept
+    def rewrites(r):
+        committed = r.get("committed", 0)
+        if not committed:
+            return None
+        if r.get("merged_entries") is not None:
+            return r.get("merged_entries", 0) / committed
+        return r.get("merged_bytes", 0) / max(r.get("run_bytes", 0), 1)
+    return {
+        "rate": spread([r.get(f"{kind}_per_sec") for r in rows]),
+        "p50": spread([r.get(f"{kind}_p50_us") for r in rows]),
+        "p99": spread([r.get(f"{kind}_p99_us") for r in rows]),
+        "get_p99": spread([r.get("get_p99_us") for r in rows]),
+        "entries": spread([(r.get("new", 0) + r.get("rewritten", 0) + r.get("removed", 0)) / max(w, 1) for r, w in zip(rows, writes)]),
+        "commits": spread([r.get("commits") for r in rows]),
+        "commit_max": spread([r.get("commit_max_ns", 0) / 1e6 for r in rows]),
+        "run_bytes": spread([r.get("run_bytes", 0) / max(r.get("committed", 0), 1) for r in rows]),
+        "delta_peak": spread([r.get("delta_peak", 0) / 2**20 for r in rows]),
+        # the index's commits' polls past 100 µs of their own cpu, and its longest
+        "steps_past": spread([(r.get("polls_past") or [0, 0, 0])[0] for r in rows]),
+        "poll_max": spread([(r.get("poll_max_cpu_ns") or [0, 0, 0])[0] / 1000.0 for r in rows]),
+        # the compaction jobs' polls past 100 µs, the declared-order table's or the whole key's, and the longest
+        "job_past": spread([job(r, "polls_past") for r in rows]),
+        "job_max": spread([job(r, "poll_max_cpu_ns") / 1000.0 for r in rows]),
+        "job_cpu": spread([job(r, "poll_cpu_ns") / max(w, 1) for r, w in zip(rows, writes)]),
+        "disk": spread([r.get("disk_write_bytes", 0) / max(w, 1) for r, w in zip(rows, writes)]),
+        # M27's first step: an entry's rewrites, and the most runs and open generations an index held
+        "rewrites": spread([rewrites(r) for r in rows]),
+        "runs_max": spread([r.get("runs_max") for r in rows]),
+        "open_peak": spread([r.get("open_generations_peak") for r in rows]),
+    }
+
+
+def writes_report(results, out, spike=None):
     """The writes legs: every arm on every side, each host's, and rule 1 judged"""
     out.append("## Writes in process\n")
     out.append("A cluster of one in process, every write through a tablet group's apply. Medians over the rounds, "
@@ -124,38 +164,21 @@ def writes_report(results, out):
             out.append(f"#### {arm}\n")
             out.append(f"| Side | Rounds | {kind}s a second | {kind} p50 | {kind} p99 | get p99 | entries a write | "
                        f"commits | commit ms, longest | run bytes an entry | delta peak MiB | commit polls past 100 µs | longest commit poll µs | "
-                       f"job polls past 100 µs | longest job poll µs | job cpu ns a write | disk bytes written a write |")
-            out.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+                       f"job polls past 100 µs | longest job poll µs | job cpu ns a write | disk bytes written a write | "
+                       f"rewrites an entry | most runs | most open generations |")
+            out.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             by_side = {}
             for side in SIDES:
                 rows = [r for r in records if r.get("side") == side]
                 if not rows:
                     continue
-                writes = [r.get(f"{kind}_count") or 0 for r in rows]
-                stats = {
-                    "rate": spread([r.get(f"{kind}_per_sec") for r in rows]),
-                    "p50": spread([r.get(f"{kind}_p50_us") for r in rows]),
-                    "p99": spread([r.get(f"{kind}_p99_us") for r in rows]),
-                    "get_p99": spread([r.get("get_p99_us") for r in rows]),
-                    "entries": spread([(r.get("new", 0) + r.get("rewritten", 0) + r.get("removed", 0)) / max(w, 1) for r, w in zip(rows, writes)]),
-                    "commits": spread([r.get("commits") for r in rows]),
-                    "commit_max": spread([r.get("commit_max_ns", 0) / 1e6 for r in rows]),
-                    "run_bytes": spread([r.get("run_bytes", 0) / max(r.get("committed", 0), 1) for r in rows]),
-                    "delta_peak": spread([r.get("delta_peak", 0) / 2**20 for r in rows]),
-                    # the index's commits' polls past 100 µs of their own cpu, and its longest
-                    "steps_past": spread([(r.get("polls_past") or [0, 0, 0])[0] for r in rows]),
-                    "poll_max": spread([(r.get("poll_max_cpu_ns") or [0, 0, 0])[0] / 1000.0 for r in rows]),
-                    # the compaction jobs' polls past 100 µs, the declared-order table's or the whole key's, and the longest
-                    "job_past": spread([job(r, "polls_past") for r in rows]),
-                    "job_max": spread([job(r, "poll_max_cpu_ns") / 1000.0 for r in rows]),
-                    "job_cpu": spread([job(r, "poll_cpu_ns") / max(w, 1) for r, w in zip(rows, writes)]),
-                    "disk": spread([r.get("disk_write_bytes", 0) / max(w, 1) for r, w in zip(rows, writes)]),
-                }
+                stats = side_stats(rows, kind)
                 by_side[side] = stats
                 out.append(f"| {side} | {len(rows)} | {fmt(stats['rate'])} | {fmt(stats['p50'])} | {fmt(stats['p99'])} | "
                            f"{fmt(stats['get_p99'])} | {fmt(stats['entries'], 2)} | {fmt(stats['commits'])} | {fmt(stats['commit_max'], 1)} | "
                            f"{fmt(stats['run_bytes'], 1)} | {fmt(stats['delta_peak'], 1)} | {fmt(stats['steps_past'])} | {fmt(stats['poll_max'])} | "
-                           f"{fmt(stats['job_past'])} | {fmt(stats['job_max'])} | {fmt(stats['job_cpu'])} | {fmt(stats['disk'])} |")
+                           f"{fmt(stats['job_past'])} | {fmt(stats['job_max'])} | {fmt(stats['job_cpu'])} | {fmt(stats['disk'])} | "
+                           f"{fmt(stats['rewrites'], 2)} | {fmt(stats['runs_max'])} | {fmt(stats['open_peak'])} |")
             out.append("")
             # rule 1, the p99 clause at depth 32 and the saturation clause at 256, the indexed side against the whole key's
             placed, on, off = by_side.get("placed"), by_side.get("on"), by_side.get("off")
@@ -192,6 +215,37 @@ def writes_report(results, out):
     if verdicts:
         out.append("### Rule 1, judged\n")
         out.extend(verdicts)
+        out.append("")
+    if spike:
+        against_spike(results, spike, out)
+
+
+def against_spike(results, spike, out):
+    """The indexed side's figures beside the spike's own on the same arms, and its own off and placed beside both"""
+    out.append("### Against the spike\n")
+    out.append("The indexed side (`on`) of each arm, F162's index beside X21's spike, with each run's `placed` and `off` "
+               "for scale. Medians over the rounds, the range in brackets.\n")
+    figures = [("rate", "a second", 0), ("p99", "p99 µs", 0), ("steps_past", "commit polls past 100 µs", 0),
+               ("poll_max", "longest commit poll µs", 0), ("job_cpu", "job cpu ns a write", 0), ("rewrites", "rewrites an entry", 2),
+               ("delta_peak", "delta peak MiB", 1)]
+    for host in hosts_of(results):
+        out.append(f"#### {host}\n")
+        out.append("| Arm | Figure | spike placed | spike on | F162 placed | F162 off | F162 on | F162 on against the spike's |")
+        out.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for arm in ("insert100", "insert256", "rw50", "update100"):
+            mine = lines(os.path.join(results, host, f"writes-{arm}.jsonl"))
+            theirs = lines(os.path.join(spike, host, f"writes-{arm}.jsonl"))
+            if not mine or not theirs:
+                continue
+            kind = "update" if arm == "update100" else "insert"
+            stats = {(who, side): side_stats([r for r in records if r.get("side") == side], kind)
+                     for who, records in (("spike", theirs), ("f162", mine)) for side in ("placed", "off", "on")}
+            for figure, name, digits in figures:
+                on, spike_on = stats[("f162", "on")][figure], stats[("spike", "on")][figure]
+                ratio = f"{on[0] / spike_on[0]:.3f}" if on and spike_on and spike_on[0] else "-"
+                out.append(f"| {arm} | {name} | {fmt(stats[('spike', 'placed')][figure], digits)} | {fmt(spike_on, digits)} | "
+                           f"{fmt(stats[('f162', 'placed')][figure], digits)} | {fmt(stats[('f162', 'off')][figure], digits)} | "
+                           f"{fmt(on, digits)} | {ratio} |")
         out.append("")
 
 
@@ -345,10 +399,11 @@ def cluster_report(results, out):
     out.append("")
 
 
-def report(results):
-    """Every table of the record"""
-    out = ["# X21: the record's tables\n", f"From `{results}`, by `x21-report.py`.\n"]
-    writes_report(results, out)
+def report(results, spike=None):
+    """Every table of the record, and with a spike's records the indexed side beside them"""
+    title = "# M27's first step: the record's tables\n" if spike else "# X21: the record's tables\n"
+    out = [title, f"From `{results}`, by `x21-report.py`" + (f", beside the spike's `{spike}`" if spike else "") + ".\n"]
+    writes_report(results, out, spike)
     timed_report(results, out)
     pages_report(results, out)
     cluster_report(results, out)
@@ -360,6 +415,8 @@ if __name__ == "__main__":
         slim(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 3 and sys.argv[1] == "report":
         report(sys.argv[2])
+    elif len(sys.argv) == 5 and sys.argv[1] == "report" and sys.argv[3] == "--spike":
+        report(sys.argv[2], sys.argv[4])
     else:
         print(__doc__)
         sys.exit(2)
