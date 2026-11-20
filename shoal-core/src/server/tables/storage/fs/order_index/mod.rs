@@ -1079,21 +1079,19 @@ impl OrderIndex {
         loop {
             let (mut full, mut done) = (false, false);
             {
-                // the sealed maps this step walks, found again by when each was made
+                // the sealed maps this step walks, found again by when each was made, a few maps searched at each
+                // look rather than gathered into a vector, so a step allocates nothing
                 let deltas = self.deltas.borrow();
-                let maps: Vec<&DeltaTree> = walks
-                    .iter()
-                    .filter_map(|(seq, _)| deltas.maps.iter().find(|map| map.seq == *seq).map(|map| &map.entries))
-                    .collect();
-                if maps.len() != walks.len() {
+                let map_of = |seq: u64| deltas.maps.iter().find(|map| map.seq == seq).map(|map| &map.entries);
+                if walks.iter().any(|(seq, _)| map_of(*seq).is_none()) {
                     return Err(ServerError::GlommioGeneric("an order index's sealed map was taken during its commit".to_string()));
                 }
                 let mut walked = 0usize;
                 loop {
                     // the least key any map is at, the newest map's on a tie
                     let mut least: Option<(usize, &OrderKey, &OrderValue)> = None;
-                    for (at, ((_, cursor), map)) in walks.iter().zip(&maps).enumerate() {
-                        if let Some((key, value)) = map.at(*cursor) {
+                    for (at, (seq, cursor)) in walks.iter().enumerate() {
+                        if let Some((key, value)) = map_of(*seq).and_then(|map| map.at(*cursor)) {
                             if least.is_none_or(|(_, held, _)| key < held) {
                                 least = Some((at, key, value));
                             }
@@ -1109,9 +1107,11 @@ impl OrderIndex {
                         break;
                     }
                     // every map at that key steps past it, older maps' copies shadowed
-                    for ((_, cursor), map) in walks.iter_mut().zip(&maps) {
-                        if map.at(*cursor).is_some_and(|(held, _)| held == key) {
-                            *cursor = map.next(*cursor);
+                    for (seq, cursor) in &mut walks {
+                        if let Some(map) = map_of(*seq) {
+                            if map.at(*cursor).is_some_and(|(held, _)| held == key) {
+                                *cursor = map.next(*cursor);
+                            }
                         }
                     }
                     // a step's length read every few entries, and the borrow let go once it has run
