@@ -33,8 +33,15 @@ LEGS=$(echo "${LEGS:-writes mixes timed pages}" | tr ',' ' ')
 QF=
 [ -n "${QUICK:-}" ] && QF=--quick && WRITE_ROUNDS=1 && MIX_ROUNDS=1 && PAGE_ROUNDS=1 && REST=2
 # the allocator's purge delay every deployed node's unit runs with (shoaladm's ALLOCATOR_PURGE_DELAY_MS, item 353's
-# fix), so the driver's node frees and faults memory as a node does, not inside its steps
-export MIMALLOC_PURGE_DELAY=100
+# fix), so the driver's node frees and faults memory as a node does, not inside its steps; X21 ran at 100 ms.
+# M27's first step (2026-11-20): at 100 ms a shard returns what it freed in bursts of dozens of ranges, up to 64 MiB
+# and 3.7 ms a burst, inside whatever poll frees as the delay runs out (O195), so M27's last rerun ran every side with
+# the purge off (-1), which a deployed node may not (Resolved #149); PURGE_DELAY=100 runs X21's
+export MIMALLOC_PURGE_DELAY=${PURGE_DELAY:--1}
+# M27's first step (2026-11-20): mimalloc walks a thread's whole heap every GENERIC_COLLECT of its slow allocations, 10,000
+# by default, about 600 µs a walk on a loaded shard and some thirty walks a second, landing in whatever poll allocates
+# (O194); every side of M27's rerun ran at the ceiling, 1,000,000, which deployed nodes do not set yet
+export MIMALLOC_GENERIC_COLLECT=${GENERIC_COLLECT:-1000000}
 OUTDIR=$DIR/runs
 mkdir -p "$OUTDIR"
 case $SSD in *x21*) ;; *) echo "SSD=$SSD is not an x21 scratch directory" >&2; exit 1 ;; esac

@@ -132,12 +132,18 @@ page that asks for those fields only is answered from the index alone. Since Q40
   log ([C5](../../distributed/replication.md)).
 - **Kept as the archive map is.** A delta in memory, runs on disk keyed by bytes rather than by a
   `u64`, flushed in the same compaction step that commits the archive map, so at every checkpoint the
-  index and the archives agree. It reuses the paged index's runs and page cache
-  ([F76](../../features/paged-archive-map.md)) with a key of bytes. **Redesigned first**, by Q40: X21's spike of
+  index and the archives agree. ~~It reuses the paged index's runs and page cache
+  ([F76](../../features/paged-archive-map.md)) with a key of bytes.~~ Its runs and their page cache are its own since
+  [F162](../../features/order-index-storage.md): F76's paged index is `u64` throughout. **Redesigned first**, by Q40: X21's spike of
   this missed [W12](performance.md#the-budgets)'s declared-order line, its merges parsing a run's pages into owned
   entries sixteen at a poll and rewriting each entry three to six times in 40 s, so M27's first step is a merge that
   walks a page's bytes in place and yields after each page, fewer rewrites of an entry, and a delta whose entry is not
-  two allocations, held to that line on X21's legs before the rest of M27 is built.
+  two allocations, held to that line on X21's legs before the rest of M27 is built. **Done 2026-11-21** as
+  [F162](../../features/order-index-storage.md). Its pages are slotted pages of bytes walked in place, its runs are
+  merged by tiering in steps of 20 µs, and its delta is a B+ tree whose nodes are pooled. Judged on X21's legs
+  ([the record](m27-index-lab.md)), it held the line on the index's part. The one miss was the step clause on europa's
+  `insert100`, by 10 µs
+  ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).
 - **Carried wherever a tablet's data goes.** A snapshot's install, a backup's restore, a move and a
   rehome carry the index's runs or build them again from the rows they install; a scrub's light pass
   checks that every live partition of a tablet has one entry and every entry one partition.

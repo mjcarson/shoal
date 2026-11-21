@@ -357,6 +357,7 @@
       - [A scan paced by its link, on the lab](future-work/scans/link-pace.md)
       - [M25's exit on the lab](future-work/scans/m25-exit.md)
       - [M26's exit on the lab](future-work/scans/m26-exit.md)
+      - [M27's first step on the lab](future-work/scans/m27-index-lab.md)
     - [What's left to do](future-work/scans/whats-left-todo.md)
       - [The whole plan, full width](future-work/scans/whole-plan.md)
   - [Block volumes](future-work/volumes/overview.md)

@@ -4108,3 +4108,14 @@ of [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order)
 - **The standalone path's generations**, which its intent logs number from one at every start.
 - **Carried wherever a tablet's data goes**: an install, a restore, a move, a rehome and a scrub, as W8 requires.
 - **A budget for the delta**, which F162 counts and does not bound.
+- **The step's tail, before the index is wired**
+  ([O196](optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)). A commit's or
+  a merge's poll runs past its 20 µs, and on the lab's europa a stall of the host's made 104 to 114 µs of six of them.
+  That missed the step clause on one arm by 10 µs ([the record](../future-work/scans/m27-index-lab.md)), so its tail is
+  found and bounded first, as decided with the user on 2026-11-21.
+- **The allocator's long polls at M27's exit.** The exit judges W12's line on a node, which runs mimalloc's periodic
+  collection and its purge at their defaults. In M27's first step those held polls 0.6 to 3.7 ms, in whatever poll
+  allocated or freed. Unless
+  [O194](optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations) and
+  [O195](optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds) are taken first,
+  the exit's step clause meets them, the index's or not.

@@ -60,8 +60,9 @@ on() {
     if [ "$host" = europa ]; then printf '%s\n' "$*" | sh -s; else printf '%s\n' "$*" | ssh -o BatchMode=yes "$host" sh -s; fi
 }
 
-# append a line to the record of what was changed on the hosts
+# append a line to the record of what was changed on the hosts, its folder made first: an OUT of its own is new
 changed() {
+    mkdir -p "$(dirname "$CHANGES")"
     echo "$(date -u +%FT%TZ) $*" >> "$CHANGES"
 }
 

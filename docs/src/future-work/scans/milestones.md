@@ -38,7 +38,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M24 | ✅ Scans on one node: the frames, the client, SHQL, the grant, delivered 2026-11-14 (F140 to F147) | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | ✅ Q38 (settled 2026-11-14, by design and by X38), ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | ✅ A listing's fields kept apart from inline bytes (X19's decision; [F155](../../features/listing-fields-apart.md), 2026-11-17) |
-| M27 | Ordered scans by declared order | ✅ Q40 (settled 2026-11-19, by X21) | The order index redesigned and judged again, its first step (Q40's decision) |
+| M27 | Ordered scans by declared order | ✅ Q40 (settled 2026-11-19, by X21) | ~~The order index redesigned and judged again, its first step (Q40's decision)~~ ✅ ([F162](../../features/order-index-storage.md), [judged](m27-index-lab.md) 2026-11-21); its step's tail ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)) |
 | M28 | The ordered listing | Q41 | — |
 
 ## The gates
@@ -439,7 +439,16 @@ refused.
 **Its first step.** The index's delta and runs redesigned, since X21's spike missed W12's declared-order line: a merge of
 runs walking a page's bytes in place and yielding after each page, fewer rewrites of an entry, a delta whose entry is
 not two allocations. It is held to that line on X21's legs, in process on europa and titan, before the rest of M27 is
-built.
+built. **Done 2026-11-21**: [F162](../../features/order-index-storage.md), judged in three runs
+([the record](m27-index-lab.md)). In the last, with mimalloc's collection at its ceiling and its purge off on every
+side
+([O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations),
+[O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)),
+it held the line on the index's part. The one miss was the step clause on europa's `insert100`, by 10 µs against the
+host's floor. As decided with the user, that miss is recorded, and
+[O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)
+bounds the step's tail before the rest is built. The exit's step clause, judged on a node, meets the allocator's long
+polls unless O194 and O195 are taken first.
 
 **Delivers.** The `place`, `order` and `cover` attributes and a table's `spread`; `OrderedKey` and the
 derive's encodings; the order index in each tablet, kept at apply and compaction and carried by an

@@ -204,6 +204,12 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   the whole key's, the ranges overlapping; and no loop step past 100 µs the whole key's table does not take. X21's
   spike missed it, europa's p99 1.114 of the whole key's and both hosts' saturated rate 0.918 and 0.967, the index's own
   part 2.7 to 3.8%, so M27's first step redesigns the index and is judged by this line before the rest is built.
+  **Judged on 2026-11-21** ([the record](m27-index-lab.md)): [F162](../../features/order-index-storage.md) held it on
+  the index's part, `on` against `off`, as decided with the user, since the placement alone cost europa 0.944 of the
+  whole key's rate and 1.060 of its p99. The step clause, held to the host's floor read by a control task, missed by
+  10 µs on europa's `insert100` alone
+  ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)),
+  with mimalloc's collection and purge set aside on every side.
 
 ### Where it runs
 

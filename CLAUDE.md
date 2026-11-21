@@ -834,6 +834,17 @@ LAB=$PWD/target/lab/m27-index SPIKE=$PWD/target/lab/m27-index/wt OUT=shoal-spike
     sh shoal-spike-scan/results/x21-lab.sh start-host europa   # and titan at once; then status-host, fetch-host, verify
 python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/x21 \
     --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/report.md
+# and its writes and mixes legs again (2026-11-20, 2026-11-21): x21-host.sh runs every side with mimalloc's periodic
+# collection at its ceiling (GENERIC_COLLECT, O194) and its purge off (PURGE_DELAY, O195), lab settings no deployed node
+# takes, and the lab branch runs a control task, a fixed 20 µs of work in the compactor's queue every millisecond, whose
+# longest stretch over an arm's rounds is the host's floor the step clause is judged against. SHOAL_SPIKE_LONGPOLL_NS has
+# the driver log a poll past it to stderr with its thread and monotonic times, for bpftrace's timer samples (profile:hz)
+# or its kernel events lined up beside it: perf's hardware sampling hid the allocator's walks, and a timer sample can
+# never land inside a hard interrupt. The record is docs/src/future-work/scans/m27-index-lab.md
+LEGS="writes mixes" LAB=$PWD/target/lab/m27-index SPIKE=$PWD/target/lab/m27-index/wt \
+    OUT=shoal-spike-scan/results/m27-index/purge-off HDIR=/var/tmp/m27-index-purge-off sh shoal-spike-scan/results/x21-lab.sh start-host europa
+python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/purge-off/x21 \
+    --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/purge-off/report.md
 
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
 # whole chunk against a slot of a shared file, the journal, a partial write journalled against

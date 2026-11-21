@@ -327,6 +327,20 @@ nodes:
     description:
       why: "F162 merges by tiering, three runs a level, so a long-lived index holds 14 runs after 1,000 commits and 24 after 100,000, each a covering page's index read and a probe's false positives."
       what: "An index of many commits holds fewer runs, by a log behind its delta or lazy leveling with a size ratio, measured on X21's pages and writes legs first."
+  - id: "O194"
+    title: "O194 A shard's allocator walks its whole heap every 10,000 slow allocations"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations"]
+    description:
+      why: "mimalloc collects a thread's whole heap every 10,000 slow-path allocations, which on a loaded lab shard was some thirty walks a second of about 600 µs each, inside whatever poll allocated, the order index's longest among them."
+      what: "Every node runs mimalloc's periodic collection at its ceiling, a hundred times rarer, once its memory beside the cell is measured; M27's first step ran its lab that way already."
+  - id: "O195"
+    title: "O195 A shard returns what it freed to the kernel in bursts of milliseconds"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds"]
+    description:
+      why: "mimalloc returns a thread's freed memory once its 100 ms delay passes, every range due at once, which on a loaded lab shard was 24 to 55 bursts past 100 µs in 42 s, up to 3.7 ms, inside whatever poll freed, the order index's reap and sync among them."
+      what: "A node returns freed memory without holding a shard's poll for milliseconds, by a purge it schedules between polls, smaller bursts, MADV_FREE or mimalloc v3, measured on its resident set beside the cell; M27's first step's last run had it off."
 ---
 # Found on the way, any time
 

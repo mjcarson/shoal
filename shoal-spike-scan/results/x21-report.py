@@ -145,7 +145,15 @@ def side_stats(rows, kind):
         "rewrites": spread([rewrites(r) for r in rows]),
         "runs_max": spread([r.get("runs_max") for r in rows]),
         "open_peak": spread([r.get("open_generations_peak") for r in rows]),
+        # M27's rerun: the control task's longest stretch of fixed work in the same run, the host's floor, where kept
+        "control_max": spread([(r.get("control") or [0, 0, 0, 0])[2] / 1000.0 for r in rows if r.get("control")]),
     }
+
+
+def floor_of(record):
+    """The bound a run's index polls are held to: 100 µs, or the control's longest stretch where it was longer"""
+    control = record.get("control")
+    return max(100.0, control[2] / 1000.0) if control else 100.0
 
 
 def writes_report(results, out, spike=None):
@@ -165,8 +173,8 @@ def writes_report(results, out, spike=None):
             out.append(f"| Side | Rounds | {kind}s a second | {kind} p50 | {kind} p99 | get p99 | entries a write | "
                        f"commits | commit ms, longest | run bytes an entry | delta peak MiB | commit polls past 100 µs | longest commit poll µs | "
                        f"job polls past 100 µs | longest job poll µs | job cpu ns a write | disk bytes written a write | "
-                       f"rewrites an entry | most runs | most open generations |")
-            out.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+                       f"rewrites an entry | most runs | most open generations | control's longest stretch µs |")
+            out.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             by_side = {}
             for side in SIDES:
                 rows = [r for r in records if r.get("side") == side]
@@ -178,7 +186,8 @@ def writes_report(results, out, spike=None):
                            f"{fmt(stats['get_p99'])} | {fmt(stats['entries'], 2)} | {fmt(stats['commits'])} | {fmt(stats['commit_max'], 1)} | "
                            f"{fmt(stats['run_bytes'], 1)} | {fmt(stats['delta_peak'], 1)} | {fmt(stats['steps_past'])} | {fmt(stats['poll_max'])} | "
                            f"{fmt(stats['job_past'])} | {fmt(stats['job_max'])} | {fmt(stats['job_cpu'])} | {fmt(stats['disk'])} | "
-                           f"{fmt(stats['rewrites'], 2)} | {fmt(stats['runs_max'])} | {fmt(stats['open_peak'])} |")
+                           f"{fmt(stats['rewrites'], 2)} | {fmt(stats['runs_max'])} | {fmt(stats['open_peak'])} | "
+                           f"{fmt(stats['control_max'])} |")
             out.append("")
             # rule 1, the p99 clause at depth 32 and the saturation clause at 256, the indexed side against the whole key's
             placed, on, off = by_side.get("placed"), by_side.get("on"), by_side.get("off")
@@ -194,6 +203,15 @@ def writes_report(results, out, spike=None):
                                         f"{bound:,.0f} (placed {placed[figure][0]:,.0f}), {'within' if within else 'past'} it at the "
                                         f"median, ranges {'overlapping' if overlapping else 'disjoint'}: "
                                         f"**{'held' if within and overlapping else 'missed'}**{beside_off(on, off, placed, figure)}")
+                        # M27's first step judges the index's part (with the user, 2026-11-20): the same bound against the
+                        # table placed by its declared order without its index, the placement's own cost recorded as W8's
+                        if off and off.get(figure) is not None:
+                            own = p99_bound(off[figure][0])
+                            own_within, own_overlapping = on[figure][0] <= own, overlap(on[figure], off[figure])
+                            verdicts.append(f"  - the index's part: on {on[figure][0]:,.0f} µs against {own:,.0f} (off "
+                                            f"{off[figure][0]:,.0f}), {'within' if own_within else 'past'} it at the median, ranges "
+                                            f"{'overlapping' if own_overlapping else 'disjoint'}: "
+                                            f"**{'held' if own_within and own_overlapping else 'missed'}**")
                 if arm == "insert256":
                     share = on["rate"][0] / placed["rate"][0]
                     within, overlapping = share >= 0.90, overlap(on["rate"], placed["rate"])
@@ -201,7 +219,39 @@ def writes_report(results, out, spike=None):
                                     f"{placed['rate'][0]:,.0f}, {'within' if within else 'past'} 10% at the median, ranges "
                                     f"{'overlapping' if overlapping else 'disjoint'}: "
                                     f"**{'held' if within and overlapping else 'missed'}**{beside_off(on, off, placed, 'rate')}")
-                if on["steps_past"] is not None and placed["job_past"] is not None:
+                    # M27's first step judges the index's part here too (with the user, 2026-11-21): the same 10% against
+                    # the table placed by its declared order without its index, the placement's own cost recorded as W8's
+                    if off and off.get("rate") is not None:
+                        own = on["rate"][0] / off["rate"][0]
+                        own_within, own_overlapping = own >= 0.90, overlap(on["rate"], off["rate"])
+                        verdicts.append(f"  - the index's part: on {on['rate'][0]:,.0f} inserts a second, {own:.3f} of off's "
+                                        f"{off['rate'][0]:,.0f}, {'within' if own_within else 'past'} 10% at the median, ranges "
+                                        f"{'overlapping' if own_overlapping else 'disjoint'}: "
+                                        f"**{'held' if own_within and own_overlapping else 'missed'}**")
+                rounds = [r for r in records if r.get("side") == "on"]
+                if rounds and all(r.get("control") for r in rounds):
+                    # M27's rerun (with the user, 2026-11-20 and 2026-11-21): the index's longest poll over the arm's
+                    # rounds held to 100 µs or the control's longest stretch of fixed work over the same rounds,
+                    # whichever is longer, the host's floor; the round-by-round reading is kept beneath it
+                    longest = max((r.get("poll_max_cpu_ns") or [0])[0] / 1000.0 for r in rounds)
+                    floor = max(100.0, max(r["control"][2] / 1000.0 for r in rounds))
+                    polls = sum((r.get("polls") or [0])[0] for r in rounds)
+                    stretches = sum(r["control"][0] for r in rounds)
+                    verdicts.append(f"- {host} {arm}: the index's longest poll over {len(rounds)} rounds, {longest:,.0f} µs, against 100 µs or "
+                                    f"the control's longest stretch over them, whichever is longer ({floor:,.0f}): "
+                                    f"{'past' if longest > floor else 'within'} it by {abs(longest - floor):,.0f} µs: "
+                                    f"**{'missed' if longest > floor else 'held'}**; past 100 µs, "
+                                    f"{sum((r.get('polls_past') or [0])[0] for r in rounds)} of {polls:,} index polls and "
+                                    f"{sum(r['control'][1] for r in rounds)} of {stretches:,} control stretches")
+                    past = [(r.get("round"), (r.get("poll_max_cpu_ns") or [0])[0] / 1000.0, floor_of(r)) for r in rounds]
+                    missed = [(n, longest, floor) for n, longest, floor in past if longest > floor]
+                    worst = max(longest - floor for _, longest, floor in past)
+                    verdicts.append(f"  - round by round, against the same run's control: past it in {len(missed)} of {len(rounds)} rounds"
+                                    + (f" ({', '.join(f'round {n} {longest:,.0f} µs against {floor:,.0f}' for n, longest, floor in missed)})"
+                                       if missed else f", the nearest {-worst:,.0f} µs under it")
+                                    + f"; polls past 100 µs {on['steps_past'][0]:.0f} a run, "
+                                    f"the control's longest {on['control_max'][0]:,.0f} µs [{on['control_max'][1]:,.0f}, {on['control_max'][2]:,.0f}]")
+                elif on["steps_past"] is not None and placed["job_past"] is not None:
                     # the step clause as written: a commit is a step the whole key's table never takes, so any of its
                     # polls past 100 µs is one placed does not have, whatever placed's own jobs hold
                     new_steps = on["steps_past"][2] > 0

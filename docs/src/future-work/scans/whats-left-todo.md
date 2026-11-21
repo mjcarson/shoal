@@ -1007,6 +1007,17 @@ on europa and 65 on titan. Its design review found
 change, and it filed [O193](../../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits),
 an order index's runs growing as the log of its commits, under *Found on the way, any time*.
 
+**It was judged on the lab on 2026-11-20 and 2026-11-21** ([the record](m27-index-lab.md)), in three runs of X21's
+legs on europa and titan. The first missed the step clause on both hosts. Its long polls were chased to mimalloc's
+periodic collection ([O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations))
+and its purge ([O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)),
+a node's and not the index's, which the lab then set aside on every side, as decided with the user. In the third
+run titan held every clause on every arm. Europa held the p99 and the saturation clause on the index's part, `on`
+against `off`, as decided with the user once the placement alone had cost it its margin against `placed`, and the
+step clause on three arms of four. On `insert100` the index's longest poll was 114 µs against the control's 104.
+That miss is recorded, and [O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)
+bounds the step's tail before the rest of M27 wires the index, drawn as M27's need. **M27's first step is done.**
+
 ```reef
 focus = "m27indexsteps"
 direction = "LR"

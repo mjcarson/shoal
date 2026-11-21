@@ -161,6 +161,11 @@ product's code and judge it through a lab branch.
   A covering page reads an index page from each run whose span covers its value, and each run's filter adds its
   false positives to a probe's unknowns
   ([O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)).
+- **A step's poll runs past its 20 µs.** Its longest in F162's own timing was 25 to 65 µs, and where the time past
+  the budget goes is not yet found. A stall of the host's that lands on one makes more than 100 µs of it, which on the
+  lab's europa it did 6 times in 126,635 polls
+  ([O196](../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it),
+  before the rest of M27 wires the index).
 - **A merge is unpaced.** It reads its inputs as fast as its device answers, as F76's merges do.
 - **A close goes through the shard's ring.** It took 7 to 35 µs of a shard's cpu in one poll on europa and titan,
   inside every bound measured, but not off the shard.
@@ -221,8 +226,25 @@ Beside those were:
   anything is measured;
 - a direct write's submission, 34 to 42 µs on titan whatever its size.
 
-**Judged on X21's legs**: the lab branch's run, beside the same table placed by its whole key, is recorded with the
-step's judgment ([M27's first step](../future-work/scans/whats-left-todo.md#m27s-first-step)).
+**Judged on X21's legs** (2026-11-20 and 2026-11-21): a lab branch never merged ran X21's four legs in process on
+europa and titan against this index, beside the same table placed by its whole key. The record is
+[M27's first step on the lab](../future-work/scans/m27-index-lab.md). In brief:
+
+- **Against X21's spike**, under the same allocator settings, a commit's longest poll fell from 63 to 1,460 µs at
+  the median to 26 to 112 on europa, and from 68 to 540 to 37 to 89 on titan. Its polls past 100 µs fell from up to
+  958 a run to at most 2. On the arms that merged, an entry was rewritten 0.89 to 2.29 times against the spike's 3.36
+  to 6.17, and the indexed side's job cpu a write was 0.74 to 0.93 of the spike's.
+- **W12's line, rule 1**, judged in the third run with mimalloc's collection at its ceiling and its purge off on every
+  side
+  ([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations),
+  [O195](../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)):
+  - titan held every clause on every arm;
+  - europa held the p99 and the saturation clause on the index's part, `on` against `off`;
+  - the step clause held on every arm but europa's `insert100`, whose longest poll was 114 µs against its control
+    task's 104 ([O196](../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).
+- **An entry's apply**, timed in the harness, cost 1,077 ns on europa and 2,334 on titan, against the spike's 920 and
+  2,835.
+- **A covering ordered page** read 3.7 to 8.9 of the index's pages cold, against the spike's 2.5 to 3.1.
 
 ## Tests
 

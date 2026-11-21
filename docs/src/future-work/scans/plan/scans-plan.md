@@ -96,14 +96,22 @@ nodes:
       what: "Settled with the user on X21's record: the index in each tablet at apply, redesigned as M27's first step; an ordered scan answers from it unless it asks for whole rows; a declaration that names no spread is refused."
   - id: "m27-index"
     title: "M27's first step: the order index redesigned, judged again"
+    status: done
     needs: ["m27indexsteps"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order", "../declared-order.md#the-order-index"]
     description:
       why: "X21's spike of W8's index missed W12's declared-order line: its merges parsed sixteen of a run's pages into owned entries a poll, rewrote each entry three to six times in 40 s, and held a shard past 100 µs where the whole key's table takes no such step."
       what: "The index's runs merged over a page's bytes in place a page a poll, an entry rewritten fewer times and its delta entry fewer allocations, held to W12's declared-order line on X21's legs before the rest of M27 is built."
+  - id: "O196"
+    title: "O196 An order index's step runs on past its 20 µs where its host stalls it"
+    needs: ["F162"]
+    docs: ["../../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it"]
+    description:
+      why: "M27's first step missed its step clause on one arm by 10 µs: the index's polls run past its 20 µs step, so a stall of the host's that makes 60 µs of a 20 µs control makes over 100 of them."
+      what: "A commit's and a merge's every poll holds near its 20 µs budget, where its time past it goes found and cut, before the rest of M27 wires the index and its exit judges the clause on a node."
   - id: "M27"
     title: "M27 Ordered scans by declared order"
-    needs: ["m27-index"]
+    needs: ["m27-index", "O196"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
   - id: "X22"
     title: "X22 The ordered listing, two ways"

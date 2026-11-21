@@ -324,7 +324,8 @@ cluster's table placed by its whole key, beside `Ordered` in every side-round.
   than its apply does (a run merged into the next while it holds a quarter of it rewrote every entry three to six
   times in 40 s); and a delta whose entries are not two allocations each and whose removal from a cold tree, about a
   microsecond, is not taken 32 a step. The index's own share of a saturated shard, 2.7 to 3.8%, is what such a
-  redesign starts from.
+  redesign starts from. **Redesigned and judged again on 2026-11-21** as [F162](../../features/order-index-storage.md)
+  ([M27's first step on the lab](m27-index-lab.md)).
 - **Placement by fewer values has a cost of its own, before any index.** `Ordered` without its index is 0.943 of
   `Placed`'s inserts a second on europa with 50,000 sensors, and with 1,000 sensors 1.151 of its insert p99 and 1.079 of
   its get p99, disjoint. That is rule 3's question at a small scale, and no index design changes it.
