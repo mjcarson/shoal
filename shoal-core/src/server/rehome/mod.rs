@@ -56,6 +56,7 @@ use super::meta::{Identity, StorageMeta};
 use super::ring::Ring;
 use super::tables::storage::fs::conf::FileSystemTableConf;
 use super::tables::storage::fs::index::PagedIndex;
+use super::tables::storage::fs::order_index::OrderIndex;
 use super::tables::storage::fs::map::{write_record, ArchiveEntry, ArchiveMap, ChainEntry};
 use super::wal::{Checkpoint, Retries, ShardWal, WAL_DIR};
 use super::{Conf, ServerError};
@@ -390,6 +391,9 @@ async fn run_steps<S: ShoalDatabase>(
         }
     };
     crash_point::hit(CrashPoint::Planned);
+    // every executor's order indexes go before any file moves, and each is made again from the archives
+    // it ends with at its table's open; a resumed rehome removes them again (F165)
+    remove_order_files(conf, tables, from.max(to))?;
     // a resumed manifest's first undone step is one the crashed run may have begun
     if resumed && manifest.next_step().is_some() {
         manifest.report.steps_redone += 1;
@@ -1145,6 +1149,41 @@ async fn reclaim_step(
     Ok(())
 }
 
+/// Remove every order index file of every executor of some tables, durably, so a rehome that moves
+/// their archives leaves no index naming partitions its executor no longer holds
+/// ([F165](../../../docs/src/features/order-index-carried.md))
+///
+/// A table that declares no order keeps none, and its directory is only read.
+///
+/// # Arguments
+///
+/// * `conf` - The Shoal config
+/// * `tables` - The persistent tables
+/// * `executors` - How many executors may have kept files, the more of the two counts
+fn remove_order_files(conf: &Conf, tables: &[String], executors: usize) -> Result<(), ServerError> {
+    for table in tables {
+        let dir = table_settings(conf, table).get_archive_map_path(table);
+        let mut removed = 0usize;
+        for executor in 0..executors {
+            // the executor's runs, manifest, pending tablets and any temp file a save left
+            #[allow(clippy::cast_possible_truncation)]
+            for file in OrderIndex::files(&dir, &shard_name(executor as u16)) {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        // the removals durable before any file moves
+        if removed > 0 {
+            std::fs::File::open(&dir)?.sync_all()?;
+            event!(Level::INFO, msg = "a rehome removed a table's order indexes, made again at its open", table = %table, files = removed);
+        }
+    }
+    Ok(())
+}
+
 /// The paths of every per executor file a table keeps, for a test of the reclaim
 ///
 /// # Arguments
@@ -1159,6 +1198,8 @@ pub fn table_files_of(conf: &Conf, table: &str, executor: u16) -> Vec<PathBuf> {
     // the map's manifest and runs and its intent log, which every executor with data has
     let mut files = PagedIndex::files(&settings.get_archive_map_path(table), &name);
     files.push(settings.get_archive_intent_path(table).join(&name));
+    // a declared table's order index's files, which a rehome removes (F165)
+    files.extend(OrderIndex::files(&settings.get_archive_map_path(table), &name));
     // and every intent log of the executor's, active or inactive
     if let Ok(entries) = std::fs::read_dir(settings.get_intent_path(table)) {
         files.extend(

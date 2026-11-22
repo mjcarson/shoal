@@ -138,6 +138,10 @@ pub struct FileSystem<D: ShoalDatabase> {
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure_all)]
+/// The tablets an order index made again from its archives reads at once, so what it holds is bounded by
+/// their partitions ([F165](../../../../docs/src/features/order-index-carried.md))
+const ORDER_REBUILD_TABLETS: usize = 64;
+
 impl<D: ShoalDatabase> FileSystem<D> {
     /// Stop writing to this table's intent log, having found that it failed
     ///
@@ -312,6 +316,70 @@ impl<D: ShoalDatabase> FileSystem<D> {
             }
         }
         Ok(ArchivedCut::new(self.map.clone(), entries, handles))
+    }
+
+    /// Make an order index's entries again from its archives where it may not mirror them: the tablets a
+    /// change of their archives left marked, or every tablet the archives hold where it was opened with no
+    /// manifest ([F165](../../../../docs/src/features/order-index-carried.md))
+    ///
+    /// Runs as the table opens, before its logs replay and before any write reaches it, a batch of
+    /// tablets at a time so the entries it holds are bounded by a batch's partitions.
+    ///
+    /// # Arguments
+    ///
+    /// * `order` - The index
+    ///
+    /// # Errors
+    ///
+    /// A record or an index page that cannot be read, or a commit or the marks that cannot be saved:
+    /// the table's start is refused, its marks left for the next.
+    #[instrument(name = "FileSystem::make_order_again", skip_all, err(Debug))]
+    async fn make_order_again(&self, order: &order_index::OrderIndex) -> Result<(), ServerError> {
+        // an index that mirrors its archives has nothing to make
+        let pending = order.pending();
+        let fresh = order.opened_fresh();
+        if pending.is_empty() && !fresh {
+            return Ok(());
+        }
+        let Some(encoder) = self.map.order_encoder() else {
+            return Ok(());
+        };
+        // every tablet when it was opened with no manifest, else the ones marked
+        #[allow(clippy::cast_possible_truncation)]
+        let tablets: Vec<u16> = if fresh {
+            (0..crate::server::ring::TABLET_COUNT).map(|tablet| tablet as u16).collect()
+        } else {
+            pending.clone()
+        };
+        let started = std::time::Instant::now();
+        let (mut put, mut removed, mut skipped) = (0u64, 0u64, 0u64);
+        for batch in tablets.chunks(ORDER_REBUILD_TABLETS) {
+            // the batch's live archived partitions, each made into its entry
+            let cut = self.archived_cut(batch, &HashSet::new()).await?;
+            if cut.is_empty() && fresh && !batch.iter().any(|tablet| pending.contains(tablet)) {
+                // a fresh index holds nothing of a tablet its archives hold nothing of
+                continue;
+            }
+            let (expected, left_out) = cut.order_entries(encoder).await?;
+            skipped += left_out;
+            let (batch_put, batch_removed) = order.reconcile(batch, expected).await?;
+            put += batch_put;
+            removed += batch_removed;
+        }
+        // and the marks cleared once every tablet's entries are committed
+        order.clear_pending(&pending).await?;
+        event!(
+            Level::INFO,
+            msg = "made an order index's entries again from its archives",
+            table = self.table,
+            fresh,
+            tablets = tablets.len(),
+            put,
+            removed,
+            skipped,
+            ms = started.elapsed().as_millis() as u64
+        );
+        Ok(())
     }
 
     /// Load every partition our intents need, skipping any we already hold
@@ -1214,15 +1282,38 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
             return Ok(());
         }
         let dir = self.table_conf.get_archive_map_path(self.table);
-        let order = order_index::OrderIndex::open(&dir, &self.shard_name).await?;
+        let order = match order_index::OrderIndex::open(&dir, &self.shard_name).await {
+            Ok(order) => order,
+            // an index whose files do not check is made again from the archives, which it only mirrors (F165)
+            Err(ServerError::Shoal(ShoalError::MapCorruption { .. })) => {
+                event!(Level::WARN, msg = "an order index that cannot be read is made again from its archives", table = self.table, shard = %self.shard_name);
+                for file in order_index::OrderIndex::files(&dir, &self.shard_name) {
+                    order_index::OrderIndex::remove_file(&file).await?;
+                }
+                order_index::OrderIndex::open(&dir, &self.shard_name).await?
+            }
+            Err(error) => return Err(error),
+        };
         order.charge_to(memory_usage.clone());
-        self.map.set_order(std::rc::Rc::new(order));
-        Ok(())
+        let order = std::rc::Rc::new(order);
+        self.map.set_order(order.clone());
+        // its tablets a change of their archives left marked, or all of them where it was opened with
+        // no manifest beside archives, made again before anything replays (F165)
+        self.make_order_again(&order).await
     }
 
     /// This table's order index on this shard, none when it keeps none (F164)
     fn order_index(&self) -> Option<std::rc::Rc<order_index::OrderIndex>> {
         self.map.order()
+    }
+
+    /// Give the map how a record of the table is made into its entry (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `encoder` - The table's encoder
+    fn set_order_encoder(&self, encoder: map::OrderEncodeFn) {
+        self.map.set_order_encoder(encoder);
     }
 
     /// Note the WAL generation a replicated command is applied in

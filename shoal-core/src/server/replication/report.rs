@@ -1070,6 +1070,20 @@ pub enum ReplicationVerb {
         /// The table
         table: TableId,
     },
+    /// Put a stray entry, naming no partition, into this shard's order index of a table's tablet and
+    /// commit it, for a test of a scrub's check of the index; answered with the index's figures after
+    /// ([F165](../../../../docs/src/features/order-index-carried.md))
+    OrderStray {
+        /// The table
+        table: TableId,
+        /// The tablet
+        tablet: u16,
+    },
+    /// This shard's order index figures of a table (F165)
+    OrderStats {
+        /// The table
+        table: TableId,
+    },
     /// Force the WAL into a new segment
     Rotate,
     /// Hand every resolved segment to the compactors now, and say how many were

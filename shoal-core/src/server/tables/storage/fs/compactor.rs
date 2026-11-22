@@ -1824,6 +1824,14 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         let mut first = true;
         // whether this install makes fields records beside what it writes, as a merge would (F155)
         let keeps_fields = T::KEEPS_FIELDS_APART && self.map.writes_fields();
+        // a declared table's tablets marked before their archives change, and their entries made
+        // again from the records installed once they have (F165)
+        let order = self.map.order();
+        let encoder = self.map.order_encoder();
+        let mut expected: Vec<(Vec<u8>, u64, Vec<u8>)> = Vec::new();
+        if let Some(order) = &order {
+            order.mark_pending(tablets).await?;
+        }
         while let Some((key, bytes)) = reader.next_record().await? {
             // a record has to be a whole partition of this table's row type: validated as the
             // archive it will be read back as, at its alignment
@@ -1838,6 +1846,13 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 return Err(ServerError::GlommioGeneric(format!(
                     "the snapshot holds partition {key:016x} of tablet {tablet}, which it does not claim to cover"
                 )));
+            }
+            // the entry a declared table's installed record makes, if it holds a live row (F165)
+            if let (Some(_), Some(encode)) = (&order, encoder) {
+                let (mut encoding, mut cover) = (Vec::new(), Vec::new());
+                if let Ok(true) = encode(&aligned, key, &mut encoding, &mut cover) {
+                    expected.push((encoding, key, cover));
+                }
             }
             // written as a compaction writes a partition: its records, then the map intent staged
             // behind them, so an installed record carries a checksum whatever the sender's archive
@@ -1924,6 +1939,12 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         );
         // the map's delta flushed and its log begun again if due, as after any job
         self.settle_map().await?;
+        // the tablets' entries made to agree with what was installed, and their marks cleared (F165)
+        if let Some(order) = &order {
+            let (put, removed) = order.reconcile(tablets, expected).await?;
+            order.clear_pending(tablets).await?;
+            event!(Level::INFO, msg = "made an install's order index entries again", put, removed);
+        }
         Ok(trailer)
     }
 
@@ -1954,6 +1975,11 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
     ///
     /// * `tablets` - The tablets
     async fn drop_tablet_records(&mut self, tablets: &[u16]) -> Result<u64, ServerError> {
+        // a declared table's tablets marked before their archives change (F165)
+        let order = self.map.order();
+        if let Some(order) = &order {
+            order.mark_pending(tablets).await?;
+        }
         // every partition of the tablets the map names is gone, scanned with what it held
         let mut absent: Vec<(u64, ChainEntry)> = Vec::new();
         let mut scan = self.map.scan_tablets(tablets);
@@ -1975,6 +2001,11 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         );
         // the map's delta flushed and its log begun again if due, as after any job
         self.settle_map().await?;
+        // and the tablets' entries gone with their records, their marks cleared (F165)
+        if let Some(order) = &order {
+            order.reconcile(tablets, Vec::new()).await?;
+            order.clear_pending(tablets).await?;
+        }
         Ok(absent.len() as u64)
     }
 

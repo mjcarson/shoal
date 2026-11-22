@@ -237,6 +237,59 @@ impl ArchivedCut {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Read every record of the cut and make each live partition's order index entry, for an index
+    /// made again from its archives ([F165](../../../../docs/src/features/order-index-carried.md))
+    ///
+    /// A record that fails its checksum is left out, counted and said: its partition is quarantined
+    /// and repaired as any is, and the install that repairs it makes its entry again. Returns the
+    /// entries, their encoding, identity and cover, and how many records were left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `encoder` - How the table makes a record into its entry
+    ///
+    /// # Errors
+    ///
+    /// A record that cannot be read for any reason but its checksum.
+    pub async fn order_entries(
+        self,
+        encoder: crate::server::tables::storage::fs::map::OrderEncodeFn,
+    ) -> Result<(Vec<(Vec<u8>, u64, Vec<u8>)>, u64), ServerError> {
+        let ArchivedCut { entries, handles, map } = self;
+        let mut expected = Vec::with_capacity(entries.len());
+        let mut skipped = 0u64;
+        let mut failed = None;
+        if let Some(map) = map.as_ref() {
+            for chain in &entries {
+                match read_cut_chain(map, &handles, chain).await {
+                    Ok(read) => {
+                        // a live row makes its entry, and one past its bound none, as its write would have been refused
+                        let (mut encoding, mut cover) = (Vec::new(), Vec::new());
+                        if let Ok(true) = encoder(&read, chain.base.key, &mut encoding, &mut cover) {
+                            expected.push((encoding, chain.base.key, cover));
+                        }
+                    }
+                    Err(ServerError::Shoal(ShoalError::CorruptArchive { archive, partition_id, .. })) => {
+                        skipped += 1;
+                        event!(Level::WARN, msg = "an order index made again left out a corrupt record", archive = %archive, partition = format!("{partition_id:016x}"));
+                    }
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        // the cut's shares go with it whether it was read whole or not
+        for (_, handle) in handles {
+            let _ = handle.release().await;
+        }
+        match failed {
+            Some(error) => Err(error),
+            None => Ok((expected, skipped)),
+        }
+    }
 }
 
 /// Read one partition of a cut through the handles it holds, its chain folded
@@ -304,6 +357,94 @@ pub struct PendingDigest {
     pub archived: ArchivedCut,
     /// How the table hashes a partition from its archived record and its overlay
     pub hasher: CutHasher,
+    /// A declared table's order index as it stood at the cut, and the entries its resident partitions
+    /// make, which the read holds to what its archived ones make
+    /// ([F165](../../../../docs/src/features/order-index-carried.md))
+    pub order: Option<OrderCut>,
+}
+
+/// A scrub's check of a declared table's order index at its cut: the index's entries of the group's
+/// tablets copied and pinned there, and every live partition's entry made from its row, resident at the
+/// cut and archived in the read, held to each other off the loop (F165)
+pub struct OrderCut {
+    /// The table's index on this shard
+    pub index: std::rc::Rc<crate::server::tables::storage::fs::order_index::OrderIndex>,
+    /// How an archived record of the table is made into its entry
+    pub encoder: crate::server::tables::storage::fs::map::OrderEncodeFn,
+    /// The group's tablets
+    pub tablets: Vec<u16>,
+    /// Each tablet's index entries as they stood at the cut: copied and pinned, to be read
+    pub snapshots: Vec<(
+        u16,
+        crate::server::tables::storage::fs::order_index::PinnedRuns,
+        crate::server::tables::storage::fs::order_index::RangeRead,
+    )>,
+    /// Every live partition's entry, its encoding, identity and cover: the resident ones at the cut
+    pub expected: Vec<(Vec<u8>, u64, Vec<u8>)>,
+}
+
+impl OrderCut {
+    /// Read every tablet's pinned entries and hold them to the entries the partitions make; a
+    /// disagreement is counted, said, and its tablets marked so their next start makes them again
+    ///
+    /// Returns how many entries disagreed.
+    ///
+    /// # Errors
+    ///
+    /// An index page that cannot be read, or the marks that cannot be saved.
+    pub async fn check(self) -> Result<u64, ServerError> {
+        let OrderCut {
+            index,
+            tablets,
+            snapshots,
+            mut expected,
+            ..
+        } = self;
+        expected.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let mut wrong = 0u64;
+        for (tablet, pinned, mut read) in snapshots {
+            let lower = tablet.to_be_bytes();
+            let upper = tablet.saturating_add(1).to_be_bytes();
+            index.read_snapshot(pinned, &lower, &upper, &mut read).await?;
+            // the tablet's entries the partitions make, a slice of the sorted whole
+            let start = expected.partition_point(|entry| entry.0.as_slice() < lower.as_slice());
+            let end = expected.partition_point(|entry| entry.0.as_slice() < upper.as_slice());
+            let wanted = &expected[start..end];
+            // both in key order: anything one holds and the other does not, or holds otherwise
+            let held: Vec<(&[u8], u64, &[u8])> = (0..read.len()).map(|at| (read.key(at), read.id(at), read.cover(at))).collect();
+            let (mut want, mut have) = (wanted.iter().peekable(), held.iter().peekable());
+            loop {
+                match (want.peek(), have.peek()) {
+                    (Some(w), Some(h)) if w.0.as_slice() == h.0 => {
+                        if w.1 != h.1 || w.2.as_slice() != h.2 {
+                            wrong += 1;
+                        }
+                        want.next();
+                        have.next();
+                    }
+                    (Some(w), Some(h)) if w.0.as_slice() < h.0 => {
+                        wrong += 1;
+                        want.next();
+                    }
+                    (_, Some(_)) => {
+                        wrong += 1;
+                        have.next();
+                    }
+                    (Some(_), None) => {
+                        wrong += 1;
+                        want.next();
+                    }
+                    (None, None) => break,
+                }
+            }
+        }
+        if wrong > 0 {
+            event!(Level::WARN, msg = "a scrub found an order index that disagrees with its rows; its tablets are made again at the next start", wrong, tablets = ?tablets);
+            index.note_mismatches(wrong);
+            index.mark_pending(&tablets).await?;
+        }
+        Ok(wrong)
+    }
 }
 
 impl PendingDigest {
@@ -332,6 +473,7 @@ impl PendingDigest {
             mut overlays,
             archived,
             hasher,
+            mut order,
         } = self;
         let mut checksum_failures = 0u64;
         let mut bytes = 0u64;
@@ -347,6 +489,13 @@ impl PendingDigest {
             match read_cut_chain(map, &archived.handles, chain).await {
                 Ok(read) => {
                     bytes += read.len() as u64;
+                    // a declared table's archived partition makes its entry, which its index is held to
+                    if let Some(order) = order.as_mut() {
+                        let (mut encoding, mut cover) = (Vec::new(), Vec::new());
+                        if let Ok(true) = (order.encoder)(&read, chain.base.key, &mut encoding, &mut cover) {
+                            order.expected.push((encoding, chain.base.key, cover));
+                        }
+                    }
                     // a resident overlay's rows lie over its archived ones, the newer of the two
                     let overlay = overlays.remove(&chain.base.key);
                     if let Some(digest) = hasher(chain.base.key, Some(&read), overlay.as_deref())? {
@@ -381,6 +530,12 @@ impl PendingDigest {
         // the cut's shares go with it, the last holder of an archive closing its file
         for (_, handle) in archived.handles {
             let _ = handle.release().await;
+        }
+        // and a declared table's index held to the entries its partitions make (F165)
+        if let Some(order) = order {
+            if checksum_failures == 0 {
+                order.check().await?;
+            }
         }
         let (digest, partitions, rows) = fold_group(table_fingerprint, tablets, &resident);
         Ok(DigestReport {
@@ -442,6 +597,7 @@ mod tests {
         let mut overlays = BTreeMap::new();
         overlays.insert(2, overlay);
         let pending = PendingDigest {
+            order: None,
             resident,
             overlays,
             archived: ArchivedCut::empty(),

@@ -4456,6 +4456,28 @@ where
                 Err(error) => Err(format!("{error:?}")),
             });
         }
+        // a stray entry and an index's figures are of a table's index on this shard (F165)
+        if let ReplicationVerb::OrderStray { table, .. } | ReplicationVerb::OrderStats { table } = verb {
+            let Some(name) = D::table_of_id(table) else {
+                return Some(Err(format!("no table has identity {table}")));
+            };
+            let Some(index) = self.tables.order_index(name) else {
+                return Some(Err(format!("table {table} keeps no order index")));
+            };
+            if let ReplicationVerb::OrderStray { tablet, .. } = verb {
+                // an encoding in the tablet past any its rows make, an identity in the tablet, committed
+                let mut key = tablet.to_be_bytes().to_vec();
+                key.extend_from_slice(&[0xff; 8]);
+                let id = u64::from(tablet) << (64 - crate::shared::placement::TABLET_BITS) | 0x5_7a7;
+                if let Err(error) = index.put(&key, id, &[], 0) {
+                    return Some(Err(format!("{error:?}")));
+                }
+                if let Err(error) = index.commit(crate::storage::fs::order_index::Through::All).await {
+                    return Some(Err(format!("{error:?}")));
+                }
+            }
+            return Some(serde_json::to_value(index.stats()).map_err(|error| error.to_string()));
+        }
         // a canonical cut is of a table's tablets, which a standalone node has too: taken on the
         // loop and read on a task of its own, as a scrub's apply takes and reads one
         // ([item 241](../../../../docs/src/appendix/resolved/sorted-overlay-digested-whole.md))
@@ -4544,6 +4566,9 @@ where
             }
             ReplicationVerb::OrderCheck { .. } => {
                 unreachable!("an order check is answered before the groups are looked up")
+            }
+            ReplicationVerb::OrderStray { .. } | ReplicationVerb::OrderStats { .. } => {
+                unreachable!("an order index's stray entry and figures are answered before the groups are looked up")
             }
             ReplicationVerb::Rotate => {
                 replication.wal.rotate();

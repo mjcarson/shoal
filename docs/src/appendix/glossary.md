@@ -904,6 +904,12 @@ partition's identity and its *cover*, the bytes of the fields `#[shoal(cover)]` 
 order encoding's hash below N, and an ordered scan of the value merges its buckets' tablets
 ([F163](../features/declared-order.md)).
 
+**Order index reconcile** — A tablet's order index entries made again from what its archives hold: every map of the
+index's delta committed, the tablet's entries held to its partitions', and the difference put and removed at generation
+zero, below every later write, then committed. An install, a drop, a start that finds the tablet *marked* (a durable
+page of a bit a tablet, saved before its archives change) or its index lost, and a rehome's next start run one; a
+scrub that finds a mismatch marks the tablet for the next start ([F165](../features/order-index-carried.md)).
+
 ## Terms that mean something unusual here
 
 | Term | Elsewhere | In Shoal |

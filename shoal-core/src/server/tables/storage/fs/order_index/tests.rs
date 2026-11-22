@@ -803,3 +803,142 @@ fn the_longest_poll_of_a_merge_of_a_million_entries() {
         assert!(all.longest < 100_000, "a poll held its thread {} µs", all.longest / 1000);
     });
 }
+
+/// An encoding in a tablet of the test's choosing, a placement value and a day after its two bytes
+///
+/// # Arguments
+///
+/// * `tablet` - The tablet
+/// * `value` - The placement value
+/// * `day` - The order position
+fn key_in(tablet: u16, value: u64, day: u32) -> Vec<u8> {
+    let mut key = tablet.to_be_bytes().to_vec();
+    key.extend_from_slice(&value.to_be_bytes());
+    key.extend_from_slice(&day.to_be_bytes());
+    key
+}
+
+/// A tablet's marks survive the index's reopen until they are cleared, and a file of them that does not
+/// check refuses the open (F165)
+#[test]
+fn a_tablets_marks_survive_a_reopen_until_cleared() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        // an index never committed opens fresh, with nothing marked
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        assert!(index.opened_fresh());
+        assert!(index.pending().is_empty());
+        index.mark_pending(&[3, 4095]).await.expect("marks");
+        index.mark_pending(&[0, 3]).await.expect("more marks");
+        assert!(index.is_pending(4095) && index.is_pending(0) && !index.is_pending(5));
+        index.put(&key_in(3, 1, 1), 1, &[], 1).expect("a put");
+        index.commit(Through::All).await.expect("a commit");
+        index.close().await.expect("a close");
+        // opened again: its manifest found, its marks kept
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index reopened");
+        assert!(!index.opened_fresh());
+        assert_eq!(index.pending(), vec![0, 3, 4095]);
+        index.clear_pending(&[0, 3, 4095]).await.expect("cleared");
+        index.close().await.expect("a close");
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index reopened");
+        assert!(index.pending().is_empty());
+        assert!(!maps.join("Shard-0.order-pending").exists(), "no marks is no file");
+        // a mark's file whose byte is flipped refuses the open by name
+        index.mark_pending(&[9]).await.expect("a mark");
+        index.close().await.expect("a close");
+        let path = maps.join("Shard-0.order-pending");
+        let mut bytes = std::fs::read(&path).expect("the marks");
+        bytes[100] ^= 1;
+        std::fs::write(&path, bytes).expect("written");
+        assert!(OrderIndex::open(&maps, "Shard-0").await.is_err(), "a flipped mark was read");
+        // and every file an index keeps is named for its removal
+        let files = OrderIndex::files(&maps, "Shard-0");
+        assert!(files.iter().any(|file| file.ends_with("Shard-0.order-pending")), "{files:?}");
+        assert!(files.iter().any(|file| file.ends_with("Shard-0.order-manifest")), "{files:?}");
+        assert!(OrderIndex::files(&maps, "Shard-1").is_empty());
+    });
+}
+
+/// A reconcile makes a tablet's entries what its archives make them, every entry put, removed or
+/// corrected and none of another tablet touched, durably, and a write after it outranks what it put
+/// (F165)
+#[test]
+fn a_reconcile_makes_its_tablets_what_their_archives_hold() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // tablet 5 holds days 0..100 of value 1 across a run and the delta; tablet 6 days of value 2
+        for day in 0..100u32 {
+            index.put(&key_in(5, 1, day), u64::from(day), &[1], 1 + u64::from(day / 50)).expect("a put");
+            index.put(&key_in(6, 2, day), 1000 + u64::from(day), &[2], 1).expect("a put");
+            if day == 49 {
+                index.commit(Through::Generation(1)).await.expect("a commit");
+            }
+        }
+        // what tablet 5's archives hold: the even days, day 10 with another cover and day 20 another
+        // identity, and days 100..120 the index never had
+        let mut expected: Vec<(Vec<u8>, u64, Vec<u8>)> = (0..100u32)
+            .filter(|day| day % 2 == 0)
+            .map(|day| {
+                let cover = if day == 10 { vec![9] } else { vec![1] };
+                let id = if day == 20 { 777 } else { u64::from(day) };
+                (key_in(5, 1, day), id, cover)
+            })
+            .collect();
+        expected.extend((100..120u32).map(|day| (key_in(5, 1, day), u64::from(day), vec![1])));
+        expected.reverse();
+        let (put, removed) = index.reconcile(&[5], expected.clone()).await.expect("a reconcile");
+        assert_eq!((put, removed), (22, 50));
+        expected.sort();
+        let mut tablet5 = whole(&index, &key_in(5, 0, 0), &key_in(6, 0, 0), 1000).await;
+        tablet5.sort();
+        assert_eq!(tablet5, expected);
+        // tablet 6 untouched, and the reconcile made again changes nothing
+        assert_eq!(whole(&index, &key_in(6, 0, 0), &key_in(7, 0, 0), 1000).await.len(), 100);
+        assert_eq!(index.reconcile(&[5], expected.clone()).await.expect("again"), (0, 0));
+        // a write of the next generation outranks what the reconcile put, committed or not
+        index.remove(&key_in(5, 1, 0), 2).expect("a removal");
+        index.put(&key_in(5, 1, 2), 2, &[3], 2).expect("a put");
+        let after = whole(&index, &key_in(5, 1, 0), &key_in(5, 1, 3), 10).await;
+        assert_eq!(after, vec![(key_in(5, 1, 2), 2, vec![3])]);
+        index.commit(Through::All).await.expect("a commit");
+        index.close().await.expect("a close");
+        // and all of it survives a reopen
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index reopened");
+        assert_eq!(whole(&index, &key_in(5, 1, 0), &key_in(5, 1, 3), 10).await, after);
+        assert_eq!(whole(&index, &key_in(5, 0, 0), &key_in(6, 0, 0), 1000).await.len(), expected.len() - 1);
+        let stats = index.stats();
+        assert_eq!((stats.reconciled_tablets, stats.reconciled_entries), (0, 0), "counted since the open");
+    });
+}
+
+/// A snapshot of a tablet's entries reads them as they stood when it was taken, every one however many
+/// removals lie between, whatever a commit or a merge does after (F165)
+#[test]
+fn a_snapshot_reads_its_entries_as_they_stood() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // three thousand days, every other one removed, committed in parts
+        for day in 0..3000u32 {
+            index.put(&key_in(9, 4, day), u64::from(day), &[], 1).expect("a put");
+        }
+        index.commit(Through::All).await.expect("a commit");
+        for day in (0..3000u32).filter(|day| day % 2 == 1) {
+            index.remove(&key_in(9, 4, day), 2).expect("a removal");
+        }
+        let mut read = RangeRead::default();
+        let pinned = index.snapshot(&9u16.to_be_bytes(), &10u16.to_be_bytes(), &mut read).expect("a snapshot");
+        // changes after it are not in it
+        index.put(&key_in(9, 4, 1), 1, &[], 3).expect("a put");
+        index.commit(Through::All).await.expect("a commit");
+        while index.merge_due().await.expect("a merge").is_some() {}
+        index.read_snapshot(pinned, &9u16.to_be_bytes(), &10u16.to_be_bytes(), &mut read).await.expect("its read");
+        let days: Vec<u64> = (0..read.len()).map(|at| read.id(at)).collect();
+        assert_eq!(days, (0..3000u64).filter(|day| day % 2 == 0).collect::<Vec<_>>());
+        assert!(read.resume().is_none());
+    });
+}

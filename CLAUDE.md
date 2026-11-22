@@ -1918,6 +1918,17 @@ cargo test -p shoal --test persistent_unsorted_table a_replayed_inactive_log_sur
 cargo test -p shoal --test ordered_index
 cargo test --release -p shoal --test ordered_index a_search_for_two_colliding_days -- --ignored --nocapture
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_declared_tables_copies_keep_their_indexes_at_apply
+# the order index carried with its tablet's data (F165): an install and a drop make their tablets' entries again from what
+# the archives hold (a reconcile: every map committed, the difference put and removed at generation zero, committed), a
+# start makes a marked tablet's or a lost or unreadable index's entries again before its logs replay, a rehome removes
+# every index for its start to make again, and a scrub's cut holds a copy's index to its rows, a mismatch counted
+# (`OrderStats::mismatches`) and its tablets marked for the next start. **A path that changes a tablet's archives without
+# applying its writes marks the tablet durably first and clears it only once its entries are committed**, and a reconcile
+# holds its tablets' writes back. `ORDER_STRAY <table> <tablet>` puts a stray entry, `ORDER_STATS <table>` reads figures
+cargo test -p shoal-core --lib -- order_index::pending order_index::tests::a_reconcile order_index::tests::a_tablets_marks \
+    order_index::tests::a_snapshot
+cargo test -p shoal --test ordered_index -- an_index_lost_or_unreadable a_rehome_makes_every_index
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 the_index_is_carried_by_an_install_a_drop_and_a_scrub
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

@@ -4102,16 +4102,24 @@ of [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order)
   its settle. X21's lab branch places it so; the product does not yet.~~ Built as [F164](../features/order-index-at-apply.md)
   (2026-11-22): every job commits through its generation, retried in place before it fails; merges run on a task of their
   own; a fold of logs commits nothing, since its map keeps no index.
-- **An install clears its tablet's entries before it applies its log again.** A repair's install applies a group's
+- ~~**An install clears its tablet's entries before it applies its log again.** A repair's install applies a group's
   log again under its frames' old generations, and an entry it puts under an old generation takes precedence over a
-  run a later generation's entry was committed to until the install's apply reaches that generation.
+  run a later generation's entry was committed to until the install's apply reaches that generation.~~ Built as
+  [F165](../features/order-index-carried.md) (2026-11-22): an install makes its tablets' entries what it installed,
+  committed as the newest run before its log is applied again, so what the log puts outranks it.
 - ~~**A volatile group's entries.** A volatile group's rows never reach archives, and its entries would reach runs
   under every design: either its tables keep no index, or its runs are dropped with its rows.~~ An ephemeral table may
   not declare an order ([F163](../features/declared-order.md)), so its groups keep no index.
 - ~~**The standalone path's generations**, which its intent logs number from one at every start.~~ Each intent log's
   job commits through its own generation, and since [Resolved #435](resolved/replayed-intent-logs-compacted.md) a start
   replays each leftover log at its own ([F164](../features/order-index-at-apply.md)).
-- **Carried wherever a tablet's data goes**: an install, a restore, a move, a rehome and a scrub, as W8 requires.
+- ~~**Carried wherever a tablet's data goes**: an install, a restore, a move, a rehome and a scrub, as W8 requires.~~
+  Built as [F165](../features/order-index-carried.md) (2026-11-22). Left of it:
+  - **A scrub's mismatch mended online.** A scrub marks the tablets it found disagreeing and the copy's next start
+    makes them again, since a reconcile must hold its tablets' writes back and a scrub runs beside its group's applies;
+    a mending that holds them, or a repair of the copy, would close it.
+  - **A whole index's rebuild paced**: an index lost or unreadable is made again as its table opens, every archived
+    record read once before the shard serves.
 - **A budget for the delta**, which F162 counts and does not bound; F164 charges it to its shard's memory.
 - ~~**The step's tail, before the index is wired**
   ([O196](optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)). A commit's or

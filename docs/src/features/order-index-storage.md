@@ -184,11 +184,13 @@ product's code and judge it through a lab branch.
   every path that moves a tablet's data are the rest of M27. So are the derive's encodings, the collision check
   and the ordered scan ([todos](../appendix/todos.md#m27-the-rest-of-the-order-index)).~~ Wired by
   [F163](declared-order.md) (the encodings) and [F164](order-index-at-apply.md) (the apply, the commits, the collision
-  check). Every path that moves a tablet's data and the ordered scan are the rest of M27.
-- **A read during a repair's install can see an older entry.** An install applies a group's log again under its
+  check). ~~Every path that moves a tablet's data and~~ The ordered scan is the rest of M27; every path that moves a
+  tablet's data carries it since [F165](order-index-carried.md).
+- ~~**A read during a repair's install can see an older entry.** An install applies a group's log again under its
   frames' old generations. An entry it puts under an old generation takes precedence over a run that a later
   generation's entry was committed to, until the install's apply reaches that generation again. M27's install must
-  clear the tablet's entries first.
+  clear the tablet's entries first.~~ Closed by [F165](order-index-carried.md): an install makes its tablets' entries
+  what it installed, committed as the newest run, before its log is applied again.
 - **The runs grow with the log of the commits.** That is three a level, 14 after 1,000 commits and 24 after 100,000.
   A covering page reads an index page from each run whose span covers its value, and each run's filter adds its
   false positives to a probe's unknowns

@@ -1847,6 +1847,20 @@ pub struct OrderStats {
     /// Inserts refused `KeyCollision`: a key whose identity another key's partition has in its tablet
     #[serde(default)]
     pub collisions: u64,
+    /// The tablets whose entries were made again from their archives: an install's, a drop's, or a start's
+    /// of the tablets left marked ([F165](../../../../docs/src/features/order-index-carried.md))
+    #[serde(default)]
+    pub reconciled_tablets: u64,
+    /// The entries those put or removed: none where the index already mirrored its archives
+    #[serde(default)]
+    pub reconciled_entries: u64,
+    /// Entries a scrub found its index holding otherwise than its rows make them, each tablet marked to be
+    /// made again at its next start
+    #[serde(default)]
+    pub mismatches: u64,
+    /// The tablets marked now, whose ordered pages are refused for now
+    #[serde(default)]
+    pub pending_tablets: u64,
 }
 
 impl OrderStats {
@@ -1868,6 +1882,10 @@ impl OrderStats {
         self.merges += other.merges;
         self.merged_entries += other.merged_entries;
         self.collisions += other.collisions;
+        self.reconciled_tablets += other.reconciled_tablets;
+        self.reconciled_entries += other.reconciled_entries;
+        self.mismatches += other.mismatches;
+        self.pending_tablets += other.pending_tablets;
     }
 }
 

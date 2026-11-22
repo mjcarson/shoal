@@ -150,7 +150,11 @@ page that asks for those fields only is answered from the index alone. Since Q40
   ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)).
 - **Carried wherever a tablet's data goes.** A snapshot's install, a backup's restore, a move and a
   rehome carry the index's runs or build them again from the rows they install; a scrub's light pass
-  checks that every live partition of a tablet has one entry and every entry one partition.
+  checks that every live partition of a tablet has one entry and every entry one partition. **Built
+  2026-11-22** as [F165](../../features/order-index-carried.md): no run is carried. An install, a drop
+  and a start make a tablet's entries again from its archives (a *reconcile*), a rehome removes every
+  index for its start to make again, and a scrub's check counts a mismatch and marks its tablets for
+  the copy's next start.
 - **Collisions are found.** Within a tablet the partition's identity has fifty-two bits of the whole
   key's hash, so two keys collide in one tablet near 2<sup>26</sup> partitions of it. Today a collision
   is silent. Here the index holds both encodings, so the second key's first insert finds the first

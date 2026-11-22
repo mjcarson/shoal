@@ -90,8 +90,10 @@ also found [item 435](../appendix/resolved/replayed-intent-logs-compacted.md), f
   their whole keys' hashes match, about 2^26 keys of one tablet.
 - **An insert over an archived partition whose entry the index's memory cannot confirm reads the partition first**, as a
   delete or an update does: about one in a hundred in X21's probe.
-- **The index is not carried by an install, a move, a restore, a rehome or a retirement yet** ([F165](../appendix/todos.md#m27-the-rest-of-the-order-index)),
-  and a scrub does not check it. Until then a copy installed from a snapshot keeps the entries it had.
+- ~~**The index is not carried by an install, a move, a restore, a rehome or a retirement yet**
+  ([F165](../appendix/todos.md#m27-the-rest-of-the-order-index)), and a scrub does not check it. Until then a copy
+  installed from a snapshot keeps the entries it had.~~ Carried since [F165](order-index-carried.md) (2026-11-22): each of
+  those paths makes its tablets' entries again from their archives, and a scrub checks them.
 - **The delta is charged, not bounded.** It is bounded by how far a table's compactions are behind its log, and a node
   past its memory sees it as what eviction cannot free.
 - **The reference cell's A/B on titan is taken once at M27's exit**, over every step, since no step touches an undeclared

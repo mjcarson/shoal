@@ -2525,6 +2525,32 @@ where
             }
             None => Err("ORDER_CHECK needs a table name".to_string()),
         },
+        // a stray entry put into every shard's order index of a table's tablet, or the indexes' figures,
+        // summed: ORDER_STRAY <table> <tablet> or ORDER_STATS <table> (F165)
+        "ORDER_STRAY" | "ORDER_STATS" => match parts.next() {
+            Some(table) => {
+                let table = shoal::shared::identity::TableId::of(table);
+                let verb = if verb == "ORDER_STRAY" {
+                    match parts.next().and_then(|tablet| tablet.parse::<u16>().ok()) {
+                        Some(tablet) => Ok(shoal::server::replication::ReplicationVerb::OrderStray { table, tablet }),
+                        None => Err("ORDER_STRAY needs a tablet".to_string()),
+                    }
+                } else {
+                    Ok(shoal::server::replication::ReplicationVerb::OrderStats { table })
+                };
+                verb.and_then(|verb| pool.replication_verb(verb).map_err(|error| format!("{error:?}")))
+                    .and_then(|answers| {
+                        let mut total = shoal::shared::protocol::stats::OrderStats::default();
+                        for answer in answers {
+                            let stats: shoal::shared::protocol::stats::OrderStats =
+                                serde_json::from_value(answer?).map_err(|error| error.to_string())?;
+                            total.absorb(&stats);
+                        }
+                        serde_json::to_value(total).map_err(|error| error.to_string())
+                    })
+            }
+            None => Err(format!("{verb} needs a table name")),
+        },
         "DIGEST" => match parts.next() {
             Some(table) => {
                 let table = shoal::shared::identity::TableId::of(table);
@@ -38330,6 +38356,117 @@ fn wait_order_agrees(
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// Wait until a node's order index of the readings agrees with its live partitions, however many, and
+/// say how many it holds, rotating and compacting its WAL as it waits
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node
+/// * `holds` - Whether a count of partitions is the one waited for
+/// * `within` - How long to wait
+fn wait_order_agrees_holding(
+    cluster: &mut Cluster,
+    node: usize,
+    holds: impl Fn(u64) -> bool,
+    within: Duration,
+) -> Result<u64, FixtureError> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let _ = cluster.node_mut(node).command("ROTATE")?;
+        let _ = cluster.node_mut(node).command("COMPACT")?;
+        let check = cluster.node_mut(node).command("ORDER_CHECK Reading")?["ok"].clone();
+        let agrees = check["missing"] == 0 && check["extra"] == 0 && check["wrong"] == 0;
+        if let (true, Some(partitions)) = (agrees, check["partitions"].as_u64()) {
+            if holds(partitions) {
+                return Ok(partitions);
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(FixtureError::NotReady(format!("node {node}'s order index never agreed as asked: {check}")));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// A declared table's order index is carried with its tablets' data: the copy a move installs makes its
+/// entries from what it installed, the copy it moved off loses them with its records, and a stray entry
+/// a scrub finds is counted, its tablet marked and made again from its archives at the copy's next start
+/// ([F165](../../docs/src/features/order-index-carried.md))
+///
+/// Three placed nodes and a spare at a factor of three, one shard each. Readings of twenty-four sensors,
+/// each sensor's in one tablet, are written and every copy's index agrees; a group node zero leads moves
+/// its set off node two onto the spare, which agrees holding the moved readings while node two agrees
+/// without them. A stray entry put into node three's index of a moved tablet is found by the group's
+/// scrub, counted and marked, and once node three is killed and started again its index agrees.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_index_is_carried_by_an_install_a_drop_and_a_scrub() -> Result<(), FixtureError> {
+    use cluster::schema::Reading;
+    let mut cluster = three_placed_one_spare(
+        Cluster::builder()
+            .schema("ordered")
+            // a short log behind each checkpoint, so the spare is fed a snapshot, never the log
+            .retained_entries(16)
+            .write_timeout(Duration::from_secs(2))
+            .query_deadline(Duration::from_secs(3))
+            .retire_after(Duration::from_secs(1))
+            .catchup_lag(0)
+            .migration_timeout(Duration::from_secs(300))
+            .detector_interval_ms(200),
+    )
+    .await?;
+    activate_newest(&mut cluster)?;
+    let client = ordered_client(cluster.node(0).endpoints.client).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // twenty days of each of twenty-four sensors, and every placed copy's index agrees
+    let total = 24u64 * 20;
+    for sensor in 0..24u64 {
+        for day in 0..20u32 {
+            client.send_one(Reading { sensor, day, value: i64::from(day) }).await.map_err(ok)?;
+        }
+    }
+    for node in 0..3 {
+        wait_order_agrees(&mut cluster, node, total, Duration::from_secs(60))?;
+    }
+    // a group node zero leads, its set moved off node two onto the spare: the fixture's keys name a
+    // tablet through a note's hash, which the move and the groups view take alike
+    let (key, group) = key_led_by(&mut cluster, "Reading", 0, 41_000)?;
+    let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
+    let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
+    assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
+    // the spare's install made its entries, and the copy moved off lost them with its records
+    let moved = wait_order_agrees_holding(&mut cluster, 3, |partitions| partitions >= 20, Duration::from_secs(90))?;
+    wait_order_agrees_holding(&mut cluster, 2, |partitions| partitions + moved == total, Duration::from_secs(90))?;
+    let stats = cluster.node_mut(3).command("ORDER_STATS Reading")?["ok"].clone();
+    assert!(stats["reconciled_tablets"].as_u64() >= Some(1), "the spare's install made no tablet: {stats}");
+    // a stray entry in the moved sensor's tablet on the spare, which the group's scrub finds and marks
+    #[allow(clippy::cast_possible_truncation)]
+    let tablet = tablet_of(key) as u16;
+    let _ = cluster.node_mut(3).command(&format!("ORDER_STRAY Reading {tablet}"))?;
+    let check = cluster.node_mut(3).command("ORDER_CHECK Reading")?["ok"].clone();
+    assert_eq!(check["extra"], 1, "{check}");
+    // the moved group scrubbed through its leader, as it is after the move
+    let (after, leader) = wait_group_leader(&mut cluster, "Reading", key)?;
+    assert_eq!(after, group, "a move keeps its group's identity");
+    let scrub = scrub_of(&mut cluster, leader, &group)?;
+    assert!(!scrub.is_null(), "the group's scrub reported nothing");
+    let stats = cluster.node_mut(3).command("ORDER_STATS Reading")?["ok"].clone();
+    assert!(stats["mismatches"].as_u64() >= Some(1), "the scrub found no stray entry: {stats} after {scrub}");
+    assert!(stats["pending_tablets"].as_u64() >= Some(1), "the scrub marked no tablet: {stats}");
+    // killed and started again, the spare makes its marked tablets again from their archives
+    cluster.kill(3)?;
+    cluster.restart(3, NodeKind::Server)?;
+    cluster.wait_joined(&[0, 1, 2, 3])?;
+    wait_order_agrees_holding(&mut cluster, 3, |partitions| partitions == moved, Duration::from_secs(90))?;
+    let stats = cluster.node_mut(3).command("ORDER_STATS Reading")?["ok"].clone();
+    assert_eq!(stats["pending_tablets"], 0, "{stats}");
+    assert!(stats["reconciled_tablets"].as_u64() >= Some(1), "the start made no tablet again: {stats}");
+    for id in 0..4 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
 }
 
 /// Every copy of a declared table keeps its order index at apply, a colliding insert is refused by

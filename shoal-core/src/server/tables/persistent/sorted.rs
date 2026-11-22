@@ -2721,6 +2721,8 @@ where
             overlays,
             archived,
             hasher: Self::hash_cut,
+            // a sorted table declares no order, so its cut checks no index
+            order: None,
         })
     }
 

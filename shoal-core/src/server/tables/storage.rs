@@ -1271,6 +1271,17 @@ pub trait StorageSupport: Sized {
         None
     }
 
+    /// Give this engine how a record of its table is made into its order index entry, so its
+    /// compactor makes a tablet's entries again from the records it installs
+    /// ([F165](../../../docs/src/features/order-index-carried.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `encoder` - The table's encoder
+    fn set_order_encoder(&self, encoder: crate::server::tables::storage::fs::map::OrderEncodeFn) {
+        let _ = encoder;
+    }
+
     /// Shutdown this storage engine
     #[allow(async_fn_in_trait)]
     async fn shutdown(self) -> Result<(), ServerError>;

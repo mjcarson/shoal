@@ -52,16 +52,18 @@ nodes:
       - perf: "The reference cell of an undeclared table, before and after M27, on titan: no arm's range moved past the other's (taken at M27's exit)"
   - id: "F165"
     title: "F165 The order index carried with its tablet's data"
-    status: in-progress
+    status: done
     needs: ["F164"]
-    docs: ["../declared-order.md#the-order-index"]
+    docs: ["../../../features/order-index-carried.md"]
     description:
       why: "An install, a restore, a move, a rehome and a retirement change a tablet's archives without applying its writes, so an index kept only at apply would name partitions its copy no longer holds."
-      what: "Every path that changes a tablet's archives clears and rebuilds its entries crash safely, and a scrub finds an index that disagrees with its rows and rebuilds it."
+      what: "Every path that changes a tablet's archives makes its entries again from what they hold, crash safely by durable marks, and a scrub finds an index that disagrees with its rows, counts it and marks its tablets for the copy's next start."
     acceptance:
-      - integration: "An install, a move and a restore each leave an index that agrees with its rows (`the_index_survives_an_install_a_move_and_a_restore`)"
-      - integration: "A rehome and a retired copy leave every executor's index agreeing with its rows"
-      - integration: "An index made to disagree with its rows is found by a scrub, counted and rebuilt"
+      - integration: { text: "A move's install leaves the spare's index agreeing with what it installed, the copy moved off loses its entries with its records, and a stray entry is found by the group's scrub, counted, marked and mended by the copy's restart (a restore is an install too)", test: "shoal/tests/cluster_fixture.rs::the_index_is_carried_by_an_install_a_drop_and_a_scrub", status: met }
+      - integration: { text: "A rehome to fewer executors leaves every executor's index agreeing with its rows", test: "shoal/tests/ordered_index.rs::a_rehome_makes_every_index_again_from_the_archives_it_moved", status: met }
+      - integration: { text: "An index whose files are lost, or whose manifest does not check, is made again from its archives at the start", test: "shoal/tests/ordered_index.rs::an_index_lost_or_unreadable_is_made_again_from_its_archives", status: met }
+      - unit: { text: "A reconcile puts, removes and corrects a tablet's entries alone, durably, and a later write outranks it", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_reconcile_makes_its_tablets_what_their_archives_hold", status: met }
+      - unit: { text: "A tablet's marks survive a reopen until cleared, and a flipped mark refuses the open", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_tablets_marks_survive_a_reopen_until_cleared", status: met }
   - id: "F166"
     title: "F166 An ordered page on the shard"
     needs: ["F164"]

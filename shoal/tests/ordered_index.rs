@@ -337,6 +337,106 @@ async fn the_index_and_its_rows_change_in_one_apply() -> Result<(), TestError> {
 /// whole keys' hashes, found once by `a_search_for_two_colliding_days` and frozen here
 const COLLIDING: (u32, u32) = (25_229_672, 117_100_463);
 
+/// Every order index file under a node's directory, of any shard and table
+///
+/// # Arguments
+///
+/// * `dir` - The node's directory
+fn order_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    // walked whole, a file named for an order index kept
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a directory").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if entry.file_name().to_string_lossy().contains(".order-") {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// An index whose files are lost, or whose manifest does not check, is made again from its table's
+/// archives at the next start before its logs replay, and agrees with its rows
+/// ([F165](../../docs/src/features/order-index-carried.md))
+#[tokio::test]
+async fn an_index_lost_or_unreadable_is_made_again_from_its_archives() -> Result<(), TestError> {
+    // logs rotated every few writes and partitions evicted at every turn, so the archives hold most rows
+    let temp_dir = utils::test_dir();
+    let conf = || utils::build_pressured_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    let mut model = BTreeMap::new();
+    drive(&client, &mut model, 0x0165_0001, 1_500).await?;
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // every order index file lost: the start makes every index again from its archives
+    let files = order_files(temp_dir.path());
+    assert!(files.iter().any(|file| file.to_string_lossy().ends_with("order-manifest")), "{files:?}");
+    for file in &files {
+        std::fs::remove_file(file).expect("removed");
+    }
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    holds(&client, &model).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    drive(&client, &mut model, 0x0165_0002, 500).await?;
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // a manifest whose byte is flipped: that index is made again, the others opened as they were
+    let manifests: Vec<_> =
+        order_files(temp_dir.path()).into_iter().filter(|file| file.to_string_lossy().ends_with("order-manifest")).collect();
+    assert!(!manifests.is_empty());
+    let mut bytes = std::fs::read(&manifests[0]).expect("a manifest");
+    bytes[200] ^= 0x40;
+    std::fs::write(&manifests[0], bytes).expect("written");
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    holds(&client, &model).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    // and it keeps agreeing under more writes
+    drive(&client, &mut model, 0x0165_0003, 500).await?;
+    holds(&client, &model).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    pool.exit()?;
+    Ok(())
+}
+
+/// A rehome to fewer executors, which moves their archives, removes every order index first, and each
+/// executor's start makes its index again from the archives it ends with, agreeing with its rows
+/// ([F165](../../docs/src/features/order-index-carried.md))
+#[tokio::test]
+async fn a_rehome_makes_every_index_again_from_the_archives_it_moved() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let at_cores = |cores: usize| {
+        let mut conf = utils::build_pressured_config(&temp_dir);
+        conf.resources.cores = Some(cores);
+        conf
+    };
+    // writes on four executors, evicted and archived as they go
+    let (client, pool) = utils::start_with_conf::<IndexDb>(at_cores(4)).await?;
+    let mut model = BTreeMap::new();
+    drive(&client, &mut model, 0x0165_0004, 1_500).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // a start at two rehomes the vanished executors' records, and every index agrees with its rows
+    let (client, pool) = utils::start_with_conf::<IndexDb>(at_cores(2)).await?;
+    assert!(pool.rehome().is_some(), "the start at two executors ran no rehome");
+    holds(&client, &model).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    drive(&client, &mut model, 0x0165_0005, 500).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    pool.exit()?;
+    Ok(())
+}
+
 /// Two keys with one identity in one tablet: the second is refused `KeyCollision` and changes nothing
 #[tokio::test]
 async fn a_colliding_key_is_refused_by_name() -> Result<(), TestError> {

@@ -33,6 +33,7 @@ mod key;
 mod manifest;
 mod merge;
 mod page;
+mod pending;
 mod run;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,7 @@ pub use merge::{FAN_IN, STEP};
 use glommio::sync::Semaphore;
 use lru::LruCache;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -226,6 +228,11 @@ impl Deltas {
     }
 }
 
+/// The runs a range's first step pinned, which its second reads whatever a merge or a commit does
+/// between them ([F165](../../../../../../docs/src/features/order-index-carried.md))
+#[derive(Debug, Clone)]
+pub struct PinnedRuns(Rc<Vec<Rc<OrderRun>>>);
+
 /// What a range of the index came to, in buffers its caller keeps from range to range
 #[derive(Debug, Default)]
 pub struct RangeRead {
@@ -257,6 +264,8 @@ pub struct RangeRead {
     copied: Vec<Copied>,
     /// The highest encoding every map was copied to
     horizon: Vec<u8>,
+    /// Whether a map's share stopped short of the range, so the horizon bounds what is answered
+    horizon_set: bool,
     /// The encoding being taken, copied so the run cursors can move past it
     taken: Vec<u8>,
 }
@@ -346,6 +355,7 @@ impl RangeRead {
         self.copied_covers.clear();
         self.copied.clear();
         self.horizon.clear();
+        self.horizon_set = false;
         self.taken.clear();
     }
 
@@ -467,6 +477,16 @@ pub struct OrderIndex {
     charged: Cell<u64>,
     /// Inserts its table refused `KeyCollision` on this shard
     collisions: Cell<u64>,
+    /// The tablets whose entries are being made again from their archives, saved before their archives
+    /// change and cleared once their entries are committed
+    /// ([F165](../../../../../../docs/src/features/order-index-carried.md))
+    pending: RefCell<BTreeSet<u16>>,
+    /// Whether the index was opened with no manifest: never committed, or its files lost
+    fresh: Cell<bool>,
+    /// The tablets made again since it was opened, and the entries that put or removed
+    reconciled: Cell<(u64, u64)>,
+    /// Entries a scrub found disagreeing with their rows
+    mismatches: Cell<u64>,
     /// When it last warned of its delta holding many generations open
     warned_open: Cell<Option<Instant>>,
     /// Commits a test has asked to fail once their run is written
@@ -508,12 +528,20 @@ impl OrderIndex {
             memory: RefCell::new(None),
             charged: Cell::new(0),
             collisions: Cell::new(0),
+            pending: RefCell::new(BTreeSet::new()),
+            fresh: Cell::new(false),
+            reconciled: Cell::new((0, 0)),
+            mismatches: Cell::new(0),
             warned_open: Cell::new(None),
             #[cfg(test)]
             fail_commits: Cell::new(0),
         };
         // the manifest's runs, each read back whole; one that cannot be read refuses the index
-        let manifest = Manifest::load(&index.manifest_path()).await?.unwrap_or_default();
+        let loaded = Manifest::load(&index.manifest_path()).await?;
+        index.fresh.set(loaded.is_none());
+        let manifest = loaded.unwrap_or_default();
+        // and the tablets a change of their archives left marked (F165)
+        *index.pending.borrow_mut() = pending::load(&index.pending_path()).await?;
         let mut budget = index.budget();
         let mut runs: Vec<Rc<OrderRun>> = Vec::with_capacity(manifest.runs.len());
         for (id, level) in &manifest.runs {
@@ -582,6 +610,213 @@ impl OrderIndex {
     fn temp_manifest_path(&self) -> PathBuf {
         // beside the manifest
         self.dir.join(format!("{}.order-manifest.tmp", self.shard))
+    }
+
+    /// The tablets left marked's file (F165)
+    fn pending_path(&self) -> PathBuf {
+        // beside the manifest
+        self.dir.join(format!("{}.order-pending", self.shard))
+    }
+
+    /// Where the tablets marked are written before they are renamed over the last (F165)
+    fn temp_pending_path(&self) -> PathBuf {
+        // beside the file
+        self.dir.join(format!("{}.order-pending.tmp", self.shard))
+    }
+
+    /// Remove one of an index's files, a file already gone being removed (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file
+    ///
+    /// # Errors
+    ///
+    /// The removal failed for any reason but the file being gone.
+    pub async fn remove_file(path: &Path) -> Result<(), ServerError> {
+        match glommio::io::remove(path).await {
+            Ok(()) => Ok(()),
+            Err(error) if run::is_not_found(&error) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every file an executor's order index of a table keeps in its directory, for a rehome that removes
+    /// them so its start makes the index again from its archives (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - The table's map directory
+    /// * `shard` - The executor's shard name
+    #[must_use]
+    pub fn files(dir: &Path, shard: &str) -> Vec<PathBuf> {
+        // its runs, its manifest and its pending tablets, each with a temp file a save may leave
+        let prefix = format!("{shard}.order-");
+        let mut files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files
+    }
+
+    /// Whether the index was opened with no manifest, so its table's archives may hold partitions it
+    /// has no entry for: never committed, or its files lost or removed by a rehome (F165)
+    #[must_use]
+    pub fn opened_fresh(&self) -> bool {
+        self.fresh.get()
+    }
+
+    /// The tablets whose entries are being made again from their archives (F165)
+    #[must_use]
+    pub fn pending(&self) -> Vec<u16> {
+        self.pending.borrow().iter().copied().collect()
+    }
+
+    /// Whether a tablet's entries are being made again, so a read of them is refused for now (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn is_pending(&self, tablet: u16) -> bool {
+        // nothing marked: one borrow and an empty check
+        let pending = self.pending.borrow();
+        !pending.is_empty() && pending.contains(&tablet)
+    }
+
+    /// Mark tablets durably before their archives change without their writes applied, so a crash
+    /// before their entries are made again makes them again at the next open (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets
+    ///
+    /// # Errors
+    ///
+    /// The marks could not be saved, and nothing may change their archives.
+    pub async fn mark_pending(&self, tablets: &[u16]) -> Result<(), ServerError> {
+        let marked = {
+            let mut pending = self.pending.borrow_mut();
+            pending.extend(tablets.iter().copied());
+            pending.clone()
+        };
+        pending::save(&self.dir, &self.pending_path(), &self.temp_pending_path(), &marked).await
+    }
+
+    /// Clear tablets' marks durably once their entries are made again and committed (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets
+    ///
+    /// # Errors
+    ///
+    /// The marks could not be saved; they stay, and the next open makes the tablets again.
+    pub async fn clear_pending(&self, tablets: &[u16]) -> Result<(), ServerError> {
+        let marked = {
+            let mut pending = self.pending.borrow_mut();
+            for tablet in tablets {
+                pending.remove(tablet);
+            }
+            pending.clone()
+        };
+        pending::save(&self.dir, &self.pending_path(), &self.temp_pending_path(), &marked).await
+    }
+
+    /// Make some tablets' entries agree with what their archives hold: every map committed first, each
+    /// tablet's live entries read in order and held to the entries its partitions make, and the
+    /// difference put and removed at generation zero, below every map a later write makes, then
+    /// committed (F165)
+    ///
+    /// The caller holds every write to the tablets back until this returns: an install or a drop on the
+    /// compactor's task before its shard hears of it, a start before its groups start, a scrub inside
+    /// its group's apply. A write applied after, at any generation of one and up, outranks what this
+    /// put, as the log replayed after an install must.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets
+    /// * `expected` - Each live partition's entry, its encoding, identity and cover, of those tablets
+    ///   alone, in any order
+    ///
+    /// # Errors
+    ///
+    /// A commit or an index page that failed; the tablets stay marked for the next try.
+    pub async fn reconcile(
+        &self,
+        tablets: &[u16],
+        mut expected: Vec<(Vec<u8>, u64, Vec<u8>)>,
+    ) -> Result<(u64, u64), ServerError> {
+        // every map's entries committed, so the difference below outranks every run and is
+        // outranked by every map a later write opens
+        self.commit(Through::All).await?;
+        expected.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let (mut put, mut removed) = (0u64, 0u64);
+        let mut tablets: Vec<u16> = tablets.to_vec();
+        tablets.sort_unstable();
+        tablets.dedup();
+        let count = tablets.len() as u64;
+        let mut read = RangeRead::default();
+        for tablet in tablets {
+            // the tablet's entries, its encodings beginning with its two bytes
+            let lower = tablet.to_be_bytes().to_vec();
+            let upper = tablet.saturating_add(1).to_be_bytes().to_vec();
+            let mut actual: Vec<(Vec<u8>, u64, Vec<u8>)> = Vec::new();
+            let mut from = lower.clone();
+            loop {
+                self.range(&from, &upper, 4096, &mut read).await?;
+                for at in 0..read.len() {
+                    actual.push((read.key(at).to_vec(), read.id(at), read.cover(at).to_vec()));
+                }
+                match read.resume() {
+                    Some(resume) => from = resume.to_vec(),
+                    None => break,
+                }
+            }
+            // the tablet's expected entries, a slice of the sorted whole
+            let start = expected.partition_point(|entry| entry.0.as_slice() < lower.as_slice());
+            let end = expected.partition_point(|entry| entry.0.as_slice() < upper.as_slice());
+            let wanted = &expected[start..end];
+            // both sorted: an entry wanted and missing or different is put, one held and not wanted removed
+            let (mut want, mut have) = (wanted.iter().peekable(), actual.iter().peekable());
+            loop {
+                match (want.peek(), have.peek()) {
+                    (Some(w), Some(h)) if w.0 == h.0 => {
+                        if w.1 != h.1 || w.2 != h.2 {
+                            self.put(&w.0, w.1, &w.2, 0).map_err(|error| ServerError::GlommioGeneric(format!("{error:?}")))?;
+                            put += 1;
+                        }
+                        want.next();
+                        have.next();
+                    }
+                    (Some(w), Some(h)) if w.0 < h.0 => {
+                        self.put(&w.0, w.1, &w.2, 0).map_err(|error| ServerError::GlommioGeneric(format!("{error:?}")))?;
+                        put += 1;
+                        want.next();
+                    }
+                    (_, Some(h)) => {
+                        self.remove(&h.0, 0).map_err(|error| ServerError::GlommioGeneric(format!("{error:?}")))?;
+                        removed += 1;
+                        have.next();
+                    }
+                    (Some(w), None) => {
+                        self.put(&w.0, w.1, &w.2, 0).map_err(|error| ServerError::GlommioGeneric(format!("{error:?}")))?;
+                        put += 1;
+                        want.next();
+                    }
+                    (None, None) => break,
+                }
+            }
+        }
+        // and what was put or removed made durable before any mark is cleared
+        self.commit(Through::All).await?;
+        let (made, changed) = self.reconciled.get();
+        self.reconciled.set((made + count, changed + put + removed));
+        Ok((put, removed))
     }
 
     /// Every run file of this index in its directory, with its id
@@ -689,7 +924,20 @@ impl OrderIndex {
             merges: figures.merges,
             merged_entries: figures.merged_entries,
             collisions: self.collisions.get(),
+            reconciled_tablets: self.reconciled.get().0,
+            reconciled_entries: self.reconciled.get().1,
+            mismatches: self.mismatches.get(),
+            pending_tablets: self.pending.borrow().len() as u64,
         }
+    }
+
+    /// Count entries a scrub found disagreeing with their rows (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `wrong` - How many
+    pub fn note_mismatches(&self, wrong: u64) {
+        self.mismatches.set(self.mismatches.get() + wrong);
     }
 
     /// Its figures, counted since it was opened, with what its pools hold now
@@ -928,9 +1176,62 @@ impl OrderIndex {
     ///
     /// A run's page that cannot be read, or whose checks fail, refuses the range.
     pub async fn range(&self, lower: &[u8], upper: &[u8], limit: usize, out: &mut RangeRead) -> Result<(), ServerError> {
+        // the delta copied and the runs pinned in one step, then the runs read
+        let Some(pinned) = self.begin_range(lower, upper, limit, out) else {
+            return Ok(());
+        };
+        self.finish_range(pinned, lower, upper, limit, REMOVALS_A_RANGE as u64, out).await
+    }
+
+    /// Every live entry between two encodings as the index holds them now, read whole however many it
+    /// passes over: the delta copied and the runs pinned at once, read after
+    /// ([F165](../../../../../../docs/src/features/order-index-carried.md))
+    ///
+    /// What a scrub's check of its tablets takes at its cut, the copy and the pin on the loop where the
+    /// cut is, and the read off it. Holds the delta's every entry of the range in the buffers until read.
+    ///
+    /// # Arguments
+    ///
+    /// * `lower` - The lower bound, inclusive
+    /// * `upper` - The upper bound, exclusive
+    /// * `out` - Where the copy, and once read every live entry, go
+    #[must_use]
+    pub fn snapshot(&self, lower: &[u8], upper: &[u8], out: &mut RangeRead) -> Option<PinnedRuns> {
+        // a share no map reaches, so every entry of the range is copied
+        self.begin_range(lower, upper, usize::MAX / 2, out)
+    }
+
+    /// Read a snapshot's runs and merge them with its copy, every live entry of its range answered
+    /// whatever it passes over (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `pinned` - The runs the snapshot pinned
+    /// * `lower` - The lower bound it was taken with
+    /// * `upper` - The upper bound it was taken with
+    /// * `out` - The buffers it was taken into
+    ///
+    /// # Errors
+    ///
+    /// A run's page that cannot be read, or whose checks fail.
+    pub async fn read_snapshot(&self, pinned: PinnedRuns, lower: &[u8], upper: &[u8], out: &mut RangeRead) -> Result<(), ServerError> {
+        self.finish_range(pinned, lower, upper, usize::MAX / 2, u64::MAX, out).await
+    }
+
+    /// A range's first step: every map's share of it copied and the runs pinned, with nothing awaited
+    ///
+    /// Returns none for a range that holds nothing to read.
+    ///
+    /// # Arguments
+    ///
+    /// * `lower` - The lower bound, inclusive
+    /// * `upper` - The upper bound, exclusive
+    /// * `limit` - The most live entries the range will hand back
+    /// * `out` - Where the copies go
+    fn begin_range(&self, lower: &[u8], upper: &[u8], limit: usize, out: &mut RangeRead) -> Option<PinnedRuns> {
         out.clear();
         if lower >= upper || limit == 0 {
-            return Ok(());
+            return None;
         }
         // the runs as they stand, and every map's share of the range copied, in one step
         let runs = self.runs.borrow().clone();
@@ -970,6 +1271,31 @@ impl OrderIndex {
             copied.sort_unstable_by(|a, b| key(a).cmp(key(b)).then(a.rank.cmp(&b.rank)));
             copied.dedup_by(|later, kept| key(later) == key(kept));
         }
+        out.horizon_set = horizon;
+        Some(PinnedRuns(runs))
+    }
+
+    /// A range's second step: its pinned runs read and merged with its copies, in key order
+    ///
+    /// # Arguments
+    ///
+    /// * `pinned` - The runs its first step pinned
+    /// * `lower` - The lower bound, inclusive
+    /// * `upper` - The upper bound, exclusive
+    /// * `limit` - The most live entries to hand back
+    /// * `max_removed` - The removals it passes over before it stops and says where to resume
+    /// * `out` - Its copies, and where the entries go
+    async fn finish_range(
+        &self,
+        pinned: PinnedRuns,
+        lower: &[u8],
+        upper: &[u8],
+        limit: usize,
+        max_removed: u64,
+        out: &mut RangeRead,
+    ) -> Result<(), ServerError> {
+        let PinnedRuns(runs) = pinned;
+        let horizon = out.horizon_set;
         // every run from its first entry at or above the lower bound
         let mut cursors: Vec<RangeCursor> = runs
             .iter()
@@ -1057,7 +1383,7 @@ impl OrderIndex {
             if winner.is_some_and(|(_, removed)| removed) {
                 out.removed += 1;
             }
-            if out.len() >= limit || out.removed >= REMOVALS_A_RANGE as u64 {
+            if out.len() >= limit || out.removed >= max_removed {
                 out.stop_at(&taken);
                 break Ok(());
             }

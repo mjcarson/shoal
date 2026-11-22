@@ -439,6 +439,19 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             },
         }
     });
+    // build our order index arms, a sorted table keeping none (F165)
+    let order_index_arms = schema.tables.iter().map(|table| {
+        let field_ident = &table.access;
+        let variant_ident = &table.row;
+        match table.kind {
+            crate::tables::TableKinds::Unsorted => quote! {
+                #table_names_ident::#variant_ident => self.#field_ident.order_index(),
+            },
+            crate::tables::TableKinds::Sorted => quote! {
+                #table_names_ident::#variant_ident => None,
+            },
+        }
+    });
     // build our canonical cut arms
     let canonical_cut_arms = schema.tables.iter().map(|table| {
         let field_ident = &table.access;
@@ -949,6 +962,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             async fn check_order(&self, table: Self::TableNames) -> Result<::shoal::server::replication::OrderCheck, ::shoal::server::ServerError> {
                 match table {
                     #(#order_check_arms)*
+                }
+            }
+
+            /// A table's order index on this shard, none for a table that declares no order
+            fn order_index(&self, table: Self::TableNames) -> Option<::std::rc::Rc<::shoal::storage::fs::order_index::OrderIndex>> {
+                match table {
+                    #(#order_index_arms)*
                 }
             }
 

@@ -433,6 +433,9 @@ where
         };
         // a table that declares an order opens its index before its logs replay, which keep it (F164)
         if R::DECLARED_ORDER {
+            // how a record is made into its entry first, since the open makes entries again from the
+            // archives where they may not mirror them (F165)
+            table.storage.set_order_encoder(Self::encode_archived_record);
             table.storage.open_order_index(&table.memory_usage).await?;
             table.order = table.storage.order_index();
         }
@@ -2247,6 +2250,9 @@ where
                 resident.insert(*key, digest);
             }
         }
+        // a declared table's index of the tablets copied and pinned here at the cut, beside every
+        // resident partition's entry, so the read holds the index to the rows as they stood (F165)
+        let order = self.order_cut(tablets);
         // what is archived and not resident, with the handles to read it by
         let archived = self.storage.archived_cut(tablets, &resident_keys).await?;
         Ok(PendingDigest {
@@ -2255,6 +2261,81 @@ where
             overlays: BTreeMap::new(),
             archived,
             hasher: Self::hash_archived,
+            order,
+        })
+    }
+
+    /// This table's order index on this shard, none when it declares no order (F165)
+    #[must_use]
+    pub fn order_index(&self) -> Option<Rc<crate::server::tables::storage::fs::order_index::OrderIndex>> {
+        self.order.clone()
+    }
+
+    /// Make an archived record of the table, a whole partition at its alignment, into its order index
+    /// entry; false for a tombstone or a record that does not read back
+    /// ([F165](../../../../docs/src/features/order-index-carried.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The record
+    /// * `key` - The partition's identity
+    /// * `encoding` - Where its encoding is written
+    /// * `cover` - Where its cover is written
+    fn encode_archived_record(
+        bytes: &[u8],
+        key: u64,
+        encoding: &mut Vec<u8>,
+        cover: &mut Vec<u8>,
+    ) -> Result<bool, crate::shared::order::OrderEntryError> {
+        // every caller verified the record, so one that does not read back holds no row to index
+        let Ok(archived) = <UnsortedPartition<R> as RkyvSupport>::access(bytes) else {
+            return Ok(false);
+        };
+        match &archived.row {
+            ArchivedMaybeRow::Row(row) => R::order_entry_archived(row, key, encoding, cover),
+            ArchivedMaybeRow::Tombstone => Ok(false),
+        }
+    }
+
+    /// A declared table's order index of some tablets copied and pinned now, with every resident
+    /// partition's entry, for a scrub's cut to hold its index to its rows ([F165](../../../../docs/src/features/order-index-carried.md))
+    ///
+    /// Copies the delta's entries of the tablets and makes the resident partitions' entries on the
+    /// loop, with nothing awaited, so both are the table as it stood at the cut.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets
+    fn order_cut(&self, tablets: &[u16]) -> Option<crate::server::replication::digest::OrderCut> {
+        // a table that declares no order keeps no index
+        let index = self.order.clone()?;
+        let encoder: crate::server::tables::storage::fs::map::OrderEncodeFn = Self::encode_archived_record;
+        // each tablet's entries as they stand, copied and pinned
+        let mut snapshots = Vec::with_capacity(tablets.len());
+        for tablet in tablets {
+            let mut read = crate::server::tables::storage::fs::order_index::RangeRead::default();
+            let lower = tablet.to_be_bytes();
+            let upper = tablet.saturating_add(1).to_be_bytes();
+            if let Some(pinned) = index.snapshot(&lower, &upper, &mut read) {
+                snapshots.push((*tablet, pinned, read));
+            }
+        }
+        // and every resident partition's entry, a resident copy being the state
+        let mut expected = Vec::new();
+        let (mut key_buf, mut cover_buf) = (Vec::new(), Vec::new());
+        for map in tablets.iter().filter_map(|tablet| self.partitions.tablet_map(*tablet)) {
+            for (key, partition) in map.iter() {
+                if let Ok(true) = partition.order_entry(&mut key_buf, &mut cover_buf) {
+                    expected.push((key_buf.clone(), *key, cover_buf.clone()));
+                }
+            }
+        }
+        Some(crate::server::replication::digest::OrderCut {
+            index,
+            encoder,
+            tablets: tablets.to_vec(),
+            snapshots,
+            expected,
         })
     }
 

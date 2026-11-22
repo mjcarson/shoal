@@ -401,6 +401,14 @@ where
     #[allow(async_fn_in_trait)]
     async fn check_order(&self, table: Self::TableNames) -> Result<crate::server::replication::OrderCheck, ServerError>;
 
+    /// A table's order index on this shard, none for a table that declares no order
+    /// ([F165](../../../docs/src/features/order-index-carried.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    fn order_index(&self, table: Self::TableNames) -> Option<std::rc::Rc<crate::storage::fs::order_index::OrderIndex>>;
+
     /// Take a canonical cut of some tablets of a table, for a scrub
     ///
     /// Hashes the resident partitions on the loop and collects the archived ones to be read

@@ -42,6 +42,9 @@ pub const KIND_TRAILER: u8 = 4;
 /// An index's manifest
 pub const KIND_MANIFEST: u8 = 5;
 
+/// An index's tablets pending their entries made again ([F165](../../../../../../../docs/src/features/order-index-carried.md))
+pub const KIND_PENDING: u8 = 6;
+
 /// An entry naming a live partition
 const ENTRY_LIVE: u8 = 0;
 

@@ -964,6 +964,14 @@ impl TabletUsage {
 /// same function ([F133](../../../../../../docs/src/features/bounded-records.md)).
 pub type FoldFn = fn(&[u8], &[&[u8]]) -> Result<rkyv::util::AlignedVec, ServerError>;
 
+/// How a declared table's archived record, a whole partition at its alignment, is made into its order
+/// index entry, set by the table where its row type is known, so a compactor that installs or drops a
+/// tablet's records makes its entries again ([F165](../../../../../../docs/src/features/order-index-carried.md))
+///
+/// Writes the entry's encoding and cover, and says whether the record holds a live row.
+pub type OrderEncodeFn =
+    fn(&[u8], u64, &mut Vec<u8>, &mut Vec<u8>) -> Result<bool, crate::shared::order::OrderEntryError>;
+
 /// The inclusive range of partition keys one tablet holds
 ///
 /// A tablet is the top bits of a key ([`crate::server::ring::Ring::tablet_of`]), so its keys are
@@ -1088,6 +1096,8 @@ pub struct ArchiveMap {
     /// so its compactor commits it with the archives and every reader of the map finds it
     /// ([F164](../../../../../../docs/src/features/order-index-at-apply.md))
     order: RefCell<Option<Rc<super::order_index::OrderIndex>>>,
+    /// How a record of the table is made into its entry, when it declares an order (F165)
+    order_encoder: Cell<Option<OrderEncodeFn>>,
     /// The pace of the device this table's archives are on, and the slot this shard counts its
     /// foreground reads in there; set once the shard's tables are made, and never on a node that
     /// answers no scans ([F119](../../../../../../docs/src/features/scan-pacing.md))
@@ -1167,6 +1177,7 @@ impl ArchiveMap {
             index,
             folder: Cell::new(None),
             order: RefCell::new(None),
+            order_encoder: Cell::new(None),
             pace: OnceCell::new(),
             fields_gate: OnceCell::new(),
             usage: RefCell::new(usage),
@@ -1667,6 +1678,21 @@ impl ArchiveMap {
     #[must_use]
     pub fn order(&self) -> Option<Rc<super::order_index::OrderIndex>> {
         self.order.borrow().clone()
+    }
+
+    /// Give this map how a record of its table is made into its order index entry (F165)
+    ///
+    /// # Arguments
+    ///
+    /// * `encoder` - The table's encoder
+    pub fn set_order_encoder(&self, encoder: OrderEncodeFn) {
+        self.order_encoder.set(Some(encoder));
+    }
+
+    /// How a record of the table is made into its order index entry, none when it declares no order (F165)
+    #[must_use]
+    pub fn order_encoder(&self) -> Option<OrderEncodeFn> {
+        self.order_encoder.get()
     }
 
     /// Take this shard's order index of the table out of the map, for its close (F164)

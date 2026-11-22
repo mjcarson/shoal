@@ -229,6 +229,7 @@
   - [F162. The order index's storage](features/order-index-storage.md)
   - [F163. A declared order in the schema](features/declared-order.md)
   - [F164. The order index kept at apply](features/order-index-at-apply.md)
+  - [F165. The order index carried with its tablet's data](features/order-index-carried.md)
 
 # Direction
 
