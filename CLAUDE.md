@@ -874,7 +874,7 @@ LEGS=trace LAB=target/lab/i434 SPIKE=target/lab/i434/wt OUT=shoal-spike-scan/res
 LEGS=pin PIN_ROUNDS=6 LAB=target/lab/i434 SPIKE=target/lab/i434/wt OUT=shoal-spike-scan/results/i434/pin HDIR=/var/tmp/i434-pin \
     sh shoal-spike-scan/results/x21-lab.sh start-host europa
 python3 -I shoal-spike-scan/results/i434-report.py --records shoal-spike-scan/results/i434/x21/europa \
-    --trace target/lab/i434/trace-europa --binary /var/tmp/i434/x21 > shoal-spike-scan/results/i434/report.md
+    --trace target/lab/i434/trace-europa --binary target/lab/i434/deploy/release/x21 > shoal-spike-scan/results/i434/report.md
 
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
 # whole chunk against a slot of a shared file, the journal, a partial write journalled against
