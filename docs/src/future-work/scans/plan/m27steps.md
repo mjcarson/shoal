@@ -1,0 +1,114 @@
+---
+id: "m27steps"
+title: "M27's steps and its exit"
+group: "scans-plan"
+needs: ["m27-index", "O196", "I434"]
+docs: ["../whats-left-todo.md#finishing-m27", "../milestones.md#m27-ordered-scans-by-declared-order", "../declared-order.md"]
+nodes:
+  - id: "m27-plan"
+    title: "The plan's decisions, drawn"
+    status: done
+    docs: ["../declared-order.md#as-planned-at-m27s-start-2026-11-22"]
+    description:
+      why: "W8 named a declared order's attributes, index and ordered scan in outline, and left open which tables may declare one, which way a scan reads, how an ordered page rides the wire and what judges the exit."
+      what: "Persistent unsorted tables alone declare an order, scans read ascending, an ordered page is a scan of target kind 3 answered in entries of chunk kind 5 behind wire 22 and capability bit 7, and the exit is judged as the first step was."
+  - id: "F163"
+    title: "F163 A declared order in the schema"
+    status: in-progress
+    needs: ["m27-plan"]
+    docs: ["../declared-order.md#the-declaration"]
+    description:
+      why: "A schema cannot say how its partitions should be ordered: every partition's identity is a hash of its whole key, and no type writes bytes that compare as its values do."
+      what: "A table names its placement, order and covered fields and its spread, each refused by name where it breaks a rule, and its partitions' identities place one placement value in its tablets on client and server alike."
+    acceptance:
+      - unit: "Every type the derive encodes compares by its bytes as its values do, ascending and descending, alone and composed, and every encoding decodes to its value (`every_encoding_compares_as_its_values_do`)"
+      - unit: "A declared order that names no spread is refused by name where it is declared, and `spread = 1` named is not; each other rule refused by name too (`a_declaration_without_a_spread_is_refused`)"
+      - unit: "A declared table's identity is its placement's tablet above its whole key's low bits, the same from a row and from its key, and frozen; every undeclared table's hash is unchanged"
+      - unit: "A client with no engine compiles a declared table and its ordered scan"
+  - id: "F164"
+    title: "F164 The order index kept at apply"
+    needs: ["F163"]
+    docs: ["../declared-order.md#the-order-index"]
+    description:
+      why: "F162's index is wired to nothing: no apply puts an entry, no compaction commits one, and two keys of one identity in a tablet still share a partition silently."
+      what: "A declared table's apply changes its rows and its entries together on every copy, its compactions commit them with the archives, and a key that collides with another in its tablet is refused by name."
+    acceptance:
+      - integration: "Random inserts, updates and deletes of a declared table leave its index naming exactly its live partitions, resident and archived, on a standalone node and a cluster's copies"
+      - integration: "A crash between an apply and a flush, and across an install's re-handed segments, leaves no entry without its partition and none missing (`the_index_and_its_rows_change_in_one_apply`)"
+      - integration: "Two keys with one identity in one tablet: the second is refused `KeyCollision` and its frame never reaches an archive (`a_colliding_key_is_refused_by_name`)"
+      - perf: "The reference cell of an undeclared table, before and after, on titan: no arm's range moved past the other's"
+  - id: "F165"
+    title: "F165 The order index carried with its tablet's data"
+    needs: ["F164"]
+    docs: ["../declared-order.md#the-order-index"]
+    description:
+      why: "An install, a restore, a move, a rehome and a retirement change a tablet's archives without applying its writes, so an index kept only at apply would name partitions its copy no longer holds."
+      what: "Every path that changes a tablet's archives clears and rebuilds its entries crash safely, and a scrub finds an index that disagrees with its rows and rebuilds it."
+    acceptance:
+      - integration: "An install, a move and a restore each leave an index that agrees with its rows (`the_index_survives_an_install_a_move_and_a_restore`)"
+      - integration: "A rehome and a retired copy leave every executor's index agreeing with its rows"
+      - integration: "An index made to disagree with its rows is found by a scrub, counted and rebuilt"
+  - id: "F166"
+    title: "F166 An ordered page on the shard"
+    needs: ["F164"]
+    docs: ["../declared-order.md#an-ordered-scan"]
+    description:
+      why: "No page reads a tablet's partitions in their declared order: a scan page walks a tablet by its keys' hashes."
+      what: "A node answers a page of target kind 3 with one placement value's entries in order between its bounds, from the index by default and whole rows on request, paced and budgeted as any scan's page."
+    acceptance:
+      - unit: "An ordered page's and an entry's bytes are pinned, and a page whose bounds, position or tablet cannot be right is refused by name or ends its connection"
+      - integration: "A page of entries reads no partition (`a_covering_page_reads_no_partition`)"
+      - integration: "A page without the table's `scan` grant, below wire 22, or on a connection not granted ordered scans is refused by name"
+  - id: "F167"
+    title: "F167 A client's ordered scan"
+    needs: ["F166"]
+    docs: ["../declared-order.md#an-ordered-scan"]
+    description:
+      why: "A client has no call that reads a placement value's partitions in order, nor one that merges the tablets a spread scatters them over."
+      what: "`client.scan(ReadingScan::under(..))` reads a placement value's partitions in order between bounds, merging its spread's tablets, resumable from its token, on a node or a cluster."
+    acceptance:
+      - integration: "One value's partitions come out in their encoding's order between bounds, resident and archived (`an_ordered_scan_hands_out_a_placement_values_partitions_in_order`)"
+      - integration: "N tablets' streams merged hand out one order, each partition once, through a resume (`a_spread_scan_merges_its_buckets_in_order`)"
+      - integration: "On a cluster an ordered scan survives a copy killed under a page and a move of its tablet, and reads at Quorum every write acknowledged before it began"
+  - id: "F168"
+    title: "F168 The bench's ordered kind"
+    needs: ["F167"]
+    docs: ["../performance.md"]
+    description:
+      why: "No bench arm drives an ordered scan, so W7's budget cannot be measured beside one and the exit has nothing to run."
+      what: "`shoaladm bench` drives ordered scans of a declared table's placement values as arms of their own and beside another arm by the `scan` event."
+    acceptance:
+      - integration: "An ordered kind drives a declared table's ordered scans and records its pages, and a spec naming none keeps its digest"
+  - id: "F169"
+    title: "F169 SHQL's ordered SCAN and shoalctl"
+    needs: ["F167"]
+    docs: ["../api.md#shql-and-shoalctl"]
+    description:
+      why: "An operator cannot read a placement value's partitions in order by name: SHQL's `SCAN` walks hash order and shoalctl pages nothing else."
+      what: "SHQL's `SCAN <Table> UNDER .. FROM .. TO ..` reads one placement value in order by field names, and shoalctl's query tab pages it."
+    acceptance:
+      - unit: "An ordered `SCAN` parses its placement, bounds, rows and limit, and is refused by name on an undeclared table or a field that does not place"
+      - integration: "SHQL's ordered `SCAN` answers a placement value's entries in order as text"
+  - id: "m27-review"
+    title: "M27's review and sweep"
+    needs: ["F165", "F168", "F169"]
+    docs: ["../whats-left-todo.md#finishing-m27"]
+    description:
+      why: "Nothing has read M27's whole change as one, for defects or for what a client or a peer could reach through it."
+      what: "A fresh review and a security review of the whole change, every finding reproduced and fixed or filed, and the docs swept."
+  - id: "m27-exit"
+    title: "M27's exit on the lab"
+    needs: ["m27-review"]
+    docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
+    description:
+      why: "M27 is not delivered until X21's prices are confirmed on what was built and W7's budget is measured beside ordered scans."
+      what: "X21's legs again in process on europa and titan, judged as the first step was, and the reference cell beside ordered scans on a side cluster, recorded with their predictions."
+    acceptance:
+      - perf: "W12's declared-order line held on the index's part on europa and titan, the step clause against the longer of the ALU and memory controls"
+      - perf: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows"
+---
+# M27's steps and its exit
+
+M27's plan, approved with the user on 2026-11-22, drawn down to its steps: the declaration, the index at apply, the
+index carried with its tablet's data, the page, the client, the bench's kind and SHQL's, a review, and the exit on the
+lab. [Finishing M27](../whats-left-todo.md#finishing-m27) says why each sits where it does.

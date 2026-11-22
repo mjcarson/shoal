@@ -1036,6 +1036,37 @@ direction = "LR"
 page = "whole-plan.md"
 ```
 
+## Finishing M27
+
+M27 was taken up on 2026-11-22, its plan approved the same day, the user asking for it built and committed with its
+performance, security and stability in mind. Everything it waited on is done: Q40, its first step's index
+([F162](../../features/order-index-storage.md)), O196's planned steps and item 434's trace. Four things were decided
+with the plan:
+
+- **Only a persistent unsorted table declares an order.** A sorted partition's last row is not known at apply, since
+  a delete of an archived row is a fragment written without its base, and an ephemeral table's index would never be
+  committed; both are refused by name where they are declared.
+- **An ordered scan reads ascending.** A schema reverses a field with `order = desc`; F162's index reads forward only.
+- **The exit is judged as the first step was**: X21's legs in process on europa and titan on a lab branch never
+  merged that switches the index off and carries both controls, judged on the index's part with the placement's cost
+  against `Placed` recorded, under the allocator's lab settings; and the reference cell beside ordered scans on a side
+  cluster, with titan's A/B of the reference cell.
+- **The bench's ordered kind, SHQL's ordered `SCAN` and shoalctl's paging of it are M27's too.**
+
+The plan's own calls are on [W8](declared-order.md#as-planned-at-m27s-start-2026-11-22): an ordered page is a scan of
+target kind 3 answered in entries of chunk kind 5, sent only on a connection granted capability bit 7, the hello's last
+free one, and on a cluster only once wire 22 is activated.
+
+The steps are drawn in the order they are built. Only these arrows are needs: the index at apply needs the
+declaration; the index carried and the shard's page need the index at apply; the client needs the page; the bench's
+kind and SHQL's need the client; the review needs all of them, and the exit the review.
+
+```reef
+focus = "m27steps"
+direction = "LR"
+page = "whole-plan.md"
+```
+
 ## The work beside the gates
 
 None of this is needed by a gate. ~~Every piece of it is planned~~ Every piece of it but the optional

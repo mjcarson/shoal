@@ -204,6 +204,24 @@ parallel scans, and CockroachDB's hash-sharded index scans every bucket and comb
 ([W3](prior-art.md#other-stores)). It is fixed at a table's creation, because changing it moves every
 partition.
 
+### As planned at M27's start (2026-11-22)
+
+M27's plan, approved with the user, fixed what this page named in outline:
+
+| Part | As planned |
+| --- | --- |
+| Which tables | **Persistent unsorted tables alone.** A sorted partition's last row is not known at apply, since a delete of an archived row is a fragment written without its base, so its entry could not be removed with it; an ephemeral table's index would never be committed. Both are refused by name where they are declared |
+| The attributes | `#[shoal(partition, place)]` on the leading partition fields, `#[shoal(partition, order)]` or `order = desc` on every other, `#[shoal(cover)]` on any field that is not a partition field, and `spread = N` on the table, a power of two up to 4,096, required. Each rule is refused by name with its span, and so is `update` on a place or order field |
+| `OrderedKey` | Encodes and decodes: an entry's fields are read back from its encoding by the client. The derive's types are the integers, `bool`, `String`, `Uuid` and fixed byte arrays; no float, whose NaN and negative zero order as no value does |
+| The identity | The tablet is the top twelve bits of the placement fields' hash, and under a spread of more than one, of that and the bucket, the order encoding's hash's low bits. Below them, the whole key's hash. One derived function, on the client and the node |
+| An entry | The encoding, its tablet's two bytes, then the placement and order fields' encodings, at most 1,024 bytes; its cover the archived bytes of the covered fields, at most 255. A write past either is refused by name before it is logged |
+| A collision | Judged at apply before any condition, the same on every copy: refused `KeyCollision`, and its frame kept out of every archive as a refused placement claim's is |
+| The direction | **Ascending alone.** A schema reverses a field with `order = desc`; a reverse scan needs a reverse walk of the index, which F162 has not |
+| The page | A scan page of target kind 3 naming the table, one tablet a page, its bounds in its spec section, its cursor's key the tablet's first and its position the last encoding handed out. Its answer is entries in chunks of kind 5, `OrderedEntry`, pinned by `ORDERED_LAYOUT`, or with `rows` the rows body in the index's order |
+| The gate | Sent only on a connection granted capability bit 7, the hello's last free one, which a cluster grants once wire 22, `ORDERED_WIRE_VERSION`, is activated: a node of an older build ends a connection that names target kind 3 |
+| The merge | The client's, a page held a stream; its token the last encoding handed out, each tablet resumed past it |
+| By name | SHQL's `SCAN <Table> UNDER .. FROM .. TO ..`, which shoalctl's query tab pages; the bench's ordered kind |
+
 ### What stays as it is
 
 Every row of a table with a declared order is still its own partition, so a get, an insert, an update

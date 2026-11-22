@@ -361,7 +361,10 @@ more than 64 splits them over requests.
 positions section a request and an answer carry, empty at M24. A position is what a key cannot say
 alone. A cursor with one would mean the partition at its key was handed out part way, up to the sort key
 the position holds; an ordered scan, a target kind of its own at M27, would carry its last encoding there
-and its progress in the answer's `reached` position ([W8](declared-order.md#an-ordered-scan)). That is
+and its progress in the answer's `reached` position ([W8](declared-order.md#an-ordered-scan)). As planned at M27's
+start ([W8](declared-order.md#as-planned-at-m27s-start-2026-11-22)), an ordered page reads one tablet, its cursor's
+key is that tablet's first and its position the last encoding handed out, so a finished tablet and a cursor are read
+as for any scan. That is
 where splitting one sorted partition across pages lands without a new frame, should [X19](spikes.md#x19-the-edges)
 find that M24 needs it, decided with the user on 2026-11-06; it would also restate
 [P20](contract.md#the-contract) for a partition handed out in pieces at more than one boundary. ~~Until a

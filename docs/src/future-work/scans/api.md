@@ -89,6 +89,10 @@ let days = ReadingScan::under(ReadingPlacement { sensor: 7 })
 let mut readings = client.scan(days).level(ReadLevel::Quorum).start().await?;
 ```
 
+As planned at M27's start ([W8](declared-order.md#as-planned-at-m27s-start-2026-11-22)), such a scan hands out entries,
+each its placement, order and covered fields, unless `.rows()` asks for whole rows; it reads ascending; and SHQL names
+it `SCAN Reading UNDER sensor = 7 FROM day = 100 TO day = 200`, which shoalctl's query tab pages as it pages a `SCAN`.
+
 **A bucket lists** through its handle ([W9](bucket-listing.md)), built as [F159](../../features/client-listing.md):
 
 ```rust

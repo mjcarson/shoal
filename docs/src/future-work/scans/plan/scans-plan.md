@@ -251,7 +251,8 @@ nodes:
           after: 0.27
   - id: "M27"
     title: "M27 Ordered scans by declared order"
-    needs: ["m27-index", "O196", "I434"]
+    status: in-progress
+    needs: ["m27steps"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
   - id: "X22"
     title: "X22 The ordered listing, two ways"

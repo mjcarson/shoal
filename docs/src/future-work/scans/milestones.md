@@ -458,6 +458,14 @@ the ALU control's and a memory control's longest stretch over the same rounds, a
 europa's `insert256` held, 122 µs against 144. The exit's step clause, judged on a node, meets the allocator's
 long polls too, unless O194 and O195 are taken first.
 
+**Under way since 2026-11-22**, its plan approved with the user the same day and drawn down to its steps under
+[Finishing M27](whats-left-todo.md#finishing-m27). Four things were decided with it: only a persistent unsorted table
+declares an order, sorted and ephemeral tables refused by name; an ordered scan reads ascending, a field reversed by
+`order = desc`; the exit is judged as the first step was, on the index's part on a lab branch with both controls and
+the allocator's lab settings, beside the reference cell on a side cluster; and the bench's ordered kind, SHQL's ordered
+`SCAN` and shoalctl's paging of it come with it. Its wire is [W8's as planned](declared-order.md#as-planned-at-m27s-start-2026-11-22):
+target kind 3, chunk kind 5, capability bit 7 and wire 22.
+
 **Delivers.** The `place`, `order` and `cover` attributes and a table's `spread`; `OrderedKey` and the
 derive's encodings; the order index in each tablet, kept at apply and compaction and carried by an
 install, a restore, a move, a rehome and a scrub; collisions refused by name; ordered scans and spread
