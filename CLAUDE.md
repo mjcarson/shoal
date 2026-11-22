@@ -852,6 +852,14 @@ LEGS="writes mixes" LAB=$PWD/target/lab/m27-index SPIKE=$PWD/target/lab/m27-inde
     OUT=shoal-spike-scan/results/m27-index/purge-off HDIR=/var/tmp/m27-index-purge-off sh shoal-spike-scan/results/x21-lab.sh start-host europa
 python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/purge-off/x21 \
     --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/purge-off/report.md
+# and O196 on the lab (2026-11-21): the same legs on both hosts at once on m27-index-lab-o196 (never merged,
+# target/lab/m27-o196/wt), the lab branch with O196's planned steps cherry-picked and its phase marks kept, so a record
+# names the phase that held each index poll past 100 µs (`long_by_phase`, `long_stretch_max_ns`) beside the control's
+# stretches; its predictions are shoal-spike-scan/results/m27-index/o196/predictions.md
+LEGS="writes mixes" LAB=$PWD/target/lab/m27-o196 SPIKE=$PWD/target/lab/m27-o196/wt \
+    OUT=shoal-spike-scan/results/m27-index/o196 HDIR=/var/tmp/m27-index-o196 sh shoal-spike-scan/results/x21-lab.sh start-host europa
+python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/o196/x21 \
+    --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/o196/report.md
 
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
 # whole chunk against a slot of a shared file, the journal, a partial write journalled against

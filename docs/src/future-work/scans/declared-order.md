@@ -143,7 +143,8 @@ page that asks for those fields only is answered from the index alone. Since Q40
   merged by tiering in steps of 20 µs, and its delta is a B+ tree whose nodes are pooled. Judged on X21's legs
   ([the record](m27-index-lab.md)), it held the line on the index's part. The one miss was the step clause on europa's
   `insert100`, by 10 µs
-  ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).
+  ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)). O196, applied the same day, held that arm and missed europa's `insert256` by 12 µs, on stalls of
+  about 100 µs inside a unit ([the record](m27-index-lab.md#o196-on-the-lab), [item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
 - **Carried wherever a tablet's data goes.** A snapshot's install, a backup's restore, a move and a
   rehome carry the index's runs or build them again from the rows they install; a scrub's light pass
   checks that every live partition of a tablet has one entry and every entry one partition.

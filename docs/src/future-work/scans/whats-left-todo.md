@@ -1018,6 +1018,14 @@ step clause on three arms of four. On `insert100` the index's longest poll was 1
 That miss is recorded, and [O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)
 bounds the step's tail before the rest of M27 wires the index, drawn as M27's need. **M27's first step is done.**
 
+**O196 was applied on 2026-11-21** and judged on the lab the same day
+([its run](m27-index-lab.md#o196-on-the-lab)): a step plans each unit by what its kind has cost and gives its shard up
+before one with no room. In process its polls held 19 µs at the median on both hosts. On the lab the step clause held
+on seven arms of eight, europa's `insert100` among them. It missed on europa's `insert256` by 12 µs, where every index
+poll past 100 µs is a stall of about 100 µs inside a unit of a few microseconds, met seven times as often as the control
+meets one. As decided with the user, O196 is done with that arm and the job cpu's bound, 2% past, recorded as unmet,
+and the stalls are [item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task), traced before M27's exit judges the clause again and drawn as M27's need.
+
 ```reef
 focus = "m27indexsteps"
 direction = "LR"

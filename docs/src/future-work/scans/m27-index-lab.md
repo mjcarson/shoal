@@ -17,6 +17,10 @@ asked.
   is part of it. The second run missed the same arm by 4 µs. As [decided with the user](#decided-with-the-user), it is
   recorded as missed, and [O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)
   bounds the step's tail before the rest of M27 wires the index.
+- **With O196's planned steps, the step clause held on seven arms of eight** ([below](#o196-on-the-lab)). Europa's
+  `insert100` held, and titan's index polls passed 100 µs none of 119,196 times. Europa's `insert256` missed by 12 µs:
+  every index poll past 100 µs there is a stall of about 100 µs inside a few microseconds of entries, which no plan of a
+  step can shorten and which meets the index seven times as often as the control ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
 - **Against X21's spike, the index's commits all but stopped holding a shard.** Under the same allocator settings
   as the spike, in the first run, a commit's longest poll fell from 63 to 1,460 µs at the median to 26 to 112 on
   europa, and from 68 to 540 to 37 to 89 on titan. Its polls past 100 µs fell from up to 958 a run at the median to
@@ -95,12 +99,13 @@ spike's own records.
 | First, 2026-11-20 06:22 to 11:43 | `ba520b41` | writes, mixes, timed, pages | the purge at 100 ms, the periodic collection at its default | [m27-index/x21](../../../../shoal-spike-scan/results/m27-index/x21), [report](../../../../shoal-spike-scan/results/m27-index/report.md) |
 | Second, 2026-11-20 18:59 to 20:57 | `23249f89` | writes, mixes | the collection at its ceiling ([O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)) | [m27-index/again](../../../../shoal-spike-scan/results/m27-index/again/x21), [report](../../../../shoal-spike-scan/results/m27-index/again/report.md) |
 | Third, 2026-11-21 04:13 to 06:11 | `f1999416` | writes, mixes | the collection at its ceiling and the purge off ([O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)) | [m27-index/purge-off](../../../../shoal-spike-scan/results/m27-index/purge-off/x21), [report](../../../../shoal-spike-scan/results/m27-index/purge-off/report.md) |
+| O196's, 2026-11-21 21:05 to 23:04 | `66901ce2` | writes, mixes | as the third | [m27-index/o196](../../../../shoal-spike-scan/results/m27-index/o196/x21), [report](../../../../shoal-spike-scan/results/m27-index/o196/report.md) |
 
 Each run is X21's legs as X21 ran them: the writes leg's four sides rotated by round, eight rounds of `insert100` and
 `insert256`, four of `rw50` and `update100`, every arm a 10 s warmup and a 30 s window; the timed leg's four rounds of
 an entry's index work timed at apply; and the pages leg's four layouts, its check of 50 sensors' ranges and four rounds of
 pages. The writes legs' figures below are the third run's, which the step is judged on; the timed and pages legs are the
-first run's, which nothing after it changed.
+first run's, which nothing after it changed. O196's run is judged in [a section of its own](#o196-on-the-lab).
 
 ## The writes legs
 
@@ -287,7 +292,10 @@ The predictions that missed were of the index's cost on a host, not of its shape
   budget is judged on its resident set.
 - **[O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)**,
   an order index's step running past its 20 µs where its host stalls it, filed to be taken before the rest of M27
-  wires the index, as decided with the user.
+  wires the index, as decided with the user; applied the same day ([below](#o196-on-the-lab)).
+- **[Item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)**,
+  an order index's polls meeting stalls of about 100 µs inside a walk of entries, found on O196's run and filed to be
+  traced before M27's exit judges the step clause again.
 - **perf's hardware sampling hid the collections it was run to find**, on the threads and on the cpus alike; bpftrace's
   timer sampling found them, and a uretprobe's `hist()` would not load on europa's kernel (`EACCES`), so the uprobe that
   counted them kept its own sums. A timer's sample never lands inside a hard interrupt, which runs with interrupts off,
@@ -301,8 +309,10 @@ The predictions that missed were of the index's cost on a host, not of its shape
   by tiering in budgeted steps took the index's commits off the list of what holds a shard. Under the allocator's
   defaults, its polls past 100 µs fell from up to 958 a run at the median to at most two. With the allocator's lab
   settings, every one left came where the host stalls a step.
-- **What is left of the step clause is the step's tail**, a poll that runs past its 20 µs. O196 bounds it before the
-  rest of M27 wires the index, and M27's exit judges the clause again on the product.
+- ~~**What is left of the step clause is the step's tail**, a poll that runs past its 20 µs. O196 bounds it before the
+  rest of M27 wires the index, and M27's exit judges the clause again on the product.~~ O196 bounded the step's tail, and
+  what is left of the step clause is a stall of about 100 µs inside a unit on europa, which follows the index's own
+  work ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)). M27's exit judges the clause again on the product.
 - **The allocator's long polls are a node's, and M27's exit meets them.** Its judging runs on a node, which keeps
   mimalloc's periodic collection and its purge at their defaults. Unless
   [O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations) and
@@ -312,6 +322,80 @@ The predictions that missed were of the index's cost on a host, not of its shape
   the inserts a second at depth 256 and 1.060 of the insert p99 at depth 32, against X21's 0.943 and 1.084.
 - **Rule 2 is the archives' and is unchanged.** What F162 changed is a covering page's index reads, which grow with
   its runs ([O193](../../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)).
+
+## O196 on the lab
+
+**Run 2026-11-21 21:05 to 23:04**, the writes and mixes legs a fourth time on europa and titan at once, on
+`m27-index-lab-o196` (`66901ce2`, never merged). That is the third run's lab branch with [O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)'s planned steps
+cherry-picked onto it and its phase marks kept, every side under the third run's allocator settings. Its predictions
+were written first ([predictions.md](../../../../shoal-spike-scan/results/m27-index/o196/predictions.md)), each against the third run's figures. The records are
+[m27-index/o196](../../../../shoal-spike-scan/results/m27-index/o196/x21) and [its report](../../../../shoal-spike-scan/results/m27-index/o196/report.md); both hosts were identical to their snapshots after it.
+
+### The step clause again
+
+The index's longest commit or merge poll over an arm's rounds is set against its floor: 100 µs or the control's
+longest stretch over the same rounds, whichever is longer. Beside it are the index's polls past 100 µs of their own
+cpu, in µs:
+
+| Arm | Third run: longest, floor | O196: longest, floor | Polls past 100 µs, third run | O196 | Judged |
+| --- | ---: | ---: | ---: | ---: | --- |
+| europa `insert100` | 114, 104 | 110, 115 | 6 of 126,635 | 3 of 139,215 | **held**, missed in the third run |
+| europa `insert256` | 114, 125 | 126, 114 | 35 of 490,234 | 22 of 523,567 | **missed** by 12 µs, held in the third run |
+| europa `rw50` | 103, 106 | 101, 110 | 1 of 43,697 | 1 of 48,284 | held |
+| europa `update100` | 32, 100 | 49, 100 | 0 of 2,746 | 0 of 2,843 | held |
+| titan `insert100` | 54, 108 | 63, 131 | 0 of 3,691 | 0 of 4,026 | held |
+| titan `insert256` | 115, 169 | 98, 124 | 2 of 98,763 | 0 of 119,196 | held |
+| titan `rw50` | 48, 128 | 60, 111 | 0 of 3,589 | 0 of 3,919 | held |
+| titan `update100` | no commit, 107 | no commit, 1,332 | none | none | held |
+
+- **On titan the index's own tail is gone.** A commit's longest poll a round at `insert256` fell from 91 µs at the
+  median [77, 115] to 78 [62, 98], and no index poll passed 100 µs.
+- **On europa what passes 100 µs is not the step's length.** Of `insert256`'s 22 long polls, 17 held their longest
+  stretch inside the walk of entries, up to 118 µs; 3 in a page's write into its run's stream, up to 96; and 2 in a
+  drain, up to 105. None took a page fault. A walk between two clock reads is 16 entries, a few microseconds of work, so
+  each is a stall of about 100 µs inside a unit. The control, on the same threads in the same rounds, meets them far
+  less often:
+
+  | europa, the `on` side | Third run | O196 |
+  | --- | ---: | ---: |
+  | `insert256`, index polls past 100 µs a second of their own cpu | 3.54 | 2.30 |
+  | `insert256`, the control's stretches past 100 µs a second of its own cpu | 0.26 | 0.33 |
+  | `insert100`, index polls past 100 µs a second of their own cpu | 2.47 | 1.20 |
+  | `insert100`, the control's | 0.06 | 0.23 |
+  | `insert256`, an index poll's mean own cpu, µs | 20.2 | 18.3 |
+
+  The planned steps cut the index's rate by a third to a half. What is left is met about seven times as often by the
+  index as by the control, so it is tied to the index's own work and not to the host's alone. It is [item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task), to be
+  traced before M27's exit.
+- **Judged against the control's longest, the clause is close to a coin's toss on europa.** Its `insert256` held in the
+  third run by the control's 125 µs and missed here by its 114, and its `insert100` went the other way.
+
+### The rest of rule 1
+
+- **The p99 and the saturation clauses on the index's part** held on every arm of titan, and on europa's `insert256`
+  (0.958 of `off`'s inserts a second), `rw50` and `update100`. Europa's `insert100` p99 missed on its ranges. `on`'s
+  2,404 µs at the median [2,353, 2,482] is within its bound of 2,459, but no longer overlaps `off`'s 2,235
+  [2,191, 2,324]. In the third run it did: 2,348 [2,218, 2,415] against 2,217 [2,128, 2,314].
+- **The index's part of a job's cpu a write at depth 256**, `on` less `off`, was 422 ns on europa and 651 on titan,
+  against 376 and 582 in the third run. That passes the acceptance's 10%, 414 and 640, by 8 and 11 ns. `off`, the
+  same build with no index, moved 265 ns on europa between the two runs (2,142 to 2,407) and `on` moved 311 (2,518 to
+  2,829). On titan `on` moved 18 ns up and `off` 51 down. In F162's timing the index's cpu an entry rose about 5% on
+  titan.
+- **The index took more polls for the same entries**: 4 to 10% more on europa's arms, and 9 to 21% on titan's.
+
+### O196's predictions, judged
+
+| # | Prediction | Measured | Judged |
+| ---: | --- | --- | --- |
+| 1 | The step clause holds on every arm of both hosts, europa's `insert100` at or under its control's | `insert100` 110 µs against 115; `insert256` 126 against 114 | **held in part**: every arm but europa's `insert256` |
+| 2 | Fewer index polls past 100 µs: europa's `insert100` 3 or fewer, its `insert256` 15 or fewer, titan's `insert256` 1 or none | 3, 22 and 0 | **held in part**: all but europa's `insert256` |
+| 3 | The longest commit poll a round falls at the median, by 3 to 10 µs on europa's `insert256` and 5 to 15 on titan's | 111 to 110 on europa; 91 to 78 on titan | **held in part**: titan |
+| 4 | 15 to 35% more index polls on every arm that commits | 4 to 10% more on europa's arms, 9 to 21% on titan's | **missed**, but for titan's `insert256` |
+| 5 | The index's part of a job's cpu at depth 256 376 to 414 ns on europa and 582 to 640 on titan | 422 and 651 | **missed**, by 8 and 11 ns |
+| 6 | The p99 and saturation clauses hold on the index's part as they did | Held on every arm but europa's `insert100` p99, missed on its ranges | **held in part** |
+
+Prediction 4 took F162's timing, where the planned steps took 31% more polls on titan, for the lab's. Why the lab's
+commits, of about 35,000 entries each, took fewer more polls than that was not measured.
 
 ## Decided with the user
 
@@ -345,6 +429,13 @@ The predictions that missed were of the index's cost on a host, not of its shape
   0.978 on titan, both held. `on` against `placed`, 0.895 on europa, is recorded beside it, with the placement's own
   0.944 as W8's.
 
+**2026-11-21**, on O196's run:
+
+- **O196 is committed as built.** Its criteria in process and titan's were met. Europa's `insert256` step clause, and
+  the job cpu's bound on both hosts, are recorded as unmet with their figures.
+- **The stalls inside a unit are [item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)**, to be traced on europa's `insert256` before M27's exit judges the step clause
+  again: the lab branch's long-poll log at 100 µs, and bpftrace on the shard's cpu beside it.
+
 ## Limitations
 
 - **In process alone.** Every leg ran a cluster of one in the driver's process, as X21's did; no side cluster ran, since
@@ -353,9 +444,12 @@ The predictions that missed were of the index's cost on a host, not of its shape
   ceiling and its purge off, which no deployed node does; a node's polls meet both until O194 and O195 are taken.
 - **The floor is measured, not named.** The control shows a stall of about 50 µs on both hosts that no kernel event
   traced explains; judged per arm, the clause holds the index's longest poll to the control's longest, not to a cause.
-- **The index's own longest poll is up to 50 µs on europa and 65 on titan in F162's timing**, past its 20 µs
+- ~~**The index's own longest poll is up to 50 µs on europa and 65 on titan in F162's timing**, past its 20 µs
   budget. A stall landing on one of those is what passes 100 µs, and where a step's time goes past its budget is not
-  yet found ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).
+  yet found ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).~~ Since O196 a step holds
+  20 µs at the median in F162's timing on both hosts. **What passes 100 µs on europa's lab is not attributed**: a stall
+  of about 100 µs inside a unit, with no page fault, met seven times as often a second by the index as by the control
+  ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
 - **Short arms**: a 30 s window an arm, as X21's, short of the 970 EVO's change of flush, and a merge of an index of at
   most a few hundred commits: an index of thousands holds more runs ([O193](../../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)).
 - **The timed and pages legs are the first run's**, under the allocator's defaults; neither judges a poll.
@@ -368,4 +462,5 @@ The predictions that missed were of the index's cost on a host, not of its shape
 [O193](../../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits),
 [O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations),
 [O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds),
-[O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it).
+[O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it),
+[item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task).

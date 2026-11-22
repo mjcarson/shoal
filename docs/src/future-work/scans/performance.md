@@ -209,7 +209,9 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   whole key's rate and 1.060 of its p99. The step clause, held to the host's floor read by a control task, missed by
   10 µs on europa's `insert100` alone
   ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)),
-  with mimalloc's collection and purge set aside on every side.
+  with mimalloc's collection and purge set aside on every side. With O196 applied
+  ([its run](m27-index-lab.md#o196-on-the-lab)) it held on seven arms of eight and missed by 12 µs on europa's `insert256`, where the polls past
+  100 µs are stalls inside a unit ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
 
 ### Where it runs
 
