@@ -47,11 +47,16 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   ([F165](order-index-carried.md)) is refused `Unavailable` at admission and ends the page where it stood if it is marked
   during it, a step read across the mark let go (since [Resolved #438](../appendix/resolved/ordered-page-steps-held-to-their-work.md)).
   The index is read 256 entries a step (32 for whole rows), each step's index pages read off the device
-  counted as the page's work and paced by the device after the step (`OrderIndex::pace`, its archive map's), each
+  counted as the page's work and paced by the device after the step (`OrderIndex::pace`, ~~its archive map's~~ the
+  device its maps lie on since [Resolved #443](../appendix/resolved/ordered-index-paced-by-its-own-device.md): the
+  archives' device paced it, a disk's share for an SSD's reads), each
   removal it passed over 64 bytes of work, and every step offering its core up (Resolved #438). Entries are
   gathered into chunks of a step's bytes, each drawn from the scan budget before it is made
   (`tables/walk/ordered.rs`). For whole rows each entry's partition is walked alone, a walk of the one key, through the
   same walk, pacing, budget and floors as any scan page's tablet (`walk_span`), its rows through the page's row spec.
+  Since [Resolved #444](../appendix/resolved/ordered-page-ends-short-when-paced.md) the page sums its walks' and its
+  index's waits for their devices and ends short past a second (`PACED_BOUND`) once it covered an entry, as a walk
+  does: no walk of one partition waits that long alone.
 - **Figures.** `ScanPageFigures::ordered_pages` and `entries_ordered`, among a node's pages answered in rows.
 
 ## Design choices
@@ -99,6 +104,9 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
 - **A marked tablet is never read by an ordered page**, nor a step's entries handed out once it was marked as they were
   read.
 - **Everything a step passed over is the page's work, and every step offers its core up** (Resolved #438).
+- **The index's reads take the pace of the device the index lies on, beside its maps**, never its archives' device's
+  (Resolved #443), and **a page's waits for its devices are summed across its walks and its index**, which it ends
+  short past (Resolved #444).
 - **`ORDERED_LAYOUT_VERSION` moves with any change to an `OrderedEntry`'s archived bytes or its chunk's root.**
 - **A cluster grants bit 7 only once wire 22 is activated**, and a node ends a connection that sends kind 3 ungranted.
 
@@ -118,6 +126,8 @@ entry. Their figures on the lab are taken at M27's exit.
 | `an_ordered_page_that_cannot_be_right_hands_out_nothing` (`scan/ordered.rs`) | An entry out of order, outside its range, under another group or in another tablet is handed out |
 | `an_ordered_page_hands_out_a_placement_values_entries_in_order` (`shoal/tests/ordered_pages.rs`) | A sensor's entries between two days, a page of seventeen at a time, differ from its live rows' entries in order |
 | `a_covering_page_reads_no_partition` (`ordered_pages.rs`) | A page of entries reads a partition, resident or after a restart |
+| `an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on` (`ordered_pages.rs`) | A covering page over archives on another device takes their device's pace for its index's reads (Resolved #443) |
+| `an_ordered_page_its_device_holds_back_ends_short` (`ordered_pages.rs`) | A page of whole rows its ceiling holds back reads every row it may and never ends short (Resolved #444) |
 | `an_ordered_page_of_whole_rows_reads_them_in_order` (`ordered_pages.rs`) | A page of whole rows hands out rows other than the range's, or out of their order, resident or archived |
 | `an_ordered_page_that_cannot_be_served_is_refused_by_name` (`ordered_pages.rs`) | A wrong fingerprint, an undeclared or unknown table, two tablets or bounds in another tablet is answered |
 | `an_ordered_page_needs_the_tables_scan_grant` (`ordered_pages.rs`) | A principal granted reads and writes alone reads an ordered page |

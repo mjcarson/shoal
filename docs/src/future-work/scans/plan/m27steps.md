@@ -205,9 +205,36 @@ nodes:
     description:
       why: "Nothing has read M27's whole change as one, for defects or for what a client or a peer could reach through it."
       what: "A fresh review and a security review of the whole change, every finding reproduced and fixed or filed, and the docs swept."
+  - id: "I443"
+    title: "Item 443: an ordered page's index reads were paced by its archives' device"
+    status: done
+    needs: ["F166"]
+    docs: ["../../../appendix/resolved/ordered-index-paced-by-its-own-device.md"]
+    description:
+      why: "The index lies beside the maps on the latency root, but its pages took the pace of the device the archives are on, so on a disk's pace an SSD's index read at a disk's cost and a scan of whole rows gave up."
+      what: "A table's maps keep the pace of the device they lie on, and the index's reads take it."
+    acceptance:
+      - integration: { text: "A covering page over archives on another device takes none of their device's pace and its index's own", test: "shoal/tests/ordered_pages.rs::an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on", status: met }
+  - id: "I444"
+    title: "Item 444: an ordered page of whole rows never ended short for its device"
+    status: done
+    needs: ["F166"]
+    docs: ["../../../appendix/resolved/ordered-page-ends-short-when-paced.md"]
+    description:
+      why: "Each partition is a walk of its own, and no walk of one partition waits a second alone, so a page its device held back read on to its deadline."
+      what: "An ordered page sums its walks' and its index's waits and ends short past a second once it covered an entry."
+    acceptance:
+      - integration: { text: "A page of 24 rows on a ceiling of 32 KiB a second ends short with some of them inside four seconds, and its pages read every row once", test: "shoal/tests/ordered_pages.rs::an_ordered_page_its_device_holds_back_ends_short", status: met }
+  - id: "I445"
+    title: "Item 445: a scan's reads of its table's map are paced by its archives' device"
+    needs: ["I392"]
+    docs: ["../../../appendix/known-issues.md#445-a-scans-reads-of-its-tables-map-are-paced-and-placed-on-its-archives-device"]
+    description:
+      why: "Found beside item 443: a walk page's map reads take its archives' device's pace and a place among its reads, though the map lies on the latency root."
+      what: "A page's map reads through the maps' own device's pace and places; no gate waits on it."
   - id: "m27-exit"
     title: "M27's exit on the lab"
-    needs: ["m27-review"]
+    needs: ["m27-review", "I443", "I444"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
     description:
       why: "M27 is not delivered until X21's prices are confirmed on what was built and W7's budget is measured beside ordered scans."

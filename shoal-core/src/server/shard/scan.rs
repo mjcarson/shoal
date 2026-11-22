@@ -66,7 +66,7 @@ use crate::server::step_clock::PolledCpu;
 use crate::server::steps::Steps;
 use crate::server::tables::walk::aggregate::AggregateBody;
 use crate::server::tables::walk::rows::RowsBody;
-use crate::server::tables::walk::{PartitionBody, WalkedPartition};
+use crate::server::tables::walk::{PartitionBody, WalkedPartition, PACED_BOUND};
 use crate::shared::aggregates::{AggregateTerm, MAX_AGGREGATE_TERMS};
 use crate::server::ServerError;
 use crate::shared::identity::{BucketId, GroupId, NodeId, ShardAddr, TableId};
@@ -494,6 +494,10 @@ pub struct ScanRead {
     pub drawn: Vec<Permit>,
     /// How long it took on its shard, from its admission to its answer
     pub on_shard: Duration,
+    /// How long its tablets' walks waited for their devices together, which an ordered page of whole
+    /// rows ends short past, as a walk does (F128,
+    /// [Resolved #444](../../../../docs/src/appendix/resolved/ordered-page-ends-short-when-paced.md))
+    pub paced: Duration,
     /// Each group its tablets are in and its boundary, the copy's applied index at the page's
     /// admission once its waits were done, ascending by group; none on a standalone node
     /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
@@ -1024,6 +1028,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             tablets_empty: (self.mine.len() - self.read.len()) as u32,
             drawn: Vec::new(),
             on_shard: Duration::ZERO,
+            paced: Duration::ZERO,
             // what a cluster's answer says of its groups, and of each tablet's (F152)
             groups: std::mem::take(&mut self.groups),
             tablet_groups: self.copies.iter().map(|(tablet, group, _)| (*tablet, *group)).collect(),
@@ -1298,6 +1303,11 @@ impl<D: ShoalDatabase> PageTask<D> {
                     }
                 }
             }
+            // a page its devices have held back its bound ends short at what it covered, before the step's
+            // entries, as a scan's walk does (F128, Resolved #444)
+            if covered.is_some() && Self::ordered_paced_out(page, pace.as_ref()) {
+                break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+            }
             for at in 0..range.len() {
                 if whole_rows {
                     // the entry's partition walked where it lies, its rows through the page's row spec
@@ -1336,6 +1346,11 @@ impl<D: ShoalDatabase> PageTask<D> {
                 // a bound met after an entry ends the page past it
                 if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
                     break 'steps OrderedRead::Stopped(ended);
+                }
+                // and so does a second's wait for its devices, its index's reads and its walks of whole rows
+                // together, which no walk of one partition meets alone (F128, Resolved #444)
+                if Self::ordered_paced_out(page, pace.as_ref()) {
+                    break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
                 }
             }
             match range.resume() {
@@ -1419,6 +1434,21 @@ impl<D: ShoalDatabase> PageTask<D> {
             ))),
             (OrderedRead::Walk(refusal), None) => Err(Stop::Refused(refusal)),
         }
+    }
+
+    /// Whether an ordered page has waited a walk's bound for its devices, its index's reads and its walks
+    /// of whole rows together, so it ends short at what it covered: each walk of one partition waits less
+    /// than its own bound, and only the page sees them all (F128,
+    /// [Resolved #444](../../../../docs/src/appendix/resolved/ordered-page-ends-short-when-paced.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page so far, its walks' waits in it
+    /// * `pace` - Its pace through the device its index lies on
+    fn ordered_paced_out(page: &ScanRead, pace: Option<&PagePace>) -> bool {
+        // its index's reads' waits and its walks' together, against the bound a walk ends short at
+        let index = pace.map_or(Duration::ZERO, PagePace::waited);
+        page.paced.saturating_add(index) >= PACED_BOUND
     }
 
     /// The bound an ordered page has met, if it has met one, its entries gathered and not yet placed
@@ -1672,6 +1702,8 @@ impl<D: ShoalDatabase> PageTask<D> {
     async fn take(&mut self, page: &mut ScanRead, mut read: WalkPage) -> Result<Option<u64>, Stop> {
         page.tablets_read += 1;
         page.work = page.work.saturating_add(read.bytes).saturating_add(read.passed);
+        // its waits for its device, which an ordered page sums across its walks (Resolved #444)
+        page.paced = page.paced.saturating_add(read.paced);
         page.from_memory = page.from_memory.saturating_add(read.from_memory);
         page.from_archives = page.from_archives.saturating_add(read.from_archives);
         // where the tablet's page stopped inside a partition is where the page did

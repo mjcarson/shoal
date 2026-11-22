@@ -687,7 +687,9 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
     }
 
     /// Give every table's archives the pace of the device they are on, and the slot this shard
-    /// counts its foreground reads in there ([F119](../../../docs/src/features/scan-pacing.md))
+    /// counts its foreground reads in there ([F119](../../../docs/src/features/scan-pacing.md)), and
+    /// its maps the pace of the device they lie on, which its order index's reads take
+    /// ([Resolved #443](../../../docs/src/appendix/resolved/ordered-index-paced-by-its-own-device.md))
     ///
     /// # Arguments
     ///
@@ -699,6 +701,10 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
             let ArchiveMapKinds::FileSystem(fs_map) = map;
             if let Some(pace) = paces.of(&fs_map.archive_dir()) {
                 fs_map.set_pace(pace, slot);
+            }
+            // and its maps by theirs, the same pace where both roots are on one device
+            if let Some(pace) = paces.of(&fs_map.maps_dir()) {
+                fs_map.set_maps_pace(pace);
             }
         }
     }

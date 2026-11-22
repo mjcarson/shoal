@@ -1954,6 +1954,12 @@ cargo test -p shoal --test ordered_scans shql_scan_under
 cargo test -p shoal --test ordered_pages a_page_passing_over_removals_is_held_to_its_work
 cargo test -p shoal --test declared_order
 cargo test -p shoal-client --lib a_spreads_tablets_share_their_pages
+# and what M27's exit found (Resolved #443, #444): an ordered page's index reads paced by the device its table's maps lie
+# on, never its archives', the archives on a second device (`/dev/shm` unless SHOAL_SECOND_DEVICE_DIR names one; the row
+# skips by name without one), and a page of whole rows its device holds back ending short past a second; item 445, a
+# scan's reads of its map paced by its archives' device, is the same mistake left open
+cargo test -p shoal --test ordered_pages -- an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on \
+    an_ordered_page_its_device_holds_back_ends_short
 # and the bench's ordered kind (F168): `--order-tables <Table>` arms `order/{Table}[/rows][/c{n}]/none` of ordered scans of
 # one placement value after another, drawn from the preload's rows (`DatasetRow::placement_clause`, `ShqlLiteral`,
 # `TableSource::placements`), `--order-rows` for whole rows; the `scan` event reads a declared table in order. bench-dataset's
@@ -3122,7 +3128,9 @@ go through `shoal`.**
   hello's last) is judged once, at its accept, beside scans**, and the read relay ends a connection that sends kind 3
   ungranted, since a build before it ends one that names it. An ordered page reads **one tablet's range of its table's
   order index**, between encodings of that tablet, **never a tablet marked for its entries to be made again** (F165,
-  refused `Unavailable`), its index's pages paced by the archive map's device after each step, and its position the
+  refused `Unavailable`), its index's pages paced by ~~the archive map's device~~ **the device its maps lie on, never its
+  archives'** (`ArchiveMap::maps_pace`, Resolved #443) after each step, **its waits summed across its walks and its
+  index** and the page ended short past a second (Resolved #444), and its position the
   last encoding it covered. **`ORDERED_LAYOUT_VERSION` moves with any change to an `OrderedEntry`'s archived bytes.**
   Wire 22
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks

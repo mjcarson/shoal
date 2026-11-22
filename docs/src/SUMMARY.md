@@ -747,6 +747,8 @@
   - [439. A client's ordered scan's edges](appendix/resolved/ordered-stream-edges.md)
   - [440. Five edges of the declared order](appendix/resolved/ordered-scan-review-edges.md)
   - [442. A spread's ordered scan held a page a tablet](appendix/resolved/ordered-spread-shares-its-pages.md)
+  - [443. An ordered page's index paced by its archives' device](appendix/resolved/ordered-index-paced-by-its-own-device.md)
+  - [444. An ordered page of whole rows never ended short](appendix/resolved/ordered-page-ends-short-when-paced.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

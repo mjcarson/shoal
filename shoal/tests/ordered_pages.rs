@@ -11,7 +11,8 @@ use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::{Errors, Shoal};
 use shoal::shared::auth::Credentials;
-use shoal::server::conf::Auth;
+use shoal::server::conf::{Auth, Scans};
+use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest, WalkAnswer};
 use shoal::shared::grants::Privileges;
 use shoal::shared::identity::TableId;
 use shoal::shared::ordered::{ordered_fingerprint, OrderedEntry, OrderedSpec};
@@ -32,7 +33,7 @@ use shoal::tables::PersistentUnsortedTable;
 use shoal::ShoalPool;
 use shoal_derive::{db, ShoalUnsortedTable};
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
@@ -451,6 +452,164 @@ async fn an_ordered_page_of_whole_rows_reads_them_in_order() -> Result<(), TestE
     let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
     let (rows, _) = rows_of(&client, &bounds(5, None, true), 40).await?;
     assert_eq!(rows, want(5, 0..200));
+    pool.exit()?;
+    Ok(())
+}
+
+/// A directory on another device than a test's own, for its archives: under `SHOAL_SECOND_DEVICE_DIR`, or
+/// `/dev/shm`'s, none where neither is on another device
+///
+/// # Arguments
+///
+/// * `beside` - The test's own directory
+fn second_device_dir(beside: &tempfile::TempDir) -> Option<tempfile::TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    // a root named for it, or the host's shared memory, which takes direct reads since Linux 6.6
+    let root = std::env::var_os("SHOAL_SECOND_DEVICE_DIR").map_or_else(|| "/dev/shm".into(), std::path::PathBuf::from);
+    let dir = tempfile::TempDir::new_in(&root).ok()?;
+    let device = |path: &std::path::Path| std::fs::metadata(path).map(|meta| meta.dev()).ok();
+    // only another device than the test's own is any use
+    (device(dir.path())? != device(beside.path())?).then_some(dir)
+}
+
+/// How many of a tablet's partitions are resident, by a driver's walk of it, which nothing paces
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `tablet` - The tablet
+async fn resident_in(client: &Client, tablet: u16) -> u32 {
+    let (mut resident, mut after) = (0, None);
+    loop {
+        let request = AdminRequest {
+            op: Uuid::new_v4(),
+            expected_version: 0,
+            kind: AdminKind::Walk {
+                table: "Reading".to_string(),
+                tablet,
+                low: None,
+                high: None,
+                after,
+                limit: None,
+                bytes: None,
+                at_least: None,
+                class: None,
+                fields: None,
+            },
+        };
+        let answer: WalkAnswer = match client.admin(&request).await.expect("an answer").outcome {
+            Ok(AdminOutcome::Read(json)) => serde_json::from_value(json).expect("a walk's answer"),
+            other => panic!("a walk of tablet {tablet} was refused: {other:?}"),
+        };
+        resident += answer.resident;
+        // the cursor is the last key a page handed out
+        match answer.next {
+            Some(next) => after = Some(next),
+            None => return resident,
+        }
+    }
+}
+
+/// An ordered page's reads of its index are paced by the device the index lies on, beside its table's maps,
+/// never by the device its archives are on: a covering page over a node whose archives are on another device
+/// takes its index's bytes from its maps' device's pace, and none from its archives'
+/// ([Resolved #443](../../docs/src/appendix/resolved/ordered-index-paced-by-its-own-device.md))
+#[tokio::test]
+async fn an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on() -> Result<(), TestError> {
+    use std::os::unix::fs::MetadataExt;
+    let temp_dir = utils::test_dir();
+    // the archives on a device of their own, the maps and the index on the test's
+    let Some(archives) = second_device_dir(&temp_dir) else {
+        eprintln!("skipped: no directory on a second device beside {} (SHOAL_SECOND_DEVICE_DIR)", temp_dir.path().display());
+        return Ok(());
+    };
+    let conf = || {
+        let mut conf = utils::build_config(&temp_dir);
+        conf.storage.default.filesystem.throughput_sensitive.path = archives.path().into();
+        conf
+    };
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
+    let model = write(&client).await?;
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // the rows archived by the next start's merge, the index read from its runs
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
+    let device = |path: &std::path::Path| std::fs::metadata(path).expect("a root").dev();
+    let pace_of = |device: u64| pool.scan_paces().into_iter().find(|pace| pace.device() == device);
+    let archived = pace_of(device(archives.path())).expect("the archives' device's pace");
+    let before = archived.idle_bytes();
+    let (entries, answers) = entries_of(&client, &bounds(4, None, false), 50).await?;
+    assert_eq!(entries, expected(&model, 4, 0..200));
+    for answer in &answers {
+        assert_eq!(answer.partitions_read, 0, "{answer:?}");
+    }
+    // nothing of the archives' device was taken for pages that read only the index
+    assert_eq!(archived.idle_bytes(), before, "the archives' device paced the index's reads");
+    // and the index's own device paced them
+    let maps = pace_of(device(temp_dir.path())).expect("a pace of the device the index lies on");
+    assert!(maps.idle_bytes() > 0, "the index's reads took nothing of its device");
+    pool.exit()?;
+    Ok(())
+}
+
+/// An ordered page of whole rows its device holds back ends short once it has waited a second for it, at the
+/// last row it handed out, as every scan's page does, and the pages after it read on from there: its walks of
+/// each partition, and its index's reads, wait for it together
+/// ([Resolved #444](../../docs/src/appendix/resolved/ordered-page-ends-short-when-paced.md))
+#[tokio::test]
+async fn an_ordered_page_its_device_holds_back_ends_short() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // sensor 7's twenty-four days, each row some 8 KiB, written at the node's own pace
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_config(&temp_dir)).await?;
+    let mut want = Vec::new();
+    for day in 0..24u32 {
+        let row = Reading {
+            sensor: 7,
+            day,
+            value: i64::from(day),
+            note: format!("{day:08x}").repeat(1_024),
+        };
+        client.send_one(row.clone()).await?;
+        want.push(row);
+    }
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // started again with a ceiling a page waits for, every shard loop evicting what has been compacted
+    let mut conf = utils::build_config(&temp_dir).scans(Scans::default().ceiling(32 << 10).trickle(32 << 10));
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    let spec = bounds(7, None, true);
+    let tablet = spec.tablet().expect("a tablet");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while resident_in(&client, tablet).await > 0 {
+        assert!(Instant::now() < deadline, "the rows never left memory");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // a page that may take every row and twenty seconds ends once it has waited a second, with some rows
+    let mut page = ordered_page(&spec, TableId::of("Reading"), &[], 24);
+    page.deadline_ms = 20_000;
+    let started = Instant::now();
+    let (answer, body) = client.ask_scan_page(&page).await?;
+    let took = started.elapsed();
+    answer.check_against(&page, page.body_bound()).expect("the answer is its page's");
+    let rows = RowsPage::<Reading>::read_ordered(body, &expect_of(&answer)).expect("rows a client reads");
+    let mut got = rows.into_rows().expect("its rows");
+    assert!(!got.is_empty() && got.len() < want.len(), "{} rows in {took:?}: {answer:?}", got.len());
+    assert_eq!(answer.ended, ScanEnded::Deadline, "{answer:?}");
+    assert!(took < Duration::from_secs(4), "the page took {took:?} for {} rows", got.len());
+    // and the pages after it read on from its position, every row once and in order
+    let mut position = answer.cursor().expect("a cursor").position;
+    loop {
+        let page = ordered_page(&spec, TableId::of("Reading"), &position, 24);
+        let (answer, body) = client.ask_scan_page(&page).await?;
+        answer.check_against(&page, page.body_bound()).expect("the answer is its page's");
+        got.extend(RowsPage::<Reading>::read_ordered(body, &expect_of(&answer)).expect("rows").into_rows().expect("its rows"));
+        match answer.cursor() {
+            Some(cursor) => position = cursor.position,
+            None => break,
+        }
+    }
+    assert_eq!(got, want);
     pool.exit()?;
     Ok(())
 }

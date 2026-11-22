@@ -1102,6 +1102,10 @@ pub struct ArchiveMap {
     /// foreground reads in there; set once the shard's tables are made, and never on a node that
     /// answers no scans ([F119](../../../../../../docs/src/features/scan-pacing.md))
     pace: OnceCell<(Arc<TablePace>, usize)>,
+    /// The pace of the device this table's maps lie on, which its order index lies beside and whose
+    /// reads take it, another device's than its archives' where the roots are apart; set with `pace`
+    /// ([Resolved #443](../../../../../../docs/src/appendix/resolved/ordered-index-paced-by-its-own-device.md))
+    maps_pace: OnceCell<Arc<TablePace>>,
     /// Whether this table's merges write fields records, which its shard sets once it has its map:
     /// a standalone node's always, a cluster node's once the fields wire is activated, and a map no
     /// shard set never ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
@@ -1179,6 +1183,7 @@ impl ArchiveMap {
             order: RefCell::new(None),
             order_encoder: Cell::new(None),
             pace: OnceCell::new(),
+            maps_pace: OnceCell::new(),
             fields_gate: OnceCell::new(),
             usage: RefCell::new(usage),
             archive_bytes: RefCell::new(state.archive_bytes.into_iter().collect()),
@@ -1712,6 +1717,24 @@ impl ArchiveMap {
         let _ = self.pace.set((pace, slot));
     }
 
+    /// Give this map the pace of the device its own files lie on, which its order index's reads take
+    /// (Resolved #443)
+    ///
+    /// # Arguments
+    ///
+    /// * `pace` - The pace of the device the map's directory is on
+    pub fn set_maps_pace(&self, pace: Arc<TablePace>) {
+        // set once as the shard's tables are made, so a second is the same device's again
+        let _ = self.maps_pace.set(pace);
+    }
+
+    /// The pace of the device this table's maps and its order index lie on, if this node paces its scans
+    /// (Resolved #443)
+    #[must_use]
+    pub fn maps_pace(&self) -> Option<&Arc<TablePace>> {
+        self.maps_pace.get()
+    }
+
     /// Tell this map whether its merges may write fields records, once its shard has its map (F155)
     ///
     /// # Arguments
@@ -1763,6 +1786,12 @@ impl ArchiveMap {
     #[must_use]
     pub fn archive_dir(&self) -> PathBuf {
         self.conf.get_archive_path(&self.table_name)
+    }
+
+    /// Where this table's maps are, and its order index beside them (Resolved #443)
+    #[must_use]
+    pub fn maps_dir(&self) -> PathBuf {
+        self.conf.get_archive_map_path(&self.table_name)
     }
 
     /// Read a whole partition by its key, which has to be in the map

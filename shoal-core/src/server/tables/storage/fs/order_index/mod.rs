@@ -954,11 +954,13 @@ impl OrderIndex {
         *self.map.borrow_mut() = Some(map);
     }
 
-    /// The pace of the device the index lies on, if its node paces its scans (F166)
+    /// The pace of the device the index lies on, beside its table's maps, if its node paces its scans
+    /// (F166): never its archives' device's, which is another where the roots are apart
+    /// ([Resolved #443](../../../../../../../docs/src/appendix/resolved/ordered-index-paced-by-its-own-device.md))
     #[must_use]
     pub fn pace(&self) -> Option<std::sync::Arc<crate::server::scans::TablePace>> {
         let map = self.map.borrow().as_ref()?.upgrade()?;
-        map.pace().cloned()
+        map.maps_pace().cloned()
     }
 
     /// Count entries a scrub found disagreeing with their rows (F165)
