@@ -38469,6 +38469,279 @@ async fn the_index_is_carried_by_an_install_a_drop_and_a_scrub() -> Result<(), F
     Ok(())
 }
 
+/// A client of the ordered schema routing by topology, once a pushed frame places something, as a scan of
+/// a cluster needs (F167)
+///
+/// # Arguments
+///
+/// * `addr` - The node it connects to first
+async fn ordered_routed(addr: &str) -> Result<Shoal<cluster::schema::OrderDbClient>, FixtureError> {
+    let client = Shoal::<cluster::schema::OrderDbClient>::builder()
+        .endpoint(addr)
+        .routing(Routing::Topology)
+        .build()
+        .await?;
+    // a frame that places something
+    let mut seen = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        seen = tokio::time::timeout(Duration::from_secs(30), client.topology_changed(seen))
+            .await
+            .map_err(|_| FixtureError::NotReady("the client was pushed no topology".to_string()))??;
+        if client.topology().is_some_and(|frame| !frame.placement.is_empty()) {
+            return Ok(client);
+        }
+        if Instant::now() > deadline {
+            return Err(FixtureError::NotReady("the client was pushed no placed topology".to_string()));
+        }
+    }
+}
+
+/// Write some sensors' days of readings through one node, every write acknowledged, and say what they left
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `sensors` - The sensors
+/// * `days` - The days of each
+async fn write_ordered_readings(
+    cluster: &Cluster,
+    sensors: u64,
+    days: u32,
+) -> Result<std::collections::BTreeMap<(u64, u32), i64>, FixtureError> {
+    use cluster::schema::Reading;
+    let client = ordered_client(cluster.node(0).endpoints.client).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let mut model = std::collections::BTreeMap::new();
+    for sensor in 0..sensors {
+        for step in 0..days {
+            let day = (step * 13) % days;
+            let value = i64::from(day) * 3 + sensor as i64;
+            client.send_one(Reading { sensor, day, value }).await.map_err(ok)?;
+            model.insert((sensor, day), value);
+        }
+    }
+    Ok(model)
+}
+
+/// A sensor's entries as the model holds them, in day order
+///
+/// # Arguments
+///
+/// * `model` - What the writes left
+/// * `sensor` - The sensor
+fn ordered_entries_of(
+    model: &std::collections::BTreeMap<(u64, u32), i64>,
+    sensor: u64,
+) -> Vec<cluster::schema::ReadingEntry> {
+    model
+        .range((sensor, 0)..(sensor + 1, 0))
+        .map(|((sensor, day), value)| cluster::schema::ReadingEntry {
+            sensor: *sensor,
+            day: *day,
+            value: *value,
+        })
+        .collect()
+}
+
+/// A cluster's ordered scan reads a placement value's entries in order from its copies, at `Quorum` and at
+/// `One`, a page of a few at a time, and a checkpoint resumed on a fresh client hands out exactly the rest
+/// ([F167](../../docs/src/features/client-ordered-scan.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_scan_reads_a_clusters_placement_value_in_order() -> Result<(), FixtureError> {
+    use cluster::schema::{ReadingPlacement, ReadingScan};
+    use shoal::shared::protocol::read::ReadLevel;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .schema("ordered")
+        .start()
+        .await?;
+    activate_newest(&mut cluster)?;
+    let model = write_ordered_readings(&cluster, 6, 120).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let client = ordered_routed(&cluster.node(1).endpoints.client.to_string()).await?;
+    for (sensor, level) in [(0u64, ReadLevel::Quorum), (3, ReadLevel::One), (5, ReadLevel::Quorum)] {
+        let mut stream = client
+            .ordered(ReadingScan::under(ReadingPlacement { sensor }))
+            .level(level)
+            .page(7, 0, 0)
+            .start()
+            .await
+            .map_err(ok)?;
+        let mut got = Vec::new();
+        while let Some(entry) = stream.next().await {
+            got.push(entry.map_err(ok)?);
+        }
+        assert_eq!(got, ordered_entries_of(&model, sensor), "sensor {sensor} at {level:?}");
+        assert!(stream.stats().pages >= 17, "{:?}", stream.stats());
+    }
+    // part way, a checkpoint, and the rest on a fresh client
+    let mut stream = client
+        .ordered(ReadingScan::under(ReadingPlacement { sensor: 2 }))
+        .level(ReadLevel::Quorum)
+        .page(9, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    let mut got = Vec::new();
+    for _ in 0..50 {
+        got.push(stream.next().await.expect("an entry").map_err(ok)?);
+    }
+    let token = stream.checkpoint();
+    drop(stream);
+    let fresh = ordered_routed(&cluster.node(2).endpoints.client.to_string()).await?;
+    let mut resumed = fresh
+        .ordered(ReadingScan::under(ReadingPlacement { sensor: 2 }))
+        .resume_from(&token)
+        .map_err(ok)?
+        .start()
+        .await
+        .map_err(ok)?;
+    while let Some(entry) = resumed.next().await {
+        got.push(entry.map_err(ok)?);
+    }
+    assert_eq!(got, ordered_entries_of(&model, 2));
+    Ok(())
+}
+
+/// A cluster answers no ordered page before its ordered pages' wire version is activated, and answers one
+/// once it is (F166, F167)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_answers_no_ordered_page_before_its_activation() -> Result<(), FixtureError> {
+    use cluster::schema::{ReadingPlacement, ReadingScan};
+    use shoal::shared::protocol::{LISTING_WIRE_VERSION, ORDERED_WIRE_VERSION};
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .schema("ordered")
+        .start()
+        .await?;
+    activate_to(&mut cluster, LISTING_WIRE_VERSION)?;
+    let model = write_ordered_readings(&cluster, 2, 40).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // below the version no connection is granted ordered pages, and the scan is refused
+    let client = ordered_routed(&cluster.node(1).endpoints.client.to_string()).await?;
+    let below = match client.ordered(ReadingScan::under(ReadingPlacement { sensor: 1 })).start().await {
+        Ok(mut stream) => stream.next().await,
+        Err(error) => Some(Err(error)),
+    };
+    assert!(matches!(below, Some(Err(_))), "an ordered scan below its wire version was answered {below:?}");
+    // once it is activated a fresh client's scan reads every entry
+    activate_to(&mut cluster, ORDERED_WIRE_VERSION)?;
+    let fresh = ordered_routed(&cluster.node(1).endpoints.client.to_string()).await?;
+    let mut stream = fresh
+        .ordered(ReadingScan::under(ReadingPlacement { sensor: 1 }))
+        .start()
+        .await
+        .map_err(ok)?;
+    let mut got = Vec::new();
+    while let Some(entry) = stream.next().await {
+        got.push(entry.map_err(ok)?);
+    }
+    assert_eq!(got, ordered_entries_of(&model, 1));
+    Ok(())
+}
+
+/// An ordered scan with a copy of its tablet killed part way goes on from the copies left, every entry once
+/// and in order (F167)
+///
+/// Three nodes at a factor of three, its pages read from any voter's copy in pages of five; node two is
+/// killed after forty entries, whichever copy the scan was reading, so its next pages are asked of a copy
+/// that is there or refused and asked again of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_scan_survives_a_copy_killed_under_it() -> Result<(), FixtureError> {
+    use cluster::schema::{ReadingPlacement, ReadingScan};
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::scan_lanes::Prefer;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .schema("ordered")
+        .write_timeout(Duration::from_secs(2))
+        .query_deadline(Duration::from_secs(3))
+        .detector_interval_ms(200)
+        .start()
+        .await?;
+    activate_newest(&mut cluster)?;
+    let model = write_ordered_readings(&cluster, 3, 200).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let client = ordered_routed(&cluster.node(0).endpoints.client.to_string()).await?;
+    let mut stream = client
+        .ordered(ReadingScan::under(ReadingPlacement { sensor: 1 }))
+        .level(ReadLevel::One)
+        .copies(Prefer::Voters)
+        .page(5, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    let mut got = Vec::new();
+    for _ in 0..40 {
+        got.push(stream.next().await.expect("an entry").map_err(ok)?);
+    }
+    // a copy killed under the scan, which goes on from the others
+    cluster.kill(2)?;
+    while let Some(entry) = stream.next().await {
+        got.push(entry.map_err(ok)?);
+    }
+    assert_eq!(got, ordered_entries_of(&model, 1));
+    Ok(())
+}
+
+/// An ordered scan whose tablet's set moves onto a spare part way goes on from the set as it is, every
+/// entry once and in order (F167)
+///
+/// Three placed nodes and a spare at a factor of three. Sensor 1's readings are scanned at `Quorum` five a
+/// page; after forty entries the set holding its tablet moves off node two onto the spare, and the scan reads
+/// on to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_scan_survives_a_move_of_its_tablet() -> Result<(), FixtureError> {
+    use cluster::schema::{Reading, ReadingPlacement, ReadingScan};
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::traits::PartitionKeySupport;
+    let mut cluster = three_placed_one_spare(
+        Cluster::builder()
+            .schema("ordered")
+            .write_timeout(Duration::from_secs(2))
+            .query_deadline(Duration::from_secs(3))
+            .retire_after(Duration::from_secs(1))
+            .catchup_lag(0)
+            .migration_timeout(Duration::from_secs(300))
+            .detector_interval_ms(200),
+    )
+    .await?;
+    activate_newest(&mut cluster)?;
+    let model = write_ordered_readings(&cluster, 2, 200).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // the fixture names a tablet by a note's key: one whose tablet is sensor 1's
+    let sensor_tablet = shoal::shared::placement::tablet_of(Reading::get_partition_key_from_values(&(1, 0)));
+    let key = (0..1_000_000u64)
+        .find(|key| tablet_of(*key) == sensor_tablet)
+        .ok_or_else(|| FixtureError::NotReady("no note key falls in the sensor's tablet".to_string()))?;
+    let (_, leader) = wait_group_leader(&mut cluster, "Reading", key)?;
+    let client = ordered_routed(&cluster.node(0).endpoints.client.to_string()).await?;
+    let mut stream = client
+        .ordered(ReadingScan::under(ReadingPlacement { sensor: 1 }))
+        .level(ReadLevel::Quorum)
+        .page(5, 0, 0)
+        .start()
+        .await
+        .map_err(ok)?;
+    let mut got = Vec::new();
+    for _ in 0..40 {
+        got.push(stream.next().await.expect("an entry").map_err(ok)?);
+    }
+    // the set moves off node two onto the spare, asked of its leader as an operator would
+    let op = move_as_process(&mut cluster, leader, key, 2, 3)?;
+    let record = wait_move_done_via(&mut cluster, leader, op, Duration::from_secs(150))?;
+    assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
+    while let Some(entry) = stream.next().await {
+        got.push(entry.map_err(ok)?);
+    }
+    assert_eq!(got, ordered_entries_of(&model, 1));
+    Ok(())
+}
+
 /// Every copy of a declared table keeps its order index at apply, a colliding insert is refused by
 /// name on every copy and never reaches an archive, and a copy killed and started again comes back
 /// with an index that agrees with its rows (F164)

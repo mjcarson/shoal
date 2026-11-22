@@ -688,3 +688,43 @@ fn a_client_compiles_a_declared_order_and_its_scan() {
     }
     assert_eq!(Reading::SPREAD, 2);
 }
+
+/// A client with no engine reads a declared table in order: its entries and its whole rows, merged over a
+/// spread, checkpointed and resumed ([F167](../../docs/src/features/client-ordered-scan.md))
+#[test]
+fn a_client_scans_a_declared_order() {
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::{Errors, Shoal};
+    use shoal_client_check::{OrderCheckDbClient, ReadingEntry, ReadingOrder, ReadingPlacement, ReadingScan};
+    /// Every way a client reads a declared order, never run
+    async fn read(client: &Shoal<OrderCheckDbClient>) -> Result<usize, Errors> {
+        // a sensor's entries between two days, at `Quorum`
+        let scan = ReadingScan::under(ReadingPlacement { sensor: 7 }).from(ReadingOrder { day: 307 });
+        let mut entries = client.ordered(scan).level(ReadLevel::Quorum).page(50, 0, 0).start().await?;
+        let mut read = 0;
+        while let Some(entry) = entries.next().await {
+            let entry: ReadingEntry = entry?;
+            let _ = (entry.sensor, entry.day, entry.value);
+            read += 1;
+        }
+        // its checkpoint resumed, and the same sensor's whole rows
+        let token = entries.checkpoint();
+        drop(entries);
+        let mut rest = client
+            .ordered(ReadingScan::under(ReadingPlacement { sensor: 7 }).from(ReadingOrder { day: 307 }))
+            .resume_from(&token)?
+            .start()
+            .await?;
+        while rest.next().await.is_some() {
+            read += 1;
+        }
+        drop(rest);
+        let mut rows = client.ordered_rows(ReadingScan::under(ReadingPlacement { sensor: 7 }).rows())?.start().await?;
+        while let Some(row) = rows.next().await {
+            let _ = row?.value;
+            read += 1;
+        }
+        Ok(read)
+    }
+    let _ = read;
+}

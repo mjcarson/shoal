@@ -1936,6 +1936,11 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 the_index_is_carr
 # readers (`OrderedPage::read`, `RowsPage::read_ordered`), and the pages raw against a node in process
 cargo test -p shoal-proto --lib -- shared::ordered:: scan::ordered:: an_ordered_page_reads_one_tablets_range
 cargo test -p shoal --test ordered_pages
+# a client's ordered scan (F167): `client.ordered(ReadingScan::under(..))` and `client.ordered_rows(scan.rows())`, a scan
+# of each tablet the value spreads over through the scan driver, merged by encoding with every tablet not finished holding
+# its next in hand; its checkpoint a token of kind 3 whose cursors hold each tablet's bytes and the last encoding's rest
+cargo test -p shoal --test ordered_scans
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_ordered_scan a_cluster_answers_no_ordered_page
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -3202,6 +3207,12 @@ go through `shoal`.**
   partial is held to its page's terms and its table's field kinds before anything is folded** (`Partial::from_answer`),
   **and handed out once, where a scan of rows hands a page out**, so a checkpoint covers exactly what was folded and a
   caller that resumes keeps its total beside it; `Scan::total` folds every page left
+- Since [F167](docs/src/features/client-ordered-scan.md) `client.ordered(ReadingScan::under(placement).from(..).to(..))`
+  reads one placement value of a declared table in its declared order (`client/scans/ordered.rs`), its entries or, by
+  `ordered_rows`, its whole rows: **a scan of each tablet the value spreads over, one tablet a scan, through the scan
+  driver**, so routing, floors, barriers and refusals are a scan's; **no entry is handed out while a tablet not finished
+  has none in hand**, and one at or before the last handed out ends the scan; its checkpoint's cursors are **each its
+  own tablet's bytes and the last encoding's rest**
 - Since [F75](docs/src/features/client-cancel.md) a result stream that ends before its answers
   are all in - dropped, timed out, or failed - cancels what it is still owed on every connection
   that owes it (`client/cancel.rs`, `cancel_owed`). A pooled connection's write half is shared

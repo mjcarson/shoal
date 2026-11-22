@@ -31,6 +31,9 @@
 //! ([F153](../../../docs/src/features/cluster-scan-driver.md), `scans/cluster.rs`).
 
 mod cluster;
+pub mod ordered;
+
+pub use ordered::{OrderedBuilder, OrderedStream};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -58,6 +61,7 @@ use shoal_proto::shared::placement::{tablet_of, TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::listing::{listing_fingerprint, ListedObject};
+use shoal_proto::shared::ordered::OrderedSpec;
 use shoal_proto::shared::protocol::scan::{
     ListingPage, PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
     ScanPage, ScanTarget, ScanToken, TabletSet, TokenError, CLIENT_CAP_SCANS, CLIENT_CAP_SCAN_AGGREGATES,
@@ -544,6 +548,10 @@ enum PageReader<T> {
         fn(&ScanAnswer, &[AggregateTerm], fn(u16) -> Option<AggregateKind>) -> Result<Vec<T>, Errors>,
         fn(u16) -> Option<AggregateKind>,
     ),
+    /// An ordered page's: its body held to the range its page read, from inclusive and to exclusive, by the
+    /// second and third ([F167](../../../../docs/src/features/client-ordered-scan.md))
+    #[allow(clippy::type_complexity)]
+    Ordered(fn(AlignedVec, &PageExpect, &[u8], &[u8]) -> Result<Vec<T>, Errors>),
 }
 
 impl<T> Clone for PageReader<T> {
@@ -569,6 +577,9 @@ impl<T> PageReader<T> {
             PageReader::Rows(read) => read(bytes, expect),
             PageReader::Aggregate(..) => Err(Errors::Config(
                 "an aggregate's page has no body to read rows from".to_owned(),
+            )),
+            PageReader::Ordered(..) => Err(Errors::Config(
+                "an ordered page's body is read with the range its page read".to_owned(),
             )),
         }
     }
@@ -2136,6 +2147,12 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         // an aggregate's answer is read from its frame, held to the terms its page asked (F156)
         if let PageReader::Aggregate(read, kind_of) = self.read {
             return read(answer, &page.terms, kind_of);
+        }
+        // an ordered page's body is held to the range it read: its bounds, past the position it carried (F167)
+        if let PageReader::Ordered(read) = self.read {
+            let spec = OrderedSpec::decode(&page.spec).map_err(|why| Errors::Protocol(ProtocolError::MalformedScan(why)))?;
+            let position = page.cursors.first().map(|cursor| cursor.position.as_slice()).unwrap_or_default();
+            return read(body, &expect, &spec.from(position), &spec.upper);
         }
         self.read.read(answer.body, body, &expect)
     }

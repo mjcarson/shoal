@@ -226,7 +226,7 @@ M27's plan, approved with the user, fixed what this page named in outline:
 | The direction | **Ascending alone.** A schema reverses a field with `order = desc`; a reverse scan needs a reverse walk of the index, which F162 has not |
 | The page | A scan page of target kind 3 naming the table, one tablet a page, its bounds in its spec section, its cursor's key the tablet's first and its position the last encoding handed out. Its answer is entries in chunks of kind 5, `OrderedEntry`, pinned by `ORDERED_LAYOUT`, or with `rows` the rows body in the index's order. **Built 2026-11-22** as [F166](../../features/ordered-pages.md): the position is the last encoding covered, handed out or passed over; the row spec rides the ordered spec; a chunk of kind 5 is a `GetRows` of entries, a group an entry |
 | The gate | Sent only on a connection granted capability bit 7, the hello's last free one, which a cluster grants once wire 22, `ORDERED_WIRE_VERSION`, is activated: a node of an older build ends a connection that names target kind 3 |
-| The merge | The client's, a page held a stream; its token the last encoding handed out, each tablet resumed past it |
+| The merge | The client's, a page held a stream; its token the last encoding handed out, each tablet resumed past it. **Built 2026-11-22** as [F167](../../features/client-ordered-scan.md): a scan a tablet through the scan driver, merged by `client.ordered`, whose checkpoint is a token of kind 3 with a cursor a tablet at its own bytes and the last encoding's rest |
 | By name | SHQL's `SCAN <Table> UNDER .. FROM .. TO ..`, which shoalctl's query tab pages; the bench's ordered kind |
 
 ### What stays as it is

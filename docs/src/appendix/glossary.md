@@ -904,6 +904,10 @@ partition's identity and its *cover*, the bytes of the fields `#[shoal(cover)]` 
 order encoding's hash below N, and an ordered scan of the value merges its buckets' tablets
 ([F163](../features/declared-order.md)).
 
+**Ordered scan** — A client's read of one placement value of a declared table in its declared order,
+`client.ordered(..)` for entries or `client.ordered_rows(..)` for whole rows: a scan of each tablet the value spreads
+over, merged by encoding, its checkpoint the last encoding handed out ([F167](../features/client-ordered-scan.md)).
+
 **Ordered page** — A scan page of target kind 3: one tablet's range of a declared table's order index, from a lower
 encoding to an upper, answered in its entries (an `OrderedEntry` each, chunk kind 5) or its whole rows, in the index's
 order, its position the last encoding it covered ([F166](../features/ordered-pages.md)).

@@ -593,8 +593,28 @@ A scan needs the `scan` privilege on its table, which `read` does not imply. **A
 is not a scan**: it is refused `InvalidRequest`
 ([Resolved #381](../appendix/resolved/empty-get-refused.md)).
 
-Only a standalone node answers scans today. A cluster's are
-[M25](../future-work/scans/milestones.md)'s.
+~~Only a standalone node answers scans today. A cluster's are
+[M25](../future-work/scans/milestones.md)'s.~~ A cluster answers them since M25, to a client routing by topology.
+
+### Ordered scans
+
+A table that declares an order ([F163](../features/declared-order.md)) is read in that order by `client.ordered`, one
+placement value at a time between two order values ([F167](../features/client-ordered-scan.md)):
+
+```rust
+let scan = ReadingScan::under(ReadingPlacement { sensor: 7 })
+    .from(ReadingOrder { day: 100 })
+    .to(ReadingOrder { day: 200 });
+let mut days = client.ordered(scan).start().await?;
+while let Some(entry) = days.next().await {
+    chart.add(entry?);   // a ReadingEntry: the sensor, the day and the covered fields
+}
+```
+
+Its entries come from each tablet's order index alone, no partition read; `client.ordered_rows(scan.rows())` hands
+out whole rows instead, each partition read where it lies. A value spread over several tablets is merged into one
+ordered range. `checkpoint()` and `resume_from(&token)` go on past the last entry handed out on any client. An ordered
+scan needs `scan` on its table, and a cluster answers one once wire 22 is activated.
 
 ## Keys a caller names
 

@@ -90,15 +90,20 @@ nodes:
       what: "One walk of a step's partitions, their keys sorted for the reads and the partitions handed out in the index's order."
   - id: "F167"
     title: "F167 A client's ordered scan"
+    status: done
     needs: ["F166"]
-    docs: ["../declared-order.md#an-ordered-scan"]
+    docs: ["../../../features/client-ordered-scan.md"]
     description:
       why: "A client has no call that reads a placement value's partitions in order, nor one that merges the tablets a spread scatters them over."
-      what: "`client.scan(ReadingScan::under(..))` reads a placement value's partitions in order between bounds, merging its spread's tablets, resumable from its token, on a node or a cluster."
+      what: "`client.ordered(ReadingScan::under(..))` reads a placement value's partitions in order between bounds, merging its spread's tablets, resumable from its token, on a node or a cluster."
     acceptance:
-      - integration: "One value's partitions come out in their encoding's order between bounds, resident and archived (`an_ordered_scan_hands_out_a_placement_values_partitions_in_order`)"
-      - integration: "N tablets' streams merged hand out one order, each partition once, through a resume (`a_spread_scan_merges_its_buckets_in_order`)"
-      - integration: "On a cluster an ordered scan survives a copy killed under a page and a move of its tablet, and reads at Quorum every write acknowledged before it began"
+      - integration: { text: "One value's partitions come out in their encoding's order between bounds, and a limit stops them", test: "shoal/tests/ordered_scans.rs::an_ordered_scan_hands_out_a_placement_values_partitions_in_order", status: met }
+      - integration: { text: "N tablets' streams merged hand out one order, each partition once", test: "shoal/tests/ordered_scans.rs::a_spread_scan_merges_its_buckets_in_order", status: met }
+      - integration: { text: "Whole rows come out in their order, resident and archived", test: "shoal/tests/ordered_scans.rs::an_ordered_scan_of_whole_rows_reads_them_in_order", status: met }
+      - integration: { text: "A checkpoint resumed on a fresh client hands out exactly what was left", test: "shoal/tests/ordered_scans.rs::an_ordered_scan_resumes_from_its_checkpoint", status: met }
+      - integration: { text: "A cluster's ordered scan reads every acknowledged write at Quorum and at One, and resumes on a fresh client", test: "shoal/tests/cluster_fixture.rs::an_ordered_scan_reads_a_clusters_placement_value_in_order", status: met }
+      - integration: { text: "An ordered scan survives a copy killed part way and a move of its tablet's set", test: "shoal/tests/cluster_fixture.rs::an_ordered_scan_survives_a_move_of_its_tablet", status: met }
+      - integration: { text: "A cluster answers no ordered page before wire 22 and answers one after", test: "shoal/tests/cluster_fixture.rs::a_cluster_answers_no_ordered_page_before_its_activation", status: met }
   - id: "F168"
     title: "F168 The bench's ordered kind"
     needs: ["F167"]

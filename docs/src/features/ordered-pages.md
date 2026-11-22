@@ -84,7 +84,8 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   ([O197](../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)).
 - **A step's index reads are paced after they are made**, so a step reads its few pages before its device's share is
   asked.
-- **No client driver yet**: pages are asked raw (`Shoal::ask_scan_page`) until F167.
+- ~~**No client driver yet**: pages are asked raw (`Shoal::ask_scan_page`) until F167.~~ Driven since
+  [F167](client-ordered-scan.md).
 - **Ascending only**; a reverse page needs a reverse walk of the index
   ([todos](../appendix/todos.md#m27-the-rest-of-the-order-index)).
 

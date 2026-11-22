@@ -1,0 +1,604 @@
+//! A client's ordered scan ([F167](../../../../../docs/src/features/client-ordered-scan.md))
+//!
+//! An ordered scan reads one placement value's partitions of a declared table, in their declared order
+//! between two order values, from the order index of each tablet the value spreads over, through ordered
+//! pages ([F166](../../../../../docs/src/features/ordered-pages.md)). Each of its tablets is read by a scan of
+//! its own over that one tablet, through the same driver every scan takes, so its routing, floors, barriers,
+//! refusals and patience are a scan's; this module merges them. A tablet's pages come one after another, each
+//! past the position the last left, so each tablet's entries come in order, and the merge hands out the
+//! least of every tablet's next, past its tablet's two bytes, waiting while any tablet not finished has none
+//! in hand.
+//!
+//! # Invariants
+//!
+//! **No entry is handed out while a tablet that is not finished has none in hand**, so a spread's entries
+//! go out in order across its tablets, each once.
+//!
+//! **A checkpoint names the last encoding handed out**: every tablet not finished goes on past it, its
+//! tablet's bytes and the rest of the encoding, so a scan resumed from it hands out exactly what is left.
+
+use std::time::Duration;
+
+use rkyv::bytecheck::CheckBytes;
+use rkyv::util::AlignedVec;
+use rkyv::Archive;
+use shoal_proto::client::Errors;
+use shoal_proto::shared::order::{OrderedTable, ORDER_TABLET_BYTES};
+use shoal_proto::shared::ordered::{ordered_fingerprint, OrderedSpec};
+use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow};
+use shoal_proto::shared::placement::tablet_range;
+use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
+use shoal_proto::shared::protocol::scan::{
+    OrderedPage, PageExpect, RowsPage, ScanBody, ScanCursor, ScanFloor, ScanIdentity, ScanTarget, ScanToken,
+    TabletSet, SCAN_DEFAULT_ROWS,
+};
+use shoal_proto::shared::protocol::ProtocolError;
+use shoal_proto::shared::queries::{OrderedScan, ScanSpec, TableScan};
+use shoal_proto::shared::responses::ArchivedGetRows;
+use shoal_proto::shared::scan_lanes::Prefer;
+use shoal_proto::shared::traits::{QuerySupport, RkyvSupport, ShoalProjection, ShoalTableSupport};
+use uuid::Uuid;
+
+use super::{PageReader, Scan, ScanOf, ScanStats};
+use crate::client::Shoal;
+
+/// An entry or a row an ordered page handed out, beside its encoding, which the merge orders by
+type Keyed<T> = (Vec<u8>, T);
+
+/// An ordered scan about to be started: what it reads, and how its pages are asked
+pub struct OrderedBuilder<'a, S: QuerySupport, R: OrderedTable, T> {
+    /// The client
+    client: &'a Shoal<S>,
+    /// The placement value, its order bounds and its limit
+    scan: OrderedScan<R, T>,
+    /// What reads a page into what the scan hands out
+    read: fn(AlignedVec, &PageExpect, &[u8], &[u8]) -> Result<Vec<Keyed<T>>, Errors>,
+    /// For whole rows, the table's row spec, archived; none for entries
+    row_spec: Option<Vec<u8>>,
+    /// The level its pages are read at, or the table's policy
+    level: Option<ReadLevel>,
+    /// Which copies of a cluster's tablets it reads from first
+    prefer: Option<Prefer>,
+    /// The rows, answer bytes and work a page may take, zero for a page's defaults
+    page: (u32, u32, u32),
+    /// How long it goes on asking with no page answered, or a scan's default
+    patience: Option<Duration>,
+    /// The writes it is held after, each by its session token
+    tokens: Vec<SessionToken>,
+    /// The checkpoint it goes on from, if it resumes one
+    resumed: Option<ScanToken>,
+}
+
+impl<S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'_, S, R, T> {
+    /// Read its pages at a level rather than its table's policy
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn level(mut self, level: ReadLevel) -> Self {
+        self.level = Some(level);
+        self
+    }
+
+    /// Read a cluster's tablets from these copies first
+    ///
+    /// # Arguments
+    ///
+    /// * `prefer` - The copies
+    #[must_use]
+    pub fn copies(mut self, prefer: Prefer) -> Self {
+        self.prefer = Some(prefer);
+        self
+    }
+
+    /// Bound each page: the rows it hands out, its answer's bytes and its work, zero for a default
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The rows
+    /// * `answer_bytes` - The answer's bytes
+    /// * `work` - The bytes it reads
+    #[must_use]
+    pub fn page(mut self, rows: u32, answer_bytes: u32, work: u32) -> Self {
+        self.page = (rows, answer_bytes, work);
+        self
+    }
+
+    /// Go on asking with no page answered this long, before it gives up
+    ///
+    /// # Arguments
+    ///
+    /// * `patience` - How long
+    #[must_use]
+    pub fn patience(mut self, patience: Duration) -> Self {
+        self.patience = Some(patience);
+        self
+    }
+
+    /// Hold the scan after a write, so its group is read at or past it
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The write's session token
+    #[must_use]
+    pub fn after(mut self, token: SessionToken) -> Self {
+        self.tokens.push(token);
+        self
+    }
+
+    /// The digest an ordered scan's identity holds of what it asks: its bounds as tablet 0's, and its row
+    /// spec, so a token resumes only the same scan
+    fn spec_digest(&self) -> u64 {
+        let (lower, upper) = self.scan.bounds(0);
+        let spec = OrderedSpec {
+            lower,
+            upper,
+            rows: self.row_spec.clone(),
+        };
+        ScanIdentity::spec_digest_of(&spec.encode(), &[])
+    }
+
+    /// What this scan is, for a token to be held to
+    ///
+    /// # Arguments
+    ///
+    /// * `cluster` - The cluster it reads, nil for a standalone node
+    ///
+    /// # Errors
+    ///
+    /// A table this client's schema does not have.
+    fn identity(&self, cluster: Uuid) -> Result<ScanIdentity, Errors> {
+        let table = OrderedScan::<R, T>::table();
+        let fingerprint = S::table_fingerprint_of(table).ok_or_else(|| {
+            Errors::Config(format!("this client's schema has no table {}", OrderedScan::<R, T>::table_name()))
+        })?;
+        Ok(ScanIdentity {
+            kind: ScanTarget::Ordered,
+            level: self.level,
+            body: ScanBody::Rows,
+            cluster,
+            target: table.0,
+            fingerprint: ordered_fingerprint(fingerprint),
+            spec_digest: self.spec_digest(),
+            layout: 0,
+        })
+    }
+
+    /// Go on from a checkpoint another run of the same scan took, on this client or any other
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The checkpoint's bytes
+    ///
+    /// # Errors
+    ///
+    /// A token that is damaged, of a version this client does not read, or of another scan.
+    pub fn resume_from(mut self, token: &[u8]) -> Result<Self, Errors> {
+        let token = ScanToken::decode(token)?;
+        self.level = token.identity.level;
+        token.resumes(&self.identity(token.identity.cluster)?)?;
+        self.resumed = Some(token);
+        Ok(self)
+    }
+}
+
+impl<'a, S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'a, S, R, T> {
+    /// Start the scan: a scan of each of its tablets not finished, each from where a checkpoint left it
+    ///
+    /// # Errors
+    ///
+    /// A tablet's scan that could not start.
+    pub async fn start(self) -> Result<OrderedStream<'a, S, T>, Errors> {
+        let table = OrderedScan::<R, T>::table();
+        let table_name = OrderedScan::<R, T>::table_name();
+        let scan_id = self.resumed.as_ref().map_or_else(Uuid::now_v7, |token| token.scan);
+        let cluster = self.resumed.as_ref().map(|token| token.identity.cluster);
+        let digest = self.spec_digest();
+        let mut tablets = Vec::new();
+        for tablet in self.scan.tablets() {
+            // a tablet a checkpoint finished is read no more
+            if self.resumed.as_ref().is_some_and(|token| !token.unfinished.contains(tablet)) {
+                continue;
+            }
+            // its range, past where a checkpoint left it
+            let (lower, upper) = self.scan.bounds(tablet);
+            let mut spec = OrderedSpec {
+                lower,
+                upper,
+                rows: self.row_spec.clone(),
+            };
+            if let Some(cursor) = self.resumed.as_ref().and_then(|token| {
+                token.cursors.iter().find(|cursor| cursor.tablet() == tablet)
+            }) {
+                spec.lower = spec.from(&cursor.position);
+            }
+            // a range a checkpoint left nothing of is finished
+            if spec.lower >= spec.upper {
+                continue;
+            }
+            let what = ScanOf {
+                kind: ScanTarget::Ordered,
+                target: table.0,
+                table,
+                table_name,
+                spec: Ok(spec.encode()),
+                plain: true,
+                partitions: false,
+                limit: None,
+                read: PageReader::Ordered(self.read),
+                terms: None,
+            };
+            let mut builder = self.client.scan_of(what);
+            builder.tablets = [tablet].into_iter().collect::<TabletSet>();
+            builder.level = self.level;
+            (builder.rows, builder.answer_bytes, builder.work) = self.page;
+            // a scan of a few hands out no page past them
+            if let (0, Some(limit)) = (builder.rows, self.scan.limit) {
+                // truncation cannot happen: the rows are held below a page's default
+                #[allow(clippy::cast_possible_truncation)]
+                let rows = limit.clamp(1, u64::from(SCAN_DEFAULT_ROWS)) as u32;
+                builder.rows = rows;
+            }
+            if let Some(prefer) = self.prefer {
+                builder.prefer = prefer;
+            }
+            if let Some(patience) = self.patience {
+                builder.patience = patience;
+            }
+            builder.tokens = self.tokens.clone();
+            // a resumed scan's floors, and the cluster its token was taken in, which its start holds it to
+            if let Some(token) = &self.resumed {
+                builder.floors = token.floors.clone();
+                builder.resumed_cluster = cluster;
+            }
+            let stream = builder.start().await?;
+            tablets.push(TabletStream {
+                tablet,
+                scan: stream,
+                head: None,
+                done: false,
+            });
+        }
+        Ok(OrderedStream {
+            tablets,
+            id: scan_id,
+            table: table.0,
+            fingerprint: S::table_fingerprint_of(table).map(ordered_fingerprint).unwrap_or(0),
+            digest,
+            level: self.level,
+            cluster: cluster.unwrap_or(Uuid::nil()),
+            last: self.resumed.as_ref().and_then(|token| token.cursors.first()).map(|cursor| {
+                cursor.position[ORDER_TABLET_BYTES.min(cursor.position.len())..].to_vec()
+            }),
+            limit: self.scan.limit,
+            handed: 0,
+            done: false,
+        })
+    }
+}
+
+/// One tablet's scan of an ordered scan, and the next it handed out, held until the merge takes it
+struct TabletStream<'a, S: QuerySupport, T> {
+    /// The tablet
+    tablet: u16,
+    /// Its scan, over the one tablet
+    scan: Scan<'a, S, Keyed<T>>,
+    /// The next it handed out, not yet handed on
+    head: Option<Keyed<T>>,
+    /// Whether its scan has handed out everything
+    done: bool,
+}
+
+/// A running ordered scan: its tablets' scans, merged by their entries' encodings
+pub struct OrderedStream<'a, S: QuerySupport, T> {
+    /// Each tablet not finished at its start, with its scan
+    tablets: Vec<TabletStream<'a, S, T>>,
+    /// The scan's identity, a checkpoint's when it went on from one
+    id: Uuid,
+    /// The table's id
+    table: u64,
+    /// The ordered pages' fingerprint
+    fingerprint: u64,
+    /// The digest of what it asks
+    digest: u64,
+    /// The level it reads at
+    level: Option<ReadLevel>,
+    /// The cluster a checkpoint it went on from was taken in, until a tablet's scan says which it reads
+    cluster: Uuid,
+    /// The last encoding handed out, past its tablet's two bytes
+    last: Option<Vec<u8>>,
+    /// The most it hands out
+    limit: Option<u64>,
+    /// What it has handed out
+    handed: u64,
+    /// Whether it has handed out everything it will
+    done: bool,
+}
+
+impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
+    /// The next entry or row, in the declared order, or none once the range is read
+    ///
+    /// Every tablet not finished has its next in hand before the least is handed out.
+    pub async fn next(&mut self) -> Option<Result<T, Errors>> {
+        if self.done || self.limit.is_some_and(|limit| self.handed >= limit) {
+            self.done = true;
+            return None;
+        }
+        // every tablet's next in hand, those not finished asked at once
+        let waits = self
+            .tablets
+            .iter_mut()
+            .filter(|tablet| tablet.head.is_none() && !tablet.done)
+            .map(|tablet| async move {
+                match tablet.scan.next().await {
+                    Some(Ok(item)) => {
+                        tablet.head = Some(item);
+                        Ok(())
+                    }
+                    Some(Err(error)) => Err(error),
+                    None => {
+                        tablet.done = true;
+                        Ok(())
+                    }
+                }
+            });
+        for waited in futures::future::join_all(waits).await {
+            if let Err(error) = waited {
+                return Some(Err(error));
+            }
+        }
+        // the least of them past its tablet's bytes, which no other tablet holds
+        let least = self
+            .tablets
+            .iter()
+            .enumerate()
+            .filter_map(|(at, tablet)| tablet.head.as_ref().map(|(key, _)| (at, key)))
+            .min_by(|(_, left), (_, right)| left[ORDER_TABLET_BYTES..].cmp(&right[ORDER_TABLET_BYTES..]))
+            .map(|(at, _)| at);
+        let Some(at) = least else {
+            self.done = true;
+            return None;
+        };
+        let (key, item) = self.tablets[at].head.take()?;
+        // a tablet's entries never come back past what was handed out, which its reader and the merge hold
+        let past = &key[ORDER_TABLET_BYTES..];
+        if self.last.as_deref().is_some_and(|last| past <= last) {
+            self.done = true;
+            return Some(Err(Errors::Protocol(ProtocolError::MalformedScan(
+                "an ordered scan's tablets handed out an entry at or before one already handed out",
+            ))));
+        }
+        self.last = Some(past.to_vec());
+        self.handed += 1;
+        Some(Ok(item))
+    }
+
+    /// A checkpoint of what has been handed out: a token every tablet not finished goes on from, past the
+    /// last encoding handed out, at its scans' floors
+    #[must_use]
+    pub fn checkpoint(&self) -> Vec<u8> {
+        let mut floors: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut cluster = self.cluster;
+        let mut unfinished = TabletSet::new();
+        for tablet in &self.tablets {
+            // each tablet's scan's floors and the cluster it reads, from its own checkpoint
+            if let Ok(token) = ScanToken::decode(&tablet.scan.checkpoint()) {
+                cluster = token.identity.cluster;
+                for floor in token.floors {
+                    let at = floors.entry(floor.group).or_default();
+                    *at = (*at).max(floor.boundary);
+                }
+            }
+            // a tablet whose scan is done and whose next was handed on is finished
+            if !(tablet.done && tablet.head.is_none()) {
+                unfinished.insert(tablet.tablet);
+            }
+        }
+        // every tablet not finished goes on past the last handed out, in its own tablet
+        let cursors: Vec<ScanCursor> = match &self.last {
+            None => Vec::new(),
+            Some(last) => unfinished
+                .iter()
+                .map(|tablet| {
+                    let mut position = tablet.to_be_bytes().to_vec();
+                    position.extend_from_slice(last);
+                    ScanCursor {
+                        key: tablet_range(tablet).0,
+                        position,
+                    }
+                })
+                .collect(),
+        };
+        ScanToken {
+            scan: self.id,
+            identity: ScanIdentity {
+                kind: ScanTarget::Ordered,
+                level: self.level,
+                body: ScanBody::Rows,
+                cluster,
+                target: self.table,
+                fingerprint: self.fingerprint,
+                spec_digest: self.digest,
+                layout: 0,
+            },
+            unfinished,
+            cursors,
+            floors: floors
+                .into_iter()
+                .map(|(group, boundary)| ScanFloor { group, boundary })
+                .collect(),
+        }
+        .encode()
+    }
+
+    /// Whether it has handed out everything it will
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// What its tablets' scans have done, summed
+    #[must_use]
+    pub fn stats(&self) -> ScanStats {
+        let mut stats = ScanStats::default();
+        for tablet in &self.tablets {
+            let one = tablet.scan.stats();
+            stats.pages += one.pages;
+            stats.rows += one.rows;
+            stats.bytes += one.bytes;
+            stats.asked_again += one.asked_again;
+            stats.refused += one.refused;
+            stats.dropped += one.dropped;
+        }
+        stats
+    }
+}
+
+/// Read an ordered page's entries, each as its table's entry beside its encoding, held to the range its
+/// page read
+///
+/// # Arguments
+///
+/// * `body` - The page's body
+/// * `expect` - What its answer says of it
+/// * `from` - The least encoding the page read
+/// * `upper` - The least encoding past what it read
+///
+/// # Errors
+///
+/// A body that is not what its answer describes, or an entry its table cannot read back, none handed out.
+fn read_entries<R: OrderedTable>(
+    body: AlignedVec,
+    expect: &PageExpect,
+    from: &[u8],
+    upper: &[u8],
+) -> Result<Vec<Keyed<R::Entry>>, Errors> {
+    let page = OrderedPage::read(body, expect, from, upper)?;
+    let mut entries = Vec::with_capacity(page.len() as usize);
+    for entry in page.entries() {
+        let encoding = entry.encoding.as_slice();
+        let decoded = R::decode_entry(&encoding[ORDER_TABLET_BYTES..], entry.cover.as_slice())
+            .map_err(|_| Errors::Protocol(ProtocolError::MalformedScan("an ordered entry its table cannot read back")))?;
+        entries.push((encoding.to_vec(), decoded));
+    }
+    Ok(entries)
+}
+
+/// Read an ordered page's whole rows, each beside the encoding its table's derive makes of it, every one
+/// strictly ascending within the range its page read
+///
+/// # Arguments
+///
+/// * `body` - The page's body
+/// * `expect` - What its answer says of it
+/// * `from` - The least encoding the page read
+/// * `upper` - The least encoding past what it read
+///
+/// # Errors
+///
+/// A body that is not what its answer describes, or a row out of its order or its range, none handed out.
+fn read_rows<R>(body: AlignedVec, expect: &PageExpect, from: &[u8], upper: &[u8]) -> Result<Vec<Keyed<R>>, Errors>
+where
+    R: OrderedTable + PartitionedRow,
+    ArchivedGetRows<R>: rkyv::Portable + for<'b> CheckBytes<PartitionValidator<'b>>,
+    <R as Archive>::Archived: rkyv::Deserialize<R, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    let page = RowsPage::<R>::read_ordered(body, expect)?;
+    let rows = page
+        .into_rows()
+        .map_err(|error| Errors::Config(format!("an ordered page's row could not be read: {error}")))?;
+    let mut keyed: Vec<Keyed<R>> = Vec::with_capacity(rows.len());
+    let mut cover = Vec::new();
+    for row in rows {
+        // the row's encoding as its table's derive makes it, held to its page's range and its order
+        let mut encoding = Vec::new();
+        let declared = row
+            .order_entry(row.get_partition_key(), &mut encoding, &mut cover)
+            .map_err(|_| Errors::Protocol(ProtocolError::MalformedScan("an ordered page's row has no entry its table could hold")))?;
+        if !declared || encoding.as_slice() < from || encoding.as_slice() >= upper {
+            return Err(Errors::Protocol(ProtocolError::MalformedScan(
+                "an ordered page's row is outside the range its page read",
+            )));
+        }
+        if keyed.last().is_some_and(|(last, _)| encoding <= *last) {
+            return Err(Errors::Protocol(ProtocolError::MalformedScan(
+                "an ordered page's rows are not strictly ascending",
+            )));
+        }
+        keyed.push((encoding, row));
+    }
+    Ok(keyed)
+}
+
+impl<S: QuerySupport> Shoal<S> {
+    /// Read one placement value's entries of a declared table in their declared order, from each tablet's
+    /// order index, its order and covered fields and none of its other fields
+    /// ([F167](../../../../../docs/src/features/client-ordered-scan.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The placement value, its order bounds and its limit, a table's `{Row}Scan::under(..)`
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let mut days = client
+    ///     .ordered(ReadingScan::under(ReadingPlacement { sensor: 7 }).from(ReadingOrder { day: 100 }))
+    ///     .start()
+    ///     .await?;
+    /// while let Some(entry) = days.next().await {
+    ///     chart.add(entry?);
+    /// }
+    /// ```
+    pub fn ordered<R: OrderedTable>(&self, scan: OrderedScan<R, R::Entry>) -> OrderedBuilder<'_, S, R, R::Entry> {
+        OrderedBuilder {
+            client: self,
+            scan,
+            read: read_entries::<R>,
+            row_spec: None,
+            level: None,
+            prefer: None,
+            page: (0, 0, 0),
+            patience: None,
+            tokens: Vec::new(),
+            resumed: None,
+        }
+    }
+
+    /// Read one placement value's whole rows of a declared table in their declared order, each partition
+    /// read where it lies ([F167](../../../../../docs/src/features/client-ordered-scan.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The placement value, its order bounds and its limit, `{Row}Scan::under(..).rows()`
+    ///
+    /// # Errors
+    ///
+    /// A row spec its table cannot archive.
+    pub fn ordered_rows<R>(&self, scan: OrderedScan<R, R>) -> Result<OrderedBuilder<'_, S, R, R>, Errors>
+    where
+        R: OrderedTable + PartitionedRow + ShoalTableSupport + ShoalProjection<Row = R>,
+        ArchivedGetRows<R>: rkyv::Portable + for<'b> CheckBytes<PartitionValidator<'b>>,
+        <R as Archive>::Archived: rkyv::Deserialize<R, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+        ScanSpec<R>: RkyvSupport,
+    {
+        // the table's own spec of every field, which its rows are written through
+        let spec = TableScan::<R, R>::new().spec();
+        let row_spec = RkyvSupport::serialize(&spec)
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| Errors::Config(format!("an ordered scan's row spec could not be archived: {error}")))?;
+        Ok(OrderedBuilder {
+            client: self,
+            scan,
+            read: read_rows::<R>,
+            row_spec: Some(row_spec),
+            level: None,
+            prefer: None,
+            page: (0, 0, 0),
+            patience: None,
+            tokens: Vec::new(),
+            resumed: None,
+        })
+    }
+}
