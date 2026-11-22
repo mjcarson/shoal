@@ -71,6 +71,10 @@ use crate::shared::aggregates::{AggregateTerm, MAX_AGGREGATE_TERMS};
 use crate::server::ServerError;
 use crate::shared::identity::{BucketId, GroupId, NodeId, ShardAddr, TableId};
 use crate::shared::listing::listing_fingerprint;
+use crate::shared::ordered::{ordered_fingerprint, OrderedEntry, OrderedSpec};
+use crate::server::scans::PagePace;
+use crate::server::tables::storage::fs::order_index::{OrderIndex, RangeRead, INDEX_PAGE_BYTES};
+use crate::server::tables::walk::ordered::OrderedChunks;
 use crate::shared::placement::tablet_range;
 use crate::shared::protocol::read::ReadLevel;
 use crate::shared::protocol::admin::{WalkClass, SCAN_MAX_BYTES, WALK_MAX_LIMIT};
@@ -145,6 +149,9 @@ pub struct ScanAsk {
     /// Whether the page is a bucket's listing: its table the bucket's `ObjectMeta`, read for its fields
     /// alone and answered in entries ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
     pub listing: bool,
+    /// An ordered page's bounds, its one tablet's range of its table's order index, answered in entries or,
+    /// with its row spec in `spec`, in whole rows ([F166](../../../../docs/src/features/ordered-pages.md))
+    pub ordered: Option<OrderedSpec>,
 }
 
 /// The rows bound of a page answered as an aggregate's partial: none it can meet, since it hands out no
@@ -226,6 +233,7 @@ impl ScanAsk {
             floors: Vec::new(),
             terms: Vec::new(),
             listing: false,
+            ordered: None,
         }
     }
 
@@ -305,13 +313,26 @@ impl ScanAsk {
             work: u64::from(page.work_bound()),
             deadline,
             body: page.body,
-            spec: page.spec.clone(),
+            // an ordered page's spec section is its bounds, and its row spec, for whole rows, the spec its
+            // rows are written through (F166)
+            spec: match page.kind {
+                ScanTarget::Ordered => OrderedSpec::decode(&page.spec)
+                    .ok()
+                    .and_then(|spec| spec.rows)
+                    .unwrap_or_default(),
+                _ => page.spec.clone(),
+            },
             // the level and floors a cluster's page is read at, which a frame holds in order (F152)
             level: page.level,
             floors: page.floors.clone(),
             terms: page.terms.clone(),
             // a listing's, whose table its bucket's judgment names (F158)
             listing: page.kind == ScanTarget::Listing,
+            // an ordered page's bounds, which its frame's judgment read whole (F166)
+            ordered: match page.kind {
+                ScanTarget::Ordered => OrderedSpec::decode(&page.spec).ok(),
+                _ => None,
+            },
         }
     }
 
@@ -403,6 +424,10 @@ impl ScanAsk {
         // a listing is answered in entries, and reads no filter, projection or aggregate (F158)
         if self.listing && (self.body != ScanBody::Rows || !self.spec.is_empty() || !self.terms.is_empty()) {
             return Some("a listing is answered in entries, and takes no filter, projection, partitions or aggregate");
+        }
+        // an ordered page reads one tablet's range of its index, in entries or rows, and is no listing (F166)
+        if self.ordered.is_some() && (self.tablets.len() != 1 || self.body != ScanBody::Rows || self.listing) {
+            return Some("an ordered page reads exactly one tablet, in entries or rows");
         }
         if self.terms.len() > MAX_AGGREGATE_TERMS || (!self.terms.is_empty() && self.body != ScanBody::Aggregate) {
             return Some("the page's aggregate asks more terms than a page carries, or terms of a page that is no aggregate");
@@ -744,6 +769,9 @@ struct PageTask<D: ShoalDatabase> {
     /// Whether a page answered as an aggregate counts its rows alone: its scan keeps every row and asks
     /// no term, so no row is read ([F156](../../../../docs/src/features/shard-aggregates.md))
     count_only: bool,
+    /// The table's order index on this executor, for an ordered page
+    /// ([F166](../../../../docs/src/features/ordered-pages.md))
+    order: Option<std::rc::Rc<OrderIndex>>,
 }
 
 /// What reading one of a page's tablets came to
@@ -755,6 +783,31 @@ enum TabletRead {
     /// Refused where it stood, which the page's answer names and its progress never lands in
     /// ([item 387](../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md))
     Refused,
+}
+
+/// The entries an ordered page reads its index by a step: a few index pages' worth
+/// ([F166](../../../../docs/src/features/ordered-pages.md))
+const ORDERED_STEP: u64 = 256;
+
+/// The entries an ordered page of whole rows reads its index by a step, each a walk of its partition
+const ORDERED_ROWS_STEP: u64 = 32;
+
+/// How an ordered page's read of its tablet ended (F166)
+enum OrderedRead {
+    /// Read to its upper bound
+    Done,
+    /// Stopped by a bound, its waiter or its device
+    Stopped(ScanEnded),
+    /// The scan budget had no room for a chunk of its entries, which were let go
+    Shed,
+    /// Its tablet's entries are being made again from its archives
+    Pending,
+    /// A walk of one of its partitions found its copy refused
+    Refused,
+    /// A walk of one of its partitions was refused, and the page with it if it covered nothing
+    Walk(WalkRefusal),
+    /// Its index or its body could not be read or written
+    Failed,
 }
 
 /// What one walk of a page's tablet came to
@@ -982,7 +1035,12 @@ impl<D: ShoalDatabase> PageTask<D> {
                 stopped = Some(Stop::Ended(ended));
                 break;
             }
-            match self.read_tablet(tablet, &mut page, deadline).await {
+            // an ordered page reads its tablet's range of its order index, any other its keys (F166)
+            let read = match self.ask.ordered.is_some() {
+                true => self.read_ordered(tablet, &mut page, deadline).await,
+                false => self.read_tablet(tablet, &mut page, deadline).await,
+            };
+            match read {
                 // read to its end: covered to its last key, and on to the next
                 Ok(TabletRead::Done) => page.reached = Some(tablet_range(tablet).1),
                 // refused where it stood: named among the refusals, and the page's progress never
@@ -1149,6 +1207,237 @@ impl<D: ShoalDatabase> PageTask<D> {
         }
     }
 
+    /// Read an ordered page's one tablet from its order index: its live entries from where the page stands
+    /// to its upper bound, in order, handed out as entries or, for whole rows, each partition walked where it
+    /// lies, within what the page has left ([F166](../../../../docs/src/features/ordered-pages.md))
+    ///
+    /// The index is read a step of entries at a time, each step's index pages read off its device paced by
+    /// the device after it, and their bytes counted as the page's work. The page's position is the last
+    /// encoding it covered, handed out or passed over, which the next page reads on past; its progress is
+    /// its tablet's first key, or its last once the range is read to its end.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    /// * `page` - The page so far
+    /// * `deadline` - When the page's time on its shard ends
+    ///
+    /// # Errors
+    ///
+    /// Why the page stops here: ended short if it covered nothing, or refused.
+    async fn read_ordered(&mut self, tablet: u16, page: &mut ScanRead, deadline: Instant) -> Result<TabletRead, Stop> {
+        let (Some(index), Some(spec)) = (self.order.clone(), self.ask.ordered.clone()) else {
+            return Err(Stop::Refused(WalkRefusal::new(
+                ErrorCode::InvalidRequest,
+                "an ordered page reads a table that declares an order",
+            )));
+        };
+        // where the page reads from: past the position a page before it covered, or its lower bound
+        let position = self.ask.cursor_of(tablet).map(|cursor| cursor.position.clone()).unwrap_or_default();
+        let mut from = spec.from(&position);
+        let whole_rows = spec.rows.is_some();
+        let watch = self.progress.clone();
+        let given_up = {
+            let watch = watch.clone();
+            move || watch.as_deref().is_some_and(PageWatch::is_abandoned)
+        };
+        // the device the index lies on paces the pages it reads
+        let mut pace = index.pace().map(|pace| PagePace::reporting(pace, watch.clone()));
+        let mut range = RangeRead::default();
+        let mut chunks = OrderedChunks::default();
+        // the last encoding the page covered, handed out or passed over, and the last its body holds
+        let mut covered: Option<Vec<u8>> = None;
+        let mut placed: Option<Vec<u8>> = None;
+        // the entry being gathered last, so a chunk placed knows the last encoding it holds
+        let mut gathered: Option<Vec<u8>> = None;
+        let outcome = 'steps: loop {
+            // a tablet whose entries are being made again from its archives is read no further (F165)
+            if index.is_pending(tablet) {
+                break 'steps OrderedRead::Pending;
+            }
+            // a page its waiter gave up reads nothing more, and a bound met ends it
+            if given_up() {
+                break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+            }
+            if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
+                break 'steps OrderedRead::Stopped(ended);
+            }
+            // a step of entries, no more than the page has rows left for
+            let rows_left = u64::from(self.ask.rows)
+                .saturating_sub(page.rows + chunks.len() as u64)
+                .max(1);
+            let step = if whole_rows { ORDERED_ROWS_STEP } else { ORDERED_STEP };
+            // truncation cannot happen: the step is a few hundred entries at most
+            #[allow(clippy::cast_possible_truncation)]
+            let limit = rows_left.min(step) as usize;
+            if let Err(error) = index.range(&from, &spec.upper, limit, &mut range).await {
+                event!(Level::WARN, msg = "an ordered page could not read its index", tablet, error = ?error);
+                break 'steps OrderedRead::Failed;
+            }
+            // the index's pages the step read off its device, counted as the page's work and paced after it
+            let read_bytes = range.page_reads * INDEX_PAGE_BYTES;
+            page.work = page.work.saturating_add(read_bytes);
+            page.from_archives = page.from_archives.saturating_add(read_bytes);
+            if read_bytes > 0 {
+                if let Some(pace) = pace.as_mut() {
+                    if !pace.take(read_bytes).await {
+                        break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+                    }
+                }
+            }
+            for at in 0..range.len() {
+                if whole_rows {
+                    // the entry's partition walked where it lies, its rows through the page's row spec
+                    let id = range.id(at);
+                    let left = covered.as_ref().map(|_| tablet_range(tablet).0);
+                    match self.walk_span(tablet, (id, id), page, None, None, left).await {
+                        Ok(WalkedTablet::Done) => {}
+                        // not handed out whole, its page out of room, or its copy refused under it
+                        Ok(WalkedTablet::Left { .. }) => break 'steps OrderedRead::Stopped(ScanEnded::AnswerBytes),
+                        Ok(WalkedTablet::Refused) => break 'steps OrderedRead::Refused,
+                        Err(Stop::Ended(ended)) => break 'steps OrderedRead::Stopped(ended),
+                        Err(Stop::Refused(refusal)) => break 'steps OrderedRead::Walk(refusal),
+                    }
+                } else {
+                    // the entry handed out as the index holds it, gathered into a chunk of a step's bytes
+                    let entry = OrderedEntry {
+                        encoding: range.key(at).to_vec(),
+                        id: range.id(at),
+                        cover: range.cover(at).to_vec(),
+                    };
+                    page.work = page.work.saturating_add(entry.weight());
+                    gathered = Some(entry.encoding.clone());
+                    if chunks.push(entry) {
+                        match chunks.place(page.rows_body.as_mut().expect("an ordered page answers in rows"), &self.budget, &mut self.steps, &given_up).await {
+                            Ok(Ok(())) => placed = gathered.clone(),
+                            Ok(Err(_)) => break 'steps OrderedRead::Shed,
+                            Err(error) => {
+                                event!(Level::WARN, msg = "an ordered page's entries could not be written", error = ?error);
+                                break 'steps OrderedRead::Failed;
+                            }
+                        }
+                        Self::sync_body(page);
+                    }
+                }
+                covered = Some(range.key(at).to_vec());
+                // a bound met after an entry ends the page past it
+                if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
+                    break 'steps OrderedRead::Stopped(ended);
+                }
+            }
+            match range.resume() {
+                // passed over as far as the step went, and read on from just above it
+                Some(resume) => {
+                    covered = Some(resume[..resume.len() - 1].to_vec());
+                    from = resume.to_vec();
+                }
+                None => break 'steps OrderedRead::Done,
+            }
+        };
+        // the entries gathered last placed, unless the page was shed or failed
+        let mut outcome = outcome;
+        if !matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) {
+            match chunks.place(page.rows_body.as_mut().expect("an ordered page answers in rows"), &self.budget, &mut self.steps, &given_up).await {
+                Ok(Ok(())) => {
+                    if gathered.is_some() {
+                        placed = gathered.clone();
+                    }
+                }
+                Ok(Err(_)) => outcome = OrderedRead::Shed,
+                Err(error) => {
+                    event!(Level::WARN, msg = "an ordered page's entries could not be written", error = ?error);
+                    outcome = OrderedRead::Failed;
+                }
+            }
+        }
+        Self::sync_body(page);
+        // a page whose entries were let go ends at the last its body holds
+        if matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) && !whole_rows {
+            covered = placed;
+        }
+        // a page left part way ends by the reason its read says, which the page keeps once no bound of its own
+        // is met, as a tablet left for want of room does
+        self.full = true;
+        match (outcome, covered) {
+            // read to its upper bound: the tablet is finished
+            (OrderedRead::Done, _) => {
+                page.position.clear();
+                Ok(TabletRead::Done)
+            }
+            // stopped part way past an encoding: the page ends there, its position the encoding
+            (OrderedRead::Stopped(ended), Some(covered)) => {
+                page.position = covered;
+                page.ended = ended;
+                Ok(TabletRead::Left(tablet_range(tablet).0))
+            }
+            (OrderedRead::Shed, Some(covered)) => {
+                page.position = covered;
+                page.ended = ScanEnded::Budget;
+                Ok(TabletRead::Left(tablet_range(tablet).0))
+            }
+            (OrderedRead::Pending | OrderedRead::Refused | OrderedRead::Failed | OrderedRead::Walk(_), Some(covered)) => {
+                page.position = covered;
+                page.ended = ScanEnded::Deadline;
+                Ok(TabletRead::Left(tablet_range(tablet).0))
+            }
+            // stopped before it covered anything: ended short, refused for now, or refused as its walk was
+            (OrderedRead::Stopped(ended), None) => Err(Stop::Ended(ended)),
+            (OrderedRead::Shed, None) => Err(Stop::Refused(WalkRefusal::new(
+                ErrorCode::Shedding,
+                "the scan budget had no room for an ordered page's first entries",
+            ))),
+            (OrderedRead::Pending | OrderedRead::Refused, None) => {
+                // the walk that refused it named it among the refusals already
+                if !page.refusals.iter().any(|refusal| refusal.tablet == tablet) {
+                    page.refusals.push(ScanRefusal {
+                        tablet,
+                        code: ErrorCode::Unavailable,
+                    });
+                }
+                self.refused.push(tablet);
+                Ok(TabletRead::Refused)
+            }
+            (OrderedRead::Failed, None) => Err(Stop::Refused(WalkRefusal::new(
+                ErrorCode::Internal,
+                "an ordered page could not read its index",
+            ))),
+            (OrderedRead::Walk(refusal), None) => Err(Stop::Refused(refusal)),
+        }
+    }
+
+    /// The bound an ordered page has met, if it has met one, its entries gathered and not yet placed
+    /// counted as handed out
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page so far
+    /// * `chunks` - The entries gathered and not yet placed
+    /// * `deadline` - When the page's time on its shard ends
+    fn ordered_bound(&self, page: &ScanRead, chunks: &OrderedChunks, deadline: Instant) -> Option<ScanEnded> {
+        if page.rows + chunks.len() as u64 >= u64::from(self.ask.rows) {
+            return Some(ScanEnded::Rows);
+        }
+        if page.bytes + chunks.bytes() >= self.ask.answer_bytes {
+            return Some(ScanEnded::AnswerBytes);
+        }
+        if page.work >= self.ask.work {
+            return Some(ScanEnded::Work);
+        }
+        (Instant::now() >= deadline).then_some(ScanEnded::Deadline)
+    }
+
+    /// The page's rows and bytes, as its body holds them
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page
+    fn sync_body(page: &mut ScanRead) {
+        if let Some(body) = page.rows_body.as_ref() {
+            page.bytes = body.len();
+            page.rows = body.rows();
+        }
+    }
+
     /// Read one walk of a tablet into the page, within what the page has left
     ///
     /// Returns whether the tablet was read to its end, left at a key and whether it could be read on from
@@ -1174,10 +1463,41 @@ impl<D: ShoalDatabase> PageTask<D> {
         resume: Option<Vec<u8>>,
         left: Option<u64>,
     ) -> Result<WalkedTablet, Stop> {
+        // the tablet's whole range of keys
+        self.walk_span(tablet, tablet_range(tablet), page, after, resume, left)
+            .await
+    }
+
+    /// Read one walk of a span of a tablet's keys into the page, within what the page has left: its whole
+    /// range for a page of its keys, or one partition's key for an ordered page of whole rows (F166)
+    ///
+    /// As [`PageTask::walk_tablet`], whose rules it keeps.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    /// * `span` - The lowest and the highest key read, both in the tablet
+    /// * `page` - The page so far
+    /// * `after` - The last key of the tablet the scan covered, if it covered one
+    /// * `resume` - Where the scan stands inside the partition at `after`, if it handed it out part way
+    /// * `left` - The key this page's last walk of the tablet left it at, if one did
+    ///
+    /// # Errors
+    ///
+    /// Why the page stops here: ended short where it stands if it covered a key, or refused.
+    async fn walk_span(
+        &mut self,
+        tablet: u16,
+        span: (u64, u64),
+        page: &mut ScanRead,
+        after: Option<u64>,
+        resume: Option<Vec<u8>>,
+        left: Option<u64>,
+    ) -> Result<WalkedTablet, Stop> {
         // what the page has left of its rows, and of its answer and its work together
         let rows_left = u64::from(self.ask.rows).saturating_sub(page.rows).max(1);
         let bytes_left = self.ask.read_chunk(page.bytes, page.work);
-        let (low, high) = tablet_range(tablet);
+        let (low, high) = span;
         let ask = WalkAsk {
             table: self.ask.table,
             tablet,
@@ -1198,8 +1518,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             fields: self.ask.listing,
         };
         // a page that covered a key ends short on whatever stops it, and one that covered none
-        // is refused by it
-        let covered = page.reached.is_some() || !page.partitions.is_empty();
+        // is refused by it; an ordered page's progress is its position, the last walk it left (F166)
+        let covered = page.reached.is_some() || !page.partitions.is_empty() || left.is_some();
         let stop = |refusal: WalkRefusal, short: ScanEnded| {
             if covered {
                 Stop::Ended(short)
@@ -1484,6 +1804,16 @@ where
         if let Some(why) = call.ask.refusal() {
             return Err(WalkRefusal::new(ErrorCode::InvalidRequest, why));
         }
+        // an ordered page reads its table's order index on this executor (F166)
+        let order = match call.ask.ordered.is_some() {
+            false => None,
+            true => Some(self.tables.order_index(table).ok_or_else(|| {
+                WalkRefusal::new(
+                    ErrorCode::InvalidRequest,
+                    "an ordered page reads a table that declares an order",
+                )
+            })?),
+        };
         // a listing reads a bucket's object table alone, and its rows by their fields: no spec of it is
         // read, and no other table is listed (F158)
         if call.ask.listing && !lists::<D>(table) {
@@ -1502,8 +1832,9 @@ where
             ),
         };
         match (call.ask.body, plain) {
-            // a listing names no spec, and is answered in its entries (F158)
-            (ScanBody::Rows, None) if call.ask.listing => {}
+            // a listing names no spec, and is answered in its entries (F158), as is an ordered page that
+            // asks for no whole rows (F166)
+            (ScanBody::Rows, None) if call.ask.listing || call.ask.ordered.is_some() => {}
             (ScanBody::Rows, None) => {
                 return Err(WalkRefusal::new(
                     ErrorCode::InvalidRequest,
@@ -1566,6 +1897,21 @@ where
                     code: refusal.code,
                 }),
             }
+        }
+        // a tablet whose order index entries are being made again from its archives is refused for now: its
+        // entries may not name what its archives hold until they are (F165, F166)
+        if let Some(index) = &order {
+            mine.retain(|tablet| {
+                let pending = index.is_pending(*tablet);
+                if pending {
+                    refusals.push(ScanRefusal {
+                        tablet: *tablet,
+                        code: ErrorCode::Unavailable,
+                    });
+                }
+                !pending
+            });
+            refusals.sort_by_key(|refusal| refusal.tablet);
         }
         // a cluster's page reads voters' copies alone, every group of it at or past its floor and,
         // at `Quorum`, past a barrier a group, each tablet's copy judged before an empty one is
@@ -1658,6 +2004,7 @@ where
             copies,
             groups,
             count_only,
+            order,
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();
@@ -2130,6 +2477,8 @@ pub struct Served {
     pub body: ScanBody,
     /// Whether it was a bucket's listing, answered in entries (F158)
     pub listing: bool,
+    /// Whether it was an ordered page, answered from its table's order index (F166)
+    pub ordered: bool,
     /// The rows it handed out
     pub rows: u64,
     /// The bytes of its body
@@ -2294,6 +2643,10 @@ where
         if page.kind == ScanTarget::Listing {
             return self.judge_listing(client, page);
         }
+        // an ordered page names a table that declares an order (F166)
+        if page.kind == ScanTarget::Ordered {
+            return self.judge_ordered(client, page);
+        }
         let table_id = TableId(page.target);
         let Some(table) = D::table_of_id(table_id) else {
             return Err((
@@ -2438,6 +2791,91 @@ where
         Ok(objects)
     }
 
+    /// Judge an ordered page: a cluster past its ordered pages' wire version, a table this schema has that
+    /// declares an order, is committed and is no bucket's, the `scan` grant on it, the page's fingerprint
+    /// and its frame ([F166](../../../../docs/src/features/ordered-pages.md))
+    ///
+    /// Returns the table's identity.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `page` - The page
+    ///
+    /// # Errors
+    ///
+    /// The first rule it breaks, by name.
+    fn judge_ordered(&self, client: Uuid, page: &ScanPage) -> Result<TableId, (ErrorCode, String)> {
+        // a cluster reads an ordered page only once every member reads one, whose grant a connection could
+        // not hold before it
+        if self.local.is_some() {
+            let activated = self.map.get().activated_wire;
+            if activated < crate::shared::protocol::ORDERED_WIRE_VERSION {
+                return Err((
+                    ErrorCode::WireVersion,
+                    format!(
+                        "this cluster answers no ordered page until its ordered pages' wire version, {}, is \
+                         activated: it has activated {activated}",
+                        crate::shared::protocol::ORDERED_WIRE_VERSION
+                    ),
+                ));
+            }
+        }
+        let table_id = TableId(page.target);
+        let Some(table) = D::table_of_id(table_id) else {
+            return Err((
+                ErrorCode::UnknownOperation,
+                format!("this schema has no table with the identity {table_id}"),
+            ));
+        };
+        let position = table.position();
+        let name = <D::ClientType as QuerySupport>::table_names()
+            .get(position)
+            .copied()
+            .unwrap_or("?");
+        if let Some(bucket) = table.bucket() {
+            return Err((
+                ErrorCode::GeneratedTable,
+                format!("{name} is generated for bucket {bucket}, and no client scans it"),
+            ));
+        }
+        if self.uncommitted.get(position).copied().unwrap_or(false) {
+            return Err((
+                ErrorCode::UncommittedTable,
+                format!("{name} is not in the cluster's committed schema yet"),
+            ));
+        }
+        if !table.declares_order() {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("{name} declares no order, so no ordered page reads it"),
+            ));
+        }
+        // an ordered page reads a range of a table, which reading its rows by key never grants
+        if let Some(access) = self.restricted_access(client) {
+            let held = access.on(position);
+            if !held.contains(Privileges::SCAN) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                return Err((
+                    ErrorCode::Unauthorized,
+                    format!("{principal} may not scan {name}: it holds {held} on it"),
+                ));
+            }
+        }
+        // the client's build of the table and of an ordered page's entries is the node's
+        let expected = <D::ClientType as QuerySupport>::table_fingerprint_of(table_id).map(ordered_fingerprint);
+        if expected != Some(page.fingerprint) {
+            return Err((
+                ErrorCode::WrongFingerprint,
+                format!("the ordered page's fingerprint of {name} is not this node's"),
+            ));
+        }
+        if let Some((code, why)) = page.refusal() {
+            return Err((code, why.to_owned()));
+        }
+        Ok(table_id)
+    }
+
     /// Answer a page of a scan a connection sent: judge it, draw for it in its turn, have the
     /// executor hosting its lowest tablet read it, and hand its answer to the connection's writer
     ///
@@ -2482,7 +2920,8 @@ where
         let ask = match page.kind {
             // a listing reads the bucket's object table its judgment found (F158)
             ScanTarget::Listing => ScanAsk::of_page(&page).listing(table),
-            ScanTarget::Table => ScanAsk::of_page(&page),
+            // an ordered page reads its table's order index, its bounds read from its spec (F166)
+            ScanTarget::Table | ScanTarget::Ordered => ScanAsk::of_page(&page),
         };
         let first = ask.read_chunk(0, 0);
         let Some(reserved) = HeldBytes::reserve(held.clone(), first, most) else {
@@ -2540,6 +2979,7 @@ where
         };
         let body = ask.body;
         let listing = ask.listing;
+        let ordered = ask.ordered.is_some();
         let budget = self.scans.budget.clone();
         let loop_tx = self.shard_local_tx.clone();
         // a page that makes no progress for a whole query deadline is given up
@@ -2588,6 +3028,7 @@ where
                 ended: None,
                 body,
                 listing,
+                ordered,
                 rows: 0,
                 bytes: 0,
                 tablets_refused: 0,
@@ -2654,6 +3095,11 @@ where
             if served.listing {
                 figures.listings += 1;
                 figures.entries_listed += served.rows;
+            }
+            // an ordered page's, and the entries or rows it handed out (F166)
+            if served.ordered {
+                figures.ordered_pages += 1;
+                figures.entries_ordered += served.rows;
             }
         }
         if let Some(code) = served.refused {

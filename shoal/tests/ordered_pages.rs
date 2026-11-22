@@ -1,0 +1,529 @@
+//! Ordered pages on one node ([F166](../../docs/src/features/ordered-pages.md)): a page of target kind 3
+//! reads one tablet's range of a declared table's order index, its entries in order or its whole rows in
+//! that order, each page past the position the last left
+//!
+//! A standalone node of a schema with a declared table and one that declares none. Pages are asked raw,
+//! through the client's hook that sends one page as it is written, and each answer is read by the client's
+//! own readers, held to its page.
+
+use deepsize2::DeepSizeOf;
+use rkyv::util::AlignedVec;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::client::{Errors, Shoal};
+use shoal::shared::auth::Credentials;
+use shoal::server::conf::Auth;
+use shoal::shared::grants::Privileges;
+use shoal::shared::identity::TableId;
+use shoal::shared::ordered::{ordered_fingerprint, OrderedEntry, OrderedSpec};
+use shoal::shared::placement::tablet_range;
+use shoal::shared::protocol::auth::AuthMechanisms;
+use shoal::shared::protocol::cancel::CLIENT_CAP_CANCEL;
+use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::scan::{
+    OrderedPage, PageExpect, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget,
+    TabletSet, CLIENT_CAP_ORDERED_SCANS, CLIENT_CAP_SCANS, SCAN_MAX_ANSWER_BYTES,
+};
+use shoal::shared::protocol::stats::ScanFigures;
+use shoal::shared::protocol::stream::CLIENT_CAP_STREAMS;
+use shoal::shared::protocol::{self, handshake};
+use shoal::shared::traits::{PartitionKeySupport, QuerySupport, RkyvSupport, ShoalUnsortedTable};
+use shoal::storage::FileSystem;
+use shoal::tables::PersistentUnsortedTable;
+use shoal::ShoalPool;
+use shoal_derive::{db, ShoalUnsortedTable};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use uuid::Uuid;
+
+mod utils;
+
+use utils::TestError;
+
+/// One sensor's reading a day, in day order under its sensor, its value covered
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "PageDb", spread = 1)]
+pub struct Reading {
+    /// The sensor, which places its partition
+    #[shoal(partition, place)]
+    pub sensor: u64,
+    /// The day, which orders a sensor's partitions
+    #[shoal(partition, order)]
+    pub day: u32,
+    /// What the sensor read, covered
+    #[shoal(update, cover)]
+    pub value: i64,
+    /// A note no entry covers
+    #[shoal(update)]
+    pub note: String,
+}
+
+/// A row of a table that declares no order
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "PageDb")]
+pub struct Plain {
+    /// Its key
+    #[shoal(partition)]
+    pub id: u64,
+    /// A value
+    #[shoal(update)]
+    pub value: i64,
+}
+
+/// The schema every row here belongs to
+#[db]
+pub struct PageDb {
+    /// The readings, which declare an order
+    pub readings: PersistentUnsortedTable<Reading, FileSystem>,
+    /// Rows that declare none
+    pub plain: PersistentUnsortedTable<Plain, FileSystem>,
+}
+
+/// A client of the schema
+type Client = Shoal<PageDbClient>;
+
+/// The rows the writes left, by sensor and day
+type Model = BTreeMap<(u64, u32), Reading>;
+
+/// A reading of a sensor and a day with a value
+///
+/// # Arguments
+///
+/// * `sensor` - The sensor
+/// * `day` - The day
+/// * `value` - The value
+fn reading(sensor: u64, day: u32, value: i64) -> Reading {
+    Reading {
+        sensor,
+        day,
+        value,
+        note: format!("note {value}"),
+    }
+}
+
+/// Write six sensors' 200 days in a scattered order, delete every seventh of sensor 2's from day 3, and
+/// update every fifth of sensor 2's value
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn write(client: &Client) -> Result<Model, TestError> {
+    let mut model = Model::new();
+    for sensor in 0..6u64 {
+        for step in 0..200u32 {
+            // a day in a scattered order, every one once
+            let day = (step * 73) % 200;
+            let row = reading(sensor, day, i64::from(day) * 10 + sensor as i64);
+            client.send_one(row.clone()).await?;
+            model.insert((sensor, day), row);
+        }
+    }
+    for day in (3..200u32).step_by(7) {
+        client.send_one(ReadingDelete::new(2, day)).await?;
+        model.remove(&(2, day));
+    }
+    for day in (0..200u32).step_by(5) {
+        if let Some(row) = model.get_mut(&(2, day)) {
+            client
+                .send_one(ReadingUpdate {
+                    partition_key: (2, day),
+                    value: Some(-i64::from(day)),
+                    note: None,
+                })
+                .await?;
+            row.value = -i64::from(day);
+        }
+    }
+    Ok(model)
+}
+
+/// The entries the index should hold of a sensor's days in a range, in order
+///
+/// # Arguments
+///
+/// * `model` - The rows the writes left
+/// * `sensor` - The sensor
+/// * `days` - The days, from inclusive to exclusive
+fn expected(model: &Model, sensor: u64, days: std::ops::Range<u32>) -> Vec<OrderedEntry> {
+    let mut entries: Vec<OrderedEntry> = model
+        .range((sensor, days.start)..(sensor, days.end))
+        .map(|(_, row)| {
+            let id = row.get_partition_key();
+            let (mut encoding, mut cover) = (Vec::new(), Vec::new());
+            assert!(row.order_entry(id, &mut encoding, &mut cover).expect("an entry"));
+            OrderedEntry { encoding, id, cover }
+        })
+        .collect();
+    entries.sort_by(|left, right| left.encoding.cmp(&right.encoding));
+    entries
+}
+
+/// An ordered page of a sensor's days, at a position or its lower bound
+///
+/// # Arguments
+///
+/// * `spec` - The page's bounds
+/// * `table` - The table it names
+/// * `position` - Where the page before it left the range, empty for none
+/// * `rows` - The most entries it hands out
+fn ordered_page(spec: &OrderedSpec, table: TableId, position: &[u8], rows: u32) -> ScanPage {
+    let tablet = spec.tablet().expect("its bounds are in a tablet");
+    let fingerprint = PageDbClient::table_fingerprint_of(table).map(ordered_fingerprint).unwrap_or(0);
+    ScanPage {
+        page: Uuid::now_v7(),
+        scan: Uuid::now_v7(),
+        target: table.0,
+        fingerprint,
+        layout: 0,
+        kind: ScanTarget::Ordered,
+        level: None,
+        body: ScanBody::Rows,
+        tablet_bits: 12,
+        groups: false,
+        rows,
+        answer_bytes: 0,
+        work: 0,
+        deadline_ms: 0,
+        tablets: [tablet].into_iter().collect(),
+        cursors: match position.is_empty() {
+            true => Vec::new(),
+            false => vec![ScanCursor {
+                key: tablet_range(tablet).0,
+                position: position.to_vec(),
+            }],
+        },
+        floors: Vec::new(),
+        terms: Vec::new(),
+        spec: spec.encode(),
+    }
+}
+
+/// What an answer says of its body, for a client's reader
+///
+/// # Arguments
+///
+/// * `answer` - The answer's head
+fn expect_of(answer: &ScanAnswer) -> PageExpect {
+    PageExpect {
+        layout: answer.layout,
+        body_len: answer.body_len,
+        chunks: answer.chunks,
+        partitions: answer.partitions_out,
+        rows: answer.rows_out,
+        reached: answer.reached,
+        max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
+        cut: false,
+    }
+}
+
+/// The bounds of a sensor's days, from inclusive to exclusive, in its tablet
+///
+/// # Arguments
+///
+/// * `sensor` - The sensor
+/// * `days` - The days, or every day
+/// * `rows` - For whole rows, the scan's row spec
+fn bounds(sensor: u64, days: Option<std::ops::Range<u32>>, rows: bool) -> OrderedSpec {
+    let mut scan = ReadingScan::under(ReadingPlacement { sensor });
+    if let Some(days) = days {
+        scan = scan.from(ReadingOrder { day: days.start }).to(ReadingOrder { day: days.end });
+    }
+    let tablet = scan.tablets()[0];
+    let (lower, upper) = scan.bounds(tablet);
+    OrderedSpec {
+        lower,
+        upper,
+        rows: rows.then(|| RkyvSupport::serialize(&ReadingScan::new().spec()).expect("a spec archives").to_vec()),
+    }
+}
+
+/// Read a range through ordered pages of some entries each, each held to its page before the next asks
+/// past it, and say what each page answered
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `spec` - The range
+/// * `rows` - The most entries a page hands out
+async fn entries_of(
+    client: &Client,
+    spec: &OrderedSpec,
+    rows: u32,
+) -> Result<(Vec<OrderedEntry>, Vec<ScanAnswer>), TestError> {
+    let tablet = spec.tablet().expect("a tablet");
+    let (mut entries, mut answers) = (Vec::new(), Vec::new());
+    let mut position = Vec::new();
+    loop {
+        let page = ordered_page(spec, TableId::of("Reading"), &position, rows);
+        let (answer, body) = client.ask_scan_page(&page).await?;
+        answer.check_against(&page, page.body_bound()).expect("the answer is its page's");
+        let read = OrderedPage::read(body, &expect_of(&answer), &spec.from(&position), &spec.upper)
+            .expect("an ordered page a client reads");
+        entries.extend(read.into_entries().expect("its entries"));
+        let cursor = answer.cursor();
+        let finished = answer.finished(&page).contains(tablet);
+        answers.push(answer);
+        match cursor {
+            Some(cursor) => {
+                assert!(cursor.position > position, "a page moved its range back or nowhere");
+                position = cursor.position;
+            }
+            None => {
+                assert!(finished, "a page left no cursor and did not finish its tablet");
+                break;
+            }
+        }
+    }
+    Ok((entries, answers))
+}
+
+/// Read a range's whole rows through ordered pages of some rows each, as the index orders them
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `spec` - The range, with its row spec
+/// * `rows` - The most rows a page hands out
+async fn rows_of(client: &Client, spec: &OrderedSpec, rows: u32) -> Result<(Vec<Reading>, Vec<ScanAnswer>), TestError> {
+    let (mut got, mut answers) = (Vec::new(), Vec::new());
+    let mut position = Vec::new();
+    loop {
+        let page = ordered_page(spec, TableId::of("Reading"), &position, rows);
+        let (answer, body) = client.ask_scan_page(&page).await?;
+        answer.check_against(&page, page.body_bound()).expect("the answer is its page's");
+        let read = RowsPage::<Reading>::read_ordered(body, &expect_of(&answer)).expect("rows a client reads");
+        got.extend(read.into_rows().expect("its rows"));
+        let cursor = answer.cursor();
+        answers.push(answer);
+        match cursor {
+            Some(cursor) => position = cursor.position,
+            None => break,
+        }
+    }
+    Ok((got, answers))
+}
+
+/// A node's scan figures, its shards' summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn figures(pool: &ShoalPool<PageDb>) -> ScanFigures {
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures = serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// A placement value's entries are handed out in order between its bounds, a page at a time, each page
+/// reading on past the position the last left, with every covered field as the row holds it
+#[tokio::test]
+async fn an_ordered_page_hands_out_a_placement_values_entries_in_order() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_config(&temp_dir)).await?;
+    let model = write(&client).await?;
+    // sensor 2's days 20 to 150, seventeen entries a page, its deleted days left out and its updates kept
+    let (entries, answers) = entries_of(&client, &bounds(2, Some(20..150), false), 17).await?;
+    assert_eq!(entries, expected(&model, 2, 20..150));
+    assert!(answers.len() >= 6, "{} pages", answers.len());
+    for answer in &answers[..answers.len() - 1] {
+        assert_eq!((answer.ended, answer.rows_out), (ScanEnded::Rows, 17));
+    }
+    assert_eq!(answers.last().map(|answer| answer.ended), Some(ScanEnded::Tablets));
+    // and every day of each sensor, in one page or several
+    for sensor in 0..6u64 {
+        let (entries, _) = entries_of(&client, &bounds(sensor, None, false), 64).await?;
+        assert_eq!(entries, expected(&model, sensor, 0..200), "sensor {sensor}");
+    }
+    // a range holding nothing is finished at once
+    let (entries, answers) = entries_of(&client, &bounds(2, Some(3..4), false), 17).await?;
+    assert!(entries.is_empty() && answers.len() == 1, "{entries:?}");
+    // the node counts its ordered pages and what they handed out
+    let figures = figures(&pool);
+    assert!(figures.client.ordered_pages >= 8, "{:?}", figures.client);
+    assert!(figures.client.entries_ordered >= entries.len() as u64 + 130, "{:?}", figures.client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A page of entries reads no partition, resident or archived: every answer says it read none and
+/// handed out nothing from memory, before a restart and after one
+#[tokio::test]
+async fn a_covering_page_reads_no_partition() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = || utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
+    let model = write(&client).await?;
+    let (entries, answers) = entries_of(&client, &bounds(4, None, false), 50).await?;
+    assert_eq!(entries, expected(&model, 4, 0..200));
+    for answer in &answers {
+        assert_eq!((answer.partitions_read, answer.from_memory), (0, 0), "{answer:?}");
+    }
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // its rows archived by the next start's merge, its index read from its runs
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
+    let (entries, answers) = entries_of(&client, &bounds(4, None, false), 50).await?;
+    assert_eq!(entries, expected(&model, 4, 0..200));
+    for answer in &answers {
+        assert_eq!((answer.partitions_read, answer.from_memory), (0, 0), "{answer:?}");
+    }
+    pool.exit()?;
+    Ok(())
+}
+
+/// A page of whole rows hands its range's rows out in the index's order, each read where it lies, before
+/// a restart and after one
+#[tokio::test]
+async fn an_ordered_page_of_whole_rows_reads_them_in_order() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = || utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
+    let model = write(&client).await?;
+    let want = |sensor: u64, days: std::ops::Range<u32>| -> Vec<Reading> {
+        model.range((sensor, days.start)..(sensor, days.end)).map(|(_, row)| row.clone()).collect()
+    };
+    let (rows, answers) = rows_of(&client, &bounds(2, Some(10..120), true), 13).await?;
+    assert_eq!(rows, want(2, 10..120));
+    assert!(answers.len() >= 6, "{} pages", answers.len());
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
+    let (rows, _) = rows_of(&client, &bounds(5, None, true), 40).await?;
+    assert_eq!(rows, want(5, 0..200));
+    pool.exit()?;
+    Ok(())
+}
+
+/// An ordered page is refused by name for its fingerprint, a table that declares no order or that this
+/// schema does not have, two tablets, and bounds outside its tablet
+#[tokio::test]
+async fn an_ordered_page_that_cannot_be_served_is_refused_by_name() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_config(&temp_dir)).await?;
+    write(&client).await?;
+    let refusal = |result: Result<(ScanAnswer, AlignedVec), Errors>| match result {
+        Err(Errors::Server { code, .. }) => code,
+        other => panic!("an ordered page was answered: {:?}", other.map(|(answer, _)| answer)),
+    };
+    let spec = bounds(1, None, false);
+    // the table's own fingerprint, which is not an ordered page's
+    let mut page = ordered_page(&spec, TableId::of("Reading"), &[], 10);
+    page.fingerprint = PageDbClient::table_fingerprint_of(TableId::of("Reading")).expect("a fingerprint");
+    assert_eq!(refusal(client.ask_scan_page(&page).await), ErrorCode::WrongFingerprint);
+    // a table that declares no order, and one the schema does not have
+    let page = ordered_page(&spec, TableId::of("Plain"), &[], 10);
+    assert_eq!(refusal(client.ask_scan_page(&page).await), ErrorCode::InvalidRequest);
+    let page = ordered_page(&spec, TableId(0x5eed), &[], 10);
+    assert_eq!(refusal(client.ask_scan_page(&page).await), ErrorCode::UnknownOperation);
+    // two tablets, or bounds in a tablet the page does not read
+    let mut page = ordered_page(&spec, TableId::of("Reading"), &[], 10);
+    let tablet = spec.tablet().expect("a tablet");
+    page.tablets = [tablet, (tablet + 1) % 4096].into_iter().collect::<TabletSet>();
+    assert_eq!(refusal(client.ask_scan_page(&page).await), ErrorCode::InvalidRequest);
+    let mut page = ordered_page(&spec, TableId::of("Reading"), &[], 10);
+    page.tablets = [(tablet + 1) % 4096].into_iter().collect::<TabletSet>();
+    assert_eq!(refusal(client.ask_scan_page(&page).await), ErrorCode::InvalidRequest);
+    pool.exit()?;
+    Ok(())
+}
+
+/// An ordered page needs the table's `scan` grant, which `read` never implies
+#[tokio::test]
+async fn an_ordered_page_needs_the_tables_scan_grant() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("reader", password)
+        .user("scanner", password)
+        .grant("reader", "Reading", Privileges::READ.union(Privileges::WRITE))
+        .grant("scanner", "Reading", Privileges::SCAN);
+    let mut pool = ShoalPool::<PageDb>::start(utils::build_config(&temp_dir).auth(auth))?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let reader = Shoal::<PageDbClient>::with_credentials(&addr, Credentials::scram("reader", password)).await?;
+    let model = write(&reader).await?;
+    let spec = bounds(3, None, false);
+    match reader.ask_scan_page(&ordered_page(&spec, TableId::of("Reading"), &[], 500)).await {
+        Err(Errors::Server { code, msg, .. }) => assert_eq!(code, ErrorCode::Unauthorized, "{msg}"),
+        other => panic!("a reader's ordered page was answered: {:?}", other.map(|(answer, _)| answer)),
+    }
+    let scanner = Shoal::<PageDbClient>::with_credentials(&addr, Credentials::scram("scanner", password)).await?;
+    let (entries, _) = entries_of(&scanner, &spec, 500).await?;
+    assert_eq!(entries, expected(&model, 3, 0..200));
+    drop(pool);
+    Ok(())
+}
+
+/// Open a raw connection and shake hands, asking for some capabilities
+///
+/// # Arguments
+///
+/// * `addr` - The node
+/// * `caps` - The capabilities to ask for
+async fn raw(addr: &str, caps: u8) -> Result<(TcpStream, handshake::HelloAck), TestError> {
+    let mut sock = TcpStream::connect(addr).await?;
+    sock.set_nodelay(true)?;
+    let hello = handshake::Hello {
+        schema_fingerprint: PageDbClient::SCHEMA_FINGERPRINT,
+        max_frame_bytes: protocol::DEFAULT_MAX_FRAME_BYTES,
+        mechanisms: AuthMechanisms::NONE,
+        caps,
+        max_body_log2: 30,
+    };
+    sock.write_all(&hello.frame(protocol::DEFAULT_MAX_FRAME_BYTES).expect("a hello frames"))
+        .await?;
+    let mut frame = [0u8; handshake::HANDSHAKE_FRAME_LEN];
+    sock.read_exact(&mut frame).await?;
+    let mut body = [0u8; handshake::HANDSHAKE_BODY_LEN];
+    body.copy_from_slice(&frame[protocol::HEADER_LEN..]);
+    let ack = handshake::HelloAck::decode(&body);
+    assert!(ack.reason.is_accepted());
+    Ok((sock, ack))
+}
+
+/// A node grants ordered pages beside scans to a client that asks, and ends a connection that sends one
+/// it was not granted, as a node built before them ends a connection naming target kind 3
+#[tokio::test]
+async fn an_ordered_page_on_a_connection_not_granted_one_ends_it() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut pool = ShoalPool::<PageDb>::start(utils::build_config(&temp_dir))?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = Shoal::<PageDbClient>::new(&addr).await?;
+    write(&client).await?;
+    let scans = CLIENT_CAP_STREAMS | CLIENT_CAP_CANCEL | CLIENT_CAP_SCANS;
+    // asked, it is granted beside scans; not asked, it is not
+    let (_, ack) = raw(&addr, scans | CLIENT_CAP_ORDERED_SCANS).await?;
+    assert_ne!(ack.caps & CLIENT_CAP_ORDERED_SCANS, 0, "ordered pages not granted beside scans");
+    let (_, ack) = raw(&addr, CLIENT_CAP_STREAMS | CLIENT_CAP_ORDERED_SCANS).await?;
+    assert_eq!(ack.caps & CLIENT_CAP_ORDERED_SCANS, 0, "ordered pages granted without scans");
+    let (mut sock, ack) = raw(&addr, scans).await?;
+    assert_eq!(ack.caps & CLIENT_CAP_ORDERED_SCANS, 0);
+    let page = ordered_page(&bounds(1, None, false), TableId::of("Reading"), &[], 10);
+    sock.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+    let mut sink = vec![0u8; 4096];
+    match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut sink)).await {
+        Ok(Ok(0) | Err(_)) => {}
+        Ok(Ok(read)) => panic!("the connection answered {read} bytes"),
+        Err(_) => panic!("the connection was never ended"),
+    }
+    assert_eq!(figures(&pool).client.ordered_pages, 0);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// An undeclared table's row is no declared one's: the schema's two tables say so
+#[test]
+fn only_the_readings_declare_an_order() {
+    assert!(<Reading as ShoalUnsortedTable>::DECLARED_ORDER);
+    assert!(!<Plain as ShoalUnsortedTable>::DECLARED_ORDER);
+}

@@ -230,6 +230,7 @@
   - [F163. A declared order in the schema](features/declared-order.md)
   - [F164. The order index kept at apply](features/order-index-at-apply.md)
   - [F165. The order index carried with its tablet's data](features/order-index-carried.md)
+  - [F166. An ordered page on the shard](features/ordered-pages.md)
 
 # Direction
 

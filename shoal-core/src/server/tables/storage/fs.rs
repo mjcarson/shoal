@@ -1295,6 +1295,8 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
             Err(error) => return Err(error),
         };
         order.charge_to(memory_usage.clone());
+        // its map, whose device's pace its ordered pages' reads of it take (F166)
+        order.set_map(Arc::downgrade(&self.map));
         let order = std::rc::Rc::new(order);
         self.map.set_order(order.clone());
         // its tablets a change of their archives left marked, or all of them where it was opened with

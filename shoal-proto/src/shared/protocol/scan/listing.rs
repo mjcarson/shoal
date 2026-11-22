@@ -42,7 +42,7 @@ impl ListingPage {
     /// path, or a path or a content type past what a put admits, by name and by where.
     pub fn read(body: AlignedVec, expect: &PageExpect) -> Result<Self, PartitionBodyError> {
         // a page of rows of the listing's kind, each entry held to what a put admits
-        let rows = RowsPage::read_as(body, expect, ChunkKind::Entries, ArchivedListedObject::check)?;
+        let rows = RowsPage::read_as(body, expect, ChunkKind::Entries, true, ArchivedListedObject::check)?;
         Ok(ListingPage { rows })
     }
 

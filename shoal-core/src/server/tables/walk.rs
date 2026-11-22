@@ -43,6 +43,7 @@ use tracing::{event, instrument, Level};
 pub mod aggregate;
 pub mod body;
 pub mod listing;
+pub mod ordered;
 mod reads;
 pub mod rows;
 

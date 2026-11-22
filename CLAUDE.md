@@ -1929,6 +1929,13 @@ cargo test -p shoal-core --lib -- order_index::pending order_index::tests::a_rec
     order_index::tests::a_snapshot
 cargo test -p shoal --test ordered_index -- an_index_lost_or_unreadable a_rehome_makes_every_index
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 the_index_is_carried_by_an_install_a_drop_and_a_scrub
+# an ordered page on the shard (F166): a scan page of target kind 3 naming a declared table and one tablet, its spec an
+# `OrderedSpec` (bounds, encodings of the tablet, and a row spec for whole rows), answered in entries (chunk kind 5,
+# `GetRows<OrderedEntry>`, a group an entry) or whole rows in the index's order, each partition walked alone (O197); its
+# position the last encoding it covered. The entry, the spec and the layout pinned, the frame's rules, the client's
+# readers (`OrderedPage::read`, `RowsPage::read_ordered`), and the pages raw against a node in process
+cargo test -p shoal-proto --lib -- shared::ordered:: scan::ordered:: an_ordered_page_reads_one_tablets_range
+cargo test -p shoal --test ordered_pages
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -3067,6 +3074,14 @@ go through `shoal`.**
   bytes, metadata or tags, in chunks of kind 4 riding the rows body (`RowsBody::place`). **`LISTING_LAYOUT_VERSION` moves
   with any change to a `ListedObject`'s archived bytes.** No capability bit: an older build refuses a page of kind 2 by
   name and keeps its connection. Wire 21
+- Since [F166](docs/src/features/ordered-pages.md) a cluster answers an ordered page only once wire 22 is activated
+  (`ORDERED_WIRE_VERSION`), a standalone node always: **a connection's grant of `CLIENT_CAP_ORDERED_SCANS` (bit 7, the
+  hello's last) is judged once, at its accept, beside scans**, and the read relay ends a connection that sends kind 3
+  ungranted, since a build before it ends one that names it. An ordered page reads **one tablet's range of its table's
+  order index**, between encodings of that tablet, **never a tablet marked for its entries to be made again** (F165,
+  refused `Unavailable`), its index's pages paced by the archive map's device after each step, and its position the
+  last encoding it covered. **`ORDERED_LAYOUT_VERSION` moves with any change to an `OrderedEntry`'s archived bytes.**
+  Wire 22
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

@@ -2013,6 +2013,13 @@ pub struct ScanPageFigures {
     pub listings: u64,
     /// The entries those listings handed out, among `rows`
     pub entries_listed: u64,
+    /// Of the pages answered in rows, the ordered pages, read from a declared order's index
+    /// ([F166](../../../../docs/src/features/ordered-pages.md))
+    #[serde(default)]
+    pub ordered_pages: u64,
+    /// The entries, or the whole rows, those ordered pages handed out, among `rows`
+    #[serde(default)]
+    pub entries_ordered: u64,
 }
 
 impl ScanPageFigures {
@@ -2051,6 +2058,8 @@ impl ScanPageFigures {
         self.shed_waiting += other.shed_waiting;
         self.listings += other.listings;
         self.entries_listed += other.entries_listed;
+        self.ordered_pages += other.ordered_pages;
+        self.entries_ordered += other.entries_ordered;
     }
 }
 

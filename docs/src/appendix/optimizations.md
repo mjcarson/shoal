@@ -6483,3 +6483,16 @@ came 2.30 times a second of the index's own cpu at 256 in flight (3.54 before O1
 They were traced to europa's memory system, which stalls memory-wide under that load: a control that reads memory met
 them 5.28 times a second of its cpu where the index met them 1.40, and judged against it the arm held, 122 µs against 144
 ([Resolved #434](resolved/memory-wide-stalls.md)).
+
+### O197. An ordered page of whole rows walks each partition alone
+
+| | |
+| --- | --- |
+| **Rank** | Not scheduled. Found building [F166](../features/ordered-pages.md) (2026-11-22) |
+| **Impact** | **Not measured.** A page of whole rows reads its index 32 entries a step and walks each entry's partition alone (`PageTask::walk_span` over the one key): a message to its shard's loop, a planned walk and an encode step an entry, beside the read of the partition itself. On a disk the partition's seek is most of it, X21's 300 to 430 a second; resident, the walk's own work is |
+| **Difficulty** | Moderate: one walk of a step's partitions, its keys sorted for the reads and its partitions handed out in the index's order, needs a walk of named keys rather than of a span |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A walk of several keys holds them all in its page's draw until the last is read |
+| **Benchmark** | The bench's ordered kind with `rows` ([F168](../appendix/todos.md#m27-the-rest-of-the-order-index)), resident and after a restart |
+

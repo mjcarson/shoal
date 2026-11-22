@@ -213,7 +213,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// answered in chunks of entries. No frame moved and a build before it refuses such a page by name and keeps
 /// its connection, so the older reader is kept and a cluster upgrades in place; no node of a cluster answers
 /// a listing until [`LISTING_WIRE_VERSION`] is activated, so no listing meets a member that refuses it.
-pub const PROTOCOL_VERSION: u8 = 21;
+///
+/// Went to 22 when a scan's page came to read a declared order's range of one tablet
+/// ([F166](../../../docs/src/features/ordered-pages.md)): a page of kind 3, which a build before it ends a
+/// connection for, answered in chunks of kind 5. No peer frame moved, so the older reader is kept and a
+/// cluster upgrades in place: no node of a cluster grants a connection `CLIENT_CAP_ORDERED_SCANS` until
+/// [`ORDERED_WIRE_VERSION`] is activated, so no client sends such a page to a member that would end it.
+pub const PROTOCOL_VERSION: u8 = 22;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -292,6 +298,12 @@ pub const AGGREGATE_WIRE_VERSION: u8 = 20;
 /// name, so no listing reads some members and is refused by others in a rolling upgrade
 /// ([F158](../../../docs/src/features/bucket-listing-on-the-shard.md)). A standalone node lists from its start.
 pub const LISTING_WIRE_VERSION: u8 = 21;
+
+/// The wire version a cluster answers an ordered page at: below it no node grants a connection
+/// `CLIENT_CAP_ORDERED_SCANS`, so no client sends a page of kind 3 to a member built before it, which ends
+/// the connection that names one ([F166](../../../docs/src/features/ordered-pages.md)). A standalone node
+/// answers them from its start.
+pub const ORDERED_WIRE_VERSION: u8 = 22;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

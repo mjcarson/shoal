@@ -66,7 +66,28 @@ where
     /// name and by where, and every root that does not validate.
     pub fn read(body: AlignedVec, expect: &PageExpect) -> Result<Self, PartitionBodyError> {
         // a table's rows, each as its table's validation left it
-        Self::read_as(body, expect, ChunkKind::Rows, |_| Ok(()))
+        Self::read_as(body, expect, ChunkKind::Rows, true, |_| Ok(()))
+    }
+
+    /// Read a body in rows of an ordered page, whose partitions come in their order index's order rather
+    /// than by key, refusing all of it unless every chunk is right
+    /// ([F166](../../../../../docs/src/features/ordered-pages.md))
+    ///
+    /// Every rule [`RowsPage::read`] holds but the partitions' key order and the last key the page covered,
+    /// which an ordered page's progress is not: its caller holds each row to its page's bounds by the
+    /// encoding its table's derive makes of it.
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The body, landed at the start of a buffer aligned to sixteen
+    /// * `expect` - What the answer's head says of it, and what its page may hold
+    ///
+    /// # Errors
+    ///
+    /// As [`RowsPage::read`].
+    pub fn read_ordered(body: AlignedVec, expect: &PageExpect) -> Result<Self, PartitionBodyError> {
+        // a table's rows, in the order their page read them
+        Self::read_as(body, expect, ChunkKind::Rows, false, |_| Ok(()))
     }
 
     /// Read a body of chunks of one kind of rows, each row held to a check of its own, refusing all
@@ -80,6 +101,8 @@ where
     /// * `body` - The body, landed at the start of a buffer aligned to sixteen
     /// * `expect` - What the answer's head says of it, and what its page may hold
     /// * `kind` - The kind every chunk of it is
+    /// * `keyed` - Whether its partitions come in key order, within the last key its page covered; an
+    ///   ordered page's come in its index's order instead (F166)
     /// * `check` - What each row is held to once its chunk validated
     ///
     /// # Errors
@@ -90,6 +113,7 @@ where
         body: AlignedVec,
         expect: &PageExpect,
         kind: ChunkKind,
+        keyed: bool,
         check: impl Fn(&<P as Archive>::Archived) -> Result<(), &'static str>,
     ) -> Result<Self, PartitionBodyError> {
         // an answer in rows names no partition layout: its rows' layout is its table's own
@@ -190,11 +214,12 @@ where
                 if group_len == 0 {
                     return malformed(chunk, offset, "a chunk names a partition it holds no row of");
                 }
-                // partitions come in key order, one that continues from the chunk before first
-                if previous.is_some_and(|previous| key < previous) {
+                // partitions come in key order, one that continues from the chunk before first, but an
+                // ordered page's, which come in its index's order (F166)
+                if keyed && previous.is_some_and(|previous| key < previous) {
                     return malformed(chunk, offset, "a page's rows are out of their partitions' key order");
                 }
-                if expect.reached.is_some_and(|reached| key > reached) {
+                if keyed && expect.reached.is_some_and(|reached| key > reached) {
                     return malformed(chunk, offset, "a row's partition is past the last key its page covered");
                 }
                 if previous != Some(key) {

@@ -534,6 +534,13 @@ which a standalone node grants only beside streams and cancels and a cluster nod
   positions and the spec. Its answer has no body and is never `STREAMED`: its count is the head's rows out, and
   each term's value is 32 bytes between the map and the position. A cluster grants the bit only once wire 20 is
   activated.
+- **An ordered page** ([F166](../features/ordered-pages.md)), target kind 3, on a connection granted
+  `CLIENT_CAP_ORDERED_SCANS` (bit 7, the hello's last) too, names a table that declares an order and exactly one tablet,
+  its spec section an `OrderedSpec`: `[flags][3 reserved][lower length u16][upper length u16][row spec length u32]`
+  then the bounds, encodings of that tablet, and for whole rows the table's row spec. Its entries come in chunks of
+  kind 5, `GetRows<OrderedEntry>`; its whole rows in chunks of kind 1 in the index's order. Its position is the last
+  encoding it covered. A cluster grants the bit only once wire 22 is activated, and a node ends a connection that sends
+  one ungranted, as a build before it ends one that names kind 3.
 
 A page the node will not serve is answered by one `Error` frame under the page's id, by name
 (`Unauthorized`, `WrongFingerprint` 59, `UnknownLayout` 75, `InvalidRequest`, `Shedding`, and the rest),

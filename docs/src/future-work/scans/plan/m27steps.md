@@ -66,15 +66,28 @@ nodes:
       - unit: { text: "A tablet's marks survive a reopen until cleared, and a flipped mark refuses the open", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_tablets_marks_survive_a_reopen_until_cleared", status: met }
   - id: "F166"
     title: "F166 An ordered page on the shard"
+    status: done
     needs: ["F164"]
-    docs: ["../declared-order.md#an-ordered-scan"]
+    docs: ["../../../features/ordered-pages.md"]
     description:
       why: "No page reads a tablet's partitions in their declared order: a scan page walks a tablet by its keys' hashes."
       what: "A node answers a page of target kind 3 with one placement value's entries in order between its bounds, from the index by default and whole rows on request, paced and budgeted as any scan's page."
     acceptance:
-      - unit: "An ordered page's and an entry's bytes are pinned, and a page whose bounds, position or tablet cannot be right is refused by name or ends its connection"
-      - integration: "A page of entries reads no partition (`a_covering_page_reads_no_partition`)"
-      - integration: "A page without the table's `scan` grant, below wire 22, or on a connection not granted ordered scans is refused by name"
+      - unit: { text: "An ordered entry's and its chunk's bytes, the layout and the fingerprint are pinned", test: "shoal-proto/src/shared/ordered.rs::an_ordered_entrys_bytes_are_pinned", status: met }
+      - unit: { text: "A page whose tablets, bounds or cursor cannot be right, or that asks partitions or an aggregate, is refused by name", test: "shoal-proto/src/shared/protocol/scan/frame_tests.rs::an_ordered_page_reads_one_tablets_range", status: met }
+      - unit: { text: "A body whose entries are out of order, outside their range or under another group hands out nothing", test: "shoal-proto/src/shared/protocol/scan/ordered.rs::an_ordered_page_that_cannot_be_right_hands_out_nothing", status: met }
+      - integration: { text: "A placement value's entries are handed out in order between its bounds, a page at a time", test: "shoal/tests/ordered_pages.rs::an_ordered_page_hands_out_a_placement_values_entries_in_order", status: met }
+      - integration: { text: "A page of entries reads no partition, resident or after a restart", test: "shoal/tests/ordered_pages.rs::a_covering_page_reads_no_partition", status: met }
+      - integration: { text: "A page of whole rows hands its range's rows out in the index's order", test: "shoal/tests/ordered_pages.rs::an_ordered_page_of_whole_rows_reads_them_in_order", status: met }
+      - integration: { text: "A page without the table's `scan` grant is refused by name, and one on a connection not granted ordered pages ends it", test: "shoal/tests/ordered_pages.rs::an_ordered_page_on_a_connection_not_granted_one_ends_it", status: met }
+  - id: "O197"
+    title: "O197 An ordered page of whole rows walks each partition alone"
+    optional: true
+    needs: ["F166"]
+    docs: ["../../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone"]
+    description:
+      why: "A page of whole rows walks each entry's partition alone: a message to its shard's loop and a planned walk an entry, beside the read itself."
+      what: "One walk of a step's partitions, their keys sorted for the reads and the partitions handed out in the index's order."
   - id: "F167"
     title: "F167 A client's ordered scan"
     needs: ["F166"]

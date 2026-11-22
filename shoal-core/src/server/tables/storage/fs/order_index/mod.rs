@@ -86,6 +86,9 @@ const DRAIN_LEAVES: usize = 4;
 /// page of a retired run is never asked for again and ages out
 type PageCache = LruCache<(u64, u32), Rc<[u8]>>;
 
+/// The bytes of one of an index's pages, which a read of it off its device reads (F166)
+pub const INDEX_PAGE_BYTES: u64 = page::PAGE as u64;
+
 /// How far a commit reaches
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Through {
@@ -487,6 +490,9 @@ pub struct OrderIndex {
     reconciled: Cell<(u64, u64)>,
     /// Entries a scrub found disagreeing with their rows
     mismatches: Cell<u64>,
+    /// The archive map it lies beside, whose device's pace an ordered page's reads of it are paced by
+    /// ([F166](../../../../../../docs/src/features/ordered-pages.md))
+    map: RefCell<Option<std::sync::Weak<super::map::ArchiveMap>>>,
     /// When it last warned of its delta holding many generations open
     warned_open: Cell<Option<Instant>>,
     /// Commits a test has asked to fail once their run is written
@@ -532,6 +538,7 @@ impl OrderIndex {
             fresh: Cell::new(false),
             reconciled: Cell::new((0, 0)),
             mismatches: Cell::new(0),
+            map: RefCell::new(None),
             warned_open: Cell::new(None),
             #[cfg(test)]
             fail_commits: Cell::new(0),
@@ -929,6 +936,22 @@ impl OrderIndex {
             mismatches: self.mismatches.get(),
             pending_tablets: self.pending.borrow().len() as u64,
         }
+    }
+
+    /// Name the archive map the index lies beside, whose device's pace its ordered pages' reads take (F166)
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map
+    pub fn set_map(&self, map: std::sync::Weak<super::map::ArchiveMap>) {
+        *self.map.borrow_mut() = Some(map);
+    }
+
+    /// The pace of the device the index lies on, if its node paces its scans (F166)
+    #[must_use]
+    pub fn pace(&self) -> Option<std::sync::Arc<crate::server::scans::TablePace>> {
+        let map = self.map.borrow().as_ref()?.upgrade()?;
+        map.pace().cloned()
     }
 
     /// Count entries a scrub found disagreeing with their rows (F165)

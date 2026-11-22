@@ -561,6 +561,8 @@ fn client_caps_include_cancel() {
         (super::scan::CLIENT_CAP_SCANS, 1 << 5),
         // and for pages answered as an aggregate's partial since F156
         (super::scan::CLIENT_CAP_SCAN_AGGREGATES, 1 << 6),
+        // and for ordered pages since F166, the first byte's last bit
+        (super::scan::CLIENT_CAP_ORDERED_SCANS, 1 << 7),
     ];
     let mut all = 0u8;
     for (cap, bit) in pinned {

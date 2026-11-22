@@ -63,6 +63,15 @@ pub const CLIENT_CAP_SCANS: u8 = 1 << 5;
 /// connection that sends it such a page: a client sends one only on a connection granted this.
 pub const CLIENT_CAP_SCAN_AGGREGATES: u8 = 1 << 6;
 
+/// The client sends ordered pages, of target kind 3, and reads their answers
+/// ([F166](../../../../../docs/src/features/ordered-pages.md))
+///
+/// The hello's last free bit. A server grants it only beside [`CLIENT_CAP_SCANS`], and a cluster's only
+/// once it activated [`ORDERED_WIRE_VERSION`](super::super::ORDERED_WIRE_VERSION), since a node built
+/// before it ends a connection that names target kind 3: a client sends one only on a connection granted
+/// this, and a node ends one that sends it such a page ungranted.
+pub const CLIENT_CAP_ORDERED_SCANS: u8 = 1 << 7;
+
 /// The bytes of a page's fixed head, after the frame header
 pub const SCAN_PAGE_HEAD_LEN: usize = 96;
 
@@ -176,6 +185,10 @@ pub enum ScanTarget {
     /// A bucket's listing, its target the bucket's id: answered since M26 in entries of its live objects,
     /// and by no build before it ([F158](../../../../../docs/src/features/bucket-listing-on-the-shard.md))
     Listing = 2,
+    /// A declared order's range of one tablet, its target the table: answered since M27 from the tablet's
+    /// order index, and by no build before it, which ends the connection that names it
+    /// ([F166](../../../../../docs/src/features/ordered-pages.md))
+    Ordered = 3,
 }
 
 impl ScanTarget {
@@ -192,6 +205,7 @@ impl ScanTarget {
         match raw {
             1 => Ok(ScanTarget::Table),
             2 => Ok(ScanTarget::Listing),
+            3 => Ok(ScanTarget::Ordered),
             _ => Err(ProtocolError::MalformedScan(
                 "a scan names a target kind this build does not read",
             )),
@@ -834,6 +848,36 @@ impl ScanPage {
                 ErrorCode::InvalidRequest,
                 "a listing is answered in entries, and takes no filter, projection, partitions or aggregate",
             ));
+        }
+        // an ordered page reads one tablet's range of its order index, answered in entries or in rows, its
+        // spec its bounds, and at most one cursor, in its tablet, at a position its bounds hold (F166)
+        if self.kind == ScanTarget::Ordered {
+            if self.body != ScanBody::Rows || !self.terms.is_empty() {
+                return Some((
+                    ErrorCode::InvalidRequest,
+                    "an ordered page is answered in entries or rows, never in partitions or as an aggregate",
+                ));
+            }
+            if self.tablets.len() != 1 {
+                return Some((ErrorCode::InvalidRequest, "an ordered page reads exactly one tablet"));
+            }
+            let Ok(spec) = crate::shared::ordered::OrderedSpec::decode(&self.spec) else {
+                return Some((ErrorCode::InvalidRequest, "an ordered page's bounds cannot be read"));
+            };
+            if !spec.tablet().is_some_and(|tablet| self.tablets.contains(tablet)) {
+                return Some((ErrorCode::InvalidRequest, "an ordered page's bounds are in another tablet than it reads"));
+            }
+            let placed = self.cursors.iter().all(|cursor| {
+                cursor.key == crate::shared::placement::tablet_range(cursor.tablet()).0
+                    && !cursor.position.is_empty()
+                    && spec.holds(&cursor.position)
+            });
+            if self.cursors.len() > 1 || !placed {
+                return Some((
+                    ErrorCode::InvalidRequest,
+                    "an ordered page's cursor is not its tablet's first key at a position its bounds hold",
+                ));
+            }
         }
         // a layout is named exactly when partitions are asked for, which decode held; the
         // layout itself is this build's or nothing is read

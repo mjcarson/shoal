@@ -297,9 +297,12 @@ impl AskFront {
             };
             let (conn, place) = placed?;
             // a connection not granted scans is sent no scan frame, nor one not granted aggregates an
-            // aggregate's page: its server would close it (F156)
+            // aggregate's page, nor one not granted ordered pages an ordered page: its server would close
+            // it (F156, F166)
             let needs = if page.body == ScanBody::Aggregate {
                 CLIENT_CAP_SCANS | CLIENT_CAP_SCAN_AGGREGATES
+            } else if page.kind == ScanTarget::Ordered {
+                CLIENT_CAP_SCANS | shoal_proto::shared::protocol::scan::CLIENT_CAP_ORDERED_SCANS
             } else {
                 CLIENT_CAP_SCANS
             };
@@ -1456,6 +1459,8 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         let fingerprint = match what.kind {
             ScanTarget::Table => fingerprint,
             ScanTarget::Listing => listing_fingerprint(fingerprint),
+            // an ordered page's is its table's and its entries' layout together (F166)
+            ScanTarget::Ordered => shoal_proto::shared::ordered::ordered_fingerprint(fingerprint),
         };
         // partitions are a scan of whole rows' alone, refused here before a node refuses it
         if what.partitions && !what.plain {

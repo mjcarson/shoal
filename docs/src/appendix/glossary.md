@@ -904,6 +904,10 @@ partition's identity and its *cover*, the bytes of the fields `#[shoal(cover)]` 
 order encoding's hash below N, and an ordered scan of the value merges its buckets' tablets
 ([F163](../features/declared-order.md)).
 
+**Ordered page** — A scan page of target kind 3: one tablet's range of a declared table's order index, from a lower
+encoding to an upper, answered in its entries (an `OrderedEntry` each, chunk kind 5) or its whole rows, in the index's
+order, its position the last encoding it covered ([F166](../features/ordered-pages.md)).
+
 **Order index reconcile** — A tablet's order index entries made again from what its archives hold: every map of the
 index's delta committed, the tablet's entries held to its partitions', and the difference put and removed at generation
 zero, below every later write, then committed. An install, a drop, a start that finds the tablet *marked* (a durable

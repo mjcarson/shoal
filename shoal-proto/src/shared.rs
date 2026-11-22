@@ -13,6 +13,7 @@ pub mod listing;
 pub mod lineage;
 pub mod objects;
 pub mod order;
+pub mod ordered;
 pub mod partitions;
 pub mod placement;
 pub mod placement_state;

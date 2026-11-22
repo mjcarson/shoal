@@ -412,6 +412,73 @@ fn a_listings_page_takes_no_spec_partitions_or_terms() {
     assert_eq!(read.refusal().map(|(code, _)| code), Some(ErrorCode::InvalidRequest));
 }
 
+/// An ordered page reads one tablet's range, in entries or rows, at most one cursor at its tablet's first
+/// key holding a position its bounds hold, and is refused by name otherwise, never as a broken frame
+/// ([F166](../../../../../docs/src/features/ordered-pages.md))
+#[test]
+fn an_ordered_page_reads_one_tablets_range() {
+    use crate::shared::ordered::OrderedSpec;
+    let spec = OrderedSpec {
+        lower: vec![0, 4, 1],
+        upper: vec![0, 4, 2],
+        rows: None,
+    };
+    // tablet 4's range of value 1, in entries, from its start
+    let ordered = || {
+        let mut asked = page();
+        asked.kind = ScanTarget::Ordered;
+        asked.body = ScanBody::Rows;
+        asked.layout = 0;
+        asked.tablets = [4u16].into_iter().collect();
+        asked.cursors = Vec::new();
+        asked.spec = spec.encode();
+        asked
+    };
+    let refused = |asked: ScanPage| {
+        let read = read_page(&asked.encode(MAX_FRAME).unwrap()).unwrap();
+        read.refusal().map(|(code, _)| code)
+    };
+    let read = read_page(&ordered().encode(MAX_FRAME).unwrap()).unwrap();
+    assert_eq!((read.kind, read.refusal()), (ScanTarget::Ordered, None));
+    // resumed at a position its bounds hold, and in rows
+    let mut asked = ordered();
+    asked.cursors = vec![ScanCursor {
+        key: tablet_range(4).0,
+        position: vec![0, 4, 1, 7],
+    }];
+    assert_eq!(refused(asked), None);
+    let mut asked = ordered();
+    asked.spec = OrderedSpec { rows: Some(vec![0xcd; 48]), ..spec.clone() }.encode();
+    assert_eq!(refused(asked), None);
+    // two tablets, bounds in another tablet, bounds that cannot be read
+    let mut asked = ordered();
+    asked.tablets = [4u16, 5].into_iter().collect();
+    assert_eq!(refused(asked), Some(ErrorCode::InvalidRequest));
+    let mut asked = ordered();
+    asked.tablets = [5u16].into_iter().collect();
+    assert_eq!(refused(asked), Some(ErrorCode::InvalidRequest));
+    let mut asked = ordered();
+    asked.spec = vec![0xcd; 48];
+    assert_eq!(refused(asked), Some(ErrorCode::InvalidRequest));
+    // a cursor off its tablet's first key, with no position, or outside the bounds
+    for cursor in [
+        ScanCursor { key: tablet_range(4).0 + 1, position: vec![0, 4, 1, 7] },
+        ScanCursor::past(tablet_range(4).0),
+        ScanCursor { key: tablet_range(4).0, position: vec![0, 4, 2] },
+    ] {
+        let mut asked = ordered();
+        asked.cursors = vec![cursor];
+        assert_eq!(refused(asked), Some(ErrorCode::InvalidRequest));
+    }
+    // partitions, or an aggregate
+    let mut asked = ordered();
+    (asked.body, asked.layout) = (ScanBody::Partitions, PARTITION_LAYOUT);
+    assert_eq!(refused(asked), Some(ErrorCode::InvalidRequest));
+    let mut asked = ordered();
+    (asked.body, asked.rows, asked.answer_bytes) = (ScanBody::Aggregate, 0, 0);
+    assert_eq!(refused(asked), Some(ErrorCode::InvalidRequest));
+}
+
 /// A well formed page no node of this build serves is refused by name, never as a broken frame
 #[test]
 fn a_page_this_build_does_not_serve_is_refused_by_name() {
@@ -471,7 +538,7 @@ fn a_page_that_cannot_be_right_is_malformed() {
     assert!(malformed(|frame| frame[head + 61] = 1));
     assert!(malformed(|frame| frame[2] |= 0x80));
     // a kind, a level or a body nothing reads
-    assert!(malformed(|frame| frame[head + 56] = 3));
+    assert!(malformed(|frame| frame[head + 56] = 4));
     assert!(malformed(|frame| frame[head + 58] = 3));
     assert!(read_page(&{
         let mut frame = page().encode(MAX_FRAME).unwrap();
