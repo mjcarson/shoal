@@ -3950,7 +3950,10 @@ where
         partitions: &mut ResidentPartitions<MaybeLoaded<Self>>,
         memory_usage: &mut Arc<RefCell<usize>>,
         stats: &mut RecoveryStats,
+        order: Option<&crate::server::tables::storage::fs::order_index::OrderIndex>,
     ) -> Result<(), ServerError> {
+        // a sorted table declares no order, so it keeps no index
+        let _ = order;
         // access our data
         let archived = SortedIntents::<T>::access(read)?;
         // deserialize it, since every intent is read into rows or keys anyway

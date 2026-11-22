@@ -392,6 +392,15 @@ where
     #[allow(async_fn_in_trait)]
     async fn digest_table(&self, table: Self::TableNames) -> Result<(u64, u64), ServerError>;
 
+    /// Compare a table's order index on this shard with its live partitions
+    /// ([F164](../../../docs/src/features/order-index-at-apply.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    #[allow(async_fn_in_trait)]
+    async fn check_order(&self, table: Self::TableNames) -> Result<crate::server::replication::OrderCheck, ServerError>;
+
     /// Take a canonical cut of some tablets of a table, for a scrub
     ///
     /// Hashes the resident partitions on the loop and collects the archived ones to be read

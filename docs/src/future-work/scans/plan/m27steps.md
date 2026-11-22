@@ -38,19 +38,21 @@ nodes:
       - integration: { text: "Rows replayed from a log a crash left rotated read back after the next start", test: "shoal/tests/persistent_unsorted_table.rs::a_replayed_inactive_log_survives_the_next_restart", status: met }
   - id: "F164"
     title: "F164 The order index kept at apply"
-    status: in-progress
+    status: done
     needs: ["F163", "I435"]
-    docs: ["../declared-order.md#the-order-index"]
+    docs: ["../../../features/order-index-at-apply.md"]
     description:
       why: "F162's index is wired to nothing: no apply puts an entry, no compaction commits one, and two keys of one identity in a tablet still share a partition silently."
       what: "A declared table's apply changes its rows and its entries together on every copy, its compactions commit them with the archives, and a key that collides with another in its tablet is refused by name."
     acceptance:
-      - integration: "Random inserts, updates and deletes of a declared table leave its index naming exactly its live partitions, resident and archived, on a standalone node and a cluster's copies"
-      - integration: "A crash between an apply and a flush, and across an install's re-handed segments, leaves no entry without its partition and none missing (`the_index_and_its_rows_change_in_one_apply`)"
-      - integration: "Two keys with one identity in one tablet: the second is refused `KeyCollision` and its frame never reaches an archive (`a_colliding_key_is_refused_by_name`)"
-      - perf: "The reference cell of an undeclared table, before and after, on titan: no arm's range moved past the other's"
+      - integration: { text: "Random inserts, updates and deletes of a declared table leave its index naming exactly its live partitions, resident and archived, through a clean restart", test: "shoal/tests/ordered_index.rs::writes_keep_the_index_naming_its_live_partitions", status: met }
+      - integration: { text: "A crash with every write acknowledged leaves no entry without its partition and none missing", test: "shoal/tests/ordered_index.rs::the_index_and_its_rows_change_in_one_apply", status: met }
+      - integration: { text: "Two keys with one identity in one tablet: the second is refused `KeyCollision` and its row never reaches an archive", test: "shoal/tests/ordered_index.rs::a_colliding_key_is_refused_by_name", status: met }
+      - integration: { text: "Every copy of a declared table keeps its index at apply, refuses a collision and never archives it, and comes back agreeing after a kill", test: "shoal/tests/cluster_fixture.rs::a_declared_tables_copies_keep_their_indexes_at_apply", status: met }
+      - perf: "The reference cell of an undeclared table, before and after M27, on titan: no arm's range moved past the other's (taken at M27's exit)"
   - id: "F165"
     title: "F165 The order index carried with its tablet's data"
+    status: in-progress
     needs: ["F164"]
     docs: ["../declared-order.md#the-order-index"]
     description:

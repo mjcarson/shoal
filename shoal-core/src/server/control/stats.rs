@@ -639,6 +639,11 @@ impl NodeStatsTracker {
         stats.table_index_bytes = shards.values().map(|report| report.table_index_bytes).sum();
         stats.wal_index_bytes = shards.values().map(|report| report.wal_index_bytes).sum();
         stats.lru_bytes = shards.values().map(|report| report.lru_bytes).sum();
+        // and what the shards' order indexes hold and have done (F164)
+        stats.order = shards.values().fold(Default::default(), |mut order: crate::shared::protocol::stats::OrderStats, report| {
+            order.absorb(&report.order);
+            order
+        });
         // the busiest groups this node leads over the interval, once there is one to divide by
         if let Some(dt) = dt {
             stats.hot_groups = hot_groups(led_gains, dt);

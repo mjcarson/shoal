@@ -78,6 +78,33 @@ pub struct TestDb {
     pub entries: EphemeralSortedTable<Entry>,
 }
 
+/// One sensor's reading a day, in day order under its sensor, its value covered: a table that
+/// declares an order ([F164](../../../docs/src/features/order-index-at-apply.md))
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "OrderDb", spread = 1)]
+pub struct Reading {
+    /// The sensor, which places its partition
+    #[shoal(partition, place)]
+    pub sensor: u64,
+    /// The day, which orders a sensor's partitions
+    #[shoal(partition, order)]
+    pub day: u32,
+    /// What the sensor read, covered and updatable
+    #[shoal(update, cover)]
+    pub value: i64,
+}
+
+/// The schema of the declared order's tests, served by a cluster built with `.schema("ordered")`, so
+/// every other test keeps `TestDb`'s tables and groups (F164)
+#[db]
+pub struct OrderDb {
+    /// The readings
+    pub readings: PersistentUnsortedTable<Reading, FileSystem>,
+}
+
 /// The bucket `ObjectDb` declares, which a cluster's pools bind to serve that schema
 pub const OBJECT_BUCKET: &str = "Reels";
 

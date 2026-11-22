@@ -4095,19 +4095,24 @@ ends; a running total redrawn a page at a time would show it moving. And the que
 Left by [F162](../features/order-index-storage.md), the order index's storage built as M27's first step, for the rest
 of [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order). F162 is a module nothing calls yet:
 
-- **The apply and the commit point.** A declared-order table's apply puts and removes its entries, encoded into a
+- ~~**The apply and the commit point.** A declared-order table's apply puts and removes its entries, encoded into a
   buffer kept, never allocated, and each compaction job commits `Through::Generation(g)` once, after
   `write_partition` or in its empty branch and before `send_mark_evictables`, a failure there fatal to the job; a fold
   of intent logs commits `Through::All`, since its generations are positions. Merges run after the job, never inside
-  its settle. X21's lab branch places it so; the product does not yet.
+  its settle. X21's lab branch places it so; the product does not yet.~~ Built as [F164](../features/order-index-at-apply.md)
+  (2026-11-22): every job commits through its generation, retried in place before it fails; merges run on a task of their
+  own; a fold of logs commits nothing, since its map keeps no index.
 - **An install clears its tablet's entries before it applies its log again.** A repair's install applies a group's
   log again under its frames' old generations, and an entry it puts under an old generation takes precedence over a
   run a later generation's entry was committed to until the install's apply reaches that generation.
-- **A volatile group's entries.** A volatile group's rows never reach archives, and its entries would reach runs
-  under every design: either its tables keep no index, or its runs are dropped with its rows.
-- **The standalone path's generations**, which its intent logs number from one at every start.
+- ~~**A volatile group's entries.** A volatile group's rows never reach archives, and its entries would reach runs
+  under every design: either its tables keep no index, or its runs are dropped with its rows.~~ An ephemeral table may
+  not declare an order ([F163](../features/declared-order.md)), so its groups keep no index.
+- ~~**The standalone path's generations**, which its intent logs number from one at every start.~~ Each intent log's
+  job commits through its own generation, and since [Resolved #435](resolved/replayed-intent-logs-compacted.md) a start
+  replays each leftover log at its own ([F164](../features/order-index-at-apply.md)).
 - **Carried wherever a tablet's data goes**: an install, a restore, a move, a rehome and a scrub, as W8 requires.
-- **A budget for the delta**, which F162 counts and does not bound.
+- **A budget for the delta**, which F162 counts and does not bound; F164 charges it to its shard's memory.
 - ~~**The step's tail, before the index is wired**
   ([O196](optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)). A commit's or
   a merge's poll runs past its 20 µs, and on the lab's europa a stall of the host's made 104 to 114 µs of six of them.

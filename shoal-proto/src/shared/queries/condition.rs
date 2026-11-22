@@ -127,6 +127,13 @@ pub enum ConditionRefusal {
     /// A stripe commit was staged under another epoch of its placement group, which has moved
     /// since: its chunks are not where the group's state now says (M16)
     Placement,
+    /// An insert into a table with a declared order whose key has the identity of another key's
+    /// live partition in its tablet: it is refused rather than replace that partition
+    /// ([F164](../../../../docs/src/features/order-index-at-apply.md))
+    KeyCollision,
+    /// A write to a table with a declared order whose order encoding or covered fields pass the
+    /// bound an index entry keeps (F164)
+    OrderEntry,
 }
 
 impl ConditionRefusal {
@@ -140,6 +147,12 @@ impl ConditionRefusal {
             ConditionRefusal::RowMismatch => "the row does not match the expected values",
             ConditionRefusal::Placement => {
                 "the stripe's placement group moved since the write was staged"
+            }
+            ConditionRefusal::KeyCollision => {
+                "another key's partition has this key's identity in its tablet"
+            }
+            ConditionRefusal::OrderEntry => {
+                "the row's order encoding or covered fields pass the bound an index entry keeps"
             }
         }
     }
@@ -162,6 +175,8 @@ impl ArchivedConditionRefusal {
             ArchivedConditionRefusal::RowMissing => ConditionRefusal::RowMissing,
             ArchivedConditionRefusal::RowMismatch => ConditionRefusal::RowMismatch,
             ArchivedConditionRefusal::Placement => ConditionRefusal::Placement,
+            ArchivedConditionRefusal::KeyCollision => ConditionRefusal::KeyCollision,
+            ArchivedConditionRefusal::OrderEntry => ConditionRefusal::OrderEntry,
         }
     }
 }

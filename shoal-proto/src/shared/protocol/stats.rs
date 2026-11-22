@@ -709,6 +709,9 @@ pub struct NodeStats {
     /// budget counts
     #[serde(default)]
     pub lru_bytes: u64,
+    /// What the node's order indexes hold and have done (F164)
+    #[serde(default)]
+    pub order: OrderStats,
     /// The process's resident memory: the rows, and everything the eviction budget does not
     /// count - the archive maps, the logs' caches, the groups' state and every buffer
     #[serde(default)]
@@ -1806,6 +1809,68 @@ impl WalkClassFigures {
     }
 }
 
+/// What a node's order indexes hold and have done, every declared table on every shard summed
+/// ([F164](../../../../docs/src/features/order-index-at-apply.md))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrderStats {
+    /// The order indexes the node's shards keep, one a declared table a shard
+    #[serde(default)]
+    pub indexes: u64,
+    /// The bytes their deltas hold, charged to their shards' memory and freed only by commits
+    #[serde(default)]
+    pub delta_bytes: u64,
+    /// The most bytes any one delta has held
+    #[serde(default)]
+    pub delta_peak: u64,
+    /// The most generations any one index holds open in its delta now, which a compaction behind its
+    /// segments raises
+    #[serde(default)]
+    pub open_generations: u64,
+    /// The most generations any one index has held open
+    #[serde(default)]
+    pub open_generations_peak: u64,
+    /// Their runs on disk
+    #[serde(default)]
+    pub runs: u64,
+    /// Their commits, one a compaction job of a declared table
+    #[serde(default)]
+    pub commits: u64,
+    /// The entries their commits wrote
+    #[serde(default)]
+    pub committed_entries: u64,
+    /// Their merges
+    #[serde(default)]
+    pub merges: u64,
+    /// The entries their merges rewrote
+    #[serde(default)]
+    pub merged_entries: u64,
+    /// Inserts refused `KeyCollision`: a key whose identity another key's partition has in its tablet
+    #[serde(default)]
+    pub collisions: u64,
+}
+
+impl OrderStats {
+    /// Fold another index's or shard's figures into these
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The figures to fold in
+    pub fn absorb(&mut self, other: &OrderStats) {
+        // counts and bytes sum, a delta's peak and its open generations are each one index's most
+        self.indexes += other.indexes;
+        self.delta_bytes += other.delta_bytes;
+        self.delta_peak = self.delta_peak.max(other.delta_peak);
+        self.open_generations = self.open_generations.max(other.open_generations);
+        self.open_generations_peak = self.open_generations_peak.max(other.open_generations_peak);
+        self.runs += other.runs;
+        self.commits += other.commits;
+        self.committed_entries += other.committed_entries;
+        self.merges += other.merges;
+        self.merged_entries += other.merged_entries;
+        self.collisions += other.collisions;
+    }
+}
+
 /// A node's walk pages and its scans since it started, a class each, and the node's scan budget and
 /// pace ([M23](../../../../docs/src/future-work/scans/milestones.md#m23-the-walk-rebuilt-for-load),
 /// [W10](../../../../docs/src/future-work/scans/api.md#node-counters))
@@ -2524,6 +2589,7 @@ impl NodeStats {
             table_index_bytes: 0,
             wal_index_bytes: 0,
             lru_bytes: 0,
+            order: OrderStats::default(),
             resident_bytes: 0,
             wal_syncs_per_sec: 0.0,
             wal_bytes_per_sec: 0.0,

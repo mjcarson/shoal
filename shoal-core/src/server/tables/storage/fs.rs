@@ -108,6 +108,8 @@ pub enum LogSink<D: ShoalDatabase> {
 pub struct FileSystem<D: ShoalDatabase> {
     /// The name of the shard we are storing data for
     shard_name: String,
+    /// The name of the table we are storing data for, which names its directories
+    table: &'static str,
     /// The path to our current intent log
     intent_path: PathBuf,
     /// The log this table's writes go through
@@ -454,6 +456,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         // build our file system storage module
         let mut fs = FileSystem {
             shard_name: shard_name.to_owned(),
+            table: R::name(),
             intent_path,
             sink,
             // generations start at 1 so 0 can mean "nothing has been compacted yet"
@@ -1008,7 +1011,8 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
             .await?;
         // now replay every log in generation order over those partitions, each partition stamped
         // with the generation of the log its last intent came from, so only that log's compaction
-        // marks it evictable
+        // marks it evictable; a declared table's index is kept as an apply keeps it (F164)
+        let order = self.map.order();
         for (reads, log_generation) in logs {
             for read in reads {
                 // apply this intent, skipping it if it was never fully committed
@@ -1018,6 +1022,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
                     partitions,
                     memory_usage,
                     &mut stats,
+                    order.as_deref(),
                 ) {
                     tracing::warn!("Skipping intent entry that was not fully committed: {err:#?}");
                     // count this entry as one we could not replay at all
@@ -1197,6 +1202,29 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         self.map.holds_any(&[tablet])
     }
 
+    /// Open this table's order index on this shard in its map directory, and give it to the map,
+    /// where its compactor and every reader of the map find it (F164)
+    ///
+    /// # Arguments
+    ///
+    /// * `memory_usage` - The shard's memory usage, which the index's delta is charged to
+    async fn open_order_index(&mut self, memory_usage: &Arc<RefCell<usize>>) -> Result<(), ServerError> {
+        // opened once, beside the map's own files and named for this shard
+        if self.map.order().is_some() {
+            return Ok(());
+        }
+        let dir = self.table_conf.get_archive_map_path(self.table);
+        let order = order_index::OrderIndex::open(&dir, &self.shard_name).await?;
+        order.charge_to(memory_usage.clone());
+        self.map.set_order(std::rc::Rc::new(order));
+        Ok(())
+    }
+
+    /// This table's order index on this shard, none when it keeps none (F164)
+    fn order_index(&self) -> Option<std::rc::Rc<order_index::OrderIndex>> {
+        self.map.order()
+    }
+
     /// Note the WAL generation a replicated command is applied in
     fn observe_generation(&mut self, observed: u64) {
         if let LogSink::Shared { generation } = &mut self.sink {
@@ -1256,6 +1284,10 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         }
         // close our archive map
         self.map.close_all().await?;
+        // and the order index beside it, its merges ended with the compactor (F164)
+        if let Some(order) = self.map.take_order() {
+            order.close().await?;
+        }
         Ok(())
     }
 }

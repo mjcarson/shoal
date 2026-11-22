@@ -7,8 +7,9 @@ shard by their declared order's encoding:
 - a delta in memory, kept at apply;
 - runs on disk, committed by a compaction job and merged in the background.
 
-It is `shoal-core/src/server/tables/storage/fs/order_index/`, and nothing calls it yet: the rest of M27 wires it to a
-table's apply, its compactions and every path that moves a tablet's data.
+It is `shoal-core/src/server/tables/storage/fs/order_index/`, ~~and nothing calls it yet: the rest of M27 wires it to a
+table's apply, its compactions and every path that moves a tablet's data~~ wired to a declared table's apply and
+compactions since [F164](order-index-at-apply.md); every path that moves a tablet's data is the rest of M27.
 
 ## Context
 
@@ -179,9 +180,11 @@ product's code and judge it through a lab branch.
 
 ## Limitations
 
-- **Nothing calls it.** The apply hooks, the commit point in each compaction job, the folds' `Through::All`, and
+- ~~**Nothing calls it.** The apply hooks, the commit point in each compaction job, the folds' `Through::All`, and
   every path that moves a tablet's data are the rest of M27. So are the derive's encodings, the collision check
-  and the ordered scan ([todos](../appendix/todos.md#m27-the-rest-of-the-order-index)).
+  and the ordered scan ([todos](../appendix/todos.md#m27-the-rest-of-the-order-index)).~~ Wired by
+  [F163](declared-order.md) (the encodings) and [F164](order-index-at-apply.md) (the apply, the commits, the collision
+  check). Every path that moves a tablet's data and the ordered scan are the rest of M27.
 - **A read during a repair's install can see an older entry.** An install applies a group's log again under its
   frames' old generations. An entry it puts under an old generation takes precedence over a run that a later
   generation's entry was committed to, until the install's apply reaches that generation again. M27's install must
@@ -211,8 +214,10 @@ product's code and judge it through a lab branch.
 - **A merge is unpaced.** It reads its inputs as fast as its device answers, as F76's merges do.
 - **A close goes through the shard's ring.** It took 7 to 35 µs of a shard's cpu in one poll on europa and titan,
   inside every bound measured, but not off the shard.
-- **The delta is charged, not bounded.** Its bytes are counted (`figures().delta_bytes`), and nothing holds a
-  table's maps to a budget before its commits catch up.
+- **The delta is charged, not bounded.** Its bytes are counted (`figures().delta_bytes`), ~~and nothing holds a
+  table's maps to a budget before its commits catch up~~ and since [F164](order-index-at-apply.md) charged to its
+  shard's memory beside its rows (`charge_to`), which a node past its memory sees as what eviction cannot free. Nothing
+  holds a table's maps to a budget of their own before its commits catch up.
 - **The pools are memory kept.** An index keeps the nodes its largest generation's map needed, up to 256 MiB of
   leaves, and up to 16 MiB of filter chunks. Nothing gives them back to the allocator while the index is open, and
   `figures().pooled_leaves` and `pooled_chunks` count them.

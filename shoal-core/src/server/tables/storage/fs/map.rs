@@ -1084,6 +1084,10 @@ pub struct ArchiveMap {
     index: PagedIndex,
     /// How this table's partitions are folded from their chains, if they can be written as fragments
     folder: Cell<Option<FoldFn>>,
+    /// This shard's order index of the table, when the table declares an order: kept beside the map
+    /// so its compactor commits it with the archives and every reader of the map finds it
+    /// ([F164](../../../../../../docs/src/features/order-index-at-apply.md))
+    order: RefCell<Option<Rc<super::order_index::OrderIndex>>>,
     /// The pace of the device this table's archives are on, and the slot this shard counts its
     /// foreground reads in there; set once the shard's tables are made, and never on a node that
     /// answers no scans ([F119](../../../../../../docs/src/features/scan-pacing.md))
@@ -1162,6 +1166,7 @@ impl ArchiveMap {
             active: RefCell::new(Uuid::new_v4()),
             index,
             folder: Cell::new(None),
+            order: RefCell::new(None),
             pace: OnceCell::new(),
             fields_gate: OnceCell::new(),
             usage: RefCell::new(usage),
@@ -1647,6 +1652,26 @@ impl ArchiveMap {
     /// * `folder` - How a chain is folded into one partition
     pub fn set_folder(&self, folder: FoldFn) {
         self.folder.set(Some(folder));
+    }
+
+    /// Give this map its table's order index on this shard (F164)
+    ///
+    /// # Arguments
+    ///
+    /// * `order` - The index
+    pub fn set_order(&self, order: Rc<super::order_index::OrderIndex>) {
+        *self.order.borrow_mut() = Some(order);
+    }
+
+    /// This shard's order index of the table, none when the table declares no order (F164)
+    #[must_use]
+    pub fn order(&self) -> Option<Rc<super::order_index::OrderIndex>> {
+        self.order.borrow().clone()
+    }
+
+    /// Take this shard's order index of the table out of the map, for its close (F164)
+    pub fn take_order(&self) -> Option<Rc<super::order_index::OrderIndex>> {
+        self.order.borrow_mut().take()
     }
 
     /// Give this map the pace of the device its archives are on, and the slot its shard counts its

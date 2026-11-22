@@ -29,7 +29,7 @@ pub use machine::{GroupMachine, MachineState, SnapshotData, Stall};
 pub use network::{GroupNetwork, GroupPeer, ReplicationLink, RpcFailure, ShardNetwork, ShardPeer};
 pub use proposal::{BarrierAnswer, PlacementAnswer, ProposalOutcome};
 pub use report::{
-    ApplyWaitEnd, ApplyWaits, GroupReport, IntegrityStats, NodeReplication, QueryCounters,
+    ApplyWaitEnd, ApplyWaits, GroupReport, IntegrityStats, NodeReplication, OrderCheck, QueryCounters,
     ReadStats, ReadVerb, ReplicationVerb, RoundStats, ShardReplication, SnapshotStats,
 };
 pub use snapshot::{BuiltSnapshot, SnapshotAnswer, SnapshotManifest, SnapshotRpc};

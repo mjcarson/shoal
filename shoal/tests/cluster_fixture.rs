@@ -1777,6 +1777,8 @@ async fn cluster_server_child() {
         Some("v1") => serve_child::<ObjectDb>(request, conf, trace_provider).await,
         Some("v2") => serve_child::<cluster::schema::v2::ObjectDb>(request, conf, trace_provider).await,
         Some("v3") => serve_child::<cluster::schema::v3::ObjectDb>(request, conf, trace_provider).await,
+        // the declared order's schema, apart from the object schema's builds (F164)
+        Some("ordered") => serve_child::<cluster::schema::OrderDb>(request, conf, trace_provider).await,
         Some(other) => panic!("the fixture has no build {other} of the object schema"),
         None if objects => serve_child::<ObjectDb>(request, conf, trace_provider).await,
         None => serve_child::<TestDb>(request, conf, trace_provider).await,
@@ -2499,6 +2501,29 @@ where
                     })
             }
             None => Err("FIELDS_RECORDS needs a table".to_string()),
+        },
+        // every shard's order check of a table, summed (F164)
+        "ORDER_CHECK" => match parts.next() {
+            Some(table) => {
+                let table = shoal::shared::identity::TableId::of(table);
+                pool.replication_verb(shoal::server::replication::ReplicationVerb::OrderCheck { table })
+                    .map_err(|error| format!("{error:?}"))
+                    .and_then(|answers| {
+                        let mut total = shoal::server::replication::OrderCheck::default();
+                        for answer in answers {
+                            let check: shoal::server::replication::OrderCheck =
+                                serde_json::from_value(answer?).map_err(|error| error.to_string())?;
+                            total.declared |= check.declared;
+                            total.partitions += check.partitions;
+                            total.entries += check.entries;
+                            total.missing += check.missing;
+                            total.extra += check.extra;
+                            total.wrong += check.wrong;
+                        }
+                        serde_json::to_value(total).map_err(|error| error.to_string())
+                    })
+            }
+            None => Err("ORDER_CHECK needs a table name".to_string()),
         },
         "DIGEST" => match parts.next() {
             Some(table) => {
@@ -38257,5 +38282,125 @@ async fn a_listing_survives_a_copy_killed_under_a_page() -> Result<(), FixtureEr
         listed.iter().all(|(_, facts)| facts.node.map(|node| node.to_string()) != Some(victim.clone())),
         "a page was answered by the killed copy"
     );
+    Ok(())
+}
+
+/// A client of the declared order's schema pinned to one node (F164)
+///
+/// # Arguments
+///
+/// * `addr` - The node's client endpoint
+async fn ordered_client(addr: impl ToString) -> Result<Shoal<cluster::schema::OrderDbClient>, FixtureError> {
+    Shoal::<cluster::schema::OrderDbClient>::builder()
+        .endpoint(addr)
+        .routing(Routing::Endpoints)
+        .build()
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("an ordered client: {error:?}")))
+}
+
+/// Wait until a node's order index of the readings agrees with its live partitions, as many as a
+/// model holds, rotating and compacting its WAL as it waits so every copy's runs are written too
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node
+/// * `partitions` - The live partitions the model holds
+/// * `within` - How long to wait
+fn wait_order_agrees(
+    cluster: &mut Cluster,
+    node: usize,
+    partitions: u64,
+    within: Duration,
+) -> Result<serde_json::Value, FixtureError> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let _ = cluster.node_mut(node).command("ROTATE")?;
+        let _ = cluster.node_mut(node).command("COMPACT")?;
+        let check = cluster.node_mut(node).command("ORDER_CHECK Reading")?["ok"].clone();
+        let agrees = check["missing"] == 0 && check["extra"] == 0 && check["wrong"] == 0;
+        if agrees && check["partitions"] == partitions {
+            return Ok(check);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(FixtureError::NotReady(format!(
+                "node {node}'s order index never agreed with {partitions} partitions: {check}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Every copy of a declared table keeps its order index at apply, a colliding insert is refused by
+/// name on every copy and never reaches an archive, and a copy killed and started again comes back
+/// with an index that agrees with its rows (F164)
+#[tokio::test]
+async fn a_declared_tables_copies_keep_their_indexes_at_apply() -> Result<(), FixtureError> {
+    use cluster::schema::{Reading, ReadingDelete, ReadingGet, ReadingUpdate};
+    use shoal::shared::queries::ConditionRefusal;
+    use shoal::shared::traits::RkyvSupport;
+    use std::collections::BTreeMap;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .schema("ordered")
+        .start()
+        .await?;
+    activate_newest(&mut cluster)?;
+    let client = ordered_client(cluster.node(0).endpoints.client).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // inserts of four sensors' days, then updates of some and deletes of others
+    let mut model: BTreeMap<(u64, u32), i64> = BTreeMap::new();
+    for sensor in 0..4u64 {
+        for day in 0..32u32 {
+            let value = i64::from(day) + sensor as i64 * 100;
+            client.send_one(Reading { sensor, day, value }).await.map_err(ok)?;
+            model.insert((sensor, day), value);
+        }
+    }
+    for day in (0..32u32).step_by(3) {
+        client
+            .send_one(ReadingUpdate { partition_key: (1, day), value: Some(-1) })
+            .await
+            .map_err(ok)?;
+        model.insert((1, day), -1);
+        client.send_one(ReadingDelete::new(2, day)).await.map_err(ok)?;
+        model.remove(&(2, day));
+    }
+    // two days of sensor 7 whose identities are equal: the second is refused on every copy
+    let (first, second) = (25_229_672u32, 117_100_463u32);
+    client.send_one(Reading { sensor: 7, day: first, value: 1 }).await.map_err(ok)?;
+    model.insert((7, first), 1);
+    match client.send_one(Reading { sensor: 7, day: second, value: 2 }).await {
+        Err(shoal::client::Errors::Refused { reason, .. }) => assert_eq!(reason, ConditionRefusal::KeyCollision),
+        other => panic!("a colliding insert was answered {other:?}"),
+    }
+    // every copy's index agrees with its rows once its segments are merged
+    for node in 0..3 {
+        wait_order_agrees(&mut cluster, node, model.len() as u64, Duration::from_secs(60))?;
+    }
+    // a copy killed and started again replays its log over its runs and agrees again
+    cluster.kill(2)?;
+    cluster.restart(2, NodeKind::Server)?;
+    cluster.wait_joined(&[0, 1, 2])?;
+    wait_order_agrees(&mut cluster, 2, model.len() as u64, Duration::from_secs(90))?;
+    // and the colliding key's row never replaced the first's, on the copy that came back
+    let restarted = ordered_client(cluster.node(2).endpoints.client).await?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let read = restarted.send_one(ReadingGet::new(vec![(7, first)])).await;
+        let failed = read.as_ref().err().map(|error| format!("{error:?}"));
+        if let Ok(response) = read {
+            let rows = response.access::<Reading>().map_err(ok)?;
+            if let Some(row) = rows.and_then(|rows| rows.first()) {
+                let row = <Reading as RkyvSupport>::deserialize(row).expect("a row");
+                assert_eq!(row, Reading { sensor: 7, day: first, value: 1 });
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "the first colliding key was never read back: {failed:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     Ok(())
 }

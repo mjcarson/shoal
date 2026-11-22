@@ -527,6 +527,13 @@ pub trait TableNameSupport:
     /// coordinating shard reads before a query is routed
     /// ([F79](../../../docs/src/features/bucket-schema.md)).
     fn bucket(&self) -> Option<&'static str>;
+
+    /// Whether this table declares an order, and so keeps an order index on each shard
+    /// ([F163](../../../docs/src/features/declared-order.md))
+    fn declares_order(&self) -> bool {
+        // no table declares one unless its derive says it does
+        false
+    }
 }
 
 /// The buckets a database declares, one variant a bucket

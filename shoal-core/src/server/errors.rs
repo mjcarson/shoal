@@ -339,6 +339,10 @@ pub enum ShoalError {
     },
     /// A table was not found in the archive map (corrupt or missing map)
     TableMapMissing,
+    /// A write to a table with a declared order whose row's order encoding or covered fields pass
+    /// the bound an index entry keeps, refused by name before it is proposed
+    /// ([F164](../../../docs/src/features/order-index-at-apply.md))
+    OrderEntry(crate::shared::order::OrderEntryError),
     /// This node has no shards, so nothing could own any data
     NoShards,
     /// This node has more shards than a tablet can name an owner for

@@ -336,7 +336,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     // a declared order's placement, order and entry types, and the items its table impl gains
     let order_items = declared
         .as_ref()
-        .map(|declared| order::add(&mut output, name, declared))
+        .map(|declared| order::add(&mut output, name, declared, &update_fields))
         .unwrap_or_default();
     // generate the ShoalUnsortedTable implementation, with the field it keeps apart if it names one
     tables::unsorted::add(

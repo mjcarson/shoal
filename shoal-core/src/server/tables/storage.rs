@@ -483,12 +483,15 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
     /// * `partitions` - The map to load our intents into
     /// * `memory_usage` - The total memory usage of of this shard
     /// * `stats` - The counts of what this recovery has discarded
+    /// * `order` - The table's order index on this shard, which the replay keeps as an apply would,
+    ///   when the table declares an order ([F164](../../../docs/src/features/order-index-at-apply.md))
     fn replay(
         read: &ReadResult,
         generation: u64,
         partitions: &mut ResidentPartitions<MaybeLoaded<Self>>,
         memory_usage: &mut Arc<RefCell<usize>>,
         stats: &mut RecoveryStats,
+        order: Option<&crate::server::tables::storage::fs::order_index::OrderIndex>,
     ) -> Result<(), ServerError>;
 
     /// Apply an intent to this partition
@@ -764,6 +767,19 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
                 fs_map.index_bytes()
             })
             .sum()
+    }
+
+    /// What every declared table's order index on this shard holds and has done, summed
+    /// ([F164](../../../docs/src/features/order-index-at-apply.md))
+    pub fn order_stats(&self) -> crate::shared::protocol::stats::OrderStats {
+        let mut stats = crate::shared::protocol::stats::OrderStats::default();
+        for map in self.map.borrow().values() {
+            let ArchiveMapKinds::FileSystem(fs_map) = map;
+            if let Some(order) = fs_map.order() {
+                stats.absorb(&order.stats());
+            }
+        }
+        stats
     }
 
     /// Whether a table's archives hold any partition of some tablets
@@ -1228,6 +1244,30 @@ pub trait StorageSupport: Sized {
     /// ([F40](../../../docs/src/features/replication.md)); an engine that stores nothing has
     /// nobody to hand it to.
     fn compaction_sink(&self) -> Option<AsyncSender<CompactionJob>> {
+        None
+    }
+
+    /// Open this table's order index on this shard, beside its archive map, its delta charged to
+    /// the shard's memory: what a table that declares an order keeps its entries in
+    /// ([F164](../../../docs/src/features/order-index-at-apply.md))
+    ///
+    /// An engine that stores nothing keeps no index, and a declared order is refused on its tables.
+    ///
+    /// # Arguments
+    ///
+    /// * `memory_usage` - The shard's memory usage
+    ///
+    /// # Errors
+    ///
+    /// An index whose files cannot be read refuses the table's start.
+    #[allow(async_fn_in_trait)]
+    async fn open_order_index(&mut self, memory_usage: &Arc<RefCell<usize>>) -> Result<(), ServerError> {
+        let _ = memory_usage;
+        Ok(())
+    }
+
+    /// This table's order index on this shard, none when it keeps none (F164)
+    fn order_index(&self) -> Option<std::rc::Rc<crate::server::tables::storage::fs::order_index::OrderIndex>> {
         None
     }
 

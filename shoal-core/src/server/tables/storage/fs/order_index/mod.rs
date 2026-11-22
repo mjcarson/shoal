@@ -47,6 +47,7 @@ use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{event, instrument, Level};
 
@@ -69,6 +70,9 @@ const CACHE_PAGES: usize = 512;
 
 /// The removals a range passes over before it stops and says where to resume
 const REMOVALS_A_RANGE: usize = 1024;
+
+/// The generations a delta holds open past which it warns that its compactions are behind (F164)
+const OPEN_GENERATIONS_WARN: u64 = 64;
 
 /// The most entries a step of a commit walks of its sealed maps, whether or not they fill a page
 const STEP_ENTRIES: usize = 4096;
@@ -456,6 +460,15 @@ pub struct OrderIndex {
     costs: Cell<StepCosts>,
     /// Its figures
     figures: RefCell<OrderFigures>,
+    /// The shard's memory the delta is charged to, beside its rows, once its table names it
+    /// ([F164](../../../../../../docs/src/features/order-index-at-apply.md))
+    memory: RefCell<Option<Arc<RefCell<usize>>>>,
+    /// The delta's bytes charged to that memory now
+    charged: Cell<u64>,
+    /// Inserts its table refused `KeyCollision` on this shard
+    collisions: Cell<u64>,
+    /// When it last warned of its delta holding many generations open
+    warned_open: Cell<Option<Instant>>,
     /// Commits a test has asked to fail once their run is written
     #[cfg(test)]
     fail_commits: Cell<u32>,
@@ -492,6 +505,10 @@ impl OrderIndex {
             step: Cell::new(STEP),
             costs: Cell::new(StepCosts::SEED),
             figures: RefCell::new(OrderFigures::default()),
+            memory: RefCell::new(None),
+            charged: Cell::new(0),
+            collisions: Cell::new(0),
+            warned_open: Cell::new(None),
             #[cfg(test)]
             fail_commits: Cell::new(0),
         };
@@ -615,6 +632,66 @@ impl OrderIndex {
         self.costs.set(costs);
     }
 
+    /// Charge the delta's bytes to a shard's memory, beside its table's rows, from now on
+    ///
+    /// The delta cannot be evicted: only a commit frees it, so a shard past its memory sees it as
+    /// what eviction cannot free ([F164](../../../../../../docs/src/features/order-index-at-apply.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `memory` - The shard's memory usage
+    pub fn charge_to(&self, memory: Arc<RefCell<usize>>) {
+        // whatever the delta holds now is charged at once
+        *self.memory.borrow_mut() = Some(memory);
+        let bytes = self.deltas.borrow().bytes;
+        self.settle_charge(bytes);
+    }
+
+    /// Move the shard's memory by what the delta's bytes moved since they were last charged
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The delta's bytes now
+    fn settle_charge(&self, bytes: u64) {
+        // nothing charged until a table names its memory
+        let memory = self.memory.borrow();
+        let Some(memory) = memory.as_ref() else {
+            return;
+        };
+        let charged = self.charged.replace(bytes);
+        let mut usage = memory.borrow_mut();
+        let (bytes, charged) = (usize::try_from(bytes).unwrap_or(usize::MAX), usize::try_from(charged).unwrap_or(usize::MAX));
+        *usage = if bytes >= charged {
+            usage.saturating_add(bytes - charged)
+        } else {
+            usage.saturating_sub(charged - bytes)
+        };
+    }
+
+    /// Count an insert its table refused `KeyCollision` (F164)
+    pub fn note_collision(&self) {
+        self.collisions.set(self.collisions.get() + 1);
+    }
+
+    /// Its figures as a node's stats carry them (F164)
+    #[must_use]
+    pub fn stats(&self) -> crate::shared::protocol::stats::OrderStats {
+        let figures = self.figures();
+        crate::shared::protocol::stats::OrderStats {
+            indexes: 1,
+            delta_bytes: figures.delta_bytes,
+            delta_peak: figures.delta_peak,
+            open_generations: figures.open_generations,
+            open_generations_peak: figures.open_generations_peak,
+            runs: figures.runs,
+            commits: figures.commits,
+            committed_entries: figures.committed_entries,
+            merges: figures.merges,
+            merged_entries: figures.merged_entries,
+            collisions: self.collisions.get(),
+        }
+    }
+
     /// Its figures, counted since it was opened, with what its pools hold now
     #[must_use]
     pub fn figures(&self) -> OrderFigures {
@@ -717,6 +794,18 @@ impl OrderIndex {
         figures.delta_peak = figures.delta_peak.max(bytes);
         figures.open_generations = open;
         figures.open_generations_peak = figures.open_generations_peak.max(open);
+        drop(figures);
+        // and the shard's memory moved with it
+        self.settle_charge(bytes);
+        // a delta holding many generations open is a compaction behind its segments, and every
+        // probe walks each of its maps: said, at most every ten seconds (F164)
+        if open > OPEN_GENERATIONS_WARN {
+            let due = self.warned_open.get().is_none_or(|last| last.elapsed() >= Duration::from_secs(10));
+            if due {
+                self.warned_open.set(Some(Instant::now()));
+                event!(Level::WARN, msg = "an order index's delta holds many generations open; its compactions are behind", open, delta_bytes = bytes);
+            }
+        }
     }
 
     /// Look an encoding up in memory alone: the delta's maps newest first, then each run whose filter
@@ -1070,6 +1159,9 @@ impl OrderIndex {
             figures.runs_max = figures.runs_max.max(runs);
             figures.delta_bytes = bytes;
             figures.open_generations = open;
+            drop(figures);
+            // the maps taken give their bytes back to the shard's memory
+            self.settle_charge(bytes);
             sealed
         };
         let report = CommitReport {
@@ -1360,6 +1452,8 @@ impl OrderIndex {
         // no commit or install under way
         let _turn = self.commits.acquire_permit(1).await?;
         let _install = self.installs.acquire_permit(1).await?;
+        // the delta goes with the index, so nothing of it stays charged to the shard
+        self.settle_charge(0);
         // every run and every retired one, each closed if nothing else holds it
         let runs = std::mem::take(&mut *self.runs.borrow_mut());
         let retired = std::mem::take(&mut *self.retired.borrow_mut());

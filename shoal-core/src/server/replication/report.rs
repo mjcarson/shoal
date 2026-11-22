@@ -342,6 +342,9 @@ pub struct ShardReplication {
     /// Bytes the shard's eviction list holds, an entry per evictable partition, estimated
     #[serde(default)]
     pub lru_bytes: u64,
+    /// What the shard's order indexes hold and have done (F164)
+    #[serde(default)]
+    pub order: crate::shared::protocol::stats::OrderStats,
     /// What this shard's recovery found in the records of the groups it leads, and what its
     /// drivers did, by pool ([F88](../../../../docs/src/features/recovery-and-moves.md))
     #[serde(default)]
@@ -1012,6 +1015,32 @@ impl NodeReplication {
     }
 }
 
+/// What a shard's order index of a table holds against the table's live partitions
+/// ([F164](../../../../docs/src/features/order-index-at-apply.md))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderCheck {
+    /// Whether the table declares an order, so the shard keeps an index of it
+    pub declared: bool,
+    /// The live partitions the shard holds, each of which should have one entry
+    pub partitions: u64,
+    /// The live entries its index holds
+    pub entries: u64,
+    /// Live partitions with no entry
+    pub missing: u64,
+    /// Live entries with no live partition of their encoding
+    pub extra: u64,
+    /// Entries naming another partition, or another cover, than their partition's row says
+    pub wrong: u64,
+}
+
+impl OrderCheck {
+    /// Whether the index names exactly the live partitions, each with its row's cover
+    #[must_use]
+    pub fn agrees(&self) -> bool {
+        self.missing == 0 && self.extra == 0 && self.wrong == 0
+    }
+}
+
 /// A verb the fixture drives a shard's groups with
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReplicationVerb {
@@ -1033,6 +1062,11 @@ pub enum ReplicationVerb {
     /// How many partitions of a table this shard's map names, and how many have a fields record
     /// beside them ([F155](../../../../docs/src/features/listing-fields-apart.md))
     FieldsRecords {
+        /// The table
+        table: TableId,
+    },
+    /// Compare this shard's order index of a table with the table's live partitions (F164)
+    OrderCheck {
         /// The table
         table: TableId,
     },

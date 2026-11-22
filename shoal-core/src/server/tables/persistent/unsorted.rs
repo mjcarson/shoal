@@ -15,6 +15,7 @@ use rkyv::validation::Validator;
 use rkyv::{Archive, Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{hash_map, BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use tracing::Span;
 use tracing::{event, instrument, Level};
@@ -42,18 +43,49 @@ use crate::server::tables::persistent::{
     apply_failure, corrupt_archive, eviction_totals, settle_resident_read, ParkKey, PartitionLoad,
     PendingGets,
 };
+use crate::server::tables::persistent::order;
 use crate::server::tables::storage::{LogFault, StorageSupport};
 use crate::server::{Conf, ServerError};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
 use crate::shared::queries::{
-    UnsortedConditional, UnsortedExists, UnsortedGet, UnsortedQuery, UnsortedUpdate, UnsortedWrite,
+    ConditionRefusal, UnsortedConditional, UnsortedExists, UnsortedGet, UnsortedQuery, UnsortedUpdate,
+    UnsortedWrite,
 };
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
 use crate::shared::traits::{
     RkyvSupport, ShoalProjection, ShoalTableSupport, ShoalUnsortedTable, TableNameSupport,
 };
+
+/// A committed write a declared table refuses by name, the same on every copy and kept out of every
+/// archive ([F164](../../../../docs/src/features/order-index-at-apply.md))
+///
+/// # Arguments
+///
+/// * `refusal` - Why it is refused
+fn refused_by(refusal: ConditionRefusal) -> ApplyStep {
+    ApplyStep::Done(CommandResult {
+        kind: ResultKind::Refused(refusal),
+        ok: false,
+    })
+}
+
+/// A standalone write a declared table refuses by name, answered at once with nothing logged (F164)
+///
+/// # Arguments
+///
+/// * `meta` - The write's metadata
+/// * `refusal` - Why it is refused
+fn refused_write<P>(meta: QueryMetadata, refusal: ConditionRefusal) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
+    let response = Response {
+        id: meta.id,
+        index: meta.index,
+        data: ResponseAction::Refused(refusal),
+        end: meta.end,
+    };
+    Some((meta.client, meta.id, meta.stamps, response))
+}
 use crate::storage::{
     link_released, FullArchiveMap, IntentReadSupport, LoaderMsg, Loaders, PendingResponse,
     RecoveryStats, ShouldPrune,
@@ -231,6 +263,9 @@ pub struct PersistentUnsortedTable<R: ShoalUnsortedTable, S: StorageSupport, N: 
     lru: Arc<RefCell<crate::server::memory::EvictionList<(N, u64)>>>,
     /// What replaying this tables intent logs had to discard
     recovery: RecoveryStats,
+    /// This shard's order index of the table, when it declares an order: changed in the same apply
+    /// as the rows ([F164](../../../../docs/src/features/order-index-at-apply.md))
+    order: Option<Rc<crate::server::tables::storage::fs::order_index::OrderIndex>>,
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure_all)]
@@ -394,7 +429,13 @@ where
             lru: lru.clone(),
             // nothing has been replayed yet so nothing has been discarded
             recovery: RecoveryStats::default(),
+            order: None,
         };
+        // a table that declares an order opens its index before its logs replay, which keep it (F164)
+        if R::DECLARED_ORDER {
+            table.storage.open_order_index(&table.memory_usage).await?;
+            table.order = table.storage.order_index();
+        }
         // load our intent log, keeping what replaying it had to discard
         table.recovery = table
             .storage
@@ -901,6 +942,31 @@ where
     {
         // get our partition key
         let key = row.get_partition_key();
+        // a declared table's insert judged before anything is logged, and refused by name or read
+        // first where its partition may hold another key's row (F164)
+        if let Some(order) = self.order.clone() {
+            let may_hold = self.storage.may_hold_archived(key);
+            let skip_disk = meta.skip_disk == Some(key);
+            match order::judge_insert(&order, &row, key, self.partitions.get(&key), may_hold, skip_disk) {
+                order::InsertJudged::Collision => {
+                    order.note_collision();
+                    return refused_write(meta, ConditionRefusal::KeyCollision);
+                }
+                order::InsertJudged::TooLong(_) => return refused_write(meta, ConditionRefusal::OrderEntry),
+                order::InsertJudged::Unchanged | order::InsertJudged::Put => (),
+                order::InsertJudged::NeedsLoad => {
+                    // the row is cloned only here: a read that finds nothing hands the query back
+                    let blocked = UnsortedQuery::Insert { key, row: row.clone() };
+                    match self.block_on_load(key, &meta, blocked, true).await {
+                        Parking::Parked => return None,
+                        Parking::Shed => return self.shed_parked_write(meta),
+                        Parking::Failed(error) => return refuse(meta, error),
+                        // nothing is stored under this key, so the key is new here
+                        Parking::Absent => (),
+                    }
+                }
+            }
+        }
         // wrap our row in an insert intent
         let intent = UnsortedIntents::insert(row);
         // persist this new row to storage, or refuse it having changed nothing
@@ -920,6 +986,12 @@ where
             // SAFETY we just wrapped this in an insert intent before
             _ => unsafe { std::hint::unreachable_unchecked() },
         };
+        // a declared table's entry put once its write is logged, at the log's generation, over
+        // whatever entry its partition held then: another write may have landed during the log's
+        // await, so the judgment above is not trusted to still hold (F164)
+        if let Some(order) = &self.order {
+            order::put_row_over(order, &row, key, self.partitions.get(&key), self.generation);
+        }
         // build a new partition for this row
         let partition = UnsortedPartition::new(key, row);
         // get the size of our new partition
@@ -1308,6 +1380,10 @@ where
                     // `handle_query` do it. Everything `commit` blocked on - the write behind
                     // backpressure in particular - lands in this stage rather than in a durability one.
                     meta.stamps.mark_exec_done();
+                    // a declared table's entry removed with its row, read from it first (F164)
+                    if let Some(order) = &self.order {
+                        order::remove_partition(order, partition, self.generation);
+                    }
                     // replace this partition with a tombstone rather than dropping it,
                     // since a pre-delete copy may still be sitting in an archive and
                     // any later read would load it back
@@ -1391,6 +1467,20 @@ where
     {
         // get the key of the partition this write is to
         let key = conditional.partition_key();
+        // an insert into a declared table is judged for a collision before its condition, against a
+        // resident partition; one read from disk below is judged again by the insert it guards (F164)
+        if let (Some(order), UnsortedWrite::Insert { row, .. }, Some(resident)) =
+            (&self.order, &conditional.write, self.partitions.get(&key))
+        {
+            match order::judge_insert(order, row, key, Some(resident), true, false) {
+                order::InsertJudged::Collision => {
+                    order.note_collision();
+                    return refused_write(meta, ConditionRefusal::KeyCollision);
+                }
+                order::InsertJudged::TooLong(_) => return refused_write(meta, ConditionRefusal::OrderEntry),
+                _ => (),
+            }
+        }
         // judge the condition against the row as we hold it, or read it from disk first
         let judged = match self.partitions.get(&key) {
             // the partition is resident, so judge its row where it lies
@@ -1457,6 +1547,12 @@ where
             Some(partition) => {
                 // a partition whose row has been deleted has nothing to update
                 if !partition.is_tombstoned() {
+                    // a declared table's update held to its entry's bound before it is logged (F164)
+                    if self.order.is_some() {
+                        if let order::UpdateJudged::TooLong(_) = order::judge_update(partition, &update.update) {
+                            return refused_write(meta, ConditionRefusal::OrderEntry);
+                        }
+                    }
                     // get our old partition size
                     let old_size = partition.size();
                     // get our partition key so we can remove this from our lru cache later
@@ -1499,6 +1595,11 @@ where
                         }
                         // a partition that was not read above is loaded, and updates in place
                         None => partition.update_loaded(&update, self.generation),
+                    }
+                    // and its entry put as the update left it: another update may have landed during the
+                    // log's await, so whether this one moved the cover is not trusted (F164)
+                    if let Some(order) = &self.order {
+                        order::put_partition(order, partition, key, self.generation);
                     }
                     // record that this writes synchronous work is finished
                     //
@@ -1586,6 +1687,27 @@ where
             Strategy<Pool, rkyv::rancor::Error>,
         >,
     {
+        // a declared table's row whose entry passes its bound is refused by name before it is
+        // proposed; its copies would refuse it at apply too (F164)
+        if R::DECLARED_ORDER {
+            let row = match query {
+                UnsortedQuery::Insert { row, .. } => Some(row),
+                UnsortedQuery::Conditional(conditional) => match &conditional.write {
+                    UnsortedWrite::Insert { row, .. } => Some(row),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(row) = row {
+                let entry = crate::shared::order::with_scratch(|key| {
+                    let mut cover = Vec::new();
+                    row.order_entry(row.get_partition_key(), key, &mut cover)
+                });
+                if let Err(error) = entry {
+                    return Err(ServerError::Shoal(crate::server::errors::ShoalError::OrderEntry(error)));
+                }
+            }
+        }
         let (key, intent) = match query {
             UnsortedQuery::Insert { row, .. } => (
                 row.get_partition_key(),
@@ -1661,7 +1783,7 @@ where
                     }
                 };
                 // replace whatever this rows partition held
-                self.apply_insert(row, generation)
+                self.apply_insert(row, generation, skip_disk)
             }
             ArchivedUnsortedIntents::Delete { partition_key } => {
                 // delete the row under this key, reading it first if it may be on disk
@@ -1697,6 +1819,22 @@ where
                 };
                 // get the key of the partition this write is to
                 let key = conditional.partition_key();
+                // an insert into a declared table is judged for a collision before its condition, so a
+                // colliding write is refused by name whatever another key's row would say to it (F164)
+                if let (Some(order), UnsortedWrite::Insert { row, .. }) = (&self.order, &conditional.write) {
+                    let resident = self.partitions.get(&key);
+                    if resident.is_none() && !skip_disk {
+                        return ApplyStep::NeedsLoad(key);
+                    }
+                    match order::judge_insert(order, row, key, resident, false, true) {
+                        order::InsertJudged::Collision => {
+                        order.note_collision();
+                        return refused_by(ConditionRefusal::KeyCollision);
+                    }
+                        order::InsertJudged::TooLong(_) => return refused_by(ConditionRefusal::OrderEntry),
+                        _ => (),
+                    }
+                }
                 // judge the condition against the state every earlier command left
                 let judged = match self.partitions.get(&key) {
                     // the partition is resident, so judge its row where it lies
@@ -1715,7 +1853,7 @@ where
                 }
                 // the condition held, so apply the write it guarded as the plain write it is
                 match conditional.write {
-                    UnsortedWrite::Insert { row, .. } => self.apply_insert(row, generation),
+                    UnsortedWrite::Insert { row, .. } => self.apply_insert(row, generation, skip_disk),
                     UnsortedWrite::Delete { partition_key } => {
                         self.apply_delete(partition_key, generation, skip_disk)
                     }
@@ -1729,13 +1867,36 @@ where
 
     /// Apply a committed insert, replacing whatever its partition held
     ///
+    /// An insert into a declared table is judged first, and refused if another key's partition has
+    /// its identity in its tablet; its entry is put in the same apply as its row (F164).
+    ///
     /// # Arguments
     ///
     /// * `row` - The row to insert
     /// * `generation` - The WAL generation the command's frame is in
-    fn apply_insert(&mut self, row: R, generation: u64) -> ApplyStep {
+    /// * `skip_disk` - Whether a read of its partition was tried already
+    fn apply_insert(&mut self, row: R, generation: u64, skip_disk: bool) -> ApplyStep {
         // build the partition this row is now the whole of
         let key = row.get_partition_key();
+        // a declared table's insert judged against what this copy holds, the same on every copy
+        let judged = match &self.order {
+            Some(order) => {
+                let may_hold = self.storage.may_hold_archived(key);
+                match order::judge_insert(order, &row, key, self.partitions.get(&key), may_hold, skip_disk) {
+                    order::InsertJudged::Collision => {
+                        order.note_collision();
+                        return refused_by(ConditionRefusal::KeyCollision);
+                    }
+                    order::InsertJudged::TooLong(_) => return refused_by(ConditionRefusal::OrderEntry),
+                    order::InsertJudged::NeedsLoad => return ApplyStep::NeedsLoad(key),
+                    judged => Some(judged),
+                }
+            }
+            None => None,
+        };
+        if let (Some(order), Some(order::InsertJudged::Put)) = (&self.order, judged) {
+            order::put_judged(order, key, generation);
+        }
         let partition = UnsortedPartition::new(key, row);
         let new_size = partition.size;
         let wrapped = MaybeLoaded::Loaded {
@@ -1770,6 +1931,10 @@ where
                 if partition.is_tombstoned() {
                     false
                 } else {
+                    // a declared table's entry goes in the same apply as its row (F164)
+                    if let Some(order) = &self.order {
+                        order::remove_partition(order, partition, generation);
+                    }
                     let before = partition.size();
                     *partition = MaybeLoaded::Loaded {
                         partition: Box::new(UnsortedPartition::tombstone(key)),
@@ -1816,6 +1981,18 @@ where
                 if partition.is_tombstoned() {
                     false
                 } else {
+                    // a declared table's update is held to its entry's bound before it changes
+                    // anything, and its moved cover put in the same apply (F164)
+                    let judged = match &self.order {
+                        Some(_) => match order::judge_update(partition, &update.update) {
+                            order::UpdateJudged::TooLong(_) => return refused_by(ConditionRefusal::OrderEntry),
+                            judged => judged,
+                        },
+                        None => order::UpdateJudged::Unchanged,
+                    };
+                    if let (Some(order), order::UpdateJudged::Put) = (&self.order, judged) {
+                        order::put_judged(order, key, generation);
+                    }
                     let before = partition.size();
                     let loaded = match partition.update(&update) {
                         Ok(loaded) => loaded,
@@ -1948,6 +2125,79 @@ where
             acc = acc.wrapping_add(gxhash::gxhash64(&fold, 0));
         }
         Ok((rows, acc))
+    }
+
+    /// Compare this shard's order index of the table with the table's live partitions, resident and
+    /// archived: what a test and a scrub hold the index to
+    /// ([F164](../../../../docs/src/features/order-index-at-apply.md))
+    ///
+    /// Every live partition's entry is made from its row, a resident one as it is and an archived one
+    /// read back, and every live entry of the index read in order; each set is held to the other.
+    /// Reads from disk, so it is for a quiet table and a check, never a query's path.
+    ///
+    /// # Errors
+    ///
+    /// An archived partition or an index page that cannot be read.
+    pub async fn check_order(&self) -> Result<crate::server::replication::OrderCheck, ServerError> {
+        let mut check = crate::server::replication::OrderCheck::default();
+        // a table that declares no order keeps no index to check
+        let Some(index) = &self.order else {
+            return Ok(check);
+        };
+        check.declared = true;
+        // every live partition's entry, made from its row
+        let mut keys: Vec<u64> = self.partitions.keys().copied().collect();
+        keys.extend(self.storage.archived_keys().await?);
+        keys.sort_unstable();
+        keys.dedup();
+        let mut expected: BTreeMap<Vec<u8>, (u64, Vec<u8>)> = BTreeMap::new();
+        let (mut key_buf, mut cover_buf) = (Vec::new(), Vec::new());
+        for key in keys {
+            let made = match self.partitions.get(&key) {
+                Some(partition) => partition.order_entry(&mut key_buf, &mut cover_buf),
+                None => {
+                    let Some(read) = self.storage.load_partition_direct(key).await? else {
+                        continue;
+                    };
+                    let archived = <UnsortedPartition<R> as RkyvSupport>::access(&read)?;
+                    match &archived.row {
+                        ArchivedMaybeRow::Row(row) => R::order_entry_archived(row, key, &mut key_buf, &mut cover_buf),
+                        ArchivedMaybeRow::Tombstone => Ok(false),
+                    }
+                }
+            };
+            if let Ok(true) = made {
+                check.partitions += 1;
+                expected.insert(key_buf.clone(), (key, cover_buf.clone()));
+            }
+        }
+        // every live entry of the index, in order
+        let mut actual: BTreeMap<Vec<u8>, (u64, Vec<u8>)> = BTreeMap::new();
+        let mut read = crate::server::tables::storage::fs::order_index::RangeRead::default();
+        let mut lower = vec![0u8];
+        let upper = vec![0x10u8];
+        loop {
+            index.range(&lower, &upper, 4096, &mut read).await?;
+            for at in 0..read.len() {
+                actual.insert(read.key(at).to_vec(), (read.id(at), read.cover(at).to_vec()));
+            }
+            match read.resume() {
+                Some(resume) => lower = resume.to_vec(),
+                None => break,
+            }
+        }
+        check.entries = actual.len() as u64;
+        // each set held to the other
+        for (encoding, (id, cover)) in &expected {
+            match actual.get(encoding) {
+                None => check.missing += 1,
+                Some((found, _)) if found != id => check.wrong += 1,
+                Some((_, found)) if found != cover => check.wrong += 1,
+                Some(_) => (),
+            }
+        }
+        check.extra = actual.keys().filter(|encoding| !expected.contains_key(*encoding)).count() as u64;
+        Ok(check)
     }
 
     /// Take a canonical cut of some tablets: hash what is resident, collect what is archived
@@ -2667,6 +2917,10 @@ where
         let intent = UnsortedIntents::<T>::access(read)?;
         // only an update needs its base row to already be there
         match intent {
+            // a declared table's delete removes its row's entry, which only its row can say (F164)
+            ArchivedUnsortedIntents::Delete { partition_key } if T::DECLARED_ORDER => {
+                to_load.insert(partition_key.to_native());
+            }
             // we don't need to load inserts or deletes to replay its intent
             ArchivedUnsortedIntents::Insert(_) | ArchivedUnsortedIntents::Delete { .. } => (),
             // we need the data loaded in order to update it
@@ -2696,13 +2950,14 @@ where
         partitions: &mut ResidentPartitions<MaybeLoaded<Self>>,
         memory_usage: &mut Arc<RefCell<usize>>,
         stats: &mut RecoveryStats,
+        order: Option<&crate::server::tables::storage::fs::order_index::OrderIndex>,
     ) -> Result<(), ServerError> {
         // access our data
         let archived = UnsortedIntents::<T>::access(read)?;
         // deserialize it, since every intent but a delete is read into rows anyway
         let intent = rkyv::deserialize::<UnsortedIntents<T>, rkyv::rancor::Error>(archived)?;
         // and add it to our map
-        Self::replay_intent(intent, generation, partitions, memory_usage, stats)
+        Self::replay_intent(intent, generation, partitions, memory_usage, stats, order)
     }
 
     /// Apply an intent to this partition
@@ -2864,12 +3119,18 @@ where
         partitions: &mut ResidentPartitions<MaybeLoaded<Self>>,
         memory_usage: &mut Arc<RefCell<usize>>,
         stats: &mut RecoveryStats,
+        order: Option<&crate::server::tables::storage::fs::order_index::OrderIndex>,
     ) -> Result<(), ServerError> {
         // add this intent to our map
         match intent {
             UnsortedIntents::Insert(row) => {
                 // get the partition key for this row
                 let key = row.get_partition_key();
+                // a declared table's entry put as its apply put it, over whatever entry the
+                // partition held then (F164)
+                if let Some(order) = order {
+                    order::put_row_over(order, &row, key, partitions.get(&key), generation);
+                }
                 // build a new partition for this row
                 let partition = UnsortedPartition::new(key, row);
                 // charge what the partition holds, which is what an eviction releases: the
@@ -2897,6 +3158,10 @@ where
                 }
             }
             UnsortedIntents::Delete { partition_key } => {
+                // a declared table's entry removed with its row, which the start loaded (F164)
+                if let (Some(order), Some(partition)) = (order, partitions.get(&partition_key)) {
+                    order::remove_partition(order, partition, generation);
+                }
                 // build the tombstone for this deleted partition, since the pre-delete
                 // copy may still be in an archive that has not been compacted yet
                 let tombstone = UnsortedPartition::tombstone(partition_key);
@@ -2943,6 +3208,10 @@ where
                                 generation,
                             };
                         }
+                        // a declared table's entry put as the update left it (F164)
+                        if let Some(order) = order {
+                            order::put_partition(order, partition, update.partition_key, generation);
+                        }
                         // calculate the change in size
                         let size_diff = partition.size().cast_signed() - old_size.cast_signed();
                         // do a saturating add on our memory usage
@@ -2972,7 +3241,7 @@ where
                 // a write whose condition held is replayed as the plain write it guarded
                 if judged.is_ok() {
                     let guarded = UnsortedIntents::guarded(conditional.write);
-                    Self::replay_intent(guarded, generation, partitions, memory_usage, stats)?;
+                    Self::replay_intent(guarded, generation, partitions, memory_usage, stats, order)?;
                 }
             }
         }

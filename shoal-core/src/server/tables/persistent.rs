@@ -2,6 +2,7 @@
 //!
 //! This means that data is retained through restarts at the cost of speed.
 
+pub(crate) mod order;
 pub(crate) mod sorted;
 pub(crate) mod unsorted;
 

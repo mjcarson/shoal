@@ -1,0 +1,440 @@
+//! A declared order's index kept at apply on a standalone node ([F164](../../docs/src/features/order-index-at-apply.md))
+//!
+//! A table that declares an order keeps, on each shard, an index of its live partitions by their order
+//! encodings, changed in the same apply as the rows and committed with the archives. These rows drive a
+//! declared table's writes against a model, under a configuration that rotates its logs, evicts its
+//! partitions and pages its map as hard as it goes, and hold every shard's index to the table's live
+//! partitions with the order check: after the writes, after a clean restart, and after a kill. A key
+//! whose identity another key's partition has in its tablet is refused by name, and so is a row whose
+//! entry passes its bound.
+
+use deepsize2::DeepSizeOf;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::client::{Errors, Shoal};
+use shoal::server::replication::{OrderCheck, ReplicationVerb};
+use shoal::shared::identity::TableId;
+use shoal::shared::queries::ConditionRefusal;
+use shoal::shared::traits::{PartitionKeySupport, RkyvSupport};
+use shoal::storage::FileSystem;
+use shoal::tables::PersistentUnsortedTable;
+use shoal::ShoalPool;
+use shoal_derive::{db, ShoalUnsortedTable};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+mod utils;
+
+use utils::TestError;
+
+/// One sensor's reading a day, in day order under its sensor, its reading covered
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "IndexDb", spread = 1)]
+pub struct Reading {
+    /// The sensor, which places its partition
+    #[shoal(partition, place)]
+    pub sensor: u64,
+    /// The day, which orders a sensor's partitions
+    #[shoal(partition, order)]
+    pub day: u32,
+    /// What the sensor read, covered
+    #[shoal(update, cover)]
+    pub value: i64,
+    /// A note, covered and updatable, whose length an update may move past an entry's bound
+    #[shoal(update, cover)]
+    pub note: String,
+    /// A payload no entry covers
+    #[shoal(update)]
+    pub payload: String,
+}
+
+/// The schema every row here belongs to
+#[db]
+pub struct IndexDb {
+    /// The readings
+    pub readings: PersistentUnsortedTable<Reading, FileSystem>,
+}
+
+/// A client of the schema
+type Client = Shoal<IndexDbClient>;
+
+/// A reading of a sensor and a day with a value
+///
+/// # Arguments
+///
+/// * `sensor` - The sensor
+/// * `day` - The day
+/// * `value` - The value
+fn reading(sensor: u64, day: u32, value: i64) -> Reading {
+    Reading {
+        sensor,
+        day,
+        value,
+        note: format!("n{value}"),
+        payload: "p".repeat(64),
+    }
+}
+
+/// Every shard's order check of the readings, summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn check(pool: &ShoalPool<IndexDb>) -> Result<OrderCheck, TestError> {
+    let answers = pool.replication_verb(ReplicationVerb::OrderCheck {
+        table: TableId::of("Reading"),
+    })?;
+    let mut total = OrderCheck::default();
+    for answer in answers {
+        let answer: OrderCheck = serde_json::from_value(answer.expect("a shard checks its index")).expect("a check");
+        total.declared |= answer.declared;
+        total.partitions += answer.partitions;
+        total.entries += answer.entries;
+        total.missing += answer.missing;
+        total.extra += answer.extra;
+        total.wrong += answer.wrong;
+    }
+    Ok(total)
+}
+
+/// Send one write and return why it was refused, or `None` if it was applied
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `query` - The write
+async fn refusal_of<Q: Into<IndexDbQueryKinds>>(client: &Client, query: Q) -> Result<Option<ConditionRefusal>, TestError> {
+    match client.send_one(query).await {
+        Ok(_) => Ok(None),
+        Err(Errors::Refused { reason, .. }) => Ok(Some(reason)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Send one update or delete and say whether it found a row to change; a refusal fails the test
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `query` - The write
+async fn found<Q: Into<IndexDbQueryKinds>>(client: &Client, query: Q) -> Result<bool, TestError> {
+    match client.send_one(query).await {
+        Ok(_) => Ok(true),
+        Err(Errors::QueryDidNotSucceed { .. }) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Read a reading back, if one is stored
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `sensor` - The sensor
+/// * `day` - The day
+async fn get(client: &Client, sensor: u64, day: u32) -> Result<Option<Reading>, TestError> {
+    match client.send_one(ReadingGet::new(vec![(sensor, day)])).await {
+        Ok(response) => Ok(response
+            .access::<Reading>()?
+            .and_then(|rows| rows.first())
+            .map(|row| <Reading as RkyvSupport>::deserialize(row).expect("a row"))),
+        Err(Errors::QueryDidNotSucceed { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A seeded stream of writes against a model: inserts, overwrites, updates and deletes over a few
+/// sensors' days, so partitions are made, rewritten, moved in their covers and removed, many of them
+/// after their rows were evicted and archived
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `model` - The rows every write so far leaves, by key
+/// * `seed` - The seed
+/// * `writes` - How many writes
+async fn drive(client: &Client, model: &mut BTreeMap<(u64, u32), Reading>, seed: u64, writes: usize) -> Result<(), TestError> {
+    // a small generator of its own, so a failure replays from its seed
+    let mut state = seed | 1;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..writes {
+        let sensor = next() % 4;
+        let day = (next() % 64) as u32;
+        let value = (next() % 1000) as i64;
+        match next() % 4 {
+            // an insert, of a new day or over one
+            0 | 1 => {
+                let row = reading(sensor, day, value);
+                assert_eq!(refusal_of(client, row.clone()).await?, None);
+                model.insert((sensor, day), row);
+            }
+            // an update of the covered value, the uncovered payload, or both
+            2 => {
+                let update = ReadingUpdate {
+                    partition_key: (sensor, day),
+                    value: Some(value),
+                    note: None,
+                    payload: (value % 2 == 0).then(|| format!("q{value}")),
+                };
+                // it finds a row exactly where the model holds one
+                assert_eq!(found(client, update).await?, model.contains_key(&(sensor, day)), "update {sensor} {day}");
+                if let Some(row) = model.get_mut(&(sensor, day)) {
+                    row.value = value;
+                    if value % 2 == 0 {
+                        row.payload = format!("q{value}");
+                    }
+                }
+            }
+            // a delete
+            _ => {
+                assert_eq!(found(client, ReadingDelete::new(sensor, day)).await?, model.remove(&(sensor, day)).is_some(), "delete {sensor} {day}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hold every row of a model to what the node reads back
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `model` - The rows the writes left
+async fn holds(client: &Client, model: &BTreeMap<(u64, u32), Reading>) -> Result<(), TestError> {
+    for sensor in 0..4 {
+        for day in 0..64 {
+            assert_eq!(get(client, sensor, day).await?.as_ref(), model.get(&(sensor, day)), "{sensor} {day}");
+        }
+    }
+    Ok(())
+}
+
+/// Random inserts, updates and deletes of a declared table leave its index naming exactly its live
+/// partitions, resident and archived, after the writes and after a clean restart
+#[tokio::test]
+async fn writes_keep_the_index_naming_its_live_partitions() -> Result<(), TestError> {
+    // logs rotated every few writes, partitions evicted at every turn, the map paged hard
+    let temp_dir = utils::test_dir();
+    let conf = || utils::build_pressured_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    let mut model = BTreeMap::new();
+    drive(&client, &mut model, 0x0164_0001, 2_000).await?;
+    // every shard's index names exactly the live partitions, once the logs are compacted or not
+    holds(&client, &model).await?;
+    let checked = check(&pool)?;
+    assert!(checked.declared, "the readings declare an order");
+    assert_eq!(checked.partitions, model.len() as u64, "{checked:?}");
+    assert!(checked.agrees(), "{checked:?}");
+    // and again after a clean restart, its logs replayed and its runs reopened
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    holds(&client, &model).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    // more writes over the reopened index, then a last look
+    drive(&client, &mut model, 0x0164_0002, 1_000).await?;
+    holds(&client, &model).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    pool.exit()?;
+    Ok(())
+}
+
+/// The writes the crash row's child makes
+const CRASH_WRITES: usize = 600;
+
+/// The child half of [`the_index_and_its_rows_change_in_one_apply`]: writes against a model on its
+/// parent's dir, every write acknowledged, then hangs to be killed
+#[tokio::test]
+#[ignore]
+async fn the_index_and_its_rows_change_in_one_apply_child() -> Result<(), TestError> {
+    let dir = std::env::var(utils::CRASH_DIR_VAR).expect("crash test dir not set");
+    let mut conf = utils::build_crash_config(std::path::Path::new(&dir), 0);
+    // its logs rotate often, so some are compacted and some are not when it dies
+    conf.storage.default.filesystem.latency_sensitive.intent_log_size = 4 << 10;
+    let (client, _pool) = utils::start_with_conf::<IndexDb>(conf).await?;
+    let mut model = BTreeMap::new();
+    drive(&client, &mut model, 0x0164_0003, CRASH_WRITES).await?;
+    println!("{}", utils::CRASH_READY_LINE);
+    use std::io::Write;
+    std::io::stdout().flush().unwrap();
+    std::future::pending::<()>().await;
+    unreachable!()
+}
+
+/// A crash between an apply and a flush leaves no entry without its partition and none missing
+///
+/// The child is killed with every write acknowledged, some of its logs compacted and some not; the
+/// start that follows replays them, loading every partition a replayed delete names, and its index
+/// names exactly the live partitions the model says, each with its row's cover.
+#[tokio::test]
+async fn the_index_and_its_rows_change_in_one_apply() -> Result<(), TestError> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let temp_dir = utils::test_dir();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_index_and_its_rows_change_in_one_apply_child", "--ignored", "--nocapture"])
+        .env(utils::CRASH_DIR_VAR, temp_dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn the child");
+    let stdout = child.stdout.take().unwrap();
+    let ready = BufReader::new(stdout)
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.trim() == utils::CRASH_READY_LINE);
+    child.kill().expect("Failed to kill the child");
+    child.wait().expect("Failed to reap the child");
+    assert!(ready, "the child never acknowledged its writes");
+    // the model the child drove, rebuilt from its seed
+    let mut model = BTreeMap::new();
+    let (client, pool) = utils::start_with_conf::<IndexDb>(utils::build_crash_config(temp_dir.path(), 0)).await?;
+    {
+        // the same seeded writes, applied to a model alone
+        let mut state = 0x0164_0003u64 | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..CRASH_WRITES {
+            let sensor = next() % 4;
+            let day = (next() % 64) as u32;
+            let value = (next() % 1000) as i64;
+            match next() % 4 {
+                0 | 1 => {
+                    model.insert((sensor, day), reading(sensor, day, value));
+                }
+                2 => {
+                    if let Some(row) = model.get_mut(&(sensor, day)) {
+                        row.value = value;
+                        if value % 2 == 0 {
+                            row.payload = format!("q{value}");
+                        }
+                    }
+                }
+                _ => {
+                    model.remove(&(sensor, day));
+                }
+            }
+        }
+    }
+    holds(&client, &model).await?;
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == model.len() as u64, "{checked:?}");
+    pool.exit()?;
+    Ok(())
+}
+
+/// Two days of sensor 7 whose identities are equal: one tablet, and the same low bits of their
+/// whole keys' hashes, found once by `a_search_for_two_colliding_days` and frozen here
+const COLLIDING: (u32, u32) = (25_229_672, 117_100_463);
+
+/// Two keys with one identity in one tablet: the second is refused `KeyCollision` and changes nothing
+#[tokio::test]
+async fn a_colliding_key_is_refused_by_name() -> Result<(), TestError> {
+    let (first, second) = COLLIDING;
+    assert_ne!(first, second, "the colliding pair is frozen");
+    assert_eq!(
+        Reading::get_partition_key_from_values(&(7, first)),
+        Reading::get_partition_key_from_values(&(7, second)),
+        "the frozen pair collides"
+    );
+    let temp_dir = utils::test_dir();
+    let conf = || utils::build_pressured_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    // the first key's row, then the second's, refused by name
+    assert_eq!(refusal_of(&client, reading(7, first, 1)).await?, None);
+    assert_eq!(refusal_of(&client, reading(7, second, 2)).await?, Some(ConditionRefusal::KeyCollision));
+    assert_eq!(get(&client, 7, first).await?, Some(reading(7, first, 1)));
+    // again once the first is evicted and archived, read back from disk to be judged
+    for day in 100..400u32 {
+        client.send_one(reading(9, day, i64::from(day))).await?;
+    }
+    assert_eq!(refusal_of(&client, reading(7, second, 3)).await?, Some(ConditionRefusal::KeyCollision));
+    // and after a restart, nothing of the second key reached the archives or the index
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    assert_eq!(get(&client, 7, first).await?, Some(reading(7, first, 1)));
+    let checked = check(&pool)?;
+    assert!(checked.agrees(), "{checked:?}");
+    // a delete frees the identity for the other key
+    client.send_one(ReadingDelete::new(7, first)).await?;
+    assert_eq!(refusal_of(&client, reading(7, second, 4)).await?, None);
+    assert_eq!(get(&client, 7, second).await?, Some(reading(7, second, 4)));
+    let checked = check(&pool)?;
+    assert!(checked.agrees(), "{checked:?}");
+    pool.exit()?;
+    Ok(())
+}
+
+/// A row whose entry passes its bound is refused by name, as an insert and as an update, and changes
+/// nothing
+#[tokio::test]
+async fn an_entry_past_its_bound_is_refused_by_name() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<IndexDb>(utils::build_config(&temp_dir)).await?;
+    // a note covered past 255 bytes refuses the insert
+    let mut long = reading(1, 1, 1);
+    long.note = "n".repeat(300);
+    assert_eq!(refusal_of(&client, long).await?, Some(ConditionRefusal::OrderEntry));
+    assert_eq!(get(&client, 1, 1).await?, None);
+    // and an update that would grow it past the bound, the row left as it was
+    assert_eq!(refusal_of(&client, reading(1, 2, 2)).await?, None);
+    let update = ReadingUpdate {
+        partition_key: (1, 2),
+        value: None,
+        note: Some("n".repeat(300)),
+        payload: None,
+    };
+    assert_eq!(refusal_of(&client, update).await?, Some(ConditionRefusal::OrderEntry));
+    assert_eq!(get(&client, 1, 2).await?, Some(reading(1, 2, 2)));
+    let checked = check(&pool)?;
+    assert!(checked.agrees() && checked.partitions == 1, "{checked:?}");
+    pool.exit()?;
+    Ok(())
+}
+
+/// Find two days of sensor 7 whose identities collide, once, to freeze in [`COLLIDING`]: a birthday
+/// search over 2^27 days of the 52 low bits of their whole keys' hashes, on every core
+#[test]
+#[ignore]
+fn a_search_for_two_colliding_days() {
+    // the low bits of every day's identity, its tablet the same for one sensor
+    const DAYS: u32 = 1 << 27;
+    let low = u64::MAX >> shoal::shared::placement::TABLET_BITS;
+    let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get) as u32;
+    let mut lows: Vec<u64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                scope.spawn(move || {
+                    let mut lows = Vec::new();
+                    let mut day = thread;
+                    while day < DAYS {
+                        lows.push(Reading::get_partition_key_from_values(&(7, day)) & low);
+                        day += threads;
+                    }
+                    lows
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|handle| handle.join().expect("a thread")).collect()
+    });
+    lows.sort_unstable();
+    let twins: Vec<u64> = lows.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| pair[0]).collect();
+    drop(lows);
+    assert!(!twins.is_empty(), "no collision among {DAYS} days; search more");
+    // the days that make the first twin's bits
+    let days: Vec<u32> = (0..DAYS)
+        .filter(|day| Reading::get_partition_key_from_values(&(7, *day)) & low == twins[0])
+        .collect();
+    println!("COLLIDING = ({}, {})", days[0], days[1]);
+}

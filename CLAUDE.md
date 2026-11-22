@@ -1909,6 +1909,15 @@ cargo test -p shoal-client-check
 # a standalone start hands every intent log a crash left rotated to the compactor at its own generation, in order, and never
 # removes one itself (Resolved #435): a child killed with its rows logged, its log renamed as a rotation's, then two starts
 cargo test -p shoal --test persistent_unsorted_table a_replayed_inactive_log_survives_the_next_restart
+# the order index kept at apply (F164): a declared table's rows and entries changed in one apply, standalone and on every
+# copy, a collision refused `KeyCollision` and its frame kept out of every archive, a row or update past an entry's bound
+# refused `OrderEntry`, jobs committing the index before they mark anything evictable, merges on a task of their own, and
+# a declared group never checkpointing past its applied index. `ReplicationVerb::OrderCheck` (the fixture's
+# `ORDER_CHECK <table>`, a cluster built `.schema("ordered")` to serve `OrderDb`) holds a shard's index to its rows; the
+# collision row's pair of keys was found once by the ignored search and frozen
+cargo test -p shoal --test ordered_index
+cargo test --release -p shoal --test ordered_index a_search_for_two_colliding_days -- --ignored --nocapture
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_declared_tables_copies_keep_their_indexes_at_apply
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

@@ -111,6 +111,51 @@ pub trait ShoalUnsortedTable:
         let _ = (row, id, key, cover);
         Ok(false)
     }
+
+    /// Write the covered fields' bytes this row's entry would hold once an update is applied, without
+    /// applying it, so an update past an entry's bound is refused before it changes anything
+    /// ([F164](../../../../docs/src/features/order-index-at-apply.md))
+    ///
+    /// Returns false, writing nothing, for a table that declares no order. The buffer is emptied first.
+    ///
+    /// # Arguments
+    ///
+    /// * `update` - The update's values, each covered field it sets taken over the row's
+    /// * `cover` - Where the covered fields' bytes are written
+    ///
+    /// # Errors
+    ///
+    /// A cover past its bound, by name.
+    fn order_cover_updated(
+        &self,
+        update: &Self::UpdateData,
+        cover: &mut Vec<u8>,
+    ) -> Result<bool, crate::shared::order::OrderEntryError> {
+        // a table that declares no order keeps no entry
+        let _ = (update, cover);
+        Ok(false)
+    }
+
+    /// The same, of this table's row where it lies archived (F164)
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The archived row
+    /// * `update` - The update's values
+    /// * `cover` - Where the covered fields' bytes are written
+    ///
+    /// # Errors
+    ///
+    /// A cover past its bound, by name.
+    fn order_cover_updated_archived(
+        row: &<Self as rkyv::Archive>::Archived,
+        update: &Self::UpdateData,
+        cover: &mut Vec<u8>,
+    ) -> Result<bool, crate::shared::order::OrderEntryError> {
+        // a table that declares no order keeps no entry
+        let _ = (row, update, cover);
+        Ok(false)
+    }
 }
 
 /// A field whose bytes a row keeps apart from the rest of it when archived (F155)

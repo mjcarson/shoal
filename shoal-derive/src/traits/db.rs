@@ -426,6 +426,19 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#variant_ident => self.#field_ident.digest().await,
         }
     });
+    // build our order check arms: an unsorted table compares its index, a sorted one keeps none (F164)
+    let order_check_arms = schema.tables.iter().map(|table| {
+        let field_ident = &table.access;
+        let variant_ident = &table.row;
+        match table.kind {
+            crate::tables::TableKinds::Unsorted => quote! {
+                #table_names_ident::#variant_ident => self.#field_ident.check_order().await,
+            },
+            crate::tables::TableKinds::Sorted => quote! {
+                #table_names_ident::#variant_ident => Ok(::shoal::server::replication::OrderCheck::default()),
+            },
+        }
+    });
     // build our canonical cut arms
     let canonical_cut_arms = schema.tables.iter().map(|table| {
         let field_ident = &table.access;
@@ -929,6 +942,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             async fn digest_table(&self, table: Self::TableNames) -> Result<(u64, u64), ::shoal::server::ServerError> {
                 match table {
                     #(#digest_arms)*
+                }
+            }
+
+            /// Compare a table's order index on this shard with its live partitions
+            async fn check_order(&self, table: Self::TableNames) -> Result<::shoal::server::replication::OrderCheck, ::shoal::server::ServerError> {
+                match table {
+                    #(#order_check_arms)*
                 }
             }
 

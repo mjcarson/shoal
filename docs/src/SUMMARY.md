@@ -228,6 +228,7 @@
   - [F161. The bench's list kind, and a listing beside a load](features/bench-listings.md)
   - [F162. The order index's storage](features/order-index-storage.md)
   - [F163. A declared order in the schema](features/declared-order.md)
+  - [F164. The order index kept at apply](features/order-index-at-apply.md)
 
 # Direction
 

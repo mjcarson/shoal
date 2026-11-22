@@ -689,6 +689,39 @@ where
         CheckBytes<Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>>,
     <R as Archive>::Archived: rkyv::Deserialize<R, Strategy<Pool, rkyv::rancor::Error>>,
 {
+    /// Write this partition's order index entry, its live row's encoding and cover, where it lies;
+    /// false for a tombstone or a table that declares no order
+    /// ([F164](../../../../docs/src/features/order-index-at-apply.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Where its encoding is written
+    /// * `cover` - Where its covered fields' bytes are written
+    ///
+    /// # Errors
+    ///
+    /// An encoding or a cover past its bound, by name.
+    pub fn order_entry(
+        &self,
+        key: &mut Vec<u8>,
+        cover: &mut Vec<u8>,
+    ) -> Result<bool, crate::shared::order::OrderEntryError> {
+        // a live row in whichever form it is held, and a deleted one has no entry
+        match self {
+            MaybeLoaded::Loaded { partition, .. } => match &partition.row {
+                MaybeRow::Row(row) => row.order_entry(partition.key, key, cover),
+                MaybeRow::Tombstone => Ok(false),
+            },
+            MaybeLoaded::Accessible(read) => {
+                let access = read.archived();
+                match &access.row {
+                    ArchivedMaybeRow::Row(row) => R::order_entry_archived(row, access.key.to_native(), key, cover),
+                    ArchivedMaybeRow::Tombstone => Ok(false),
+                }
+            }
+        }
+    }
+
     /// Get some rows from this partition
     ///
     /// Returns true if data was returned and false if it wasn't

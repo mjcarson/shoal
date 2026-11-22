@@ -1773,6 +1773,17 @@ where
                                 {
                             ApplyStep::Done(result) => {
                                 event!(Level::DEBUG, msg = "applied a command", group = %group, index = log_id.index, table = %table, ok = result.ok);
+                                // a write a declared table refused never reaches an archive: a
+                                // compactor would fold the row its copy refused, over another key's
+                                // partition for a collision (F164)
+                                if matches!(
+                                    result.kind,
+                                    ResultKind::Refused(ConditionRefusal::KeyCollision | ConditionRefusal::OrderEntry)
+                                ) {
+                                    if let Some(replication) = self.replication.as_ref() {
+                                        replication.wal.exclude(group, log_id.index);
+                                    }
+                                }
                                 let remembered = Remembered {
                                     digest: command.digest(),
                                     result,
@@ -3540,6 +3551,17 @@ where
             if state.checkpoint_held() {
                 continue;
             }
+            // a declared table's index is kept at apply, so its group never checkpoints past what it
+            // applied: a segment re-handed after an install merges before its replay puts the entry,
+            // and a checkpoint past the replay would lose the entry to a crash (F164)
+            let last = if table.declares_order() && state.applied_index() < last.index {
+                match state.applied.clone() {
+                    Some(applied) => applied,
+                    None => continue,
+                }
+            } else {
+                last.clone()
+            };
             if state.checkpoint_index() < last.index {
                 state.checkpoint = Some(last.clone());
                 // the membership as of the checkpoint, not the one applied since it
@@ -3745,6 +3767,7 @@ where
                 archive_map_bytes: u64::try_from(self.table_map.index_bytes()).unwrap_or(u64::MAX),
                 table_index_bytes: u64::try_from(self.tables.index_bytes()).unwrap_or(u64::MAX),
                 lru_bytes: u64::try_from(self.lru_bytes()).unwrap_or(u64::MAX),
+                order: self.table_map.order_stats(),
                 memory_budget: u64::try_from(self.memory_budget).unwrap_or(u64::MAX),
                 // what this shard's clients were answered, which a shard counts whatever it hosts
                 queries: self.meter.counters(),
@@ -3955,6 +3978,7 @@ where
                 table_index_bytes: u64::try_from(self.tables.index_bytes()).unwrap_or(u64::MAX),
             wal_index_bytes: u64::try_from(replication.wal.index_bytes()).unwrap_or(u64::MAX),
             lru_bytes: u64::try_from(self.lru_bytes()).unwrap_or(u64::MAX),
+            order: self.table_map.order_stats(),
             driving_moves: u32::try_from(replication.driving_moves.len()).unwrap_or(u32::MAX),
             stands: replication.stands,
             memory_budget: u64::try_from(self.memory_budget).unwrap_or(u64::MAX),
@@ -4422,6 +4446,16 @@ where
                 serde_json::json!({ "rows": rows, "hash": hash, "groups": groups }),
             ));
         }
+        // an order check is of a table's index on this shard, which a standalone node keeps too (F164)
+        if let ReplicationVerb::OrderCheck { table } = verb {
+            let Some(name) = D::table_of_id(table) else {
+                return Some(Err(format!("no table has identity {table}")));
+            };
+            return Some(match self.tables.check_order(name).await {
+                Ok(check) => serde_json::to_value(check).map_err(|error| error.to_string()),
+                Err(error) => Err(format!("{error:?}")),
+            });
+        }
         // a canonical cut is of a table's tablets, which a standalone node has too: taken on the
         // loop and read on a task of its own, as a scrub's apply takes and reads one
         // ([item 241](../../../../docs/src/appendix/resolved/sorted-overlay-digested-whole.md))
@@ -4507,6 +4541,9 @@ where
             }
             ReplicationVerb::FieldsRecords { .. } => {
                 unreachable!("a count of fields records is answered before the groups are looked up")
+            }
+            ReplicationVerb::OrderCheck { .. } => {
+                unreachable!("an order check is answered before the groups are looked up")
             }
             ReplicationVerb::Rotate => {
                 replication.wal.rotate();

@@ -6417,6 +6417,16 @@ where
             // a write whose intent cannot be archived fails alone, as a write nothing accepted
             let command = match self.tables.write_command(&query) {
                 Ok(command) => command,
+                // a declared table's row past its entry's bound is the caller's to fix, by name (F164)
+                Err(ServerError::Shoal(crate::server::errors::ShoalError::OrderEntry(refusal))) => {
+                    let error = crate::shared::responses::ResponseError::new(
+                        ErrorCode::InvalidRequest,
+                        refusal.to_string(),
+                    );
+                    return self
+                        .answer_read_failure(meta, query, span, gathered_meta, error)
+                        .await;
+                }
                 Err(error) => {
                     event!(
                         Level::ERROR,

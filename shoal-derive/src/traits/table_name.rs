@@ -27,6 +27,14 @@ pub fn add(stream: &mut proc_macro2::TokenStream, enum_ident: &Ident, schema: &S
         }
         None => quote!(None),
     });
+    // whether each table declares an order: only an unsorted row may, and its derive says (F163)
+    let declares = schema.tables.iter().map(|table| match table.kind {
+        crate::tables::TableKinds::Unsorted => {
+            let row = &table.row;
+            quote!(<#row as ::shoal::shared::traits::ShoalUnsortedTable>::DECLARED_ORDER)
+        }
+        crate::tables::TableKinds::Sorted => quote!(false),
+    });
     // Generate and add a table name support impl
     stream.extend(quote! {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,6 +62,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, enum_ident: &Ident, schema: &S
             fn bucket(&self) -> Option<&'static str> {
                 match self {
                     #(#enum_ident::#variants => #buckets,)*
+                }
+            }
+
+            /// Whether this table declares an order, and so keeps an order index
+            fn declares_order(&self) -> bool {
+                match self {
+                    #(#enum_ident::#variants => #declares,)*
                 }
             }
         }

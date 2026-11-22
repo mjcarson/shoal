@@ -655,9 +655,20 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     /// ([F43](../../../../../docs/src/features/node-recovery.md)); empty after a restart, when
     /// the loop's checkpoint stands in for it.
     merged: HashMap<GroupId, WalLogId>,
+    /// Whether a task merging the table's order index is under way, so a job spawns at most one
+    /// ([F164](../../../../../docs/src/features/order-index-at-apply.md))
+    order_merging: std::rc::Rc<std::cell::Cell<bool>>,
+    /// The last task spawned to merge the table's order index, awaited at shutdown before it closes
+    order_merges: Option<glommio::task::JoinHandle<()>>,
     /// The row type this table contains
     row_kind: PhantomData<R>,
 }
+
+/// How many times an order index's commit is tried before its job fails for good
+const ORDER_COMMIT_TRIES: u32 = 8;
+
+/// How long the first retry of a failed order index commit waits, doubling each try after
+const ORDER_COMMIT_BACKOFF: Duration = Duration::from_millis(50);
 
 #[cfg_attr(feature = "hotpath", hotpath::measure_all)]
 impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
@@ -716,6 +727,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     .clamp(1, 99),
             ),
             merged: HashMap::new(),
+            order_merging: std::rc::Rc::new(std::cell::Cell::new(false)),
+            order_merges: None,
             row_kind: PhantomData,
         };
         Ok(compactor)
@@ -1293,6 +1306,11 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 path = path.to_str(),
             ),
         }
+        // the order index's entries of this log and every one before it, before the log that
+        // holds their writes is removed (F164); a fold of logs numbers them by position, and its
+        // map has no index
+        self.commit_order(super::order_index::Through::Generation(generation))
+            .await?;
         // delete our no longer needed inactive intent log, which is safe for both arms
         // above: write_partition syncs everything it wrote before returning, and a log
         // we compacted nothing from has nothing left to make durable
@@ -1454,6 +1472,10 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 *entry = last;
             }
         }
+        // the order index's entries of this generation and every one before it, now that its
+        // archives hold their rows, and before anything is marked evictable (F164)
+        self.commit_order(super::order_index::Through::Generation(generation))
+            .await?;
         // the table hears the generation is compacted, then the shard hears this table is done
         self.send_mark_evictables(generation, partitions)
             .await
@@ -2464,8 +2486,81 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         Ok(more)
     }
 
+    /// Commit the table's order index's entries of every generation this job made durable, once its
+    /// archives hold them, tried again in place before the job reports itself done
+    ///
+    /// A job's commit comes after its archives are written and before it marks anything evictable or
+    /// tells its shard the generation is compacted, so a group's checkpoint never passes an entry no
+    /// run holds ([F164](../../../../../docs/src/features/order-index-at-apply.md)). A commit that
+    /// fails leaves its maps sealed for the next try, so a try again is the same commit; only one that
+    /// fails every try fails the job.
+    ///
+    /// # Arguments
+    ///
+    /// * `through` - The generations the job made durable
+    async fn commit_order(&self, through: super::order_index::Through) -> Result<(), JobFailure> {
+        // a table that declares no order has nothing to commit
+        let Some(order) = self.map.order() else {
+            return Ok(());
+        };
+        let mut wait = ORDER_COMMIT_BACKOFF;
+        for attempt in 1..=ORDER_COMMIT_TRIES {
+            match order.commit(through).await {
+                Ok(_) => return Ok(()),
+                Err(error) if attempt < ORDER_COMMIT_TRIES => {
+                    event!(Level::WARN, msg = "an order index commit failed, and is tried again", table = R::name(), attempt, ?error);
+                    glommio::timer::sleep(wait).await;
+                    wait = wait.saturating_mul(2);
+                }
+                Err(error) => return Err(JobFailure::Fatal(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Merge the table's order index's runs as its rule asks, on a task of its own beside this
+    /// compactor, so a cut or an install queued behind a job never waits for a merge (F164)
+    fn spawn_order_merges(&mut self) {
+        // a table that declares no order has nothing to merge, and one merging already is left to it
+        let Some(order) = self.map.order() else {
+            return;
+        };
+        if self.order_merging.replace(true) {
+            return;
+        }
+        let merging = self.order_merging.clone();
+        let merges = glommio::spawn_local_into(
+            async move {
+                // every merge the rule asks for, one after another, each in its own steps
+                loop {
+                    match order.merge_due().await {
+                        Ok(Some(_)) => (),
+                        Ok(None) => break,
+                        Err(error) => {
+                            event!(Level::WARN, msg = "an order index merge failed; the next job's turn tries again", ?error);
+                            break;
+                        }
+                    }
+                }
+                merging.set(false);
+            },
+            glommio::executor().current_task_queue(),
+        );
+        match merges {
+            Ok(task) => self.order_merges = Some(task.detach()),
+            Err(error) => {
+                self.order_merging.set(false);
+                event!(Level::WARN, msg = "an order index merge could not be spawned", ?error);
+            }
+        }
+    }
+
     /// Shutdown this compactor
     async fn shutdown(&mut self) -> Result<(), ServerError> {
+        // a merge of the order index under way ends before its index closes
+        if let Some(merges) = self.order_merges.take() {
+            merges.await;
+        }
         // an active archive nothing was written to was never created, so there is nothing to
         // close or remove, only the map's intents to make durable
         let Some(mut writer) = self.writer.take() else {
@@ -2617,6 +2712,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         match job {
             CompactionJob::IntentLog { path, generation } => {
                 let _ = self.compact_intent(path, generation).await?;
+                // and the order index's merges its commit made due, off this job (F164)
+                self.spawn_order_merges();
             }
             CompactionJob::Segment {
                 path,
@@ -2626,6 +2723,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             } => {
                 self.compact_segment(path, generation, frames, positions)
                     .await?;
+                // and the order index's merges its commit made due, off this job (F164)
+                self.spawn_order_merges();
             }
             // a cut and an install answer the shard with their own outcome, so only the
             // channel to it can fail here

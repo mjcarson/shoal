@@ -313,7 +313,13 @@ fn order_encodes(decl: &OrderDecl, values: &[TokenStream], out: &TokenStream) ->
 /// * `stream` - The stream to extend
 /// * `name` - The row's name
 /// * `decl` - Its declaration
-pub(crate) fn add(stream: &mut TokenStream, name: &Ident, decl: &OrderDecl) -> TokenStream {
+/// * `update_fields` - The fields an update may set, whose new values a cover takes
+pub(crate) fn add(
+    stream: &mut TokenStream,
+    name: &Ident,
+    decl: &OrderDecl,
+    update_fields: &[(Ident, Type)],
+) -> TokenStream {
     // the generated types' names
     let placement_name = format_ident!("{}Placement", name);
     let order_name = format_ident!("{}Order", name);
@@ -350,6 +356,40 @@ pub(crate) fn add(stream: &mut TokenStream, name: &Ident, decl: &OrderDecl) -> T
         .map(|(ident, ty, dir)| match dir {
             OrderDir::Asc => quote! { <#ty as ::shoal::shared::traits::OrderedKey>::encode_archived(&row.#ident, key); },
             OrderDir::Desc => quote! { ::shoal::shared::traits::encode_archived_desc::<#ty>(&row.#ident, key); },
+        })
+        .collect();
+    // a cover as an update would leave it: each covered field an update sets taken from the update
+    let updates: Vec<&Ident> = update_fields.iter().map(|(ident, _)| ident).collect();
+    let updated_covers: Vec<TokenStream> = decl
+        .cover
+        .iter()
+        .map(|(ident, ty)| {
+            if updates.contains(&ident) {
+                quote! {
+                    match &update.#ident {
+                        Some(value) => <#ty as ::shoal::shared::traits::CoverValue>::encode_cover(value, cover),
+                        None => <#ty as ::shoal::shared::traits::CoverValue>::encode_cover(&self.#ident, cover),
+                    }
+                }
+            } else {
+                quote! { <#ty as ::shoal::shared::traits::CoverValue>::encode_cover(&self.#ident, cover); }
+            }
+        })
+        .collect();
+    let updated_covers_archived: Vec<TokenStream> = decl
+        .cover
+        .iter()
+        .map(|(ident, ty)| {
+            if updates.contains(&ident) {
+                quote! {
+                    match &update.#ident {
+                        Some(value) => <#ty as ::shoal::shared::traits::CoverValue>::encode_cover(value, cover),
+                        None => <#ty as ::shoal::shared::traits::CoverValue>::encode_cover_archived(&row.#ident, cover),
+                    }
+                }
+            } else {
+                quote! { <#ty as ::shoal::shared::traits::CoverValue>::encode_cover_archived(&row.#ident, cover); }
+            }
         })
         .collect();
     // the docs of each generated type
@@ -500,6 +540,34 @@ pub(crate) fn add(stream: &mut TokenStream, name: &Ident, decl: &OrderDecl) -> T
             }
             cover.clear();
             #(<#cover_types as ::shoal::shared::traits::CoverValue>::encode_cover_archived(&row.#cover_idents, cover);)*
+            if cover.len() > ::shoal::shared::order::MAX_ORDER_COVER {
+                return Err(::shoal::shared::order::OrderEntryError::CoverTooLong(cover.len()));
+            }
+            Ok(true)
+        }
+
+        fn order_cover_updated(
+            &self,
+            update: &<Self as ::shoal::shared::traits::ShoalTableSupport>::UpdateData,
+            cover: &mut ::std::vec::Vec<u8>,
+        ) -> ::std::result::Result<bool, ::shoal::shared::order::OrderEntryError> {
+            // each covered field as the update would leave it
+            cover.clear();
+            #(#updated_covers)*
+            if cover.len() > ::shoal::shared::order::MAX_ORDER_COVER {
+                return Err(::shoal::shared::order::OrderEntryError::CoverTooLong(cover.len()));
+            }
+            Ok(true)
+        }
+
+        fn order_cover_updated_archived(
+            row: &<Self as ::shoal::rkyv::Archive>::Archived,
+            update: &<Self as ::shoal::shared::traits::ShoalTableSupport>::UpdateData,
+            cover: &mut ::std::vec::Vec<u8>,
+        ) -> ::std::result::Result<bool, ::shoal::shared::order::OrderEntryError> {
+            // each covered field as the update would leave it, the rest read where the row lies
+            cover.clear();
+            #(#updated_covers_archived)*
             if cover.len() > ::shoal::shared::order::MAX_ORDER_COVER {
                 return Err(::shoal::shared::order::OrderEntryError::CoverTooLong(cover.len()));
             }

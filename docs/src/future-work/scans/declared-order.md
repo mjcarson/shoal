@@ -129,7 +129,8 @@ page that asks for those fields only is answered from the index alone. Since Q40
 - **Maintained at apply, in the same group.** A command that makes a partition adds its entry, and
   one that removes the partition's last row removes it, in the same apply as the row, on every copy.
   The index is never behind its rows on any copy, because it is changed by the same entry of the same
-  log ([C5](../../distributed/replication.md)).
+  log ([C5](../../distributed/replication.md)). **Built 2026-11-22** as [F164](../../features/order-index-at-apply.md),
+  on a standalone node and every copy of a cluster's.
 - **Kept as the archive map is.** A delta in memory, runs on disk keyed by bytes rather than by a
   `u64`, flushed in the same compaction step that commits the archive map, so at every checkpoint the
   index and the archives agree. ~~It reuses the paged index's runs and page cache
@@ -154,7 +155,9 @@ page that asks for those fields only is answered from the index alone. Since Q40
   key's hash, so two keys collide in one tablet near 2<sup>26</sup> partitions of it. Today a collision
   is silent. Here the index holds both encodings, so the second key's first insert finds the first
   key's `u64` under another encoding and is refused by name, `KeyCollision`, rather than overwrite a
-  partition.
+  partition. As built ([F164](../../features/order-index-at-apply.md)), the partition's own row decides: a
+  resident one at once, an archived one the archive map's memory rules out or a read brings in, so every copy
+  refuses alike, and a refused frame never reaches an archive.
 
 ### An ordered scan
 
