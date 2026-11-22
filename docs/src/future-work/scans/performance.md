@@ -211,7 +211,9 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)),
   with mimalloc's collection and purge set aside on every side. With O196 applied
   ([its run](m27-index-lab.md#o196-on-the-lab)) it held on seven arms of eight and missed by 12 µs on europa's `insert256`, where the polls past
-  100 µs are stalls inside a unit ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
+  100 µs are stalls inside a unit. Those are europa's memory system's, memory-wide under that load, so the clause is
+  judged against a control that reads memory too, beside which it held, 122 µs against 144
+  ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)).
 
 ### Where it runs
 

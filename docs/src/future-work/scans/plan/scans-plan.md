@@ -204,11 +204,51 @@ nodes:
           after: 651
   - id: "I434"
     title: "Item 434: an order index's polls meet stalls of about 100 µs inside a walk of entries"
+    status: done
     needs: ["O196"]
-    docs: ["../../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task"]
+    docs: ["../../../appendix/resolved/memory-wide-stalls.md"]
     description:
       why: "On europa's lab the index's polls still passed 100 µs 22 times at 256 in flight, each a stall of about 100 µs inside a few µs of entries, seven times as often a cpu-second as a control task's."
-      what: "Once traced, what holds a shard's thread 100 µs inside a unit is named, and taken out where it is the index's, before M27's exit judges the step clause again."
+      what: "Traced: europa's memory system stalls memory-wide under X21's load, on both CCDs at once, and the index meets that less often than code reading memory; no code changed, and M27's exit judges the step clause against a memory control too."
+    acceptance:
+      - kind: performance
+        text: "In the trace rounds of europa's insert256, at least 80% of the index's polls past 100 µs have their stall's window named, by a kernel event covering most of it or by a pin that removes it; neither did, and memory probes on both CCDs named them: all 54 in the probes and pin rounds came as both stalled, no interrupt or SMI covering any (named-share)"
+        status: met
+      - kind: performance
+        text: "On europa's insert256, the index's longest poll within 100 µs or the longer of the two controls' longest stretches over its rounds, an ALU control's and a memory control's; judged on the trace leg's ten rounds, the closing rerun of the writes leg skipped by the user's call (step-over-floor)"
+        metric: step-over-floor
+        at-most: 0
+      - kind: performance
+        text: "At insert256, the index's polls past 100 µs a second of their own cpu at most twice the memory control's stretches past 100 µs a second of its own (index-past-ratio)"
+        metric: index-past-ratio
+        at-most: 2
+      - perf: "A fix in the index leaves F162's timing as O196 left it: no code of the index changed, so it stands (inproc-median)"
+        status: met
+    performance:
+      labels: [O196's run, Item 434's trace]
+      note: "Europa's insert256 with the index on, under the allocator's lab settings: O196's run of eight rounds (2026-11-21) against item 434's trace leg of ten (2026-11-22), the same index with a memory control added beside the ALU one; nothing in Shoal changed between them. A floor is 100 µs or the longest control stretch over the same rounds, the ALU control's alone in O196's run and the longer of both in the trace's. The record is [M27's first step on the lab](../m27-index-lab.md#item-434-traced)."
+      metrics:
+        - name: "the index's longest poll less its floor, µs"
+          key: step-over-floor
+          unit: µs
+          better: lower
+          before: 12
+          after: -22
+        - name: "the index's polls past 100 µs a second of their own cpu"
+          key: index-past-rate
+          better: lower
+          before: 2.30
+          after: 1.40
+        - name: "the ALU control's stretches past 100 µs a second of its own cpu"
+          key: alu-past-rate
+          better: lower
+          before: 0.33
+          after: 0.26
+        - name: "the index's rate of polls past 100 µs against its judging control's, the ALU control's before and the memory control's after"
+          key: index-past-ratio
+          better: lower
+          before: 7.0
+          after: 0.27
   - id: "M27"
     title: "M27 Ordered scans by declared order"
     needs: ["m27-index", "O196", "I434"]

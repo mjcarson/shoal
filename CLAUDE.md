@@ -860,6 +860,21 @@ LEGS="writes mixes" LAB=$PWD/target/lab/m27-o196 SPIKE=$PWD/target/lab/m27-o196/
     OUT=shoal-spike-scan/results/m27-index/o196 HDIR=/var/tmp/m27-index-o196 sh shoal-spike-scan/results/x21-lab.sh start-host europa
 python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/o196/x21 \
     --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/o196/report.md
+# and item 434 traced (2026-11-22, Resolved #434): europa's index polls past 100 µs are its memory system's stalls,
+# memory-wide under X21's load, so M27's exit judges the step clause against a memory control beside the ALU one. The lab
+# branch m27-index-lab-i434 (target/lab/i434/wt, never merged) runs it on every shard (`mem_control` in a record: 160
+# dependent loads through a 64 MiB ring a millisecond) and logs every long poll's gap and long control stretch with its cpu
+# and monotonic window (LONGPOLL_NS, 100 µs). LEGS=trace runs insert256 on and off beside a tracer as TRACE_PLAN says:
+# events (bpftrace's interrupts, vectors, timers, task work and syscalls on the shards' cpus, SMIs counted), probes
+# (results/i434/probe.c on spare cpus of both CCDs, built there), samples, none. LEGS=pin runs a pin against none:
+# latency (/dev/cpu_dma_latency held at PIN_LATENCY_US) or dpm:<level>. Every change is put back on every way out, and
+# the APU's DPM level is in verify's snapshot; fetch-host copies the traces to $LAB/trace-europa, about a GB
+LEGS=trace LAB=target/lab/i434 SPIKE=target/lab/i434/wt OUT=shoal-spike-scan/results/i434 HDIR=/var/tmp/i434 \
+    sh shoal-spike-scan/results/x21-lab.sh start-host europa   # then fetch-host europa
+LEGS=pin PIN_ROUNDS=6 LAB=target/lab/i434 SPIKE=target/lab/i434/wt OUT=shoal-spike-scan/results/i434/pin HDIR=/var/tmp/i434-pin \
+    sh shoal-spike-scan/results/x21-lab.sh start-host europa
+python3 -I shoal-spike-scan/results/i434-report.py --records shoal-spike-scan/results/i434/x21/europa \
+    --trace target/lab/i434/trace-europa --binary /var/tmp/i434/x21 > shoal-spike-scan/results/i434/report.md
 
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
 # whole chunk against a slot of a shared file, the journal, a partial write journalled against

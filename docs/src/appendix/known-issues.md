@@ -843,38 +843,6 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
-### 434. An order index's polls meet stalls of about 100 µs inside a walk of entries, seven times as often as a control task
-
-`OrderIndex::write_sealed` (`shoal-core/src/server/tables/storage/fs/order_index/mod.rs`), a commit's walk of its sealed
-maps, measured on M27's lab branch; unattributed
-
-**Medium, against [W12](../future-work/scans/performance.md#the-budgets)'s step clause, which M27's exit judges again:
-unattributed.** Since [O196](optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)
-a commit's or a merge's step begins no unit its learned cost has no room for, and its polls hold 20 µs at the median in
-F162's timing. On X21's writes leg on europa (four shards, a table of 1 KiB rows, inserts 256 in flight, the allocator's
-collection at its ceiling and its purge off), 22 of the index's 523,567 commit and merge polls over eight rounds still
-passed 100 µs of their own cpu, the longest 126 µs. A control task of 20 µs of fixed arithmetic, run every millisecond on
-the same threads, passed 100 µs 5 times in 778,567 stretches and reached 114 µs, so the step clause missed on that arm
-by 12 µs. Of the 22, 17 held their longest stretch in the walk of entries, up to 118 µs; 3 in a page's write into its
-run's stream, up to 96; and 2 in a drain, up to 105. None of them took a page fault, and 2 were switched out once.
-
-A walk between two of its clock reads is 16 entries, a few microseconds of work, so each is a stall of about 100 µs
-landing inside a unit, and no plan of a step can shorten it. It is not the host's alone. Per second of each's own cpu,
-the index's polls met one 2.3 times at 256 in flight and 1.2 at 100, and the control's 0.33 and 0.23: about seven times
-as often, on the same threads in the same rounds. Before O196 the index's rates were 3.5 and 2.5. Titan's index polls
-passed 100 µs none of 119,196 times.
-
-**Established by measuring it** (2026-11-21), in O196's run on the lab
-([M27's first step on the lab](../future-work/scans/m27-index-lab.md#o196-on-the-lab)). Not established: what holds a
-thread 100 µs with no fault. Neither lab host's kernel accounts interrupt time apart (`IRQ_TIME_ACCOUNTING`), so a
-hard or soft interrupt's work counts in the thread it lands on. So would io_uring's completions run as the shard's task
-work, and the index's own writes complete on its cpu while its walk runs.
-
-**Fix direction:** first attribute it. Run X21's writes leg on europa's `insert256` with the lab branch's long-poll log
-at 100 µs (`SHOAL_SPIKE_LONGPOLL_NS`). Run bpftrace on the shard's cpu beside it, on hard and soft interrupts' entries and
-exits, io_uring's task work, and timer samples (`profile:hz`), lined up by the monotonic times the log prints. Read each
-long poll's system time beside its user time (`RUSAGE_THREAD`).
-
 ### 432. A fixture cluster's initialization under load finds no control leader for fifteen seconds, both voters reachable
 
 `shoal/tests/cluster_fixture.rs`, the fixture's start (`the initialization was not applied`); the control group

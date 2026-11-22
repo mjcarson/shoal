@@ -199,8 +199,9 @@ product's code and judge it through a lab branch.
   control task's stretch does. Neither lab host's kernel accounts interrupt time apart, so a thread's own cpu counts
   what lands on it. On europa's lab at 256 in flight, 22 of the index's 523,567 polls passed 100 µs, each a stall of
   about 100 µs inside a walk of entries, a page's write or a drain. Per second of their own cpu they came seven times
-  as often as the control's, so what holds them is tied to the index's work and not yet named
-  ([item 434](../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
+  as often as the control's, ~~so what holds them is tied to the index's work and not yet named~~ and they are
+  europa's memory system's, memory-wide under that load: a control that reads memory meets them more often than the
+  index does ([Resolved #434](../appendix/resolved/memory-wide-stalls.md)).
 - **A unit's cost is learned by the wall**, so a sample a stall or a wait landed in raises its kind's cost, at most to
   twice, until a few dozen samples bring it back. Meanwhile that kind's units begin more steps of their own. A merge's
   input taking its next block waits for the read it asked ahead whenever that read has not come, so that kind's cost
@@ -330,7 +331,7 @@ europa and titan against this index, beside the same table placed by its whole k
   - with O196's planned steps, in a fourth run of the writes and mixes legs, the step clause held on seven arms of
     eight, europa's `insert100` among them (110 µs against 115), and missed on europa's `insert256` (126 against 114).
     Titan's index polls passed 100 µs none of 119,196 times, and its longest commit poll a round fell from 91 µs at
-    the median to 78. Europa's that passed it are stalls inside a unit ([item 434](../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)). The index's part of a job's cpu at
+    the median to 78. Europa's that passed it are its memory's stalls inside a unit, and against a control that reads memory the clause held, 122 µs against 144 ([Resolved #434](../appendix/resolved/memory-wide-stalls.md)). The index's part of a job's cpu at
     256 in flight was 422 ns on europa and 651 on titan, against 376 and 582 before
     ([O196 on the lab](../future-work/scans/m27-index-lab.md#o196-on-the-lab)).
 - **An entry's apply**, timed in the harness, cost 1,077 ns on europa and 2,334 on titan, against the spike's 920 and

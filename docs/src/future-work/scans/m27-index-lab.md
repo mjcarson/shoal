@@ -20,7 +20,11 @@ asked.
 - **With O196's planned steps, the step clause held on seven arms of eight** ([below](#o196-on-the-lab)). Europa's
   `insert100` held, and titan's index polls passed 100 µs none of 119,196 times. Europa's `insert256` missed by 12 µs:
   every index poll past 100 µs there is a stall of about 100 µs inside a few microseconds of entries, which no plan of a
-  step can shorten and which meets the index seven times as often as the control ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
+  step can shorten and which meets the index seven times as often as the control ([item 434](../../appendix/resolved/memory-wide-stalls.md)).
+- **Those stalls are europa's memory system's, not the index's** ([below](#item-434-traced)). Memory probes in other
+  processes on both CCDs stalled at the moment of every long index poll, no interrupt or SMI covered one, and a control
+  that reads memory met them more often than the index. Judged against both controls, as
+  [decided with the user](#decided-with-the-user), `insert256` held: 122 µs against 144.
 - **Against X21's spike, the index's commits all but stopped holding a shard.** Under the same allocator settings
   as the spike, in the first run, a commit's longest poll fell from 63 to 1,460 µs at the median to 26 to 112 on
   europa, and from 68 to 540 to 37 to 89 on titan. Its polls past 100 µs fell from up to 958 a run at the median to
@@ -293,9 +297,10 @@ The predictions that missed were of the index's cost on a host, not of its shape
 - **[O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)**,
   an order index's step running past its 20 µs where its host stalls it, filed to be taken before the rest of M27
   wires the index, as decided with the user; applied the same day ([below](#o196-on-the-lab)).
-- **[Item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)**,
+- **[Item 434](../../appendix/resolved/memory-wide-stalls.md)**,
   an order index's polls meeting stalls of about 100 µs inside a walk of entries, found on O196's run and filed to be
-  traced before M27's exit judges the step clause again.
+  traced before M27's exit judges the step clause again; traced to europa's memory system and resolved
+  ([below](#item-434-traced)).
 - **perf's hardware sampling hid the collections it was run to find**, on the threads and on the cpus alike; bpftrace's
   timer sampling found them, and a uretprobe's `hist()` would not load on europa's kernel (`EACCES`), so the uprobe that
   counted them kept its own sums. A timer's sample never lands inside a hard interrupt, which runs with interrupts off,
@@ -311,8 +316,9 @@ The predictions that missed were of the index's cost on a host, not of its shape
   settings, every one left came where the host stalls a step.
 - ~~**What is left of the step clause is the step's tail**, a poll that runs past its 20 µs. O196 bounds it before the
   rest of M27 wires the index, and M27's exit judges the clause again on the product.~~ O196 bounded the step's tail, and
-  what is left of the step clause is a stall of about 100 µs inside a unit on europa, which follows the index's own
-  work ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)). M27's exit judges the clause again on the product.
+  what is left of the step clause is a stall of about 100 µs inside a unit on europa, ~~which follows the index's own
+  work~~ europa's memory's ([item 434](../../appendix/resolved/memory-wide-stalls.md)). M27's exit judges the clause again on the product, against a control that
+  reads memory too.
 - **The allocator's long polls are a node's, and M27's exit meets them.** Its judging runs on a node, which keeps
   mimalloc's periodic collection and its purge at their defaults. Unless
   [O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations) and
@@ -365,8 +371,9 @@ cpu, in µs:
   | `insert256`, an index poll's mean own cpu, µs | 20.2 | 18.3 |
 
   The planned steps cut the index's rate by a third to a half. What is left is met about seven times as often by the
-  index as by the control, so it is tied to the index's own work and not to the host's alone. It is [item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task), to be
-  traced before M27's exit.
+  index as by the control, ~~so it is tied to the index's own work and not to the host's alone~~ which made it look tied
+  to the index's own work. It is [item 434](../../appendix/resolved/memory-wide-stalls.md), ~~to be traced before M27's exit~~ traced since to europa's memory
+  system, which a control that reads memory meets more often than the index ([below](#item-434-traced)).
 - **Judged against the control's longest, the clause is close to a coin's toss on europa.** Its `insert256` held in the
   third run by the control's 125 µs and missed here by its 114, and its `insert100` went the other way.
 
@@ -396,6 +403,53 @@ cpu, in µs:
 
 Prediction 4 took F162's timing, where the planned steps took 31% more polls on titan, for the lab's. Why the lab's
 commits, of about 35,000 entries each, took fewer more polls than that was not measured.
+
+## Item 434 traced
+
+**Run 2026-11-22 02:36 to 03:19**, on europa alone, on `m27-index-lab-i434` (`836bde00` and `e82b3b98`, never merged):
+O196's run's lab branch with a second control on every shard and every long poll's window kept. The memory control is
+160 dependent loads through one 64 MiB ring every millisecond, about 20 µs. The window is the poll's longest gap between
+two reads of its step's clock, with its monotonic times. Two legs ran X21's `insert256` arm, both with the allocator's
+lab settings:
+
+- **The trace leg**: the index `on` and `off` in turn, ten rounds of four kinds interleaved. Events rounds had bpftrace
+  timing every interrupt, softirq, vector, timer, task work, IOMMU flush, NMI and syscall on the shards' cpus, with
+  their SMIs counted. Probes rounds ran four probes on spare cpus, a chase through memory and a run of multiplies on
+  each CCD. Samples rounds had timer samples of the shards' instruction pointers, and none rounds had nothing.
+- **The pin leg**: `on` alone, six rounds ABBA, with `/dev/cpu_dma_latency` held at 10 µs against no pin, probes on
+  both sides.
+
+Its predictions were written first ([predictions.md](../../../../shoal-spike-scan/results/i434/predictions.md)) and all
+six held. The records are under [results/i434](../../../../shoal-spike-scan/results/i434), with
+[the trace leg's report](../../../../shoal-spike-scan/results/i434/report.md) and
+[the pin leg's](../../../../shoal-spike-scan/results/i434/pin/report.md). Europa was identical to its snapshot after
+both.
+
+| The trace leg, `on` | Passed 100 µs | A second of its own cpu | Longest, µs |
+| --- | ---: | ---: | ---: |
+| The index's polls | 14 of 538,602 | 1.40 | 122 |
+| The ALU control's stretches | 5 of 957,040 | 0.26 | 112 |
+| The memory control's stretches | 108 of 957,034 | 5.28 | 144 |
+| The memory control's, `off` | 100 of 960,247 | 4.87 | 135 |
+
+- **The stalls are europa's memory system's.** All 54 of the index's long windows in the probes and pin rounds came
+  at a moment when the memory probes on both CCDs stalled together, and no register probe did. So did 18 of 18 long
+  ALU-control stretches and 302 of 304 long memory-control stretches. The probes run in processes of their own, so
+  they share nothing with the node but its host's memory.
+- **Nothing else covers them.** No interrupt, softirq, vector, timer, task work or IOMMU flush covered an index window
+  in the events rounds. No SMI was counted, and the timer samples inside the windows were in user code, 8 of 8 for
+  the index, each in its walk's own functions.
+- **The load brings them, with or without the index.** Under X21's load the memory probes stalled past 50 µs four to
+  ten times a second, `on` or `off`; at idle almost never, and beside each load tried at idle none.
+- **Nothing a lab script can hold removes them.** amdgpu cannot hold the APU's memory clock, and the latency pin
+  changed the probes' rate from 10.68 to 9.63 a second.
+- **Against both controls the step clause holds.** The index's longest poll, 122 µs, sat under the memory control's
+  longest, 144, and in each of the ten runs the memory control's longest passed the index's.
+
+The control of multiplies met these stalls only through an interrupt handler that touched memory during one, which is
+why the index met them seven times as often a second as that control. The memory control met them nearly four times
+as often as the index, 5.28 against 1.40, since it misses its caches on every load. The whole account is
+[Resolved #434](../../appendix/resolved/memory-wide-stalls.md).
 
 ## Decided with the user
 
@@ -433,8 +487,17 @@ commits, of about 35,000 entries each, took fewer more polls than that was not m
 
 - **O196 is committed as built.** Its criteria in process and titan's were met. Europa's `insert256` step clause, and
   the job cpu's bound on both hosts, are recorded as unmet with their figures.
-- **The stalls inside a unit are [item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)**, to be traced on europa's `insert256` before M27's exit judges the step clause
+- **The stalls inside a unit are [item 434](../../appendix/resolved/memory-wide-stalls.md)**, to be traced on europa's `insert256` before M27's exit judges the step clause
   again: the lab branch's long-poll log at 100 µs, and bpftrace on the shard's cpu beside it.
+
+**2026-11-22**, on item 434's trace:
+
+- **Item 434 is resolved as europa's memory system's, unpinned.** No DPM level holds the APU's memory clock, and
+  holding the cpus out of deep idle states did not remove the stalls. No code changed.
+- **M27's exit judges the step clause against both controls**: an index poll past 100 µs counts only beyond the
+  longer of the ALU control's and the memory control's longest stretch over the same rounds.
+- **No closing rerun.** The trace and pin legs gave `insert256`'s rates with both controls beside them, and nothing in
+  Shoal changed for a rerun to measure.
 
 ## Limitations
 
@@ -442,14 +505,17 @@ commits, of about 35,000 entries each, took fewer more polls than that was not m
   the step was held to the line in process, and replication's own costs are X21's record.
 - **The allocator's settings are the lab's, not a node's.** Every side of the third run ran mimalloc's collection at its
   ceiling and its purge off, which no deployed node does; a node's polls meet both until O194 and O195 are taken.
-- **The floor is measured, not named.** The control shows a stall of about 50 µs on both hosts that no kernel event
-  traced explains; judged per arm, the clause holds the index's longest poll to the control's longest, not to a cause.
+- ~~**The floor is measured, not named.** The control shows a stall of about 50 µs on both hosts that no kernel event
+  traced explains; judged per arm, the clause holds the index's longest poll to the control's longest, not to a cause.~~
+  **On europa the floor is named, not its trigger.** It is a stall of the host's memory, met on both CCDs at once
+  ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)). What in the load brings it is not known, and titan's floor of about 50 µs in the control is
+  not traced.
 - ~~**The index's own longest poll is up to 50 µs on europa and 65 on titan in F162's timing**, past its 20 µs
   budget. A stall landing on one of those is what passes 100 µs, and where a step's time goes past its budget is not
   yet found ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).~~ Since O196 a step holds
-  20 µs at the median in F162's timing on both hosts. **What passes 100 µs on europa's lab is not attributed**: a stall
-  of about 100 µs inside a unit, with no page fault, met seven times as often a second by the index as by the control
-  ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
+  20 µs at the median in F162's timing on both hosts. ~~**What passes 100 µs on europa's lab is not attributed**: a stall
+  of about 100 µs inside a unit, with no page fault, met seven times as often a second by the index as by the control.~~
+  What passes 100 µs on europa's lab is its memory's stall inside a unit ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)).
 - **Short arms**: a 30 s window an arm, as X21's, short of the 970 EVO's change of flush, and a merge of an index of at
   most a few hundred commits: an index of thousands holds more runs ([O193](../../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)).
 - **The timed and pages legs are the first run's**, under the allocator's defaults; neither judges a poll.
@@ -463,4 +529,4 @@ commits, of about 35,000 entries each, took fewer more polls than that was not m
 [O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations),
 [O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds),
 [O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it),
-[item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task).
+[Resolved #434](../../appendix/resolved/memory-wide-stalls.md).

@@ -38,7 +38,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M24 | ✅ Scans on one node: the frames, the client, SHQL, the grant, delivered 2026-11-14 (F140 to F147) | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | ✅ Q38 (settled 2026-11-14, by design and by X38), ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | ✅ A listing's fields kept apart from inline bytes (X19's decision; [F155](../../features/listing-fields-apart.md), 2026-11-17) |
-| M27 | Ordered scans by declared order | ✅ Q40 (settled 2026-11-19, by X21) | ~~The order index redesigned and judged again, its first step (Q40's decision)~~ ✅ ([F162](../../features/order-index-storage.md), [judged](m27-index-lab.md) 2026-11-21); ~~its step's tail ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it))~~ ✅ ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it), [judged](m27-index-lab.md#o196-on-the-lab) 2026-11-21); its stalls inside a unit ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)) |
+| M27 | Ordered scans by declared order | ✅ Q40 (settled 2026-11-19, by X21) | ~~The order index redesigned and judged again, its first step (Q40's decision)~~ ✅ ([F162](../../features/order-index-storage.md), [judged](m27-index-lab.md) 2026-11-21); ~~its step's tail ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it))~~ ✅ ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it), [judged](m27-index-lab.md#o196-on-the-lab) 2026-11-21); ~~its stalls inside a unit ([item 434](../../appendix/resolved/memory-wide-stalls.md))~~ ✅ europa's memory's, not the index's ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md), traced 2026-11-22) |
 | M28 | The ordered listing | Q41 | — |
 
 ## The gates
@@ -450,8 +450,12 @@ host's floor. As decided with the user, that miss is recorded, and
 bounds the step's tail before the rest is built. ~~The exit's step clause, judged on a node, meets the allocator's long
 polls unless O194 and O195 are taken first.~~ **O196 was applied on 2026-11-21** and judged in a fourth run
 ([the record](m27-index-lab.md#o196-on-the-lab)): the step clause held on seven arms of eight, europa's `insert100` among them, and missed on
-europa's `insert256` by 12 µs. There every index poll past 100 µs is a stall of about 100 µs inside a unit, tied to the
-index's own work ([item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)), traced before the exit. The exit's step clause, judged on a node, meets the allocator's
+europa's `insert256` by 12 µs. There every index poll past 100 µs is a stall of about 100 µs inside a unit, ~~tied to the
+index's own work, traced before the exit~~ traced on 2026-11-22 to europa's memory system, which stalls memory-wide under
+X21's load and meets a control that reads memory more often than the index
+([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)). **The exit's step clause is judged against both controls**,
+the ALU control's and a memory control's longest stretch over the same rounds, as decided with the user; against them
+europa's `insert256` held, 122 µs against 144. The exit's step clause, judged on a node, meets the allocator's
 long polls too, unless O194 and O195 are taken first.
 
 **Delivers.** The `place`, `order` and `cover` attributes and a table's `spread`; `OrderedKey` and the
@@ -463,7 +467,10 @@ merges in the driver; generated placement and order types ([W8](declared-order.m
 
 **Evidence/exit.** X21's prices confirmed on what was built: gets and inserts of a declared-order table
 beside the same table placed by its whole key, held to [W12](performance.md#the-budgets)'s declared-order line, and
-ordered pages a second, covering and not.
+ordered pages a second, covering and not. The step clause's floor is 100 µs or the longer of two controls' longest
+stretches over the same rounds: 20 µs of multiplies in registers, and 20 µs of dependent loads through 64 MiB, since
+europa's memory stalls memory-wide under load and only the second meets that
+([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)).
 
 *Not at this gate*: an ordered listing.
 

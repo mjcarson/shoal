@@ -4114,12 +4114,17 @@ of [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order)
   That missed the step clause on one arm by 10 µs ([the record](../future-work/scans/m27-index-lab.md)), so its tail is
   found and bounded first, as decided with the user on 2026-11-21.~~ Bounded by O196 on 2026-11-21: a step plans its
   units by their learned costs.
-- **The stalls inside a unit, before M27's exit**
-  ([item 434](known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).
+- ~~**The stalls inside a unit, before M27's exit**
+  ([item 434](resolved/memory-wide-stalls.md)).
   With O196's steps the step clause missed on europa's `insert256` by 12 µs, every poll past 100 µs a stall of about
   100 µs inside a walk of entries, a page's write or a drain, met seven times as often as the control meets one
   ([the record](../future-work/scans/m27-index-lab.md#o196-on-the-lab)). It is traced before the exit judges the clause
-  again.
+  again.~~ Traced on 2026-11-22 to europa's memory system, not the index
+  ([Resolved #434](resolved/memory-wide-stalls.md)).
+- **A memory control in M27's exit's harness.** The exit judges the step clause against both controls, the ALU
+  control's and a memory control's longest stretch ([Resolved #434](resolved/memory-wide-stalls.md)). The memory control
+  lives on the lab branch `m27-index-lab-i434` alone (`spike::mem_control`), so whatever harness the exit runs carries
+  it, 160 dependent loads through a 64 MiB ring every millisecond, about 20 µs on europa.
 - **The allocator's long polls at M27's exit.** The exit judges W12's line on a node, which runs mimalloc's periodic
   collection and its purge at their defaults. In M27's first step those held polls 0.6 to 3.7 ms, in whatever poll
   allocated or freed. Unless

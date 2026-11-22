@@ -1024,7 +1024,11 @@ before one with no room. In process its polls held 19 µs at the median on both 
 on seven arms of eight, europa's `insert100` among them. It missed on europa's `insert256` by 12 µs, where every index
 poll past 100 µs is a stall of about 100 µs inside a unit of a few microseconds, met seven times as often as the control
 meets one. As decided with the user, O196 is done with that arm and the job cpu's bound, 2% past, recorded as unmet,
-and the stalls are [item 434](../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task), traced before M27's exit judges the clause again and drawn as M27's need.
+and the stalls are [item 434](../../appendix/resolved/memory-wide-stalls.md), traced before M27's exit judges the clause again and drawn as M27's need.
+**Item 434 was traced on 2026-11-22** ([its record](m27-index-lab.md#item-434-traced)): the stalls are europa's memory
+system's, memory-wide under X21's load, which a control that reads memory meets more often than the index does. No code
+changed. M27's exit judges the step clause against both controls, and against them europa's `insert256` held, 122 µs
+against 144.
 
 ```reef
 focus = "m27indexsteps"
