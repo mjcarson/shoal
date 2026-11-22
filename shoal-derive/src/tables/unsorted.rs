@@ -12,12 +12,14 @@ use syn::Ident;
 /// * `update_fields` - The fields used for updates (ident, type)
 /// * `all_fields` - Every field of the row (ident, type)
 /// * `fields_apart` - The field whose bytes the row keeps apart, if it names one (F155)
+/// * `order_items` - The items a declared order adds, nothing for a row that declares none (F163)
 pub fn add(
     stream: &mut proc_macro2::TokenStream,
     name: &Ident,
     update_fields: &[(syn::Ident, syn::Type)],
     all_fields: &[(syn::Ident, syn::Type)],
     fields_apart: Option<&str>,
+    order_items: &proc_macro2::TokenStream,
 ) {
     // build the update assignments
     let update_assignments: Vec<_> = update_fields
@@ -64,6 +66,8 @@ pub fn add(
             }
 
             #apart
+
+            #order_items
         }
 
         /// What a partition of this table archives as, which a scan in partitions hands out (F132)

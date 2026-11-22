@@ -227,6 +227,7 @@
   - [F160. `LIST` in SHQL, and shoalctl's bucket view](features/shql-list.md)
   - [F161. The bench's list kind, and a listing beside a load](features/bench-listings.md)
   - [F162. The order index's storage](features/order-index-storage.md)
+  - [F163. A declared order in the schema](features/declared-order.md)
 
 # Direction
 

@@ -12,6 +12,8 @@ use rkyv::{Archive, Serialize};
 use tracing::instrument;
 use uuid::Uuid;
 
+pub mod cover;
+pub mod ordered_key;
 mod sort_key;
 mod sorted;
 mod unsorted;
@@ -20,6 +22,8 @@ use crate::client::{Errors, QuerySuceededOpts, ShqlParseError};
 use crate::shared::queries::parser::{FieldInfo, FieldRole, TypeValidator};
 use crate::shared::responses::{ArchivedResponseError, ResponseActionNames, ResponseError};
 
+pub use cover::CoverValue;
+pub use ordered_key::{check_ordered_key, encode_archived_desc, encode_desc, OrderedKey, OrderedKeyError, OrderedReader};
 pub use sort_key::{check_sort_key_order, SortKey};
 pub use sorted::ShoalSortedTable;
 pub use unsorted::{BytesApart, ShoalUnsortedTable};

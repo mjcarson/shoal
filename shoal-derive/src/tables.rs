@@ -44,6 +44,17 @@ pub(super) struct ShoalField {
     /// reaches the schema fingerprint: a term names a field by its position, which the fingerprint pins.
     #[darling(default)]
     pub aggregate: bool,
+    /// Whether this partition field places its partition: the leading fields of a declared order,
+    /// whose hash chooses the tablet ([F163](../../../docs/src/features/declared-order.md))
+    #[darling(default)]
+    pub place: bool,
+    /// Whether, and which way, this partition field orders its placement value's partitions:
+    /// `order`, `order = asc` or `order = desc` (F163)
+    #[darling(default)]
+    pub order: Option<crate::order::OrderDir>,
+    /// Whether an order index entry covers this field, so an ordered scan of it reads no partition (F163)
+    #[darling(default)]
+    pub cover: bool,
 }
 
 /// A field a scan's aggregate may name: its position among its row's fields, its name and its type
@@ -68,6 +79,12 @@ pub(super) struct ShoalTable {
     /// fingerprint: it changes how a node archives a row, never what a row is.
     #[darling(default)]
     pub fields_apart: Option<String>,
+    /// The tablets a declared order scatters one placement value's partitions over, a power of two,
+    /// required of a declared order ([F163](../../../docs/src/features/declared-order.md))
+    ///
+    /// It reaches the schema fingerprint only when an order is declared, so no other table's moves.
+    #[darling(default)]
+    pub spread: Option<u32>,
 }
 
 /// Extend a token stream with a ShoalTableSupport implementation

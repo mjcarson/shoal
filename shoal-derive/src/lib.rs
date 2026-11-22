@@ -6,6 +6,7 @@ use quote::{format_ident, quote};
 use syn::{Data, Fields, Ident};
 
 mod buckets;
+mod order;
 mod projections;
 mod schema;
 mod structs;
@@ -98,11 +99,23 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     let mut filter_fields = Vec::default();
     let mut update_fields = Vec::default();
     let mut aggregate_fields = Vec::default();
+    let mut roles = Vec::default();
     // step over all fields and find our partition, filter, and update keys
     for field in fields {
         // parse our field attributes
         let field_attrs = ShoalField::from_field(field).expect("Failed to parse field attributes");
         if let Some(ident) = field_attrs.ident.clone() {
+            // the roles a declared order reads, which a sorted table is refused for and an unsorted
+            // one is held to the rules of (F163)
+            roles.push(order::FieldRoles {
+                ident: ident.clone(),
+                ty: field_attrs.ty.clone(),
+                partition: field_attrs.partition,
+                place: field_attrs.place,
+                order: field_attrs.order,
+                cover: field_attrs.cover,
+                update: field_attrs.update,
+            });
             // a field a scan's aggregate may name, by its position among every field (F156)
             if field_attrs.aggregate {
                 let position = u16::try_from(all_fields.len()).expect("a row of more fields than a position names");
@@ -142,6 +155,11 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     // get the attributes for our sorted table
     let attrs =
         ShoalTable::from_attributes(&ast.attrs).expect("Failed to parse ShoalTable attributes");
+    // a sorted table may not declare an order, refused by name where it tries, beside the rest of
+    // the derive so the refusal is the one error a reader sees (F163)
+    let refused = order::judge(name, &roles, attrs.spread, true)
+        .err()
+        .map(|error| error.to_compile_error());
     // get our db and table name as a ident
     let db_name = Ident::new(&attrs.db, name.span());
     // get our db and table name as a ident
@@ -154,7 +172,7 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     // generate the core traits for this type
     traits::from_shoal::add(&mut output, name, &client_name, &response_name);
     traits::rkyv::add(&mut output, name);
-    traits::partition_key::add(&mut output, name, &partition_fields);
+    traits::partition_key::add(&mut output, name, &partition_fields, None);
     traits::table_schema::add(
         &mut output,
         name,
@@ -163,6 +181,7 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
         &sort_fields,
         &filter_fields,
         &update_fields,
+        None,
     );
     traits::table_row_format::add(&mut output, name, &all_fields);
     traits::rearchive::add(&mut output, name, &mirror_fields);
@@ -192,6 +211,8 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
     // generate the ShoalUnsortedTable implementation
     tables::sorted::add(&mut output, name, &sort_fields, &update_fields);
+    // and a refused declaration's error, if there was one
+    output.extend(refused);
     // convert and return our stream
     output.into()
 }
@@ -220,11 +241,23 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     let mut filter_fields = Vec::default();
     let mut update_fields = Vec::default();
     let mut aggregate_fields = Vec::default();
+    let mut roles = Vec::default();
     // step over all fields and find our partition, filter, and update keys
     for field in fields {
         // parse our field attributes
         let field_attrs = ShoalField::from_field(field).expect("Failed to parse field attributes");
         if let Some(ident) = field_attrs.ident.clone() {
+            // the roles a declared order reads, which a sorted table is refused for and an unsorted
+            // one is held to the rules of (F163)
+            roles.push(order::FieldRoles {
+                ident: ident.clone(),
+                ty: field_attrs.ty.clone(),
+                partition: field_attrs.partition,
+                place: field_attrs.place,
+                order: field_attrs.order,
+                cover: field_attrs.cover,
+                update: field_attrs.update,
+            });
             // a field a scan's aggregate may name, by its position among every field (F156)
             if field_attrs.aggregate {
                 let position = u16::try_from(all_fields.len()).expect("a row of more fields than a position names");
@@ -260,6 +293,12 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     // get the attributes for our unsorted table
     let attrs =
         ShoalTable::from_attributes(&ast.attrs).expect("Failed to parse ShoalTable attributes");
+    // the order this table declares, held to its rules and refused by name where it breaks one, the
+    // rest of the derive emitted as if none were declared so the refusal is the one error (F163)
+    let (declared, refused) = match order::judge(name, &roles, attrs.spread, false) {
+        Ok(declared) => (declared, None),
+        Err(error) => (None, Some(error.to_compile_error())),
+    };
     // get our db and table name as a ident
     let db_name = Ident::new(&attrs.db, name.span());
     //let table_name = Ident::new(&attrs.name, name.span());
@@ -270,7 +309,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     // generate the core traits for this type
     traits::from_shoal::add(&mut output, name, &client_name, &response_name);
     traits::rkyv::add(&mut output, name);
-    traits::partition_key::add(&mut output, name, &partition_fields);
+    traits::partition_key::add(&mut output, name, &partition_fields, declared.as_ref());
     traits::table_schema::add(
         &mut output,
         name,
@@ -279,6 +318,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
         &[], // unsorted tables have no sort fields
         &filter_fields,
         &update_fields,
+        declared.as_ref(),
     );
     traits::table_row_format::add(&mut output, name, &all_fields);
     traits::rearchive::add(&mut output, name, &mirror_fields);
@@ -293,6 +333,11 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     traits::conditional::add_unsorted(&mut output, name);
     // generate the ShoalTableSupport implementation
     tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
+    // a declared order's placement, order and entry types, and the items its table impl gains
+    let order_items = declared
+        .as_ref()
+        .map(|declared| order::add(&mut output, name, declared))
+        .unwrap_or_default();
     // generate the ShoalUnsortedTable implementation, with the field it keeps apart if it names one
     tables::unsorted::add(
         &mut output,
@@ -300,7 +345,10 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
         &update_fields,
         &all_fields,
         attrs.fields_apart.as_deref(),
+        &order_items,
     );
+    // and a refused declaration's error, if there was one
+    output.extend(refused);
     // convert and return our stream
     output.into()
 }
@@ -372,6 +420,25 @@ pub fn db(attr: TokenStream, item: TokenStream) -> TokenStream {
         DbHalf::Both => quote! { #item_struct },
         DbHalf::Client => quote! {},
     };
+    // an ephemeral table never commits an order index, so one whose row declares an order is
+    // refused by name when the schema compiles (F163)
+    for table in schema
+        .tables
+        .iter()
+        .filter(|table| !table.persistent && table.kind == tables::TableKinds::Unsorted)
+    {
+        let row = &table.row;
+        let message = format!(
+            "`{row}` declares an order, which only a persistent table keeps: an ephemeral table's order \
+             index would never be committed"
+        );
+        output.extend(quote! {
+            const _: () = ::core::assert!(
+                !<#row as ::shoal::shared::traits::ShoalUnsortedTable>::DECLARED_ORDER,
+                #message
+            );
+        });
+    }
     // the row of every table, which is its variant in every generated enum
     let variants = schema.variants();
     // the projections each of those tables declared

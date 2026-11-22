@@ -10,10 +10,13 @@ use syn::Ident;
 /// * `stream` - The stream to extend
 /// * `name` - The name of the type we are extending
 /// * `partition_fields` - The fields that make up this type's partition key, in declaration order
+/// * `order` - The row's declared order, if it declares one: its identity is then its placement's
+///   tablet over its whole key's hash ([F163](../../../../docs/src/features/declared-order.md))
 pub fn add(
     stream: &mut proc_macro2::TokenStream,
     name: &Ident,
     partition_fields: &[(syn::Ident, syn::Type)],
+    order: Option<&crate::order::OrderDecl>,
 ) {
     // get this tables name
     let table_name = name.to_string();
@@ -59,6 +62,42 @@ pub fn add(
             })
             .collect()
     };
+    // a declared order's identity: the placement fields' hash, and its bucket under a spread, gives
+    // the tablet, and the whole key's hash the rest, so one placement value's partitions share a tablet
+    let (finish_row, finish_values) = match order {
+        Some(order) => {
+            // a placement or order field reached from the row, and from the key's tuple, whose
+            // members are the partition fields in declaration order with the placement fields first
+            let row_place: Vec<_> = order.place.iter().map(|(ident, _)| quote! { &self.#ident }).collect();
+            let row_order: Vec<_> = order.order.iter().map(|(ident, _, _)| quote! { &self.#ident }).collect();
+            let tuple_index = |field: &syn::Ident| {
+                let position = partition_fields
+                    .iter()
+                    .position(|(ident, _)| ident == field)
+                    .expect("a declared field is a partition field");
+                let index = syn::Index::from(position);
+                quote! { &values.#index }
+            };
+            let values_place: Vec<_> = order.place.iter().map(|(ident, _)| tuple_index(ident)).collect();
+            let values_order: Vec<_> = order.order.iter().map(|(ident, _, _)| tuple_index(ident)).collect();
+            let hash_row = crate::order::placement_hash(order, &row_place, &row_order);
+            let hash_values = crate::order::placement_hash(order, &values_place, &values_order);
+            (
+                quote! {
+                    let whole = hasher.finish();
+                    #hash_row
+                    ::shoal::shared::order::ordered_identity(place.finish(), whole)
+                },
+                quote! {
+                    let whole = hasher.finish();
+                    #hash_values
+                    ::shoal::shared::order::ordered_identity(place.finish(), whole)
+                },
+            )
+        }
+        // every other table's identity is its whole key's hash, as it always was
+        None => (quote! { hasher.finish() }, quote! { hasher.finish() }),
+    };
     // extend our token stream
     stream.extend(quote! {
         #[automatically_derived]
@@ -82,7 +121,7 @@ pub fn add(
                 // hash each of our partition fields in declaration order
                 let mut hasher = ::shoal::gxhash::GxHasher::default();
                 #(#hash_row_stmts)*
-                hasher.finish()
+                #finish_row
             }
 
             /// Calculate the partition key for this row
@@ -95,7 +134,7 @@ pub fn add(
                 use std::hash::{Hash, Hasher};
                 let mut hasher = ::shoal::gxhash::GxHasher::default();
                 #(#hash_values_stmts)*
-                hasher.finish()
+                #finish_values
             }
         }
 

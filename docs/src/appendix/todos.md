@@ -4121,6 +4121,15 @@ of [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order)
   ([the record](../future-work/scans/m27-index-lab.md#o196-on-the-lab)). It is traced before the exit judges the clause
   again.~~ Traced on 2026-11-22 to europa's memory system, not the index
   ([Resolved #434](resolved/memory-wide-stalls.md)).
+- **A declared order on a sorted or an ephemeral table**, refused by name since F163 (decided 2026-11-22). A sorted
+  partition's last row is not known at apply, since a delete of an archived row is a fragment written without its
+  base, so its entry's removal would be compaction's; an ephemeral table's index would never be committed.
+- **A reverse ordered scan**, a scan read descending: F162's index reads forward only, its delta's leaves linked one
+  way. A schema reverses a field with `order = desc` instead (decided 2026-11-22).
+- **An ordered scan bounded by a prefix of its order fields**, the first of two: F163's bounds name every order field.
+- **A projection of a declared table** hashes its whole key, as every projection's identity does; nothing reads one
+  today.
+- **A second capability byte in the hello.** M27 spends bit 7, the last of the first byte, on ordered scans.
 - **A memory control in M27's exit's harness.** The exit judges the step clause against both controls, the ALU
   control's and a memory control's longest stretch ([Resolved #434](resolved/memory-wide-stalls.md)). The memory control
   lives on the lab branch `m27-index-lab-i434` alone (`spike::mem_control`), so whatever harness the exit runs carries

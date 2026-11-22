@@ -888,6 +888,22 @@ as the record once Shoal was measured again alone after the optimizations they p
 and tabled beside today's Shoal, set against it on each ratio chart, and judged against nothing
 ([Shoal measured again](../object-storage/store-comparison.md#shoal-measured-again)).
 
+**Declared order** — A persistent unsorted table's naming of *placement fields*, `#[shoal(partition, place)]`,
+which choose a partition's tablet, and *order fields*, `#[shoal(partition, order)]`, which order one
+placement value's partitions in that tablet's *order index*, with its *spread*
+([F163](../features/declared-order.md), [W8](../future-work/scans/declared-order.md)). A declared
+partition's identity is its placement's tablet over its whole key's hash.
+
+**Order encoding** — The bytes an order index keeps a partition by: its tablet's two bytes, then its
+placement fields' and its order fields' `OrderedKey` encodings, which compare byte by byte as the values
+do, at most 1,024 bytes ([F163](../features/declared-order.md)). An *entry* is an encoding, the
+partition's identity and its *cover*, the bytes of the fields `#[shoal(cover)]` names.
+
+**Spread** — The tablets a declared order scatters one placement value's partitions over,
+`#[shoal_table(.., spread = N)]`, a power of two a declaration must name; each partition's *bucket* is its
+order encoding's hash below N, and an ordered scan of the value merges its buckets' tablets
+([F163](../features/declared-order.md)).
+
 ## Terms that mean something unusual here
 
 | Term | Elsewhere | In Shoal |

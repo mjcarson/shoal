@@ -1898,6 +1898,14 @@ sh shoal-spike-scan/results/m26-exit-lab.sh snapshot && sh shoal-spike-scan/resu
 QUICK=1 sh shoal-spike-scan/results/m26-exit-lab.sh start   # one round, short arms, a tenth of each bucket
 sh shoal-spike-scan/results/m26-exit-lab.sh start           # then status, stop, fetch, verify
 python3 -I shoal-spike-scan/results/m26-exit-report.py shoal-spike-scan/results/m26-exit/captures > shoal-spike-scan/results/m26-exit/report.md
+# a declared order in the schema (F163, M27): `#[shoal(partition, place)]`, `order`/`order = desc`, `cover` and a table's
+# `spread = N`, each rule refused by name with its span (a sorted or ephemeral table among them); a declared identity is
+# its placement's tablet over its whole key's hash. The encodings held to their values' order, the derive's rules, the
+# identity frozen, each entry live and archived, an ordered scan's bounds, and all of it in a client with no engine
+cargo test -p shoal-proto --lib -- ordered_key cover:: shared::order::
+cargo test -p shoal-derive
+cargo test -p shoal --test declared_order
+cargo test -p shoal-client-check
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

@@ -658,3 +658,33 @@ fn a_client_steps_through_keys_without_an_engine() {
     assert_eq!(shoal::client::KEY_STEP_CHUNK, 64);
     assert_eq!(shoal::client::KEY_STEP_WINDOW, 4);
 }
+
+/// A client with no engine compiles a declared table and its ordered scan, and computes the tablets
+/// and bounds a node reads by ([F163](../../docs/src/features/declared-order.md))
+#[test]
+fn a_client_compiles_a_declared_order_and_its_scan() {
+    use shoal::traits::{PartitionKeySupport, ShoalUnsortedTable};
+    use shoal_client_check::{Reading, ReadingOrder, ReadingPlacement, ReadingScan};
+    use shoal::shared::order::OrderedTable;
+    use shoal::shared::placement::tablet_of;
+    // a sensor's days a week apart, newest first, under one of the spread's tablets
+    let scan = ReadingScan::under(ReadingPlacement { sensor: 7 })
+        .from(ReadingOrder { day: 307 })
+        .to(ReadingOrder { day: 300 })
+        .limit(10);
+    let tablets = scan.tablets();
+    assert!(!tablets.is_empty() && tablets.len() <= 2, "{tablets:?}");
+    // every day of the sensor is in one of the scan's tablets, and its entry inside a bound when it is
+    for day in 295u32..310 {
+        let row = Reading { sensor: 7, day, value: 1.0 };
+        let id = row.get_partition_key();
+        let tablet = tablet_of(id) as u16;
+        assert!(tablets.contains(&tablet), "{tablet} is none of {tablets:?}");
+        let (mut key, mut cover) = (Vec::new(), Vec::new());
+        assert!(row.order_entry(id, &mut key, &mut cover).expect("an entry"));
+        let (lower, upper) = scan.bounds(tablet);
+        let inside = key.as_slice() >= lower.as_slice() && key.as_slice() < upper.as_slice();
+        assert_eq!(inside, (301..=307).contains(&day), "day {day}");
+    }
+    assert_eq!(Reading::SPREAD, 2);
+}

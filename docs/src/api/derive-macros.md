@@ -45,6 +45,9 @@ pub struct TestRecord {
 | `#[shoal(update)]` | Usable in an update query. |
 | `#[shoal(aggregate)]` | A scan's aggregate may sum it, or take its least or greatest ([F156](../features/shard-aggregates.md)). Its type must be an integer of up to 64 bits, an `f32` or `f64`, an `Option` of one, or an alias of any of these (`AggregateField`); anything else fails to compile at its type. The derive makes `{Row}Aggregate` of the marked fields, each named on the wire by its position. It never reaches the schema fingerprint. |
 | `#[shoal(rearchive)]` | This field's type implements `Rearchive` itself, so write it out of an archive rather than materializing it. Opt-in, because the derive sees only the *syntax* of a field's type and cannot tell whether a name it has never seen implements anything ([F28](../features/rearchived-rows.md)). |
+| `#[shoal(partition, place)]` | A placement field of a [declared order](#a-declared-order): its hash, and its bucket under a spread, chooses the partition's tablet. The leading partition fields, at least one. Persistent unsorted tables only ([F163](../features/declared-order.md)). |
+| `#[shoal(partition, order)]`, `order = desc` | An order field of a declared order: every partition field after the placement fields, at least one, ordering a placement value's partitions in its tablet's order index by its `OrderedKey` encoding, descending with `order = desc` ([F163](../features/declared-order.md)). |
+| `#[shoal(cover)]` | A field an order index entry covers, so an ordered scan of entries reads no partition. Any field that is not a partition field, of a `CoverValue` type, at most 255 bytes an entry ([F163](../features/declared-order.md)). |
 
 Parsed by `darling` into `ShoalField` (`shoal-derive/src/tables.rs:11-30`). Attributes
 combine: a field can be both `filter` and `update`.
@@ -54,6 +57,11 @@ and benchmarked by name ([F66](../features/dataset-benchmarks.md)). The row must
 `serde::Deserialize`, and the derive then emits `DatasetRow` (parse a row, insert it, read it back
 by its keys) and `DatasetTable`. Without it, the table refuses by name and puts no serde bound on
 the row. It never reaches the schema fingerprint.
+
+`#[shoal_table(db = "...", spread = N)]` with `spread` scatters one placement value of a [declared
+order](#a-declared-order) over N tablets, a power of two from 1 to 4,096. A declared order must name it,
+`spread = 1` for one tablet a value, and it reaches the schema fingerprint only where an order is
+declared ([F163](../features/declared-order.md)).
 
 `#[shoal_table(db = "...")]` names the database this table belongs to. It must match the
 `#[db]` struct's name exactly — it is used to construct identifiers like `TestDbClient` and
@@ -141,6 +149,13 @@ The macros panic during expansion on:
 These are `panic!`s, not `syn::Error`s, so they surface as a proc-macro panic without a
 useful span. `#[db]` does it properly, emitting `to_compile_error()`
 (`lib.rs:218-225`) — worth copying to the derives.
+
+A declared order's rules are `syn::Error`s with the span of what broke them, emitted beside the
+rest of the derive so the refusal is the one error a build reports ([F163](../features/declared-order.md),
+`shoal-derive/src/order.rs`): a placement field that does not lead, or none; a partition field that
+neither places nor orders; no order field; a spread missing, not a power of two or past 4,096; a cover
+on a partition field; an update of a placement or order field; a sorted table; and, from `#[db]`, a
+declared row in an ephemeral table.
 
 ## What a table derive generates
 
@@ -259,6 +274,24 @@ let total = client
     .await?
     .total()
     .await?;
+```
+
+### A declared order
+
+A persistent unsorted table that names placement and order fields and a spread
+([F163](../features/declared-order.md)) also generates `{Row}Placement` (its placement fields),
+`{Row}Order` (its order fields) and `{Row}Entry` (both and its covered fields, what an ordered scan
+hands out), and implements `OrderedTable` on the row. Its partition identity is its placement's
+tablet over its whole key's hash, and its `ShoalUnsortedTable` impl writes each row's index entry,
+live or archived. An ordered scan of one placement value starts from the table's scan:
+
+```rust
+// one sensor's days 100 to 199, in day order, as entries
+let days = ReadingScan::under(ReadingPlacement { sensor: 7 })
+    .from(ReadingOrder { day: 100 })
+    .to(ReadingOrder { day: 200 });
+// the same as whole rows, each partition read where it lies
+let rows = days.clone().rows();
 ```
 
 ### Projections

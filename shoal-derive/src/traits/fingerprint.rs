@@ -39,6 +39,8 @@ fn names(fields: &[(Ident, Type)]) -> HashSet<String> {
 /// * `sort_fields` - The fields that sort this type's rows
 /// * `filter_fields` - The fields a query can filter on
 /// * `update_fields` - The fields an update can set
+/// * `order` - The row's declared order, if it declares one, whose roles take bits 4 to 7 and whose
+///   spread is mixed in after every field ([F163](../../../../docs/src/features/declared-order.md))
 pub fn row_expr(
     name: &Ident,
     all_fields: &[(Ident, Type)],
@@ -46,6 +48,7 @@ pub fn row_expr(
     sort_fields: &[(Ident, Type)],
     filter_fields: &[(Ident, Type)],
     update_fields: &[(Ident, Type)],
+    order: Option<&crate::order::OrderDecl>,
 ) -> proc_macro2::TokenStream {
     // build the name sets we ask which roles each field plays
     let partitions = names(partition_fields);
@@ -74,6 +77,10 @@ pub fn row_expr(
             if updates.contains(&field_name) {
                 roles |= 1 << 3;
             }
+            // a declared order's roles, which no undeclared row has, so no other row's bits move
+            if let Some(order) = order {
+                roles |= order.role_bits(&field_name);
+            }
             quote! {
                 let hash = ::shoal::shared::protocol::fingerprint::mix_field(
                     hash,
@@ -93,6 +100,13 @@ pub fn row_expr(
         .collect();
     // start from the name of the type itself so two identical field lists still differ
     let type_name = name.to_string();
+    // a declared order's spread after every field, mixed only where an order is declared
+    let spread = order.map(|order| {
+        let spread = u64::from(order.spread);
+        quote! {
+            let hash = ::shoal::shared::protocol::fingerprint::mix_u64(hash, #spread);
+        }
+    });
     quote! {
         {
             let hash = ::shoal::shared::protocol::fingerprint::mix_str(
@@ -100,6 +114,7 @@ pub fn row_expr(
                 #type_name,
             );
             #(#mixes)*
+            #spread
             hash
         }
     }

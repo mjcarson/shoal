@@ -122,7 +122,13 @@ pub(super) fn derive(ast: &syn::DeriveInput) -> proc_macro2::TokenStream {
             // and again with whether the field asserted a mirror of its own, for the rearchiver
             mirror_fields.push((ident.clone(), field_attrs.ty.clone(), field_attrs.rearchive));
             // a sort or filter role belongs to the table, not to the subset of it we return
-            if field_attrs.sort || field_attrs.filter || field_attrs.update {
+            if field_attrs.sort
+                || field_attrs.filter
+                || field_attrs.update
+                || field_attrs.place
+                || field_attrs.order.is_some()
+                || field_attrs.cover
+            {
                 panic!("A projection field can only be marked as a partition key: {ident}");
             }
             // a partition field is part of the key naming the partition this row came from
@@ -158,10 +164,10 @@ pub(super) fn derive(ast: &syn::DeriveInput) -> proc_macro2::TokenStream {
     // enum, and an archived enums discriminants are wire state. only a partition role is legal
     // here, so the other three role lists are empty
     let schema_fingerprint =
-        traits::fingerprint::row_expr(name, &all_fields, &partition_fields, &[], &[], &[]);
+        traits::fingerprint::row_expr(name, &all_fields, &partition_fields, &[], &[], &[], None);
     // a projection is hashed, formatted and archived exactly the way a row is
     traits::rkyv::add(&mut output, name);
-    traits::partition_key::add(&mut output, name, &partition_fields);
+    traits::partition_key::add(&mut output, name, &partition_fields, None);
     traits::table_row_format::add(&mut output, name, &all_fields);
     traits::rearchive::add(&mut output, name, &mirror_fields);
     // build the field copies that turn a resident row into this projection

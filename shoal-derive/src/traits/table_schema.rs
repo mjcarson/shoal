@@ -17,6 +17,8 @@ use crate::traits::fingerprint;
 /// * `sort_fields` - Fields marked as sort keys
 /// * `filter_fields` - Fields marked as filter keys
 /// * `update_fields` - Fields marked as updatable
+/// * `order` - The row's declared order, if it declares one (F163)
+#[allow(clippy::too_many_arguments)]
 pub fn add(
     stream: &mut proc_macro2::TokenStream,
     name: &Ident,
@@ -25,6 +27,7 @@ pub fn add(
     sort_fields: &[(syn::Ident, syn::Type)],
     filter_fields: &[(syn::Ident, syn::Type)],
     update_fields: &[(syn::Ident, syn::Type)],
+    order: Option<&crate::order::OrderDecl>,
 ) {
     // Build field name strings for field_names()
     let field_name_strs: Vec<_> = all_fields
@@ -91,6 +94,7 @@ pub fn add(
         sort_fields,
         filter_fields,
         update_fields,
+        order,
     );
 
     stream.extend(quote! {

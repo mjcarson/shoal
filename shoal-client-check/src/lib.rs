@@ -16,6 +16,75 @@
 //! and then discarded - `db(client)` does not emit the struct, so neither type ever reaches type
 //! resolution. An import of either would fail here even though the field type does not, because
 //! `shoal::tables` and `shoal::storage` do not exist without the `server` feature.
+//!
+//! # A declared order, kept and refused
+//!
+//! A table that declares an order names its spread ([F163](../../../docs/src/features/declared-order.md)).
+//! This schema compiles:
+//!
+//! ```
+//! use deepsize2::DeepSizeOf;
+//! use rkyv::{Archive, Deserialize, Serialize};
+//! use shoal::ShoalUnsortedTable;
+//!
+//! #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+//! #[shoal_table(db = "SpreadDb", spread = 1)]
+//! pub struct Reading {
+//!     #[shoal(partition, place)]
+//!     pub sensor: u64,
+//!     #[shoal(partition, order)]
+//!     pub day: u32,
+//! }
+//!
+//! #[shoal::db(client)]
+//! pub struct SpreadDb {
+//!     pub readings: PersistentUnsortedTable<Reading, FileSystem>,
+//! }
+//! ```
+//!
+//! and the same schema naming no spread is refused where it is declared:
+//!
+//! ```compile_fail
+//! use deepsize2::DeepSizeOf;
+//! use rkyv::{Archive, Deserialize, Serialize};
+//! use shoal::ShoalUnsortedTable;
+//!
+//! #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+//! #[shoal_table(db = "SpreadDb")]
+//! pub struct Reading {
+//!     #[shoal(partition, place)]
+//!     pub sensor: u64,
+//!     #[shoal(partition, order)]
+//!     pub day: u32,
+//! }
+//!
+//! #[shoal::db(client)]
+//! pub struct SpreadDb {
+//!     pub readings: PersistentUnsortedTable<Reading, FileSystem>,
+//! }
+//! ```
+//!
+//! as is one in an ephemeral table, which never commits an index:
+//!
+//! ```compile_fail
+//! use deepsize2::DeepSizeOf;
+//! use rkyv::{Archive, Deserialize, Serialize};
+//! use shoal::ShoalUnsortedTable;
+//!
+//! #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+//! #[shoal_table(db = "SpreadDb", spread = 1)]
+//! pub struct Reading {
+//!     #[shoal(partition, place)]
+//!     pub sensor: u64,
+//!     #[shoal(partition, order)]
+//!     pub day: u32,
+//! }
+//!
+//! #[shoal::db(client)]
+//! pub struct SpreadDb {
+//!     pub readings: EphemeralUnsortedTable<Reading>,
+//! }
+//! ```
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -123,6 +192,32 @@ pub struct Showing {
     /// The film showing, which can be filtered on
     #[shoal(filter)]
     pub film: String,
+}
+
+/// One sensor's reading a day, in day order under its sensor: a declared order in a client-only build
+/// ([F163](../../docs/src/features/declared-order.md))
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "OrderCheckDb", spread = 2)]
+pub struct Reading {
+    /// The sensor, which places its partition
+    #[shoal(partition, place)]
+    pub sensor: u64,
+    /// The day, which orders a sensor's partitions, newest first
+    #[shoal(partition, order = desc)]
+    pub day: u32,
+    /// The reading, which an entry covers
+    #[shoal(cover)]
+    pub value: f64,
+}
+
+/// A schema of the declared table alone, apart from `CheckDb` so that schema's frozen ids stay
+#[shoal::db(client)]
+pub struct OrderCheckDb {
+    /// The readings, in day order under each sensor
+    pub readings: PersistentUnsortedTable<Reading, FileSystem>,
 }
 
 /// A schema of the composite keyed table alone, apart from `CheckDb` so that schema's frozen ids

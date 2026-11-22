@@ -58,6 +58,59 @@ pub trait ShoalUnsortedTable:
         // a row that keeps nothing apart is its own fields
         None
     }
+
+    /// Whether this table declares an order, so each tablet keeps an index of its partitions by
+    /// their order encodings ([F163](../../../../docs/src/features/declared-order.md))
+    const DECLARED_ORDER: bool = false;
+
+    /// Write this row's order index entry: its encoding, then its covered fields
+    ///
+    /// Returns false, writing nothing, for a table that declares no order. Both buffers are
+    /// emptied first.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The row's partition identity, whose top bits are its tablet
+    /// * `key` - Where its order encoding is written
+    /// * `cover` - Where its covered fields' bytes are written
+    ///
+    /// # Errors
+    ///
+    /// An encoding or a cover past its bound, by name.
+    fn order_entry(
+        &self,
+        id: u64,
+        key: &mut Vec<u8>,
+        cover: &mut Vec<u8>,
+    ) -> Result<bool, crate::shared::order::OrderEntryError> {
+        // a table that declares no order keeps no entry
+        let _ = (id, key, cover);
+        Ok(false)
+    }
+
+    /// Write the order index entry of this table's row where it lies archived, the same bytes its
+    /// row writes, so an index is rebuilt from archives without decoding a row
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The archived row
+    /// * `id` - The row's partition identity
+    /// * `key` - Where its order encoding is written
+    /// * `cover` - Where its covered fields' bytes are written
+    ///
+    /// # Errors
+    ///
+    /// An encoding or a cover past its bound, by name.
+    fn order_entry_archived(
+        row: &<Self as rkyv::Archive>::Archived,
+        id: u64,
+        key: &mut Vec<u8>,
+        cover: &mut Vec<u8>,
+    ) -> Result<bool, crate::shared::order::OrderEntryError> {
+        // a table that declares no order keeps no entry
+        let _ = (row, id, key, cover);
+        Ok(false)
+    }
 }
 
 /// A field whose bytes a row keeps apart from the rest of it when archived (F155)

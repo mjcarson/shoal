@@ -14,19 +14,21 @@ nodes:
       what: "Persistent unsorted tables alone declare an order, scans read ascending, an ordered page is a scan of target kind 3 answered in entries of chunk kind 5 behind wire 22 and capability bit 7, and the exit is judged as the first step was."
   - id: "F163"
     title: "F163 A declared order in the schema"
-    status: in-progress
+    status: done
     needs: ["m27-plan"]
-    docs: ["../declared-order.md#the-declaration"]
+    docs: ["../../../features/declared-order.md"]
     description:
       why: "A schema cannot say how its partitions should be ordered: every partition's identity is a hash of its whole key, and no type writes bytes that compare as its values do."
-      what: "A table names its placement, order and covered fields and its spread, each refused by name where it breaks a rule, and its partitions' identities place one placement value in its tablets on client and server alike."
+      what: "A persistent unsorted table names its placement, order and covered fields and its spread, each refused by name where it breaks a rule; its partitions' identities place one placement value in its tablets on client and node alike, and each row writes its index entry live or archived."
     acceptance:
-      - unit: "Every type the derive encodes compares by its bytes as its values do, ascending and descending, alone and composed, and every encoding decodes to its value (`every_encoding_compares_as_its_values_do`)"
-      - unit: "A declared order that names no spread is refused by name where it is declared, and `spread = 1` named is not; each other rule refused by name too (`a_declaration_without_a_spread_is_refused`)"
-      - unit: "A declared table's identity is its placement's tablet above its whole key's low bits, the same from a row and from its key, and frozen; every undeclared table's hash is unchanged"
-      - unit: "A client with no engine compiles a declared table and its ordered scan"
+      - unit: { text: "Every type the derive encodes compares by its bytes as its values do, ascending and descending, alone and composed, and every encoding decodes to its value", test: "shoal-proto/src/shared/traits/ordered_key.rs::every_encoding_compares_as_its_values_do", status: met }
+      - unit: { text: "A declared order that names no spread is refused by name where it is declared, and `spread = 1` named is not; each other rule refused by name too", test: "shoal-derive/src/order.rs::a_declaration_without_a_spread_is_refused", status: met }
+      - integration: { text: "A declared table's identity is its placement's tablet above its whole key's low bits, the same from a row and from its key, and frozen; every undeclared table's hash is unchanged", test: "shoal/tests/declared_order.rs::a_declared_identity_places_a_value_in_its_tablets", status: met }
+      - integration: { text: "Every row's entry reads back as its fields, live and archived alike, and an ordered scan's bounds cover exactly its placement's entries", test: "shoal/tests/declared_order.rs::an_entry_reads_back_as_its_rows_fields", status: met }
+      - unit: { text: "A client with no engine compiles a declared table and its ordered scan", test: "shoal-client-check/tests/client_half.rs::a_client_compiles_a_declared_order_and_its_scan", status: met }
   - id: "F164"
     title: "F164 The order index kept at apply"
+    status: in-progress
     needs: ["F163"]
     docs: ["../declared-order.md#the-order-index"]
     description:
