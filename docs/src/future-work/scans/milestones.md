@@ -492,6 +492,16 @@ stretches over the same rounds: 20 µs of multiplies in registers, and 20 µs of
 europa's memory stalls memory-wide under load and only the second meets that
 ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)).
 
+**The exit was run on 2026-11-22** ([the record](m27-exit.md)), and **M27 is not delivered** until the user has decided
+on its misses. The index held W12's line on its own part on both hosts but for titan's `rw50` get p99, inside its bound
+with its range 8 µs above `off`'s, and the reference cell kept W7's budget beside an ordered read of entries. Beside one
+of whole rows the insert clause held and the read p99 rose 1.67 times, in the read's first minutes, while each device's
+scan cost a byte climbed from nothing. Ordered reads are paced as background scans, a read a partition for whole rows
+([O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)), so X21's rule 2
+missed on its disks, and what a read of small rows teaches a device holds every scan after it
+([item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it)).
+The exit fixed items 443, 444 and 447 on the way and filed 445, 446, 448 and 449 to 451.
+
 *Not at this gate*: an ordered listing.
 
 ### M28. The ordered listing

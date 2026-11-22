@@ -25,7 +25,9 @@
 #   - entries: the cell (rw50, warmed 100 s past the 970 EVOs' change of flush, item 351) alone and beside an ordered
 #     read of every stream of Series in turn, its entries, asked at 30 s and cut at its marks;
 #   - rows: the same beside an ordered read of every stream's whole rows;
-#   - alone: ordered scans of one stream after another, entries and whole rows, for ORDER_SECS each, nothing beside.
+#   - alone: ordered scans of one stream after another, entries and whole rows, for ORDER_SECS each, nothing beside;
+#   - fresh: every node restarted and settled, and the same again, so each device's cost a byte is learned again from
+#     its own scans and not from the rows' walks before it (found by the exit's quick pass, 2026-11-22).
 # The tmdb node, the maintenance timers and the governors are held for a run and put back on every way out; every
 # change is recorded in m27-exit-host-changes.txt, which `verify` checks against the snapshot. Never edit this file
 # while its unit runs: `start` runs a copy of it.
@@ -314,7 +316,8 @@ bootstrap() {
     m27_cmd bootstrap -i "$LAB/inventories/m27.yml" || die "the cluster did not bootstrap"
 }
 
-# one round: the load, a restart, the cell beside ordered reads of Series' entries and of its rows, the ordered kind alone
+# one round: the load, a restart, the cell beside ordered reads of Series' entries and of its rows, the ordered kind
+# alone, and alone again after a restart
 round() {
     rd=m27-r$1
     bootstrap
@@ -323,6 +326,8 @@ round() {
     capture "$rd-entries" "$COMMON $TIMES --events none,scan --event-table Series" "$LATER"
     capture "$rd-rows" "$COMMON $TIMES --events scan --event-table Series --order-rows" "$LATER"
     capture "$rd-alone" "$ALONE --duration $ORDER_SECS --warmup 0" "$LATER"
+    restart_settled
+    capture "$rd-fresh" "$ALONE --duration $ORDER_SECS --warmup 0" "$LATER"
     teardown
 }
 

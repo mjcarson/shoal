@@ -259,10 +259,44 @@ nodes:
     description:
       why: "A merge of a high level holds every smaller one, so commits pile up behind it past the 256 runs a manifest names, after which every commit is refused and the table's compactor ends on that shard: modelled at the exit's merge speeds within two to thirty hours."
       what: "One merge a level at once, each of a stretch no other merge holds, the shard's merge time shared among them."
+  - id: "I449"
+    title: "Item 449: a device's scan cost a byte taught by a lone small record's read"
+    needs: ["F128", "F166"]
+    docs: ["../../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it"]
+    description:
+      why: "An ordered page's index reads never teach its device a cost, so a read of entries alone is held to no share; and a page of whole rows reads each partition alone, each read teaching its whole latency over a record of about 150 bytes: the cost climbs from nothing for minutes, the device five times over its share meanwhile, then holds every later scan on the device at 3 to 7 µs a byte, an ordered read of entries crawling at 429 a second against 284,585 after a restart."
+      what: "A read teaches the bytes its device read, an index's page read teaches as any scan read does, and a window closes at a mebibyte or a second of busy time."
+  - id: "I450"
+    title: "Item 450: an ordered page of entries is counted in no scan class's pages or steps"
+    needs: ["F130", "F166"]
+    docs: ["../../../appendix/known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps"]
+    description:
+      why: "Its index's steps run on its page's task timed by no step clock, so a node's figures show no step of it, and M27's exit's step clause held beside entries by default."
+      what: "An ordered page counted in its class's pages and each index step timed by a step clock of its own kind."
+  - id: "I451"
+    title: "Item 451: the bench records an ordered page with no time, under its client's first member"
+    needs: ["F168"]
+    docs: ["../../../appendix/known-issues.md#451-the-bench-records-a-clients-ordered-page-with-no-time-under-its-clients-first-member"]
+    description:
+      why: "An ordered arm's pages carry no held, read, queued or paced time and every one is named for europa, so a capture's page times and member shares are not figures."
+      what: "An ordered arm records its waits in its scan operations alone, or the client hands out each tablet's pages' facts as a scan of rows does."
   - id: "m27-exit"
     title: "M27's exit on the lab"
+    status: in-progress
     needs: ["m27-review", "I443", "I444", "I447"]
-    docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
+    docs: ["../m27-exit.md", "../milestones.md#m27-ordered-scans-by-declared-order"]
+    performance:
+      labels: ["after a restart", "after a read of whole rows"]
+      note: "The side cluster `m27` (europa and the Zen1 hosts titan and hyperion), four rounds, the ordered kind alone for 120 s over `Series`' 64 streams of 65,536 sequences, after a restart and after each round's read of whole rows beside the cell; medians and ranges ([the record](../m27-exit.md)). Run 2026-11-22; six predictions of fifteen missed, put to the user before M27 is delivered."
+      metrics:
+        - name: "Ordered scans of entries alone, a second"
+          better: higher
+          before: [284585, 276378, 299714]
+          after: [429, 395, 634]
+        - name: "Ordered scans of whole rows alone, a second"
+          better: higher
+          before: [1315, 1094, 1613]
+          after: [2.13, 2.13, 2.13]
     description:
       why: "M27 is not delivered until X21's prices are confirmed on what was built and W7's budget is measured beside ordered scans."
       what: "X21's legs again in process on europa and titan, judged as the first step was, and the reference cell beside ordered scans on a side cluster, recorded with their predictions."

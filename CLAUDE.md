@@ -1987,7 +1987,14 @@ LAB=$PWD/target/lab/m27-exit SPIKE=$PWD/target/lab/m27-exit/wt OUT=shoal-spike-s
 sh shoal-spike-scan/results/m27-exit-lab.sh snapshot && sh shoal-spike-scan/results/m27-exit-lab.sh build \
     && sh shoal-spike-scan/results/m27-exit-lab.sh data && sh shoal-spike-scan/results/m27-exit-lab.sh check
 QUICK=1 sh shoal-spike-scan/results/m27-exit-lab.sh start   # one round, short arms; then start, status, fetch, verify
-python3 -I shoal-spike-scan/results/m27-exit-report.py shoal-spike-scan/results/m27-exit/captures > shoal-spike-scan/results/m27-exit/report.md
+# a round's `fresh` step restarts every node and reads the ordered kind alone again, so each device's scan cost a byte is
+# its own scans' and not what the rows' walks taught it (item 449); the report sets each node's learned cost, its
+# device's scan busy time and its pages' waits beside every capture
+python3 -I shoal-spike-scan/results/m27-exit-report.py shoal-spike-scan/results/m27-exit/captures > shoal-spike-scan/results/m27-exit/side-report.md
+# and one pages layout again (PAGE_LAYOUTS names layouts by their place, 0 day ssd; PAGE_ROUNDS), as the SSD layout was
+# on Resolved #447's fix, into an OUT and an HDIR of its own
+LEGS=pages PAGE_LAYOUTS=0 LAB=$PWD/target/lab/m27-exit SPIKE=$PWD/target/lab/m27-exit/wt OUT=target/lab/m27-exit/pages-ssd \
+    HDIR=/var/tmp/m27-exit-pages3 sh shoal-spike-scan/results/x21-lab.sh start-host europa   # and titan
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

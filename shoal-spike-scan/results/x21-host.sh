@@ -7,7 +7,8 @@
 #   writes   insert100 and insert256 on the four sides (placed, off, on, probe), WRITE_ROUNDS rounds
 #   mixes    rw50 and update100 on the four sides, MIX_ROUNDS rounds
 #   timed    insert100 on and probe with each apply's index work timed, MIX_ROUNDS rounds
-#   pages    the pages leg's four layouts (day ssd, day mixed, day disk, sensor mixed), PAGE_ROUNDS rounds
+#   pages    the pages leg's four layouts (day ssd, day mixed, day disk, sensor mixed), PAGE_ROUNDS rounds; PAGE_LAYOUTS
+#            names some by their place in that list (comma separated, 0 day ssd), all four unless it is set
 #   trace    item 434: insert256 on and off, TRACE_ROUNDS rounds, each run with a tracer beside it as TRACE_PLAN says
 #            (events: bpftrace's interrupts, softirqs, vectors, timers, task work and syscalls on the shards' cpus,
 #            the cpus' SMIs and the APU's clocks each second; probes: probe.c on spare cpus of both CCDs, timing
@@ -37,6 +38,7 @@ REST=${REST:-20}
 WRITE_ROUNDS=${WRITE_ROUNDS:-8}
 MIX_ROUNDS=${MIX_ROUNDS:-4}
 PAGE_ROUNDS=${PAGE_ROUNDS:-4}
+PAGE_LAYOUTS=$(echo "${PAGE_LAYOUTS:-0 1 2 3}" | tr ',' ' ')
 LEGS=$(echo "${LEGS:-writes mixes timed pages}" | tr ',' ' ')
 QF=
 [ -n "${QUICK:-}" ] && QF=--quick && WRITE_ROUNDS=1 && MIX_ROUNDS=1 && PAGE_ROUNDS=1 && REST=2
@@ -455,10 +457,12 @@ for leg in $LEGS; do
         pages)
             r=1
             while [ $r -le "$PAGE_ROUNDS" ]; do
-                # the four layouts, the first turned by the round so none always runs first
+                # the layouts named, all four unless PAGE_LAYOUTS names some, the first turned by the round so none
+                # always runs first
+                pl_count=$(echo $PAGE_LAYOUTS | wc -w)
                 i=0
-                while [ $i -lt 4 ]; do
-                    set -- $(combo $(( (r - 1 + i) % 4 )))
+                while [ $i -lt "$pl_count" ]; do
+                    set -- $(combo "$(echo $PAGE_LAYOUTS | cut -d' ' -f$(( (r - 1 + i) % pl_count + 1 )))")
                     run "pages-$1-$2" pages --dir "$SSD/p" --disk-dir "$HDD/p" --disk-device "$DISK" \
                         --layout "$1" --place "$2" --round $r
                     i=$((i + 1))

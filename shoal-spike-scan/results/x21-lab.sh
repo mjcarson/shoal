@@ -21,7 +21,8 @@
 # Item 434 traces europa's long index polls on its lab branch (m27-index-lab-i434, never merged): LEGS=trace runs
 # insert256 on and off with a tracer beside each run as TRACE_PLAN says, LEGS=pin a pin's two sides in turn;
 # TRACE_ROUNDS, TRACE_PLAN, PROBES, PROBE_BOUND, PIN_ROUNDS, PIN_SIDES (comma separated), PIN_LATENCY_US,
-# GPU_LEVEL and LONGPOLL_NS reach the host's script where set, and fetch-host copies the host's trace folder into $LAB/trace-<host>:
+# GPU_LEVEL and LONGPOLL_NS reach the host's script where set (and SIDES, TIMED_SIDES, PAGE_ROUNDS and PAGE_LAYOUTS),
+# and fetch-host copies the host's trace folder into $LAB/trace-<host>:
 #
 #   LEGS=trace LAB=target/lab/i434 SPIKE=target/lab/i434/wt OUT=shoal-spike-scan/results/i434 HDIR=/var/tmp/i434 \
 #       sh shoal-spike-scan/results/x21-lab.sh start-host europa
@@ -209,7 +210,7 @@ cmd_start_host() {
     sh_legs=$(echo "${LEGS:-writes mixes timed pages}" | tr ' ' ',')
     # item 434: the trace and pin legs' settings, each only where it is set, a list's spaces as commas
     sh_extra=$(for sh_name in TRACE_ROUNDS TRACE_PLAN PROBES PROBE_BOUND PIN_ROUNDS PIN_SIDES PIN_LATENCY_US GPU_LEVEL \
-        LONGPOLL_NS SIDES TIMED_SIDES; do
+        LONGPOLL_NS SIDES TIMED_SIDES PAGE_ROUNDS PAGE_LAYOUTS; do
         eval "sh_value=\${$sh_name:-}"
         [ -n "$sh_value" ] && printf '%s=%s ' "$sh_name" "$(echo "$sh_value" | tr ' ' ',')"
     done)
