@@ -383,7 +383,13 @@ where
     // the scan on a task of its own, while this keeps the arm running under it
     let task = {
         let (scans, table, clock, seconds, seed) = (scans.clone(), table.clone(), clock.clone(), seconds.clone(), plan.seed);
-        tokio::spawn(async move { scans.scan_whole(&table, streams, seed, &clock, &seconds).await })
+        // a declared table is read one placement value in order, as an ordered arm reads it (F168)
+        tokio::spawn(async move {
+            match scans.orders(&table) {
+                true => scans.order_once_client(&table, false, seed, &clock, &seconds).await,
+                false => scans.scan_whole(&table, streams, seed, &clock, &seconds).await,
+            }
+        })
     };
     let cap = clock.started().elapsed() + plan.timeout;
     while !task.is_finished() {

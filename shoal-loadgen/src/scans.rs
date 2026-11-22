@@ -118,6 +118,9 @@ const TOPOLOGY_WAIT: Duration = Duration::from_secs(5);
 /// it looks at the clock again
 const QUEUE_WAIT: Duration = Duration::from_millis(50);
 
+/// The entries or rows an ordered arm counts as one page of its scan (F168)
+const ORDERED_PAGE: usize = 256;
+
 /// A scan arm: one table scanned whole, or one bucket listed whole, again and again, with this many
 /// pages in flight
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +134,13 @@ pub struct ScanArm {
     /// false, so no earlier arm's record moves
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub list: bool,
+    /// Whether it reads the declared table `table` names in its order, a placement value at a time
+    /// ([F168](../../docs/src/features/bench-ordered-scans.md)); left out when false
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered: bool,
+    /// Whether an ordered arm reads whole rows rather than entries (F168); left out when false
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rows: bool,
 }
 
 /// Which copies a whole scan reads its tablets from, and how it shares them out over the members
@@ -261,6 +271,9 @@ pub struct ScanDriver<S: QuerySupport> {
     /// The client a scan's pages go through: a cluster's routed by topology, or none for the first
     /// member's own (F154)
     pages: Option<Arc<Shoal<S>>>,
+    /// Each declared table's placement values, as an ordered SCAN's `UNDER` names them, drawn from the
+    /// rows the preload wrote ([F168](../../docs/src/features/bench-ordered-scans.md))
+    placements: BTreeMap<String, Arc<Vec<String>>>,
 }
 
 /// What one tablet's walk came to
@@ -731,6 +744,105 @@ where
             copies: ScanCopies::Rotated,
             path: ScanPath::Walk,
             pages: None,
+            placements: BTreeMap::new(),
+        }
+    }
+
+    /// This driver, its ordered scans drawing each declared table's placement values from these (F168)
+    ///
+    /// # Arguments
+    ///
+    /// * `placements` - Each declared table's placement values, as an ordered SCAN's `UNDER` names them
+    #[must_use]
+    pub fn with_placements(mut self, placements: BTreeMap<String, Arc<Vec<String>>>) -> Self {
+        self.placements = placements;
+        self
+    }
+
+    /// Whether this driver reads a table in its declared order, having placement values of it (F168)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    #[must_use]
+    pub fn orders(&self, table: &str) -> bool {
+        self.placements.get(table).is_some_and(|values| !values.is_empty())
+    }
+
+    /// Read one placement value of a declared table in its order, drawn by a seed from the values the
+    /// preload wrote, through a client's ordered scan, a page of its entries or rows at a time (F168)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The declared table
+    /// * `rows` - Whether it reads whole rows rather than entries
+    /// * `seed` - What draws the placement value
+    /// * `clock` - The arm's clock
+    /// * `seconds` - The arm's windows
+    pub async fn order_once_client(
+        &self,
+        table: &str,
+        rows: bool,
+        seed: u64,
+        clock: &Arc<ArmClock>,
+        seconds: &Arc<Mutex<Vec<Window>>>,
+    ) -> ScanEnd {
+        let started = Instant::now();
+        let Some(values) = self.placements.get(table).filter(|values| !values.is_empty()) else {
+            return client_end(started, false, 0, 0, Some(format!("{table} has no placement value the preload wrote")));
+        };
+        // a placement value drawn by the seed, and the statement that reads it
+        #[allow(clippy::cast_possible_truncation)]
+        let at = (seed % values.len() as u64) as usize;
+        let query = format!("SCAN {table} UNDER {}{}", values[at], if rows { " ROWS" } else { "" });
+        let Some(client) = self.page_client() else {
+            return client_end(started, false, 0, 0, Some("no member to read an ordered scan through".to_string()));
+        };
+        let builder = match client.ordered_text(&query) {
+            Ok((builder, _)) => builder.copies(self.copies.client_prefer()),
+            Err(error) => return client_end(started, false, 0, 0, Some(format!("{query} could not be bound: {error:?}"))),
+        };
+        let mut running = match builder.start().await {
+            Ok(running) => running,
+            Err(error) => return client_end(started, false, 0, 0, Some(format!("{query} could not start: {error:?}"))),
+        };
+        let kind = OpKind::Supplied(Arc::from(SCAN_KIND));
+        let alone = self.alone();
+        let (mut pages, mut read, mut bytes) = (0u64, 0u64, 0u64);
+        loop {
+            // a scan stopped part way is dropped, which cancels the pages it has in flight
+            if !clock.live() {
+                return client_end(started, false, pages, read, None);
+            }
+            let asked = Instant::now();
+            match running.next_page(ORDERED_PAGE).await {
+                None => return client_end(started, true, pages, read, None),
+                Some(Err(error)) => {
+                    return client_end(started, false, pages, read, Some(format!("a page of {query} was refused: {error:?}")));
+                }
+                Some(Ok(page)) => {
+                    let waited = asked.elapsed();
+                    let stats = running.stats();
+                    let count = page.len() as u64;
+                    let figures = PageFigures {
+                        partitions: count,
+                        rows: count,
+                        bytes: stats.bytes.saturating_sub(bytes),
+                        ..PageFigures::default()
+                    };
+                    bytes = stats.bytes;
+                    record(seconds, clock, |window| {
+                        window.record(&kind, Outcome::Ok(waited));
+                        let scan = window.scan_mut();
+                        scan.page(&alone, &figures);
+                        if pages == 0 {
+                            scan.first_page_us.push(micros(started.elapsed()));
+                        }
+                    });
+                    pages += 1;
+                    read += count;
+                }
+            }
         }
     }
 
@@ -1055,6 +1167,7 @@ where
                 copies: self.copies,
                 path: self.path,
                 pages: self.pages.clone(),
+                placements: self.placements.clone(),
             };
             let table = table.to_string();
             let routes = routes.clone();
@@ -1609,9 +1722,12 @@ where
         let mut round = 0u64;
         while clock.live() {
             let draw = Seeded::stream(seed, &format!("{stream_name}/{round}")).next_u64();
-            // a list arm lists its bucket, whatever a table may be called (F161)
+            // a list arm lists its bucket, whatever a table may be called (F161), and an ordered arm reads a
+            // placement value of its table in order (F168)
             let end = if arm.list {
                 self.list_once_client(&arm.table, streams, &clock, &seconds).await
+            } else if arm.ordered {
+                self.order_once_client(&arm.table, arm.rows, draw, &clock, &seconds).await
             } else {
                 self.scan_whole(&arm.table, streams, draw, &clock, &seconds).await
             };

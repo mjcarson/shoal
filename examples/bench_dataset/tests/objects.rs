@@ -514,3 +514,35 @@ async fn a_listing_run_writes_a_capture() {
     assert!(scan.pages > 0 && scan.rows >= 400, "{scan:?}");
     drop(pool);
 }
+
+/// A run of ordered arms, `--order-tables` with `--order-rows`, writes a capture of an arm of entries and one
+/// of whole rows, each a sensor's hundred days a scan ([F168](../../../docs/src/features/bench-ordered-scans.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordered_run_writes_a_capture() {
+    let storage = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut pool = ShoalPool::<Catalog>::start(conf(storage.path())).expect("the node starts");
+    let addr = pool
+        .ready(Duration::from_secs(30))
+        .expect("the node is ready")
+        .to_string();
+    let out = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dataset = format!("{}/dataset-ordered", env!("CARGO_MANIFEST_DIR"));
+    let dir = out.path().join("ordered").display().to_string();
+    bench(&[
+        "run", "--addr", &addr, "--dataset", &dataset, "--order-tables", "Reading", "--order-rows", "--preload",
+        "100%", "--duration", "2", "--warmup", "0", "--runs", "1", "--yes-write", "--allow-dirty", "--basic", "--out",
+        &dir,
+    ])
+    .await
+    .expect("the run finishes");
+    let capture = Capture::read(&out.path().join("ordered")).expect("a capture");
+    assert!(capture.complete, "{:?}", capture.error);
+    let ids: Vec<&str> = capture.arms.iter().map(|arm| arm.id.0.as_str()).collect();
+    assert_eq!(ids, ["order/Reading/none", "order/Reading/rows/none"]);
+    for arm in &capture.arms {
+        let scan = arm.runs[0].measured.scan.clone().expect("the arm's windows saw its pages");
+        assert!(scan.scans >= 1 && scan.rows >= 100 * scan.scans, "{}: {scan:?}", arm.id.0);
+    }
+    drop(pool);
+}
+

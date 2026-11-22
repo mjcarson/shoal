@@ -207,6 +207,8 @@ async fn a_scan_kind_times_a_whole_scan_page_by_page() {
         table: "Item".to_string(),
         streams: Some(4),
         list: false,
+        ordered: false,
+        rows: false,
     };
     let duration = end.took * 2 + Duration::from_secs(1);
     let clock = ArmClock::start(duration);
@@ -336,6 +338,8 @@ async fn a_list_kind_drives_a_buckets_listing() {
         table: "Images".to_string(),
         streams: Some(2),
         list: true,
+        ordered: false,
+        rows: false,
     };
     let clock = ArmClock::start(Duration::from_secs(2));
     let outcome = scans
@@ -360,3 +364,73 @@ async fn a_list_kind_drives_a_buckets_listing() {
     assert!(none.failure.as_deref().is_some_and(|why| why.contains("not a bucket")), "{none:?}");
     drop(pool);
 }
+
+/// An order kind reads one placement value of a declared table after another, each drawn from the values
+/// the preload wrote, in entries and in whole rows, and the scan event reads one too
+/// ([F168](../../../docs/src/features/bench-ordered-scans.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_kind_reads_placement_values_in_order() {
+    let _turn = serial();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a temp dir");
+    let mut pool = ShoalPool::<Catalog>::start(conf(&dir)).expect("the node starts");
+    let addr = pool.ready(Duration::from_secs(30)).expect("the node is ready");
+    let client = Arc::new(Shoal::<CatalogClient>::new(&addr.to_string()).await.expect("the client connects"));
+    // the readings preloaded whole, every sensor's placement value kept
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dataset-ordered");
+    let dataset = Dataset::open::<CatalogClient>(&root).expect("the dataset is usable");
+    let options = ScanOptions {
+        preload: shoal_loadgen::feed::Preload::Percent(100.0),
+        ..ScanOptions::default()
+    };
+    let tables: Vec<_> = dataset
+        .files
+        .iter()
+        .map(|file| prepare::<CatalogClient>(file, &options).expect("the file scans"))
+        .collect();
+    let placements = tables[0].placements();
+    assert_eq!(placements, (0..6).map(|sensor| format!("sensor = {sensor}")).collect::<Vec<_>>());
+    let driver = Driver::new(vec![client.clone()], tables, send_options(ReadLevel::Default), 4);
+    let (preloaded, _) = driver.preload(64, 256, &Progress::none()).await;
+    assert_eq!(Window::sum(&preloaded).insert.failed(), 0);
+    let members = vec![ScanMember {
+        name: "alone".to_string(),
+        node: None,
+        client: client.clone(),
+    }];
+    let scans = ScanDriver::new(members)
+        .with_path(ScanPath::Pages, None)
+        .with_placements([("Reading".to_string(), Arc::new(placements))].into_iter().collect());
+    assert!(scans.orders("Reading") && !scans.orders("Item"));
+    // an arm of entries and one of rows, a sensor's hundred days a scan
+    for rows in [false, true] {
+        let arm = ScanArm {
+            table: "Reading".to_string(),
+            streams: None,
+            list: false,
+            ordered: true,
+            rows,
+        };
+        let clock = ArmClock::start(Duration::from_secs(2));
+        let outcome = scans
+            .run_arm(&arm, Duration::ZERO, Duration::from_secs(2), 7, "order/Reading/none/0", clock, &Progress::none())
+            .await;
+        let summary = Window::sum(&outcome.seconds).summary(Duration::from_secs(2));
+        let scan = summary.scan.clone().expect("the arm scanned");
+        assert!(scan.scans >= 1, "{scan:?}");
+        // every whole scan a sensor's hundred days, and the one the clock cut part of at most its own
+        assert!(
+            scan.rows >= 100 * scan.scans && scan.rows <= 100 * (scan.scans + 1),
+            "every scan a sensor's hundred days: {scan:?}"
+        );
+        assert_eq!(summary.kinds[SCAN_KIND].failed(), 0);
+    }
+    // one ordered scan, as the scan event runs one of a declared table
+    let seconds = Arc::new(Mutex::new(Vec::new()));
+    let end = scans
+        .order_once_client("Reading", false, 3, &ArmClock::start(Duration::from_secs(30)), &seconds)
+        .await;
+    assert!(end.finished && end.failure.is_none(), "{:?}", end.failure);
+    assert_eq!(end.partitions, 100);
+    pool.exit().expect("the node stops");
+}
+

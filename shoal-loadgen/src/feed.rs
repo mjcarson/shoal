@@ -339,7 +339,17 @@ pub trait TableSource<K>: Send + Sync {
 
     /// One read of each acknowledged insert's row, to show none was lost
     fn verify_queries(&self) -> Vec<K>;
+
+    /// For a table that declares an order, the distinct placement values of the rows the preload writes, as
+    /// an ordered SCAN's `UNDER` names them, in the order their first rows come
+    /// ([F168](../../docs/src/features/bench-ordered-scans.md)); none for any other table
+    fn placements(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
+
+/// The most distinct placement values a table's preload keeps for its ordered arms to draw from (F168)
+const MAX_PLACEMENTS: usize = 65_536;
 
 /// A feed's shared state, between its reader thread and the workers
 struct FeedState<R> {
@@ -371,6 +381,8 @@ struct Typed<R: DatasetRow<K>, K> {
     scan: TableScan,
     /// The distinct read keys of the preloaded rows, in file order
     keys: Vec<R::ReadKey>,
+    /// For a declared table, the distinct placement values of the preloaded rows, in file order (F168)
+    placements: Vec<String>,
     /// Whether each parsed row is the first with its key
     first: Arc<Vec<bool>>,
     /// Whether an insert skips a row whose key an earlier row had
@@ -431,9 +443,19 @@ impl<K: Send + Sync + 'static> DatasetVisitor<K> for Prepare<'_> {
         let mut seen: HashSet<u64> = HashSet::new();
         let mut errors = 0u64;
         let mut first_errors: Vec<RowError> = Vec::new();
+        // a declared table's placement values, each by the row it first came in, a bounded few (F168)
+        let mut placements: Vec<(String, usize)> = Vec::new();
+        let mut placed: HashSet<String> = HashSet::new();
         let facts = for_each_row::<R, _>(&self.file.path, self.file.format, |row| {
             match row {
                 Ok(row) => {
+                    if placements.len() < MAX_PLACEMENTS {
+                        if let Some(clause) = row.placement_clause() {
+                            if placed.insert(clause.clone()) {
+                                placements.push((clause, keys.len()));
+                            }
+                        }
+                    }
                     let key = row.read_key();
                     first.push(seen.insert(key_hash(&key)));
                     keys.push(key);
@@ -501,9 +523,16 @@ impl<K: Send + Sync + 'static> DatasetVisitor<K> for Prepare<'_> {
             read_keys: pool.len() as u64,
             insert_rows,
         };
+        // the placement values the preload writes a row of
+        let placements = placements
+            .into_iter()
+            .filter(|(_, at)| *at < preload)
+            .map(|(clause, _)| clause)
+            .collect();
         Ok(Arc::new(Typed::<R, K> {
             scan,
             keys: pool,
+            placements,
             first: Arc::new(first),
             dedupe: self.options.dedupe,
             feed: Mutex::new(None),
@@ -744,6 +773,11 @@ impl<R: DatasetRow<K>, K: Send + Sync + 'static> TableSource<K> for Typed<R, K> 
             wrapped_at,
             error,
         }
+    }
+
+    /// The distinct placement values of the preloaded rows, for a declared table (F168)
+    fn placements(&self) -> Vec<String> {
+        self.placements.clone()
     }
 
     /// One read a distinct acknowledged row

@@ -785,6 +785,19 @@ where
             bail!("the scan event lists {table} but the dataset describes none of its objects: give it a {table}.yaml");
         }
     }
+    // an ordered arm's table is one of the dataset's that declares an order, whose preload wrote a placement
+    // value for it to read (F168)
+    for table in &spec.order_tables {
+        if !served.contains(&table.as_str()) {
+            bail!("{table} is not a table of this schema, whose tables are {}", served.join(", "));
+        }
+        let Some(source) = tables.iter().find(|source| source.scan().table == *table) else {
+            bail!("{table} is read in order but the dataset has no file of it: give it a {table}.csv");
+        };
+        if source.placements().is_empty() {
+            bail!("{table} declares no order, or its preload writes no row of it, so no ordered scan reads it");
+        }
+    }
     for bucket in &spec.list_buckets {
         if !buckets.contains(&bucket.as_str()) {
             bail!("{bucket} is not a bucket of this schema, whose buckets are {}", buckets.join(", "));
@@ -2055,7 +2068,21 @@ where
     // a scan arm's or a scan event's driver: an admin client of every member (F115), reading the
     // copies the spec names (X38)
     let scans = if arm.scan.is_some() || arm.event == EventKind::Scan {
-        let scans = ScanDriver::new(cluster.scan_members::<S>().await?).with_copies(spec.scan_copies);
+        // each declared table's placement values, which the preload wrote a row of, for an ordered arm (F168)
+        let placements: BTreeMap<String, Arc<Vec<String>>> = driver
+            .tables()
+            .iter()
+            .filter_map(|table| {
+                let values = table.placements();
+                (!values.is_empty()).then(|| (table.scan().table.clone(), Arc::new(values)))
+            })
+            .collect();
+        let ordered = arm.scan.as_ref().is_some_and(|scan| scan.ordered)
+            || (arm.event == EventKind::Scan
+                && spec.event_table.as_deref().is_some_and(|table| placements.contains_key(table)));
+        let scans = ScanDriver::new(cluster.scan_members::<S>().await?)
+            .with_copies(spec.scan_copies)
+            .with_placements(placements);
         let scans = match spec.scan_path {
             // a client's pages, a cluster's through a client routed by topology (F154), its rows handed
             // out or counted where they are (F156)
@@ -2070,7 +2097,8 @@ where
                 let lists = |name: &str| !S::table_names().contains(&name) && S::bucket_names().contains(&name);
                 let listed = arm.scan.as_ref().is_some_and(|scan| scan.list)
                     || (arm.event == EventKind::Scan && spec.event_table.as_deref().is_some_and(lists));
-                if listed {
+                // nor reads a declared order: an ordered scan's pages go through a client too (F168)
+                if listed || ordered {
                     scans.with_path(ScanPath::Walk, cluster.scan_client::<S>().await?)
                 } else {
                     if let Some(why) = scans.refuses().await {

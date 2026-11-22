@@ -667,6 +667,15 @@ pub struct BenchSpec {
     /// digest moves
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub list_buckets: Vec<String>,
+    /// The declared tables an ordered arm reads, each an arm of ordered scans of one placement value after
+    /// another, drawn from the rows the preload wrote ([F168](../../docs/src/features/bench-ordered-scans.md));
+    /// left out when none, so no earlier spec's digest moves
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_tables: Vec<String>,
+    /// Whether an ordered arm reads whole rows rather than entries, each its own arm beside the entries';
+    /// left out when it does not (F168)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub order_rows: bool,
 }
 
 /// What is done between an arm that wrote and the next ([F94](../../docs/src/features/bench-object-endpoints.md))
@@ -757,6 +766,8 @@ impl Default for BenchSpec {
             scan_copies: ScanCopies::Rotated,
             scan_path: ScanPath::Pages,
             list_buckets: Vec::new(),
+            order_tables: Vec::new(),
+            order_rows: false,
         }
     }
 }
@@ -851,9 +862,16 @@ impl BenchSpec {
         if self.dataset.as_os_str().is_empty() {
             problems.push("no dataset folder was given (--dataset)".to_string());
         }
-        if self.workloads.is_empty() && self.objects.is_empty() && self.scan_tables.is_empty() && self.list_buckets.is_empty() {
+        if self.workloads.is_empty()
+            && self.objects.is_empty()
+            && self.scan_tables.is_empty()
+            && self.list_buckets.is_empty()
+            && self.order_tables.is_empty()
+        {
             problems.push(
-                "no workload was given (--workloads, --objects for a bucket, --scan-tables or --list-buckets)".to_string(),
+                "no workload was given (--workloads, --objects for a bucket, --scan-tables, --list-buckets or \
+                 --order-tables)"
+                    .to_string(),
             );
         }
         if self.concurrency.contains(&0) {
@@ -867,6 +885,12 @@ impl BenchSpec {
         }
         if self.list_buckets.iter().any(|bucket| bucket.is_empty() || bucket.contains('/')) {
             problems.push("a listed bucket's name must be non-empty and have no '/'".to_string());
+        }
+        if self.order_tables.iter().any(|table| table.is_empty() || table.contains('/')) {
+            problems.push("an ordered table's name must be non-empty and have no '/'".to_string());
+        }
+        if self.order_rows && self.order_tables.is_empty() {
+            problems.push("order_rows reads whole rows of the ordered tables, and no table is named".to_string());
         }
         if self.bundles.is_empty() || self.bundles.contains(&0) {
             problems.push("every bundle size must be at least 1".to_string());
@@ -1126,6 +1150,8 @@ impl BenchSpec {
                                 table: table.clone(),
                                 streams: *stream,
                                 list: false,
+                                ordered: false,
+                                rows: false,
                             }),
                         };
                         steady.push(arm);
@@ -1166,8 +1192,57 @@ impl BenchSpec {
                                 table: bucket.clone(),
                                 streams: *stream,
                                 list: true,
+                                ordered: false,
+                                rows: false,
                             }),
                         });
+                    }
+                }
+            }
+        }
+        // the ordered arms after the lists': `order/{table}[/rows][/c{n}][/{override}]/{event}`, ordered scans
+        // of one placement value after another, in entries and, when asked, in whole rows (F168)
+        let order_bodies: &[bool] = if self.order_rows { &[false, true] } else { &[false] };
+        for event in self.events.iter().filter(|event| event.fits_scans()) {
+            for over in &overrides {
+                for table in &self.order_tables {
+                    for rows in order_bodies {
+                        for stream in &streams {
+                            let mut id = format!("order/{table}");
+                            if *rows {
+                                id.push_str("/rows");
+                            }
+                            if let Some(stream) = stream {
+                                id.push_str(&format!("/c{stream}"));
+                            }
+                            if let Some(over) = over {
+                                id.push_str(&format!("/{}", over.name));
+                            }
+                            id.push_str(&format!("/{}", event.as_str()));
+                            steady.push(ArmPlan {
+                                id: ArmId(id),
+                                // an ordered scan reads, and writes nothing
+                                workload: Workload {
+                                    name: "order".to_string(),
+                                    read: 100,
+                                    insert: 0,
+                                    kinds: BTreeMap::new(),
+                                },
+                                bundle: 1,
+                                in_flight: stream.unwrap_or(0),
+                                overrides: over.cloned(),
+                                event: *event,
+                                run: 0,
+                                object: None,
+                                scan: Some(ScanArm {
+                                    table: table.clone(),
+                                    streams: *stream,
+                                    list: false,
+                                    ordered: true,
+                                    rows: *rows,
+                                }),
+                            });
+                        }
                     }
                 }
             }
@@ -1427,6 +1502,48 @@ mod tests {
             ..spec
         };
         assert!(bad.problems().iter().any(|problem| problem.contains("listed bucket")));
+    }
+
+    /// A spec that names no ordered table keeps its digest and its arms, and one that names one adds an
+    /// arm of entries, and with whole rows one of rows, of its own (F168)
+    #[test]
+    fn a_spec_naming_no_ordered_table_keeps_its_digest() {
+        let spec = BenchSpec {
+            dataset: "data".into(),
+            workloads: vec!["rw50".parse().unwrap()],
+            events: vec![EventKind::None, EventKind::Scan],
+            ..BenchSpec::default()
+        };
+        let written = serde_yaml::to_string(&spec).expect("a spec writes");
+        assert!(!written.contains("order_tables") && !written.contains("order_rows"), "{written}");
+        let read: BenchSpec = serde_yaml::from_str(&written).expect("a spec reads back");
+        assert_eq!(read.digest(), spec.digest());
+        // one named is an arm of its own, `order/{table}`, and with whole rows a second, `order/{table}/rows`
+        let ordered = BenchSpec {
+            order_tables: vec!["Reading".to_string()],
+            order_rows: true,
+            ..spec.clone()
+        };
+        assert_ne!(ordered.digest(), spec.digest());
+        let ids: Vec<String> = ordered.arms().iter().map(|arm| arm.id.0.clone()).collect();
+        assert!(ids.contains(&"order/Reading/none".to_string()), "{ids:?}");
+        assert!(ids.contains(&"order/Reading/rows/none".to_string()), "{ids:?}");
+        assert!(!ids.iter().any(|id| id.starts_with("order/") && id.ends_with("/scan")), "{ids:?}");
+        let arm = ordered.arms().into_iter().find(|arm| arm.id.0 == "order/Reading/rows/none").expect("the rows arm");
+        assert_eq!(arm.scan.map(|scan| (scan.table, scan.ordered, scan.rows)), Some(("Reading".to_string(), true, true)));
+        let before: Vec<String> = spec.arms().iter().map(|arm| arm.id.0.clone()).collect();
+        assert!(before.iter().all(|id| ids.contains(id)), "{before:?} against {ids:?}");
+        // a name held as a table's is, and whole rows with no table named refused
+        let bad = BenchSpec {
+            order_tables: vec!["a/b".to_string()],
+            ..spec.clone()
+        };
+        assert!(bad.problems().iter().any(|problem| problem.contains("ordered table")));
+        let rows_alone = BenchSpec {
+            order_rows: true,
+            ..spec
+        };
+        assert!(rows_alone.problems().iter().any(|problem| problem.contains("order_rows")));
     }
 
     /// A spec that names no copies for its scans reads them as every scan before X38 did and keeps

@@ -64,6 +64,7 @@ pairs.
   page by page, its rows and bytes counted in every window, so an arm of scans alone measures a scan's
   own rate. Built as an arm of its own, `scan/{Table}[/c{n}]/none`, since a supplied kind is one query.
 - **A `list` kind** for a bucket's arms, the same for a listing. ✅ Built at M26 ([F161](../../features/bench-listings.md)): `--list-buckets` makes an arm `list/{Bucket}[/c{n}]/none` of whole listings, each page recorded under its member, its entries counted as its rows.
+- **An `order` kind** for a declared table's arms ✅ Built at M27 ([F168](../../features/bench-ordered-scans.md)): `--order-tables` makes an arm `order/{Table}[/rows][/c{n}]/none` of ordered scans of one placement value after another, each drawn from the preload's rows, in entries or with `--order-rows` whole rows, and the `scan` event reads a declared table `--event-table` names one value in order.
 - **A `scan` event** ✅ for a table ([F115](../../features/bench-scans.md)), ~~a listing's at M26~~ and since M26 ✅ a listing's, `--event-table` naming a bucket ([F161](../../features/bench-listings.md)), appended to `EventKind`: a full scan of a named table or a listing of a named
   bucket is asked for at `--event-at` beside the main load, and the run is cut at its marks by
   `cut_background`, from when it was asked for to when it finished. The arm is

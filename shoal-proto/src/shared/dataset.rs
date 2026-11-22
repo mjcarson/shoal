@@ -49,6 +49,64 @@ pub trait DatasetRow<K>: DeserializeOwned + Clone + Send + Sync + 'static {
     ///
     /// * `keys` - The keys of the rows to read, at least one
     fn read_query(keys: &[Self::ReadKey]) -> K;
+
+    /// For a table that declares an order, this row's placement value as an ordered SCAN's `UNDER` names it,
+    /// `sensor = 7`; none for any other table ([F168](../../../docs/src/features/bench-ordered-scans.md))
+    fn placement_clause(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A value as SHQL writes it, for a dataset row's placement clause
+/// ([F168](../../../docs/src/features/bench-ordered-scans.md))
+///
+/// A placement field of a dataset table that declares an order is one of these.
+pub trait ShqlLiteral {
+    /// The value as a SHQL literal
+    fn shql_literal(&self) -> String;
+}
+
+/// Numbers and booleans are written as they display
+macro_rules! displayed_literal {
+    ($($ty:ty),*) => {
+        $(
+            impl ShqlLiteral for $ty {
+                fn shql_literal(&self) -> String {
+                    self.to_string()
+                }
+            }
+        )*
+    };
+}
+
+displayed_literal!(u8, u16, u32, u64, u128, i8, i16, i32, i64, i128, bool);
+
+impl ShqlLiteral for String {
+    /// A string single quoted, a quote inside it written twice
+    fn shql_literal(&self) -> String {
+        format!("'{}'", self.replace('\'', "''"))
+    }
+}
+
+impl ShqlLiteral for char {
+    /// A char as a string of itself
+    fn shql_literal(&self) -> String {
+        self.to_string().shql_literal()
+    }
+}
+
+impl ShqlLiteral for uuid::Uuid {
+    /// A uuid as its hyphenated string
+    fn shql_literal(&self) -> String {
+        self.to_string().shql_literal()
+    }
+}
+
+impl<T: ShqlLiteral> ShqlLiteral for Option<T> {
+    /// A value, or null
+    fn shql_literal(&self) -> String {
+        self.as_ref().map_or_else(|| "null".to_owned(), ShqlLiteral::shql_literal)
+    }
 }
 
 /// Something called back with the row type of a table named at runtime

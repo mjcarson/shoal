@@ -47,6 +47,36 @@ pub struct Item {
     pub description: String,
 }
 
+/// A sensor's reading a day, kept in day order under its sensor: a declared order, which
+/// `dataset-ordered/Reading.csv` loads and the bench's ordered arms read a sensor at a time
+/// ([F168](../../../docs/src/features/bench-ordered-scans.md))
+#[derive(
+    Debug,
+    Archive,
+    Serialize,
+    Deserialize,
+    serde::Deserialize,
+    Clone,
+    ShoalUnsortedTable,
+    PartialEq,
+    DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "Catalog", dataset, spread = 1)]
+pub struct Reading {
+    /// The sensor, which places its partition
+    #[shoal(partition, place)]
+    pub sensor: u64,
+    /// The day, which orders a sensor's partitions
+    #[shoal(partition, order)]
+    pub day: u32,
+    /// What the sensor read, which an entry covers
+    #[shoal(cover)]
+    pub value: i64,
+    /// A note no entry covers
+    pub note: String,
+}
+
 /// A review of an item, sorted by who wrote it
 #[derive(
     Debug,
@@ -100,6 +130,8 @@ pub struct Catalog {
     pub audit: EphemeralUnsortedTable<Audit>,
     /// Images of the items, as objects
     pub images: Bucket<Images>,
+    /// Sensors' readings, in day order under each sensor, appended after the bucket (F168)
+    pub readings: PersistentUnsortedTable<Reading, FileSystem>,
 }
 
 /// Names the bucket the catalog keeps item images in

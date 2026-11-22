@@ -79,7 +79,9 @@ so every shard starts working, on `streams` tasks that each take the next tablet
 ### The scan arm
 
 Since [F161](bench-listings.md) `--list-buckets` makes such an arm of a bucket's listings too, `list/{Bucket}`, and the
-`scan` event lists a bucket `--event-table` names.
+`scan` event lists a bucket `--event-table` names. Since [F168](bench-ordered-scans.md) `--order-tables` makes one of a
+declared table's ordered scans, `order/{Table}[/rows]`, a placement value at a time, and the `scan` event reads a
+declared table in order.
 
 `--scan-tables Big,Keyword` makes one arm a table, after every object arm, each with every
 `--scan-streams` value: `scan/Big/none`, or `scan/Big/c18/none` when the streams are named. An arm

@@ -48,12 +48,14 @@ fn key_clone(fields: &[(Ident, syn::Type)]) -> proc_macro2::TokenStream {
 /// * `partition_fields` - The partition key fields (ident, type)
 /// * `sort_fields` - The sort key fields (ident, type), empty for an unsorted table
 /// * `opted_in` - Whether the table asked for `dataset`
+/// * `placement` - The placement fields of a table that declares an order (F168)
 pub fn add(
     stream: &mut proc_macro2::TokenStream,
     name: &Ident,
     partition_fields: &[(Ident, syn::Type)],
     sort_fields: &[(Ident, syn::Type)],
     opted_in: bool,
+    placement: Option<&[(Ident, syn::Type)]>,
 ) {
     // the name the table is refused or visited under
     let table_name = name.to_string();
@@ -114,6 +116,19 @@ pub fn add(
             },
         )
     };
+    // a declared order's placement value as an ordered SCAN names it, each field a SHQL literal (F168)
+    let placement_clause = placement.map(|fields| {
+        let parts = fields.iter().map(|(ident, ty)| {
+            let field = ident.to_string();
+            quote! { format!("{} = {}", #field, <#ty as ::shoal::shared::dataset::ShqlLiteral>::shql_literal(&self.#ident)) }
+        });
+        quote! {
+            /// This row's placement value as an ordered SCAN's `UNDER` names it
+            fn placement_clause(&self) -> Option<String> {
+                Some([#(#parts),*].join(", "))
+            }
+        }
+    });
     // the row reads itself, inserts itself, and is read back by its keys
     stream.extend(quote! {
         #[automatically_derived]
@@ -145,6 +160,8 @@ pub fn add(
             fn read_query(keys: &[Self::ReadKey]) -> K {
                 #read_query_body
             }
+
+            #placement_clause
         }
 
         #[automatically_derived]

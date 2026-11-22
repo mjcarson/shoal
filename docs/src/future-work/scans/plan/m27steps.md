@@ -106,13 +106,16 @@ nodes:
       - integration: { text: "A cluster answers no ordered page before wire 22 and answers one after", test: "shoal/tests/cluster_fixture.rs::a_cluster_answers_no_ordered_page_before_its_activation", status: met }
   - id: "F168"
     title: "F168 The bench's ordered kind"
+    status: done
     needs: ["F167"]
-    docs: ["../performance.md"]
+    docs: ["../../../features/bench-ordered-scans.md"]
     description:
       why: "No bench arm drives an ordered scan, so W7's budget cannot be measured beside one and the exit has nothing to run."
       what: "`shoaladm bench` drives ordered scans of a declared table's placement values as arms of their own and beside another arm by the `scan` event."
     acceptance:
-      - integration: "An ordered kind drives a declared table's ordered scans and records its pages, and a spec naming none keeps its digest"
+      - integration: { text: "A spec naming no ordered table keeps its digest, and one naming one gains an arm of entries and one of rows", test: "shoal-loadgen/src/spec.rs::a_spec_naming_no_ordered_table_keeps_its_digest", status: met }
+      - integration: { text: "An ordered kind reads a placement value the preload wrote a scan, in entries and in rows, and the event's one scan does too", test: "examples/bench_dataset/tests/scans.rs::an_order_kind_reads_placement_values_in_order", status: met }
+      - integration: { text: "A run of ordered arms writes a capture of each", test: "examples/bench_dataset/tests/objects.rs::an_ordered_run_writes_a_capture", status: met }
   - id: "F169"
     title: "F169 SHQL's ordered SCAN and shoalctl"
     status: done

@@ -1945,6 +1945,13 @@ cargo test -p shoal --test ordered_scans
 # (refusing an undeclared table) and `QuerySupport::parse_ordered`, read by `Shoal::ordered_text`; shoalctl pages it
 cargo test -p shoal-proto --lib an_ordered_scan
 cargo test -p shoal --test ordered_scans shql_scan_under
+# and the bench's ordered kind (F168): `--order-tables <Table>` arms `order/{Table}[/rows][/c{n}]/none` of ordered scans of
+# one placement value after another, drawn from the preload's rows (`DatasetRow::placement_clause`, `ShqlLiteral`,
+# `TableSource::placements`), `--order-rows` for whole rows; the `scan` event reads a declared table in order. bench-dataset's
+# declared `Reading` loads from `dataset-ordered/`
+cargo test -p shoal-loadgen --lib a_spec_naming_no_ordered_table_keeps_its_digest
+cargo test -p bench-dataset --test scans an_order_kind_reads_placement_values_in_order
+cargo test -p bench-dataset --test objects an_ordered_run_writes_a_capture
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_ordered_scan a_cluster_answers_no_ordered_page
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
