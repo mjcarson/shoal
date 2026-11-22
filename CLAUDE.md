@@ -1906,6 +1906,9 @@ cargo test -p shoal-proto --lib -- ordered_key cover:: shared::order::
 cargo test -p shoal-derive
 cargo test -p shoal --test declared_order
 cargo test -p shoal-client-check
+# a standalone start hands every intent log a crash left rotated to the compactor at its own generation, in order, and never
+# removes one itself (Resolved #435): a child killed with its rows logged, its log renamed as a rotation's, then two starts
+cargo test -p shoal --test persistent_unsorted_table a_replayed_inactive_log_survives_the_next_restart
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

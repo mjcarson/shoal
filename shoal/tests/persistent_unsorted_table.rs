@@ -1151,3 +1151,105 @@ async fn an_archive_pass_stopped_inside_an_archive_loses_nothing() -> Result<(),
     pool.exit()?;
     Ok(())
 }
+
+/// The number of rows the replayed-log test writes before its child is killed
+const REPLAYED_ROWS: usize = 64;
+
+/// The child half of [`a_replayed_inactive_log_survives_the_next_restart`]
+///
+/// Starts a server on its parent's dir, inserts rows, waits for every acknowledgement, announces
+/// itself and hangs, so its parent kills it with every row in its intent logs and none compacted.
+/// Ignored by default since it never returns on its own.
+#[tokio::test]
+#[ignore]
+async fn a_replayed_inactive_log_child() -> Result<(), TestError> {
+    // get the dir our parent picked for us
+    let dir = std::env::var(utils::CRASH_DIR_VAR).expect("crash test dir not set");
+    let conf = utils::build_crash_config(std::path::Path::new(&dir), 0);
+    let (client, _pool) = utils::start_with_conf::<TestDb>(conf).await?;
+    // every row acknowledged, so it is in an intent log on disk
+    for index in 0..REPLAYED_ROWS {
+        client
+            .send_one(TestRecord::new(format!("replayed_{index}"), "survives two starts".to_owned()))
+            .await?;
+    }
+    // tell our parent so it can kill us before anything is compacted
+    println!("{}", utils::CRASH_READY_LINE);
+    use std::io::Write;
+    std::io::stdout().flush().unwrap();
+    std::future::pending::<()>().await;
+    unreachable!()
+}
+
+/// An intent log a crash left rotated and uncompacted is still durable after the next start
+///
+/// A start replays every inactive log a crash left behind, a rotation whose compaction never ran, into
+/// memory before the log it opens ([item 435](../../docs/src/appendix/known-issues.md)). The rows it
+/// replays reach no archive and no log but that inactive one, so the start must not remove it before
+/// they are compacted: a second start, clean or not, would find them in neither. The child is killed
+/// with every row in its active log, which this renames to an inactive one, the disk a crash between a
+/// rotation and its compaction leaves; then a server starts and exits cleanly, and a second must still
+/// read every row.
+#[tokio::test]
+async fn a_replayed_inactive_log_survives_the_next_restart() -> Result<(), TestError> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    // a child that acknowledges every row and is killed before any is compacted
+    let temp_dir = utils::test_dir();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_replayed_inactive_log_child", "--ignored", "--nocapture"])
+        .env(utils::CRASH_DIR_VAR, temp_dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn the child");
+    let stdout = child.stdout.take().unwrap();
+    let ready = BufReader::new(stdout)
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.trim() == utils::CRASH_READY_LINE);
+    child.kill().expect("Failed to kill the child");
+    child.wait().expect("Failed to reap the child");
+    assert!(ready, "the child never acknowledged its rows");
+    // every shard's active log becomes the inactive log of a rotation whose compaction never ran
+    let intents = temp_dir.path().join("TestRecord").join("intents");
+    let mut renamed = 0;
+    for entry in std::fs::read_dir(&intents).expect("the table's intent logs").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(shard) = name.strip_suffix("-active") {
+            std::fs::rename(entry.path(), intents.join(format!("{shard}-inactive-5"))).unwrap();
+            renamed += 1;
+        }
+    }
+    assert!(renamed > 0, "the child left no active log to rename");
+    // a server replays them and exits cleanly, every row read back first
+    let read_back = |client: shoal::client::Shoal<TestDbClient>| async move {
+        let mut found = 0;
+        for index in 0..REPLAYED_ROWS {
+            // a get of a row that is not there does not succeed
+            match client
+                .send_one(TestRecordGet::new(vec![format!("replayed_{index}")]))
+                .await
+            {
+                Ok(response) => {
+                    if response.access::<TestRecord>()?.is_some_and(|rows| !rows.is_empty()) {
+                        found += 1;
+                    }
+                }
+                Err(shoal::client::Errors::QueryDidNotSucceed { .. }) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok::<usize, TestError>(found)
+    };
+    let conf = || utils::build_crash_config(temp_dir.path(), 0);
+    let (client, pool) = utils::start_with_conf::<TestDb>(conf()).await?;
+    assert_eq!(read_back(client).await?, REPLAYED_ROWS, "the first start lost rows");
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // and a second start still reads every one of them
+    let (client, pool) = utils::start_with_conf::<TestDb>(conf()).await?;
+    let found = read_back(client).await?;
+    pool.exit()?;
+    assert_eq!(found, REPLAYED_ROWS, "rows replayed from an inactive log were lost at the next start");
+    Ok(())
+}

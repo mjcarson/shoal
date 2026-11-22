@@ -734,6 +734,7 @@
   - [430. A scan's answer with no body gave its connection's place back before it was written](appendix/resolved/empty-answers-hold-their-place.md)
   - [433. A run's trailer whose footer offset and length overflowed when summed was read, not refused](appendix/resolved/run-trailer-overflow.md)
   - [434. An order index's polls met stalls of about 100 µs: europa's memory, not the index](appendix/resolved/memory-wide-stalls.md)
+  - [435. A standalone start removed the intent logs a crash left rotated before they were compacted](appendix/resolved/replayed-intent-logs-compacted.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

@@ -93,10 +93,16 @@ deletes its log too.
 
 ~~Note that inactive logs are deleted *immediately after replay*, before the forced compaction
 that follows. A crash in that window loses their contents, since the state exists only in memory
-at that point.~~ **No longer true.** Every log is deleted only after every log has been replayed,
+at that point.~~ ~~**No longer true.** Every log is deleted only after every log has been replayed,
 which is the fourth phase below. A crash part way through recovery now leaves all of them on disk
 and recovery starts over. Changed by
-[item 31](../appendix/resolved/multi-log-recovery.md).
+[item 31](../appendix/resolved/multi-log-recovery.md).~~ Item 31 moved the deletion after every
+replay, but the forced compaction that followed compacted the active log alone, so a replayed
+inactive log's rows were in no archive and no log, and the next start lost them
+([item 435](../appendix/resolved/replayed-intent-logs-compacted.md)). **Since then a start removes
+no inactive log**: it replays each at its own generation and hands it to the compactor as that
+generation's job, in order, the active log after them, and only the compaction that archived a
+log's rows removes it. A crash before then replays it again.
 
 ## The three-phase replay
 
@@ -107,7 +113,7 @@ phase 1  read every log once, in generation order, collecting each log's entries
          and unioning the partition keys their Update intents name
 phase 2  load every collected key exactly once, skipping any key already held
 phase 3  replay every log's entries, in the same generation order
-phase 4  delete the inactive logs
+phase 4  hand each inactive log to the compactor as its generation's job (Resolved #435)
 ```
 
 `.../storage/fs.rs`, `read_intents`
@@ -368,8 +374,9 @@ turns on, and the reason recovery is phased rather than per-log.
   though still only as a log event rather than a metric — nothing scrapes it.
 - ~~The unsorted replay path panics rather than skipping an unresolvable update.~~ It warns,
   counts and skips.
-- ~~Inactive logs are deleted before the forced compaction that persists their contents.~~ They
-  are deleted only after every log has been replayed.
+- ~~Inactive logs are deleted before the forced compaction that persists their contents.~~ ~~They
+  are deleted only after every log has been replayed.~~ They are compacted, each as its own
+  generation's job, and removed by that compaction ([item 435](../appendix/resolved/replayed-intent-logs-compacted.md)).
 - Nothing aggregates the per-shard recovery counts into one number for a pool.
 - Durability is only as good as the filesystem underneath. btrfs silently falls back to
   buffered IO for a misaligned O_DIRECT write instead of returning `EINVAL`, so an alignment

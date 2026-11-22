@@ -339,7 +339,7 @@ impl<D: ShoalDatabase> StorageSupport for NoStorage<D> {
     /// * `memory_usage` - The memory usage for this shard
     #[allow(async_fn_in_trait)]
     async fn read_intents<P: IntentReadSupport<R> + PartitionSupport, R: PartitionKeySupport>(
-        &self,
+        &mut self,
         _conf: &Conf,
         _generation: u64,
         _partitions: &mut ResidentPartitions<MaybeLoaded<P>>,

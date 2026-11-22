@@ -82,7 +82,8 @@ phase 1  read every log once, in generation order, collecting each log's entries
          unioning the partition keys their Update intents name
 phase 2  load every collected key exactly once, skipping any key already held
 phase 3  replay every log's entries, in the same generation order
-phase 4  delete the inactive logs
+phase 4  delete the inactive logs   (since Resolved #435: hand each to the compactor as its
+         generation's job, which removes it once its rows are archived)
 ```
 
 Three things fall out of the ordering rather than from any new check:
@@ -91,10 +92,13 @@ Three things fall out of the ordering rather than from any new check:
   That is the fix — structural, not a guard.
 - **Each partition is loaded once**, because the keys are a `HashSet` unioned across all logs.
   That is the memory double-count gone.
-- **Inactive logs are deleted only after every replay succeeds.** Previously each was removed
+- ~~**Inactive logs are deleted only after every replay succeeds.**~~ Previously each was removed
   the moment it was replayed, so a crash part way through recovery could lose an entire
   generation that had been deleted but whose successors had not yet been applied. Now a crash
-  mid-recovery leaves every log in place and recovery starts over.
+  mid-recovery leaves every log in place and recovery starts over. **Since
+  [Resolved #435](replayed-intent-logs-compacted.md) a start removes no inactive log at all**: a
+  replayed log's rows are in memory and no archive, so removing it after the replay lost them at
+  the next start. Each is compacted by its own generation's job, which removes it.
 
 `IntentReadSupport::scan` was split accordingly. It used to both decide what to load and load
 it; it is now a synchronous `scan_keys` that only names partition keys, and the loading lives in
@@ -121,9 +125,10 @@ compactions, so the memory this saves is small and the I/O it costs is not.
   partition writes an archive copy into the partition map, and an archive copy is by definition
   older than any intent still sitting in a log. If a future change reintroduces per-log loading
   — for streaming, for memory, for anything — it reintroduces this defect.
-- **Inactive logs are deleted only after every replay has succeeded.** Recovery must be
-  restartable from scratch at any point until it has finished, because a crash during recovery
-  is not a rare case; it is the case recovery exists for.
+- ~~**Inactive logs are deleted only after every replay has succeeded.**~~ **An inactive log is
+  removed only by the compaction that archived its rows** ([Resolved #435](replayed-intent-logs-compacted.md)).
+  Recovery must be restartable from scratch at any point until those compactions have run, because
+  a crash during recovery is not a rare case; it is the case recovery exists for.
 - **A partition key is loaded at most once per recovery.** The keys are unioned across all logs
   before anything is loaded, and `load_scanned` skips a key already present. Both halves matter:
   the union keeps `memory_usage` honest, the skip keeps a newer copy from being replaced by an

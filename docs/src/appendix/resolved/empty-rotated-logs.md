@@ -42,7 +42,8 @@ the compactor a zero length log on every restart, and `compact_if_needed`
 anything in it.
 
 The accumulation was bounded by an unrelated piece of code rather than by design: recovery
-deletes every inactive log it finds once it has replayed them (`.../storage/fs.rs:522-529`), so
+deleted every inactive log it found once it had replayed them (`.../storage/fs.rs:522-529`;
+since [Resolved #435](replayed-intent-logs-compacted.md) it hands each to the compactor instead), so
 each restart cleared the previous leftover and created its own. One file was on disk at a time,
 not one per restart — but it was on disk from every shutdown to the next startup, and it was
 always the wrong signal.

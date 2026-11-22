@@ -938,10 +938,16 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
     /// Replays any inactive intent logs (from prior compaction cycles that
     /// did not complete) in generation order, then replays the active log.
     ///
+    /// An inactive log is a rotation whose compaction never ran, so its rows are in no archive: it is
+    /// replayed at its own generation and handed to the compactor as that generation's job, which
+    /// removes it once its rows are archived, and the active log takes the generation after the last
+    /// of them. Removing it here instead lost every row it held at the next start
+    /// ([Resolved #435](../../../../docs/src/appendix/resolved/replayed-intent-logs-compacted.md)).
+    ///
     /// # Arguments
     ///
     /// * `conf` - A Shoal config
-    /// * `generation` - The generation to replay these intents as
+    /// * `generation` - The generation to replay the active log as when no inactive log is left
     /// * `partitions` - The map of partitions to load intents into
     /// * `memory_usage` - The memory usage for this shard
     #[allow(async_fn_in_trait)]
@@ -950,7 +956,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         skip(self, conf, partitions, memory_usage)
     )]
     async fn read_intents<P: IntentReadSupport<R> + PartitionSupport, R: PartitionKeySupport>(
-        &self,
+        &mut self,
         conf: &Conf,
         generation: u64,
         partitions: &mut ResidentPartitions<MaybeLoaded<P>>,
@@ -974,34 +980,41 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         let intent_dir = table_conf.get_intent_path(R::name());
         // find any inactive intent logs left by interrupted compactions
         let inactive_logs = find_inactive_intent_logs(&intent_dir, &self.shard_name);
-        // our active log is always replayed last, after every generation before it
+        // our active log is always replayed last, at the generation after every inactive one, so a
+        // rotation never takes a name a log still waiting for its compaction holds
         let active_path = intent_dir.join(format!("{}-active", self.shard_name));
-        // build the full ordered list of logs to recover
-        let mut paths: Vec<&PathBuf> = inactive_logs.iter().map(|(_, path)| path).collect();
-        paths.push(&active_path);
+        let active_generation = inactive_logs
+            .last()
+            .map_or(generation, |(last, _)| last.saturating_add(1).max(generation));
+        // build the full ordered list of logs to recover, each with the generation it was written in
+        let mut paths: Vec<(&PathBuf, u64)> =
+            inactive_logs.iter().map(|(gen, path)| (path, *gen)).collect();
+        paths.push((&active_path, active_generation));
         // read every log up front, since replaying one and then loading a partition
         // for the next would drop that log straight over what we just replayed
         let mut to_load = HashSet::with_capacity(1000);
         let mut logs = Vec::with_capacity(paths.len());
-        for path in paths {
+        for (path, log_generation) in paths {
             // log that we are recovering an intent log
             event!(Level::INFO, msg = "Recovering", path = path.to_str());
             // read this logs entries and note what they need loaded
             let reads = self
                 .read_intent_log::<P, R>(path, &mut to_load, &mut stats)
                 .await?;
-            logs.push(reads);
+            logs.push((reads, log_generation));
         }
         // load every partition our intents named exactly once, before any replay
         self.load_scanned::<P, R>(to_load, partitions, memory_usage)
             .await?;
-        // now replay every log in generation order over those partitions
-        for reads in logs {
+        // now replay every log in generation order over those partitions, each partition stamped
+        // with the generation of the log its last intent came from, so only that log's compaction
+        // marks it evictable
+        for (reads, log_generation) in logs {
             for read in reads {
                 // apply this intent, skipping it if it was never fully committed
                 if let Err(err) = <P as IntentReadSupport<R>>::replay(
                     &read,
-                    generation,
+                    log_generation,
                     partitions,
                     memory_usage,
                     &mut stats,
@@ -1013,14 +1026,21 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
                 }
             }
         }
-        // only now that every log has been replayed is it safe to drop any of them,
-        // since a crash part way through this has to be able to start over
+        // every inactive log is compacted by a job of its own generation, in order, ahead of the active
+        // log's, which the start's rotation hands on next: its rows are in no archive, so it is the
+        // compactor that removes it once they are, and a crash before then replays it again
         for (gen, inactive_path) in &inactive_logs {
-            // delete this inactive log now that its intents have been replayed
-            glommio::io::remove(inactive_path).await?;
-            // log that we have finished recovering an intent log
-            event!(Level::INFO, msg = "Replayed and removed", gen);
+            self.intent_tx
+                .send(CompactionJob::IntentLog {
+                    path: inactive_path.clone(),
+                    generation: *gen,
+                })
+                .await?;
+            // log that an intent log was replayed and handed on to be compacted
+            event!(Level::INFO, msg = "Replayed and handed to compaction", gen);
         }
+        // and the active log rotates as the generation after them
+        self.generation = active_generation;
         Ok(stats)
     }
 

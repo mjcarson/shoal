@@ -1075,7 +1075,7 @@ pub trait StorageSupport: Sized {
     /// * `memory_usage` - The memory usage for this node
     #[allow(async_fn_in_trait)]
     async fn read_intents<T: IntentReadSupport<R> + PartitionSupport, R: PartitionKeySupport>(
-        &self,
+        &mut self,
         conf: &Conf,
         generation: u64,
         partitions: &mut ResidentPartitions<MaybeLoaded<T>>,

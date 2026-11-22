@@ -26,10 +26,20 @@ nodes:
       - integration: { text: "A declared table's identity is its placement's tablet above its whole key's low bits, the same from a row and from its key, and frozen; every undeclared table's hash is unchanged", test: "shoal/tests/declared_order.rs::a_declared_identity_places_a_value_in_its_tablets", status: met }
       - integration: { text: "Every row's entry reads back as its fields, live and archived alike, and an ordered scan's bounds cover exactly its placement's entries", test: "shoal/tests/declared_order.rs::an_entry_reads_back_as_its_rows_fields", status: met }
       - unit: { text: "A client with no engine compiles a declared table and its ordered scan", test: "shoal-client-check/tests/client_half.rs::a_client_compiles_a_declared_order_and_its_scan", status: met }
+  - id: "I435"
+    title: "Item 435: a standalone start removed the intent logs a crash left rotated before they were compacted"
+    status: done
+    needs: ["m27-plan"]
+    docs: ["../../../appendix/resolved/replayed-intent-logs-compacted.md"]
+    description:
+      why: "A start replayed every inactive log into memory and removed it, so its rows were in no archive and no log, and every one was gone at the next start; a standalone index rebuilt from that replay would have been wrong too."
+      what: "A start replays each inactive log at its own generation and hands it to the compactor as that generation's job, in order, so only a compaction removes a log."
+    acceptance:
+      - integration: { text: "Rows replayed from a log a crash left rotated read back after the next start", test: "shoal/tests/persistent_unsorted_table.rs::a_replayed_inactive_log_survives_the_next_restart", status: met }
   - id: "F164"
     title: "F164 The order index kept at apply"
     status: in-progress
-    needs: ["F163"]
+    needs: ["F163", "I435"]
     docs: ["../declared-order.md#the-order-index"]
     description:
       why: "F162's index is wired to nothing: no apply puts an entry, no compaction commits one, and two keys of one identity in a tablet still share a partition silently."
