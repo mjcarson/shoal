@@ -1722,6 +1722,22 @@ where
                     let remembered = state.borrow_mut().dedup.get(&command.request).copied();
                     match remembered {
                         Some(remembered) if remembered.digest == command.digest() => {
+                            // a retry of a write refused for a reason no compactor judges is kept out of
+                            // the archives as the write it repeats was, or the compactor folds the row
+                            // every copy refused: a declared table's collision or bound (F164), a stripe
+                            // commit's placement (F88) (Resolved #436)
+                            if matches!(
+                                remembered.result.kind,
+                                ResultKind::Refused(
+                                    ConditionRefusal::KeyCollision
+                                        | ConditionRefusal::OrderEntry
+                                        | ConditionRefusal::Placement
+                                )
+                            ) {
+                                if let Some(replication) = self.replication.as_ref() {
+                                    replication.wal.exclude(group, log_id.index);
+                                }
+                            }
                             Some(ApplyOutcome::Duplicate(remembered.result))
                         }
                         // the object layer alone writes a bucket's generated tables, and derives a

@@ -791,35 +791,110 @@ where
         let Some(values) = self.placements.get(table).filter(|values| !values.is_empty()) else {
             return client_end(started, false, 0, 0, Some(format!("{table} has no placement value the preload wrote")));
         };
-        // a placement value drawn by the seed, and the statement that reads it
+        // a placement value drawn by the seed, read whole
         #[allow(clippy::cast_possible_truncation)]
         let at = (seed % values.len() as u64) as usize;
-        let query = format!("SCAN {table} UNDER {}{}", values[at], if rows { " ROWS" } else { "" });
+        let (mut pages, mut read) = (0u64, 0u64);
+        let outcome = self.order_value_client(table, &values[at], rows, started, clock, seconds, &mut pages, &mut read).await;
+        match outcome {
+            Ok(finished) => client_end(started, finished, pages, read, None),
+            Err(failure) => client_end(started, false, pages, read, Some(failure)),
+        }
+    }
+
+    /// Read every placement value of a declared table the preload wrote in its order, one after another from one a
+    /// seed draws, through a client's ordered scans: the scan event's read of a declared table, which a table's
+    /// scan beside a load is the size of (M27's exit)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The declared table
+    /// * `rows` - Whether it reads whole rows rather than entries
+    /// * `seed` - What draws the value it begins at
+    /// * `clock` - The arm's clock
+    /// * `seconds` - The arm's windows
+    pub async fn order_every_client(
+        &self,
+        table: &str,
+        rows: bool,
+        seed: u64,
+        clock: &Arc<ArmClock>,
+        seconds: &Arc<Mutex<Vec<Window>>>,
+    ) -> ScanEnd {
+        let started = Instant::now();
+        let Some(values) = self.placements.get(table).filter(|values| !values.is_empty()) else {
+            return client_end(started, false, 0, 0, Some(format!("{table} has no placement value the preload wrote")));
+        };
+        // every value once, from one the seed draws, each read whole before the next
+        #[allow(clippy::cast_possible_truncation)]
+        let first = (seed % values.len() as u64) as usize;
+        let (mut pages, mut read) = (0u64, 0u64);
+        for turn in 0..values.len() {
+            let value = &values[(first + turn) % values.len()];
+            match self.order_value_client(table, value, rows, started, clock, seconds, &mut pages, &mut read).await {
+                Ok(true) => {}
+                Ok(false) => return client_end(started, false, pages, read, None),
+                Err(failure) => return client_end(started, false, pages, read, Some(failure)),
+            }
+        }
+        client_end(started, true, pages, read, None)
+    }
+
+    /// Read one placement value of a declared table whole through a client's ordered scan, a page of its entries or
+    /// rows at a time, each recorded in the arm's windows, and say whether it was read to its end before the arm's
+    /// clock ran out
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The declared table
+    /// * `value` - The placement value, as an ordered SCAN's `UNDER` names it
+    /// * `rows` - Whether it reads whole rows rather than entries
+    /// * `started` - When the read this is part of began
+    /// * `clock` - The arm's clock
+    /// * `seconds` - The arm's windows
+    /// * `pages` - The pages read so far, added to
+    /// * `read` - The entries or rows read so far, added to
+    ///
+    /// # Errors
+    ///
+    /// Why a value could not be read: its statement not bound, its scan not started, or a page refused.
+    #[allow(clippy::too_many_arguments)]
+    async fn order_value_client(
+        &self,
+        table: &str,
+        value: &str,
+        rows: bool,
+        started: Instant,
+        clock: &Arc<ArmClock>,
+        seconds: &Arc<Mutex<Vec<Window>>>,
+        pages: &mut u64,
+        read: &mut u64,
+    ) -> Result<bool, String> {
+        // the statement that reads it, through the client of the scans' pages
+        let query = format!("SCAN {table} UNDER {value}{}", if rows { " ROWS" } else { "" });
         let Some(client) = self.page_client() else {
-            return client_end(started, false, 0, 0, Some("no member to read an ordered scan through".to_string()));
+            return Err("no member to read an ordered scan through".to_string());
         };
         let builder = match client.ordered_text(&query) {
             Ok((builder, _)) => builder.copies(self.copies.client_prefer()),
-            Err(error) => return client_end(started, false, 0, 0, Some(format!("{query} could not be bound: {error:?}"))),
+            Err(error) => return Err(format!("{query} could not be bound: {error:?}")),
         };
         let mut running = match builder.start().await {
             Ok(running) => running,
-            Err(error) => return client_end(started, false, 0, 0, Some(format!("{query} could not start: {error:?}"))),
+            Err(error) => return Err(format!("{query} could not start: {error:?}")),
         };
         let kind = OpKind::Supplied(Arc::from(SCAN_KIND));
         let alone = self.alone();
-        let (mut pages, mut read, mut bytes) = (0u64, 0u64, 0u64);
+        let mut bytes = 0u64;
         loop {
             // a scan stopped part way is dropped, which cancels the pages it has in flight
             if !clock.live() {
-                return client_end(started, false, pages, read, None);
+                return Ok(false);
             }
             let asked = Instant::now();
             match running.next_page(ORDERED_PAGE).await {
-                None => return client_end(started, true, pages, read, None),
-                Some(Err(error)) => {
-                    return client_end(started, false, pages, read, Some(format!("a page of {query} was refused: {error:?}")));
-                }
+                None => return Ok(true),
+                Some(Err(error)) => return Err(format!("a page of {query} was refused: {error:?}")),
                 Some(Ok(page)) => {
                     let waited = asked.elapsed();
                     let stats = running.stats();
@@ -831,16 +906,17 @@ where
                         ..PageFigures::default()
                     };
                     bytes = stats.bytes;
+                    let first = *pages == 0;
                     record(seconds, clock, |window| {
                         window.record(&kind, Outcome::Ok(waited));
                         let scan = window.scan_mut();
                         scan.page(&alone, &figures);
-                        if pages == 0 {
+                        if first {
                             scan.first_page_us.push(micros(started.elapsed()));
                         }
                     });
-                    pages += 1;
-                    read += count;
+                    *pages += 1;
+                    *read += count;
                 }
             }
         }

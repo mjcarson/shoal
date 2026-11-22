@@ -57,6 +57,16 @@ path = "src/bin/m26_node.rs"
 name = "m26"
 path = "src/bin/m26.rs"
 
+# M27's exit's node: the product's node serving SeriesLab, the program its side cluster's inventory names
+[[bin]]
+name = "m27-node"
+path = "src/bin/m27_node.rs"
+
+# M27's exit's admin program: every shoaladm command for SeriesLab, the bench among them
+[[bin]]
+name = "m27"
+path = "src/bin/m27.rs"
+
 [features]
 # the node's loop profile, an attribution build for O140 (`shoal-core`'s `loop-profile`)
 loop-profile = ["shoal/loop-profile"]

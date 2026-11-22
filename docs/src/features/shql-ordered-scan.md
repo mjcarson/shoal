@@ -56,6 +56,9 @@ and shoalctl so a person can browse a placement value as a program reads one.
 
 - **An ordered `SCAN` names every placement field once**, and a bound every order field once.
 - **A table that declares no order refuses one by name**, through `ShoalUnsortedTable::shql_ordered`'s default.
+- **A table's `SCAN` refuses a statement naming `UNDER`**, never reads one as a whole table's scan, and **each row of a
+  page of whole rows is held to its own identity** ([Resolved #440](../appendix/resolved/ordered-scan-review-edges.md)).
+- **A keyword is sliced off where it was found** ([Resolved #437](../appendix/resolved/ordered-scan-keyword-whitespace.md)).
 
 ## Performance
 
@@ -68,6 +71,8 @@ A statement binds once, then reads as F167's scan does.
 | `an_ordered_scan_names_its_placement_and_bounds` (`shoal-proto/src/shared/queries/parser/tests.rs`) | `UNDER`, `FROM`, `TO`, `ROWS` or a limit is read otherwise, a value converts wrong, or `is_ordered_scan` tells another statement for one |
 | `an_ordered_scan_that_cannot_be_bound_is_refused_where_written` (`parser/tests.rs`) | A range, several values, a field twice, a `WHERE`, an aggregate or an empty clause is parsed |
 | `shql_scan_under_reads_a_placement_value_in_order` (`shoal/tests/ordered_scans.rs`) | A statement's entries or rows differ from the model's in order, a limit or a spread's merge, or a field of another role, one left out, a value its field cannot hold or an unknown table is bound |
+| `an_ordered_scans_keyword_after_unicode_whitespace_never_panics` (`parser/tests.rs`) | A keyword after an ideographic or no-break space panics the parser ([Resolved #437](../appendix/resolved/ordered-scan-keyword-whitespace.md)) |
+| `an_integer_past_an_i64_is_a_u64` (`parser/tests.rs`) | A `u64` value past an i64 cannot be named ([Resolved #440](../appendix/resolved/ordered-scan-review-edges.md)) |
 
 ## Related
 

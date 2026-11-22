@@ -45,8 +45,10 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
 - **The read** (`PageTask::read_ordered`). Admitted as any scan's page, on the executor hosting its tablet, its copy
   judged by its group on a cluster ([F152](cluster-scan-pages.md)). A tablet marked for its entries to be made again
   ([F165](order-index-carried.md)) is refused `Unavailable` at admission and ends the page where it stood if it is marked
-  during it. The index is read 256 entries a step (32 for whole rows), each step's index pages read off the device
-  counted as the page's work and paced by the device after the step (`OrderIndex::pace`, its archive map's). Entries are
+  during it, a step read across the mark let go (since [Resolved #438](../appendix/resolved/ordered-page-steps-held-to-their-work.md)).
+  The index is read 256 entries a step (32 for whole rows), each step's index pages read off the device
+  counted as the page's work and paced by the device after the step (`OrderIndex::pace`, its archive map's), each
+  removal it passed over 64 bytes of work, and every step offering its core up (Resolved #438). Entries are
   gathered into chunks of a step's bytes, each drawn from the scan budget before it is made
   (`tables/walk/ordered.rs`). For whole rows each entry's partition is walked alone, a walk of the one key, through the
   same walk, pacing, budget and floors as any scan page's tablet (`walk_span`), its rows through the page's row spec.
@@ -94,7 +96,9 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
 - **An ordered page reads one tablet, its bounds that tablet's**, and its position is always an encoding its bounds
   hold.
 - **No entry is handed out before its page validated whole**, and entries go out strictly ascending.
-- **A marked tablet is never read by an ordered page.**
+- **A marked tablet is never read by an ordered page**, nor a step's entries handed out once it was marked as they were
+  read.
+- **Everything a step passed over is the page's work, and every step offers its core up** (Resolved #438).
 - **`ORDERED_LAYOUT_VERSION` moves with any change to an `OrderedEntry`'s archived bytes or its chunk's root.**
 - **A cluster grants bit 7 only once wire 22 is activated**, and a node ends a connection that sends kind 3 ungranted.
 
@@ -118,6 +122,7 @@ entry. Their figures on the lab are taken at M27's exit.
 | `an_ordered_page_that_cannot_be_served_is_refused_by_name` (`ordered_pages.rs`) | A wrong fingerprint, an undeclared or unknown table, two tablets or bounds in another tablet is answered |
 | `an_ordered_page_needs_the_tables_scan_grant` (`ordered_pages.rs`) | A principal granted reads and writes alone reads an ordered page |
 | `an_ordered_page_on_a_connection_not_granted_one_ends_it` (`ordered_pages.rs`) | Bit 7 is granted without scans, or an ungranted connection's ordered page is read |
+| `a_page_passing_over_removals_is_held_to_its_work` (`ordered_pages.rs`) | A page passes over a range of removals whatever its work ([Resolved #438](../appendix/resolved/ordered-page-steps-held-to-their-work.md)) |
 
 ## Related
 

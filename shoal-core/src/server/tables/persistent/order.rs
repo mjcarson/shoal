@@ -116,8 +116,8 @@ where
             // a resident partition says itself whose it is: a live row of another key is a collision
             Some(partition) => match partition.order_entry(old_key, old_cover) {
                 Ok(true) if old_key != key => InsertJudged::Collision,
-                Ok(true) if old_cover == cover => InsertJudged::Unchanged,
-                // a live row of this key whose cover moved, or a tombstone: the entry is put
+                // a live row of this key, whatever its cover, or a tombstone: the entry is put, so a copy
+                // whose index fell behind its rows is mended by its next write (Resolved #436)
                 Ok(_) => InsertJudged::Put,
                 // a stored row past its bound was never kept, so this key's entry is put over it
                 Err(_) => InsertJudged::Put,
@@ -317,8 +317,8 @@ where
         match updated {
             Err(error) => UpdateJudged::TooLong(error),
             Ok(false) => UpdateJudged::Unchanged,
-            Ok(true) if cover == old_cover => UpdateJudged::Unchanged,
-            // the encoding is the key's, which an update cannot change: only its cover moved
+            // the encoding is the key's, which an update cannot change, put again with its cover whether it
+            // moved or not, so a copy whose index fell behind its rows is mended (Resolved #436)
             Ok(true) => {
                 key.clear();
                 key.extend_from_slice(old_key);

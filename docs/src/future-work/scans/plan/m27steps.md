@@ -127,9 +127,80 @@ nodes:
     acceptance:
       - unit: { text: "An ordered `SCAN` parses its placement, bounds, rows and limit, and a clause that cannot be bound is refused where it is written", test: "shoal-proto/src/shared/queries/parser/tests.rs::an_ordered_scan_names_its_placement_and_bounds", status: met }
       - integration: { text: "SHQL's ordered `SCAN` answers a placement value's entries or rows in order as text, and is refused by name for a field of another role, one left out or a table that declares no order", test: "shoal/tests/ordered_scans.rs::shql_scan_under_reads_a_placement_value_in_order", status: met }
+  - id: "I436"
+    title: "Item 436: a declared table's order index fell behind its archives across a merge that died, a re-handed segment and a retried refusal"
+    status: done
+    needs: ["F165"]
+    docs: ["../../../appendix/resolved/order-index-follows-its-merges.md"]
+    description:
+      why: "A merge committed the index after its archives were seen, so a replayed delete found no row to name its entry, and a refusal's repeat reached an archive."
+      what: "A merge puts and removes its partitions' entries at its generation and commits them before its archives are seen, every applied write puts its entry, and a refusal's repeat is excluded."
+    acceptance:
+      - integration: { text: "A merge that dies once its archives are seen leaves an index agreeing with its rows", test: "shoal/tests/ordered_index.rs::a_merge_that_dies_after_its_archives_leaves_the_index_with_them", status: met }
+      - integration: { text: "A colliding insert repeated under one identity reaches no copy's archives", test: "shoal/tests/cluster_fixture.rs::a_declared_tables_copies_keep_their_indexes_at_apply", status: met }
+  - id: "I437"
+    title: "Item 437: an ordered SCAN's keyword after Unicode whitespace panicked its parser"
+    status: done
+    needs: ["F169"]
+    docs: ["../../../appendix/resolved/ordered-scan-keyword-whitespace.md"]
+    description:
+      why: "A keyword found past Unicode whitespace was sliced past ASCII whitespace alone, inside a character."
+      what: "The clause skips what its finder skipped and checks the keyword is there before slicing it."
+    acceptance:
+      - unit: { text: "A keyword after an ideographic or no-break space is read or refused, never a panic", test: "shoal-proto/src/shared/queries/parser/tests.rs::an_ordered_scans_keyword_after_unicode_whitespace_never_panics", status: met }
+  - id: "I438"
+    title: "Item 438: an ordered page's removals were no work, and a step read across a mark was handed out"
+    status: done
+    needs: ["F166"]
+    docs: ["../../../appendix/resolved/ordered-page-steps-held-to-their-work.md"]
+    description:
+      why: "A range of removals was read to its end whatever the page's work, offering no core, and a mark set during a step's read let its entries out."
+      what: "A removal passed over is 64 bytes of work, every step offers its core, and a step read across a mark is let go."
+    acceptance:
+      - integration: { text: "A page passing over 2,990 removals ends at its work, and its pages read on to the live entries", test: "shoal/tests/ordered_pages.rs::a_page_passing_over_removals_is_held_to_its_work", status: met }
+  - id: "I439"
+    title: "Item 439: a client's ordered scan read a failed tablet as finished, dropped a page's entries, read at levels of their own, and sent bounds no node takes"
+    status: done
+    needs: ["F167"]
+    docs: ["../../../appendix/resolved/ordered-stream-edges.md"]
+    description:
+      why: "The merge read a tablet whose scan failed as finished, a page's error dropped what it gathered, each tablet resolved its own level, and long bounds were refused by every node."
+      what: "A tablet's error ends the scan after what a page gathered, the level is resolved once and carried, and bounds are cut to an encoding's most."
+    acceptance:
+      - integration: { text: "Bounds from a 3,000 byte name are cut to an encoding's most and cover the same entries", test: "shoal/tests/declared_order.rs::an_ordered_scans_long_bounds_are_cut_to_an_encodings_most", status: met }
+  - id: "I440"
+    title: "Item 440: five edges of the declared order"
+    status: done
+    needs: ["F169"]
+    docs: ["../../../appendix/resolved/ordered-scan-review-edges.md"]
+    description:
+      why: "An ordered statement read as a table's scan, a u64 past an i64 refused, an SHQL row's group trusted, a field named as the derive's locals, and the pending marks saved out of order."
+      what: "Each refused, read, held or renamed, and the marks saved one at a time."
+    acceptance:
+      - integration: { text: "A table's scan refuses an ordered statement", test: "shoal/tests/ordered_scans.rs::shql_scan_under_reads_a_placement_value_in_order", status: met }
+      - unit: { text: "A literal past an i64 that a u64 holds is a value", test: "shoal-proto/src/shared/queries/parser/tests.rs::an_integer_past_an_i64_is_a_u64", status: met }
+      - integration: { text: "A table with fields named reader, encoding and cover compiles and reads back", test: "shoal/tests/declared_order.rs::fields_named_as_the_derives_locals_read_back", status: met }
+  - id: "I441"
+    title: "Item 441: a get, an update or a delete of a key refused as a collision reaches the other key's partition"
+    needs: ["F164"]
+    docs: ["../../../appendix/known-issues.md#441-a-get-an-update-or-a-delete-of-a-key-refused-as-a-collision-reaches-the-other-keys-partition"]
+    description:
+      why: "Those commands carry only a partition's identity, so a key refused as a collision is answered, changed or deleted as the key it collided with."
+      what: "A declared table's get, update and delete carry their key's encoding, held to the row at every read and apply: a wire change."
+  - id: "I442"
+    title: "Item 442: a spread's ordered scan held a page's default a tablet"
+    status: done
+    needs: ["F167"]
+    docs: ["../../../appendix/resolved/ordered-spread-shares-its-pages.md"]
+    description:
+      why: "Every tablet of a spread asked pages of a mebibyte, so a value over 4,096 tablets could hold 8 GiB in its client."
+      what: "Pages of entries share 16 MiB between a spread's tablets, at least 16 KiB each."
+    acceptance:
+      - unit: { text: "A wide spread's tablets ask their share, and a caller's size or whole rows are kept", test: "shoal-client/src/client/scans/ordered.rs::a_spreads_tablets_share_their_pages", status: met }
   - id: "m27-review"
     title: "M27's review and sweep"
-    needs: ["F165", "F168", "F169"]
+    status: done
+    needs: ["F165", "F168", "F169", "I436", "I437", "I438", "I439", "I440", "I442"]
     docs: ["../whats-left-todo.md#finishing-m27"]
     description:
       why: "Nothing has read M27's whole change as one, for defects or for what a client or a peer could reach through it."

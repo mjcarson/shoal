@@ -617,6 +617,10 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     fields: HashMap<u64, ArchiveEntry>,
     /// The partitions that were pruned and so must be dropped from our archive map
     removals: Vec<u64>,
+    /// For a declared table, the entries the job in progress held before it and holds in what it writes, which
+    /// it puts and removes before its archives are seen
+    /// ([Resolved #436](../../../../../../docs/src/appendix/resolved/order-index-follows-its-merges.md))
+    merged_order: MergedOrder,
     /// The map intents of the job in progress, framed and not yet written to the intent log
     ///
     /// Written only once the archive holding the records they name is synced
@@ -662,6 +666,84 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     order_merges: Option<glommio::task::JoinHandle<()>>,
     /// The row type this table contains
     row_kind: PhantomData<R>,
+}
+
+/// How long a merge's following of its partitions in its table's order index holds its core before it gives it up,
+/// the index's own step ([Resolved #436](../../../../../../docs/src/appendix/resolved/order-index-follows-its-merges.md))
+const ORDER_FOLLOW_STEP: Duration = Duration::from_micros(20);
+
+/// What a declared table's merge learned of its partitions' entries, kept in buffers reused from job to job so a
+/// job of thousands of partitions allocates nothing once warm (Resolved #436)
+#[derive(Default)]
+struct MergedOrder {
+    /// The generation the job in progress puts its entries at and commits through, none for a job that keeps no index
+    generation: Option<u64>,
+    /// The encoding each partition the job read held before it, by partition: where it lies in `old_bytes`
+    old: HashMap<u64, std::ops::Range<usize>>,
+    /// Those encodings, back to back
+    old_bytes: Vec<u8>,
+    /// The entry each record the job writes holds: its partition, and where its encoding and its cover end in
+    /// `new_bytes`, each beginning where the one before it ends
+    new: Vec<(u64, usize, usize)>,
+    /// Those encodings and covers, back to back
+    new_bytes: Vec<u8>,
+    /// Where an entry is encoded before it is kept
+    encoding: Vec<u8>,
+    /// Where its cover is encoded
+    cover: Vec<u8>,
+}
+
+impl MergedOrder {
+    /// Begin a job at a generation, nothing of another job's kept but the buffers' room
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - The job's generation
+    fn begin(&mut self, generation: u64) {
+        // the generation, and every buffer emptied
+        self.generation = Some(generation);
+        self.old.clear();
+        self.old_bytes.clear();
+        self.new.clear();
+        self.new_bytes.clear();
+    }
+
+    /// Keep the entry a partition's old record holds, if it holds a live row
+    ///
+    /// # Arguments
+    ///
+    /// * `encoder` - The table's encoder of an archived record
+    /// * `record` - The record, verified
+    /// * `partition` - Its partition
+    fn keep_old(&mut self, encoder: super::map::OrderEncodeFn, record: &[u8], partition: u64) {
+        // encoded into the scratch, then kept where its encodings lie
+        self.encoding.clear();
+        self.cover.clear();
+        if let Ok(true) = encoder(record, partition, &mut self.encoding, &mut self.cover) {
+            let start = self.old_bytes.len();
+            self.old_bytes.extend_from_slice(&self.encoding);
+            self.old.insert(partition, start..self.old_bytes.len());
+        }
+    }
+
+    /// Keep the entry a record the job writes holds, if it holds a live row
+    ///
+    /// # Arguments
+    ///
+    /// * `encoder` - The table's encoder of an archived record
+    /// * `record` - The record
+    /// * `partition` - Its partition
+    fn keep_new(&mut self, encoder: super::map::OrderEncodeFn, record: &[u8], partition: u64) {
+        // encoded into the scratch, then kept after the entries before it
+        self.encoding.clear();
+        self.cover.clear();
+        if let Ok(true) = encoder(record, partition, &mut self.encoding, &mut self.cover) {
+            self.new_bytes.extend_from_slice(&self.encoding);
+            let encoding_end = self.new_bytes.len();
+            self.new_bytes.extend_from_slice(&self.cover);
+            self.new.push((partition, encoding_end, self.new_bytes.len()));
+        }
+    }
 }
 
 /// How many times an order index's commit is tried before its job fails for good
@@ -710,6 +792,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             stretch: FieldsStretch::default(),
             fields: HashMap::new(),
             removals: Vec::with_capacity(capacity),
+            merged_order: MergedOrder::default(),
             staged: Vec::new(),
             jobs_rx: KeptReceiver::new(jobs_rx),
             backlog: VecDeque::new(),
@@ -821,13 +904,18 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // its record is not read, and its old chain stays in `olds`, which its write hands the
         // map to retire ([O150](../../../../../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole))
         let mut entries: Vec<ChainEntry> = Vec::with_capacity(self.changes.len());
+        // whether this table keeps an order index its merge follows, read once (Resolved #436)
+        let keeps_order = self.map.order().is_some();
         for (partition, intents) in &self.changes {
             // a partition the map does not name has nothing to read
             let Some(chain) = self.olds.get(partition) else {
                 continue;
             };
-            // a partition its first intent replaces whole is never read
-            if intents.first().is_some_and(T::replaces_whole) {
+            // a partition its first intent replaces whole is never read, but a declared table's that the job
+            // deletes: a live row's encoding is its key's, the same before and after, and only a delete can
+            // take its entry away, which the merge removes by what the row was (Resolved #436)
+            let declared_delete = keeps_order && intents.iter().any(T::deletes);
+            if intents.first().is_some_and(T::replaces_whole) && !declared_delete {
                 self.phases.skipped += 1;
                 continue;
             }
@@ -857,6 +945,15 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         while let Some(read) = reads.next().await {
             // every record verified against its checksum as it is read
             let (partition, base, fragments) = read?;
+            // a declared table's entry the partition held, read from its base, whose key fields are its own
+            if let Some(encoder) = self.map.order_encoder().filter(|_| keeps_order) {
+                self.merged_order.keep_old(encoder, &base, partition);
+            }
+            // a partition its first intent replaces whole is folded from its intents alone, its record read
+            // above for its entry only
+            if self.changes.get(&partition).and_then(|intents| intents.first()).is_some_and(T::replaces_whole) {
+                continue;
+            }
             // load this partitions data
             let archived = <T as RkyvSupport>::access(&base)?;
             // deserialize this partition
@@ -1000,6 +1097,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         order.sort_unstable_by_key(|(key, _, _)| *key);
         // whether this job makes fields records beside the whole records it writes, read once (F155)
         let keeps_fields = T::KEEPS_FIELDS_APART && self.map.writes_fields();
+        // and the encoder of the entries it follows its table's order index by, if the index is open (Resolved #436)
+        let order_encoder = self.map.order_encoder().filter(|_| self.map.order().is_some());
         // write all of our compacted partitions to disk, each a whole partition or a fragment
         for (key, partition, fragment) in order {
             if fragment {
@@ -1043,6 +1142,10 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // serialize this partition as the records it is written in: one, or a base and the
             // pieces a large sorted one's rows continue in, each at most a record's bound
             let records = partition.into_records(self.max_record_bytes)?;
+            // a declared table's entry the record holds, live or none (Resolved #436)
+            if let (Some(encoder), Some(record)) = (order_encoder, records.first()) {
+                self.merged_order.keep_new(encoder, record, key);
+            }
             // written back to back, each a record of its size, its checksum and its bytes, and
             // the intent naming them staged for the intent log once they are durable
             let chain = write_records(
@@ -1104,11 +1207,19 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // from their archive copies instead of rewriting every partition this compactor has
         // ever loaded
         self.phases.write += started.elapsed();
+        // a declared table's index made to follow what this job merged, and committed before any of its
+        // archives can be seen: an index ahead of its archives is one a replay leaves as it is, and one
+        // behind them is one a replay cannot mend (Resolved #436)
+        self.commit_merged_order().await?;
         // flush our current writers
         self.sync_job().await?;
         // add the archive entries for the data we just synced, each over what the map held and each
         // with the fields record the job wrote beside it (F155)
         repoint_whole(&self.map, &mut self.entries, &mut self.fields, &self.olds);
+        // the fixture dies here, its archives synced and its map repointed, its job not yet done (Resolved #436)
+        crate::server::replication::install::crash_point::hit(
+            crate::server::replication::install::CrashPoint::MergeSynced,
+        );
         // and the chains a fragment was appended to, and the partitions written in pieces
         for chain in self.chains.drain(..) {
             let old = self.olds.get(&chain.base.key);
@@ -1262,6 +1373,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>,
         >,
     {
+        // the generation a declared table's merged entries are put and committed at, and nothing left of
+        // another job's (Resolved #436)
+        self.merged_order.begin(generation);
         // read and sort this intent log, which writes nothing and so can be tried again
         let truncated = self
             .sort_intent_log(&path)
@@ -1365,6 +1479,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>,
         >,
     {
+        // the generation a declared table's merged entries are put and committed at, and nothing left of
+        // another job's (Resolved #436)
+        self.merged_order.begin(generation);
         let started = Instant::now();
         self.phases.frames = frames.len() as u64;
         // a merge a test failed fails as an unreadable segment's does, before reading anything
@@ -2515,6 +2632,78 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             }
         }
         Ok(more)
+    }
+
+    /// Make a declared table's index follow what the job in progress merged, and commit it before any of
+    /// the job's archives can be seen ([Resolved #436](../../../../../../docs/src/appendix/resolved/order-index-follows-its-merges.md))
+    ///
+    /// Every partition the job writes has its entry put, and one it held before and holds no more, or
+    /// holds under another encoding, has its old entry removed, at the job's generation, as its writes'
+    /// applies put them: so the index follows the archives whichever of a merge and an apply of the same
+    /// write comes first, as a repair's re-handed segments let them. A job that keeps no index does
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// An entry the index refuses, or a commit that fails every try: the job fails before its archives
+    /// are seen.
+    async fn commit_merged_order(&mut self) -> Result<(), ServerError> {
+        // the job's entries put and removed, then committed through its generation before its archives are synced
+        // and its map repointed
+        let followed = self.follow_merged_order().await?;
+        let Some(generation) = followed else {
+            return Ok(());
+        };
+        self.commit_order(super::order_index::Through::Generation(generation))
+            .await
+            .map_err(|failure| match failure {
+                JobFailure::Retry(error) | JobFailure::Fatal(error) => error,
+            })
+    }
+
+    /// Put and remove the entries a declared table's job merged, at its generation, in steps that give the core
+    /// up, and say the generation to commit through, none for a job that keeps no index (Resolved #436)
+    ///
+    /// # Errors
+    ///
+    /// An entry the index refuses.
+    async fn follow_merged_order(&mut self) -> Result<Option<u64>, ServerError> {
+        let Some(generation) = self.merged_order.generation.take() else {
+            return Ok(None);
+        };
+        let Some(order) = self.map.order() else {
+            return Ok(None);
+        };
+        let refused = |error| ServerError::GlommioGeneric(format!("a merge's order entry was refused: {error:?}"));
+        let MergedOrder { old, old_bytes, new, new_bytes, .. } = &mut self.merged_order;
+        // every partition the job wrote, its entry put, and one it held before under another encoding removed,
+        // each at the job's generation, as its writes' applies put them, in steps that give the core up once they
+        // have held it ORDER_FOLLOW_STEP, so a merge of thousands of partitions never holds its shard
+        let mut since = Instant::now();
+        let mut start = 0;
+        for (at, (key, encoding_end, cover_end)) in new.iter().copied().enumerate() {
+            let (encoding, cover) = (&new_bytes[start..encoding_end], &new_bytes[encoding_end..cover_end]);
+            start = cover_end;
+            if let Some(before) = old.remove(&key) {
+                if old_bytes[before.clone()] != *encoding {
+                    order.remove(&old_bytes[before], generation).map_err(refused)?;
+                }
+            }
+            order.put(encoding, key, cover, generation).map_err(refused)?;
+            if at % 16 == 15 && since.elapsed() >= ORDER_FOLLOW_STEP {
+                glommio::executor().yield_task_queue_now().await;
+                since = Instant::now();
+            }
+        }
+        // and every one it held and holds no more, deleted, removed
+        for (at, (_, before)) in old.drain().enumerate() {
+            order.remove(&old_bytes[before], generation).map_err(refused)?;
+            if at % 16 == 15 && since.elapsed() >= ORDER_FOLLOW_STEP {
+                glommio::executor().yield_task_queue_now().await;
+                since = Instant::now();
+            }
+        }
+        Ok(Some(generation))
     }
 
     /// Commit the table's order index's entries of every generation this job made durable, once its

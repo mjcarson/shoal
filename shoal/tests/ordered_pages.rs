@@ -380,6 +380,58 @@ async fn a_covering_page_reads_no_partition() -> Result<(), TestError> {
     Ok(())
 }
 
+/// A range of nothing but removals is held to its page's work: a page passing over a sensor's deleted days ends
+/// at its work with where it got to, and the pages after it read on to the live days, every one once
+/// ([Resolved #438](../../docs/src/appendix/resolved/ordered-page-steps-held-to-their-work.md))
+#[tokio::test]
+async fn a_page_passing_over_removals_is_held_to_its_work() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_config(&temp_dir)).await?;
+    // sensor 9's 3,000 days, every one deleted but the last ten
+    let mut model = Model::new();
+    for day in 0..3_000u32 {
+        let row = reading(9, day, i64::from(day));
+        client.send_one(row.clone()).await?;
+        model.insert((9, day), row);
+    }
+    for day in 0..2_990u32 {
+        client.send_one(ReadingDelete::new(9, day)).await?;
+        model.remove(&(9, day));
+    }
+    // a page of a few KiB of work passes over the removals a step at a time and ends at its work
+    let spec = bounds(9, None, false);
+    let tablet = spec.tablet().expect("a tablet");
+    let (mut entries, mut position, mut pages, mut ended_at_work) = (Vec::new(), Vec::new(), 0, 0);
+    loop {
+        let mut page = ordered_page(&spec, TableId::of("Reading"), &position, 64);
+        page.work = 4 << 10;
+        let (answer, body) = client.ask_scan_page(&page).await?;
+        answer.check_against(&page, page.body_bound()).expect("the answer is its page's");
+        let read = OrderedPage::read(body, &expect_of(&answer), &spec.from(&position), &spec.upper)
+            .expect("an ordered page a client reads");
+        entries.extend(read.into_entries().expect("its entries"));
+        pages += 1;
+        if answer.ended == ScanEnded::Work {
+            ended_at_work += 1;
+        }
+        match answer.cursor() {
+            Some(cursor) => {
+                assert!(cursor.position > position, "a page moved its range back or nowhere");
+                position = cursor.position;
+            }
+            None => {
+                assert!(answer.finished(&page).contains(tablet), "a page left no cursor and did not finish");
+                break;
+            }
+        }
+        assert!(pages < 1_000, "the pages never finished the range");
+    }
+    assert_eq!(entries, expected(&model, 9, 0..3_000));
+    assert!(ended_at_work >= 2, "{pages} pages, {ended_at_work} ended at their work");
+    pool.exit()?;
+    Ok(())
+}
+
 /// A page of whole rows hands its range's rows out in the index's order, each read where it lies, before
 /// a restart and after one
 #[tokio::test]

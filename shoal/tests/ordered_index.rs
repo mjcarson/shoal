@@ -538,3 +538,72 @@ fn a_search_for_two_colliding_days() {
         .collect();
     println!("COLLIDING = ({}, {})", days[0], days[1]);
 }
+
+/// The readings the merge crash row writes before its second child deletes them
+const MERGE_CRASH_ROWS: u64 = 400;
+
+/// The child half of [`a_merge_that_dies_after_its_archives_leaves_the_index_with_them`]: its first run writes
+/// every reading and stops cleanly; its second deletes them one after another until a merge dies past its sync
+#[tokio::test]
+#[ignore]
+async fn a_merge_that_dies_after_its_archives_leaves_the_index_with_them_child() -> Result<(), TestError> {
+    let dir = std::env::var(utils::CRASH_DIR_VAR).expect("crash test dir not set");
+    let mut conf = utils::build_crash_config(std::path::Path::new(&dir), 0);
+    // its logs rotate every few writes, so a merge runs soon after the deletes begin
+    conf.storage.default.filesystem.latency_sensitive.intent_log_size = 4 << 10;
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf).await?;
+    if std::env::var("ORDER_MERGE_CRASH_DELETES").is_err() {
+        // the first run: every reading, then a clean stop that leaves them archived
+        for at in 0..MERGE_CRASH_ROWS {
+            client.send_one(reading(at % 4, (at / 4) as u32, at as i64)).await?;
+        }
+        pool.exit()?;
+        return Ok(());
+    }
+    // the second: what its start replays merged first, then the point armed and the readings deleted until
+    // a merge dies past its archives' sync
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    shoal::server::replication::install::crash_point::arm(shoal::server::replication::install::CrashPoint::MergeSynced);
+    for at in 0..MERGE_CRASH_ROWS {
+        client.send_one(ReadingDelete::new(at % 4, (at / 4) as u32)).await?;
+    }
+    // a merge that has not died yet dies at the next rotation
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.send_one(reading(9, 0, 0)).await?;
+        client.send_one(ReadingDelete::new(9, 0)).await?;
+    }
+}
+
+/// A merge that dies once its archives are synced and its map repointed, before it reports itself done,
+/// leaves an index that agrees with the rows its archives hold, every deleted reading's entry gone with it
+/// ([Resolved #436](../../docs/src/appendix/resolved/order-index-follows-its-merges.md))
+///
+/// Before the fix a job committed the index after its archives were seen, so a death between them left the
+/// deleted rows' entries behind, and a start's replay, which loads a deleted partition to read its entry
+/// from, finds the partition already gone from the archives.
+#[tokio::test]
+async fn a_merge_that_dies_after_its_archives_leaves_the_index_with_them() -> Result<(), TestError> {
+    use std::process::Command;
+    let temp_dir = utils::test_dir();
+    let run = |deletes: bool| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "a_merge_that_dies_after_its_archives_leaves_the_index_with_them_child", "--ignored", "--nocapture"])
+            .env(utils::CRASH_DIR_VAR, temp_dir.path())
+            .stdout(std::process::Stdio::null());
+        if deletes {
+            command.env("ORDER_MERGE_CRASH_DELETES", "1");
+        }
+        command.status().expect("the child runs")
+    };
+    assert!(run(false).success(), "the first child did not write its readings");
+    let died = run(true);
+    assert_eq!(died.code(), Some(137), "the second child did not die at the armed point: {died:?}");
+    // started again on what it left, its index agrees with its rows
+    let (_client, pool) = utils::start_with_conf::<IndexDb>(utils::build_crash_config(temp_dir.path(), 0)).await?;
+    let checked = check(&pool)?;
+    assert!(checked.declared && checked.agrees(), "{checked:?}");
+    pool.exit()?;
+    Ok(())
+}

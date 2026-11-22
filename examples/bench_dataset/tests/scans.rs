@@ -424,13 +424,22 @@ async fn an_order_kind_reads_placement_values_in_order() {
         );
         assert_eq!(summary.kinds[SCAN_KIND].failed(), 0);
     }
-    // one ordered scan, as the scan event runs one of a declared table
+    // one ordered scan, as an ordered arm runs them
     let seconds = Arc::new(Mutex::new(Vec::new()));
     let end = scans
         .order_once_client("Reading", false, 3, &ArmClock::start(Duration::from_secs(30)), &seconds)
         .await;
     assert!(end.finished && end.failure.is_none(), "{:?}", end.failure);
     assert_eq!(end.partitions, 100);
+    // and every sensor's days in turn, entries and whole rows, as the scan event reads a declared table
+    for rows in [false, true] {
+        let seconds = Arc::new(Mutex::new(Vec::new()));
+        let end = scans
+            .order_every_client("Reading", rows, 3, &ArmClock::start(Duration::from_secs(60)), &seconds)
+            .await;
+        assert!(end.finished && end.failure.is_none(), "{:?}", end.failure);
+        assert_eq!(end.partitions, 600, "rows {rows}");
+    }
     pool.exit().expect("the node stops");
 }
 

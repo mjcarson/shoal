@@ -243,6 +243,12 @@ pub enum CrashPoint {
     /// Not an install point, so not in [`CrashPoint::ALL`]
     /// ([Resolved #159](../../../../docs/src/appendix/resolved/map-ahead-of-archive.md)).
     MidCompaction = 9,
+    /// A compaction pass's archives are synced and its map repointed, so its rows are what its table
+    /// reads, and it has not reported itself done
+    ///
+    /// Not an install point, so not in [`CrashPoint::ALL`]
+    /// ([Resolved #436](../../../../docs/src/appendix/resolved/order-index-follows-its-merges.md)).
+    MergeSynced = 10,
 }
 
 impl CrashPoint {
@@ -258,7 +264,7 @@ impl CrashPoint {
     ];
 
     /// Every point a name can arm: the install's, then the checkpoint write's, then the compactor's
-    pub const NAMED: [CrashPoint; 9] = [
+    pub const NAMED: [CrashPoint; 10] = [
         CrashPoint::BeforePending,
         CrashPoint::PendingWritten,
         CrashPoint::MidInstall,
@@ -268,6 +274,7 @@ impl CrashPoint {
         CrashPoint::AfterCleanup,
         CrashPoint::SidecarWritten,
         CrashPoint::MidCompaction,
+        CrashPoint::MergeSynced,
     ];
 
     /// The name the fixture arms a point by
@@ -284,6 +291,7 @@ impl CrashPoint {
             CrashPoint::AfterCleanup => "after_cleanup",
             CrashPoint::SidecarWritten => "sidecar_written",
             CrashPoint::MidCompaction => "mid_compaction",
+            CrashPoint::MergeSynced => "merge_synced",
         }
     }
 

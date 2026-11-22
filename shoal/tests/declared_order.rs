@@ -74,6 +74,26 @@ pub struct Doc {
     pub size: Option<u32>,
 }
 
+/// A declared table whose fields are named as the derive's own locals were, each of which a field's local
+/// once shadowed ([Resolved #440](../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "OrderDb", spread = 1)]
+pub struct Shadowed {
+    /// A placement field named as the encoding's reader was
+    #[shoal(partition, place)]
+    pub reader: u64,
+    /// An order field named as the encoding was
+    #[shoal(partition, order)]
+    pub encoding: u32,
+    /// A covered field named as the covered bytes were
+    #[shoal(cover)]
+    pub cover: u16,
+    /// A covered field after it, read from those bytes
+    #[shoal(cover)]
+    pub after: i8,
+}
+
 /// The schema every row here belongs to
 #[db]
 pub struct OrderDb {
@@ -83,6 +103,8 @@ pub struct OrderDb {
     pub placed: PersistentUnsortedTable<Placed, FileSystem>,
     /// The documents, spread
     pub docs: PersistentUnsortedTable<Doc, FileSystem>,
+    /// A table whose fields are named as the derive's locals
+    pub shadowed: PersistentUnsortedTable<Shadowed, FileSystem>,
 }
 
 /// A reading of a sensor and a day
@@ -210,6 +232,38 @@ fn an_entry_reads_back_as_its_rows_fields() {
     long.title = "t".repeat(400);
     let refused = long.order_entry(long.get_partition_key(), &mut key, &mut cover).expect_err("too long");
     assert!(refused.to_string().contains("covered fields"), "{refused}");
+}
+
+/// A declared table whose fields are named `reader`, `encoding` and `cover` reads its entries back as any
+/// other does ([Resolved #440](../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
+#[test]
+fn fields_named_as_the_derives_locals_read_back() {
+    let row = Shadowed { reader: 3, encoding: 9, cover: 513, after: -2 };
+    let (mut key, mut cover) = (Vec::new(), Vec::new());
+    assert!(row.order_entry(row.get_partition_key(), &mut key, &mut cover).expect("an entry"));
+    let entry = Shadowed::decode_entry(&key[ORDER_TABLET_BYTES..], &cover).expect("it reads back");
+    assert_eq!((entry.reader, entry.encoding, entry.cover, entry.after), (3, 9, 513, -2));
+}
+
+/// An ordered scan's bounds past an encoding's most are cut to it, and cover the same entries: a name longer than
+/// an entry may hold bounds no entry past it, as its cut does ([Resolved #439](../../docs/src/appendix/resolved/ordered-stream-edges.md))
+#[test]
+fn an_ordered_scans_long_bounds_are_cut_to_an_encodings_most() {
+    let long = "n".repeat(3_000);
+    let scan = DocScan::under(DocPlacement { tenant: "acme".to_string() })
+        .from(DocOrder { name: long.clone(), revision: 0 })
+        .to(DocOrder { name: format!("{long}z"), revision: 0 });
+    for tablet in scan.tablets() {
+        let (lower, upper) = scan.bounds(tablet);
+        assert!(lower.len() <= shoal::shared::order::MAX_ORDER_BOUND && upper.len() <= shoal::shared::order::MAX_ORDER_BOUND);
+        // an entry of the longest name an entry holds, under the cut name, is outside the range either way
+        let row = Doc { title: String::new(), ..doc("acme", &"n".repeat(900), 1) };
+        let (mut key, mut cover) = (Vec::new(), Vec::new());
+        row.order_entry(row.get_partition_key(), &mut key, &mut cover).expect("an entry");
+        if u16::from_be_bytes([key[0], key[1]]) == tablet {
+            assert!(key < lower, "an entry below the bounds is inside the cut ones");
+        }
+    }
 }
 
 /// An ordered scan's bounds cover exactly its placement value's entries between its order bounds

@@ -463,6 +463,9 @@ pub struct OrderIndex {
     chunks: RefCell<ChunkPool>,
     /// One commit at a time, the next waiting for it rather than skipping
     commits: Semaphore,
+    /// One save of the pending tablets at a time, so two never share the temp file or land out of order
+    /// ([Resolved #440](../../../../../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
+    marks: Semaphore,
     /// One install at a time: the runs computed, saved and installed together
     installs: Semaphore,
     /// Whether a merge is under way
@@ -526,6 +529,7 @@ impl OrderIndex {
             leaves: RefCell::new(LeafPool::new()),
             chunks: RefCell::new(ChunkPool::new()),
             commits: Semaphore::new(1),
+            marks: Semaphore::new(1),
             installs: Semaphore::new(1),
             merging: Cell::new(false),
             step: Cell::new(STEP),
@@ -706,11 +710,15 @@ impl OrderIndex {
     ///
     /// The marks could not be saved, and nothing may change their archives.
     pub async fn mark_pending(&self, tablets: &[u16]) -> Result<(), ServerError> {
-        let marked = {
-            let mut pending = self.pending.borrow_mut();
-            pending.extend(tablets.iter().copied());
-            pending.clone()
-        };
+        self.pending.borrow_mut().extend(tablets.iter().copied());
+        self.save_pending().await
+    }
+
+    /// Save the tablets marked as they stand once this save's turn comes, one save at a time, so the last
+    /// save is always of the newest set (Resolved #440)
+    async fn save_pending(&self) -> Result<(), ServerError> {
+        let _turn = self.marks.acquire_permit(1).await?;
+        let marked = self.pending.borrow().clone();
         pending::save(&self.dir, &self.pending_path(), &self.temp_pending_path(), &marked).await
     }
 
@@ -724,14 +732,13 @@ impl OrderIndex {
     ///
     /// The marks could not be saved; they stay, and the next open makes the tablets again.
     pub async fn clear_pending(&self, tablets: &[u16]) -> Result<(), ServerError> {
-        let marked = {
+        {
             let mut pending = self.pending.borrow_mut();
             for tablet in tablets {
                 pending.remove(tablet);
             }
-            pending.clone()
-        };
-        pending::save(&self.dir, &self.pending_path(), &self.temp_pending_path(), &marked).await
+        }
+        self.save_pending().await
     }
 
     /// Make some tablets' entries agree with what their archives hold: every map committed first, each

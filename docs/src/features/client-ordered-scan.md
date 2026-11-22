@@ -36,6 +36,12 @@ each tablet resumed past its own tablet's bytes and the rest of that encoding.
   tablet's scan. `resume_from` holds the token to the same scan, and each tablet's scan begins past its cursor, at its
   floors, held to the cluster the token was taken in.
 - **A limit** stops the merge, and bounds a tablet's page's rows to it.
+- **A page of entries asks its tablet's share** of 16 MiB unless its caller names a size, between 16 KiB and a page's
+  default, so a wide spread's pages together hold what one scan's would
+  ([Resolved #442](../appendix/resolved/ordered-spread-shares-its-pages.md)).
+- **A tablet's error ends the scan**, handed out after whatever a page gathered before it, and the scan reads every
+  tablet at one level, resolved by its first tablet's start and carried in its checkpoint; bounds are cut to an
+  encoding's most, which covers the same entries ([Resolved #439](../appendix/resolved/ordered-stream-edges.md)).
 
 ## Design choices
 
@@ -62,7 +68,9 @@ each tablet resumed past its own tablet's bytes and the rest of that encoding.
 - **A tablet's scan has one page in flight**, since its pages follow each other's positions; a spread's tablets are
   read in parallel.
 - **Each tablet's scan reads ahead** at most its pages in flight, so a merge holds at most a page a tablet beyond what it
-  handed out.
+  handed out: of entries a share of 16 MiB, of whole rows a page's default, which a wide spread's caller bounds with
+  `page` ([Resolved #442](../appendix/resolved/ordered-spread-shares-its-pages.md)).
+- **Each tablet's scan starts in turn**, so a wide spread's first entry waits for every start.
 - **A cluster's ordered scan needs a client routing by topology**, as every cluster scan does.
 - **Ascending only**, and its bounds name every order field
   ([todos](../appendix/todos.md#m27-the-rest-of-the-order-index)).
@@ -70,6 +78,7 @@ each tablet resumed past its own tablet's bytes and the rest of that encoding.
 ## Invariants to uphold
 
 - **No entry is handed out while a tablet not finished has none in hand.**
+- **A tablet's error ends the scan, and nothing counted as handed out is dropped with it.**
 - **Entries go out strictly ascending past their tablets' bytes**, and a scan that would hand one out of order ends.
 - **A checkpoint's every cursor is its own tablet's**, holding a position its tablet's bounds hold.
 - **A tablet's scan reads its one tablet**, so its pages are ordered pages of one tablet each.
@@ -92,6 +101,8 @@ exit beside the reference cell.
 | `an_ordered_scan_survives_a_copy_killed_under_it` (`cluster_fixture.rs`) | A copy killed part way loses or repeats an entry |
 | `an_ordered_scan_survives_a_move_of_its_tablet` (`cluster_fixture.rs`) | A move of the tablet's set onto a spare part way loses or repeats an entry |
 | `a_client_scans_a_declared_order` (`shoal-client-check/tests/client_half.rs`) | An ordered scan, its checkpoint or its whole rows need the engine to compile |
+| `a_spreads_tablets_share_their_pages` (`shoal-client/src/client/scans/ordered.rs`) | A wide spread's tablets each ask a page's default ([Resolved #442](../appendix/resolved/ordered-spread-shares-its-pages.md)) |
+| `an_ordered_scans_long_bounds_are_cut_to_an_encodings_most` (`shoal/tests/declared_order.rs`) | Bounds from a long order value are sent past an encoding's most ([Resolved #439](../appendix/resolved/ordered-stream-edges.md)) |
 
 ## Related
 

@@ -30,8 +30,10 @@ a schema-generic driver cannot pull one out of a row's read key.
 - **An arm** is ordered scans back to back, each of a value drawn by the arm's seed and round, read through
   `client.ordered_text`, a client routed by topology on a cluster, at the spec's copies (`order_once_client`). Every
   256 entries or rows are a page under the `scan` kind, and each finished scan a whole one, as a scan arm records them.
-- **The `scan` event**, when `--event-table` names a declared table the preload wrote values of, reads one value in
-  order rather than the table whole.
+- **The `scan` event**, when `--event-table` names a declared table the preload wrote values of, ~~reads one value in
+  order rather than the table whole~~ reads every value the preload wrote in turn, each in order, from one the seed
+  draws (`ScanDriver::order_every_client`), its entries or, with `--order-rows`, its whole rows, which `--order-rows`
+  names with an event table alone since M27's exit (2026-11-22).
 - **bench-dataset** gains `Reading`, a declared table appended to the catalog, and `dataset-ordered/Reading.csv`, six
   sensors' hundred days.
 
@@ -42,15 +44,18 @@ a schema-generic driver cannot pull one out of a row's read key.
   knows the placement fields.
 - **A page of 256**, counted by the merge's hand out rather than the node's pages, since an ordered scan's pages are
   each tablet's and its merge hands them out interleaved.
-- **The event reads one value**, not every value: a scan event is a scan beside a load, and one value is what an
-  ordered scan reads.
+- ~~**The event reads one value**, not every value: a scan event is a scan beside a load, and one value is what an
+  ordered scan reads.~~ **The event reads every value in turn** since M27's exit: a value of a realistic table is read
+  in a second or less, too short a window to judge W7's budget beside, and every value in turn is the size of a
+  table's scan beside a load, which every gate's exit before it judged.
 
 ## Alternatives rejected
 
 - **Placement values from the read keys**: a read key is the whole partition key, a tuple the driver cannot take
   apart generically.
 - **Every value of the table an arm round**: the arm measures one ordered scan, its seconds and its rate; reading
-  every value back to back is a scan of the table in placement order, which no client asks for.
+  every value back to back is a scan of the table in placement order, which no client asks for. The event does read
+  them so, as a load beside the cell, not as a measure of one scan.
 
 ## Limitations
 
@@ -73,7 +78,7 @@ The kind is what measures an ordered scan; its figures on the lab are M27's exit
 | Test | What breaks if the feature is reverted |
 | --- | --- |
 | `a_spec_naming_no_ordered_table_keeps_its_digest` (`shoal-loadgen/src/spec.rs`) | A spec naming none moves its digest or its arms, or one naming a table gains no arm of entries or of rows, or a bad name is taken |
-| `an_order_kind_reads_placement_values_in_order` (`examples/bench_dataset/tests/scans.rs`) | The preload keeps other placement values, an arm of entries or of rows reads other than a sensor's hundred days a scan, or the event's one scan does |
+| `an_order_kind_reads_placement_values_in_order` (`examples/bench_dataset/tests/scans.rs`) | The preload keeps other placement values, an arm of entries or of rows reads other than a sensor's hundred days a scan, or the event's read of every sensor in turn reads other than their 600 days, entries or rows |
 | `an_ordered_run_writes_a_capture` (`examples/bench_dataset/tests/objects.rs`) | `--order-tables` with `--order-rows` writes no capture of an arm of entries and one of rows |
 
 ## Related

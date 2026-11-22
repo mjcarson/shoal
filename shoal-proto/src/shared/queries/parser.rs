@@ -768,9 +768,13 @@ fn integer_number(input: &mut &str) -> winnow::Result<Value> {
         .try_map(|(sign, digits): (Option<&str>, &str)| {
             // rebuild the literal with its sign so we can parse it as one integer
             let int_str = format!("{}{}", sign.unwrap_or(""), digits);
-            // parse the literal, failing this branch if it does not fit in an i64
-            let value: i64 = int_str.parse().map_err(|_| InvalidNumber)?;
-            Ok::<Value, InvalidNumber>(Value::Number(serde_json::Number::from(value)))
+            // parse the literal as an i64, or past it as a u64, so a u64 field takes every value it holds,
+            // failing this branch only if it fits neither ([Resolved #440](../../../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
+            let number = match int_str.parse::<i64>() {
+                Ok(value) => serde_json::Number::from(value),
+                Err(_) => serde_json::Number::from(int_str.parse::<u64>().map_err(|_| InvalidNumber)?),
+            };
+            Ok::<Value, InvalidNumber>(Value::Number(number))
         })
         .parse_next(input)
 }
@@ -1726,10 +1730,18 @@ fn ordered_clause<'a>(
     original: &'a str,
     keyword: &str,
 ) -> Result<Vec<WhereClause>, ShqlParseError> {
-    // the keyword, then the first comparison and any after a comma
-    let _ = ws.parse_next(input);
+    // the keyword, past the same whitespace its caller looked past to find it, so the keyword's bytes are
+    // where its length is taken (Resolved #437); then the first comparison and any after a comma
+    *input = input.trim_start();
+    if !starts_with_keyword(input, keyword) {
+        return Err(ShqlParseError::at_position(
+            format!("Expected {keyword}"),
+            original.len() - input.len(),
+            original,
+        ));
+    }
     *input = &input[keyword.len()..];
-    let _ = ws.parse_next(input);
+    *input = input.trim_start();
     let mut clauses: Vec<WhereClause> = Vec::new();
     loop {
         let clause = comparison(input, original)?;

@@ -792,6 +792,11 @@ const ORDERED_STEP: u64 = 256;
 /// The entries an ordered page of whole rows reads its index by a step, each a walk of its partition
 const ORDERED_ROWS_STEP: u64 = 32;
 
+/// The work an ordered page counts for each removal its index's range passed over: a short entry's bytes,
+/// so a range of nothing but removals is held to the page's work as entries are
+/// ([Resolved #438](../../../../docs/src/appendix/resolved/ordered-page-steps-held-to-their-work.md))
+const ORDERED_REMOVAL_WORK: u64 = 64;
+
 /// How an ordered page's read of its tablet ended (F166)
 enum OrderedRead {
     /// Read to its upper bound
@@ -1274,6 +1279,14 @@ impl<D: ShoalDatabase> PageTask<D> {
                 event!(Level::WARN, msg = "an ordered page could not read its index", tablet, error = ?error);
                 break 'steps OrderedRead::Failed;
             }
+            // a tablet marked while the step read is read no further and the step's entries let go, since they
+            // may be entries its archives no longer hold (Resolved #438)
+            if index.is_pending(tablet) {
+                break 'steps OrderedRead::Pending;
+            }
+            // the removals the step passed over are the page's work as its entries are, so a range of nothing
+            // but removals ends at the page's work (Resolved #438)
+            page.work = page.work.saturating_add(range.removed.saturating_mul(ORDERED_REMOVAL_WORK));
             // the index's pages the step read off its device, counted as the page's work and paced after it
             let read_bytes = range.page_reads * INDEX_PAGE_BYTES;
             page.work = page.work.saturating_add(read_bytes);
@@ -1333,6 +1346,9 @@ impl<D: ShoalDatabase> PageTask<D> {
                 }
                 None => break 'steps OrderedRead::Done,
             }
+            // every step offers its core up if anything waits for it, whatever it handed out: a step of
+            // removals alone hands out nothing, and its range's reads may all have been cached (Resolved #438)
+            self.steps.offer().await;
         };
         // the entries gathered last placed, unless the page was shed or failed
         let mut outcome = outcome;

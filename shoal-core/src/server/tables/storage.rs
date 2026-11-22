@@ -527,6 +527,17 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
         false
     }
 
+    /// Whether an intent removes its partition's row, so a declared table's merge reads the partition's old copy
+    /// to learn the entry it removes, where O150 would read none
+    /// ([Resolved #436](../../../../docs/src/appendix/resolved/order-index-follows-its-merges.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `_intent` - The intent
+    fn deletes(_intent: &Self::Intent) -> bool {
+        false
+    }
+
     /// A partition of this type with no live row, for the fixture's erase fault
     ///
     /// # Arguments

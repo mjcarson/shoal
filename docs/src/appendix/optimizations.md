@@ -5344,7 +5344,7 @@ replays them as they are and grows new ones at the new size: nothing on disk rec
 
 | | |
 | --- | --- |
-| **Rank** | ~~**after M23**, optional.~~ Found by reading the merge path while [item 351](resolved/the-cells-fall-is-the-drives.md) was planned (2026-11-01). ~~**Built** (2026-11-08), to be measured on the lab~~ **Applied** (2026-11-08, measured on the lab below): a merge reads an unsorted partition's archived record only when the first intent it folds for it is an update or a conditional write. The cell overwriting archived rows read 0.97 device reads an insert on the Zen1 hosts before and 0.028 to 0.036 after, disjoint |
+| **Rank** | ~~**after M23**, optional.~~ Found by reading the merge path while [item 351](resolved/the-cells-fall-is-the-drives.md) was planned (2026-11-01). ~~**Built** (2026-11-08), to be measured on the lab~~ **Applied** (2026-11-08, measured on the lab below): a merge reads an unsorted partition's archived record only when the first intent it folds for it is an update or a conditional write. The cell overwriting archived rows read 0.97 device reads an insert on the Zen1 hosts before and 0.028 to 0.036 after, disjoint. A table that declares an order reads it too for every partition the merge deletes, to learn the entry it removes ([Resolved #436](resolved/order-index-follows-its-merges.md), 2026-11-22): a live row's encoding is its key's, so an insert or an update needs none |
 | **Impact** | Argued, with a figure beside it. Before it folds a segment's intents, a merge reads the archived record of every partition the map names among them, 32 at a time ([O74](#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench)) (`load_partitions_for_intents`, `tables/storage/fs/compactor.rs`). A persistent unsorted table's plain insert replaces its partition whole: `apply_intents` (`tables/persistent/unsorted.rs`) sets the partition anew on `UnsortedIntents::Insert`. So for a partition whose first intent in the job is a plain insert, the record read is thrown away. M23's controls overwrite rows archived before a restart, and on the Zen1 hosts they read 1.5 to 1.9 device reads an insert. The arms beside them, which insert new rows, read 0.22 to 0.29. How much of that difference is the merge's read is not measured. On a 970 EVO those reads share the device with the WAL's flushes |
 | **Difficulty** | S |
 | **Depends on** | nothing |
@@ -6494,5 +6494,5 @@ them 5.28 times a second of its cpu where the index met them 1.40, and judged ag
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
 | **Tradeoff** | A walk of several keys holds them all in its page's draw until the last is read |
-| **Benchmark** | The bench's ordered kind with `rows` ([F168](../appendix/todos.md#m27-the-rest-of-the-order-index)), resident and after a restart |
+| **Benchmark** | The bench's ordered kind with `--order-rows` ([F168](../features/bench-ordered-scans.md)), resident and after a restart |
 

@@ -1956,6 +1956,7 @@ where
         timeout: Duration::from_secs(spec.event_timeout),
         scan_streams: spec.scan_streams.first().copied(),
         seed: spec.seed,
+        order_rows: spec.order_rows,
     })
 }
 

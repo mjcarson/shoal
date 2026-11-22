@@ -393,9 +393,11 @@ note "$SSD and $HDD made"
 # item 434: the APU's DPM level every leg runs under, where one is named
 [ -n "$GPU_LEVEL" ] && set_gpu "$GPU_LEVEL"
 
-# the four sides in a round's order: forward in odd rounds, back in even ones
+# the sides in a round's order: forward in odd rounds, back in even ones. SIDES names them, the four X21's legs ran
+# unless set; M27's exit runs placed, off and on, since the product decides for itself when an insert probes
+SIDES=$(echo "${SIDES:-placed off on probe}" | tr ',' ' ')
 sides() {
-    if [ $(($1 % 2)) -eq 1 ]; then echo "placed off on probe"; else echo "probe on off placed"; fi
+    if [ $(($1 % 2)) -eq 1 ]; then echo $SIDES; else echo $SIDES | awk '{for (i = NF; i > 0; i--) printf "%s%s", $i, (i > 1 ? " " : "\n")}'; fi
 }
 
 # a pages leg's layout by its number: how its rows were loaded and where its roots are
@@ -445,7 +447,7 @@ for leg in $LEGS; do
         timed)
             r=1
             while [ $r -le "$MIX_ROUNDS" ]; do
-                for side in on probe; do
+                for side in $(echo "${TIMED_SIDES:-on probe}" | tr ',' ' '); do
                     run "timed-insert100" writes --dir "$SSD/w" --side "$side" --arm insert100 --round $r --timed
                 done
                 r=$((r + 1))

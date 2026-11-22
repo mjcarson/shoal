@@ -819,6 +819,16 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             fn parse_scan(query: &str) -> Result<::shoal::shared::queries::ShqlScan, ::shoal::client::ShqlParseError> {
                 // Parse the statement
                 let parsed = ::shoal::shared::queries::parser::ParsedScan::new(query)?;
+                // an ordered SCAN is read in its declared order, never as a whole table's scan that would leave
+                // its UNDER, FROM and TO unread (Resolved #440)
+                if parsed.ordered.is_some() {
+                    return Err(::shoal::client::ShqlParseError::new(
+                        "An ordered SCAN (one naming UNDER) is read as an ordered scan, not a table's scan",
+                        0,
+                        query.len(),
+                        query,
+                    ));
+                }
                 // Match on the table name
                 match parsed.table_name.as_str() {
                     #(#scan_arms)*

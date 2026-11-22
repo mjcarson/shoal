@@ -889,8 +889,8 @@ impl BenchSpec {
         if self.order_tables.iter().any(|table| table.is_empty() || table.contains('/')) {
             problems.push("an ordered table's name must be non-empty and have no '/'".to_string());
         }
-        if self.order_rows && self.order_tables.is_empty() {
-            problems.push("order_rows reads whole rows of the ordered tables, and no table is named".to_string());
+        if self.order_rows && self.order_tables.is_empty() && self.event_table.is_none() {
+            problems.push("order_rows reads whole rows of the ordered tables or the event's, and no table is named".to_string());
         }
         if self.bundles.is_empty() || self.bundles.contains(&0) {
             problems.push("every bundle size must be at least 1".to_string());

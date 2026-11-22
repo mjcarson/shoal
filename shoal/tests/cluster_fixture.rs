@@ -6328,6 +6328,63 @@ async fn write_note(addr: &str, key: u64, text: &str) -> Result<(), shoal::clien
     Ok(())
 }
 
+/// Write notes in one bundle through a pinned client and say the newest session token of each group the writes
+/// committed in, so a scan read past them sees every one at any level
+/// ([an aggregate's row under load](../../docs/src/appendix/flaky-tests.md#left-the-page))
+///
+/// # Arguments
+///
+/// * `addr` - The node to write through
+/// * `keys` - The notes' keys
+/// * `text` - Every note's text
+async fn write_notes_batch_tokens(
+    addr: &str,
+    keys: &[u64],
+    text: &str,
+) -> Result<Vec<shoal::shared::protocol::read::SessionToken>, FixtureError> {
+    use shoal::client::QuerySuceededOpts;
+    let client = pinned(addr)
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+    let mut queries = client.query();
+    for key in keys {
+        queries = queries.add(Note {
+            key: *key,
+            text: text.to_string(),
+        });
+    }
+    let mut stream = client
+        .send(queries)
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+    // each write's token, the newest a group kept
+    let mut tokens: std::collections::BTreeMap<String, shoal::shared::protocol::read::SessionToken> = std::collections::BTreeMap::new();
+    let mut answered = 0usize;
+    while let Some(response) = stream
+        .next()
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("{error:?}")))?
+    {
+        if let Some(token) = response.session_token() {
+            let group = format!("{:?}", token.group);
+            match tokens.get(&group) {
+                Some(kept) if kept.index >= token.index => {}
+                _ => {
+                    tokens.insert(group, token);
+                }
+            }
+        }
+        response
+            .suceeded(QuerySuceededOpts::default())
+            .map_err(|error| FixtureError::NotReady(format!("a note in the batch was refused: {error:?}")))?;
+        answered += 1;
+    }
+    if answered != keys.len() {
+        return Err(FixtureError::NotReady(format!("{answered} of {} notes were answered", keys.len())));
+    }
+    Ok(tokens.into_values().collect())
+}
+
 /// Write many notes through a node in one bundle, each answered
 ///
 /// # Arguments
@@ -32577,9 +32634,14 @@ async fn a_scan_reads_every_tablet_once_from_followers_spread_over_nodes() -> Re
     activate_newest(&mut cluster)?;
     let addr = cluster.node(0).endpoints.client.to_string();
     let keys: Vec<u64> = (0..600).collect();
-    write_notes_batch(&addr, &keys, "spread").await?;
+    let tokens = write_notes_batch_tokens(&addr, &keys, "spread").await?;
     let client = routed(&addr).await?;
-    let (notes, facts, stats) = scan_notes(client.scan(cluster::schema::NoteScan::new())).await?;
+    // read past every write, since a follower's copy read at `One` may not have applied the last of them yet
+    let mut builder = client.scan(cluster::schema::NoteScan::new());
+    for token in tokens {
+        builder = builder.after(token);
+    }
+    let (notes, facts, stats) = scan_notes(builder).await?;
     // every note once
     let mut seen = std::collections::BTreeMap::new();
     for note in &notes {
@@ -33109,13 +33171,14 @@ async fn an_aggregate_counts_every_note_once_across_a_cluster() -> Result<(), Fi
     let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
     let addr = cluster.node(0).endpoints.client.to_string();
     let keys: Vec<u64> = (0..600).collect();
-    write_notes_batch(&addr, &keys, "counted").await?;
+    let tokens = write_notes_batch_tokens(&addr, &keys, "counted").await?;
     let client = routed(&addr).await?;
-    let mut scan = client
-        .aggregate(cluster::schema::NoteScan::new(), notes_counted())
-        .start()
-        .await
-        .map_err(ok)?;
+    // past every write, since a follower's copy read at `One` may not have applied the last of them yet
+    let mut builder = client.aggregate(cluster::schema::NoteScan::new(), notes_counted());
+    for token in tokens {
+        builder = builder.after(token);
+    }
+    let mut scan = builder.start().await.map_err(ok)?;
     let (total, facts) = aggregate_notes(&mut scan).await?;
     let stats = scan.stats();
     assert_eq!(total.rows, 600, "{stats:?}");
@@ -38785,6 +38848,16 @@ async fn a_declared_tables_copies_keep_their_indexes_at_apply() -> Result<(), Fi
     match client.send_one(Reading { sensor: 7, day: second, value: 2 }).await {
         Err(shoal::client::Errors::Refused { reason, .. }) => assert_eq!(reason, ConditionRefusal::KeyCollision),
         other => panic!("a colliding insert was answered {other:?}"),
+    }
+    // and sent twice under one identity, the second a repeat answered as the first was: neither reaches an
+    // archive (Resolved #436)
+    let identity = uuid::Uuid::now_v7();
+    for _ in 0..2 {
+        let options = shoal::client::SendOptions::new().identity(identity);
+        match client.send_one_with(Reading { sensor: 7, day: second, value: 3 }, &options).await {
+            Err(shoal::client::Errors::Refused { reason, .. }) => assert_eq!(reason, ConditionRefusal::KeyCollision),
+            other => panic!("a colliding insert under a pinned identity was answered {other:?}"),
+        }
     }
     // every copy's index agrees with its rows once its segments are merged
     for node in 0..3 {

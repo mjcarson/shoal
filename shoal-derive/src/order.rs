@@ -464,28 +464,30 @@ pub(crate) fn add(
             }
 
             fn decode_entry(
-                encoding: &[u8],
-                cover: &[u8],
+                __shoal_encoding: &[u8],
+                __shoal_cover: &[u8],
             ) -> ::std::result::Result<Self::Entry, ::shoal::shared::traits::OrderedKeyError> {
-                // every placement field ascending, then every order field its own way
-                let mut reader = ::shoal::shared::traits::OrderedReader::new(encoding);
+                // every placement field ascending, then every order field its own way, the reader and the
+                // cover named apart from any field, which a local of each field's name would shadow
+                // (Resolved #440)
+                let mut __shoal_reader = ::shoal::shared::traits::OrderedReader::new(__shoal_encoding);
                 #(
-                    let #place_idents = <#place_types as ::shoal::shared::traits::OrderedKey>::decode_ordered(&mut reader)?;
+                    let #place_idents = <#place_types as ::shoal::shared::traits::OrderedKey>::decode_ordered(&mut __shoal_reader)?;
                 )*
                 #(
-                    reader.set_desc(#order_desc);
-                    let #order_idents = <#order_types as ::shoal::shared::traits::OrderedKey>::decode_ordered(&mut reader)?;
+                    __shoal_reader.set_desc(#order_desc);
+                    let #order_idents = <#order_types as ::shoal::shared::traits::OrderedKey>::decode_ordered(&mut __shoal_reader)?;
                 )*
                 // an encoding is its fields and nothing past them
-                if !reader.rest().is_empty() {
+                if !__shoal_reader.rest().is_empty() {
                     return Err(::shoal::shared::traits::OrderedKeyError("an entry's encoding has bytes past its fields"));
                 }
                 // and every covered field, nothing past them either
-                let mut cover = cover;
+                let mut __shoal_cover = __shoal_cover;
                 #(
-                    let #cover_idents = <#cover_types as ::shoal::shared::traits::CoverValue>::decode_cover(&mut cover)?;
+                    let #cover_idents = <#cover_types as ::shoal::shared::traits::CoverValue>::decode_cover(&mut __shoal_cover)?;
                 )*
-                if !cover.is_empty() {
+                if !__shoal_cover.is_empty() {
                     return Err(::shoal::shared::traits::OrderedKeyError("an entry's cover has bytes past its fields"));
                 }
                 Ok(#entry_name {

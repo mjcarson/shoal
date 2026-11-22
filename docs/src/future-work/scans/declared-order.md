@@ -338,7 +338,7 @@ gets of a declared-order table beside the same table placed by its whole key.
 | `the_index_and_its_rows_change_in_one_apply` | M27 | A crash between an apply and a flush leaves no entry without its partition and none missing |
 | `a_spread_scan_merges_its_buckets_in_order` | M27 | N tablets' streams merged hand out one order, each partition once |
 | `a_colliding_key_is_refused_by_name` | M27 | Two keys with one identity in one tablet: the second is refused `KeyCollision` |
-| `the_index_survives_an_install_a_move_and_a_restore` | M27 | Each path that moves a tablet's data leaves an index that agrees with its rows |
+| `the_index_is_carried_by_an_install_a_drop_and_a_scrub` | M27 | Each path that moves a tablet's data leaves an index that agrees with its rows: a move's install and the drop of the copy it left (a restore is an install too), and a scrub's check; a rehome and a lost index by `a_rehome_makes_every_index_again_from_the_archives_it_moved` and `an_index_lost_or_unreadable_is_made_again_from_its_archives` |
 | `a_covering_page_reads_no_partition` | M27 | A projection of covered fields is answered from the index alone, and an ordered scan that asks for no whole rows is one (Q40) |
 | `a_declaration_without_a_spread_is_refused` | M27 | A declared order that names no spread is refused by name where it is declared, and `spread = 1` named is not (Q40) |
 

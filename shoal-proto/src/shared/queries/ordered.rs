@@ -163,6 +163,11 @@ impl<R: OrderedTable, T> OrderedScan<R, T> {
             // a tablet's first byte is at most 0x0f, so a prefix always has an end
             None => prefix_end(&prefix).unwrap_or_default(),
         };
+        // each cut to a bound's most, which keeps exactly the entries it held, since no entry is longer than
+        // an encoding's bound (Resolved #439)
+        let (mut lower, mut upper) = (lower, upper);
+        lower.truncate(crate::shared::order::MAX_ORDER_BOUND);
+        upper.truncate(crate::shared::order::MAX_ORDER_BOUND);
         (lower, upper)
     }
 }
@@ -230,7 +235,8 @@ impl ShqlOrdered {
     pub fn bind<R>(parsed: &crate::shared::queries::parser::ParsedScan, query: &str) -> Result<Self, crate::client::ShqlParseError>
     where
         R: OrderedTable + ShoalProjection<Row = R>,
-        <R as rkyv::Archive>::Archived: crate::shared::traits::TableRowFormat,
+        <R as rkyv::Archive>::Archived: crate::shared::traits::TableRowFormat
+            + rkyv::Deserialize<R, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
         crate::shared::responses::ArchivedGetRows<R>:
             rkyv::Portable + for<'a> rkyv::bytecheck::CheckBytes<crate::shared::partitions::PartitionValidator<'a>>,
         crate::shared::queries::ScanSpec<R>: crate::shared::traits::RkyvSupport,
@@ -337,7 +343,8 @@ pub fn shql_ordered_rows<R>(
 ) -> Result<Vec<(Vec<u8>, Vec<String>)>, crate::client::Errors>
 where
     R: OrderedTable,
-    <R as rkyv::Archive>::Archived: crate::shared::traits::TableRowFormat,
+    <R as rkyv::Archive>::Archived: crate::shared::traits::TableRowFormat
+        + rkyv::Deserialize<R, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
     crate::shared::responses::ArchivedGetRows<R>:
         rkyv::Portable + for<'a> rkyv::bytecheck::CheckBytes<crate::shared::partitions::PartitionValidator<'a>>,
 {
@@ -347,6 +354,14 @@ where
     let mut rows: Vec<(Vec<u8>, Vec<String>)> = Vec::with_capacity(page.len() as usize);
     let mut cover = Vec::new();
     for (key, row) in page.keyed_rows() {
+        // the row's group names its own partition, as the typed reader reads every row's identity from the row
+        // itself (Resolved #440)
+        let own = <R as crate::shared::traits::RkyvSupport>::deserialize(row)
+            .map_err(|_| Errors::Protocol(ProtocolError::MalformedScan("an ordered page's row does not read back")))?
+            .get_partition_key();
+        if own != key {
+            return Err(Errors::Protocol(ProtocolError::MalformedScan("an ordered page's row is under another partition's group")));
+        }
         // the row's encoding as its derive makes it, held to its page's range and its order
         let mut encoding = Vec::new();
         let declared = R::order_entry_archived(row, key, &mut encoding, &mut cover)

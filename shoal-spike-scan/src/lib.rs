@@ -22,6 +22,8 @@ use shoal::{
 
 pub mod exit;
 pub mod listlab;
+/// M27's exit's schema: the cell beside a declared order to read in order
+pub mod serieslab;
 
 /// The foreground's table: one row of about a kibibyte a partition, kept resident
 #[derive(

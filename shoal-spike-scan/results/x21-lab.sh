@@ -209,7 +209,7 @@ cmd_start_host() {
     sh_legs=$(echo "${LEGS:-writes mixes timed pages}" | tr ' ' ',')
     # item 434: the trace and pin legs' settings, each only where it is set, a list's spaces as commas
     sh_extra=$(for sh_name in TRACE_ROUNDS TRACE_PLAN PROBES PROBE_BOUND PIN_ROUNDS PIN_SIDES PIN_LATENCY_US GPU_LEVEL \
-        LONGPOLL_NS; do
+        LONGPOLL_NS SIDES TIMED_SIDES; do
         eval "sh_value=\${$sh_name:-}"
         [ -n "$sh_value" ] && printf '%s=%s ' "$sh_name" "$(echo "$sh_value" | tr ' ' ',')"
     done)

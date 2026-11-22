@@ -1914,7 +1914,11 @@ cargo test -p shoal --test persistent_unsorted_table a_replayed_inactive_log_sur
 # refused `OrderEntry`, jobs committing the index before they mark anything evictable, merges on a task of their own, and
 # a declared group never checkpointing past its applied index. `ReplicationVerb::OrderCheck` (the fixture's
 # `ORDER_CHECK <table>`, a cluster built `.schema("ordered")` to serve `OrderDb`) holds a shard's index to its rows; the
-# collision row's pair of keys was found once by the ignored search and frozen
+# collision row's pair of keys was found once by the ignored search and frozen. **A merge puts and removes its partitions'
+# entries at its generation and commits them before its archives are synced and its map repointed** (Resolved #436: after,
+# a replayed delete finds no row to name its entry), reading the old copy of every partition it deletes; every applied
+# write puts its entry, and a refusal's repeat is excluded as the refusal was. The crash point `merge_synced` dies past a
+# merge's sync
 cargo test -p shoal --test ordered_index
 cargo test --release -p shoal --test ordered_index a_search_for_two_colliding_days -- --ignored --nocapture
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_declared_tables_copies_keep_their_indexes_at_apply
@@ -1945,6 +1949,11 @@ cargo test -p shoal --test ordered_scans
 # (refusing an undeclared table) and `QuerySupport::parse_ordered`, read by `Shoal::ordered_text`; shoalctl pages it
 cargo test -p shoal-proto --lib an_ordered_scan
 cargo test -p shoal --test ordered_scans shql_scan_under
+# M27's review (Resolved #436 to #440, #442): a page's removals are its work, a spread's pages of entries share 16 MiB, and
+# SHQL's edges; a key refused as a collision is still answered as the other by a get, an update or a delete (item 441)
+cargo test -p shoal --test ordered_pages a_page_passing_over_removals_is_held_to_its_work
+cargo test -p shoal --test declared_order
+cargo test -p shoal-client --lib a_spreads_tablets_share_their_pages
 # and the bench's ordered kind (F168): `--order-tables <Table>` arms `order/{Table}[/rows][/c{n}]/none` of ordered scans of
 # one placement value after another, drawn from the preload's rows (`DatasetRow::placement_clause`, `ShqlLiteral`,
 # `TableSource::placements`), `--order-rows` for whole rows; the `scan` event reads a declared table in order. bench-dataset's
@@ -1953,6 +1962,21 @@ cargo test -p shoal-loadgen --lib a_spec_naming_no_ordered_table_keeps_its_diges
 cargo test -p bench-dataset --test scans an_order_kind_reads_placement_values_in_order
 cargo test -p bench-dataset --test objects an_ordered_run_writes_a_capture
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_ordered_scan a_cluster_answers_no_ordered_page
+# since M27's exit the `scan` event reads a declared table's every placement value the preload wrote in turn
+# (`ScanDriver::order_every_client`), its entries or, with `--order-rows` and an event table alone, its whole rows
+# M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
+# target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
+# unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off
+# and on; a side cluster `m27` of the reference cell beside an ordered read of every stream of SeriesLab's `Series`, its
+# entries and its whole rows, and the ordered kind alone (`m27-node`, `m27`); and titan's A/B of the reference cell before
+# M27 (d829d743) and at its exit. The predictions are shoal-spike-scan/results/m27-exit/predictions.md, the record
+# docs/src/future-work/scans/m27-exit.md
+LAB=$PWD/target/lab/m27-exit SPIKE=$PWD/target/lab/m27-exit/wt OUT=shoal-spike-scan/results/m27-exit HDIR=/var/tmp/m27-exit \
+    SIDES="placed off on" TIMED_SIDES=on sh shoal-spike-scan/results/x21-lab.sh start-host europa   # and titan at once
+sh shoal-spike-scan/results/m27-exit-lab.sh snapshot && sh shoal-spike-scan/results/m27-exit-lab.sh build \
+    && sh shoal-spike-scan/results/m27-exit-lab.sh data && sh shoal-spike-scan/results/m27-exit-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/m27-exit-lab.sh start   # one round, short arms; then start, status, fetch, verify
+python3 -I shoal-spike-scan/results/m27-exit-report.py shoal-spike-scan/results/m27-exit/captures > shoal-spike-scan/results/m27-exit/report.md
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and
@@ -2733,7 +2757,9 @@ go through `shoal`.**
   once the scans spikes are done with it. Since [M24's exit](docs/src/future-work/scans/m24-exit.md) it has
   `Tagged`, a table with a filterable tag and a projection, appended to the schema, `m24-node`, a standalone
   node that writes its own figures to a file each second, and `m24-exit`, a driver of the reference cell's
-  mixture and a typed `client.scan(..)` on one client (`src/exit.rs` its captures)
+  mixture and a typed `client.scan(..)` on one client (`src/exit.rs` its captures). Since M27's exit it has
+  `SeriesLab` (`src/serieslab.rs`), the cell beside `Series`, a declared order of streams' sequences spread over four
+  tablets a stream, served by `m27-node` and driven by `m27`, every `shoaladm` command
 - **shoal-model** - The deterministic protocol model ([F36](docs/src/features/cluster-harness.md)):
   the contract P1–P6 as executable checks over a Raft-shaped tablet group, with saved schedules
   under `shoal-model/schedules/`. Since [X1](docs/src/object-storage/stripe-model.md) a second

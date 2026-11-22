@@ -3,7 +3,10 @@
 M27's declaration ([M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order)): a persistent unsorted
 table names the fields that place its partitions and the fields that order them, and its spread, and its derive gives
 every partition an identity that keeps one placement value in its tablets and writes each row's order index entry.
-Nothing keeps the index yet; F164 wires it to a table's apply.
+~~Nothing keeps the index yet; F164 wires it to a table's apply.~~ The index is kept at apply since
+[F164](order-index-at-apply.md), carried with its tablets' data since [F165](order-index-carried.md), and read by an
+ordered page ([F166](ordered-pages.md)), a client's ordered scan ([F167](client-ordered-scan.md)), SHQL
+([F169](shql-ordered-scan.md)) and the bench ([F168](bench-ordered-scans.md)).
 
 ## Context
 
@@ -117,8 +120,8 @@ approved on 2026-11-22, fixed what W8 left in outline ([as planned](../future-wo
 ## Performance
 
 A declared identity hashes its placement fields once more than an undeclared one does, and under a spread encodes its
-order fields into a kept buffer and hashes them. Nothing here is on a node's path until F164; its cost is measured
-with the index at apply.
+order fields into a kept buffer and hashes them. ~~Nothing here is on a node's path until F164;~~ Its cost is measured
+with the index at apply ([F164](order-index-at-apply.md)), on a node's path since.
 
 ## Tests
 

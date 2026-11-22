@@ -362,6 +362,12 @@ async fn shql_scan_under_reads_a_placement_value_in_order() -> Result<(), TestEr
             Ok(_) => panic!("{query} was bound"),
         }
     }
+    // and an ordered statement is never read as a whole table's scan that leaves its bounds unread (Resolved #440)
+    match client.scan_text("SCAN Reading UNDER sensor = 1 FROM day = 3") {
+        Err(shoal::client::Errors::ShqlParse(error)) => assert!(format!("{error:?}").contains("ordered scan"), "{error:?}"),
+        Err(other) => panic!("an ordered statement was refused another way as a table's scan: {other:?}"),
+        Ok(_) => panic!("an ordered statement was bound as a table's scan"),
+    }
     pool.exit()?;
     Ok(())
 }

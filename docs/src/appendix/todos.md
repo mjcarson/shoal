@@ -4093,7 +4093,8 @@ ends; a running total redrawn a page at a time would show it moving. And the que
 ## M27: the rest of the order index
 
 Left by [F162](../features/order-index-storage.md), the order index's storage built as M27's first step, for the rest
-of [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order). F162 is a module nothing calls yet:
+of [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order). ~~F162 is a module nothing calls yet:~~
+F162 is kept at apply since F164 and read by every ordered scan since F166 to F169; what is left of it is below:
 
 - ~~**The apply and the commit point.** A declared-order table's apply puts and removes its entries, encoded into a
   buffer kept, never allocated, and each compaction job commits `Through::Generation(g)` once, after

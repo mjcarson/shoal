@@ -30,7 +30,7 @@ use shoal_proto::shared::placement::tablet_range;
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::protocol::scan::{
     OrderedPage, PageExpect, RowsPage, ScanBody, ScanCursor, ScanFloor, ScanIdentity, ScanTarget, ScanToken,
-    TabletSet, SCAN_DEFAULT_ROWS,
+    TabletSet, SCAN_DEFAULT_ANSWER_BYTES, SCAN_DEFAULT_ROWS,
 };
 use shoal_proto::shared::protocol::ProtocolError;
 use shoal_proto::shared::identity::TableId;
@@ -190,6 +190,33 @@ impl<S: QuerySupport, T> OrderedBuilder<'_, S, T> {
     }
 }
 
+/// What every tablet's pages of entries of an ordered scan ask for together when its caller names no page's
+/// bytes, each tablet's page its share, so a spread of thousands holds about one scan's pages
+/// ([Resolved #442](../../../../docs/src/appendix/resolved/ordered-spread-shares-its-pages.md))
+const ORDERED_PAGES_BYTES: u32 = 16 << 20;
+
+/// The least a tablet's page of entries is asked for, which holds a few entries at their bounds
+const ORDERED_PAGE_FLOOR: u32 = 16 << 10;
+
+/// The bytes a tablet's page of an ordered scan asks for: what its caller named, or for entries the tablet's
+/// share of [`ORDERED_PAGES_BYTES`] between [`ORDERED_PAGE_FLOOR`] and a page's default, or for whole rows the
+/// node's default, since a row may be larger than a share (Resolved #442)
+///
+/// # Arguments
+///
+/// * `named` - The bytes its caller named, 0 for none
+/// * `tablets` - The tablets the scan reads
+/// * `rows` - Whether it reads whole rows
+fn ordered_page_bytes(named: u32, tablets: usize, rows: bool) -> u32 {
+    // a caller's own size, or a page of rows at the node's default
+    if named != 0 || rows {
+        return named;
+    }
+    // each tablet its share of the scan's pages, at least a few entries and at most a page's default
+    let tablets = u32::try_from(tablets.max(1)).unwrap_or(u32::MAX);
+    (ORDERED_PAGES_BYTES / tablets).clamp(ORDERED_PAGE_FLOOR, SCAN_DEFAULT_ANSWER_BYTES)
+}
+
 impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
     /// Start the scan: a scan of each of its tablets not finished, each from where a checkpoint left it
     ///
@@ -201,6 +228,9 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
         let scan_id = self.resumed.as_ref().map_or_else(Uuid::now_v7, |token| token.scan);
         let cluster = self.resumed.as_ref().map(|token| token.identity.cluster);
         let digest = self.spec_digest();
+        // the level every tablet's scan reads at: named, or resolved once by the first tablet's start from its
+        // table's policy and held for the rest (Resolved #439)
+        let mut level = self.level;
         let mut tablets = Vec::new();
         for (tablet, lower, upper) in self.tablets.iter().cloned() {
             // a tablet a checkpoint finished is read no more
@@ -236,8 +266,10 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
             };
             let mut builder = self.client.scan_of(what);
             builder.tablets = [tablet].into_iter().collect::<TabletSet>();
-            builder.level = self.level;
+            builder.level = level;
             (builder.rows, builder.answer_bytes, builder.work) = self.page;
+            // its pages' bytes a share of the scan's, so a wide spread's pages together hold what one scan's would
+            builder.answer_bytes = ordered_page_bytes(builder.answer_bytes, self.tablets.len(), self.row_spec.is_some());
             // a scan of a few hands out no page past them
             if let (0, Some(limit)) = (builder.rows, self.limit) {
                 // truncation cannot happen: the rows are held below a page's default
@@ -258,6 +290,7 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
                 builder.resumed_cluster = cluster;
             }
             let stream = builder.start().await?;
+            level = stream.identity.level;
             tablets.push(TabletStream {
                 tablet,
                 scan: stream,
@@ -271,7 +304,7 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
             table: table.0,
             fingerprint: S::table_fingerprint_of(table).map(ordered_fingerprint).unwrap_or(0),
             digest,
-            level: self.level,
+            level,
             cluster: cluster.unwrap_or(Uuid::nil()),
             last: self.resumed.as_ref().and_then(|token| token.cursors.first()).map(|cursor| {
                 cursor.position[ORDER_TABLET_BYTES.min(cursor.position.len())..].to_vec()
@@ -279,6 +312,7 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
             limit: self.limit,
             handed: 0,
             done: false,
+            failed: None,
         })
     }
 }
@@ -319,6 +353,8 @@ pub struct OrderedStream<'a, S: QuerySupport, T> {
     handed: u64,
     /// Whether it has handed out everything it will
     done: bool,
+    /// An error a page met after it gathered some, handed out by the next call (Resolved #439)
+    failed: Option<Errors>,
 }
 
 impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
@@ -326,6 +362,11 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
     ///
     /// Every tablet not finished has its next in hand before the least is handed out.
     pub async fn next(&mut self) -> Option<Result<T, Errors>> {
+        // an error a page met is handed out once, after what it gathered
+        if let Some(error) = self.failed.take() {
+            self.done = true;
+            return Some(Err(error));
+        }
         if self.done || self.limit.is_some_and(|limit| self.handed >= limit) {
             self.done = true;
             return None;
@@ -348,10 +389,11 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
                     }
                 }
             });
-        for waited in futures::future::join_all(waits).await {
-            if let Err(error) = waited {
-                return Some(Err(error));
-            }
+        // a tablet whose scan failed ends the scan: its scan has ended, and would read as finished next
+        // (Resolved #439)
+        if let Some(error) = futures::future::join_all(waits).await.into_iter().find_map(Result::err) {
+            self.done = true;
+            return Some(Err(error));
         }
         // the least of them past its tablet's bytes, which no other tablet holds
         let least = self
@@ -448,6 +490,12 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
         while page.len() < most.max(1) {
             match self.next().await {
                 Some(Ok(item)) => page.push(item),
+                // what it gathered is handed out, the error after it, so a checkpoint never passes an entry
+                // its caller did not take (Resolved #439)
+                Some(Err(error)) if !page.is_empty() => {
+                    self.failed = Some(error);
+                    break;
+                }
                 Some(Err(error)) => return Some(Err(error)),
                 None => break,
             }
@@ -690,3 +738,25 @@ fn plan_of<R: OrderedTable, T>(scan: &OrderedScan<R, T>) -> Vec<(u16, Vec<u8>, V
         .collect()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A spread's tablets share one scan's pages of entries, each between its floor and a page's default, and a
+    /// caller's own size or a page of whole rows is left as it is (Resolved #442)
+    #[test]
+    fn a_spreads_tablets_share_their_pages() {
+        // one tablet or a few: a page's default each
+        assert_eq!(ordered_page_bytes(0, 1, false), SCAN_DEFAULT_ANSWER_BYTES);
+        assert_eq!(ordered_page_bytes(0, 16, false), SCAN_DEFAULT_ANSWER_BYTES);
+        // more: a share each, the scan's together no more than its budget
+        assert_eq!(ordered_page_bytes(0, 64, false), 256 << 10);
+        assert!(u64::from(ordered_page_bytes(0, 64, false)) * 64 <= u64::from(ORDERED_PAGES_BYTES));
+        // the widest spread: its floor
+        assert_eq!(ordered_page_bytes(0, 4096, false), ORDERED_PAGE_FLOOR);
+        // a caller's size, and whole rows, as asked
+        assert_eq!(ordered_page_bytes(4096, 4096, false), 4096);
+        assert_eq!(ordered_page_bytes(0, 4096, true), 0);
+    }
+}

@@ -1134,3 +1134,41 @@ fn an_ordered_scan_that_cannot_be_bound_is_refused_where_written() {
         assert!(ParsedScan::new(query).is_err(), "{query} was parsed");
     }
 }
+
+/// An ordered SCAN's keywords after whitespace that is not ASCII are read or refused, never a panic
+/// ([Resolved #437](../../../../../docs/src/appendix/resolved/ordered-scan-keyword-whitespace.md))
+#[test]
+fn an_ordered_scans_keyword_after_unicode_whitespace_never_panics() {
+    for query in [
+        "SCAN T\u{3000}\u{3000}UNDER a = 1",
+        "SCAN T\u{a0}\u{a0}\u{a0}UNDER a = 1",
+        "SCAN T UNDER a = 1\u{3000}TO b = 2",
+        "SCAN T UNDER a = 1\u{3000}\u{a0}FROM b = 2",
+        "SCAN T\u{2003}UNDER\u{2003}a = 1",
+    ] {
+        // whatever it parses to, it parses or refuses by name
+        let parsed = std::panic::catch_unwind(|| ParsedScan::new(query).map(|parsed| parsed.ordered.is_some()));
+        assert!(parsed.is_ok(), "{query:?} panicked");
+    }
+    // and a keyword after such whitespace is the keyword, its clause read whole
+    let parsed = ParsedScan::new("SCAN T\u{3000}UNDER a = 1").expect("it parses");
+    let ordered = parsed.ordered.expect("an ordered scan");
+    assert_eq!(ordered.under.len(), 1);
+    assert_eq!(ordered.under[0].field, "a");
+}
+
+/// An integer past an i64 that a u64 holds is a value, so a u64 placement or order field takes every value it
+/// holds; one past a u64 is still refused ([Resolved #440](../../../../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
+#[test]
+fn an_integer_past_an_i64_is_a_u64() {
+    let parsed = ParsedScan::new("SCAN T UNDER a = 18446744073709551615 FROM b = 9223372036854775808").expect("it parses");
+    let ordered = parsed.ordered.expect("an ordered scan");
+    let under = &ordered.under[0].as_values().expect("a value")[0].value;
+    assert_eq!(under.as_u64(), Some(u64::MAX));
+    let from = &ordered.from[0].as_values().expect("a value")[0].value;
+    assert_eq!(from.as_u64(), Some(1 << 63));
+    // and a negative one is still an i64
+    let parsed = ParsedScan::new("SCAN T UNDER a = -9223372036854775808").expect("it parses");
+    assert_eq!(parsed.ordered.expect("ordered").under[0].as_values().expect("a value")[0].value.as_i64(), Some(i64::MIN));
+    assert!(ParsedScan::new("SCAN T UNDER a = 18446744073709551616").is_err());
+}

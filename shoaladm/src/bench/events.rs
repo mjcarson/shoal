@@ -76,6 +76,8 @@ pub struct EventPlan {
     pub scan_streams: Option<usize>,
     /// The run's seed, which a scan's order of tablets is drawn from
     pub seed: u64,
+    /// Whether a scan of a declared table reads its whole rows rather than its entries (M27's exit)
+    pub order_rows: bool,
 }
 
 /// What an event did
@@ -383,10 +385,12 @@ where
     // the scan on a task of its own, while this keeps the arm running under it
     let task = {
         let (scans, table, clock, seconds, seed) = (scans.clone(), table.clone(), clock.clone(), seconds.clone(), plan.seed);
-        // a declared table is read one placement value in order, as an ordered arm reads it (F168)
+        let rows = plan.order_rows;
+        // a declared table is read every placement value in turn in its order, its entries or with --order-rows its
+        // whole rows, as a table's scan reads it whole (F168, M27's exit)
         tokio::spawn(async move {
             match scans.orders(&table) {
-                true => scans.order_once_client(&table, false, seed, &clock, &seconds).await,
+                true => scans.order_every_client(&table, rows, seed, &clock, &seconds).await,
                 false => scans.scan_whole(&table, streams, seed, &clock, &seconds).await,
             }
         })

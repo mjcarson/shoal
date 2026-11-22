@@ -2957,6 +2957,15 @@ where
         matches!(first, UnsortedIntents::Insert(_) | UnsortedIntents::Delete { .. })
     }
 
+    /// Whether an intent removes its partition's row
+    ///
+    /// # Arguments
+    ///
+    /// * `intent` - The intent
+    fn deletes(intent: &Self::Intent) -> bool {
+        matches!(intent, UnsortedIntents::Delete { .. })
+    }
+
     /// Validate and deserialize a partition archived whole
     ///
     /// # Arguments

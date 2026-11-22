@@ -464,7 +464,19 @@ declares an order, sorted and ephemeral tables refused by name; an ordered scan 
 `order = desc`; the exit is judged as the first step was, on the index's part on a lab branch with both controls and
 the allocator's lab settings, beside the reference cell on a side cluster; and the bench's ordered kind, SHQL's ordered
 `SCAN` and shoalctl's paging of it come with it. Its wire is [W8's as planned](declared-order.md#as-planned-at-m27s-start-2026-11-22):
-target kind 3, chunk kind 5, capability bit 7 and wire 22.
+target kind 3, chunk kind 5, capability bit 7 and wire 22. **Built 2026-11-22**, before its review and its exit:
+[F163](../../features/declared-order.md) the declaration, [F164](../../features/order-index-at-apply.md) the index at
+apply (and [Resolved #435](../../appendix/resolved/replayed-intent-logs-compacted.md) on the way),
+[F165](../../features/order-index-carried.md) the index carried with its tablets' data,
+[F166](../../features/ordered-pages.md) the ordered page, [F167](../../features/client-ordered-scan.md) the client's
+ordered scan, [F169](../../features/shql-ordered-scan.md) SHQL's and shoalctl's, and
+[F168](../../features/bench-ordered-scans.md) the bench's kind. **Reviewed the same day**, a fresh review and a security
+review of the whole change: seven findings fixed in it, [Resolved #436](../../appendix/resolved/order-index-follows-its-merges.md)
+(a merge's index commit moved before its archives are seen) to [#440](../../appendix/resolved/ordered-scan-review-edges.md)
+and [#442](../../appendix/resolved/ordered-spread-shares-its-pages.md), and one filed,
+[item 441](../../appendix/known-issues.md#441-a-get-an-update-or-a-delete-of-a-key-refused-as-a-collision-reaches-the-other-keys-partition):
+a key refused as a collision is still answered as the other by a get, an update or a delete, whose commands carry
+only its identity.
 
 **Delivers.** The `place`, `order` and `cover` attributes and a table's `spread`; `OrderedKey` and the
 derive's encodings; the order index in each tablet, kept at apply and compaction and carried by an
