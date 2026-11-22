@@ -6436,10 +6436,48 @@ of four with its range:
 
 | | |
 | --- | --- |
-| **Rank** | **wanted before the rest of M27 wires the index**, as decided with the user on 2026-11-21. Found by [M27's first step](../future-work/scans/m27-index-lab.md) on F162's lab branch, whose step clause, judged per arm against a control task's longest stretch, missed on one arm by 10 µs and held on the other seven. M27's exit judges the step clause again on the product |
+| **Rank** | ~~**wanted before the rest of M27 wires the index**, as decided with the user on 2026-11-21~~ **applied** (2026-11-21): a step plans each unit of its work by what that kind has cost and gives the shard up before one that would carry it past 20 µs ([F162's page](../features/order-index-storage.md#design-choices)). On X21's writes and mixes legs again ([O196 on the lab](../future-work/scans/m27-index-lab.md#o196-on-the-lab), 2026-11-21) the step clause held on seven arms of eight, the arm that had missed among them, and missed on europa's `insert256` by 12 µs. There, every index poll past 100 µs is a stall of about 100 µs inside a unit of a few microseconds, met seven times as often as the control meets one ([item 434](known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)). As decided with the user, O196 is applied with that arm and the job cpu's bound recorded as unmet. Found by [M27's first step](../future-work/scans/m27-index-lab.md) on F162's lab branch, whose step clause, judged per arm against a control task's longest stretch, missed on one arm by 10 µs and held on the other seven. M27's exit judges the step clause again on the product |
 | **Impact** | **Measured** in process on europa (four shards, a table of 1 KiB rows, inserts 100 in flight, the allocator's collection at its ceiling and its purge off, O194's and O195's lab settings). Over the eight rounds of `insert100`, 6 of the index's 126,635 commit and merge polls passed 100 µs of their own cpu, at 104 to 114 µs, at most one a run: five in a commit's or a merge's step and one in a page's seal and write into its run's stream, with no page fault or switch in any. The control task, 20 µs of arithmetic every millisecond in the same queue, reached 104 µs over the same rounds, but in five of the six rounds the index's long poll came in, its longest was 55 to 63 µs while the index's reached 104 to 111. The second run missed the same arm by 4 µs (109 against 105). On every other arm of both hosts the index's longest stayed within the control's. F162's own timing put a commit's longest poll at 25 to 50 µs on europa and 34 to 50 on titan, and a merge's at 35 to 47 and 52 to 65, against a step of 20 µs, so a stall of the host's, the 50 µs or so the control meets, lands on a poll already longer than the control's |
-| **Difficulty** | Low to moderate, and unexplored: first find where a step's time goes past its 20 µs. A step reads its clock every 16 entries and at every page, about 2 µs apart on europa; the time after its last read is a page's finish and, when its 128 KiB buffer is full, a direct write's submission (34 to 42 µs of a poll on titan in F162's timing); and the wall a step measures includes a stall it met, so it yields at its next read, not before it. The levers are a clock read before a page's finish and before a write is submitted, a write's submission in a poll of its own, a shorter `STEP` or `CHECK_ENTRIES`, or a step measured by its own cpu |
+| **Difficulty** | ~~Low to moderate, and unexplored: first find where a step's time goes past its 20 µs. A step reads its clock every 16 entries and at every page, about 2 µs apart on europa; the time after its last read is a page's finish and, when its 128 KiB buffer is full, a direct write's submission (34 to 42 µs of a poll on titan in F162's timing); and the wall a step measures includes a stall it met, so it yields at its next read, not before it. The levers are a clock read before a page's finish and before a write is submitted, a write's submission in a poll of its own, a shorter `STEP` or `CHECK_ENTRIES`, or a step measured by its own cpu~~ Moderate, as built: `merge::Budget` begins every unit through `make_room`, its costs learned and kept on the index (`StepCosts`), one budget through a commit's or a merge's drain and reap, and a run's read handle duplicated from its writer's file. A write's submission was never the cost F162's timing took it for: the page that fills the buffer costs 0.4 to 2 µs at the median |
 | **Depends on** | Nothing |
 | **Blocks** | The rest of M27, as decided: its exit judges W12's step clause on a node with the index wired |
-| **Tradeoff** | Each yield and each clock read is cpu a write: the index's part of a job's cpu at 256 in flight was 376 ns a write on europa and 582 on titan in the third run. A shorter step yields more often for the same entries |
+| **Tradeoff** | Each yield and each clock read is cpu a write: the index's part of a job's cpu at 256 in flight was 376 ns a write on europa and 582 on titan in the third run. A shorter step yields more often for the same entries. As built, titan's commits and merge took 31% more polls in F162's timing and about 5% more cpu an entry; europa's cpu ranges overlapped. On the lab the index's part of a job's cpu at 256 was 422 ns on europa and 651 on titan, past the acceptance's 10% (414 and 640) by 8 and 11 ns, where the side without the index, the same build, moved 265 ns on europa between the two runs |
 | **Benchmark** | F162's timing (`the_longest_poll_of_a_merge_of_a_million_entries`, each poll's own cpu) and X21's writes leg on F162's lab branch (`x21-host.sh`, `x21-report.py`), the step clause judged per arm against the control's longest stretch over the same rounds |
+
+**Where the time went** (2026-11-21), found first on a branch never merged (`o196-diag`) that marked each unit's
+edges by the wall, beside a control task polled in turn with the index in F162's timing:
+
+- On europa the index's polls past 25 µs came at the control's rate, about one in a thousand. Its own part was a
+  step's last unit, a microsecond at the median: polls of 21.1 µs at the median and 23 at the 99th percentile.
+- On titan a merge's polls were 22.8 µs at the median, and 8.8% of them passed 25 µs where 1.3% of the control's did.
+  A run of 16 merged entries costs 4 to 7 µs there, and a step that had run 19 µs began one.
+- A commit's longest polls on titan held three turns in one poll: the finished run's open (24 to 32 µs of glommio's
+  `statx`, `fstatfs` and sysfs reads), the install and the manifest's page.
+- The diagnostic's own sample buffers, grown as it ran, first showed blocks of 16 and 32 page faults in the index's
+  polls. Every buffer it fills is written before it is timed since.
+
+**As built**, the same timing at the commit before and at O196's (three runs on europa, six on titan in ABBA order),
+every commit and merge poll's own cpu:
+
+| | europa before | europa after | titan before | titan after |
+| --- | ---: | ---: | ---: | ---: |
+| a poll's median, µs | 21.1 to 21.2 | 19.3 to 19.6 | 22.0 to 22.2 | 18.6 to 18.8 |
+| a poll's 99th percentile, µs | 23.2 to 23.6 | 20.8 to 21.0 | 26.6 to 27.2 | 21.3 to 21.6 |
+| polls past 25 µs a run | 23 to 38 | 4 to 9 | 1,015 to 1,485 | 61 to 74 |
+| the control's 99th percentile, µs | 23.3 to 23.7 | 23.4 to 23.7 | 20.1 to 24.5 | 23.0 to 25.6 |
+
+**On the lab** ([O196 on the lab](../future-work/scans/m27-index-lab.md#o196-on-the-lab)), X21's writes and mixes legs on the lab branch with O196's planned steps,
+against the third run of M27's first step. Each figure is the index's longest commit or merge poll over an arm's rounds,
+and its floor, 100 µs or the control's longest stretch over the same rounds, whichever is longer, in µs:
+
+| Arm | Third run | O196 | Index polls past 100 µs, third run against O196 |
+| --- | ---: | ---: | ---: |
+| europa `insert100` | 114 against 104, missed | 110 against 115, held | 6 against 3 |
+| europa `insert256` | 114 against 125, held | 126 against 114, **missed** | 35 against 22 |
+| europa `rw50` | 103 against 106 | 101 against 110 | 1 against 1 |
+| titan `insert256` | 115 against 169 | 98 against 124 | 2 against 0 |
+| every other arm | held | held | none |
+
+Europa's long polls held their longest stretch in a walk of entries, a page's write or a drain, with no page fault, and
+came 2.30 times a second of the index's own cpu at 256 in flight (3.54 before O196) against the control's 0.33
+([item 434](known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task)).

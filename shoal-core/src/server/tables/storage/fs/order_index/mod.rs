@@ -20,7 +20,9 @@
 //! - **Runs merge by tiering**, four of a level into one of the next, so an entry is rewritten once a
 //!   level, about log4 of its commits, rather than the map's 4.7 to 6.2 times in X21's 40 s, and an
 //!   index holds at most three runs a level.
-//! - **Every step gives the shard up within 20 µs of the wall** ([`merge::STEP`]).
+//! - **Every step holds its shard 20 µs of the wall at most** ([`merge::STEP`]): it plans each unit of its work
+//!   by what that kind has cost and gives the shard up before one that would carry it past
+//!   ([O196](../../../../../../../docs/src/appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).
 //!
 //! Nothing calls it yet: the rest of M27 wires it to a table's apply, its compactions and every path
 //! that moves a tablet's data. Its lab branch, never merged, wires it into X21's harness to judge it.
@@ -52,7 +54,7 @@ use delta::{Cursor, DeltaTree, LeafPool};
 use filter::{key_hash, ChunkPool};
 use key::{admit, Cover, EntryRef, OrderKey, OrderValue};
 use manifest::Manifest;
-use merge::{merge_runs, plan, Budget, CHECK_ENTRIES};
+use merge::{merge_runs, plan, Budget, StepCosts, Unit};
 use page::{PageView, PAGE};
 use run::{corrupt, is_not_found, OrderRun, RunWriter};
 
@@ -450,6 +452,8 @@ pub struct OrderIndex {
     merging: Cell<bool>,
     /// How long a step of a commit or a merge may run
     step: Cell<Duration>,
+    /// What each kind of a step's units has cost, learned by its budgets and kept between them
+    costs: Cell<StepCosts>,
     /// Its figures
     figures: RefCell<OrderFigures>,
     /// Commits a test has asked to fail once their run is written
@@ -486,13 +490,14 @@ impl OrderIndex {
             installs: Semaphore::new(1),
             merging: Cell::new(false),
             step: Cell::new(STEP),
+            costs: Cell::new(StepCosts::SEED),
             figures: RefCell::new(OrderFigures::default()),
             #[cfg(test)]
             fail_commits: Cell::new(0),
         };
         // the manifest's runs, each read back whole; one that cannot be read refuses the index
         let manifest = Manifest::load(&index.manifest_path()).await?.unwrap_or_default();
-        let mut budget = Budget::new(STEP);
+        let mut budget = index.budget();
         let mut runs: Vec<Rc<OrderRun>> = Vec::with_capacity(manifest.runs.len());
         for (id, level) in &manifest.runs {
             let path = index.run_path(*id);
@@ -536,6 +541,7 @@ impl OrderIndex {
         }
         *index.runs.borrow_mut() = Rc::new(runs);
         index.next_run.set(manifest.next_run.max(1));
+        index.costs.set(budget.costs());
         Ok(index)
     }
 
@@ -585,6 +591,28 @@ impl OrderIndex {
     /// * `step` - The step's length by the wall
     pub fn set_step(&self, step: Duration) {
         self.step.set(step);
+    }
+
+    /// A budget for a commit's, a merge's or a close's steps, from what this index's units have cost
+    fn budget(&self) -> Budget {
+        // the step as set, and the costs its budgets have learned
+        Budget::new(self.step.get(), self.costs.get())
+    }
+
+    /// What each kind of a step's units has cost, as its budgets have learned them
+    #[must_use]
+    pub fn step_costs(&self) -> StepCosts {
+        self.costs.get()
+    }
+
+    /// Set what each kind of a step's units costs, for a test that holds the steps to costs of its own
+    ///
+    /// # Arguments
+    ///
+    /// * `costs` - Every kind's cost
+    #[cfg(test)]
+    pub fn set_step_costs(&self, costs: StepCosts) {
+        self.costs.set(costs);
     }
 
     /// Its figures, counted since it was opened, with what its pools hold now
@@ -974,7 +1002,7 @@ impl OrderIndex {
         // one at a time, in turn
         let _turn = self.commits.acquire_permit(1).await?;
         let started = Instant::now();
-        let mut budget = Budget::new(self.step.get());
+        let mut budget = self.budget();
         // every open map the point covers sealed, and the entries every sealed map holds counted
         let (keys, maps) = {
             let mut deltas = self.deltas.borrow_mut();
@@ -1008,10 +1036,11 @@ impl OrderIndex {
         #[cfg(test)]
         if self.fail_commits.get() > 0 {
             self.fail_commits.set(self.fail_commits.get() - 1);
-            self.discard(run).await;
+            self.discard(run, &mut budget).await;
             return Err(ServerError::GlommioGeneric("a test failed this commit".to_string()));
         }
-        // the runs with this one newest, saved, then installed with the maps taken
+        // the runs with this one newest, saved, then installed with the maps taken, in a step of its own
+        budget.make_room(Unit::Turn).await;
         let sealed = {
             let _install = self.installs.acquire_permit(1).await?;
             let current = self.runs.borrow().clone();
@@ -1020,7 +1049,7 @@ impl OrderIndex {
             next.extend(current.iter().cloned());
             if let Err(error) = self.save_manifest(&next).await {
                 drop(next);
-                self.discard(run).await;
+                self.discard(run, &mut budget).await;
                 return Err(error);
             }
             // nothing awaited from here until the maps are taken
@@ -1050,21 +1079,23 @@ impl OrderIndex {
             wall_ns: 0,
         };
         drop(run);
-        // the maps taken, dropped a step at a time
+        // the maps taken, dropped a step at a time, and the retired runs reaped in the same steps
         for map in sealed {
             drain(map.entries, &self.leaves, &mut budget).await;
         }
-        self.reap().await;
+        self.reap(&mut budget).await;
         self.figures.borrow_mut().yields += budget.yields();
+        self.costs.set(budget.costs());
         Ok(CommitReport {
             wall_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             ..report
         })
     }
 
-    /// Write every sealed map's entries into a run in key order, the newest map's of each key kept, a
-    /// page a step: each map walked by a cursor kept from step to step, under one borrow of the maps a step
-    /// and none across a write, which a sealed map cannot change between
+    /// Write every sealed map's entries into a run in key order, the newest map's of each key kept: each map
+    /// walked by a cursor kept from step to step, under one borrow of the maps at a time and none across a
+    /// write or a yield, which a sealed map cannot change between, and every run of entries and every page
+    /// begun only where its step has room for it
     ///
     /// # Arguments
     ///
@@ -1076,8 +1107,9 @@ impl OrderIndex {
             let deltas = self.deltas.borrow();
             deltas.maps.iter().rev().filter(|map| map.sealed).map(|map| (map.seq, map.entries.start())).collect()
         };
+        budget.make_room(Unit::Entries).await;
         loop {
-            let (mut full, mut done) = (false, false);
+            let (mut full, mut done, mut room) = (false, false, true);
             {
                 // the sealed maps this step walks, found again by when each was made, a few maps searched at each
                 // look rather than gathered into a vector, so a step allocates nothing
@@ -1114,9 +1146,14 @@ impl OrderIndex {
                             }
                         }
                     }
-                    // a step's length read every few entries, and the borrow let go once it has run
+                    // a run's worth of entries counted, the next begun only where the step has room for it, and the
+                    // borrow let go after its most entries whether or not
                     walked += 1;
-                    if walked >= STEP_ENTRIES || (walked.is_multiple_of(CHECK_ENTRIES) && budget.due()) {
+                    if budget.entry() && !budget.fits(Unit::Entries) {
+                        room = false;
+                        break;
+                    }
+                    if walked >= STEP_ENTRIES {
                         break;
                     }
                 }
@@ -1125,9 +1162,13 @@ impl OrderIndex {
                 return Ok(());
             }
             if full {
-                writer.write_page().await?;
+                // the page written where its step has room for it, and the entries begun again after it
+                writer.write_page(budget).await?;
+                budget.make_room(Unit::Entries).await;
+            } else if !room {
+                // the next run of entries in the next step, the maps' borrow let go first
+                budget.yield_for(Unit::Entries).await;
             }
-            budget.spend().await;
         }
     }
 
@@ -1169,14 +1210,15 @@ impl OrderIndex {
         let keys: u64 = inputs.iter().map(|run| run.entries).sum();
         let pages: usize = inputs.iter().map(|run| run.pages as usize).sum::<usize>() + inputs.len();
         let id = self.take_run_id();
-        let mut budget = Budget::new(self.step.get());
+        let mut budget = self.budget();
         let mut writer = RunWriter::create(self.run_path(id), id, step.level, keys, pages, &mut budget, &self.chunks).await?;
         if let Err(error) = merge_runs(&inputs, &mut writer, into_oldest, &mut budget).await {
             writer.abandon().await;
             return Err(error);
         }
         let merged = writer.finish(&mut budget).await?.map(Rc::new);
-        // installed in its inputs' place, saved first
+        // installed in its inputs' place, saved first, in a step of its own
+        budget.make_room(Unit::Turn).await;
         {
             let _install = self.installs.acquire_permit(1).await?;
             let current = self.runs.borrow().clone();
@@ -1190,7 +1232,7 @@ impl OrderIndex {
                 // mistake of the index's own: the merge is let go rather than installed wrong
                 event!(Level::ERROR, msg = "an order index merge's inputs moved under it", shard = %self.shard);
                 if let Some(merged) = merged {
-                    self.discard(merged).await;
+                    self.discard(merged, &mut budget).await;
                 }
                 return Ok(None);
             };
@@ -1201,7 +1243,7 @@ impl OrderIndex {
             if let Err(error) = self.save_manifest(&next).await {
                 drop(next);
                 if let Some(merged) = merged {
-                    self.discard(merged).await;
+                    self.discard(merged, &mut budget).await;
                 }
                 return Err(error);
             }
@@ -1215,7 +1257,6 @@ impl OrderIndex {
             figures.merged_bytes += merged.as_ref().map_or(0, |run| run.bytes);
             figures.runs = runs;
             figures.runs_max = figures.runs_max.max(runs);
-            figures.yields += budget.yields();
         }
         let report = MergeReport {
             inputs: inputs.len(),
@@ -1228,7 +1269,9 @@ impl OrderIndex {
         };
         drop(inputs);
         drop(merged);
-        self.reap().await;
+        self.reap(&mut budget).await;
+        self.figures.borrow_mut().yields += budget.yields();
+        self.costs.set(budget.costs());
         Ok(Some(report))
     }
 
@@ -1259,11 +1302,13 @@ impl OrderIndex {
     /// # Arguments
     ///
     /// * `run` - The run
-    async fn discard(&self, run: Rc<OrderRun>) {
-        // closed if nothing else holds it, which nothing does before it is installed
+    /// * `budget` - The budget of the commit or merge that wrote it, whose steps this continues
+    async fn discard(&self, run: Rc<OrderRun>, budget: &mut Budget) {
+        // closed if nothing else holds it, which nothing does before it is installed, in a step of its own
         let path = run.path.clone();
         if let Ok(run) = Rc::try_unwrap(run) {
-            let _ = run.close(&mut Budget::new(self.step.get()), &self.chunks).await;
+            budget.make_room(Unit::Turn).await;
+            let _ = run.close(budget, &self.chunks).await;
         }
         if let Err(error) = glommio::io::remove(&path).await {
             event!(Level::WARN, msg = "an order index run no manifest names was not removed", path = %path.display(), %error);
@@ -1275,8 +1320,12 @@ impl OrderIndex {
     /// Closed first, while it is still linked, and removed after, since the removal of a file nothing has
     /// open frees its extents, and glommio removes a file on its blocking thread but closes one through the
     /// shard's ring: a run unlinked while open freed its extents at its close, 96 µs of the shard's own cpu
-    /// a run of 250,000 entries on europa.
-    async fn reap(&self) {
+    /// a run of 250,000 entries on europa. Each close and each removal is a step of its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - The budget of the commit or merge that reaps, whose steps this continues
+    async fn reap(&self, budget: &mut Budget) {
         // those only the retired list holds, taken out of it
         let ready: Vec<Rc<OrderRun>> = {
             let mut retired = self.retired.borrow_mut();
@@ -1284,14 +1333,15 @@ impl OrderIndex {
             *retired = held;
             ready
         };
-        let mut budget = Budget::new(self.step.get());
         for run in ready {
             if let Ok(run) = Rc::try_unwrap(run) {
                 let path = run.path.clone();
-                if let Err(error) = run.close(&mut budget, &self.chunks).await {
+                budget.make_room(Unit::Turn).await;
+                if let Err(error) = run.close(budget, &self.chunks).await {
                     event!(Level::WARN, msg = "a retired order index run was not closed", %error);
                 }
                 // no manifest names it, so a crash before this leaves a file the next open removes
+                budget.make_room(Unit::Turn).await;
                 if let Err(error) = glommio::io::remove(&path).await {
                     event!(Level::WARN, msg = "a retired order index run's file was not removed", path = %path.display(), %error);
                 }
@@ -1314,7 +1364,7 @@ impl OrderIndex {
         let runs = std::mem::take(&mut *self.runs.borrow_mut());
         let retired = std::mem::take(&mut *self.retired.borrow_mut());
         let runs = Rc::try_unwrap(runs).unwrap_or_else(|shared| shared.as_ref().clone());
-        let mut budget = Budget::new(self.step.get());
+        let mut budget = self.budget();
         for run in runs {
             match Rc::try_unwrap(run) {
                 Ok(run) => run.close(&mut budget, &self.chunks).await?,
@@ -1393,11 +1443,16 @@ fn copy_entry(out: &mut RangeRead, key: &[u8], value: &OrderValue, rank: usize) 
 /// * `leaves` - The index's pool
 /// * `budget` - The budget its steps yield by
 async fn drain(mut entries: DeltaTree, leaves: &RefCell<LeafPool>, budget: &mut Budget) {
-    // a few leaves a step, under a borrow of the pool that ends before the step is checked
-    while entries.drain_into(&mut leaves.borrow_mut(), DRAIN_LEAVES) {
-        budget.spend().await;
+    // a few leaves at a time, each where its step has room for it, under a borrow of the pool that ends before
+    // the next is asked room for
+    loop {
+        budget.make_room(Unit::Drain).await;
+        if !entries.drain_into(&mut leaves.borrow_mut(), DRAIN_LEAVES) {
+            break;
+        }
     }
     // and the emptied tree's arenas kept for the next map
+    budget.make_room(Unit::Drain).await;
     entries.retire(&mut leaves.borrow_mut());
 }
 

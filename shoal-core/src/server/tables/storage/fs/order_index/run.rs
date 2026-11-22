@@ -25,7 +25,7 @@ use tracing::{event, Level};
 
 use super::filter::{key_hash, ChunkPool, Filter, BLOCK_WORDS, MAX_PROBES, POOLED_CHUNKS};
 use super::key::{admit, EntryRef, MAX_KEY};
-use super::merge::Budget;
+use super::merge::{Budget, Unit};
 use super::page::{check_head, seal, PageBuilder, PageView, HEAD, KIND_DATA, KIND_DIRECTORY, KIND_FILTER, KIND_TRAILER, PAGE};
 use crate::server::errors::ShoalError;
 use crate::server::ServerError;
@@ -45,10 +45,29 @@ pub const FILTER_PAGE_BLOCKS: usize = 63;
 /// The pages a read of a run's pages asks of its device at once, 64 KiB
 pub const READ_PAGES: u32 = 16;
 
-/// The buffer a run is written through: each one full is a direct write submitted in the poll that
-/// filled it, which costs that poll 34 to 42 µs of its own cpu on a Zen1 host whether the buffer is 16 KiB
-/// or 64 KiB, so a buffer is large and its writes few
+/// The buffer a run is written through: each one full is a direct write handed on in the poll that filled
+/// it, and the page that fills it a [`Unit::Write`] of its own, 0.4 to 2 µs at the median on europa and titan
+/// and up to 5 µs at the 99th percentile in O196's diagnostic
 const WRITE_BUFFER: usize = 128 << 10;
+
+/// The pages a stream buffer holds
+const PAGES_A_BUFFER: u64 = (WRITE_BUFFER / PAGE) as u64;
+
+/// The kind of unit a page written into a run's stream is: one whose copy fills the stream's buffer hands
+/// its write on, which costs more than a page alone
+///
+/// # Arguments
+///
+/// * `pages_written` - The pages the stream has taken so far
+/// * `kind` - What the page is otherwise
+fn page_unit(pages_written: u64, kind: Unit) -> Unit {
+    // the page that completes a buffer is a write
+    if (pages_written + 1).is_multiple_of(PAGES_A_BUFFER) {
+        Unit::Write
+    } else {
+        kind
+    }
+}
 
 /// The most entries a data page holds: one of an empty key and no body, with its offset
 const MOST_ENTRIES_A_PAGE: u64 = ((PAGE - HEAD) / 6) as u64;
@@ -267,6 +286,8 @@ impl OrderRun {
             let count = (directory_end - at).min(READ_PAGES);
             let read = Self::read_pages(file.clone(), at, count).await?;
             for page in read.chunks(PAGE) {
+                // each page checked and taken in where its step has room for it
+                budget.make_room(Unit::Meta).await;
                 let view = PageView::check(page, KIND_DIRECTORY).map_err(|why| corrupt(path, why))?;
                 for index in 0..view.len() {
                     let key = view.key(index);
@@ -284,7 +305,6 @@ impl OrderRun {
                     #[allow(clippy::cast_possible_truncation)]
                     ends.push(keys.len() as u32);
                 }
-                budget.spend().await;
             }
             at += count;
         }
@@ -304,6 +324,8 @@ impl OrderRun {
             let count = (filter_end - at).min(READ_PAGES);
             let read = Self::read_pages(file.clone(), at, count).await?;
             for page in read.chunks(PAGE) {
+                // each page checked and taken in where its step has room for it
+                budget.make_room(Unit::Meta).await;
                 let (count, used) = check_head(page, KIND_FILTER).map_err(|why| corrupt(path, why))?;
                 let expected = (words - word).min(FILTER_PAGE_BLOCKS * BLOCK_WORDS);
                 if count != expected || used != HEAD + 8 * count {
@@ -315,7 +337,6 @@ impl OrderRun {
                     filter.set_word(word, u64::from_le_bytes(value));
                     word += 1;
                 }
-                budget.spend().await;
             }
             at += count;
         }
@@ -345,15 +366,16 @@ impl OrderRun {
         // its directory, then its filter a chunk at a time: a merged run's filter is megabytes, kept for the
         // next writer rather than freed, since a free of all of it is an allocator's trim and purge in one step
         drop((keys, ends));
-        while let Some(chunk) = filter.take_chunk() {
-            // the pool's borrow ends with its block, before the step is checked
-            {
-                let mut pool = chunks.borrow_mut();
-                if pool.len() < POOLED_CHUNKS {
-                    pool.push(chunk);
-                }
+        loop {
+            // each chunk given back where its step has room for it, the pool's borrow ending with its block
+            budget.make_room(Unit::Chunk).await;
+            let Some(chunk) = filter.take_chunk() else {
+                break;
+            };
+            let mut pool = chunks.borrow_mut();
+            if pool.len() < POOLED_CHUNKS {
+                pool.push(chunk);
             }
-            budget.spend().await;
         }
         closed?;
         Ok(())
@@ -507,6 +529,12 @@ pub struct RunWriter {
     path: PathBuf,
     /// The writer every page goes through
     writer: Option<DmaStreamWriter>,
+    /// The handle its run is read through once it is written, a duplicate of the writer's taken at its
+    /// creation, so a finished run is never opened again: an open's checks of its file and device cost a
+    /// Zen1 host 24 to 32 µs of one poll
+    reads: Option<DmaFile>,
+    /// The pages its stream has taken, which says which page fills a buffer
+    pages_written: u64,
     /// The page being filled
     page: PageBuilder,
     /// A page's buffer for the meta pages
@@ -526,7 +554,7 @@ pub struct RunWriter {
 }
 
 impl RunWriter {
-    /// Start a run's file, its filter made a chunk a step
+    /// Start a run's file, its read handle duplicated from it and its filter made a chunk at a time
     ///
     /// # Arguments
     ///
@@ -546,24 +574,36 @@ impl RunWriter {
         budget: &mut Budget,
         chunks: &RefCell<ChunkPool>,
     ) -> Result<Self, ServerError> {
-        // written once: a file already there is somebody else's
-        let file = OpenOptions::new().create_new(true).write(true).dma_open(&path).await?;
+        // written once: a file already there is somebody else's; open for reads too, so its duplicate reads it
+        let file = OpenOptions::new().create_new(true).read(true).write(true).dma_open(&path).await?;
+        let reads = match file.dup() {
+            Ok(reads) => reads,
+            Err(error) => {
+                // a file whose duplicate could not be had is closed and removed before it is reported
+                let _ = file.close().await;
+                let _ = glommio::io::remove(&path).await;
+                return Err(error.into());
+            }
+        };
         let writer = DmaStreamWriterBuilder::new(file).with_buffer_size(WRITE_BUFFER).build();
-        // the filter's words made zeroed, a chunk a step, from the pool's chunks before any new one
+        // the filter's words made zeroed, each chunk where its step has room for it, the pool's chunks taken
+        // before any new one
         let mut filter = Filter::sized(keys);
         while !filter.is_made() {
+            budget.make_room(Unit::Chunk).await;
             let spare = chunks.borrow_mut().pop();
             filter.make_chunk(spare);
-            budget.spend().await;
         }
-        // and the shard given up before the first page is filled, so the writer's own buffers made below and
-        // the first page's entries never share a step with a chunk of the filter
-        budget.yield_now().await;
+        // and a step of its own for the writer's buffers made below, so the first page's entries never share
+        // one with a chunk of the filter
+        budget.make_room(Unit::Turn).await;
         Ok(RunWriter {
             id,
             level,
             path,
             writer: Some(writer),
+            reads: Some(reads),
+            pages_written: 0,
             page: PageBuilder::new(KIND_DATA),
             meta: vec![0u8; PAGE],
             keys: Vec::with_capacity(pages.saturating_mul(16)),
@@ -604,12 +644,19 @@ impl RunWriter {
         Ok(true)
     }
 
-    /// Write the page being filled and start the next; nothing to write is nothing done
-    pub async fn write_page(&mut self) -> Result<(), ServerError> {
+    /// Write the page being filled, where its step has room for it, and start the next; nothing to write is
+    /// nothing done
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - The budget its steps yield by
+    pub async fn write_page(&mut self, budget: &mut Budget) -> Result<(), ServerError> {
         // a page nothing was pushed to is not written
         if self.page.is_empty() {
             return Ok(());
         }
+        // a page, or the one that fills the stream's buffer, begun where its step has room for it
+        budget.make_room(page_unit(self.pages_written, Unit::Page)).await;
         // its first key into the directory, then its bytes to the file
         self.keys.extend_from_slice(self.page.first_key());
         // truncation cannot happen: a directory is bounded by its run
@@ -619,13 +666,15 @@ impl RunWriter {
             return Err(ServerError::GlommioGeneric("an order index run was written after it was closed".to_string()));
         };
         writer.write_all(self.page.seal()).await?;
+        self.pages_written += 1;
         self.page.reset();
         Ok(())
     }
 
-    /// Write the last page, the directory, the filter and the trailer a step at a time, make the file
-    /// durable, and open it for reads from what was written; a run nothing was pushed to is removed
-    /// and none returned, and a run that fails is removed before the error is returned
+    /// Write the last page, the directory, the filter and the trailer a page at a time, and make the file
+    /// durable; it is read through the handle duplicated at its creation, never opened again. A run nothing
+    /// was pushed to is removed and none returned, and a run that fails is removed before the error is
+    /// returned
     ///
     /// # Arguments
     ///
@@ -643,28 +692,18 @@ impl RunWriter {
                 return Err(error);
             }
         };
-        // durable before any manifest names it, then opened for reads
-        let Some(mut writer) = self.writer.take() else {
+        // durable before any manifest names it, in a step of its own: the writer's close syncs the file first,
+        // which a sync of its own would do by copying its last buffer
+        budget.make_room(Unit::Turn).await;
+        let (Some(mut writer), Some(reads)) = (self.writer.take(), self.reads.take()) else {
             return Err(ServerError::GlommioGeneric("an order index run was finished twice".to_string()));
         };
-        let synced: Result<(), ServerError> = match writer.sync().await {
-            Ok(_) => writer.close().await.map_err(ServerError::from),
-            Err(error) => {
-                let _ = writer.close().await;
-                Err(error.into())
-            }
-        };
-        if let Err(error) = synced {
+        if let Err(error) = writer.close().await {
+            let _ = reads.close().await;
             let _ = glommio::io::remove(&self.path).await;
-            return Err(error);
+            return Err(error.into());
         }
-        let file = match OpenOptions::new().read(true).dma_open(&self.path).await {
-            Ok(file) => Rc::new(file),
-            Err(error) => {
-                let _ = glommio::io::remove(&self.path).await;
-                return Err(error.into());
-            }
-        };
+        let file = Rc::new(reads);
         // the run as it was written, every page counted
         let pages = self.ends.len();
         // truncation cannot happen: a run's pages are bounded far below u32 by its entries
@@ -692,30 +731,34 @@ impl RunWriter {
     /// * `budget` - The budget its steps yield by
     async fn write_rest(&mut self, budget: &mut Budget) -> Result<(u32, u32), ServerError> {
         // the last data page
-        self.write_page().await?;
+        self.write_page(budget).await?;
         let Some(writer) = self.writer.as_mut() else {
             return Err(ServerError::GlommioGeneric("an order index run was written after it was closed".to_string()));
         };
-        // the directory, as slotted pages of keys
+        // the directory, as slotted pages of keys, each page begun where its step has room for it
         let mut directory = PageBuilder::new(KIND_DIRECTORY);
         let mut directory_pages = 0u32;
+        budget.make_room(page_unit(self.pages_written, Unit::Meta)).await;
         for index in 0..self.ends.len() {
             let key = &self.keys[start_of(&self.ends, index)..self.ends[index] as usize];
             if !directory.push_key(key) {
                 writer.write_all(directory.seal()).await?;
+                self.pages_written += 1;
                 directory.reset();
                 directory_pages += 1;
-                budget.spend().await;
+                budget.make_room(page_unit(self.pages_written, Unit::Meta)).await;
                 directory.push_key(key);
             }
         }
         writer.write_all(directory.seal()).await?;
+        self.pages_written += 1;
         directory_pages += 1;
-        // the filter, its words a page at a time in order
+        // the filter, its words a page at a time in order, each page begun where its step has room for it
         let words = self.filter.words();
         let mut word = 0usize;
         let mut filter_pages = 0u32;
         while word < words {
+            budget.make_room(page_unit(self.pages_written, Unit::Meta)).await;
             let count = (words - word).min(FILTER_PAGE_BLOCKS * BLOCK_WORDS);
             self.meta.fill(0);
             for (at, slot) in self.meta[HEAD..HEAD + 8 * count].chunks_exact_mut(8).enumerate() {
@@ -725,11 +768,12 @@ impl RunWriter {
             #[allow(clippy::cast_possible_truncation)]
             seal(&mut self.meta, count as u16, (HEAD + 8 * count) as u16, KIND_FILTER);
             writer.write_all(&self.meta).await?;
+            self.pages_written += 1;
             word += count;
             filter_pages += 1;
-            budget.spend().await;
         }
-        // the trailer, every count the pages before it hold
+        // the trailer, every count the pages before it hold, where its step has room for it
+        budget.make_room(page_unit(self.pages_written, Unit::Meta)).await;
         // truncation cannot happen: a run's pages are bounded far below u32 by its entries
         #[allow(clippy::cast_possible_truncation)]
         let trailer = Trailer {
@@ -745,14 +789,18 @@ impl RunWriter {
         };
         trailer.write(&mut self.meta);
         writer.write_all(&self.meta).await?;
+        self.pages_written += 1;
         Ok((directory_pages, filter_pages))
     }
 
-    /// Close the file and remove it: a run a failure or an empty commit left
+    /// Close the file and its read handle and remove it: a run a failure or an empty commit left
     pub async fn abandon(mut self) {
-        // whatever was written is nobody's
+        // whatever was written is nobody's, and neither descriptor is left for glommio to close later
         if let Some(mut writer) = self.writer.take() {
             let _ = writer.close().await;
+        }
+        if let Some(reads) = self.reads.take() {
+            let _ = reads.close().await;
         }
         let _ = glommio::io::remove(&self.path).await;
     }

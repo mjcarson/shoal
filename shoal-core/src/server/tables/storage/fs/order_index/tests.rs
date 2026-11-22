@@ -11,8 +11,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-use super::{OrderIndex, OrderRefusal, Probe, RangeRead, Through, MAX_COVER, MAX_KEY};
-use crate::server::step_clock::CountedCpu;
+use super::merge::{StepCosts, Unit, CHECK_ENTRIES};
+use super::{OrderIndex, OrderRefusal, Probe, RangeRead, Through, MAX_COVER, MAX_KEY, STEP};
+use crate::server::step_clock::{thread_cpu_ns, CountedCpu};
 
 /// A temp dir on a filesystem that reads directly, which `/tmp` usually does not
 fn test_dir() -> TempDir {
@@ -450,6 +451,81 @@ fn a_commit_and_a_merge_give_the_shard_up_a_page_at_a_time() {
     });
 }
 
+/// A unit whose cost leaves its step no room waits for the next step, even where the step has run far less
+/// than its length, so a commit and a merge whose units each cost a whole step take one unit a poll
+#[test]
+fn a_unit_its_step_has_no_room_for_waits_for_the_next() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // a step of a whole millisecond, which every unit's held cost fills: a step that only measured itself
+        // after each unit would take dozens of them a poll
+        let step = Duration::from_millis(1);
+        index.set_step(step);
+        index.set_step_costs(StepCosts::every(u64::try_from(step.as_nanos()).expect("a step's nanoseconds")));
+        let polls = Rc::new(Cell::new(0u64));
+        let mut written = 0u64;
+        for generation in 1..=4u64 {
+            for day in 0..5_000u32 {
+                index.put(&key(generation, day), u64::from(day), &[9; 8], generation).expect("a put");
+            }
+            let counted = polls.clone();
+            let before = polls.get();
+            let report = CountedCpu::new(Box::pin(index.commit(Through::Generation(generation))), move |_| {
+                counted.set(counted.get() + 1);
+            })
+            .await
+            .expect("a commit");
+            // a poll for every run of entries and every page at least
+            let units = report.entries / CHECK_ENTRIES as u64 + report.bytes / 4096;
+            assert!(polls.get() - before >= units, "{} polls held {units} units", polls.get() - before);
+            written += report.entries;
+        }
+        // and the merge of the four the same: a run of merged entries or a page a poll
+        let counted = polls.clone();
+        let before = polls.get();
+        let merged = CountedCpu::new(Box::pin(index.merge_due()), move |_| counted.set(counted.get() + 1))
+            .await
+            .expect("a merge")
+            .expect("four of a level are due");
+        assert_eq!(merged.merged, written);
+        let units = merged.merged / CHECK_ENTRIES as u64 + merged.bytes / 4096;
+        assert!(polls.get() - before >= units, "{} polls held {units} units of the merge", polls.get() - before);
+        // the held costs were never learned over
+        assert_eq!(index.step_costs(), StepCosts::every(u64::try_from(step.as_nanos()).expect("nanoseconds")));
+        index.close().await.expect("a close");
+    });
+}
+
+/// An index learns what each kind of its steps' units costs from its commits and merges, every cost within
+/// the step, and keeps what it learned for the next
+#[test]
+fn an_index_learns_its_units_costs_within_its_step() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        assert_eq!(index.step_costs(), StepCosts::SEED);
+        // four commits and their merge, under the step every index takes
+        for generation in 1..=4u64 {
+            for day in 0..5_000u32 {
+                index.put(&key(generation, day), u64::from(day), &[9; 8], generation).expect("a put");
+            }
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        index.merge_due().await.expect("a merge").expect("four of a level are due");
+        // every kind a commit and a merge do learned from its seed, and none past the step
+        let learned = index.step_costs();
+        let step = u64::try_from(STEP.as_nanos()).expect("a step's nanoseconds");
+        for unit in [Unit::Entries, Unit::Merged, Unit::Page, Unit::Enter, Unit::Chunk, Unit::Meta, Unit::Drain] {
+            assert_ne!(learned.of(unit), StepCosts::SEED.of(unit), "{unit:?} was never learned");
+            assert!(learned.of(unit) <= step, "{unit:?} costs {} ns, past the step", learned.of(unit));
+        }
+        index.close().await.expect("a close");
+    });
+}
+
 /// A range answers as of its start while a commit and a merge complete under it, and the runs the
 /// merge retired are closed once the range lets them go
 #[test]
@@ -490,22 +566,92 @@ fn a_range_answers_as_of_its_start_under_a_commit_and_a_merge() {
     });
 }
 
-/// Each poll's own cpu over a future, counted: how many polls, the longest and which one it was, and
-/// how many passed 50 and 100 µs
-#[derive(Debug, Default, Clone, Copy)]
-struct Polls {
-    /// Polls taken
-    polls: u64,
-    /// The longest's own cpu, nanoseconds
+/// The 100 ns buckets a poll's or a stretch's own cpu is counted in, to 2 ms
+const BUCKETS: usize = 20_000;
+
+/// Own cpu counted by 100 ns: how many, their sum, the longest, and how many fell in each bucket
+#[derive(Debug, Clone)]
+struct Spread {
+    /// How many were counted
+    count: u64,
+    /// Their sum, nanoseconds
+    sum: u64,
+    /// The longest, nanoseconds
     longest: u64,
-    /// Which poll it was
-    longest_at: u64,
-    /// Polls past 50 µs
-    past_50: u64,
-    /// Polls past 100 µs
-    past_100: u64,
-    /// Every poll's own cpu, nanoseconds
-    cpu: u64,
+    /// How many fell in each 100 ns, the last holding every one past it
+    buckets: Vec<u64>,
+}
+
+impl Spread {
+    /// Nothing counted yet
+    fn new() -> Self {
+        // the buckets made before anything is timed
+        Spread {
+            count: 0,
+            sum: 0,
+            longest: 0,
+            buckets: vec![0; BUCKETS],
+        }
+    }
+
+    /// Count one
+    ///
+    /// # Arguments
+    ///
+    /// * `ns` - Its own cpu, nanoseconds
+    fn add(&mut self, ns: u64) {
+        // its bucket, the last for anything past the buckets
+        let at = usize::try_from(ns / 100).unwrap_or(BUCKETS - 1).min(BUCKETS - 1);
+        self.buckets[at] += 1;
+        self.count += 1;
+        self.sum += ns;
+        self.longest = self.longest.max(ns);
+    }
+
+    /// The least bucket's top at or below which a share of them fell, nanoseconds
+    ///
+    /// # Arguments
+    ///
+    /// * `share` - The share, from 0 to 1
+    fn quantile(&self, share: f64) -> u64 {
+        // the first bucket the running count reaches the share in
+        let wanted = (self.count as f64 * share).ceil() as u64;
+        let mut seen = 0;
+        for (at, count) in self.buckets.iter().enumerate() {
+            seen += count;
+            if seen >= wanted.max(1) {
+                return (at as u64 + 1) * 100;
+            }
+        }
+        self.longest
+    }
+
+    /// How many passed a bound
+    ///
+    /// # Arguments
+    ///
+    /// * `ns` - The bound, nanoseconds, a multiple of 100
+    fn past(&self, ns: u64) -> u64 {
+        // every bucket wholly above it
+        let from = usize::try_from(ns / 100).unwrap_or(BUCKETS).min(BUCKETS);
+        self.buckets[from..].iter().sum()
+    }
+
+    /// One line of its figures, in microseconds
+    fn line(&self) -> String {
+        // the median, the tail, and how many passed the bounds a step is judged by
+        format!(
+            "{} counted, p50 {:.1} p99 {:.1} p99.9 {:.1} longest {:.1} µs, past 25/50/100 µs {}/{}/{}",
+            self.count,
+            self.quantile(0.5) as f64 / 1e3,
+            self.quantile(0.99) as f64 / 1e3,
+            self.quantile(0.999) as f64 / 1e3,
+            self.longest as f64 / 1e3,
+            self.past(25_000),
+            self.past(50_000),
+            self.past(100_000)
+        )
+    }
 }
 
 /// Run a future with each poll's own cpu counted
@@ -513,28 +659,55 @@ struct Polls {
 /// # Arguments
 ///
 /// * `future` - The future
-async fn timed<T>(future: impl std::future::Future<Output = T>) -> (T, Polls) {
-    // the counts beside the future, read once it ends
-    let counts = Rc::new(Cell::new(Polls::default()));
-    let held = counts.clone();
-    let output = CountedCpu::new(Box::pin(future), move |cpu| {
-        let mut polls = held.get();
-        polls.polls += 1;
-        if cpu > polls.longest {
-            polls.longest = cpu;
-            polls.longest_at = polls.polls;
-        }
-        polls.past_50 += u64::from(cpu > 50_000);
-        polls.past_100 += u64::from(cpu > 100_000);
-        polls.cpu += cpu;
-        held.set(polls);
-    })
-    .await;
-    (output, counts.get())
+/// * `spread` - Where each poll is counted
+async fn timed<T>(future: impl std::future::Future<Output = T>, spread: Rc<std::cell::RefCell<Spread>>) -> T {
+    // each poll counted once its own cpu is read, so the count is never inside what it times
+    CountedCpu::new(Box::pin(future), move |cpu| spread.borrow_mut().add(cpu)).await
 }
 
-/// What a commit and a merge of a million entries hold their shard for, each poll's own cpu: run in
-/// release, alone on a core, its files where `SHOAL_ORDER_INDEX_DIR` names, a filesystem a node's map
+/// A control beside the index: a stretch of fixed arithmetic, about the index's step, its own cpu counted,
+/// then a yield, until told to stop; what it is counted past its work is what the host adds to a stretch
+/// that allocates nothing and does no I/O
+///
+/// # Arguments
+///
+/// * `spins` - The multiplies a stretch takes
+/// * `stop` - Whether to stop
+/// * `spread` - Where each stretch is counted
+async fn control(spins: u64, stop: Rc<Cell<bool>>, spread: Rc<std::cell::RefCell<Spread>>) {
+    while !stop.get() {
+        // the work, each multiply kept from the compiler's folding
+        let before = thread_cpu_ns().unwrap_or(0);
+        let mut acc = before;
+        for at in 0..spins {
+            acc = std::hint::black_box(acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(at));
+        }
+        let cpu = thread_cpu_ns().unwrap_or(0).saturating_sub(before);
+        spread.borrow_mut().add(cpu);
+        glommio::executor().yield_now().await;
+    }
+}
+
+/// The multiplies a control stretch takes for the step's length on this host, the fastest of five samples
+fn control_spins() -> u64 {
+    // a long sample's cost, its fastest of five
+    let mut fastest = u64::MAX;
+    for _ in 0..5 {
+        let before = thread_cpu_ns().unwrap_or(0);
+        let mut acc = before;
+        for at in 0..1_000_000u64 {
+            acc = std::hint::black_box(acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(at));
+        }
+        fastest = fastest.min(thread_cpu_ns().unwrap_or(0).saturating_sub(before));
+    }
+    let step = u64::try_from(STEP.as_nanos()).unwrap_or(u64::MAX);
+    (step.saturating_mul(1_000_000) / fastest.max(1)).max(1)
+}
+
+/// What a commit and a merge of a million entries hold their shard for, each poll's own cpu, beside a
+/// control task of fixed work as long as a step polled in turn with them, which counts what the host adds
+/// ([O196](../../../../../../../docs/src/appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).
+/// Run in release, alone on a core, its files where `SHOAL_ORDER_INDEX_DIR` names, a filesystem a node's map
 /// root would be on (the repository's own btrfs closes a file far more dearly than XFS):
 /// `SHOAL_ORDER_INDEX_DIR=/optane/f162 taskset -c 12 cargo test --release -p shoal-core --lib --
 /// --ignored --nocapture the_longest_poll_of_a_merge`
@@ -554,41 +727,79 @@ fn the_longest_poll_of_a_merge_of_a_million_entries() {
             index.put(&key(1_000_000 + at, 0), at, &[7; 8], 0).expect("a put");
         }
         index.commit(Through::Generation(0)).await.expect("a warm-up commit");
+        // the control, polled in turn with the index's commits and merge
+        let spins = control_spins();
+        let stop = Rc::new(Cell::new(false));
+        let stretches = Rc::new(std::cell::RefCell::new(Spread::new()));
+        let beside = glommio::spawn_local(control(spins, stop.clone(), stretches.clone()));
+        let polls = Rc::new(std::cell::RefCell::new(Spread::new()));
         // four commits of 250,000 entries each, X21's row shape: a u64 placing, a u32 ordering, an f64 covered
-        let mut longest = 0u64;
         for generation in 1..=4u64 {
             for at in 0..250_000u64 {
                 index.put(&key(at % 50_000, (at / 50_000) as u32 * 4 + generation as u32), at, &[7; 8], generation).expect("a put");
             }
-            let (report, polls) = timed(index.commit(Through::Generation(generation))).await;
-            let report = report.expect("a commit");
+            let commit = Rc::new(std::cell::RefCell::new(Spread::new()));
+            let report = timed(index.commit(Through::Generation(generation)), commit.clone()).await.expect("a commit");
+            let commit = commit.borrow();
             println!(
-                "\ncommit {generation}: {} entries, {} bytes, {:.1} ms, {:.0} ns of cpu an entry, {polls:?}",
+                "\ncommit {generation}: {} entries, {} bytes, {:.1} ms, {:.0} ns of cpu an entry\n  polls: {}",
                 report.entries,
                 report.bytes,
                 report.wall_ns as f64 / 1e6,
-                polls.cpu as f64 / report.entries as f64
+                commit.sum as f64 / report.entries as f64,
+                commit.line()
             );
-            longest = longest.max(polls.longest);
+            let mut all = polls.borrow_mut();
+            for (at, count) in commit.buckets.iter().enumerate() {
+                all.buckets[at] += count;
+            }
+            all.count += commit.count;
+            all.sum += commit.sum;
+            all.longest = all.longest.max(commit.longest);
         }
-        let (merged, polls) = timed(index.merge_due()).await;
-        let merged = merged.expect("a merge").expect("four of a level are due");
-        println!(
-            "merge: {} entries into {} bytes in {:.1} ms, {:.0} ns of cpu an entry, {polls:?}",
-            merged.merged,
-            merged.bytes,
-            merged.wall_ns as f64 / 1e6,
-            polls.cpu as f64 / merged.merged as f64
-        );
-        longest = longest.max(polls.longest);
+        let merge = Rc::new(std::cell::RefCell::new(Spread::new()));
+        let merged = timed(index.merge_due(), merge.clone()).await.expect("a merge").expect("four of a level are due");
+        {
+            let merge = merge.borrow();
+            println!(
+                "merge: {} entries into {} bytes in {:.1} ms, {:.0} ns of cpu an entry rewritten\n  polls: {}",
+                merged.merged,
+                merged.bytes,
+                merged.wall_ns as f64 / 1e6,
+                merge.sum as f64 / merged.merged as f64,
+                merge.line()
+            );
+            let mut all = polls.borrow_mut();
+            for (at, count) in merge.buckets.iter().enumerate() {
+                all.buckets[at] += count;
+            }
+            all.count += merge.count;
+            all.sum += merge.sum;
+            all.longest = all.longest.max(merge.longest);
+        }
+        stop.set(true);
+        beside.await;
         // what a put costs an apply, the entries of one more generation timed together
         let started = std::time::Instant::now();
         for at in 0..250_000u64 {
             index.put(&key(at % 50_000, (at / 50_000) as u32 * 4 + 1_000), at, &[7; 8], 5).expect("a put");
         }
         println!("put: {:.0} ns an entry by the wall", started.elapsed().as_nanos() as f64 / 250_000.0);
-        let ((), polls) = timed(async { index.close().await.expect("a close") }).await;
-        println!("close: {polls:?}");
-        assert!(longest < 100_000, "a poll held its thread {} µs", longest / 1000);
+        let all = polls.borrow().clone();
+        let control = stretches.borrow().clone();
+        println!("\nevery commit and merge poll: {}", all.line());
+        println!("the control ({spins} multiplies): {}", control.line());
+        println!("the costs learned: {:?}", index.step_costs());
+        index.close().await.expect("a close");
+        // a step holds its length: its median within half a microsecond of it, its tail within the control's
+        let step = u64::try_from(STEP.as_nanos()).unwrap_or(u64::MAX);
+        assert!(all.quantile(0.5) <= step + 500, "a poll's median {} ns, past the step", all.quantile(0.5));
+        assert!(
+            all.quantile(0.99) <= control.quantile(0.99),
+            "a poll's 99th percentile {} ns, past the control's {}",
+            all.quantile(0.99),
+            control.quantile(0.99)
+        );
+        assert!(all.longest < 100_000, "a poll held its thread {} µs", all.longest / 1000);
     });
 }

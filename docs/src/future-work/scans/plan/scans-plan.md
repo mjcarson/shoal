@@ -104,14 +104,114 @@ nodes:
       what: "The index's runs merged over a page's bytes in place a page a poll, an entry rewritten fewer times and its delta entry fewer allocations, held to W12's declared-order line on X21's legs before the rest of M27 is built."
   - id: "O196"
     title: "O196 An order index's step runs on past its 20 µs where its host stalls it"
+    status: done
     needs: ["F162"]
     docs: ["../../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it"]
     description:
       why: "M27's first step missed its step clause on one arm by 10 µs: the index's polls run past its 20 µs step, so a stall of the host's that makes 60 µs of a 20 µs control makes over 100 of them."
-      what: "A commit's and a merge's every poll holds near its 20 µs budget, where its time past it goes found and cut, before the rest of M27 wires the index and its exit judges the clause on a node."
+      what: "Applied: a commit's or a merge's step begins each unit only where its kind's learned cost leaves the step room, so its polls hold 20 µs at the median in process on both hosts; on the lab the step clause held on seven arms of eight."
+    acceptance:
+      - unit: { text: "A unit's learned cost rises at most a doubling and 256 ns a sample, lowers by an eighth of the gap, and is held to the step; a unit that does not fit what is left of its step yields first", test: "shoal-core/src/server/tables/storage/fs/order_index/merge.rs::a_units_cost_rises_at_most_a_doubling_and_falls_an_eighth_of_the_gap" }
+        status: met
+      - unit: { text: "Over a commit and a merge, no page's finish, buffer's write, merge's page or block, or run of entries begins where its learned cost would carry its step past its length", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_unit_its_step_has_no_room_for_waits_for_the_next" }
+        status: met
+      - kind: performance
+        text: "In process, over a commit and a merge of a million entries, a poll's median within half a microsecond of the 20 µs step on europa and titan (inproc-median, titan-inproc-median)"
+        metric: inproc-median
+        at-most: 20.5
+      - kind: performance
+        text: "In process, a poll's 99th percentile within a control task's, 20 µs of fixed work polled in turn with it: 23.4 µs on europa at its lowest over the runs after (inproc-p99)"
+        metric: inproc-p99
+        at-most: 23.4
+      - kind: performance
+        text: "In process on titan, a poll's 99th percentile within the control's, 23.0 µs at its lowest over the runs after (titan-inproc-p99)"
+        metric: titan-inproc-p99
+        at-most: 23.0
+      - kind: performance
+        text: "On X21's writes and mixes legs, no index commit or merge poll past 100 µs of its own cpu, or past the control's longest over an arm's rounds where that is longer, on every arm of both hosts; held on seven arms, missed on europa's insert256 by 12 µs, recorded with the user and item 434 filed (step-over-control)"
+        metric: step-over-control
+        at-most: 0
+      - kind: performance
+        text: "The index's part of a job's cpu a write at depth 256 within the third run's and 10%: 414 ns on europa (index-job-cpu); missed by 8 ns, recorded with the user"
+        metric: index-job-cpu
+        at-most: 414
+      - kind: performance
+        text: "And 640 ns on titan (titan-index-job-cpu); missed by 11 ns, recorded with the user"
+        metric: titan-index-job-cpu
+        at-most: 640
+    performance:
+      labels: [Before O196, O196]
+      note: "In process: F162's timing, every commit and merge poll's own cpu, at the commit before O196 and at O196's, three runs on europa and six on titan in ABBA order, medians over the runs with their ranges. On the lab: X21's writes and mixes legs, the third run of M27's first step against O196's fourth, both with the allocator's lab settings, medians over the rounds; a step clause figure is the index's longest poll over an arm's rounds less 100 µs or the control's longest, whichever is longer. The record is [M27's first step on the lab](../m27-index-lab.md#o196-on-the-lab)."
+      metrics:
+        - name: "europa in process, a poll's median, µs"
+          key: inproc-median
+          unit: µs
+          better: lower
+          before: [21.1, 21.1, 21.2]
+          after: [19.4, 19.3, 19.6]
+        - name: "titan in process, a poll's median, µs"
+          key: titan-inproc-median
+          unit: µs
+          better: lower
+          before: [22.1, 22.0, 22.2]
+          after: [18.7, 18.6, 18.8]
+        - name: "europa in process, a poll's 99th percentile, µs"
+          key: inproc-p99
+          unit: µs
+          better: lower
+          before: [23.2, 23.2, 23.6]
+          after: [20.9, 20.8, 21.0]
+        - name: "titan in process, a poll's 99th percentile, µs"
+          key: titan-inproc-p99
+          unit: µs
+          better: lower
+          before: [26.9, 26.6, 27.2]
+          after: [21.5, 21.3, 21.6]
+        - name: "europa insert256, the index's longest poll less the floor, µs"
+          key: step-over-control
+          unit: µs
+          better: lower
+          before: -11
+          after: 12
+        - name: "europa insert100, the index's longest poll less the floor, µs"
+          key: insert100-step-over-control
+          unit: µs
+          better: lower
+          before: 10
+          after: -5
+        - name: "titan insert256, the longest commit poll a round, µs"
+          key: titan-longest-commit-poll
+          unit: µs
+          better: lower
+          before: [91, 77, 115]
+          after: [78, 62, 98]
+        - name: "europa insert256, index polls past 100 µs a second of their own cpu"
+          key: polls-past-a-cpu-second
+          better: lower
+          before: 3.54
+          after: 2.30
+        - name: "europa, the index's part of a job's cpu a write at depth 256, ns"
+          key: index-job-cpu
+          unit: ns
+          better: lower
+          before: 376
+          after: 422
+        - name: "titan, the index's part of a job's cpu a write at depth 256, ns"
+          key: titan-index-job-cpu
+          unit: ns
+          better: lower
+          before: 582
+          after: 651
+  - id: "I434"
+    title: "Item 434: an order index's polls meet stalls of about 100 µs inside a walk of entries"
+    needs: ["O196"]
+    docs: ["../../../appendix/known-issues.md#434-an-order-indexs-polls-meet-stalls-of-about-100-µs-inside-a-walk-of-entries-seven-times-as-often-as-a-control-task"]
+    description:
+      why: "On europa's lab the index's polls still passed 100 µs 22 times at 256 in flight, each a stall of about 100 µs inside a few µs of entries, seven times as often a cpu-second as a control task's."
+      what: "Once traced, what holds a shard's thread 100 µs inside a unit is named, and taken out where it is the index's, before M27's exit judges the step clause again."
   - id: "M27"
     title: "M27 Ordered scans by declared order"
-    needs: ["m27-index", "O196"]
+    needs: ["m27-index", "O196", "I434"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
   - id: "X22"
     title: "X22 The ordered listing, two ways"

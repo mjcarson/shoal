@@ -38179,9 +38179,11 @@ async fn a_cluster_answers_no_listing_before_its_activation() -> Result<(), Fixt
 /// every object once ([F159](../../docs/src/features/client-listing.md))
 ///
 /// Three nodes at a factor of three, one shard each, sixty objects held inline. Node one holds every page
-/// of the bucket's object table it is asked before its reads; a listing in pages of four is read until one
-/// of its pages waits there, and node one is killed under it. The listing reads on from the other copies,
-/// lists every object once, counts the refusal, and has no page answered by node one.
+/// of the bucket's object table it is asked before its reads; a listing in pages of four is read, node one
+/// watched while each page is awaited, until one of its pages waits there, and node one is killed under it,
+/// in about half the runs before any object was listed, under the page that takes its group's barrier. The
+/// listing reads on from the other copies, lists every object once, counts the refusal, and has no page
+/// answered by node one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listing_survives_a_copy_killed_under_a_page() -> Result<(), FixtureError> {
     use shoal::shared::scan_lanes::Prefer;
@@ -38206,24 +38208,46 @@ async fn a_listing_survives_a_copy_killed_under_a_page() -> Result<(), FixtureEr
         .start()
         .await
         .map_err(ok)?;
-    // read until a page of it waits on node one, then node one is killed under it
+    // read until a page of it waits on node one, then node one is killed under it. Node one is watched
+    // while each page is awaited: a listing reads at `Quorum`, where its group's first page takes the
+    // group's barrier and the group's other tablets wait for it, so when node one is asked that page no
+    // other page comes until it is answered
     let mut listed = Vec::new();
-    loop {
-        let waiting = cluster.node_mut(1).command(&format!("HOLD_WALK_READS {objects} scan status"))?["ok"]["waiting"]
-            .as_u64()
-            .unwrap_or(0);
-        if waiting > 0 {
-            break;
-        }
-        match listing.next_page_with_facts().await {
+    let mut killed = false;
+    while !killed {
+        let page = {
+            let mut next = std::pin::pin!(listing.next_page_with_facts());
+            loop {
+                let waiting = cluster.node_mut(1).command(&format!("HOLD_WALK_READS {objects} scan status"))?["ok"]
+                    ["waiting"]
+                    .as_u64()
+                    .unwrap_or(0);
+                // node one is killed under its page, and the page awaited is whatever comes after
+                if waiting > 0 {
+                    cluster.kill(1)?;
+                    killed = true;
+                    break next.await;
+                }
+                tokio::select! {
+                    page = &mut next => break page,
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        };
+        match page {
             Some(page) => {
                 let (objects, facts) = page.map_err(ok)?;
                 listed.extend(objects.into_iter().map(|object| (object, facts.clone())));
             }
-            None => panic!("the listing ended before any page of it reached node one"),
+            // a listing ended once node one was killed has nothing left to read
+            None if killed => {}
+            None => panic!(
+                "the listing ended before any page of it reached node one: {} listed, {:?}",
+                listed.len(),
+                listing.stats()
+            ),
         }
     }
-    cluster.kill(1)?;
     listed.extend(listed_pages(&mut listing).await?);
     let stats = listing.stats();
     drop(listing);

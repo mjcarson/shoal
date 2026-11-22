@@ -824,6 +824,13 @@ SHOAL_ORDER_INDEX_DIR=/optane/f162 taskset -c 12 cargo test --release -p shoal-c
     the_longest_poll_of_a_merge
 # a run of the paged map whose trailer's footer offset and length overflow when summed is refused, never read (Resolved #433)
 cargo test -p shoal-core --lib a_trailer_whose_footer_overflows_is_refused
+# an order index's step planned by its units (O196): a run of entries, a page, a merge's page or block, a chunk begun only where
+# what its kind has cost leaves the step room for it, the costs learned by the wall (up at most a doubling, down an eighth of the
+# gap, never past the step) and kept on the index; the rules, a step whose units each fill it taking one a poll, and the costs
+# learned. The timing runs a control task of 20 µs of fixed work polled in turn with the index and fails if a poll's median
+# passes the step by half a microsecond or its 99th percentile passes the control's
+cargo test -p shoal-core --lib -- order_index::merge::tests order_index::tests::a_unit_its_step_has_no_room \
+    order_index::tests::an_index_learns_its_units_costs
 # and M27's first step judged on X21's in-process legs (2026-11-20): the lab branch m27-index-lab (never merged) in
 # target/lab/m27-index/wt puts X21's harness on F162, its commit once a job and its merges after; x21-lab.sh runs every leg on
 # europa and titan as X21's did, HDIR keeping their records apart from X21's, and x21-report.py sets the indexed side beside

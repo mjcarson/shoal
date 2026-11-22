@@ -7,7 +7,8 @@
 //! of a level into one of the next, so an entry is rewritten once a level, about log4 of the commits that
 //! made it, and an index holds at most three runs a level. A merge walks each input's pages where they
 //! lie, reads the next 64 KiB of each ahead of its walk, copies an entry's bytes only into the page it
-//! writes, and gives the shard up once [`STEP`] of the wall has passed.
+//! writes, and gives the shard up before any unit of its work that what such units have cost says would
+//! carry its step past [`STEP`] ([`Budget`]).
 //!
 //! A bound on the runs whatever their number of levels, a cap the oldest absorbs the rest at, was
 //! simulated and rejected: with levels growing as log4 of the commits, a fixed cap has the oldest run
@@ -27,76 +28,304 @@ use crate::server::ServerError;
 /// The most of the wall a step of a commit or a merge takes before it gives the shard up
 ///
 /// A merge's page is about 110 entries at 110 ns of cpu each on europa, so a yield at every page would
-/// cost more than it saves; a step reads its clock every [`CHECK_ENTRIES`] entries and at every page, and
-/// yields once this much has passed. A poll then runs this long and one unit of work more, which on a
-/// Zen1 host is two to three times europa's.
+/// cost more than it saves. A step instead plans each unit of its work before it begins it
+/// ([O196](../../../../../../../docs/src/appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)):
+/// a unit that what such units have cost says would carry the step past this waits for the next, so a poll
+/// holds this long and no more, on a Zen1 host as on europa.
 pub const STEP: Duration = Duration::from_micros(20);
 
-/// The entries a step works through between reads of its clock: at 110 to 150 ns an entry on europa, a
-/// step past its length overruns it by a few microseconds at most
+/// The entries a run of a step's entries works through between reads of its clock: at 110 to 150 ns an
+/// entry on europa and two to three times that on a Zen1 host, a few microseconds a run
 pub const CHECK_ENTRIES: usize = 16;
 
 /// The runs of one level merged into one of the next
 pub const FAN_IN: usize = 4;
 
-/// A share of the wall a background task takes before it gives its shard up
+/// The least a cost is raised by a sample above it, a quarter microsecond, so a cost learned at nothing can
+/// still grow
+const LEARN_FLOOR_NS: u64 = 256;
+
+/// The fewest entries a run cut short is learned from: fewer are mostly the clock's own read
+const LEARN_ENTRIES: usize = CHECK_ENTRIES / 4;
+
+/// The kinds of a step's units of work, each with a cost its index's budgets learn
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    /// A commit's run of [`CHECK_ENTRIES`] entries walked from its sealed maps
+    Entries,
+    /// A merge's run of [`CHECK_ENTRIES`] entries walked from its inputs' pages
+    Merged,
+    /// A data page sealed and copied into its run's stream
+    Page,
+    /// A page whose copy fills its run's stream buffer, which hands that buffer's write on and takes the next
+    Write,
+    /// A merge's input entering its next page, checked whole
+    Enter,
+    /// A merge's input taking the block it read ahead and asking for the one after
+    Block,
+    /// A filter's chunk made, or given back to its index's pool
+    Chunk,
+    /// A directory, filter or trailer page written, or read back at an open
+    Meta,
+    /// A drained map's leaves given back to its index's pool
+    Drain,
+    /// Work that always begins a step of its own: a run's close and sync, an install, an input opened, a
+    /// retired run closed or removed
+    Turn,
+}
+
+/// How many kinds of unit there are
+const UNITS: usize = 10;
+
+/// What each kind of a step's units has cost, by the wall, learned by an index's budgets and kept between them
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepCosts {
+    /// Each kind's cost in nanoseconds, by its [`Unit`]
+    ns: [u64; UNITS],
+    /// Whether the costs are held as they are rather than learned, as a test's are
+    held: bool,
+}
+
+impl StepCosts {
+    /// Each kind's cost before any is learned: about its 99th percentile on titan, the slower of the lab's
+    /// hosts, in O196's diagnostic, so an index's first steps never overrun before they have learned
+    pub const SEED: StepCosts = StepCosts {
+        ns: [3_000, 7_000, 1_500, 5_000, 2_000, 4_000, 6_000, 3_000, 3_000, 0],
+        held: false,
+    };
+
+    /// What a kind of unit has cost
+    ///
+    /// # Arguments
+    ///
+    /// * `unit` - The kind
+    #[must_use]
+    pub fn of(&self, unit: Unit) -> u64 {
+        self.ns[unit as usize]
+    }
+
+    /// Learn what a unit cost into its kind's
+    ///
+    /// # Arguments
+    ///
+    /// * `unit` - The kind
+    /// * `sample_ns` - What the unit cost, nanoseconds
+    /// * `step_ns` - The step's length, which no cost passes
+    pub fn learn(&mut self, unit: Unit, sample_ns: u64, step_ns: u64) {
+        // a turn always begins a step of its own, so it has nothing to learn, and held costs learn nothing
+        if unit != Unit::Turn && !self.held {
+            let at = unit as usize;
+            self.ns[at] = learned(self.ns[at], sample_ns, step_ns);
+        }
+    }
+
+    /// Every kind's cost the same and held there, for a test that holds a step to costs of its own choosing
+    ///
+    /// # Arguments
+    ///
+    /// * `ns` - Every kind's cost, nanoseconds
+    #[cfg(test)]
+    pub fn every(ns: u64) -> Self {
+        StepCosts { ns: [ns; UNITS], held: true }
+    }
+}
+
+/// A kind's cost after one more sample: a higher sample is taken, but at most twice the cost and a quarter
+/// microsecond more, so one a stall or a wait inflated moves it only so far; a lower one takes an eighth of
+/// the gap; and no cost passes the step
+///
+/// # Arguments
+///
+/// * `cost` - The kind's cost so far, nanoseconds
+/// * `sample` - What a unit of it cost, nanoseconds
+/// * `step` - The step's length, nanoseconds
+#[must_use]
+pub fn learned(cost: u64, sample: u64, step: u64) -> u64 {
+    // up by at most a doubling, down by an eighth of the gap, and never past the step
+    let next = if sample >= cost {
+        sample.min(cost.saturating_mul(2).saturating_add(LEARN_FLOOR_NS))
+    } else {
+        cost - (cost - sample) / 8
+    };
+    next.min(step)
+}
+
+/// Whether a unit fits what is left of a step
+///
+/// A step that has done nothing takes any unit, so a unit that costs more than a step still runs, in a step
+/// of its own; a turn fits only such a step.
+///
+/// # Arguments
+///
+/// * `worked` - Whether the step has done a unit yet
+/// * `elapsed` - The wall since the step began, nanoseconds
+/// * `unit` - The kind of unit
+/// * `cost` - What its kind has cost, nanoseconds
+/// * `step` - The step's length, nanoseconds
+#[must_use]
+pub fn fits_in(worked: bool, elapsed: u64, unit: Unit, cost: u64, step: u64) -> bool {
+    // anything begins a fresh step, and a turn nothing else
+    !worked || (unit != Unit::Turn && elapsed.saturating_add(cost) <= step)
+}
+
+/// A share of the wall a background task takes before it gives its shard up, its work planned a unit at a
+/// time by what each kind of unit has cost
 #[derive(Debug)]
 pub struct Budget {
-    /// How long a step may run
-    step: Duration,
+    /// How long a step may run, nanoseconds
+    step_ns: u64,
     /// When the step began
     since: Instant,
+    /// When the unit under way began
+    mark: Instant,
+    /// The unit under way, whose cost is learned when it ends
+    under: Option<Unit>,
+    /// Entries of the run under way, counted
+    entries: usize,
+    /// Whether the step has done a unit yet
+    worked: bool,
+    /// What each kind of unit has cost
+    costs: StepCosts,
     /// How many times it gave the shard up
     yields: u64,
 }
 
 impl Budget {
-    /// A budget of steps of some length; zero gives the shard up at every check
+    /// A budget of steps of some length, starting from what its index's units have cost; zero gives the shard
+    /// up before every unit but a step's first
     ///
     /// # Arguments
     ///
     /// * `step` - How long a step may run
+    /// * `costs` - What each kind of unit has cost so far
     #[must_use]
-    pub fn new(step: Duration) -> Self {
+    pub fn new(step: Duration, costs: StepCosts) -> Self {
+        // nothing under way, and nothing done in the step yet
+        let now = Instant::now();
         Budget {
-            step,
-            since: Instant::now(),
+            step_ns: u64::try_from(step.as_nanos()).unwrap_or(u64::MAX),
+            since: now,
+            mark: now,
+            under: None,
+            entries: 0,
+            worked: false,
+            costs,
             yields: 0,
         }
     }
 
-    /// Whether this step has run its length
+    /// What each kind of unit has cost, with what this budget learned, for its index to keep
     #[must_use]
-    pub fn due(&self) -> bool {
-        // the wall since the step began
-        self.since.elapsed() >= self.step
+    pub fn costs(&self) -> StepCosts {
+        self.costs
     }
 
-    /// Give the shard up if this step has run its length: called every [`CHECK_ENTRIES`] entries and at
-    /// every page
-    pub async fn spend(&mut self) {
-        // the wall since the step began
-        if self.due() {
-            // the queue's time slice handed on: the compactor's queue has a goal of 100 ms, so only an
-            // unconditional yield gives the shard's loop its turn
-            glommio::executor().yield_task_queue_now().await;
-            self.yields += 1;
-            self.since = Instant::now();
+    /// Count an entry of the run under way; true once a run's worth are counted, when the step is checked
+    pub fn entry(&mut self) -> bool {
+        // the run's entries, a run every CHECK_ENTRIES
+        self.entries += 1;
+        self.entries >= CHECK_ENTRIES
+    }
+
+    /// End the unit under way, its cost learned, and say whether a unit of a kind fits what is left of the
+    /// step; the clock is read once, and the unit begins at that read if it fits
+    ///
+    /// A caller whose unit does not fit gives the shard up with [`Budget::yield_for`] before it begins it, so
+    /// this can be asked under a borrow that must end before the yield.
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - The kind of unit about to begin
+    pub fn fits(&mut self, next: Unit) -> bool {
+        // the unit under way ended now, then the next judged against what is left
+        let now = Instant::now();
+        self.end(now);
+        let elapsed = u64::try_from(now.saturating_duration_since(self.since).as_nanos()).unwrap_or(u64::MAX);
+        let fits = fits_in(self.worked, elapsed, next, self.costs.of(next), self.step_ns);
+        if fits {
+            self.begin(next, now);
+        }
+        fits
+    }
+
+    /// Give the shard up first if a unit of a kind does not fit what is left of the step, then begin it
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - The kind of unit about to begin
+    pub async fn make_room(&mut self, next: Unit) {
+        // the next step's, if not this one's
+        if !self.fits(next) {
+            self.yield_for(next).await;
         }
     }
 
-    /// Give the shard up now, whatever this step has run, and begin the next
-    pub async fn yield_now(&mut self) {
-        // the queue's time slice handed on, as a step past its length does
+    /// Give the shard up now, whatever this step has run, and begin a unit of a kind at the start of the next
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - The kind of unit the next step begins with
+    pub async fn yield_for(&mut self, next: Unit) {
+        // the unit under way ended here, if a caller did not ask first
+        self.end(Instant::now());
+        // the queue's time slice handed on: the compactor's queue has a goal of 100 ms, so only an
+        // unconditional yield gives the shard's loop its turn
         glommio::executor().yield_task_queue_now().await;
         self.yields += 1;
-        self.since = Instant::now();
+        // a fresh step, beginning with the unit
+        let now = Instant::now();
+        self.since = now;
+        self.worked = false;
+        self.begin(next, now);
     }
 
     /// How many times it gave the shard up
     #[must_use]
     pub fn yields(&self) -> u64 {
         self.yields
+    }
+
+    /// End the unit under way: its cost learned, a run cut short as its share of a whole one, and the step
+    /// marked as having worked if the unit did anything
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The clock's read the unit ends at
+    fn end(&mut self, now: Instant) {
+        // nothing under way is nothing to learn
+        let Some(unit) = self.under.take() else {
+            return;
+        };
+        let took = u64::try_from(now.saturating_duration_since(self.mark).as_nanos()).unwrap_or(u64::MAX);
+        match unit {
+            Unit::Entries | Unit::Merged => {
+                // a run of no entries did nothing, and one of a few is mostly the clock's own read
+                if self.entries == 0 {
+                    return;
+                }
+                if self.entries >= LEARN_ENTRIES {
+                    // truncation cannot happen: a run's entries are a few times CHECK_ENTRIES at most
+                    #[allow(clippy::cast_possible_truncation)]
+                    let whole = took.saturating_mul(CHECK_ENTRIES as u64) / self.entries as u64;
+                    self.costs.learn(unit, whole, self.step_ns);
+                }
+            }
+            _ => self.costs.learn(unit, took, self.step_ns),
+        }
+        self.worked = true;
+    }
+
+    /// Begin a unit at a read of the clock
+    ///
+    /// # Arguments
+    ///
+    /// * `unit` - The kind of unit
+    /// * `now` - The read it begins at
+    fn begin(&mut self, unit: Unit, now: Instant) {
+        // its entries counted from none
+        self.under = Some(unit);
+        self.mark = now;
+        self.entries = 0;
     }
 }
 
@@ -249,24 +478,32 @@ impl RunSource {
         Some(view.entry(self.entry))
     }
 
-    /// Step past the entry the walk is at; true if a new page or block was entered
-    async fn advance(&mut self) -> Result<bool, ServerError> {
+    /// Step past the entry the walk is at: the next page entered, and the next block taken, each where its
+    /// step has room for it, and the merge's entries begun again after them
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - The budget its steps yield by
+    async fn advance(&mut self, budget: &mut Budget) -> Result<(), ServerError> {
         // the next entry of this page, or the next page, or the next block
         self.entry += 1;
         if self.entry < self.count {
-            return Ok(false);
+            return Ok(());
         }
         self.page += 1;
+        budget.make_room(Unit::Enter).await;
         self.enter()?;
         if self.page >= self.block_pages {
+            budget.make_room(Unit::Block).await;
             self.refill().await?;
         }
-        Ok(true)
+        budget.make_room(Unit::Merged).await;
+        Ok(())
     }
 }
 
 /// Merge runs into a writer, the newest entry of each key kept: their pages walked where they lie,
-/// each checked as it is entered, and the shard given up within the budget at every page
+/// each checked as it is entered, and every unit of the work begun only where its step has room for it
 ///
 /// # Arguments
 ///
@@ -280,14 +517,15 @@ pub async fn merge_runs(
     drop_removals: bool,
     budget: &mut Budget,
 ) -> Result<(), ServerError> {
-    // every input walked from its first page
+    // every input walked from its first page, each opened in a step of its own since it waits for its first block
     let mut sources = Vec::with_capacity(inputs.len());
     for run in inputs {
+        budget.make_room(Unit::Turn).await;
         sources.push(RunSource::open(run.clone()).await?);
     }
-    // the key taken, copied so the sources can move past it, and the entries taken since the clock was read
+    // the key taken, copied so the sources can move past it, and the first run of entries begun
     let mut taken: Vec<u8> = Vec::with_capacity(MAX_KEY);
-    let mut since_check = 0usize;
+    budget.make_room(Unit::Merged).await;
     loop {
         // the least key any source is at, the newest source's on a tie
         let mut least: Option<usize> = None;
@@ -310,9 +548,10 @@ pub async fn merge_runs(
             taken.clear();
             taken.extend_from_slice(key);
             if !(drop_removals && entry == EntryRef::Removed) && !writer.try_push(key, entry)? {
-                // a full page is written, the shard given up if its step has run, and the entry pushed again
-                writer.write_page().await?;
-                budget.spend().await;
+                // a full page is written where its step has room for it, and the entry pushed again in a run of
+                // entries begun after it
+                writer.write_page(budget).await?;
+                budget.make_room(Unit::Merged).await;
                 let Some((key, entry)) = sources[winner].head() else {
                     return Ok(());
                 };
@@ -323,23 +562,75 @@ pub async fn merge_runs(
         }
         // every source at that key steps past it, older ones' copies shadowed
         for source in &mut sources {
-            if source.head().is_some_and(|(key, _)| key == taken.as_slice()) && source.advance().await? {
-                // a new page entered is a page's work, so the step is checked
-                budget.spend().await;
+            if source.head().is_some_and(|(key, _)| key == taken.as_slice()) {
+                source.advance(budget).await?;
             }
         }
-        // and the step checked every few entries, whatever they filled
-        since_check += 1;
-        if since_check >= CHECK_ENTRIES {
-            since_check = 0;
-            budget.spend().await;
+        // and the next run of entries begun once a run's worth are taken, where the step has room for it
+        if budget.entry() {
+            budget.make_room(Unit::Merged).await;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{plan, FAN_IN};
+    use super::{fits_in, learned, plan, StepCosts, Unit, FAN_IN, LEARN_FLOOR_NS};
+
+    /// A unit's cost takes a higher sample, but at most a doubling and a quarter microsecond more, lowers by an
+    /// eighth of the gap, and is held to the step
+    #[test]
+    fn a_units_cost_rises_at_most_a_doubling_and_falls_an_eighth_of_the_gap() {
+        let step = 20_000;
+        // a higher sample taken whole while it is within a doubling, and cut to one past it
+        assert_eq!(learned(1_000, 1_500, step), 1_500);
+        assert_eq!(learned(1_000, 9_000, step), 2_000 + LEARN_FLOOR_NS);
+        // a cost learned at nothing can still grow
+        assert_eq!(learned(0, 5_000, step), LEARN_FLOOR_NS);
+        // a lower sample lowers it by an eighth of the gap, and a gap under eight nanoseconds not at all
+        assert_eq!(learned(8_000, 0, step), 7_000);
+        assert_eq!(learned(1_005, 1_000, step), 1_005);
+        // and no cost passes the step, however many samples above it
+        let mut cost = 1_000;
+        for _ in 0..20 {
+            cost = learned(cost, 1_000_000, step);
+        }
+        assert_eq!(cost, step);
+        // a stall's one sample is forgotten within a few dozen ordinary ones
+        let mut cost = learned(2_000, 1_000_000, step);
+        for _ in 0..30 {
+            cost = learned(cost, 2_000, step);
+        }
+        assert!(cost < 2_500, "a cost still {cost} ns after thirty samples of 2,000");
+        // held costs learn nothing, and a turn has nothing to learn
+        let mut held = StepCosts::every(3_000);
+        held.learn(Unit::Page, 100, step);
+        assert_eq!(held.of(Unit::Page), 3_000);
+        let mut seed = StepCosts::SEED;
+        seed.learn(Unit::Turn, 50_000, step);
+        assert_eq!(seed.of(Unit::Turn), 0);
+        seed.learn(Unit::Page, 100, step);
+        assert!(seed.of(Unit::Page) < StepCosts::SEED.of(Unit::Page));
+    }
+
+    /// A unit fits only what is left of its step, but any begins a step that has done nothing, and a turn
+    /// only such a step
+    #[test]
+    fn a_unit_fits_only_what_is_left_of_its_step() {
+        let step = 20_000;
+        // within what is left, to the nanosecond, and not past it
+        assert!(fits_in(true, 15_000, Unit::Page, 5_000, step));
+        assert!(!fits_in(true, 15_001, Unit::Page, 5_000, step));
+        assert!(!fits_in(true, 0, Unit::Entries, 20_001, step));
+        // a step that has done nothing takes any unit, however long it has waited or its unit costs
+        assert!(fits_in(false, 50_000, Unit::Write, 40_000, step));
+        // a turn only a step that has done nothing, whatever its cost
+        assert!(!fits_in(true, 0, Unit::Turn, 0, step));
+        assert!(fits_in(false, 0, Unit::Turn, 0, step));
+        // a step of zero takes one unit and nothing after it
+        assert!(fits_in(false, 0, Unit::Merged, 1_000, 0));
+        assert!(!fits_in(true, 0, Unit::Merged, 1, 0));
+    }
 
     /// Tiering over many equal commits rewrites an entry once a level and holds three runs a level
     #[test]
