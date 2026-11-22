@@ -63,6 +63,30 @@ pub trait ShoalUnsortedTable:
     /// their order encodings ([F163](../../../../docs/src/features/declared-order.md))
     const DECLARED_ORDER: bool = false;
 
+    /// Bind a SHQL ordered `SCAN` of this table, refused by name for a table that declares no order
+    /// ([F169](../../../../docs/src/features/shql-ordered-scan.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `parsed` - The statement
+    /// * `query` - Its text
+    ///
+    /// # Errors
+    ///
+    /// A table that declares no order, or a statement its declaration cannot bind.
+    fn shql_ordered(
+        parsed: &crate::shared::queries::parser::ParsedScan,
+        query: &str,
+    ) -> Result<crate::shared::queries::ShqlOrdered, crate::client::ShqlParseError> {
+        let _ = parsed;
+        Err(crate::client::ShqlParseError::new(
+            format!("{} declares no order, so no ordered SCAN reads it", Self::name()),
+            0,
+            query.len(),
+            query,
+        ))
+    }
+
     /// Write this row's order index entry: its encoding, then its covered fields
     ///
     /// Returns false, writing nothing, for a table that declares no order. Both buffers are

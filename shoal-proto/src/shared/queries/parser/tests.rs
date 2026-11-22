@@ -1084,3 +1084,53 @@ fn a_list_names_its_bucket_and_limit() {
         assert_eq!(error.start, at, "{statement}: {error}");
     }
 }
+
+/// An ordered SCAN names its placement with UNDER, its bounds with FROM and TO, whole rows with ROWS and a
+/// limit, each clause a field once with `=` (F169)
+#[test]
+fn an_ordered_scan_names_its_placement_and_bounds() {
+    let parsed = ParsedScan::new("scan Doc under tenant = 'acme' from name = 'a', revision = 3 to name = 'b', revision = 9 rows limit 20;")
+        .unwrap();
+    assert_eq!(parsed.table_name, "Doc");
+    assert_eq!(parsed.limit, Some(20));
+    let ordered = parsed.ordered.expect("an ordered scan");
+    let fields = |clauses: &[WhereClause]| clauses.iter().map(|clause| clause.field.clone()).collect::<Vec<_>>();
+    assert_eq!(fields(&ordered.under), vec!["tenant"]);
+    assert_eq!(fields(&ordered.from), vec!["name", "revision"]);
+    assert_eq!(fields(&ordered.to), vec!["name", "revision"]);
+    assert!(ordered.rows);
+    assert_eq!(ParsedOrdered::value_of::<String>(&ordered.under, "tenant", "").unwrap(), Some("acme".to_owned()));
+    assert_eq!(ParsedOrdered::value_of::<i64>(&ordered.from, "revision", "").unwrap(), Some(3));
+    assert_eq!(ParsedOrdered::value_of::<i64>(&ordered.from, "nothing", "").unwrap(), None);
+    assert!(ParsedOrdered::value_of::<u32>(&ordered.under, "tenant", "x").is_err(), "a string read as a number");
+    assert!(ParsedOrdered::only(&ordered.from, &["name"], "an order field", "x").is_err());
+    // an UNDER alone, with neither bound nor rows
+    let parsed = ParsedScan::new("SCAN Reading UNDER sensor = 7").unwrap();
+    let ordered = parsed.ordered.expect("an ordered scan");
+    assert!(ordered.from.is_empty() && ordered.to.is_empty() && !ordered.rows);
+    assert!(is_ordered_scan("  SCAN Reading UNDER sensor = 7") && !is_ordered_scan("SCAN Reading WHERE x = 1"));
+    assert!(!is_ordered_scan("SELECT * FROM Reading UNDER"));
+    // ROWS at the statement's end, or before its semicolon
+    assert!(ParsedScan::new("SCAN Reading UNDER sensor = 3 TO day = 20 ROWS").unwrap().ordered.is_some_and(|o| o.rows));
+    assert!(ParsedScan::new("SCAN Reading UNDER sensor = 3 ROWS;").unwrap().ordered.is_some_and(|o| o.rows));
+    // a scan of the whole table is no ordered one
+    assert!(ParsedScan::new("SCAN Reading").unwrap().ordered.is_none());
+}
+
+/// An ordered SCAN's clause that names a field another way than `=`, twice, or beside a WHERE or an
+/// aggregate is refused where it is written (F169)
+#[test]
+fn an_ordered_scan_that_cannot_be_bound_is_refused_where_written() {
+    for query in [
+        "SCAN Reading UNDER sensor > 7",
+        "SCAN Reading UNDER sensor IN (1, 2)",
+        "SCAN Reading UNDER sensor = 1, sensor = 2",
+        "SCAN Reading UNDER sensor = 1 FROM day = 1, day = 2",
+        "SCAN Reading UNDER sensor = 1 WHERE value = 3",
+        "SCAN COUNT(*) FROM Reading UNDER sensor = 1",
+        "SCAN Reading UNDER",
+        "SCAN Reading UNDER sensor = 1 TO",
+    ] {
+        assert!(ParsedScan::new(query).is_err(), "{query} was parsed");
+    }
+}

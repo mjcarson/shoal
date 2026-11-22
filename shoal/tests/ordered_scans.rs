@@ -298,3 +298,70 @@ async fn an_ordered_scan_resumes_from_its_checkpoint() -> Result<(), TestError> 
     drop(client);
     Ok(())
 }
+
+/// Read an ordered SCAN statement to its end, each entry's or row's values
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `query` - The statement
+async fn shql(client: &Client, query: &str) -> Result<(Vec<&'static str>, Vec<Vec<String>>), TestError> {
+    let (builder, headers) = client.ordered_text(query)?;
+    let mut stream = builder.start().await?;
+    let mut rows = Vec::new();
+    while let Some(page) = stream.next_page(7).await {
+        rows.extend(page?);
+    }
+    Ok((headers, rows))
+}
+
+/// SHQL's ordered SCAN reads a placement value in its declared order, its entries' values under their
+/// fields or its whole rows', bounded and limited, a spread's tablets merged, and a statement its table
+/// cannot bind is refused by name (F169)
+#[tokio::test]
+async fn shql_scan_under_reads_a_placement_value_in_order() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<OrderedDb>(utils::build_config(&temp_dir)).await?;
+    let model = write_readings(&client).await?;
+    let docs = write_docs(&client).await?;
+    // a sensor's entries between two days, each field as a row's are shown
+    let (headers, rows) = shql(&client, "SCAN Reading UNDER sensor = 1 FROM day = 40 TO day = 260").await?;
+    assert_eq!(headers, vec!["sensor", "day", "value"]);
+    let want: Vec<Vec<String>> = reading_entries(&model, 1, 40..260)
+        .iter()
+        .map(|entry| vec![format!("{:?}", entry.sensor), format!("{:?}", entry.day), format!("{:?}", entry.value)])
+        .collect();
+    assert_eq!(rows, want);
+    // a limit, and whole rows under the table's own fields
+    let (_, rows) = shql(&client, "SCAN Reading UNDER sensor = 2 LIMIT 12;").await?;
+    assert_eq!(rows.len(), 12);
+    let (headers, rows) = shql(&client, "SCAN Reading UNDER sensor = 3 FROM day = 10 TO day = 20 ROWS").await?;
+    assert_eq!(headers, vec!["sensor", "day", "value", "note"]);
+    let notes: Vec<String> = rows.iter().map(|row| row[3].clone()).collect();
+    let want: Vec<String> = model.range((3, 10)..(3, 20)).map(|(_, row)| format!("{:?}", row.note)).collect();
+    assert_eq!(notes, want);
+    // a spread's four tablets merged: names ascending, revisions descending
+    let (_, rows) = shql(&client, "SCAN Doc UNDER tenant = 'acme'").await?;
+    let names: Vec<(String, String)> = rows.iter().map(|row| (row[1].clone(), row[2].clone())).collect();
+    let want: Vec<(String, String)> = doc_entries(&docs, "acme")
+        .iter()
+        .map(|entry| (format!("{:?}", entry.name), format!("{:?}", entry.revision)))
+        .collect();
+    assert_eq!(names, want);
+    // refused by name: a field that is no placement field, a bound naming one order field of two, a value
+    // its field cannot hold, and a table nobody declared
+    for (query, says) in [
+        ("SCAN Reading UNDER day = 3", "not a placement field"),
+        ("SCAN Doc UNDER tenant = 'acme' FROM name = 'doc-010'", "left out"),
+        ("SCAN Reading UNDER sensor = 'seven'", "cannot hold"),
+        ("SCAN Nothing UNDER sensor = 1", "Unknown table"),
+    ] {
+        match client.ordered_text(query) {
+            Err(shoal::client::Errors::ShqlParse(error)) => assert!(format!("{error:?}").contains(says), "{query}: {error:?}"),
+            Err(other) => panic!("{query} was refused another way: {other:?}"),
+            Ok(_) => panic!("{query} was bound"),
+        }
+    }
+    pool.exit()?;
+    Ok(())
+}

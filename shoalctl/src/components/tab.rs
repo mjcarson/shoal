@@ -200,6 +200,79 @@ async fn run_list<S>(
     show_pages(running, &view, send).await;
 }
 
+/// The entries or rows a page of an ordered SCAN shows at once (F169)
+const ORDERED_VIEW_PAGE: usize = 200;
+
+/// Read an ordered SCAN a page at a time for a tab, as a scan's are (F169)
+///
+/// # Arguments
+///
+/// * `shoal` - The client
+/// * `tab_id` - The tab
+/// * `query` - The statement, bound again on this task
+/// * `view` - The tab's view of it
+/// * `app_tx` - Where its pages go
+async fn run_ordered<S>(shoal: Arc<Shoal<S>>, tab_id: Uuid, query: String, view: ScanView, app_tx: AsyncSender<AppEvent<S>>)
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    // one page of the scan sent to the app, as a scan's is
+    let send = |rows: Result<Vec<Vec<String>>, String>, done: bool| {
+        let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
+        async move {
+            app_tx
+                .send(AppEvent::ScanPage {
+                    tab_id,
+                    alive,
+                    rows,
+                    done,
+                })
+                .await
+                .is_ok()
+        }
+    };
+    let started = match shoal.ordered_text(&query) {
+        Ok((ordered, _)) => ordered.start().await,
+        Err(error) => Err(error),
+    };
+    let mut running = match started {
+        Ok(running) => running,
+        Err(error) => {
+            send(Err(format!("{error:?}")), true).await;
+            return;
+        }
+    };
+    // a page, then another each time the view asks, until it ends or is stopped
+    let mut served = 0u64;
+    loop {
+        match running.next_page(ORDERED_VIEW_PAGE).await {
+            None => {
+                send(Ok(Vec::new()), true).await;
+                return;
+            }
+            Some(Err(error)) => {
+                send(Err(format!("{error:?}")), true).await;
+                return;
+            }
+            Some(Ok(rows)) => {
+                if !send(Ok(rows), false).await {
+                    return;
+                }
+                served += 1;
+            }
+        }
+        loop {
+            if !view.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if view.wanted.load(std::sync::atomic::Ordering::SeqCst) >= served {
+                break;
+            }
+            tokio::time::sleep(SCAN_VIEW_POLL).await;
+        }
+    }
+}
+
 /// Show a running scan's or listing's pages: one, then another each time the view asks, until it ends
 /// or is stopped; a stopped one is dropped here, which cancels the pages it has in flight
 ///
@@ -522,6 +595,44 @@ where
                 shoal.clone(),
                 self.id,
                 list,
+                self.scan.clone(),
+                app_tx.clone(),
+            ));
+            return;
+        }
+        // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
+        if parser::is_ordered_scan(&self.query) {
+            let (ordered, headers) = match shoal.ordered_text(&self.query) {
+                Ok(ordered) => ordered,
+                Err(shoal::Errors::ShqlParse(e)) => {
+                    self.error = Some(QueryError::parse(&e));
+                    return;
+                }
+                Err(e) => {
+                    self.error = Some(QueryError::parse(&shoal::client::ShqlParseError::new(
+                        format!("{e:?}"),
+                        0,
+                        self.query.len(),
+                        &self.query,
+                    )));
+                    return;
+                }
+            };
+            drop(ordered);
+            self.scan = ScanView {
+                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                wanted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                headers: headers.iter().map(ToString::to_string).collect(),
+                rows: Vec::new(),
+                done: false,
+            };
+            self.content = "reading in order...".to_owned();
+            self.error = None;
+            self.scroll_y = 0;
+            tokio::task::spawn(run_ordered::<S>(
+                shoal.clone(),
+                self.id,
+                self.query.clone(),
                 self.scan.clone(),
                 app_tx.clone(),
             ));

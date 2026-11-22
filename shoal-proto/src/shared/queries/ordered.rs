@@ -183,3 +183,181 @@ impl<R: OrderedTable> OrderedScan<R, R::Entry> {
         }
     }
 }
+
+/// A SHQL ordered `SCAN` bound to a declared table: each tablet's range, what reads a page of it into each
+/// entry's or row's values, and the headers they come under
+/// ([F169](../../../../docs/src/features/shql-ordered-scan.md))
+#[derive(Debug, Clone)]
+pub struct ShqlOrdered {
+    /// The table it reads
+    pub table: TableId,
+    /// The table's name
+    pub table_name: &'static str,
+    /// The name of each column an entry's or a row's values come under
+    pub headers: Vec<&'static str>,
+    /// Each tablet the placement value spreads over and its bounds, from inclusive to exclusive
+    pub tablets: Vec<(u16, Vec<u8>, Vec<u8>)>,
+    /// Its bounds as tablet 0's, which a checkpoint's digest is taken of
+    pub zero: (Vec<u8>, Vec<u8>),
+    /// For whole rows, the table's row spec, archived; none for entries
+    pub row_spec: Option<Vec<u8>>,
+    /// The most it hands out, none for every one
+    pub limit: Option<u64>,
+    /// What reads one page's body into its entries' or rows' values, each beside its encoding, held to the
+    /// range its page read
+    #[allow(clippy::type_complexity)]
+    pub read: fn(
+        rkyv::util::AlignedVec,
+        &crate::shared::protocol::scan::PageExpect,
+        &[u8],
+        &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<String>)>, crate::client::Errors>,
+}
+
+impl ShqlOrdered {
+    /// Bind a parsed ordered SCAN to a declared table: its placement fields named by `UNDER`, every one
+    /// of them, and its order fields by `FROM` and `TO`, every one of them where either names any
+    ///
+    /// # Arguments
+    ///
+    /// * `parsed` - The statement
+    /// * `query` - The statement's text, for pointing at errors
+    ///
+    /// # Errors
+    ///
+    /// A clause naming another field, a placement or order field left out, or a value its field cannot
+    /// hold, each pointing at where it went wrong.
+    pub fn bind<R>(parsed: &crate::shared::queries::parser::ParsedScan, query: &str) -> Result<Self, crate::client::ShqlParseError>
+    where
+        R: OrderedTable + ShoalProjection<Row = R>,
+        <R as rkyv::Archive>::Archived: crate::shared::traits::TableRowFormat,
+        crate::shared::responses::ArchivedGetRows<R>:
+            rkyv::Portable + for<'a> rkyv::bytecheck::CheckBytes<crate::shared::partitions::PartitionValidator<'a>>,
+        crate::shared::queries::ScanSpec<R>: crate::shared::traits::RkyvSupport,
+    {
+        use crate::client::ShqlParseError;
+        let Some(ordered) = parsed.ordered.as_ref() else {
+            return Err(ShqlParseError::new("An ordered SCAN names its placement with UNDER", 0, query.len(), query));
+        };
+        // the placement value and the order bounds, each field by its own type
+        let (placement, from, to) = R::shql_bind(ordered, query)?;
+        let mut scan = TableScan::<R, R>::under(placement);
+        if let Some(from) = from {
+            scan = scan.from(from);
+        }
+        if let Some(to) = to {
+            scan = scan.to(to);
+        }
+        let tablets = scan.tablets().into_iter().map(|tablet| {
+            let (lower, upper) = scan.bounds(tablet);
+            (tablet, lower, upper)
+        });
+        let table_name = Self::name_of::<R>();
+        // for whole rows the table's own spec of every field, and each row's values under the table's headers
+        let (headers, row_spec, read): (Vec<&'static str>, Option<Vec<u8>>, _) = if ordered.rows {
+            let spec = crate::shared::traits::RkyvSupport::serialize(&TableScan::<R, R>::new().spec())
+                .map_err(|error| ShqlParseError::new(format!("This scan's row spec could not be archived: {error}"), 0, query.len(), query))?
+                .to_vec();
+            (
+                <<R as rkyv::Archive>::Archived as crate::shared::traits::TableRowFormat>::headers(),
+                Some(spec),
+                shql_ordered_rows::<R> as fn(_, &_, &_, &_) -> _,
+            )
+        } else {
+            (R::entry_headers(), None, shql_ordered_entries::<R> as fn(_, &_, &_, &_) -> _)
+        };
+        Ok(ShqlOrdered {
+            table: OrderedScan::<R, R::Entry>::table(),
+            table_name,
+            headers,
+            tablets: tablets.collect(),
+            zero: scan.bounds(0),
+            row_spec,
+            limit: parsed.limit.map(|limit| limit as u64),
+            read,
+        })
+    }
+
+    /// A table's name, as its schema names it
+    fn name_of<R: OrderedTable>() -> &'static str {
+        OrderedScan::<R, R::Entry>::table_name()
+    }
+}
+
+/// Read an ordered page's entries into each one's values, beside its encoding, held to the range its page
+/// read (F169)
+///
+/// # Arguments
+///
+/// * `body` - The page's body
+/// * `expect` - What its answer says of it
+/// * `from` - The least encoding the page read
+/// * `upper` - The least encoding past what it read
+///
+/// # Errors
+///
+/// A body that is not what its answer describes, or an entry its table cannot read back, none handed out.
+pub fn shql_ordered_entries<R: OrderedTable>(
+    body: rkyv::util::AlignedVec,
+    expect: &crate::shared::protocol::scan::PageExpect,
+    from: &[u8],
+    upper: &[u8],
+) -> Result<Vec<(Vec<u8>, Vec<String>)>, crate::client::Errors> {
+    use crate::client::Errors;
+    use crate::shared::protocol::ProtocolError;
+    let page = crate::shared::protocol::scan::OrderedPage::read(body, expect, from, upper)?;
+    let mut entries = Vec::with_capacity(page.len() as usize);
+    for entry in page.entries() {
+        let encoding = entry.encoding.as_slice();
+        let decoded = R::decode_entry(&encoding[crate::shared::order::ORDER_TABLET_BYTES..], entry.cover.as_slice())
+            .map_err(|_| Errors::Protocol(ProtocolError::MalformedScan("an ordered entry its table cannot read back")))?;
+        entries.push((encoding.to_vec(), R::entry_values(&decoded)));
+    }
+    Ok(entries)
+}
+
+/// Read an ordered page's whole rows into each one's values, beside the encoding its table's derive makes
+/// of it, strictly ascending within the range its page read (F169)
+///
+/// # Arguments
+///
+/// * `body` - The page's body
+/// * `expect` - What its answer says of it
+/// * `from` - The least encoding the page read
+/// * `upper` - The least encoding past what it read
+///
+/// # Errors
+///
+/// A body that is not what its answer describes, or a row out of its order or its range, none handed out.
+pub fn shql_ordered_rows<R>(
+    body: rkyv::util::AlignedVec,
+    expect: &crate::shared::protocol::scan::PageExpect,
+    from: &[u8],
+    upper: &[u8],
+) -> Result<Vec<(Vec<u8>, Vec<String>)>, crate::client::Errors>
+where
+    R: OrderedTable,
+    <R as rkyv::Archive>::Archived: crate::shared::traits::TableRowFormat,
+    crate::shared::responses::ArchivedGetRows<R>:
+        rkyv::Portable + for<'a> rkyv::bytecheck::CheckBytes<crate::shared::partitions::PartitionValidator<'a>>,
+{
+    use crate::client::Errors;
+    use crate::shared::protocol::ProtocolError;
+    let page = crate::shared::protocol::scan::RowsPage::<R>::read_ordered(body, expect)?;
+    let mut rows: Vec<(Vec<u8>, Vec<String>)> = Vec::with_capacity(page.len() as usize);
+    let mut cover = Vec::new();
+    for (key, row) in page.keyed_rows() {
+        // the row's encoding as its derive makes it, held to its page's range and its order
+        let mut encoding = Vec::new();
+        let declared = R::order_entry_archived(row, key, &mut encoding, &mut cover)
+            .map_err(|_| Errors::Protocol(ProtocolError::MalformedScan("an ordered page's row has no entry its table could hold")))?;
+        if !declared || encoding.as_slice() < from || encoding.as_slice() >= upper {
+            return Err(Errors::Protocol(ProtocolError::MalformedScan("an ordered page's row is outside the range its page read")));
+        }
+        if rows.last().is_some_and(|(last, _)| encoding <= *last) {
+            return Err(Errors::Protocol(ProtocolError::MalformedScan("an ordered page's rows are not strictly ascending")));
+        }
+        rows.push((encoding, crate::shared::traits::TableRowFormat::row_values(row)));
+    }
+    Ok(rows)
+}

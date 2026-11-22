@@ -33,7 +33,8 @@ use shoal_proto::shared::protocol::scan::{
     TabletSet, SCAN_DEFAULT_ROWS,
 };
 use shoal_proto::shared::protocol::ProtocolError;
-use shoal_proto::shared::queries::{OrderedScan, ScanSpec, TableScan};
+use shoal_proto::shared::identity::TableId;
+use shoal_proto::shared::queries::{OrderedScan, ScanSpec, ShqlOrdered, TableScan};
 use shoal_proto::shared::responses::ArchivedGetRows;
 use shoal_proto::shared::scan_lanes::Prefer;
 use shoal_proto::shared::traits::{QuerySupport, RkyvSupport, ShoalProjection, ShoalTableSupport};
@@ -46,11 +47,19 @@ use crate::client::Shoal;
 type Keyed<T> = (Vec<u8>, T);
 
 /// An ordered scan about to be started: what it reads, and how its pages are asked
-pub struct OrderedBuilder<'a, S: QuerySupport, R: OrderedTable, T> {
+pub struct OrderedBuilder<'a, S: QuerySupport, T> {
     /// The client
     client: &'a Shoal<S>,
-    /// The placement value, its order bounds and its limit
-    scan: OrderedScan<R, T>,
+    /// The table it reads
+    table: TableId,
+    /// The table's name
+    table_name: &'static str,
+    /// Each tablet the placement value spreads over and its bounds, from inclusive to exclusive
+    tablets: Vec<(u16, Vec<u8>, Vec<u8>)>,
+    /// Its bounds as tablet 0's, which its identity's digest is taken of
+    zero: (Vec<u8>, Vec<u8>),
+    /// The most it hands out
+    limit: Option<u64>,
     /// What reads a page into what the scan hands out
     read: fn(AlignedVec, &PageExpect, &[u8], &[u8]) -> Result<Vec<Keyed<T>>, Errors>,
     /// For whole rows, the table's row spec, archived; none for entries
@@ -69,7 +78,7 @@ pub struct OrderedBuilder<'a, S: QuerySupport, R: OrderedTable, T> {
     resumed: Option<ScanToken>,
 }
 
-impl<S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'_, S, R, T> {
+impl<S: QuerySupport, T> OrderedBuilder<'_, S, T> {
     /// Read its pages at a level rather than its table's policy
     ///
     /// # Arguments
@@ -130,10 +139,9 @@ impl<S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'_, S, R, T> {
     /// The digest an ordered scan's identity holds of what it asks: its bounds as tablet 0's, and its row
     /// spec, so a token resumes only the same scan
     fn spec_digest(&self) -> u64 {
-        let (lower, upper) = self.scan.bounds(0);
         let spec = OrderedSpec {
-            lower,
-            upper,
+            lower: self.zero.0.clone(),
+            upper: self.zero.1.clone(),
             rows: self.row_spec.clone(),
         };
         ScanIdentity::spec_digest_of(&spec.encode(), &[])
@@ -149,10 +157,9 @@ impl<S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'_, S, R, T> {
     ///
     /// A table this client's schema does not have.
     fn identity(&self, cluster: Uuid) -> Result<ScanIdentity, Errors> {
-        let table = OrderedScan::<R, T>::table();
-        let fingerprint = S::table_fingerprint_of(table).ok_or_else(|| {
-            Errors::Config(format!("this client's schema has no table {}", OrderedScan::<R, T>::table_name()))
-        })?;
+        let table = self.table;
+        let fingerprint = S::table_fingerprint_of(table)
+            .ok_or_else(|| Errors::Config(format!("this client's schema has no table {}", self.table_name)))?;
         Ok(ScanIdentity {
             kind: ScanTarget::Ordered,
             level: self.level,
@@ -183,26 +190,24 @@ impl<S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'_, S, R, T> {
     }
 }
 
-impl<'a, S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'a, S, R, T> {
+impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
     /// Start the scan: a scan of each of its tablets not finished, each from where a checkpoint left it
     ///
     /// # Errors
     ///
     /// A tablet's scan that could not start.
     pub async fn start(self) -> Result<OrderedStream<'a, S, T>, Errors> {
-        let table = OrderedScan::<R, T>::table();
-        let table_name = OrderedScan::<R, T>::table_name();
+        let (table, table_name) = (self.table, self.table_name);
         let scan_id = self.resumed.as_ref().map_or_else(Uuid::now_v7, |token| token.scan);
         let cluster = self.resumed.as_ref().map(|token| token.identity.cluster);
         let digest = self.spec_digest();
         let mut tablets = Vec::new();
-        for tablet in self.scan.tablets() {
+        for (tablet, lower, upper) in self.tablets.iter().cloned() {
             // a tablet a checkpoint finished is read no more
             if self.resumed.as_ref().is_some_and(|token| !token.unfinished.contains(tablet)) {
                 continue;
             }
             // its range, past where a checkpoint left it
-            let (lower, upper) = self.scan.bounds(tablet);
             let mut spec = OrderedSpec {
                 lower,
                 upper,
@@ -234,7 +239,7 @@ impl<'a, S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'a, S, R, T> {
             builder.level = self.level;
             (builder.rows, builder.answer_bytes, builder.work) = self.page;
             // a scan of a few hands out no page past them
-            if let (0, Some(limit)) = (builder.rows, self.scan.limit) {
+            if let (0, Some(limit)) = (builder.rows, self.limit) {
                 // truncation cannot happen: the rows are held below a page's default
                 #[allow(clippy::cast_possible_truncation)]
                 let rows = limit.clamp(1, u64::from(SCAN_DEFAULT_ROWS)) as u32;
@@ -271,7 +276,7 @@ impl<'a, S: QuerySupport, R: OrderedTable, T> OrderedBuilder<'a, S, R, T> {
             last: self.resumed.as_ref().and_then(|token| token.cursors.first()).map(|cursor| {
                 cursor.position[ORDER_TABLET_BYTES.min(cursor.position.len())..].to_vec()
             }),
-            limit: self.scan.limit,
+            limit: self.limit,
             handed: 0,
             done: false,
         })
@@ -432,6 +437,24 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
         .encode()
     }
 
+    /// The next few entries or rows, in the declared order: at most some, fewer only at its end, none once
+    /// it has handed out everything
+    ///
+    /// # Arguments
+    ///
+    /// * `most` - The most it hands out
+    pub async fn next_page(&mut self, most: usize) -> Option<Result<Vec<T>, Errors>> {
+        let mut page = Vec::with_capacity(most.min(1024));
+        while page.len() < most.max(1) {
+            match self.next().await {
+                Some(Ok(item)) => page.push(item),
+                Some(Err(error)) => return Some(Err(error)),
+                None => break,
+            }
+        }
+        (!page.is_empty()).then_some(Ok(page))
+    }
+
     /// Whether it has handed out everything it will
     #[must_use]
     pub fn is_done(&self) -> bool {
@@ -551,10 +574,14 @@ impl<S: QuerySupport> Shoal<S> {
     ///     chart.add(entry?);
     /// }
     /// ```
-    pub fn ordered<R: OrderedTable>(&self, scan: OrderedScan<R, R::Entry>) -> OrderedBuilder<'_, S, R, R::Entry> {
+    pub fn ordered<R: OrderedTable>(&self, scan: OrderedScan<R, R::Entry>) -> OrderedBuilder<'_, S, R::Entry> {
         OrderedBuilder {
             client: self,
-            scan,
+            table: OrderedScan::<R, R::Entry>::table(),
+            table_name: OrderedScan::<R, R::Entry>::table_name(),
+            tablets: plan_of(&scan),
+            zero: scan.bounds(0),
+            limit: scan.limit,
             read: read_entries::<R>,
             row_spec: None,
             level: None,
@@ -576,7 +603,7 @@ impl<S: QuerySupport> Shoal<S> {
     /// # Errors
     ///
     /// A row spec its table cannot archive.
-    pub fn ordered_rows<R>(&self, scan: OrderedScan<R, R>) -> Result<OrderedBuilder<'_, S, R, R>, Errors>
+    pub fn ordered_rows<R>(&self, scan: OrderedScan<R, R>) -> Result<OrderedBuilder<'_, S, R>, Errors>
     where
         R: OrderedTable + PartitionedRow + ShoalTableSupport + ShoalProjection<Row = R>,
         ArchivedGetRows<R>: rkyv::Portable + for<'b> CheckBytes<PartitionValidator<'b>>,
@@ -590,7 +617,11 @@ impl<S: QuerySupport> Shoal<S> {
             .map_err(|error| Errors::Config(format!("an ordered scan's row spec could not be archived: {error}")))?;
         Ok(OrderedBuilder {
             client: self,
-            scan,
+            table: OrderedScan::<R, R>::table(),
+            table_name: OrderedScan::<R, R>::table_name(),
+            tablets: plan_of(&scan),
+            zero: scan.bounds(0),
+            limit: scan.limit,
             read: read_rows::<R>,
             row_spec: Some(row_spec),
             level: None,
@@ -601,4 +632,61 @@ impl<S: QuerySupport> Shoal<S> {
             resumed: None,
         })
     }
+
+    /// Read an ordered SCAN bound to a declared table, each entry or row as its values under the headers the
+    /// statement names ([F169](../../../../../docs/src/features/shql-ordered-scan.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The bound statement
+    pub fn ordered_shql(&self, scan: ShqlOrdered) -> OrderedBuilder<'_, S, Vec<String>> {
+        OrderedBuilder {
+            client: self,
+            table: scan.table,
+            table_name: scan.table_name,
+            tablets: scan.tablets,
+            zero: scan.zero,
+            limit: scan.limit,
+            read: scan.read,
+            row_spec: scan.row_spec,
+            level: None,
+            prefer: None,
+            page: (0, 0, 0),
+            patience: None,
+            tokens: Vec::new(),
+            resumed: None,
+        }
+    }
+
+    /// Read an ordered `SCAN <table> UNDER <placement> [FROM ..] [TO ..] [ROWS] [LIMIT n]` written in SHQL,
+    /// and the headers its values come under (F169)
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a well formed ordered scan of one of this schema's declared tables.
+    pub fn ordered_text(&self, query: &str) -> Result<(OrderedBuilder<'_, S, Vec<String>>, Vec<&'static str>), Errors> {
+        let scan = S::parse_ordered(query).map_err(Errors::ShqlParse)?;
+        let headers = scan.headers.clone();
+        Ok((self.ordered_shql(scan), headers))
+    }
 }
+
+/// Each tablet an ordered scan's placement value spreads over, with its bounds
+///
+/// # Arguments
+///
+/// * `scan` - The scan
+fn plan_of<R: OrderedTable, T>(scan: &OrderedScan<R, T>) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
+    scan.tablets()
+        .into_iter()
+        .map(|tablet| {
+            let (lower, upper) = scan.bounds(tablet);
+            (tablet, lower, upper)
+        })
+        .collect()
+}
+

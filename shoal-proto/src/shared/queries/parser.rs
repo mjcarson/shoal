@@ -1629,6 +1629,136 @@ pub struct ParsedScan {
     pub limit: Option<usize>,
     /// The aggregates it asks, in the order written, or none for a scan of rows
     pub aggregates: Vec<ParsedAggregate>,
+    /// For `SCAN <table> UNDER ..`, a declared order's placement value and bounds, none for a scan of the
+    /// whole table ([F169](../../../../docs/src/features/shql-ordered-scan.md))
+    pub ordered: Option<ParsedOrdered>,
+}
+
+/// An ordered SCAN's clauses before they are bound to a table's fields: `UNDER <placement field> = v[, ..]
+/// [FROM <order field> = v[, ..]] [TO <order field> = v[, ..]] [ROWS]`
+/// ([F169](../../../../docs/src/features/shql-ordered-scan.md))
+///
+/// Each clause is one field named once with `=`; which fields a table places and orders by is the
+/// binder's to say, as a filter's is for a scan.
+#[derive(Debug, Clone)]
+pub struct ParsedOrdered {
+    /// The placement fields' values, from `UNDER`
+    pub under: Vec<WhereClause>,
+    /// The order fields' values it reads from, inclusive, from `FROM`; none from the placement's first
+    pub from: Vec<WhereClause>,
+    /// The order fields' values it reads to, exclusive, from `TO`; none to the placement's last
+    pub to: Vec<WhereClause>,
+    /// Whether it asks for whole rows rather than entries, from `ROWS`
+    pub rows: bool,
+}
+
+impl ParsedOrdered {
+    /// One clause's value of a field, converted to the field's type, or none if no clause names it
+    ///
+    /// # Arguments
+    ///
+    /// * `clauses` - The clauses
+    /// * `field` - The field
+    /// * `query` - The statement, for pointing at an error
+    ///
+    /// # Errors
+    ///
+    /// A value the field's type cannot hold, pointing at it.
+    pub fn value_of<T: serde::de::DeserializeOwned>(
+        clauses: &[WhereClause],
+        field: &str,
+        query: &str,
+    ) -> Result<Option<T>, ShqlParseError> {
+        let Some(clause) = clauses.iter().find(|clause| clause.field == field) else {
+            return Ok(None);
+        };
+        // every clause holds exactly one value, which its parse held
+        let found = &clause.as_values().expect("an ordered clause holds one value")[0];
+        serde_json::from_value::<T>(found.value.clone()).map(Some).map_err(|error| {
+            ShqlParseError::new(
+                format!("'{field}' cannot hold this value: {error}"),
+                found.start,
+                found.end,
+                query,
+            )
+        })
+    }
+
+    /// Refuse a clause naming a field outside a set, by name
+    ///
+    /// # Arguments
+    ///
+    /// * `clauses` - The clauses
+    /// * `fields` - The fields they may name
+    /// * `what` - What those fields are, for the error
+    /// * `query` - The statement, for pointing at an error
+    ///
+    /// # Errors
+    ///
+    /// The first clause naming another field.
+    pub fn only(clauses: &[WhereClause], fields: &[&str], what: &str, query: &str) -> Result<(), ShqlParseError> {
+        match clauses.iter().find(|clause| !fields.contains(&clause.field.as_str())) {
+            Some(clause) => Err(ShqlParseError::new(
+                format!("'{}' is not {what}. Valid fields are: {fields:?}", clause.field),
+                clause.field_start,
+                clause.field_end,
+                query,
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Parse one of an ordered SCAN's clauses, its keyword already seen: `<field> = <value>[, ..]`, each field
+/// once ([F169](../../../../docs/src/features/shql-ordered-scan.md))
+///
+/// # Arguments
+///
+/// * `input` - The statement from its keyword on
+/// * `original` - The whole statement, for pointing at errors
+/// * `keyword` - The clause's keyword
+///
+/// # Errors
+///
+/// A comparison other than `=`, several values for a field, or a field named twice.
+fn ordered_clause<'a>(
+    input: &mut &'a str,
+    original: &'a str,
+    keyword: &str,
+) -> Result<Vec<WhereClause>, ShqlParseError> {
+    // the keyword, then the first comparison and any after a comma
+    let _ = ws.parse_next(input);
+    *input = &input[keyword.len()..];
+    let _ = ws.parse_next(input);
+    let mut clauses: Vec<WhereClause> = Vec::new();
+    loop {
+        let clause = comparison(input, original)?;
+        let single = clause.as_values().is_some_and(|values| values.len() == 1);
+        if !single {
+            return Err(ShqlParseError::new(
+                format!("{keyword} names each field once with =: '{}' is given another way", clause.field),
+                clause.field_start,
+                clause.field_end,
+                original,
+            ));
+        }
+        if clauses.iter().any(|named| named.field == clause.field) {
+            return Err(ShqlParseError::new(
+                format!("{keyword} names '{}' twice", clause.field),
+                clause.field_start,
+                clause.field_end,
+                original,
+            ));
+        }
+        clauses.push(clause);
+        let _ = ws.parse_next(input);
+        if let Some(rest) = input.strip_prefix(',') {
+            *input = rest;
+            let _ = ws.parse_next(input);
+            continue;
+        }
+        return Ok(clauses);
+    }
 }
 
 /// What one aggregate of a SCAN statement computes
@@ -1817,6 +1947,28 @@ pub fn is_scan(query: &str) -> bool {
     starts_with_keyword(query.trim_start(), "SCAN")
 }
 
+/// Whether a statement is an ordered SCAN, `SCAN <table> UNDER ..`, of a declared order
+/// ([F169](../../../../docs/src/features/shql-ordered-scan.md))
+///
+/// # Arguments
+///
+/// * `query` - The statement
+#[must_use]
+pub fn is_ordered_scan(query: &str) -> bool {
+    // a SCAN whose word after its table is UNDER, read without parsing the rest
+    let Some(rest) = query.trim_start().get(4..) else {
+        return false;
+    };
+    if !is_scan(query) {
+        return false;
+    }
+    let mut rest = rest.trim_start();
+    if identifier.parse_next(&mut rest).is_err() {
+        return false;
+    }
+    starts_with_keyword(rest.trim_start(), "UNDER")
+}
+
 impl ParsedScan {
     /// Parse a complete SHQL SCAN statement (returns intermediate representation)
     ///
@@ -1859,6 +2011,48 @@ impl ParsedScan {
         let table_name = identifier.parse_next(&mut parsable).map_err(|e| {
             ShqlParseError::at_position(format!("Expected SCAN <table>: {}", e), table_start, query)
         })?;
+        // a declared order's placement value and bounds, which name no filter and no aggregate (F169)
+        let ordered = if starts_with_keyword(parsable.trim_start(), "UNDER") {
+            let at = query.len() - parsable.len();
+            if !aggregates.is_empty() {
+                return Err(ShqlParseError::at_position(
+                    "An ordered SCAN hands out entries or rows, never an aggregate",
+                    at,
+                    query,
+                ));
+            }
+            let under = ordered_clause(&mut parsable, query, "UNDER")?;
+            let from = match starts_with_keyword(parsable.trim_start(), "FROM") {
+                true => ordered_clause(&mut parsable, query, "FROM")?,
+                false => Vec::new(),
+            };
+            let to = match starts_with_keyword(parsable.trim_start(), "TO") {
+                true => ordered_clause(&mut parsable, query, "TO")?,
+                false => Vec::new(),
+            };
+            let _ = ws.parse_next(&mut parsable);
+            // ROWS may end the statement, or come before its semicolon or its LIMIT
+            let rows = parsable
+                .get(.."ROWS".len())
+                .is_some_and(|found| found.eq_ignore_ascii_case("ROWS"))
+                && parsable["ROWS".len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|next| next.is_whitespace() || next == ';');
+            if rows {
+                parsable = &parsable["ROWS".len()..];
+            }
+            if starts_with_keyword(parsable.trim_start(), "WHERE") {
+                return Err(ShqlParseError::at_position(
+                    "An ordered SCAN reads its range whole: it takes no WHERE",
+                    query.len() - parsable.trim_start().len(),
+                    query,
+                ));
+            }
+            Some(ParsedOrdered { under, from, to, rows })
+        } else {
+            None
+        };
         // a WHERE clause is optional: a scan with none reads every row. The clause's own parser
         // takes the whitespace before its keyword
         let conditions = if starts_with_keyword(parsable.trim_start(), "WHERE") {
@@ -1906,6 +2100,7 @@ impl ParsedScan {
             conditions,
             limit,
             aggregates,
+            ordered,
         })
     }
 }

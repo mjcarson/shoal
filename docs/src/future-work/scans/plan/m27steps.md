@@ -115,14 +115,15 @@ nodes:
       - integration: "An ordered kind drives a declared table's ordered scans and records its pages, and a spec naming none keeps its digest"
   - id: "F169"
     title: "F169 SHQL's ordered SCAN and shoalctl"
+    status: done
     needs: ["F167"]
-    docs: ["../api.md#shql-and-shoalctl"]
+    docs: ["../../../features/shql-ordered-scan.md"]
     description:
       why: "An operator cannot read a placement value's partitions in order by name: SHQL's `SCAN` walks hash order and shoalctl pages nothing else."
       what: "SHQL's `SCAN <Table> UNDER .. FROM .. TO ..` reads one placement value in order by field names, and shoalctl's query tab pages it."
     acceptance:
-      - unit: "An ordered `SCAN` parses its placement, bounds, rows and limit, and is refused by name on an undeclared table or a field that does not place"
-      - integration: "SHQL's ordered `SCAN` answers a placement value's entries in order as text"
+      - unit: { text: "An ordered `SCAN` parses its placement, bounds, rows and limit, and a clause that cannot be bound is refused where it is written", test: "shoal-proto/src/shared/queries/parser/tests.rs::an_ordered_scan_names_its_placement_and_bounds", status: met }
+      - integration: { text: "SHQL's ordered `SCAN` answers a placement value's entries or rows in order as text, and is refused by name for a field of another role, one left out or a table that declares no order", test: "shoal/tests/ordered_scans.rs::shql_scan_under_reads_a_placement_value_in_order", status: met }
   - id: "m27-review"
     title: "M27's review and sweep"
     needs: ["F165", "F168", "F169"]

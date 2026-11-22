@@ -1940,6 +1940,11 @@ cargo test -p shoal --test ordered_pages
 # of each tablet the value spreads over through the scan driver, merged by encoding with every tablet not finished holding
 # its next in hand; its checkpoint a token of kind 3 whose cursors hold each tablet's bytes and the last encoding's rest
 cargo test -p shoal --test ordered_scans
+# and SHQL's ordered SCAN (F169), `SCAN <table> UNDER <placement> [FROM ..] [TO ..] [ROWS] [LIMIT n]`: parsed into
+# `ParsedScan::ordered`, bound by the row derive's `OrderedTable::shql_bind` through `ShoalUnsortedTable::shql_ordered`
+# (refusing an undeclared table) and `QuerySupport::parse_ordered`, read by `Shoal::ordered_text`; shoalctl pages it
+cargo test -p shoal-proto --lib an_ordered_scan
+cargo test -p shoal --test ordered_scans shql_scan_under
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_ordered_scan a_cluster_answers_no_ordered_page
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer

@@ -320,6 +320,19 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             }
         }
     }).collect::<Vec<_>>();
+    // the arms binding an ordered SCAN of each unsorted table, which its declaration binds or refuses (F169)
+    let ordered_arms = tables
+        .iter()
+        .zip(&schema.tables)
+        .filter(|(_, table)| table.bucket.is_none() && matches!(table.kind, crate::tables::TableKinds::Unsorted))
+        .map(|(table, _)| {
+            let inner_type = &table.inner_type;
+            let table_name_str = inner_type.to_string();
+            quote! {
+                #table_name_str => <#inner_type as ::shoal::shared::traits::ShoalUnsortedTable>::shql_ordered(&parsed, query),
+            }
+        })
+        .collect::<Vec<_>>();
     // and the arms refusing a scan of each table a bucket generated, by name
     let generated_scan_arms = schema.generated().map(|table| {
         let table_name_str = table.row.to_string();
@@ -812,6 +825,34 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     #(#generated_scan_arms)*
                     _ => Err(::shoal::client::ShqlParseError::new(
                         format!("Unknown table '{}'", parsed.table_name),
+                        0,
+                        query.len(),
+                        query,
+                    )),
+                }
+            }
+
+            /// Parse a SHQL ordered `SCAN <table> UNDER ..` into an ordered scan of the declared table it names
+            ///
+            /// # Arguments
+            ///
+            /// * `query` - The SHQL statement to parse
+            fn parse_ordered(query: &str) -> Result<::shoal::shared::queries::ShqlOrdered, ::shoal::client::ShqlParseError> {
+                // Parse the statement
+                let parsed = ::shoal::shared::queries::parser::ParsedScan::new(query)?;
+                if parsed.ordered.is_none() {
+                    return Err(::shoal::client::ShqlParseError::new(
+                        "An ordered SCAN names its placement with UNDER",
+                        0,
+                        query.len(),
+                        query,
+                    ));
+                }
+                // Match on the table name
+                match parsed.table_name.as_str() {
+                    #(#ordered_arms)*
+                    _ => Err(::shoal::client::ShqlParseError::new(
+                        format!("Unknown table '{}' or one that declares no order", parsed.table_name),
                         0,
                         query.len(),
                         query,

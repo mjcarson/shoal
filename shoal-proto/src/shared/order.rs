@@ -227,6 +227,33 @@ pub trait OrderedTable: ShoalUnsortedTable {
     /// # Errors
     ///
     /// Bytes no entry of this table writes, every byte of each read.
+    /// Bind an ordered SCAN's clauses to this table's fields: its placement value, and its order bounds
+    /// where `FROM` or `TO` names any ([F169](../../../docs/src/features/shql-ordered-scan.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `ordered` - The statement's clauses
+    /// * `query` - The statement, for pointing at errors
+    ///
+    /// # Errors
+    ///
+    /// A clause naming another field, a field left out, or a value its field cannot hold.
+    #[allow(clippy::type_complexity)]
+    fn shql_bind(
+        ordered: &crate::shared::queries::parser::ParsedOrdered,
+        query: &str,
+    ) -> Result<(Self::Placement, Option<Self::Order>, Option<Self::Order>), crate::client::ShqlParseError>;
+
+    /// The headers an entry's values come under: its placement, order and covered fields (F169)
+    fn entry_headers() -> Vec<&'static str>;
+
+    /// An entry's values as text, each field as a row's are shown (F169)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The entry
+    fn entry_values(entry: &Self::Entry) -> Vec<String>;
+
     fn decode_entry(encoding: &[u8], cover: &[u8]) -> Result<Self::Entry, OrderedKeyError>;
 
     /// An entry's placement value, which a client holds to the one it asked

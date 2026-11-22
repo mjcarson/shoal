@@ -317,6 +317,18 @@ pub trait QuerySupport: 'static + Sized {
     /// A statement that is not a well formed scan of one of this schema's tables.
     fn parse_scan(query: &str) -> Result<crate::shared::queries::ShqlScan, ShqlParseError>;
 
+    /// Parse a SHQL ordered `SCAN <table> UNDER ..` into an ordered scan of the declared table it names
+    /// ([F169](../../../docs/src/features/shql-ordered-scan.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The SHQL statement to parse
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a well formed ordered scan of one of this schema's declared tables.
+    fn parse_ordered(query: &str) -> Result<crate::shared::queries::ShqlOrdered, ShqlParseError>;
+
     /// Get the names of every table in this database
     ///
     /// These are the names that can follow `FROM` in a query, apart from the tables a bucket

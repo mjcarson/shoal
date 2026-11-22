@@ -232,6 +232,7 @@
   - [F165. The order index carried with its tablet's data](features/order-index-carried.md)
   - [F166. An ordered page on the shard](features/ordered-pages.md)
   - [F167. A client's ordered scan](features/client-ordered-scan.md)
+  - [F169. SHQL's ordered SCAN and shoalctl](features/shql-ordered-scan.md)
 
 # Direction
 

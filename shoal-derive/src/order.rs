@@ -332,6 +332,10 @@ pub(crate) fn add(
     let order_desc: Vec<bool> = decl.order.iter().map(|(_, _, dir)| *dir == OrderDir::Desc).collect();
     let cover_idents: Vec<&Ident> = decl.cover.iter().map(|(ident, _)| ident).collect();
     let cover_types: Vec<&Type> = decl.cover.iter().map(|(_, ty)| ty).collect();
+    // each field's name, as SHQL names it (F169)
+    let place_strs: Vec<String> = place_idents.iter().map(|ident| ident.to_string()).collect();
+    let order_strs: Vec<String> = order_idents.iter().map(|ident| ident.to_string()).collect();
+    let cover_strs: Vec<String> = cover_idents.iter().map(|ident| ident.to_string()).collect();
     let spread = decl.spread;
     // a placement value's hash, from a placement struct's fields
     let placement_values: Vec<TokenStream> = place_idents.iter().map(|ident| quote! { &placement.#ident }).collect();
@@ -497,11 +501,76 @@ pub(crate) fn add(
                     #(#place_idents: ::std::clone::Clone::clone(&entry.#place_idents),)*
                 }
             }
+
+            fn shql_bind(
+                ordered: &::shoal::shared::queries::parser::ParsedOrdered,
+                query: &str,
+            ) -> ::std::result::Result<
+                (Self::Placement, ::std::option::Option<Self::Order>, ::std::option::Option<Self::Order>),
+                ::shoal::client::ShqlParseError,
+            > {
+                use ::shoal::shared::queries::parser::ParsedOrdered;
+                // a field a clause has to name, and refuses by name when it is left out
+                let missing = |keyword: &str, field: &str| {
+                    ::shoal::client::ShqlParseError::new(
+                        format!("{keyword} names every one of its fields: '{field}' is left out"),
+                        0,
+                        query.len(),
+                        query,
+                    )
+                };
+                // UNDER names the placement fields alone, every one of them
+                ParsedOrdered::only(&ordered.under, &[#(#place_strs),*], "a placement field", query)?;
+                let placement = #placement_name {
+                    #(
+                        #place_idents: ParsedOrdered::value_of::<#place_types>(&ordered.under, #place_strs, query)?
+                            .ok_or_else(|| missing("UNDER", #place_strs))?,
+                    )*
+                };
+                // FROM and TO name the order fields alone, every one of them where either names any
+                let bound = |clauses: &[::shoal::shared::queries::parser::WhereClause], keyword: &str| {
+                    if clauses.is_empty() {
+                        return ::std::result::Result::Ok(::std::option::Option::None);
+                    }
+                    ParsedOrdered::only(clauses, &[#(#order_strs),*], "an order field", query)?;
+                    ::std::result::Result::Ok(::std::option::Option::Some(#order_name {
+                        #(
+                            #order_idents: ParsedOrdered::value_of::<#order_types>(clauses, #order_strs, query)?
+                                .ok_or_else(|| missing(keyword, #order_strs))?,
+                        )*
+                    }))
+                };
+                let from = bound(&ordered.from, "FROM")?;
+                let to = bound(&ordered.to, "TO")?;
+                ::std::result::Result::Ok((placement, from, to))
+            }
+
+            fn entry_headers() -> ::std::vec::Vec<&'static str> {
+                // the placement fields, the order fields, then the covered fields
+                ::std::vec![#(#place_strs,)* #(#order_strs,)* #(#cover_strs,)*]
+            }
+
+            fn entry_values(entry: &Self::Entry) -> ::std::vec::Vec<::std::string::String> {
+                // each field as a row's are shown
+                ::std::vec![
+                    #(format!("{:?}", entry.#place_idents),)*
+                    #(format!("{:?}", entry.#order_idents),)*
+                    #(format!("{:?}", entry.#cover_idents),)*
+                ]
+            }
         }
     });
     // the items a declared row's ShoalUnsortedTable impl gains
     quote! {
         const DECLARED_ORDER: bool = true;
+
+        fn shql_ordered(
+            parsed: &::shoal::shared::queries::parser::ParsedScan,
+            query: &str,
+        ) -> ::std::result::Result<::shoal::shared::queries::ShqlOrdered, ::shoal::client::ShqlParseError> {
+            // bound to this table's declaration (F169)
+            ::shoal::shared::queries::ShqlOrdered::bind::<Self>(parsed, query)
+        }
 
         fn order_entry(
             &self,

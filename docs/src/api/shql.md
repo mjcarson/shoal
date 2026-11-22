@@ -233,6 +233,26 @@ inside a conjunction.
   `LIST <bucket> [LIMIT n]`, parsed by `ParsedList::new` and bound to a bucket the schema declares by
   `ShqlList::parse`, each object a row of `path`, `size`, `etag`, `modified_ms` and `content_type`, asked by
   `list_shql` or `list_text`.
+  Since [F169](../features/shql-ordered-scan.md) a table that declares an order is read in that order by an
+  ordered `SCAN`, its placement value named by `UNDER`:
+
+  ```
+  ordered := "SCAN" ws1 identifier ws1 "UNDER" ws1 pairs [ws1 "FROM" ws1 pairs] [ws1 "TO" ws1 pairs]
+             [ws1 "ROWS"] [ws limit] [ws ";"]
+  pairs   := identifier ws "=" ws value { ws "," ws identifier ws "=" ws value }
+  ```
+
+  ```sql
+  SCAN Reading UNDER sensor = 7 FROM day = 100 TO day = 200 LIMIT 50
+  SCAN Doc UNDER tenant = 'acme' FROM name = 'a', revision = 3 ROWS
+  ```
+
+  `UNDER` names every placement field once and `FROM` (inclusive) and `TO` (exclusive) every order field where
+  either is written, each with `=`; a field of another role, one left out, or a value its field cannot hold is
+  refused by name, and so is a table that declares no order (`ShoalUnsortedTable::shql_ordered`). Parsed into
+  `ParsedScan::ordered`, bound by `QuerySupport::parse_ordered`, and asked by `ordered_shql` or `ordered_text`, it
+  answers each entry's placement, order and covered fields, or with `ROWS` each row's. It takes no `WHERE` and no
+  aggregate.
 
 ## The two-stage pipeline
 
