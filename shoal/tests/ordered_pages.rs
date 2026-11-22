@@ -738,3 +738,167 @@ fn only_the_readings_declare_an_order() {
     assert!(<Reading as ShoalUnsortedTable>::DECLARED_ORDER);
     assert!(!<Plain as ShoalUnsortedTable>::DECLARED_ORDER);
 }
+
+/// Ordered scans of whole rows at once over archives on a second device, each scan's outcome and time and the node's
+/// scan figures (a diagnostic of M27's exit's mixed layout); `SENSORS`, `DAYS`, `SCANS` and `CEILING` move it
+#[tokio::test]
+#[ignore]
+async fn ordered_scans_of_whole_rows_at_once() -> Result<(), TestError> {
+    let knob = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (sensors, days, scans) = (knob("SENSORS", 64), knob("DAYS", 100) as u32, knob("SCANS", 16));
+    let ceiling = std::env::var("CEILING").ok().and_then(|v| v.parse::<u64>().ok());
+    let temp_dir = utils::test_dir();
+    let Some(archives) = second_device_dir(&temp_dir) else {
+        eprintln!("skipped: no second device");
+        return Ok(());
+    };
+    let conf = |reading: bool| {
+        let mut conf = utils::build_config(&temp_dir);
+        conf.storage.default.filesystem.throughput_sensitive.path = archives.path().into();
+        if reading {
+            if let Some(ceiling) = ceiling {
+                conf = conf.scans(Scans::default().ceiling(ceiling).trickle(ceiling));
+            }
+            conf.resources.memory = 1;
+        }
+        conf
+    };
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    // every sensor's days, day-major as the exit's layout loads them, a bundle of 1,024 at a time
+    let started = Instant::now();
+    let rows: Vec<(u64, u32)> = (0..days).flat_map(|day| (0..sensors).map(move |sensor| (sensor, day))).collect();
+    for chunk in rows.chunks(1_024) {
+        let mut bundle = client.query();
+        for (sensor, day) in chunk {
+            bundle = bundle.add(reading(*sensor, *day, i64::from(*day)));
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write was refused");
+        }
+    }
+    eprintln!("loaded {} rows in {:?}", rows.len(), started.elapsed());
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(true)).await?;
+    let client = std::sync::Arc::new(client);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // some sensors read whole one at a time first, as the exit's check does, so the device's cost is learned
+    let warmed = Instant::now();
+    for at in 0..knob("WARM", 0) {
+        let sensor = (at * 7_919 + 13) % sensors;
+        let scan = ReadingScan::under(ReadingPlacement { sensor }).limit(u64::from(days));
+        let mut stream = client.ordered_rows(scan.rows())?.start().await?;
+        while let Some(row) = stream.next().await {
+            row?;
+        }
+    }
+    eprintln!("warmed in {:?}", warmed.elapsed());
+    let before = figures(&pool);
+    let started = Instant::now();
+    let mut tasks = Vec::new();
+    for at in 0..scans {
+        let client = client.clone();
+        let sensor = (at * 7_919 + 3) % sensors;
+        tasks.push(tokio::spawn(async move {
+            let began = Instant::now();
+            let scan = ReadingScan::under(ReadingPlacement { sensor }).limit(u64::from(days));
+            let mut stream = match client.ordered_rows(scan.rows()) {
+                Ok(scan) => match scan.start().await {
+                    Ok(stream) => stream,
+                    Err(error) => return (sensor, 0, began.elapsed(), Some(format!("{error:?}"))),
+                },
+                Err(error) => return (sensor, 0, began.elapsed(), Some(format!("{error:?}"))),
+            };
+            let mut rows = 0;
+            while let Some(row) = stream.next().await {
+                if let Err(error) = row {
+                    return (sensor, rows, began.elapsed(), Some(format!("{error:?}")));
+                }
+                rows += 1;
+            }
+            (sensor, rows, began.elapsed(), None)
+        }));
+    }
+    for task in tasks {
+        let (sensor, rows, took, error) = task.await.expect("a scan's task");
+        eprintln!("sensor {sensor}: {rows} rows in {took:?} {}", error.unwrap_or_default());
+    }
+    let (after, scan) = (figures(&pool), |f: &ScanFigures| f.scan.clone());
+    let (a, b) = (scan(&after), scan(&before));
+    eprintln!(
+        "all in {:?}; pages {} shed_full {} refused {} abandoned {} ended limit {} bytes {} short {} range {}; archived {} reads {} map reads {} cached {}",
+        started.elapsed(), a.pages - b.pages, a.shed_full - b.shed_full, a.refused - b.refused, a.abandoned - b.abandoned,
+        a.ended_limit - b.ended_limit, a.ended_bytes - b.ended_bytes, a.ended_short - b.ended_short,
+        a.ended_range - b.ended_range, a.archived - b.archived, a.reads - b.reads, a.map_reads - b.map_reads,
+        a.map_cached - b.map_cached,
+    );
+    pool.exit()?;
+    Ok(())
+}
+
+/// One principal's scans more than its shard's places are each served in turn: six scans of whole rows at once
+/// over a shard place each, their device held to a ceiling so every page ends short after a second's wait, all
+/// read every row with a patience of eight seconds, none starved by the scans that keep their places by asking
+/// again at once ([item 446](../../docs/src/appendix/known-issues.md)); ignored while item 446 is open, since it
+/// fails there by the starvation it reproduces
+#[tokio::test]
+#[ignore]
+async fn scans_past_a_shards_places_are_served_in_turn() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // six sensors' forty days, each row some 8 KiB, written at the node's own pace
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_config(&temp_dir)).await?;
+    let mut want: BTreeMap<u64, Vec<Reading>> = BTreeMap::new();
+    for sensor in 20..26u64 {
+        for day in 0..40u32 {
+            let row = Reading {
+                sensor,
+                day,
+                value: i64::from(day),
+                note: format!("{sensor:04x}{day:04x}").repeat(1_024),
+            };
+            client.send_one(row.clone()).await?;
+            want.entry(sensor).or_default().push(row);
+        }
+    }
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // started again with one scan place a shard and a ceiling every page waits for
+    let scans = Scans::default().pages_in_flight(1).ceiling(64 << 10).trickle(64 << 10);
+    let mut conf = utils::build_config(&temp_dir).scans(scans);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    for sensor in want.keys() {
+        let tablet = bounds(*sensor, None, true).tablet().expect("a tablet");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while resident_in(&client, tablet).await > 0 {
+            assert!(Instant::now() < deadline, "the rows never left memory");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let client = std::sync::Arc::new(client);
+    let mut tasks = Vec::new();
+    for sensor in want.keys().copied() {
+        let client = client.clone();
+        tasks.push(tokio::spawn(async move {
+            let began = Instant::now();
+            let scan = ReadingScan::under(ReadingPlacement { sensor }).rows();
+            let mut stream = client.ordered_rows(scan)?.patience(Duration::from_secs(8)).start().await?;
+            let mut rows = Vec::new();
+            while let Some(row) = stream.next().await {
+                rows.push(row?);
+            }
+            Ok::<_, Errors>((sensor, rows, began.elapsed()))
+        }));
+    }
+    for task in tasks {
+        match task.await.expect("a scan's task") {
+            Ok((sensor, rows, took)) => {
+                assert_eq!(rows, want[&sensor], "sensor {sensor}'s rows, in {took:?}");
+            }
+            Err(error) => panic!("a scan past its shard's places was starved: {error:?}"),
+        }
+    }
+    pool.exit()?;
+    Ok(())
+}

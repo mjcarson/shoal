@@ -94,6 +94,10 @@ product's code and judge it through a lab branch.
     The next writer zeroes them where they lie, so a filter's chunks are seldom allocated.
 - **Runs merge by tiering: four of a level into one of the next.**
   - A commit's run is level 0, and levels never fall from the newest run to the oldest.
+  - ~~The newest four runs merge when they are of one level.~~ **The lowest level that has four adjacent runs merges
+    its oldest four** ([Resolved #447](../appendix/resolved/order-index-merges-strand-no-run.md)). Merges run beside
+    commits since [F164](order-index-at-apply.md), so a commit that lands under a merge puts a run of level 0 newest,
+    and the newest four were then never the four its install left.
   - An entry is rewritten once a level, about log4 of its commits: 3.0 times over 64 commits of one size, 5.7 over
     10,000.
   - An index holds at most three runs a level.
@@ -192,6 +196,9 @@ product's code and judge it through a lab branch.
   clear the tablet's entries first.~~ Closed by [F165](order-index-carried.md): an install makes its tablets' entries
   what it installed, committed as the newest run, before its log is applied again.
 - **The runs grow with the log of the commits.** That is three a level, 14 after 1,000 commits and 24 after 100,000.
+  ~~Three a level~~ held only where every merge was taken as its commit landed, until
+  [Resolved #447](../appendix/resolved/order-index-merges-strand-no-run.md): titan's index on M27's exit's SSD layout
+  held 51 to 60 runs.
   A covering page reads an index page from each run whose span covers its value, and each run's filter adds its
   false positives to a probe's unknowns
   ([O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)).
@@ -214,6 +221,9 @@ product's code and judge it through a lab branch.
 - **More yields for the same work.** A step that ends before a unit it has no room for ends sooner: titan's commits
   and merge took 31% more polls in F162's timing, and 3 to 7% more cpu an entry.
 - **A merge is unpaced.** It reads its inputs as fast as its device answers, as F76's merges do.
+- **One merge runs at a time.** A merge of a high level holds every smaller one, and runs of level 0 pile up behind it
+  past the 256 a manifest names, after which every commit is refused
+  ([item 448](../appendix/known-issues.md#448-an-order-index-merges-one-stretch-at-a-time-so-its-commits-pile-up-behind-a-large-merge-past-what-a-manifest-names)).
 - **A close goes through the shard's ring.** It took 7 to 35 µs of a shard's cpu in one poll on europa and titan,
   inside every bound measured, but not off the shard.
 - **The delta is charged, not bounded.** Its bytes are counted (`figures().delta_bytes`), ~~and nothing holds a
@@ -249,6 +259,9 @@ product's code and judge it through a lab branch.
 - **A run's read handle is its writer's duplicate**, closed by whoever holds the run last. An abandoned writer closes
   both its file and the duplicate before it removes the file.
 - **A retired run is closed before its file is removed**, and removed only once no manifest names it.
+- **The merge rule never assumes the newest run is where the last merge left off**, since merges run beside commits,
+  and a merge takes four adjacent runs of one level whose older neighbour is of a higher one, so levels never fall
+  ([Resolved #447](../appendix/resolved/order-index-merges-strand-no-run.md)).
 
 ## Performance
 
@@ -366,6 +379,8 @@ europa and titan against this index, beside the same table placed by its whole k
 | `a_range_answers_as_of_its_start_under_a_commit_and_a_merge` | A range sees a commit or a merge that completed under it, or a retired run is never let go |
 | `the_longest_poll_of_a_merge_of_a_million_entries` (ignored) | A poll of a commit or a merge passes 100 µs of its own cpu, its median passes the step by half a microsecond, or its 99th percentile passes a control task's polled beside it (O196) |
 | `many_commits_rewrite_an_entry_once_a_level` (`merge.rs`) | The rule rewrites an entry more than once a level, or holds more than three runs a level |
+| `commits_landing_during_a_merge_strand_no_run` (`merge.rs`, Resolved #447) | With each merge landing a commit late, the runs pass three a level and their levels fall: 2,503 after 10,000 commits under the old rule |
+| `a_commit_during_a_merge_strands_no_run` (Resolved #447) | A commit under a merge leaves four runs of level 1 never merged: five runs at rest where two are due |
 | `every_flipped_byte_of_a_page_is_refused`, `a_page_whose_checksum_passes_is_still_held_to_its_bounds` (`page.rs`) | A changed page is read, or a page that passes its checksum is read past its bounds |
 | `a_page_reads_back_every_entry_where_it_lies`, `a_page_holds_an_entry_at_its_bounds` (`page.rs`) | A page loses an entry, or cannot hold one at its bounds |
 | `a_manifest_reads_back_and_refuses_what_no_save_wrote` (`manifest.rs`) | A manifest naming a run twice or past its next id is read |

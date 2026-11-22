@@ -526,6 +526,50 @@ fn an_index_learns_its_units_costs_within_its_step() {
     });
 }
 
+/// A commit that lands while a merge is under way strands no run: three runs of level 1 and four of level 0
+/// merge, a fifth commit lands newer than the merge's inputs, and the four of level 1 the merge leaves are still
+/// merged, every entry answered as before ([item 447](../../../../../../../docs/src/appendix/known-issues.md))
+#[test]
+fn a_commit_during_a_merge_strands_no_run() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        index.set_step(Duration::ZERO);
+        // a generation's 500 days of its own value, committed
+        let mut model = Model::new();
+        let mut write = |index: &OrderIndex, generation: u64| {
+            for day in 0..500u32 {
+                let encoding = key(generation, day);
+                index.put(&encoding, u64::from(day), &[], generation).expect("a put");
+                model.insert(encoding, Some((u64::from(day), Vec::new())));
+            }
+        };
+        // twelve commits and every merge they are due, three runs of level 1, then four of level 0 unmerged
+        for generation in 1..=16u64 {
+            write(&index, generation);
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+            if generation <= 12 {
+                while index.merge_due().await.expect("a merge").is_some() {}
+            }
+        }
+        assert_eq!(index.figures().runs, 7);
+        // the four of level 0 merge while a seventeenth commit lands newer than them
+        write(&index, 17);
+        let merged = index.merge_due();
+        let committed = async {
+            index.commit(Through::Generation(17)).await.expect("a commit");
+        };
+        let (merged, ()) = futures::join!(merged, committed);
+        assert!(merged.expect("a merge").is_some(), "four of level 0 were due");
+        // the merge left four of level 1 under the seventeenth's run, which the merges after it take
+        while index.merge_due().await.expect("a merge").is_some() {}
+        assert_eq!(index.figures().runs, 2, "the newest commit's run and one of level 2");
+        agrees(&index, &model).await;
+        index.close().await.expect("a close");
+    });
+}
+
 /// A range answers as of its start while a commit and a merge complete under it, and the runs the
 /// merge retired are closed once the range lets them go
 #[test]

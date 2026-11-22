@@ -342,26 +342,40 @@ pub struct MergePlan {
 
 /// The merge an index's runs are due, if any: tiering over adjacent runs
 ///
-/// The newest four runs of one level merge into one of the next, so levels never fall from the newest
-/// run to the oldest, an index holds at most three runs a level, and an entry is rewritten once a level.
+/// The oldest four adjacent runs of the lowest level that has four make one of the next, so levels never
+/// fall from the newest run to the oldest, an index holds at most three runs a level beside the commits a
+/// merge under way waits for, and an entry is rewritten once a level. ~~The newest four of one level~~ were
+/// the rule until item 447: a merge runs on a task of its own, so a commit that lands while it is under way
+/// puts a run of level 0 newest, the four its install leaves of the next level were never the newest four,
+/// and every merge after made a level fall and stranded a run, past the manifest's 256 by the thousandth
+/// commit where each merge landed a commit late.
 ///
 /// # Arguments
 ///
 /// * `runs` - Each run's level and entries, newest first
 #[must_use]
 pub fn plan(runs: &[(u8, u64)]) -> Option<MergePlan> {
-    // the newest four of one level make one of the next
-    if runs.len() >= FAN_IN {
-        let level = runs[0].0;
-        if runs[..FAN_IN].iter().all(|(run_level, _)| *run_level == level) {
-            return Some(MergePlan {
-                from: 0,
-                to: FAN_IN,
-                level: level.saturating_add(1),
-            });
+    // fewer than four runs merge nothing
+    if runs.len() < FAN_IN {
+        return None;
+    }
+    // every stretch of four adjacent runs of one level from the oldest, the lowest level's oldest kept
+    let mut chosen: Option<(u8, MergePlan)> = None;
+    for from in (0..=runs.len() - FAN_IN).rev() {
+        let level = runs[from].0;
+        let lower = chosen.map_or(true, |(chosen_level, _)| level < chosen_level);
+        if lower && runs[from..from + FAN_IN].iter().all(|(run_level, _)| *run_level == level) {
+            chosen = Some((
+                level,
+                MergePlan {
+                    from,
+                    to: from + FAN_IN,
+                    level: level.saturating_add(1),
+                },
+            ));
         }
     }
-    None
+    chosen.map(|(_, step)| step)
 }
 
 /// A run being walked by a merge: a block of its pages in hand, the next read ahead
@@ -665,5 +679,59 @@ mod tests {
         assert_eq!(plan(&[(0, 1); FAN_IN - 1]), None);
         assert_eq!(plan(&[(0, 1), (0, 1), (0, 1), (1, 1)]), None);
         assert_eq!(plan(&[(0, 1); FAN_IN]).map(|step| (step.from, step.to, step.level)), Some((0, FAN_IN, 1)));
+        // four of a level under a newer run of a lower one merge, the oldest four of five, the lowest level first
+        let shape = |runs: &[(u8, u64)]| plan(runs).map(|step| (step.from, step.to, step.level));
+        assert_eq!(shape(&[(0, 1), (1, 1), (1, 1), (1, 1), (1, 1), (3, 1)]), Some((1, 5, 2)));
+        assert_eq!(shape(&[(1, 1); 5]), Some((1, 5, 2)));
+        assert_eq!(shape(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 1), (1, 1), (1, 1), (1, 1)]), Some((0, 4, 1)));
+    }
+
+    /// Commits landing while a merge is under way strand no run: over 10,000 commits, with each merge installed
+    /// only once `lag` more commits have landed newer than its inputs, as a merge on its own task is, the runs
+    /// stay three a level and those commits, and their levels never fall from the newest to the oldest
+    /// ([item 447](../../../../../../../docs/src/appendix/known-issues.md))
+    #[test]
+    fn commits_landing_during_a_merge_strand_no_run() {
+        for lag in 1..=3u64 {
+            // the runs newest first, and the merge under way: its inputs' place and the commits it waits for
+            let mut runs: Vec<(u8, u64)> = Vec::new();
+            let mut merging: Option<(super::MergePlan, u64)> = None;
+            let mut most = 0;
+            for commits in 1..=10_000u64 {
+                // a commit's run lands newest, so a merge's inputs lie one further from the newest
+                runs.insert(0, (0, 1));
+                if let Some((step, waiting)) = merging.as_mut() {
+                    step.from += 1;
+                    step.to += 1;
+                    *waiting -= 1;
+                }
+                // a merge whose commits have landed is installed in its inputs' place, and the merges after it
+                // begin as the merges' task begins them, one at a time
+                loop {
+                    match merging {
+                        Some((step, 0)) => {
+                            let entries: u64 = runs[step.from..step.to].iter().map(|(_, entries)| *entries).sum();
+                            runs.splice(step.from..step.to, [(step.level, entries)]);
+                            merging = None;
+                        }
+                        Some(_) => break,
+                        None => match plan(&runs) {
+                            Some(step) => merging = Some((step, lag)),
+                            None => break,
+                        },
+                    }
+                }
+                // at most three runs a level beside the commits a merge waits for, and no level falling
+                let levels = runs.iter().map(|(level, _)| u64::from(*level)).max().unwrap_or(0) + 1;
+                most = most.max(runs.len());
+                assert!(
+                    runs.len() as u64 <= 3 * levels + lag + 1,
+                    "{} runs of {levels} levels after {commits} commits, each merge landing {lag} commits late",
+                    runs.len()
+                );
+                assert!(runs.windows(2).all(|pair| pair[0].0 <= pair[1].0), "a level fell: {runs:?}");
+            }
+            assert!(most <= 32, "{most} runs at the most, each merge landing {lag} commits late");
+        }
     }
 }

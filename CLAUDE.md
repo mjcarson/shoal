@@ -1960,6 +1960,11 @@ cargo test -p shoal-client --lib a_spreads_tablets_share_their_pages
 # scan's reads of its map paced by its archives' device, is the same mistake left open
 cargo test -p shoal --test ordered_pages -- an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on \
     an_ordered_page_its_device_holds_back_ends_short
+# and an order index's merges beside its commits (Resolved #447): the lowest level that has four adjacent runs merges
+# its oldest four, so a commit landing under a merge strands no run and levels never fall; item 448, one merge at a
+# time letting commits pile up past a manifest's 256 runs behind a large one, is open
+cargo test -p shoal-core --lib -- order_index::merge::tests::commits_landing_during_a_merge_strand_no_run \
+    order_index::tests::a_commit_during_a_merge_strands_no_run
 # and the bench's ordered kind (F168): `--order-tables <Table>` arms `order/{Table}[/rows][/c{n}]/none` of ordered scans of
 # one placement value after another, drawn from the preload's rows (`DatasetRow::placement_clause`, `ShqlLiteral`,
 # `TableSource::placements`), `--order-rows` for whole rows; the `scan` event reads a declared table in order. bench-dataset's

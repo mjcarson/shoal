@@ -232,9 +232,36 @@ nodes:
     description:
       why: "Found beside item 443: a walk page's map reads take its archives' device's pace and a place among its reads, though the map lies on the latency root."
       what: "A page's map reads through the maps' own device's pace and places; no gate waits on it."
+  - id: "I446"
+    title: "Item 446: one principal's scans past a shard's places can starve"
+    needs: ["F148"]
+    docs: ["../../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn"]
+    description:
+      why: "A page that finds its shard's scan places taken is shed at once and its scan waits up to 250 ms, while a scan whose page just ended asks again at once and takes the place back: M27's exit's sixteen ordered scans at once went sixty seconds without a page."
+      what: "Pages past a shard's places served in turn, queued in the order they came or a freed place held for the scan shed longest ago."
+    acceptance:
+      - integration: { text: "Six ordered scans of whole rows at once over one place a shard all read every row within a patience of 8 s", test: "shoal/tests/ordered_pages.rs::scans_past_a_shards_places_are_served_in_turn", status: unmet }
+  - id: "I447"
+    title: "Item 447: a commit that landed while an order index merged stranded runs"
+    status: done
+    needs: ["F164"]
+    docs: ["../../../appendix/resolved/order-index-merges-strand-no-run.md"]
+    description:
+      why: "Merges run beside commits, but the rule merged only the newest four runs, so a commit landing under a merge stranded the four it left and levels fell: titan's index on the exit's SSD layout held 51 to 60 runs, and a model passed a manifest's 256 by the 1,016th commit."
+      what: "The lowest level that has four adjacent runs merges its oldest four, so levels never fall."
+    acceptance:
+      - unit: { text: "With each merge landing one to three commits late, 10,000 commits hold three runs a level beside those commits, no level falling", test: "shoal-core/src/server/tables/storage/fs/order_index/merge.rs::commits_landing_during_a_merge_strand_no_run", status: met }
+      - unit: { text: "A commit under a merge leaves two runs at rest once every merge due is taken", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_commit_during_a_merge_strands_no_run", status: met }
+  - id: "I448"
+    title: "Item 448: an order index merges one stretch at a time"
+    needs: ["I447"]
+    docs: ["../../../appendix/known-issues.md#448-an-order-index-merges-one-stretch-at-a-time-so-its-commits-pile-up-behind-a-large-merge-past-what-a-manifest-names"]
+    description:
+      why: "A merge of a high level holds every smaller one, so commits pile up behind it past the 256 runs a manifest names, after which every commit is refused and the table's compactor ends on that shard: modelled at the exit's merge speeds within two to thirty hours."
+      what: "One merge a level at once, each of a stretch no other merge holds, the shard's merge time shared among them."
   - id: "m27-exit"
     title: "M27's exit on the lab"
-    needs: ["m27-review", "I443", "I444"]
+    needs: ["m27-review", "I443", "I444", "I447"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
     description:
       why: "M27 is not delivered until X21's prices are confirmed on what was built and W7's budget is measured beside ordered scans."

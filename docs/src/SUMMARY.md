@@ -749,6 +749,7 @@
   - [442. A spread's ordered scan held a page a tablet](appendix/resolved/ordered-spread-shares-its-pages.md)
   - [443. An ordered page's index paced by its archives' device](appendix/resolved/ordered-index-paced-by-its-own-device.md)
   - [444. An ordered page of whole rows never ended short](appendix/resolved/ordered-page-ends-short-when-paced.md)
+  - [447. An order index's merges stranded runs](appendix/resolved/order-index-merges-strand-no-run.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

@@ -150,10 +150,24 @@ def side_stats(rows, kind):
     }
 
 
+def stretch_of(record):
+    """A run's longest control stretch in µs: the longer of the ALU control's and, where it ran, the memory control's
+    (item 434: europa's stalls are memory-wide, so M27's exit judges the step clause against the longer)"""
+    controls = [record.get("control"), record.get("mem_control")]
+    return max((control[2] / 1000.0 for control in controls if control), default=0.0)
+
+
 def floor_of(record):
-    """The bound a run's index polls are held to: 100 µs, or the control's longest stretch where it was longer"""
-    control = record.get("control")
-    return max(100.0, control[2] / 1000.0) if control else 100.0
+    """The bound a run's index polls are held to: 100 µs, or the longer control's longest stretch where it was longer"""
+    return max(100.0, stretch_of(record)) if record.get("control") else 100.0
+
+
+# the lab branch's phases of the index's work, by their mark (`spike::phase`); 0 is none marked, which a merge's
+# following of its partitions runs in, since it marks none of its own
+PHASES = {0: "unmarked (a merge's following among it)", 1: "a commit sealing its maps", 2: "a commit's run file made",
+          4: "a commit's pages written", 6: "a commit's run finished", 8: "a commit's run saved and installed",
+          10: "a commit's maps dropped", 11: "retired runs reaped", 12: "a merge chosen and its run file made",
+          13: "a merge's pages written", 14: "a merge's run finished", 15: "a merge installed"}
 
 
 def writes_report(results, out, spike=None):
@@ -234,11 +248,14 @@ def writes_report(results, out, spike=None):
                     # rounds held to 100 µs or the control's longest stretch of fixed work over the same rounds,
                     # whichever is longer, the host's floor; the round-by-round reading is kept beneath it
                     longest = max((r.get("poll_max_cpu_ns") or [0])[0] / 1000.0 for r in rounds)
-                    floor = max(100.0, max(r["control"][2] / 1000.0 for r in rounds))
+                    floor = max(100.0, max(stretch_of(r) for r in rounds))
+                    alu = max(r["control"][2] / 1000.0 for r in rounds)
+                    mem = max(((r.get("mem_control") or [0, 0, 0])[2] / 1000.0 for r in rounds), default=0.0)
                     polls = sum((r.get("polls") or [0])[0] for r in rounds)
                     stretches = sum(r["control"][0] for r in rounds)
                     verdicts.append(f"- {host} {arm}: the index's longest poll over {len(rounds)} rounds, {longest:,.0f} µs, against 100 µs or "
-                                    f"the control's longest stretch over them, whichever is longer ({floor:,.0f}): "
+                                    f"the longer control's longest stretch over them, whichever is longer ({floor:,.0f}; ALU {alu:,.0f}, "
+                                    f"memory {mem:,.0f}): "
                                     f"{'past' if longest > floor else 'within'} it by {abs(longest - floor):,.0f} µs: "
                                     f"**{'missed' if longest > floor else 'held'}**; past 100 µs, "
                                     f"{sum((r.get('polls_past') or [0])[0] for r in rounds)} of {polls:,} index polls and "
@@ -250,7 +267,12 @@ def writes_report(results, out, spike=None):
                                     + (f" ({', '.join(f'round {n} {longest:,.0f} µs against {floor:,.0f}' for n, longest, floor in missed)})"
                                        if missed else f", the nearest {-worst:,.0f} µs under it")
                                     + f"; polls past 100 µs {on['steps_past'][0]:.0f} a run, "
-                                    f"the control's longest {on['control_max'][0]:,.0f} µs [{on['control_max'][1]:,.0f}, {on['control_max'][2]:,.0f}]")
+                                    f"the ALU control's longest {on['control_max'][0]:,.0f} µs [{on['control_max'][1]:,.0f}, {on['control_max'][2]:,.0f}]")
+                    # and which phase of the index's work held each poll past 100 µs, summed over the rounds
+                    by_phase = [sum((r.get("long_by_phase") or [0] * 16)[at] for r in rounds) for at in range(16)]
+                    if any(by_phase):
+                        verdicts.append("  - polls past 100 µs by the phase of their longest stretch: "
+                                        + ", ".join(f"{PHASES.get(at, f'phase {at}')} {n}" for at, n in enumerate(by_phase) if n))
                 elif on["steps_past"] is not None and placed["job_past"] is not None:
                     # the step clause as written: a commit is a step the whole key's table never takes, so any of its
                     # polls past 100 µs is one placed does not have, whatever placed's own jobs hold
