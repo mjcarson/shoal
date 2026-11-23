@@ -323,7 +323,7 @@ latency need among a few levels in place of a scan's fixed pace. Nothing of it i
 | **Method** | A lab branch of three task queues a shard by level and a device gate by level, every I/O counted, the WAL's syncs among them. Four legs: a Critical get beside Standard gets at saturation and a Bulk scan's steps, in process, its disk reads on the main ring and on the latency ring; a Standard read stream at 100, 1,000 and 10,000 a second beside a WAL's syncs and Bulk reads at depths of 1 to 16 and holds of 0.5 to 20 ms, on each kind of device, and the disks under `mq-deadline` with each level's `ioprio`; a Standard connection beside a Bulk stream on one gigabit link, F147's share against a link's gate and `sch_fq`'s bands, one member and then two answering one client; and the reference cell beside a whole scan of `Big` at Bulk, and `Big` alone, today's pace against the gate, on M23's harness |
 | **Where** | europa's Optane and disk, titan's and hyperion's 970 EVOs and disks, the lab's gigabit links |
 | **Records** | Each leg's foreground p99 and rate beside the Bulk side's rate and depth, by device, hold and depth; the cell's clauses against W7's budget; each level's queue time a request |
-| **Depends on** | [Item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it), so the pace it is set against learns its cost right |
+| **Depends on** | [Item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) (resolved), so the pace it is set against learns its cost right |
 | **Cost** | Two days to build the lab branch, a day on the lab |
 
 ## What has to be on the record before each gate

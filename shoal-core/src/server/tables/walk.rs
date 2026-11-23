@@ -852,6 +852,54 @@ fn chain_bytes(chain: &ChainEntry) -> u64 {
     chain.bytes()
 }
 
+/// The least block a scan's read is charged to its device and teaches it by: a flash device's page, which a read of
+/// one 512-byte sector costs about as much as, so a lone small record teaches its device what such a read costs
+/// ([item 449](../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
+pub const DEVICE_BLOCK: u64 = 4096;
+
+/// The bytes a scan's read of a stretch of an archive's file is charged to its device's pace and teaches it by:
+/// every whole block the stretch touches, a block the larger of its map's read alignment and [`DEVICE_BLOCK`]
+///
+/// Never the stretch alone: a record of 150 bytes is a block's read, and taught as its 150 its whole latency set
+/// what each of them cost, 27 times a page's. The lab's NVMe drives align direct reads to 512 bytes, which would
+/// still teach a lone record's latency over a sector, eight times a page's cost a byte
+/// ([item 449](../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md)).
+///
+/// # Arguments
+///
+/// * `start` - Where the stretch starts in its file
+/// * `end` - Where it ends
+/// * `alignment` - Its map's read alignment
+fn device_bytes(start: u64, end: u64, alignment: u64) -> u64 {
+    // from the block the stretch starts in to the end of the block it ends in, a block at least a page
+    let alignment = alignment.max(DEVICE_BLOCK);
+    let from = start - start % alignment;
+    let to = end.div_ceil(alignment).saturating_mul(alignment);
+    to.saturating_sub(from)
+}
+
+/// The bytes a read of one record takes of its device: its checksum ahead of it and its payload, in whole blocks
+///
+/// # Arguments
+///
+/// * `entry` - Where the record is
+/// * `alignment` - Its map's read alignment
+fn record_device_bytes(entry: &ArchiveEntry, alignment: u64) -> u64 {
+    // what a verified read of it reads, rounded out to its device's blocks
+    device_bytes(entry.offset.saturating_sub(reads::RECORD_LEAD), entry.offset + entry.size as u64, alignment)
+}
+
+/// The bytes a read of a partition's records takes of its device: each record a read of its own, in whole blocks
+///
+/// # Arguments
+///
+/// * `chain` - Where its records are
+/// * `alignment` - Its map's read alignment
+fn chain_device_bytes(chain: &ChainEntry, alignment: u64) -> u64 {
+    // the base, every piece and every fragment, each read alone
+    chain.records().map(|record| record_device_bytes(record, alignment)).sum()
+}
+
 /// A chain as a page of whole records reads it: as it is
 ///
 /// # Arguments
@@ -1885,7 +1933,8 @@ impl PendingWalk {
         let mut archived = None;
         if parts.iter().any(|part| part.overlay) {
             if let Some(chain) = self.chain_now(key).await? {
-                let bytes = chain_bytes(&chain);
+                // what its reads take of its device, in the whole blocks they read (item 449)
+                let bytes = chain_device_bytes(&chain, self.read_alignment());
                 // drawn as the heap buffers its reads fill, a record a read (F134)
                 if let Some(draws) = draws.as_deref_mut() {
                     if let Err(shed) = draws.cover(self.read_need(&chain)).await {
@@ -2465,7 +2514,7 @@ impl PendingWalk {
             // reader's reads did before they were issued (F119)
             if let (Some(pace), Some(chain), true) = (pace.as_mut(), chain.as_ref(), alone) {
                 // and a page given up while it waited reads nothing (item 355)
-                if !pace.take(chain_bytes(chain)).await {
+                if !pace.take(chain_device_bytes(chain, self.read_alignment())).await {
                     return Err(given_up());
                 }
             }
@@ -3154,14 +3203,16 @@ impl PendingWalk {
         page: &mut WalkRows,
         pace: Option<&mut PagePace>,
     ) -> Result<RecordBytes, ServerError> {
+        // what it takes of its device, the whole blocks it reads (item 449)
+        let bytes = record_device_bytes(entry, map.read_alignment());
         // a page given up while it waited for its device reads nothing (item 355)
         if let Some(pace) = pace {
-            if !pace.take(entry.size as u64).await {
+            if !pace.take(bytes).await {
                 return Err(given_up());
             }
         }
         let _place = match &self.device {
-            Some(device) => match device.read(entry.size as u64, self.watch.as_deref()).await {
+            Some(device) => match device.read(bytes, self.watch.as_deref()).await {
                 Some(place) => Some(place),
                 None => return Err(given_up()),
             },
@@ -3183,6 +3234,12 @@ impl PendingWalk {
         // the device the map lies on, by its number, against the one the page's records are read from
         let maps = self.archived.inner.as_ref()?.0.maps_pace()?.clone();
         (maps.device() != pace.device().device()).then(|| PagePace::reporting(maps, pace.watch()))
+    }
+
+    /// The read alignment of the page's archive map, whose whole blocks a read of it takes of its device (item 449)
+    fn read_alignment(&self) -> u64 {
+        // the map's, or a byte's for a page that has none and reads nothing
+        self.archived.inner.as_ref().map_or(1, |(map, _)| map.read_alignment())
     }
 
     /// How long the page's reads of its map waited for a device of their own, which its records' device's
@@ -3340,7 +3397,7 @@ impl PendingWalk {
         // a scan page's read holds its place among its device's scan reads in flight (F128), and a
         // page given up while it waited for one reads nothing (item 355)
         let _place = match &self.device {
-            Some(device) => match device.read(chain_bytes(chain), self.watch.as_deref()).await {
+            Some(device) => match device.read(chain_device_bytes(chain, self.read_alignment()), self.watch.as_deref()).await {
                 Some(place) => Some(place),
                 None => return Err(given_up()),
             },
@@ -3628,6 +3685,52 @@ fn whole(walked: (u32, RecordBytes)) -> Walked {
     // its rows are its one piece's
     let (rows, bytes) = walked;
     (rows, vec![bytes], Vec::new())
+}
+
+#[cfg(test)]
+mod device_bytes_tests {
+    use super::{chain_device_bytes, device_bytes, record_device_bytes, ArchiveEntry, ChainEntry, DEVICE_BLOCK};
+    use uuid::Uuid;
+
+    /// A record where it lies in its archive
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Where its payload starts
+    /// * `size` - Its payload's length
+    fn record(offset: u64, size: usize) -> ArchiveEntry {
+        ArchiveEntry {
+            key: 7,
+            archive: Uuid::nil(),
+            offset,
+            size,
+        }
+    }
+
+    /// A read is charged and taught the whole blocks it touches, a block at least a page whatever its map's
+    /// alignment: a lone record of 150 bytes a page, one across a page's end two, a run its span rounded out, and a
+    /// chain each record's apart ([item 449](../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
+    #[test]
+    fn a_read_teaches_the_whole_pages_its_device_read() {
+        // a lone small record, its checksum ahead of it, on a device of 512-byte sectors and one of pages
+        assert_eq!(record_device_bytes(&record(10_008, 150), 512), DEVICE_BLOCK);
+        assert_eq!(record_device_bytes(&record(10_008, 150), 4096), DEVICE_BLOCK);
+        // one whose checksum and payload cross a page's end reads two
+        assert_eq!(record_device_bytes(&record(4_090, 150), 512), 2 * DEVICE_BLOCK);
+        // an alignment past a page is kept
+        assert_eq!(device_bytes(100, 200, 16_384), 16_384);
+        // a run's span rounded out at both ends, and nothing for nothing
+        assert_eq!(device_bytes(4_000, 70_000, 512), 73_728);
+        assert_eq!(device_bytes(8_192, 8_192, 512), 0);
+        // a chain of a base and two fragments, each read alone
+        let chain = ChainEntry {
+            base: record(10_008, 150),
+            pieces: Vec::new(),
+            fragments: vec![record(20_008, 100), record(40_008, 5_000)],
+            fields: None,
+        };
+        assert_eq!(chain_device_bytes(&chain, 512), DEVICE_BLOCK + DEVICE_BLOCK + 2 * DEVICE_BLOCK);
+    }
 }
 
 #[cfg(test)]

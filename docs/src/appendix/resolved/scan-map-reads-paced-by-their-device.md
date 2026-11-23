@@ -81,7 +81,7 @@ taken there.
 ## Still open
 
 - **A read of the map teaches the maps' device the cost of 4 KiB pages** read sixteen at a time, beside whatever
-  else scans on it, such as an order index's pages. What that cost a byte holds a later scan to is item 449's.
+  else scans on it, such as an order index's pages, which teach it too since [Resolved #449](scan-cost-taught-by-device-bytes.md).
 - **A page's waits on two devices are summed**, not taken as the longer. A page whose map device and archives'
   device both held it back ends short a little sooner than either alone would have it.
 
@@ -99,6 +99,5 @@ taken there.
   `ArchiveMap::maps_pace`.
 - [Resolved #392](scan-map-reads-paced-and-read-ahead.md), which paced a scan's reads of its map.
 - [F119](../../features/scan-pacing.md) and [F128](../../features/device-time-pace.md), a device's pace.
-- [Item 449](../known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it),
-  what a device's reads teach it.
+- [Resolved #449](scan-cost-taught-by-device-bytes.md), what a device's reads teach it.
 - [M27's exit](../../future-work/scans/m27-exit.md), which found it.

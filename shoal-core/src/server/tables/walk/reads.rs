@@ -79,7 +79,7 @@ pub const RUN_SPAN: u64 = 1 << 20;
 pub const READS_IN_FLIGHT: usize = 16;
 
 /// The bytes ahead of a record's payload that a verified read of it reads too: its checksum
-const RECORD_LEAD: u64 = 8;
+pub(super) const RECORD_LEAD: u64 = 8;
 
 /// Where the read of an archived partition a page looked ahead to stands
 #[derive(Debug)]
@@ -148,16 +148,23 @@ enum Issue {
 
 impl Issue {
     /// The bytes this read takes from its device: a run's span, the bytes between its records
-    /// included, or a chain's records
+    /// included, or a chain's records, each in the whole blocks of its map's read alignment a direct read
+    /// reads, which its device's pace is charged and taught by
+    /// ([item 449](../../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
     ///
     /// # Arguments
     ///
     /// * `entries` - The wave's whole records in disk order
-    fn bytes(&self, entries: &[ArchiveEntry]) -> u64 {
-        // a run from its first record's checksum to its last record's end
+    /// * `alignment` - The map's read alignment
+    fn bytes(&self, entries: &[ArchiveEntry], alignment: u64) -> u64 {
+        // a run from its first record's checksum to its last record's end, rounded out to its blocks
         match self {
-            Issue::Run { run, .. } => span_of(&entries[run.clone()]),
-            Issue::Chain { chain, .. } => chain_bytes(chain),
+            Issue::Run { run, .. } => {
+                let records = &entries[run.clone()];
+                let start = span_start(records);
+                super::device_bytes(start, start + span_of(records), alignment)
+            }
+            Issue::Chain { chain, .. } => super::chain_device_bytes(chain, alignment),
         }
     }
 }
@@ -496,8 +503,10 @@ impl PendingWalk {
         // what the planned partitions may hold at most, for item 370's judgement of the next
         let mut planned_need = 0u64;
         // a wave holds at most what its device gives its scans in a second, so a page its device
-        // holds back reads no further ahead than it can hand out soon (F128)
+        // holds back reads no further ahead than it can hand out soon (F128), counted in the bytes its
+        // reads take of the device, as its pace charges them (item 449)
         let second = pace.as_deref().map(|pace| pace.device().second_bytes());
+        let alignment = map.read_alignment();
         let (mut planned, mut planned_bytes) = (0usize, 0u64);
         let mut at = 0usize;
         loop {
@@ -602,7 +611,7 @@ impl PendingWalk {
                 count += 1;
                 bytes = bytes.saturating_add(partition_bytes);
                 planned += 1;
-                planned_bytes = planned_bytes.saturating_add(partition_bytes);
+                planned_bytes = planned_bytes.saturating_add(super::chain_device_bytes(&ahead.chain, alignment));
             }
             at += 1;
         }
@@ -697,6 +706,8 @@ async fn read_wave(
     // anything still waits for the page, which its reads' waits look at (item 355)
     let device = pace.as_ref().map(|pace| pace.device().clone());
     let watch = pace.as_ref().and_then(PagePace::watch);
+    // and the whole blocks of the map's alignment each read takes of the device (item 449)
+    let alignment = map.read_alignment();
     // the reads paced a group at a time in the order they are issued, so the page's credit carries
     // from one group to the next and each group reaches its device together (item 346)
     let paced = futures::stream::unfold((issue.into_iter().peekable(), pace), {
@@ -707,7 +718,7 @@ async fn read_wave(
                 let first = issue.next()?;
                 let mut group = vec![first];
                 if let Some(pace) = pace.as_mut() {
-                    let bytes = group_of(&mut issue, &mut group, pace, &entries);
+                    let bytes = group_of(&mut issue, &mut group, pace, &entries, alignment);
                     let before = pace.waited();
                     let taken = pace.take(bytes).await;
                     figures.paced.set(figures.paced.get() + pace.waited().saturating_sub(before));
@@ -748,21 +759,23 @@ async fn read_wave(
 /// * `group` - The group, its first read in it
 /// * `pace` - The page's pace through its device
 /// * `entries` - The wave's whole records in disk order
+/// * `alignment` - The map's read alignment, whose whole blocks each read takes of its device
 fn group_of(
     issue: &mut std::iter::Peekable<std::vec::IntoIter<Issue>>,
     group: &mut Vec<Issue>,
     pace: &PagePace,
     entries: &[ArchiveEntry],
+    alignment: u64,
 ) -> u64 {
     // as many as the device holds in flight, within what one take of its pace holds
     let bound = usize::try_from(pace.device().reads_bound()).unwrap_or(usize::MAX);
     let room = pace.device().chunk();
-    let mut bytes: u64 = group.iter().map(|read| read.bytes(entries)).sum();
+    let mut bytes: u64 = group.iter().map(|read| read.bytes(entries, alignment)).sum();
     while group.len() < bound {
         let Some(next) = issue.peek() else {
             break;
         };
-        let more = next.bytes(entries);
+        let more = next.bytes(entries, alignment);
         if bytes.saturating_add(more) > room {
             break;
         }
@@ -794,8 +807,8 @@ async fn read_one(
 ) -> Answer {
     // a test may hold a page's reads once they are drawn and paced
     faults::wait_page_reads(map.table_name()).await;
-    // what the read takes of its device, which its place among the device's scan reads counts
-    let bytes = issue.bytes(&entries);
+    // what the read takes of its device, which its place among the device's scan reads counts and teaches it
+    let bytes = issue.bytes(&entries, map.read_alignment());
     match issue {
         Issue::Run {
             run,
@@ -1414,18 +1427,20 @@ mod tests {
                 records.push((None, 64 << 10));
             }
             write(&map, &records, 1).await;
-            // a device that gives its scans 64 KiB a second, as much held to start
-            let device = Arc::new(TablePace::new(0, 1, 64 << 10, 64 << 10, Duration::from_secs(1), 4));
+            // a device that gives its scans 60 KiB a second, a credit of 64 KiB held to start, so a
+            // wave of 64 KiB of its reads waits past its bound for its pace (item 449)
+            let device = Arc::new(TablePace::new(0, 1, 60 << 10, 60 << 10, Duration::from_secs(1), 4));
             let started = Instant::now();
             let page = page_of(&map, 0, 1000, true)
                 .finish(Steps::yielding(), None, Some(PagePace::new(device)))
                 .await
                 .expect("a scan's page");
             let took = started.elapsed();
-            // waves of sixteen, a second of its device's pace each: the first from what the device
-            // held, the second paced a second, and no third, where its bounds allow all sixty four
+            // waves of eight, a second of its device's pace each, since each record's read with its
+            // checksum spans two of its device's pages (item 449): the first from what the device held,
+            // the second paced a second, and no third, where its bounds allow all sixty four
             let keys = keys_of(&page, |_| 1);
-            assert_eq!(keys.len(), 32, "the page handed out {} partitions", keys.len());
+            assert_eq!(keys.len(), 16, "the page handed out {} partitions", keys.len());
             assert_eq!(page.next, keys.last().copied(), "the page did not end short at what it held");
             assert!(page.paced >= PACED_BOUND, "the page ended short paced only {:?}", page.paced);
             assert!(took < Duration::from_secs(3), "the page took {took:?}");

@@ -61,6 +61,7 @@ use merge::{merge_runs, plan, Budget, MergePlan, StepCosts, Unit};
 use page::{PageView, PAGE};
 use run::{corrupt, is_not_found, OrderRun, RunWriter};
 
+use crate::server::scans::{PageWatch, TablePace};
 use crate::server::ServerError;
 
 /// What an entry of the delta is charged beyond any bytes it allocates: its key's and value's slots
@@ -296,6 +297,10 @@ pub struct RangeRead {
     horizon_set: bool,
     /// The encoding being taken, copied so the run cursors can move past it
     taken: Vec<u8>,
+    /// The device whose scan reads a read of a page takes its place among, and what waits for the page that
+    /// reads, set by a scan's page and kept from range to range; none for a range nothing paces
+    /// ([item 449](../../../../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
+    places: Option<(Arc<TablePace>, Option<Arc<PageWatch>>)>,
 }
 
 /// One entry of the delta a range copied before it awaited anything
@@ -358,6 +363,18 @@ impl RangeRead {
         // from the end of the one before it
         let start = if index == 0 { 0 } else { self.cover_ends[index - 1] as usize };
         &self.covers[start..self.cover_ends[index] as usize]
+    }
+
+    /// Have every read of a page this range's caller makes take its place among a device's scan reads, as every
+    /// other read a scan's page makes does, so its time is the scans' busy time on the device and teaches it what a
+    /// byte costs ([item 449](../../../../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `device` - The device the index lies on
+    /// * `watch` - What waits for the page, whose giving up ends a read waiting for its place
+    pub fn read_through(&mut self, device: Arc<TablePace>, watch: Option<Arc<PageWatch>>) {
+        self.places = Some((device, watch));
     }
 
     /// The lower bound to ask the same range from next, if it stopped before its upper bound
@@ -1239,7 +1256,18 @@ impl OrderIndex {
             out.page_hits += 1;
             return Ok(bytes);
         }
-        let bytes = run.read_page(page).await?;
+        // a scan's page reads in its place among its device's scan reads, none once its waiter gave it up
+        // (item 449)
+        let place = match &out.places {
+            Some((device, watch)) => match device.read(INDEX_PAGE_BYTES, watch.as_deref()).await {
+                Some(place) => Some(place),
+                None => return Err(ServerError::GlommioGeneric("an index read's page was given up by its waiter".to_string())),
+            },
+            None => None,
+        };
+        let bytes = run.read_page(page).await;
+        drop(place);
+        let bytes = bytes?;
         out.page_reads += 1;
         self.cache.borrow_mut().put((run.id, page), bytes.clone());
         Ok(bytes)

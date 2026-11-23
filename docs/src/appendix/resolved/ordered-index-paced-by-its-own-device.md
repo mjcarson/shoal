@@ -74,9 +74,10 @@ another, which counts what scans read of it as any device's pace does.
 
 - ~~**A scan's reads of its table's map are paced and placed on the archives' device** too, the same mistake in an
   older path: item 445.~~ They take their map's own device's pace since [Resolved #445](scan-map-reads-paced-by-their-device.md).
-- **An index read is charged at what the device's record reads have shown a byte costs**, learned from reads of
+- ~~**An index read is charged at what the device's record reads have shown a byte costs**, learned from reads of
   partitions walked alone: on the SSD layout that cost holds a covering page at about 285 a second at one in flight.
-  M27's exit records it.
+  M27's exit records it.~~ An index read holds a place and teaches its device as any scan read does, and a record's
+  read teaches the pages it reads, since [Resolved #449](scan-cost-taught-by-device-bytes.md).
 
 ## Tests
 

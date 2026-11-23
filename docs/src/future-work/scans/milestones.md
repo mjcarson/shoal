@@ -500,7 +500,7 @@ of whole rows the insert clause held and the read p99 rose 1.67 times, in the re
 scan cost a byte climbed from nothing. Ordered reads are paced as background scans, a read a partition for whole rows
 ([O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)), so X21's rule 2
 missed on its disks, and what a read of small rows teaches a device holds every scan after it
-([item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it)).
+([item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md), since resolved).
 The exit fixed items 443, 444 and 447 on the way and filed 445, 446, 448 and 449 to 451. **Decided with the user the
 same day**: every one of those six is fixed and O197 applied before M27 is delivered, and the exit is run again on them;
 and a scan's pace is to be replaced by latency levels a request names ([M40](#m40-latency-levels-a-request-names)),
@@ -521,7 +521,7 @@ continuation, on the layout X22 chose ([W9](bucket-listing.md#the-ordered-listin
 the volumes' and the filesystem's. **Closed before it.** Q63, by [X43](spikes.md#x43-latency-levels-priced) and design
 ([W43](latency-levels.md)), with the user. **Needs** M27's fixes of items
 [446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn)
-and [449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it):
+and [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) (resolved):
 places by level are served in turn, and the floor is F128's share with its cost learned right.
 
 **Delivers.** A request names its latency level, Critical, Standard or Bulk, in two of its frame's flag bits, an older

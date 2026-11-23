@@ -128,8 +128,7 @@ A device's pace (`TablePace`, `server/scans.rs`, one a device a node's shards sh
 - **Bulk I/O is work-conserving with a floor.** While no Standard or Critical I/O has been in flight on the device
   within a hold time, Bulk may keep up to sixteen reads in flight and is paced by nothing. Otherwise it is held to its
   floor: one read in flight, or a few, and the floor's share of the device's time a second, F128's share with
-  [item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it)
-  fixed. **The share becomes a floor under contention, not a ceiling always.**
+  item 449 fixed ([Resolved #449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md)). **The share becomes a floor under contention, not a ceiling always.**
 - **Each SQE carries its level's I/O priority** (`ioprio`: real time, best effort, idle), a change in glommio's fork.
   The lab's disks run `mq-deadline`, which honours it; the NVMe's `none` ignores it. It costs nothing where it does
   nothing.
@@ -217,7 +216,7 @@ link's gate sets a socket's pace at most once a millisecond. Critical's task que
 
 ## Prerequisites
 
-[Item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it),
+[Item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) (resolved),
 since the floor is F128's share and its cost must be right, and
 [item 446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn),
 since places by level are served in turn. Both are among M27's fixes.

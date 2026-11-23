@@ -28,7 +28,7 @@ first step was ([M27's first step on the lab](m27-index-lab.md)), on X21's legs 
   1.67 times. The cost is the read's first minutes: a device's cost a byte is learned from nothing, slowly, from reads of
   one small record each, and the scans held titan's SSD busy 272 to 377 ms a second in the first 120 s. The cell's read
   p99 was 2.96 ms over the read's first 300 s and 0.92 after them, the medians of its seconds
-  ([item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it)).
+  ([item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md)).
 - **What a read of whole rows teaches a device holds every scan after it.** After each round's read of rows, ordered
   scans alone read 429 entries a second and 2.13 rows a second, where after a restart they read 284,585 and 1,315; and
   an ordered read of entries teaches its device nothing, so on a device nothing else scans it is held to no share at all
@@ -201,7 +201,7 @@ partitions a second, a seek each, where X21's rule 2 asked 250 to 500; `keys-ord
 index lies on the disk, and 7 to 10 index pages a page at a seek each held it to 83 and 123 entries a second. On titan's
 SSD layout a page read 8.8 index pages, each from the SSD, and the pace held it to 404 to 525 index reads a second, the
 SSD busy 3.7% to 4.7% of each arm; the same pages before the restart, before any whole row had taught the device a cost,
-read 57,666 to 61,357 entries a second, the SSD busy 44% to 46% of the arm ([item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it)).
+read 57,666 to 61,357 entries a second, the SSD busy 44% to 46% of the arm ([item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md)).
 Every archived page here ran after the driver's check, which reads 50 sensors' whole rows a partition at a time and so
 teaches the device its cost. Europa's Optane reads an index page fast enough that the share leaves it 54,370.
 
@@ -354,7 +354,7 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn) | One principal's scans past a shard's places can starve | Open, Medium, reproduced and its test ignored |
 | [447](../../appendix/resolved/order-index-merges-strand-no-run.md) | A commit landing under an order index's merge stranded runs | Resolved at `1bb9593c` |
 | [448](../../appendix/resolved/order-index-merges-a-level-at-once.md) | An order index merges one stretch at a time, so commits pile up past a manifest's 256 runs | ~~Open, High, modelled~~ Resolved before the exit again: one merge a level at once, and a commit at a full manifest waits |
-| [449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it) | A device's cost a byte is taught by a lone small record's read, the index's reads teach nothing, and it holds every later scan | Open, Medium |
+| [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) | A device's cost a byte is taught by a lone small record's read, the index's reads teach nothing, and it holds every later scan | ~~Open, Medium~~ Resolved before the exit again: a read charged and taught the pages it reads, at least 4 KiB each, and the index's reads holding places |
 | [450](../../appendix/known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps) | An ordered page of entries is counted in no scan class's pages or steps | Open, Low |
 | [451](../../appendix/known-issues.md#451-the-bench-records-a-clients-ordered-page-with-no-time-under-its-clients-first-member) | The bench records an ordered page with no time, under its client's first member | Open, Low |
 

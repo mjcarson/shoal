@@ -752,6 +752,7 @@
   - [443. An ordered page's index paced by its archives' device](appendix/resolved/ordered-index-paced-by-its-own-device.md)
   - [444. An ordered page of whole rows never ended short](appendix/resolved/ordered-page-ends-short-when-paced.md)
   - [445. A scan's map reads paced by its archives' device](appendix/resolved/scan-map-reads-paced-by-their-device.md)
+  - [449. A device's scan cost a byte taught by lone small reads](appendix/resolved/scan-cost-taught-by-device-bytes.md)
   - [447. An order index's merges stranded runs](appendix/resolved/order-index-merges-strand-no-run.md)
   - [448. An order index's merges one stretch at a time](appendix/resolved/order-index-merges-a-level-at-once.md)
   - [452. The `hotpath` build's attribute on a constant](appendix/resolved/hotpath-attribute-on-its-impl.md)

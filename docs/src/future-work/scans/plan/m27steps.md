@@ -283,16 +283,16 @@ nodes:
       - unit: { text: "shoal-core and shoal-bench compile with `hotpath` at a recursion limit of 112, the runbook's two `cargo rustc` lines: shoal-core within 96, the bench schema 105 to 112", status: met }
   - id: "I449"
     title: "Item 449: a device's scan cost a byte taught by a lone small record's read"
+    status: done
     needs: ["F128", "F166"]
-    docs: ["../../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it"]
+    docs: ["../../../appendix/resolved/scan-cost-taught-by-device-bytes.md"]
     description:
-      why: "An ordered page's index reads never teach its device a cost, so a read of entries alone is held to no share; and a page of whole rows reads each partition alone, each read teaching its whole latency over a record of about 150 bytes: the cost climbs from nothing for minutes, the device five times over its share meanwhile, then holds every later scan on the device at 3 to 7 µs a byte, an ordered read of entries crawling at 429 a second against 284,585 after a restart."
-      what: "A read teaches the bytes its device read, its span rounded out to its read's alignment, and an index's page read takes a place and teaches as any scan read does. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+      why: "An ordered page's index reads never taught its device a cost, so a read of entries alone was held to no share; and a page of whole rows read each partition alone, each read teaching its whole latency over a record of about 150 bytes: the cost climbed from nothing for minutes, the device five times over its share meanwhile, then held every later scan on the device at 3 to 7 µs a byte."
+      what: "A read is charged and taught the whole blocks it touches, each the larger of its map's alignment and 4 KiB as decided with the user, a wave's second of pace counted in them, and an index page's read holds a place among its device's scan reads and teaches it."
     acceptance:
-      - unit: "A lone record of 150 bytes read whole teaches its device the cost of the block it read, not its own bytes"
-      - unit: "An ordered page's index reads take a place among its device's scan reads and teach its cost"
-      - integration: "An ordered read of entries alone on a device nothing else scans is held to its device's share"
-      - perf: "On the side cluster, ordered scans alone read as fast after a read of whole rows as after a restart, and a read of whole rows holds its devices to their share from its first minute"
+      - unit: { text: "A lone record of 150 bytes is charged and teaches a page, on a device of 512-byte sectors too, and a record across a page's end two", test: "shoal-core/src/server/tables/walk.rs::a_read_teaches_the_whole_pages_its_device_read", status: met }
+      - integration: { text: "Lone reads of small records teach their device a cost where their records' own bytes fill no window", test: "shoal/tests/ordered_pages.rs::a_lone_small_records_read_teaches_its_device_the_block_it_read", status: met }
+      - integration: { text: "An ordered page's index reads take a place among its device's scan reads, teach its cost, and a read of entries alone on a device nothing else scans is held to its share", test: "shoal/tests/ordered_pages.rs::an_ordered_pages_index_reads_take_a_place_and_teach_their_device", status: met }
   - id: "I450"
     title: "Item 450: an ordered page of entries is counted in no scan class's pages or steps"
     needs: ["F130", "F166"]

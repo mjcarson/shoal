@@ -536,6 +536,106 @@ async fn an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on() -> Re
     Ok(())
 }
 
+/// Write one sensor's days in bundles of a thousand, each day's value the day
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `sensor` - The sensor
+/// * `days` - How many days, from day zero
+async fn write_days(client: &Client, sensor: u64, days: u32) -> Result<(), TestError> {
+    // a bundle at a time, every write answered
+    let all: Vec<u32> = (0..days).collect();
+    for chunk in all.chunks(1_000) {
+        let mut bundle = client.query();
+        for day in chunk {
+            bundle = bundle.add(reading(sensor, *day, i64::from(*day)));
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write was refused");
+        }
+    }
+    Ok(())
+}
+
+/// An ordered page's reads of its index take a place among its device's scan reads and teach the device what a
+/// byte costs, as every scan read does, so a read of entries alone on a device nothing else scans is held to its
+/// share: a covering read of some 360 index pages, cold after a restart, counts its device busy, learns its cost and
+/// then waits for its share ([item 449](../../docs/src/appendix/known-issues.md))
+#[tokio::test]
+async fn an_ordered_pages_index_reads_take_a_place_and_teach_their_device() -> Result<(), TestError> {
+    use std::os::unix::fs::MetadataExt;
+    let temp_dir = utils::test_dir();
+    // sensor 9's 36,000 days, its index committed by the next start
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_config(&temp_dir)).await?;
+    write_days(&client, 9, 36_000).await?;
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // started again with a share of 10 ms of its device a second, the index's pages read cold
+    let conf = utils::build_config(&temp_dir).scans(Scans::default().device_time(Duration::from_millis(10)));
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    let device = std::fs::metadata(temp_dir.path()).expect("a root").dev();
+    let index_device = pool.scan_paces().into_iter().find(|pace| pace.device() == device).expect("the index's device's pace");
+    assert_eq!((index_device.cost(), index_device.busy_time()), (0, Duration::ZERO), "something scanned the device first");
+    let (entries, answers) = entries_of(&client, &bounds(9, None, false), 256).await?;
+    assert_eq!(entries.len(), 36_000);
+    assert!(answers.iter().all(|answer| answer.partitions_read == 0), "a covering page read a partition");
+    // its reads were counted on its device, taught it what a byte costs, and were then held to its share
+    assert!(index_device.busy_time() > Duration::ZERO, "the index's reads counted no busy time on its device");
+    assert!(index_device.cost() > 0, "the index's reads taught its device no cost");
+    assert!(index_device.take_waits().0 > 0, "the index's reads were never held to their device's share");
+    pool.exit()?;
+    Ok(())
+}
+
+/// A read teaches its device the bytes the device read, never only its record's: ordered pages of 400 whole rows
+/// of about a hundred bytes each, each partition a read of its own from archives on a device nothing else reads,
+/// teach that device a cost, their reads' blocks a mebibyte and more where their records came to some 40 KB
+/// ([item 449](../../docs/src/appendix/known-issues.md))
+#[tokio::test]
+async fn a_lone_small_records_read_teaches_its_device_the_block_it_read() -> Result<(), TestError> {
+    use std::os::unix::fs::MetadataExt;
+    let temp_dir = utils::test_dir();
+    // the archives on a device of their own, which only the rows' reads read
+    let Some(archives) = utils::second_device_dir(&temp_dir) else {
+        eprintln!("skipped: no directory on a second device beside {} (SHOAL_SECOND_DEVICE_DIR)", temp_dir.path().display());
+        return Ok(());
+    };
+    let conf = |evicting: bool| {
+        let mut conf = utils::build_config(&temp_dir);
+        conf.storage.default.filesystem.throughput_sensitive.path = archives.path().into();
+        if evicting {
+            conf.resources.memory = 1;
+        }
+        conf
+    };
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    write_days(&client, 5, 400).await?;
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // started again with every shard loop evicting what has been compacted, so every row is read from its archive
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(true)).await?;
+    let spec = bounds(5, None, true);
+    let tablet = spec.tablet().expect("a tablet");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while resident_in(&client, tablet).await > 0 {
+        assert!(Instant::now() < deadline, "the rows never left memory");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let device = std::fs::metadata(archives.path()).expect("a root").dev();
+    let archived = pool.scan_paces().into_iter().find(|pace| pace.device() == device).expect("the archives' device's pace");
+    assert_eq!(archived.cost(), 0, "something scanned the archives' device first");
+    let (rows, answers) = rows_of(&client, &spec, 64).await?;
+    assert_eq!(rows.len(), 400);
+    let read: u64 = answers.iter().map(|answer| u64::from(answer.partitions_read)).sum();
+    assert_eq!(read, 400, "every row was not read from its archive");
+    // each read taught the block it read, so 400 of them filled a window of a mebibyte
+    assert!(archived.cost() > 0, "400 reads of small records taught their device no cost");
+    pool.exit()?;
+    Ok(())
+}
+
 /// An ordered page of whole rows its device holds back ends short once it has waited a second for it, at the
 /// last row it handed out, as every scan's page does, and the pages after it read on from there: its walks of
 /// each partition, and its index's reads, wait for it together

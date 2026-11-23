@@ -1251,9 +1251,13 @@ impl<D: ShoalDatabase> PageTask<D> {
             let watch = watch.clone();
             move || watch.as_deref().is_some_and(PageWatch::is_abandoned)
         };
-        // the device the index lies on paces the pages it reads
+        // the device the index lies on paces the pages it reads, and each read of a page takes its place among that
+        // device's scan reads, which teaches it what a byte costs as every scan read does (item 449)
         let mut pace = index.pace().map(|pace| PagePace::reporting(pace, watch.clone()));
         let mut range = RangeRead::default();
+        if let Some(pace) = pace.as_ref() {
+            range.read_through(pace.device().clone(), watch.clone());
+        }
         let mut chunks = OrderedChunks::default();
         // the last encoding the page covered, handed out or passed over, and the last its body holds
         let mut covered: Option<Vec<u8>> = None;
@@ -1281,6 +1285,10 @@ impl<D: ShoalDatabase> PageTask<D> {
             #[allow(clippy::cast_possible_truncation)]
             let limit = rows_left.min(step) as usize;
             if let Err(error) = index.range(&from, &spec.upper, limit, &mut range).await {
+                // a page given up while a read of its index waited for its place ends there, as any scan read's does
+                if given_up() {
+                    break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+                }
                 event!(Level::WARN, msg = "an ordered page could not read its index", tablet, error = ?error);
                 break 'steps OrderedRead::Failed;
             }

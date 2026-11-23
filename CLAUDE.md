@@ -1967,6 +1967,13 @@ cargo test -p shoal-client --lib a_spreads_tablets_share_their_pages
 cargo test -p shoal --test ordered_pages -- an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on \
     an_ordered_page_its_device_holds_back_ends_short
 cargo test -p shoal --test tablet_walk a_scans_map_reads_are_paced_by_the_device_the_map_lies_on
+# and what a device's scans teach it (Resolved #449): every scan read charged to its pace and taught by the whole blocks
+# it touches, each the larger of its map's alignment and 4 KiB (`DEVICE_BLOCK`), a wave's second of pace counted in
+# them, and an ordered page's index reads holding places among its device's scan reads (`RangeRead::read_through`).
+# The lone-records row needs a second device, as item 443's does
+cargo test -p shoal-core --lib a_read_teaches_the_whole_pages_its_device_read
+cargo test -p shoal --test ordered_pages -- a_lone_small_records_read_teaches_its_device_the_block_it_read \
+    an_ordered_pages_index_reads_take_a_place_and_teach_their_device
 # and an order index's merges beside its commits (Resolved #447): the lowest level that has four adjacent runs merges
 # its oldest four, so a commit landing under a merge strands no run and levels never fall; ~~item 448, one merge at a
 # time letting commits pile up past a manifest's 256 runs behind a large one, is open~~
@@ -3223,7 +3230,9 @@ go through `shoal`.**
   ceiling always and its trickle too while any shard has a foreground read in flight there. **A foreground read is
   counted from before it asks its device until its last byte is read, on its own shard's cache line, and never while
   its outcome waits to be sent**. Since [F128](docs/src/features/device-time-pace.md) its device time too, from a share
-  of the device's busy time a second at what the scans' own reads have shown a byte costs, at most sixteen scan reads in
+  of the device's busy time a second at what the scans' own reads have shown a byte costs (**every scan read charged
+  and taught the whole blocks it touches, each at least 4 KiB, an index page's read among them**, since Resolved #449:
+  a lone small record taught its latency over its own bytes), at most sixteen scan reads in
   flight a device, and a page that has waited a second for its device ends short between waves. **Never cut a read to
   the pace**: a disk's cost a byte rises as its reads shrink, which would cut them to single records. **A chunk and its
   time are sized from one reading of the cost, again at every ask, and no take holds more than a bucket's burst**; **a
