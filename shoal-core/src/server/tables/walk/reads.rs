@@ -52,7 +52,8 @@ use std::time::Duration;
 use tracing::{event, Level};
 
 use super::{
-    aligned, chain_bytes, chain_need, misaligned_copy, ArchivedWalk, PageDraws, PageMapReads, PendingWalk, WalkRows,
+    aligned, chain_bytes, chain_need, misaligned_copy, walk_before, ArchivedWalk, PageDraws, PageMapReads, PendingWalk,
+    WalkRows,
 };
 use crate::server::budget::Shed;
 use crate::server::errors::ShoalError;
@@ -488,6 +489,8 @@ impl PendingWalk {
             return Ok(Ok(()));
         };
         let limit = self.bounds.limit.max(1);
+        // the walk's order, which its resident partitions are compared with its archived ones by (O197)
+        let named = self.bounds.keys.clone();
         // what the page holds already, counted as its merge counts it, the dead partitions it read
         // past among its bytes (item 371)
         let mut count = page.partitions.len();
@@ -531,10 +534,11 @@ impl PendingWalk {
                 }
             }
             let key = self.reads.ahead[at].key;
-            // the resident partitions before it are handed out first, and one at its key shadows it
+            // the resident partitions before it in the walk's order are handed out first, and one at its
+            // key shadows it (O197)
             let mut shadowed = false;
             while let Some((resident_key, captured)) = resident.peek() {
-                if *resident_key > key {
+                if walk_before(named.as_deref(), key, *resident_key) {
                     break;
                 }
                 if captured.is_certain() {
@@ -924,7 +928,7 @@ mod tests {
     use crate::server::tables::storage::fs::map::write_record;
     use crate::server::tables::storage::fs::ArchiveMap;
     use crate::server::tables::walk::{
-        ArchivedWalk, Captured, Folded, PageDraws, PendingWalk, WalkBounds, WalkRows, PACED_BOUND,
+        ArchivedWalk, Captured, Folded, NamedKeys, PageDraws, PendingWalk, WalkBounds, WalkRows, PACED_BOUND,
     };
     use crate::server::ServerError;
     use crate::shared::identity::TableId;
@@ -1072,6 +1076,7 @@ mod tests {
             cut: false,
             resume: None,
             fields: false,
+            keys: None,
         };
         // the view a table's walk takes, its cursors reading the map ahead to the page's high end
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high));
@@ -1097,6 +1102,7 @@ mod tests {
             cut: false,
             resume: None,
             fields: true,
+            keys: None,
         };
         // the view a table's walk of fields alone takes
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high)).fields_only(true);
@@ -1319,6 +1325,68 @@ mod tests {
         });
     }
 
+    /// A walk of some named keys, nothing of them resident but a tombstone of 40, at most `limit` partitions
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map
+    /// * `named` - The keys, in the order the walk hands them out
+    /// * `limit` - The most partitions the page holds
+    fn named_page_of(map: &Arc<ArchiveMap>, named: &Arc<NamedKeys>, limit: usize) -> PendingWalk {
+        let bounds = WalkBounds {
+            tablet: 0,
+            start: named.least().expect("a key"),
+            high: named.greatest().expect("a key"),
+            limit,
+            max_bytes: 1 << 20,
+            plan: true,
+            cut: false,
+            resume: None,
+            fields: false,
+            keys: Some(named.clone()),
+        };
+        // the view a table's walk of named keys takes, in their order, and a resident tombstone of 40
+        let archived = ArchivedWalk::new(map.clone(), map.scan_walk_points(named.sorted().clone())).in_order(named.clone());
+        let resident = VecDeque::from([(40, Captured::Shadow)]);
+        let end = named.last().expect("a key");
+        PendingWalk::new(bounds, end, resident, archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
+    }
+
+    /// A walk of named keys hands its partitions out in the order it names them, whatever their keys'
+    /// order, reads its records in runs in disk order as any scan's page reads them, and a resident tombstone
+    /// it names shadows its archived copy; stopped by its bound, it has covered a prefix of its keys in their
+    /// order, its next the last of them
+    /// ([O197](../../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    #[test]
+    fn a_named_walk_hands_out_its_partitions_in_its_order() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // seven records side by side in key order
+            let records = [10, 20, 30, 40, 50, 60, 70].map(|key| (Some(key), 4096));
+            write(&map, &records, 1).await;
+            // five of them named out of key order, beside a key the map does not hold; 40 is a tombstone
+            let named = Arc::new(NamedKeys::new([50, 20, 99, 60, 10, 40]));
+            let page = named_page_of(&map, &named, 1000)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a walk of named keys");
+            assert_eq!(keys_of(&page, |_| 1), vec![50, 20, 60, 10]);
+            // 10 and 20 lie side by side and so do 50 and 60: two runs, in disk order
+            assert_eq!(page.reads, 2, "the walk did not read its records in two runs");
+            assert_eq!(page.next, None, "a walk of every key it names has nothing past it");
+            // bounded by two, it covers the first two it names and is left at the second
+            let page = named_page_of(&map, &named, 2)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a walk of named keys");
+            assert_eq!(keys_of(&page, |_| 1), vec![50, 20]);
+            assert_eq!(page.next, Some(20));
+            map.close_all().await.unwrap();
+        });
+    }
+
     /// A scan's page reads its archive map's runs as it reads records: each read's buffer drawn from
     /// its budget, its bytes taken from its device's pace and its place held among the device's scan
     /// reads, and counted as the page's own, even where every partition it walks is resident and
@@ -1347,6 +1415,7 @@ mod tests {
                     cut: false,
                     resume: None,
                     fields: false,
+                    keys: None,
                 };
                 let resident: VecDeque<(u64, Captured)> =
                     (1..=3_000u64).map(|key| (key * 10, Captured::Shadow)).collect();

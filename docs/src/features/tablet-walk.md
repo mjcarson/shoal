@@ -133,6 +133,31 @@ after a restart or a change of leader, never reads a state older than one it alr
 range holds every consumer's stripes that fall in it, so a driver for one consumer filters on the
 row's consumer. A bucket names its stripe table through `ObjectOps::stripe_table`.
 
+### A walk of named keys
+
+Since [O197](../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) a walk
+may name its partitions rather than a span: `NamedKeys` (`server/tables/walk.rs`), at most 256 of them (`NAMED_KEYS_MAX`),
+in the order the walk hands them out, each once, the first naming of a key keeping its place. Only a shard's own scan
+page names them, an ordered page of whole rows a step of its index's partitions
+([F166](ordered-pages.md)), riding `WalkCall` and the second inbox's `QueuedCapture` beside a position; nothing on the
+wire or in an admin walk can. `walk_bounds` refuses one by name (`named_refusal`) unless its range is exactly its keys'
+least and greatest, which holds every key it names in its tablet, and it has no cursor or position.
+
+The capture looks each named key up in its tablet's map alone, in their order, and captures every one
+(`PendingWalk::capture_named`). It never looks at the tablet's other keys and never takes or keeps a saved position
+([F150](saved-positions.md)). The archive's view is the map's index at exactly those keys
+(`StorageSupport::archived_walk_points`, `PagedIndex::scan_points`). Its cursors read the page of each run that holds a
+key through the scans' cache, with nothing read ahead past it, and skip a run whose filter rules the key out. At its
+first read, off the loop, the view reads its scan whole and hands the chains out by each key's place
+(`ArchivedWalk::in_order`).
+
+The merge, the reads ahead, and the encode steps' answers compare keys through one order (`walk_before`): ascending for
+a span, by place for named keys. So a page hands its partitions out in the order they were named. A page its bytes, its
+budget or its device stops part way has covered a prefix of them in that order, and its `next` is the last of them it
+covered. Everything else is a span walk's: the waves read their records in runs in disk order, a page's resident
+partitions are encoded in batches, and the draws, pacing and copy checks are unchanged. The sorted table refuses a named
+walk by name, since only an unsorted table declares an order.
+
 ### An operator walks through an admin read
 
 `AdminKind::Walk { table, tablet, low, high, after, limit, bytes, at_least }` is a read named
@@ -270,7 +295,13 @@ placement group that holds it.
 - **Nothing on `ResidentPartitions` is traced or profiled.** Every query reaches a partition
   through it.
 - **A walk's keys ascend, each once.** The cursor is the last key ~~handed out~~ covered, at or past
-  the last handed out (Resolved #371), and the next page starts past it.
+  the last handed out (Resolved #371), and the next page starts past it. A walk of named keys hands its keys out
+  in the order they were named instead, each once, its cursor the last of them it covered in that order (O197).
+- **A walk of named keys compares keys by their places alone, and captures every one it names.** Every
+  comparison its merge, its reads ahead and its encode steps' answers make goes through `walk_before`. A comparison
+  by key there would cut a stopped page at a scattered set of its keys, never a prefix in their order. A capture
+  stopped short of a named key would let that key's archived copy past its resident tombstone. Its view's
+  sorted copy holds exactly its keys, and a key it names twice is named once, at its first place (O197).
 
 ## Performance
 

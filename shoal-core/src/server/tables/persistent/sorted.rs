@@ -2855,6 +2855,13 @@ where
     ///
     /// Fails if a resident partition cannot be serialized.
     pub fn walk(&self, bounds: &WalkBounds) -> Result<PendingWalk, ServerError> {
+        // a walk of named keys reads a declared order's partitions, which only an unsorted table keeps
+        // ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+        if bounds.keys.is_some() {
+            return Err(ServerError::GlommioGeneric(
+                "a walk of named partitions reads an unsorted table, which declares an order".into(),
+            ));
+        }
         // the tablet's own map, and nothing of any other tablet
         let map = self.partitions.tablet_map(bounds.tablet);
         // the capture's clock of its parts, by the wall, from its keys to its view

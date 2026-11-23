@@ -6488,11 +6488,55 @@ them 5.28 times a second of its cpu where the index met them 1.40, and judged ag
 
 | | |
 | --- | --- |
-| **Rank** | Not scheduled. Found building [F166](../features/ordered-pages.md) (2026-11-22) |
-| **Impact** | **Not measured.** A page of whole rows reads its index 32 entries a step and walks each entry's partition alone (`PageTask::walk_span` over the one key): a message to its shard's loop, a planned walk and an encode step an entry, beside the read of the partition itself. On a disk the partition's seek is most of it, X21's 300 to 430 a second; resident, the walk's own work is all of it. **Measured by [M27's exit](../future-work/scans/m27-exit.md)** (2026-11-22): in process at one in flight, 2,765 partitions a second on europa's Optane and 476 on titan's 970 EVO, and 12 to 14 on a disk, each paced at its device's time a partition, 0.008 to 6.0 ms; on the side cluster, a placement value's whole rows alone after a restart at 1,315 a second against 284,585 of its entries, and 210 beside the reference cell. Every partition is a device read of its own, so a device's share binds read by read, and a lone small record's read teaches its device a cost a byte past its own ([item 449](resolved/scan-cost-taught-by-device-bytes.md), since resolved) |
-| **Difficulty** | Moderate: one walk of a step's partitions, its keys sorted for the reads and its partitions handed out in the index's order, needs a walk of named keys rather than of a span |
+| **Rank** | ~~Not scheduled.~~ Found building [F166](../features/ordered-pages.md) (2026-11-22). ~~Taken within M27, no longer optional, as the user decided after [M27's exit](../future-work/scans/m27-exit.md#before-m27-is-delivered) (2026-11-22)~~ **Applied** (2026-11-23): a step of an ordered page's partitions is one walk of their keys, named in the index's order ([a walk of named keys](../features/tablet-walk.md#a-walk-of-named-keys)). Measured in process below; the side cluster's figure is [`m27-exit-again`](../future-work/scans/whats-left-todo.md#finishing-m27)'s to take |
+| **Impact** | ~~**Not measured.**~~ **Measured in process** (2026-11-23, below): resident whole rows 25.6 times as fast and archived 4.7 times on europa's Optane, archived 2.7 times on its disk with the read value's records scattered day-major, a walk a step where it was one a row. Before it: a page of whole rows reads its index 32 entries a step and walks each entry's partition alone (`PageTask::walk_span` over the one key): a message to its shard's loop, a planned walk and an encode step an entry, beside the read of the partition itself. On a disk the partition's seek is most of it, X21's 300 to 430 a second; resident, the walk's own work is all of it. **Measured by [M27's exit](../future-work/scans/m27-exit.md)** (2026-11-22): in process at one in flight, 2,765 partitions a second on europa's Optane and 476 on titan's 970 EVO, and 12 to 14 on a disk, each paced at its device's time a partition, 0.008 to 6.0 ms; on the side cluster, a placement value's whole rows alone after a restart at 1,315 a second against 284,585 of its entries, and 210 beside the reference cell. Every partition is a device read of its own, so a device's share binds read by read, and a lone small record's read teaches its device a cost a byte past its own ([item 449](resolved/scan-cost-taught-by-device-bytes.md), since resolved) |
+| **Difficulty** | Moderate, as built: a walk of named keys (`NamedKeys`, riding `WalkCall` and the second inbox beside a position, held to its range by `named_refusal`), a capture that looks each key up alone (`capture_named`), an archive view of exactly those keys (`PagedIndex::scan_points`, `ArchivedWalk::in_order`), and five comparisons of the walk's merge, reads ahead and encode answers moved onto one order (`walk_before`). The page covers the prefix of its step the walk covered (`cover_named`), and a shed's cut is mapped to its entry (`cut_through`) |
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
-| **Tradeoff** | A walk of several keys holds them all in its page's draw until the last is read |
-| **Benchmark** | The bench's ordered kind with `--order-rows` ([F168](../features/bench-ordered-scans.md)), resident and after a restart |
+| **Tradeoff** | A walk of several keys holds them all in its page's draw until the last is read, as the plan said. Its view reads every named key's map pages before its first archived partition is merged, since it is read whole to be put in the index's order; at most a step's 32 keys a walk, each a page of a run at most |
+| **Benchmark** | The bench's ordered kind with `--order-rows` ([F168](../features/bench-ordered-scans.md)), resident and after a restart, on the side cluster at `m27-exit-again`; in process, `what_an_ordered_page_of_whole_rows_costs` (`shoal/tests/ordered_pages.rs`, ignored), one sensor's whole rows through `client.ordered_rows`, resident and after a restart, its storage where `SHOAL_ORDERED_DIR` names |
+
+**As built** (2026-11-23). Each of a step's 32 walks paid, beside its partition's read, a budget draw and a message to
+its shard's loop, two copy checks, a wait in the loop's second inbox for its capture, a capture that looked at every
+resident key of the tablet, a view that read 16 of the map's pages ahead of its key, a wave of one read, an encode step,
+and a `take` of a chunk of its own. Now one walk does each of these once for a step. It looks up only its keys, and
+its view reads only the map pages that hold them. Its records go out in one wave, joined into runs where they lie
+together, up to sixteen in flight and paced a group at a time (item 346). Its resident partitions are encoded in
+batches (F137).
+
+**In the index's order, not by key.** A walk in key order, its partitions put in the index's order after it, was
+rejected. A walk stops part way at its page's bytes, its budget, or a second of its device's pace, and then it has
+covered a prefix of its keys in *its* order. In key order that is a scattered set of the step, and the page could hand
+out only the prefix of it in the index's order, reading the rest again on the next page. Under a binding pace that is
+most of every page: a disk's first wave holds about a second of its pace, some fifteen records, and the index's prefix
+of the fifteen smallest keys of 32 is about one entry, where a walk a partition hands out thirteen. So the walk merges
+its resident capture and its archive's view in the order its keys were named. Every comparison it makes goes through
+that order, and every cut lands on a prefix of the step.
+
+**Measured in process** (2026-11-23) on europa, a standalone node on cpus 12 to 15 under `taskset`, every scan setting
+its default, by `what_an_ordered_page_of_whole_rows_costs` (`ordered_pages.rs`, ignored), each side's release build of
+the test at `12f7eaaf` and at this change. Four runs a side in ABBA order, two rounds, each run reading the sensor whole
+through `client.ordered_rows` several times resident and then again after a restart that evicts every row. Medians and
+ranges are of every read, and every run's median was disjoint between the two sides:
+
+| Leg | State | Before, rows a second | After | Ratio | Walks a row | Archive reads a row |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| Optane, one sensor's 20,000 rows of ~100 bytes, 16 reads a side | resident | 24,308 [23,797, 25,148] | 621,626 [573,898, 640,102] | 25.6 | 1.000 to 0.032 | none |
+| | after a restart | 3,228 [2,827, 3,460] | 15,022 [13,895, 15,910] | 4.7 | 1.000 to 0.032 | 1.000 to 0.936 |
+| Disk, 64 sensors' 1,000 days of ~4 KiB rows day-major (256 MB), one sensor read, 8 reads a side | after a restart | 231 [150, 332] | 632 [310, 1,143] | 2.7 | 1.000 to 0.035 | 1.000 to 0.418 |
+
+On the disk each run's median was 211 to 288 before and 400 to 996 after. Two legs are left out of the table. On the
+disk with one sensor's 1,000 small rows, adjacent and inside the drive's own cache, a read went from 812 to 9,748 a
+second, which says nothing of a seek. On the Optane with the scattered layout a read of 1,000 rows took about 10 ms
+after, too short to time. Neither is M27's exit's case of 12 to 14 a second on a disk, whose rows of 150 bytes lay
+scattered over a long load: that is the pages leg's again at `m27-exit-again`, beside the side cluster's figure.
+
+**Found on the way.** Its test of a chunk shed inside a step found the page ending `Deadline` on the tree before it,
+where a page in rows shed at a chunk ends `Budget`, which this change fixed
+([Resolved #454](resolved/ordered-page-shed-ends-by-its-budget.md)). Its first loaded runs found
+`an_ordered_pages_index_reads_take_a_place_and_teach_their_device` reading its index before the start's replay was
+committed, the test's own race ([Tests That Fail Under Load](flaky-tests.md#left-the-page)). And item 449's
+`a_lone_small_records_read_teaches_its_device_the_block_it_read` now reads its rows a page a row: a page of 64 of them
+reads its step's small records in a few runs, short of the mebibyte a cost is learned from, which is the point of O197.
+
 

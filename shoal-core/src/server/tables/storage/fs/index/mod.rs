@@ -28,6 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{event, instrument, Level};
 
@@ -132,6 +133,10 @@ enum ScanRanges {
     One(u64, u64),
     /// Several, sorted and disjoint
     Many(Vec<(u64, u64)>),
+    /// Single keys, ascending and each once, shared with the walk that names them, as a walk of named
+    /// keys' view reads
+    /// ([O197](../../../../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    Points(Arc<[u64]>),
 }
 
 /// What a scan's start took, from which its first read makes its merge off the loop
@@ -327,6 +332,8 @@ impl Scan {
             let shared: Rc<[(u64, u64)]> = match ranges {
                 ScanRanges::One(low, high) => Rc::from([(low, high)]),
                 ScanRanges::Many(ranges) => Rc::from(ranges),
+                // a range of each point, made here off the loop (O197)
+                ScanRanges::Points(points) => points.iter().map(|key| (*key, *key)).collect(),
             };
             // a walk page's cursors read ahead together, made here off the loop (item 392)
             self.ahead = ahead.map(|(cache, to)| Rc::new(ReadAhead::new(cache, to)));
@@ -749,6 +756,21 @@ impl PagedIndex {
         self.scan_ahead_from(began, ranges, Some(to.max(high)))
     }
 
+    /// A walk page's view of some named keys, its cursors reading through the scans' cache the page of
+    /// each run that holds each key and nothing ahead of it, since the keys lie scattered over their
+    /// tablet's: a page read is kept for a later key it holds
+    /// ([O197](../../../../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    ///
+    /// # Arguments
+    ///
+    /// * `points` - The keys, ascending and each once
+    #[must_use]
+    pub fn scan_points(&self, points: Arc<[u64]>) -> Scan {
+        let began = Instant::now();
+        // a read ahead to the least key reads nothing past each key's own page, and keeps that page
+        self.scan_ahead_from(began, ScanRanges::Points(points), Some(0))
+    }
+
     /// The live chains of one key range in key order, as the index stands now
     ///
     /// A walk page's view of its range, taken on its shard's loop: the range is held inline and,
@@ -797,19 +819,36 @@ impl PagedIndex {
         let parts: &[(u64, u64)] = match &ranges {
             ScanRanges::One(low, high) => &[(*low, *high)][..],
             ScanRanges::Many(ranges) => ranges,
+            ScanRanges::Points(_) => &[],
         };
         // counted first, so the copy has room for all of them before it fills: a walk page's view
         // takes it on its shard's loop, where every allocation is a draw on the allocator's slow
         // paths ([item 353](../../../../../../../docs/src/appendix/resolved/capture-allocations.md)),
         // and since O154 a buffer its thread kept takes them without one
-        let count: usize = parts.iter().map(|(low, high)| delta.range(*low..=*high).count()).sum();
-        let mut copy = DeltaCopy::with_room(count);
-        copy.entries.extend(
-            parts
-                .iter()
-                .flat_map(|(low, high)| delta.range(*low..=*high))
-                .map(|(key, change)| (*key, change.clone())),
-        );
+        let copy = match &ranges {
+            // a walk of named keys' points, each looked up alone (O197)
+            ScanRanges::Points(points) => {
+                let count = points.iter().filter(|key| delta.contains_key(key)).count();
+                let mut copy = DeltaCopy::with_room(count);
+                copy.entries.extend(
+                    points
+                        .iter()
+                        .filter_map(|key| delta.get(key).map(|change| (*key, change.clone()))),
+                );
+                copy
+            }
+            ScanRanges::One(..) | ScanRanges::Many(_) => {
+                let count: usize = parts.iter().map(|(low, high)| delta.range(*low..=*high).count()).sum();
+                let mut copy = DeltaCopy::with_room(count);
+                copy.entries.extend(
+                    parts
+                        .iter()
+                        .flat_map(|(low, high)| delta.range(*low..=*high))
+                        .map(|(key, change)| (*key, change.clone())),
+                );
+                copy
+            }
+        };
         drop(delta);
         let delta_entries = copy.entries.len();
         let copied = Instant::now();
@@ -1355,6 +1394,58 @@ mod tests {
                 "{reads} reads of the run's {pages} pages by {} walk pages, at most {bound}",
                 keys.len() / 50
             );
+            index.close().await.expect("a close");
+        });
+    }
+
+    /// A scan of named points hands out exactly the live chains of those keys, ascending, the delta's over
+    /// the runs', and reads only the pages of a run that hold them, a page a read and nothing ahead of it,
+    /// each read admitted by its reader
+    /// ([O197](../../../../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    #[test]
+    fn a_scan_of_points_hands_out_exactly_their_chains() {
+        LocalExecutor::default().run(async {
+            let dir = test_dir();
+            let index = open(dir.path(), &ArchiveMapConf::builder()).await;
+            let keys = one_run(&index, 0..6_000).await;
+            let pages = index.run_pages();
+            // in the delta: one of the run's keys removed, another set anew, and a key the run never held
+            let archive = Uuid::new_v4();
+            let (removed, changed, added) = (keys[100], keys[200], key(10_000));
+            index.apply(removed, Change::Removed);
+            index.apply(changed, Change::Set(chain(changed, archive, 1)));
+            index.apply(added, Change::Set(chain(added, archive, 2)));
+            // ten of the run's keys spread over it, the delta's three, and two keys nothing holds
+            let mut points: Vec<u64> = keys.iter().step_by(600).copied().collect();
+            points.extend([removed, changed, added, key(20_000), key(20_001)]);
+            points.sort_unstable();
+            points.dedup();
+            let before = index.run_reads();
+            let mut counting = Counting::default();
+            let mut scan = index.scan_points(points.clone().into());
+            let mut found = Vec::new();
+            while let Some((at, chain)) = scan.next_with(&mut counting).await.expect("a read") {
+                // the delta's chain over the run's
+                if at == changed {
+                    assert_eq!(chain.base.offset, 1);
+                }
+                found.push(at);
+            }
+            let held = |at: &u64| *at == added || (*at != removed && keys.binary_search(at).is_ok());
+            let want: Vec<u64> = points.iter().copied().filter(held).collect();
+            assert_eq!(found, want);
+            // a read a page holding a point at most, each admitted and a page long, and none read ahead
+            let reads = index.run_reads() - before;
+            assert!(reads <= points.len() as u64 && reads < pages, "{reads} reads for {} points of {pages} pages", points.len());
+            assert_eq!(counting.admitted.len() as u64, reads);
+            assert!(counting.admitted.iter().all(|bytes| *bytes == super::page::PAGE_SIZE as u64), "{:?}", counting.admitted);
+            // and a points scan's start, which a capture's view takes on its shard's loop, asks the allocator for
+            // nothing once its thread has scanned before, its points shared with the walk that names them
+            let points: std::sync::Arc<[u64]> = points.into();
+            drop(crate::server::alloc_count::allocations_of(|| index.scan_points(points.clone())));
+            let (scan, made) = crate::server::alloc_count::allocations_of(|| index.scan_points(points.clone()));
+            drop(scan);
+            assert_eq!(made, 0, "a points scan's start made {made} allocations");
             index.close().await.expect("a close");
         });
     }

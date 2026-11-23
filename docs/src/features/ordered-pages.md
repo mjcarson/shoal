@@ -52,11 +52,19 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   archives' device paced it, a disk's share for an SSD's reads), each
   removal it passed over 64 bytes of work, and every step offering its core up (Resolved #438). Entries are
   gathered into chunks of a step's bytes, each drawn from the scan budget before it is made
-  (`tables/walk/ordered.rs`). For whole rows each entry's partition is walked alone, a walk of the one key, through the
-  same walk, pacing, budget and floors as any scan page's tablet (`walk_span`), its rows through the page's row spec.
-  Since [Resolved #444](../appendix/resolved/ordered-page-ends-short-when-paced.md) the page sums its walks' and its
-  index's waits for their devices and ends short past a second (`PACED_BOUND`) once it covered an entry, as a walk
-  does: no walk of one partition waits that long alone.
+  (`tables/walk/ordered.rs`). For whole rows ~~each entry's partition is walked alone, a walk of the one key~~ since
+  [O197](../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) a step's
+  partitions are one walk of their keys, named in the index's order (`Within::Named`, [a walk of named
+  keys](tablet-walk.md#a-walk-of-named-keys)). It goes through the same walk, pacing, budget and floors as any scan
+  page's tablet (`walk_span`), its rows through the page's row spec in that order: its records read in one wave, in
+  runs in disk order, and its resident partitions encoded in batches. What a walk stopped part way covered is a prefix
+  of the step in the index's order. The page covers its entries while each one's partition comes at or before the
+  walk's `next` (`cover_named`), and its position is the last of them. A walk that stopped at a bound of its own walks
+  the rest of the step while the page's bounds and its pace allow. A chunk the budget shed inside a walk's rows ends
+  the page at the entry of the last partition its body holds whole (`cut_through`), by its budget, even where no
+  partition of the walk was whole. Since [Resolved #444](../appendix/resolved/ordered-page-ends-short-when-paced.md)
+  the page sums its walks' and its index's waits for their devices and ends short past a second (`PACED_BOUND`)
+  once it covered an entry, as a walk does.
 - **Figures.** `ScanPageFigures::ordered_pages` and `entries_ordered`, among a node's pages answered in rows.
 
 ## Design choices
@@ -87,8 +95,15 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
 
 ## Limitations
 
-- **A page of whole rows walks each partition alone**: a message to its shard's loop and a walk an entry
-  ([O197](../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)).
+- ~~**A page of whole rows walks each partition alone**: a message to its shard's loop and a walk an entry
+  ([O197](../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)).~~ A walk a
+  step since O197.
+- **A walk stopped by the page's bytes inside a wave lets that wave's reads past it go**, as a walk of a span does,
+  and the next page reads them again. Its device's pace never stops it there: a page paced out ends only once its
+  wave's reads are handed out. What it hands out is the prefix of its step in the index's order it covered.
+- **A stray entry still fails its page at the client.** Two entries naming one partition hand its row out once, at the
+  first of them, and the client refuses a page whose rows are out of their encodings' order. F165's scrub finds it,
+  and the next start makes the tablet's entries again.
 - **A step's index reads are paced after they are made**, so a step reads its few pages before its device's share is
   asked.
 - ~~**No client driver yet**: pages are asked raw (`Shoal::ask_scan_page`) until F167.~~ Driven since
@@ -107,14 +122,19 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
 - **The index's reads take the pace of the device the index lies on, beside its maps**, never its archives' device's
   (Resolved #443), and **a page's waits for its devices are summed across its walks and its index**, which it ends
   short past (Resolved #444).
+- **A page of whole rows covers a prefix of its step in the index's order, never more.** An entry is covered only
+  once its partition comes at or before where its walk was left, in the walk's order. A shed's cut is the entry of the
+  last partition the body holds whole, since the body is in that order (O197). Mapped by key, or left at the entry
+  before the walk, a page would hand out rows twice or skip them.
 - **`ORDERED_LAYOUT_VERSION` moves with any change to an `OrderedEntry`'s archived bytes or its chunk's root.**
 - **A cluster grants bit 7 only once wire 22 is activated**, and a node ends a connection that sends kind 3 ungranted.
 
 ## Performance
 
 A page of entries reads the index alone: 256 entries a step, copied from the delta and read from the runs' cached
-pages, and no partition (`a_covering_page_reads_no_partition` holds it to none). A page of whole rows costs a walk an
-entry. Their figures on the lab are taken at M27's exit.
+pages, and no partition (`a_covering_page_reads_no_partition` holds it to none). A page of whole rows ~~costs a walk an
+entry~~ costs a walk a step of 32 entries since O197, whose figures are on its entry. Their figures on the lab are taken
+at M27's exit, and again at its exit on its fixes.
 
 ## Tests
 
@@ -133,6 +153,9 @@ entry. Their figures on the lab are taken at M27's exit.
 | `an_ordered_page_needs_the_tables_scan_grant` (`ordered_pages.rs`) | A principal granted reads and writes alone reads an ordered page |
 | `an_ordered_page_on_a_connection_not_granted_one_ends_it` (`ordered_pages.rs`) | Bit 7 is granted without scans, or an ungranted connection's ordered page is read |
 | `a_page_passing_over_removals_is_held_to_its_work` (`ordered_pages.rs`) | A page passes over a range of removals whatever its work ([Resolved #438](../appendix/resolved/ordered-page-steps-held-to-their-work.md)) |
+| `an_ordered_page_of_whole_rows_walks_a_step_at_once` (`ordered_pages.rs`) | A page of whole rows makes a walk an entry, or a capture looks at every resident key of the tablet, resident or after a restart (O197) |
+| `an_ordered_page_ending_inside_a_step_hands_out_each_row_once` (`ordered_pages.rs`) | A page whose answer fills inside a step hands a row out twice or skips one, resident or archived (O197) |
+| `an_ordered_page_shed_inside_a_step_ends_at_its_last_whole_row` (`ordered_page_sheds.rs`) | A chunk shed inside a step's walk hands out again the rows before the cut, or ends the page other than by its budget (O197) |
 
 ## Related
 

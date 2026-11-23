@@ -133,7 +133,9 @@ busy time, learned a cost, and then waited for their share.
 
 - [F128](../../features/device-time-pace.md), a device's share and its learned cost.
 - [O197](../optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone), a read a partition for whole
-  rows, which is how a small record came to be read alone.
+  rows, which is how a small record came to be read alone. Since it was applied a page of whole rows reads a step's
+  records in one wave, joined into runs where they lie together, so `a_lone_small_records_read_teaches_its_device_the_block_it_read`
+  reads its 400 rows a page a row to keep each a lone read: a page of 64 came to a few dozen reads, short of a window.
 - [Resolved #443](ordered-index-paced-by-its-own-device.md) and [#445](scan-map-reads-paced-by-their-device.md), the
   device a read is paced and taught on.
 - [M27's exit](../../future-work/scans/m27-exit.md), which found it, and

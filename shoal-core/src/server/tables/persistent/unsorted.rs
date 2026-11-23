@@ -2536,10 +2536,8 @@ where
         // ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
         let mut clock = CaptureClock::start();
         let keys = map.into_iter().flat_map(|map| map.keys().copied());
-        // its resident partitions in the range, in order, until the page's bounds are met, from where
-        // the page before it left the tablet's keys while no key was added since (F150)
-        let place = self.partitions.saved_place(bounds.tablet);
-        let (resident, end, looked_up) = PendingWalk::capture_saving(bounds, place, keys, &mut clock, |key| {
+        // how one resident partition is captured, a planned page's named by its size and copied never
+        let capture = |key: u64| {
             let Some(entry) = map.and_then(|map| map.get(&key)) else {
                 return Ok(None);
             };
@@ -2579,10 +2577,27 @@ where
                 },
             };
             Ok(Some(captured))
-        })?;
-        // the archive's view of the same range, taken with nothing awaited since the capture
-        // a page of fields alone reads a partition's fields record where it has one (F155)
-        let archived = self.storage.archived_walk(bounds.start, end).fields_only(bounds.fields);
+        };
+        let (resident, end, looked_up) = match &bounds.keys {
+            // a walk of named keys looks each of them up alone, in the order it names them, never at the
+            // tablet's other keys nor at a saved position of them
+            // ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+            Some(named) => PendingWalk::capture_named(named, &mut clock, capture)?,
+            // its resident partitions in the range, in order, until the page's bounds are met, from where
+            // the page before it left the tablet's keys while no key was added since (F150)
+            None => {
+                let place = self.partitions.saved_place(bounds.tablet);
+                PendingWalk::capture_saving(bounds, place, keys, &mut clock, capture)?
+            }
+        };
+        // the archive's view of the same range, or of the same named keys in their order, taken with
+        // nothing awaited since the capture; a page of fields alone reads a partition's fields record
+        // where it has one (F155)
+        let archived = match &bounds.keys {
+            Some(named) => self.storage.archived_walk_points(named.clone()),
+            None => self.storage.archived_walk(bounds.start, end),
+        }
+        .fields_only(bounds.fields);
         // the view's time, the last of the timed parts, and what the plan and the view took
         clock.ended(CapturePart::View);
         let (delta_entries, runs) = archived.taken();

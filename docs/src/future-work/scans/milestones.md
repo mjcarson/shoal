@@ -502,7 +502,8 @@ scan cost a byte climbed from nothing. Ordered reads are paced as background sca
 missed on its disks, and what a read of small rows teaches a device holds every scan after it
 ([item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md), since resolved).
 The exit fixed items 443, 444 and 447 on the way and filed 445, 446, 448 and 449 to 451. **Decided with the user the
-same day**: every one of those six is fixed and O197 applied before M27 is delivered, and the exit is run again on them;
+same day**: every one of those six is fixed and O197 applied before M27 is delivered, and the exit is run again on them (items
+445, 448 and 449 fixed and [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) applied since, a step of an ordered page's partitions one walk in the index's order);
 and a scan's pace is to be replaced by latency levels a request names ([M40](#m40-latency-levels-a-request-names)),
 planned and not yet built.
 

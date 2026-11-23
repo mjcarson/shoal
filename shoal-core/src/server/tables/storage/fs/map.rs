@@ -1550,6 +1550,19 @@ impl ArchiveMap {
         self.index.scan_walk(low, high, to)
     }
 
+    /// A walk page's view of some named keys, its cursors reading only the pages that hold them and
+    /// keeping each for a later key, apart from the point lookups' cache
+    /// ([O197](../../../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    ///
+    /// # Arguments
+    ///
+    /// * `points` - The keys, ascending and each once
+    #[must_use]
+    pub fn scan_walk_points(&self, points: Arc<[u64]>) -> Scan {
+        // nothing is allocated here either: the cursors are made at the scan's first read (O154)
+        self.index.scan_points(points)
+    }
+
     /// Every live partition in key order, as the map stands now
     #[must_use]
     pub fn scan_all(&self) -> Scan {

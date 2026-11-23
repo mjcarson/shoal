@@ -1228,6 +1228,24 @@ pub trait StorageSupport: Sized {
         crate::server::tables::walk::ArchivedWalk::empty()
     }
 
+    /// The archived half of one page of a walk of named keys: the map's index at exactly those keys, as
+    /// it stands now, handed out in the order the walk names them
+    /// ([O197](../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    ///
+    /// Taken on the loop in the same step as the table's capture of its resident partitions, as
+    /// [`StorageSupport::archived_walk`] is. An engine that stores nothing has nothing archived.
+    ///
+    /// # Arguments
+    ///
+    /// * `named` - The keys the page walks
+    fn archived_walk_points(
+        &self,
+        named: std::sync::Arc<crate::server::tables::walk::NamedKeys>,
+    ) -> crate::server::tables::walk::ArchivedWalk {
+        let _ = named;
+        crate::server::tables::walk::ArchivedWalk::empty()
+    }
+
     /// Whether this engine's archives hold any partition of a tablet, from counters it keeps and
     /// never from its index: what lets a scan's page skip a tablet that holds nothing without
     /// reading it ([F141](../../../docs/src/features/scan-pages-over-tablets.md)). An engine that

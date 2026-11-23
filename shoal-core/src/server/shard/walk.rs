@@ -54,7 +54,9 @@ use crate::server::database::ShoalDatabase;
 use crate::server::errors::ShoalError;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
 use crate::server::shard::ShardContact;
-use crate::server::tables::walk::{PageDraws, PartitionBody, WalkBounds, WalkRows, WalkedPartition, PACED_BOUND};
+use crate::server::tables::walk::{
+    NamedKeys, PageDraws, PartitionBody, WalkBounds, WalkRows, WalkedPartition, NAMED_KEYS_MAX, PACED_BOUND,
+};
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, TableId};
 use crate::shared::objects::{Attributes, Floor, Geometry, ObjectEntry, ObjectState};
@@ -722,6 +724,11 @@ pub struct WalkCall {
     /// Where the page goes on inside the partition at its cursor, which an earlier page handed
     /// out part way: the position that page answered with, none for every other page (F142)
     pub resume: Option<Vec<u8>>,
+    /// The partitions the page walks, named in the order it hands them out, for an ordered page of
+    /// whole rows; none for a page of a span of keys
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)).
+    /// Only a shard's own scan page names keys: nothing on the wire or in an admin walk can
+    pub keys: Option<Arc<NamedKeys>>,
 }
 
 impl std::fmt::Debug for WalkCall {
@@ -780,6 +787,8 @@ pub struct QueuedCapture {
     paged: bool,
     /// Where it goes on inside the partition at its cursor (F142)
     resume: Option<Vec<u8>>,
+    /// The partitions it walks, named in the order it hands them out (O197)
+    keys: Option<Arc<NamedKeys>>,
 }
 
 /// A refusal of a scan's page that found no room in its node's scan budget
@@ -1360,6 +1369,41 @@ impl Walks {
     }
 }
 
+/// Why a walk of named keys is one no shard reads, if it is: none named or more than a step of an ordered
+/// page's index, a cursor or a position beside them, or a range other than their least and greatest, so
+/// every key it names is in its tablet, which its range is held to
+/// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+///
+/// # Arguments
+///
+/// * `ask` - What the walk asks for
+/// * `resume` - Where it would go on inside a partition, which a walk of named keys never does
+/// * `named` - The keys it names
+fn named_refusal(ask: &WalkAsk, resume: Option<&[u8]>, named: &NamedKeys) -> Option<WalkRefusal> {
+    // one to a step's keys
+    if named.is_empty() || named.len() > NAMED_KEYS_MAX {
+        return Some(WalkRefusal::new(
+            ErrorCode::InvalidRequest,
+            format!("a walk names 1 to {NAMED_KEYS_MAX} partitions, not {}", named.len()),
+        ));
+    }
+    // read from the first it names
+    if ask.after.is_some() || resume.is_some() {
+        return Some(WalkRefusal::new(
+            ErrorCode::InvalidRequest,
+            "a walk of named partitions starts at the first it names",
+        ));
+    }
+    // and its range exactly theirs
+    if named.least() != Some(ask.low) || named.greatest() != Some(ask.high) {
+        return Some(WalkRefusal::new(
+            ErrorCode::InvalidRequest,
+            "a walk's named partitions are not its range's least and greatest",
+        ));
+    }
+    None
+}
+
 /// The bytes past which a page holds no more partitions: what it asked, a scan's held to
 /// [`SCAN_MAX_BYTES`], a few seconds of a busy device's trickle
 /// ([F116](../../../../docs/src/features/scan-admission.md))
@@ -1405,6 +1449,7 @@ pub async fn walk_page<D: ShoalDatabase>(
         progress: None,
         paged: false,
         resume: None,
+        keys: None,
     };
     if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
         return Err(WalkRefusal::new(ErrorCode::Unavailable, LOOP_GONE));
@@ -1618,9 +1663,10 @@ where
             progress,
             paged,
             resume,
+            keys,
         } = call;
         let class = ask.class;
-        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume) {
+        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume, keys) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -1640,6 +1686,7 @@ where
     /// * `progress` - Where a scan's page counts what it has done, if anything waits on it (F128)
     /// * `paged` - Whether it is one tablet of a scan's page over several, admitted with it (F141)
     /// * `resume` - Where it goes on inside the partition at its cursor (F142)
+    /// * `keys` - The partitions it walks, named in the order it hands them out (O197)
     #[allow(clippy::too_many_arguments)]
     fn start_walk(
         &mut self,
@@ -1650,6 +1697,7 @@ where
         progress: Option<Arc<PageWatch>>,
         paged: bool,
         resume: Option<Vec<u8>>,
+        keys: Option<Arc<NamedKeys>>,
     ) -> Result<(), WalkRefusal> {
         // a node that answers no scan says so, never as a refusal a scan asks again (F116)
         self.answers_scans(&ask)?;
@@ -1660,8 +1708,8 @@ where
                 format!("this schema has no table with the identity {}", ask.table),
             )
         })?;
-        // the range has to be the tablet's, and the bounds the ones a page may ask
-        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref())?;
+        // the range has to be the tablet's, the bounds the ones a page may ask, and its named keys its range's
+        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref())?;
         // the executor hosting the tablet on this node
         let host = self.walk_host(ask.tablet)?;
         if host != self.shard_id {
@@ -1685,6 +1733,7 @@ where
                 progress,
                 paged,
                 resume,
+                keys,
             };
             let mut comms = self.comms.clone();
             let reply = reply.clone();
@@ -1780,6 +1829,7 @@ where
                 progress,
                 paged,
                 resume,
+                keys,
             })));
             return Ok(());
         }
@@ -1825,6 +1875,7 @@ where
             progress,
             paged,
             resume,
+            keys,
         } = queued;
         let class = ask.class;
         // a page its waiter gave up while it waited for its capture is let go uncaptured, its bytes
@@ -1833,7 +1884,7 @@ where
             self.walks.class_figures(class).abandoned += 1;
             return;
         }
-        if let Err(refusal) = self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume) {
+        if let Err(refusal) = self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume, keys) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -1932,6 +1983,10 @@ where
     /// * `queued` - How long it waited for its capture
     /// * `permit` - Its bytes, drawn from the scan budget (F118)
     /// * `progress` - Where it counts what it has done, if anything waits on it (F128)
+    /// * `paged` - Whether it is one tablet of a scan's page over several (F141)
+    /// * `resume` - Where it goes on inside the partition at its cursor (F142)
+    /// * `keys` - The partitions it walks, named in the order it hands them out (O197)
+    #[allow(clippy::too_many_arguments)]
     fn capture_now(
         &mut self,
         ask: WalkAsk,
@@ -1941,6 +1996,7 @@ where
         progress: Option<Arc<PageWatch>>,
         paged: bool,
         resume: Option<Vec<u8>>,
+        keys: Option<Arc<NamedKeys>>,
     ) -> Result<(), WalkRefusal> {
         // the table and the bounds, as admission found them
         let table = D::table_of_id(ask.table).ok_or_else(|| {
@@ -1949,7 +2005,7 @@ where
                 format!("this schema has no table with the identity {}", ask.table),
             )
         })?;
-        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref())?;
+        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref())?;
         // still hosted here: a rehome or a move cannot have taken it while the page waited
         if self.walk_host(ask.tablet)? != self.shard_id {
             return Err(WalkRefusal::new(
@@ -2146,7 +2202,13 @@ where
     /// * `paged` - Whether it is one tablet of a scan's page over several, which may cut a
     ///   partition (F142)
     /// * `resume` - Where it goes on inside the partition at its cursor, if an earlier page cut it
-    fn walk_bounds(ask: &WalkAsk, paged: bool, resume: Option<&[u8]>) -> Result<Option<WalkBounds>, WalkRefusal> {
+    /// * `keys` - The partitions it walks, named in the order it hands them out, if it names them (O197)
+    fn walk_bounds(
+        ask: &WalkAsk,
+        paged: bool,
+        resume: Option<&[u8]>,
+        keys: Option<&Arc<NamedKeys>>,
+    ) -> Result<Option<WalkBounds>, WalkRefusal> {
         // a tablet id is twelve bits
         if usize::from(ask.tablet) >= TABLET_COUNT {
             return Err(WalkRefusal::new(
@@ -2190,6 +2252,11 @@ where
                 ));
             }
         }
+        // a walk of named keys walks a step of an ordered page's partitions, its range their least and
+        // greatest, from the first it names: never past a cursor, nor inside a partition (O197)
+        if let Some(refusal) = keys.and_then(|named| named_refusal(ask, resume, named)) {
+            return Err(refusal);
+        }
         // the page starts past its cursor, or at it when it goes on inside the partition there; a
         // cursor at the last key leaves nothing to walk
         let start = match ask.after {
@@ -2211,6 +2278,7 @@ where
             cut: paged && ask.class == WalkClass::Scan,
             resume: resume.map(<[u8]>::to_vec),
             fields: ask.fields,
+            keys: keys.cloned(),
         }))
     }
 
@@ -2586,6 +2654,7 @@ where
                 progress: None,
                 paged: false,
                 resume: None,
+                keys: None,
             }),
             // a scan's page on a node answering none is refused by name before it draws (F116);
             // otherwise it draws its bytes first off the loop, waiting its turn for room until its
@@ -2609,6 +2678,7 @@ where
                                     progress: Some(progress),
                                     paged: false,
                                     resume: None,
+                                    keys: None,
                                 };
                                 if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
                                     let _ = reply.try_send(Err(WalkRefusal::new(
@@ -2727,8 +2797,8 @@ pub(super) fn not_a_voter(
 #[cfg(test)]
 mod tests {
     use super::{
-        answered_while_moving, asked_past_sheds, page_bytes, refusal_level, EncodeCosts, WalkAsk, WalkRefusal,
-        ENCODE_ROWS_FIRST, LOOP_GONE, SHED_WAIT,
+        answered_while_moving, asked_past_sheds, named_refusal, page_bytes, refusal_level, EncodeCosts, NamedKeys,
+        WalkAsk, WalkRefusal, ENCODE_ROWS_FIRST, LOOP_GONE, NAMED_KEYS_MAX, SHED_WAIT,
     };
     use tracing::Level;
     use crate::shared::protocol::error::ErrorCode;
@@ -2977,5 +3047,35 @@ mod tests {
         // and one the membership names no voter, as a move's destination is then, or a learner of it
         assert!(super::not_a_voter(false, &membership, ShardAddr::from(3)).is_some());
         assert!(super::not_a_voter(false, &membership, ShardAddr::from(4)).is_some());
+    }
+    /// A walk of named keys is refused by name unless it names one to a step's keys, starts at the first of
+    /// them with no cursor or position beside them, and its range is exactly their least and greatest, which
+    /// holds every key it names in its tablet
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    #[test]
+    fn a_walk_of_named_keys_is_held_to_its_range() {
+        let table = TableId::of("Named");
+        let named = NamedKeys::new([30, 10, 20]);
+        let ask = WalkAsk::range(table, 0, (10, 30));
+        // as an ordered page asks one
+        assert!(named_refusal(&ask, None, &named).is_none());
+        // none named, or past a step's
+        let refused = |ask: &WalkAsk, resume: Option<&[u8]>, named: &NamedKeys| {
+            named_refusal(ask, resume, named).map(|refusal| refusal.code)
+        };
+        let none = NamedKeys::new(Vec::<u64>::new());
+        assert_eq!(refused(&ask, None, &none), Some(ErrorCode::InvalidRequest));
+        let wide = NamedKeys::new(0..=NAMED_KEYS_MAX as u64);
+        let wide_ask = WalkAsk::range(table, 0, (0, NAMED_KEYS_MAX as u64));
+        assert_eq!(refused(&wide_ask, None, &wide), Some(ErrorCode::InvalidRequest));
+        // a cursor or a position beside them
+        let after = WalkAsk { after: Some(10), ..ask };
+        assert_eq!(refused(&after, None, &named), Some(ErrorCode::InvalidRequest));
+        assert_eq!(refused(&ask, Some(&[0u8; 16]), &named), Some(ErrorCode::InvalidRequest));
+        // a range wider or narrower than theirs, which could reach past their tablet or leave one out
+        let wider = WalkAsk::range(table, 0, (0, 30));
+        let narrower = WalkAsk::range(table, 0, (10, 20));
+        assert_eq!(refused(&wider, None, &named), Some(ErrorCode::InvalidRequest));
+        assert_eq!(refused(&narrower, None, &named), Some(ErrorCode::InvalidRequest));
     }
 }

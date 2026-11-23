@@ -379,7 +379,9 @@ M27 is delivered. These are put to the user:
 
 - **Prediction 1**, titan's get p99 by its ranges: record as missed, or run titan's `rw50` again.
 - **Whether an ordered read is paced as a background scan**, which predictions 7, 10 and 13 rest on, and whether to take
-  O197 within M27.
+  O197 within M27. Taken (decided on 2026-11-22), and applied since: a step of an ordered page's partitions is one walk
+  of their keys in the index's order, its records read in one wave
+  ([O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)).
 - **Item 449**, the cost a byte's learning, which leaves a read of entries paced by nothing and holds every scan after a
   read of small rows: to fix before M27 is delivered, and then the side cluster's rounds again.
 - **Item 448**, the merges one at a time, which within hours at the exit's loads would refuse a declared table's commits

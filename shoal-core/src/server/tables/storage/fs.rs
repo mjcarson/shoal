@@ -1263,6 +1263,24 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         )
     }
 
+    /// The map's index at a walk's named keys as it stands now, handed out in the walk's order, and the map
+    /// to read it through
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    ///
+    /// # Arguments
+    ///
+    /// * `named` - The keys the page walks
+    fn archived_walk_points(
+        &self,
+        named: Arc<crate::server::tables::walk::NamedKeys>,
+    ) -> crate::server::tables::walk::ArchivedWalk {
+        // the view is taken before this returns, of exactly the walk's keys, each map page its cursors
+        // read kept in the scans' cache with nothing read ahead past it, since the keys lie scattered
+        // over their tablet's
+        let scan = self.map.scan_walk_points(named.sorted().clone());
+        crate::server::tables::walk::ArchivedWalk::new(self.map.clone(), scan).in_order(named)
+    }
+
     /// Whether the map counts any partition on a tablet, a chain of dead records included
     ///
     /// # Arguments

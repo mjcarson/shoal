@@ -1998,6 +1998,19 @@ cargo test -p shoal-core --lib -- order_index::merge::tests::one_merge_a_level_h
     order_index::tests::a_commit_under_a_large_merge order_index::tests::a_commit_past_a_full_manifest \
     order_index::tests::a_commit_with_nothing_to_merge order_index::tests::a_merge_dropped_or_failed \
     order_index::tests::merges_of_two_levels_run_at_once
+# and an ordered page of whole rows walks a step of its index's partitions at once (O197): a walk of named keys
+# (`NamedKeys`, at most 256, riding `WalkCall` beside a position), each looked up alone in its tablet's map and in its
+# archive map's index (`PagedIndex::scan_points`, a run's filter asked first), merged in the order they were named
+# (`walk_before`) so a page stopped part way covered a prefix of its step; a chunk shed inside its rows ends the page at
+# the last whole partition's entry. The shed row is its own binary, since `faults::shed_row_chunk` is process wide, and
+# the timing is ignored: `SHOAL_ORDERED_DIR` names its storage, `DAYS` and `ROUNDS` its size, and `SENSORS` and `NOTE`
+# scatter the read sensor's records day-major over 4 KiB rows, as M27's exit's layouts did
+cargo test -p shoal-core --lib -- named_keys a_named_walk a_scan_of_points a_walk_of_named_keys
+cargo test -p shoal --test ordered_pages -- an_ordered_page_of_whole_rows_walks_a_step_at_once \
+    an_ordered_page_ending_inside_a_step_hands_out_each_row_once
+cargo test -p shoal --test ordered_page_sheds
+SHOAL_ORDERED_DIR=/optane/o197 taskset -c 12-15 cargo test --release -p shoal --test ordered_pages -- --ignored \
+    --nocapture what_an_ordered_page_of_whole_rows_costs
 # and the bench's ordered kind (F168): `--order-tables <Table>` arms `order/{Table}[/rows][/c{n}]/none` of ordered scans of
 # one placement value after another, drawn from the preload's rows (`DatasetRow::placement_clause`, `ShqlLiteral`,
 # `TableSource::placements`), `--order-rows` for whole rows; the `scan` event reads a declared table in order. bench-dataset's
@@ -2694,6 +2707,11 @@ go through `shoal`.**
     on the rebuilt walk unless it asks to be captured (`WalkAsk::captured`, a backup archive's alone):
     **a driver's page is never paced by the scans' share nor drawn from the scan budget, and its encode
     steps are taken in order with its loop's messages, never from the second inbox**. Since
+    [O197](docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) a walk
+    may name its partitions (`NamedKeys`, an ordered page of whole rows' step): **a walk of named keys hands them out
+    in the order they were named, every comparison its merge, its reads ahead and its encode answers make going
+    through `walk_before`**, and **captures every key it names, never a saved position**, so a page stopped part way
+    covered a prefix in that order and a tombstone always shadows its archived copy. Since
     [F130](docs/src/features/loop-steps-by-kind.md) every step a page holds its loop for is counted by
     its kind, its thread's own cpu beside its wall (`server/step_clock.rs`): **a step's clock is
     started and stopped on its loop's thread with nothing awaited between**, and `steps`,

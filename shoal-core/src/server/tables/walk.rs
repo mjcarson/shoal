@@ -26,7 +26,17 @@
 //! here as a read would merge it, never taken as the whole partition.
 //!
 //! **Keys come out in ascending order, each once, and a page holds at least one partition.** The
-//! cursor is the last key a page handed out, so the next page starts past it.
+//! cursor is the last key a page handed out, so the next page starts past it. A walk of named keys
+//! ([`NamedKeys`]) hands its keys out in the order its caller named them instead, each once, its
+//! cursor the last of them it covered: an ordered page of whole rows walks a step of its index's
+//! partitions so
+//! ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)).
+//!
+//! **A walk of named keys compares keys by their order alone.** Its resident capture and its
+//! archive's view are both in its keys' order, and every comparison its merge, its reads ahead and
+//! its encode steps make goes through [`walk_before`], so a page its bytes, its budget or its device
+//! stops part way has covered a prefix of its keys in that order, never a scattered set of them.
+//! Every named key's resident entry is captured, so a tombstone always shadows its archived copy.
 
 use rkyv::bytecheck::CheckBytes;
 use rkyv::rancor::Strategy;
@@ -83,6 +93,134 @@ pub fn given_up() -> ServerError {
     ServerError::GlommioGeneric("the scan page was given up by its waiter".into())
 }
 
+/// The most partitions a walk of named keys names: an ordered page's step of its index
+/// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+pub const NAMED_KEYS_MAX: usize = 256;
+
+/// The partitions a walk of named keys reads, in the order it hands them out: a step of an ordered
+/// page's index, whose partitions lie scattered over their tablet's keys
+/// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+///
+/// Made only by [`NamedKeys::new`], so its keys are each named once, the first naming of a key
+/// keeping its place, and the sorted copy its archive's view reads holds exactly them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NamedKeys {
+    /// The keys, in the order the walk hands them out
+    order: Box<[u64]>,
+    /// The same keys ascending, which the archive map's view reads
+    sorted: Arc<[u64]>,
+    /// Each sorted key's place in `order`
+    ranks: Box<[u32]>,
+}
+
+impl NamedKeys {
+    /// The keys a walk names, in the order it hands them out, a key named again kept at its first place
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The keys, in the order the walk hands them out
+    #[must_use]
+    pub fn new(keys: impl IntoIterator<Item = u64>) -> Self {
+        // each key beside where its caller named it, the first naming of a key kept
+        let mut named: Vec<(u64, u32)> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(at, key)| (key, u32::try_from(at).unwrap_or(u32::MAX)))
+            .collect();
+        named.sort_unstable();
+        named.dedup_by_key(|(key, _)| *key);
+        // the keys in the order they were named, and each sorted key's place among them
+        let mut by_place: Vec<(u32, usize)> = named.iter().enumerate().map(|(sorted, (_, at))| (*at, sorted)).collect();
+        by_place.sort_unstable();
+        let mut ranks = vec![0u32; named.len()];
+        for (rank, (_, sorted)) in by_place.iter().enumerate() {
+            ranks[*sorted] = u32::try_from(rank).unwrap_or(u32::MAX);
+        }
+        let order: Box<[u64]> = by_place.iter().map(|(_, sorted)| named[*sorted].0).collect();
+        let sorted: Arc<[u64]> = named.iter().map(|(key, _)| *key).collect();
+        NamedKeys {
+            order,
+            sorted,
+            ranks: ranks.into_boxed_slice(),
+        }
+    }
+
+    /// The keys, in the order the walk hands them out
+    #[must_use]
+    pub fn order(&self) -> &[u64] {
+        &self.order
+    }
+
+    /// The keys ascending, which the archive map's view reads
+    #[must_use]
+    pub fn sorted(&self) -> &Arc<[u64]> {
+        &self.sorted
+    }
+
+    /// How many keys are named
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Whether no key is named
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// The least key named, which the walk's range begins at
+    #[must_use]
+    pub fn least(&self) -> Option<u64> {
+        self.sorted.first().copied()
+    }
+
+    /// The greatest key named, which the walk's range ends at
+    #[must_use]
+    pub fn greatest(&self) -> Option<u64> {
+        self.sorted.last().copied()
+    }
+
+    /// The last key in the walk's order, where a page of all of them ends
+    #[must_use]
+    pub fn last(&self) -> Option<u64> {
+        self.order.last().copied()
+    }
+
+    /// A key's place in the order the walk hands its keys out, none for a key it does not name
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key
+    #[must_use]
+    pub fn rank(&self, key: u64) -> Option<u32> {
+        // the sorted copy is searched, and its place says where the key was named
+        self.sorted.binary_search(&key).ok().map(|at| self.ranks[at])
+    }
+}
+
+/// Whether one key comes before another in a walk's order: ascending for a walk of a span, and the
+/// order its keys were named in for a walk of named keys, a key it does not name after every key it does
+/// (O197)
+///
+/// # Arguments
+///
+/// * `named` - The walk's named keys, none for a walk of a span
+/// * `first` - The key that may come first
+/// * `second` - The key it may come before
+#[must_use]
+pub fn walk_before(named: Option<&NamedKeys>, first: u64, second: u64) -> bool {
+    match named {
+        // a span's keys in ascending order
+        None => first < second,
+        // named keys in their order, by their places
+        Some(named) => {
+            let place = |key: u64| named.rank(key).map_or(u64::MAX, u64::from);
+            place(first) < place(second)
+        }
+    }
+}
+
 /// What one page of a walk asks a table for
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkBounds {
@@ -111,6 +249,10 @@ pub struct WalkBounds {
     /// Whether the page reads each archived partition's fields record where it has one rather than
     /// its whole record ([F155](../../../../docs/src/features/listing-fields-apart.md))
     pub fields: bool,
+    /// The partitions the page walks, named in the order it hands them out, its `start` and `high`
+    /// their least and greatest; none for a page of every key of its span
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    pub keys: Option<Arc<NamedKeys>>,
 }
 
 /// How far into a sorted partition a page got when it handed the partition out part way
@@ -831,6 +973,48 @@ pub struct ArchivedWalk {
     /// Whether the view hands out each partition's fields record where it has one, as a partition
     /// of that one record, so the rest of the walk reads it as any record (F155)
     fields: bool,
+    /// A walk of named keys' order, which the view hands its chains out in; none for a walk of a span,
+    /// whose view hands them out ascending as its index scans them
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    order: Option<InOrder>,
+}
+
+/// A walk of named keys' view of its archive in its keys' order: its index's scan of their keys, which
+/// is ascending, read whole at its first read off the loop and handed out by each key's place (O197)
+struct InOrder {
+    /// The walk's keys, and their places
+    named: Arc<NamedKeys>,
+    /// The chains read from the scan so far, each with its key's place, kept across a read the
+    /// page's budget or its waiter refused so none is lost
+    found: Vec<(u32, u64, ChainEntry)>,
+    /// Every chain in its key's place, once the scan is read to its end
+    ordered: Option<VecDeque<(u64, ChainEntry)>>,
+}
+
+impl InOrder {
+    /// The next chain in the walk's order, the index's scan read to its end first
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The index's scan of the walk's keys, ascending
+    /// * `reads` - What each read of the map waits for and holds
+    async fn next_from<R: RunReads>(
+        &mut self,
+        scan: &mut Scan,
+        reads: &mut R,
+    ) -> Result<Option<(u64, ChainEntry)>, ServerError> {
+        if self.ordered.is_none() {
+            // every chain of the walk's keys, each beside its place, a key the walk does not name last
+            while let Some((key, chain)) = scan.next_with(reads).await? {
+                let place = self.named.rank(key).unwrap_or(u32::MAX);
+                self.found.push((place, key, chain));
+            }
+            // then by their places, which is the order the walk hands its partitions out in
+            self.found.sort_unstable_by_key(|(place, key, _)| (*place, *key));
+            self.ordered = Some(self.found.drain(..).map(|(_, key, chain)| (key, chain)).collect());
+        }
+        Ok(self.ordered.as_mut().and_then(VecDeque::pop_front))
+    }
 }
 
 impl std::fmt::Debug for ArchivedWalk {
@@ -947,6 +1131,7 @@ impl ArchivedWalk {
         ArchivedWalk {
             inner: None,
             fields: false,
+            order: None,
         }
     }
 
@@ -961,7 +1146,26 @@ impl ArchivedWalk {
         ArchivedWalk {
             inner: Some((map, scan)),
             fields: false,
+            order: None,
         }
+    }
+
+    /// The same view of a walk of named keys, its scan of their keys handed out in the order the walk
+    /// names them rather than ascending
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    ///
+    /// # Arguments
+    ///
+    /// * `named` - The walk's keys, which its scan reads
+    #[must_use]
+    pub fn in_order(mut self, named: Arc<NamedKeys>) -> Self {
+        // room for a chain a key, made here and filled off the loop at the view's first read
+        self.order = Some(InOrder {
+            named,
+            found: Vec::new(),
+            ordered: None,
+        });
+        self
     }
 
     /// The same view, handing out each partition's fields record where it has one when the page
@@ -1014,10 +1218,12 @@ impl ArchivedWalk {
     ///
     /// * `reads` - What each read of the map waits for and holds
     async fn next_with<R: RunReads>(&mut self, reads: &mut R) -> Result<Option<(u64, ChainEntry)>, ServerError> {
-        // an engine that stores nothing has nothing archived
-        let next = match &mut self.inner {
-            Some((_, scan)) => scan.next_with(reads).await?,
-            None => None,
+        // an engine that stores nothing has nothing archived, a span's view hands its chains out as its
+        // scan reads them, and a walk of named keys' in their order (O197)
+        let next = match (&mut self.inner, self.order.as_mut()) {
+            (Some((_, scan)), None) => scan.next_with(reads).await?,
+            (Some((_, scan)), Some(order)) => order.next_from(scan, reads).await?,
+            (None, _) => None,
         };
         // a page of fields alone reads a partition's fields record where it has one, as a partition
         // of that record, and its whole record where it has none (F155)
@@ -1685,9 +1891,11 @@ impl PendingWalk {
     ///
     /// * `key` - The planned partition's key
     fn take_encoded(&mut self, key: u64) -> Option<Option<Captured>> {
-        // answers are kept in key order, and one the merge passed is dropped
+        // answers are kept in the walk's order, ascending or its named keys' (O197), and one the merge
+        // passed is dropped
+        let named = self.bounds.keys.clone();
         while let Some((front, _)) = self.encoded.front() {
-            if *front > key {
+            if walk_before(named.as_deref(), key, *front) {
                 return None;
             }
             let (front, answer) = self.encoded.pop_front()?;
@@ -2004,6 +2212,44 @@ impl PendingWalk {
         Self::capture_keeping(bounds, keys, clock, capture, 0).map(|(resident, end, looked_up, _)| (resident, end, looked_up))
     }
 
+    /// Capture a page of named keys from a tablet's resident partitions: each key it names looked up
+    /// alone, in the order it names them, never a look at the tablet's other keys nor a saved position
+    /// of them ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    ///
+    /// Every named key's resident entry is captured, its bounds met or not, so a tombstone shadows
+    /// its archived copy wherever the merge stops, and the page reads to its last key. Returns the
+    /// captures in the keys' order, the last key in that order, and how many keys it looked up.
+    ///
+    /// # Arguments
+    ///
+    /// * `named` - The keys the page walks, in the order it hands them out
+    /// * `clock` - The capture's clock of its parts
+    /// * `capture` - How the table captures one of its resident partitions
+    #[allow(clippy::type_complexity)]
+    pub fn capture_named<C>(
+        named: &NamedKeys,
+        clock: &mut CaptureClock,
+        mut capture: C,
+    ) -> Result<(Resident, u64, u64), ServerError>
+    where
+        C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
+    {
+        // its keys are named: none was looked for among the tablet's, the first of its parts (item 353)
+        clock.ended(CapturePart::Keys);
+        // its captures in a deque the thread kept, with room for every key it names (O154)
+        let mut captured = Resident::with_room(named.len());
+        for key in named.order().iter().copied() {
+            // a key the table does not hold is not captured: never written, removed, or evicted to its
+            // archive, whose view the page reads
+            if let Some(entry) = capture(key)? {
+                captured.push_back((key, entry));
+            }
+        }
+        // its keys captured: the second of its parts
+        clock.ended(CapturePart::Plan);
+        Ok((captured, named.last().unwrap_or(0), named.len() as u64))
+    }
+
     /// Capture a page, going on from where the page before it left its tablet's keys when that is
     /// still good, and keeping what this one found for the page after it
     /// ([F150](../../../../docs/src/features/saved-positions.md))
@@ -2293,6 +2539,14 @@ impl PendingWalk {
         }
     }
 
+    /// Whether the walk's range goes on past the last key its capture reached, which a page of a span
+    /// selected short of its range's end leaves for the next; a walk of named keys captures every key it
+    /// names, so nothing lies past its end
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    fn more_past_end(&self) -> bool {
+        self.bounds.keys.is_none() && self.end < self.bounds.high
+    }
+
     /// The page, able to hand its table's sorted partitions out part way
     /// ([F142](../../../../docs/src/features/split-partitions.md))
     ///
@@ -2369,13 +2623,20 @@ impl PendingWalk {
                 }
                 Err(error) => return Err(error),
             };
+            // the walk's next key: the lower, or a walk of named keys' next in its order (O197)
             let key = match (resident_key, archived_key) {
-                (Some(resident), Some(archived)) => resident.min(archived),
+                (Some(resident), Some(archived)) => {
+                    if walk_before(self.bounds.keys.as_deref(), archived, resident) {
+                        archived
+                    } else {
+                        resident
+                    }
+                }
                 (Some(resident), None) => resident,
                 (None, Some(archived)) => archived,
                 // both are spent: the range up to the page's end is walked
                 (None, None) => {
-                    let next = (self.end < self.bounds.high).then_some(self.end);
+                    let next = self.more_past_end().then_some(self.end);
                     return Ok(self.ended(page, next, draws, pace.as_ref()));
                 }
             };
@@ -2678,7 +2939,7 @@ impl PendingWalk {
                         Err(ServerError::Shoal(ShoalError::ScanBudget { .. })) => true,
                         Err(error) => return Err(error),
                     }
-                    || self.end < self.bounds.high;
+                    || self.more_past_end();
                 return Ok(self.ended(page, more.then_some(key), draws, pace.as_ref()));
             }
         }
@@ -3788,7 +4049,7 @@ mod position_tests {
 
 #[cfg(test)]
 mod capture_tests {
-    use super::{Captured, PendingWalk, WalkBounds};
+    use super::{walk_before, Captured, NamedKeys, PendingWalk, WalkBounds};
     use crate::server::alloc_count::allocations_of;
     use crate::server::step_clock::CaptureClock;
     use crate::server::ServerError;
@@ -3811,6 +4072,7 @@ mod capture_tests {
             cut: false,
             resume: None,
             fields: false,
+            keys: None,
         };
         // every key planned, as a planned page names a live partition
         let planned = |_key: u64| -> Result<Option<Captured>, ServerError> {
@@ -3853,6 +4115,60 @@ mod capture_tests {
         assert_eq!((large.0, large.1, again.1), (10, 1, 1), "past what a thread keeps");
         let after = count((0..40).map(|at| at * 7).collect(), 1_000);
         assert_eq!(after.1, 0, "a capture after a large one made {} allocations", after.1);
+    }
+
+    /// A capture of named keys asks the allocator for nothing once its thread has captured before, however
+    /// many keys it names, each looked up alone and captured in the order it names them, and its end the
+    /// last of them in that order
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    #[test]
+    fn a_capture_of_named_keys_allocates_nothing_warmed() {
+        // every key planned, as a planned page names a live partition
+        let planned = |_key: u64| -> Result<Option<Captured>, ServerError> {
+            Ok(Some(Captured::Planned {
+                overlay: false,
+                live: true,
+                estimate: 1_000,
+            }))
+        };
+        // the keys it captured in their order, its end, the keys it looked up and the allocations it made,
+        // its keys named before the count as a page's task names them off the loop
+        let count = |named: &NamedKeys| {
+            let mut clock = CaptureClock::start();
+            let (captured, made) = allocations_of(|| PendingWalk::capture_named(named, &mut clock, planned));
+            let (resident, end, looked_up) = captured.expect("a capture");
+            let keys: Vec<u64> = resident.iter().map(|(key, _)| *key).collect();
+            (keys, end, looked_up, made)
+        };
+        let few = NamedKeys::new([21, 7, 14]);
+        let many = NamedKeys::new((0..32).rev().map(|at| at * 7));
+        // a first capture on the thread, which makes what the thread then keeps
+        let first = count(&many);
+        assert!(first.3 <= 2, "a first capture made {} allocations", first.3);
+        // three keys and thirty-two, in the order named
+        let (few_keys, few_end, few_looked, few_made) = count(&few);
+        let (many_keys, many_end, many_looked, many_made) = count(&many);
+        assert_eq!((few_keys, few_end, few_looked), (vec![21, 7, 14], 14, 3));
+        assert_eq!((many_keys.len(), many_keys[0], many_end, many_looked), (32, 217, 0, 32));
+        assert_eq!((few_made, many_made), (0, 0), "a capture of 3 named keys made {few_made} allocations, of 32 {many_made}");
+    }
+
+    /// Named keys keep each key once, at the place it was first named, and a walk of them compares keys by
+    /// those places, a key it does not name after every key it does, where a span's keys ascend (O197)
+    #[test]
+    fn named_keys_keep_their_first_place_and_compare_by_it() {
+        let named = NamedKeys::new([30, 10, 20, 10, 40, 30]);
+        assert_eq!(named.order(), &[30, 10, 20, 40]);
+        assert_eq!(&named.sorted()[..], &[10, 20, 30, 40]);
+        assert_eq!((named.least(), named.greatest(), named.last(), named.len()), (Some(10), Some(40), Some(40), 4));
+        assert_eq!([30, 10, 20, 40, 5].map(|key| named.rank(key)), [Some(0), Some(1), Some(2), Some(3), None]);
+        assert!(walk_before(Some(&named), 30, 10));
+        assert!(!walk_before(Some(&named), 40, 20));
+        assert!(walk_before(Some(&named), 40, 5));
+        assert!(!walk_before(None, 30, 10));
+        // and no key named is an empty walk
+        let none = NamedKeys::new(Vec::<u64>::new());
+        assert!(none.is_empty() && none.least().is_none() && none.last().is_none());
     }
 
     /// An ended page's deque of captured partitions is kept by its thread, emptied, up to a few and

@@ -82,14 +82,50 @@ nodes:
       - integration: { text: "A page without the table's `scan` grant is refused by name, and one on a connection not granted ordered pages ends it", test: "shoal/tests/ordered_pages.rs::an_ordered_page_on_a_connection_not_granted_one_ends_it", status: met }
   - id: "O197"
     title: "O197 An ordered page of whole rows walks each partition alone"
+    status: done
     needs: ["F166"]
     docs: ["../../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone"]
     description:
       why: "A page of whole rows walks each entry's partition alone: a message to its shard's loop and a planned walk an entry, beside the read itself. M27's exit measured it: 1,315 rows a second alone after a restart on the side cluster, 12 to 14 partitions a second on a disk in process."
-      what: "One walk of a step's partitions, their keys sorted for the reads and the partitions handed out in the index's order. Taken before M27 is delivered, as the user decided on 2026-11-22, no longer optional."
+      what: "One walk of a step's partitions, their keys named in the index's order: each looked up alone, its records read in one wave in runs in disk order, and merged and handed out in that order, so a page stopped part way covered a prefix of its step. Applied on 2026-11-23, before M27 is delivered, as the user decided on 2026-11-22."
     acceptance:
-      - integration: "A page of whole rows makes one walk a step of its index, never one an entry, and hands its rows out in the index's order"
-      - perf: "On the side cluster, ordered scans of whole rows alone after a restart read past the first run's 1,315 a second"
+      - integration: { text: "A page of whole rows makes one walk a step of its index, never one an entry, and hands its rows out in the index's order", test: "shoal/tests/ordered_pages.rs::an_ordered_page_of_whole_rows_walks_a_step_at_once", status: met }
+      - integration: { text: "A page that ends inside a step, by its answer's bytes or a chunk the budget shed, hands every row out once and in order", test: "shoal/tests/ordered_page_sheds.rs::an_ordered_page_shed_inside_a_step_ends_at_its_last_whole_row", status: met }
+      - unit: { text: "A walk of named keys hands its partitions out in their order, its records in runs, and its capture asks the allocator for nothing", test: "shoal-core/src/server/tables/walk/reads.rs::a_named_walk_hands_out_its_partitions_in_its_order", status: met }
+      - perf: { text: "In process, whole rows after a restart read past the before side's fastest read on europa's Optane", metric: ordered-rows-archived, at-least: 3460 }
+    performance:
+      labels: ["12f7eaaf", "O197"]
+      note: "In process on europa, a standalone node on cpus 12 to 15, every scan setting its default, `what_an_ordered_page_of_whole_rows_costs` (ignored) in each side's release build; four runs a side ABBA over two rounds, every read's median and range, every run's median disjoint. The Optane legs read one sensor's 20,000 rows of about 100 bytes; the disk leg one sensor of 64 written day-major, 1,000 days of about 4 KiB rows (256 MB)."
+      metrics:
+        - name: Optane, resident whole rows a second
+          key: ordered-rows-resident
+          better: higher
+          before: [24308, 23797, 25148]
+          after: [621626, 573898, 640102]
+        - name: Optane, whole rows a second after a restart
+          key: ordered-rows-archived
+          better: higher
+          before: [3228, 2827, 3460]
+          after: [15022, 13895, 15910]
+        - name: Disk, scattered, whole rows a second after a restart
+          key: ordered-rows-disk
+          better: higher
+          before: [231, 150, 332]
+          after: [632, 310, 1143]
+        - name: Walks a row, Optane
+          key: ordered-walks-a-row
+          before: 1.0
+          after: 0.032
+  - id: "I454"
+    title: "Item 454: an ordered page shed at a chunk ended by its deadline"
+    status: done
+    needs: ["F166"]
+    docs: ["../../../appendix/resolved/ordered-page-shed-ends-by-its-budget.md"]
+    description:
+      why: "An ordered page of whole rows whose chunk the scan budget shed said it ended `Deadline`, as though its device held it back, so the figures counted a shed as a page out of time."
+      what: "A walk refused `Shedding` after the page covered an entry ends it `Budget`, and a shed inside a step's walk ends it at its last whole partition's entry. Found by O197's test on the tree before it, fixed with O197."
+    acceptance:
+      - integration: { text: "A page of whole rows shed at a chunk ends by its budget, every row once and in order", test: "shoal/tests/ordered_page_sheds.rs::an_ordered_page_shed_inside_a_step_ends_at_its_last_whole_row", status: met }
   - id: "F167"
     title: "F167 A client's ordered scan"
     status: done
@@ -353,6 +389,7 @@ nodes:
       - perf: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows"
       - perf: "Ordered scans alone read as fast after a read of whole rows as after a restart"
       - perf: "No device's scans busy past their share in an ordered read's first minutes"
+      - perf: "On the side cluster, ordered scans of whole rows alone after a restart read past the first run's 1,315 a second, moved here from O197 on 2026-11-23, as the user decided"
 ---
 # M27's steps and its exit
 

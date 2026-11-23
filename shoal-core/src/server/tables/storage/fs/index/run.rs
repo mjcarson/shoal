@@ -590,6 +590,12 @@ impl RunCursor {
             if high < *first || low > self.run.last_key {
                 continue;
             }
+            // a single key the run's filter rules out reads nothing, as a lookup of it reads nothing: a
+            // walk of named keys' view asks every run for each of its keys
+            // ([O197](../../../../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+            if low == high && !self.run.may_contain(low) {
+                continue;
+            }
             // from the page holding its low end, or the first page, to the one holding its high
             let start = self.run.page_for(low).unwrap_or(0);
             let end = self.run.page_for(high).unwrap_or(self.run.pages() - 1) + 1;

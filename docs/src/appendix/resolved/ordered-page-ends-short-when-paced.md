@@ -12,7 +12,8 @@ page every five seconds where a table's scan hands one out every second.
 
 ## Cause
 
-An ordered page of whole rows walks each partition its index names as a walk of its own (O197), and a walk ends short
+An ordered page of whole rows walks each partition its index names as a walk of its own (O197, since applied: a step's
+partitions are one walk now), and a walk ends short
 only once **it** has waited its bound and covered a key (`paced_out`). A walk of one partition covers one key and is
 done: no walk of one waits a second, and the page, which saw every walk's wait, summed none of them, nor its index's
 reads' waits.
@@ -39,8 +40,11 @@ end is `Deadline`, the end F128's page names, and the next page reads on past it
 
 ## Alternatives rejected
 
-- **One walk for a step's partitions.** A walk reads a tablet's key range in hash order; the index's partitions are
-  scattered over it, so a walk of the range reads what the page does not want.
+- ~~**One walk for a step's partitions.** A walk reads a tablet's key range in hash order; the index's partitions are
+  scattered over it, so a walk of the range reads what the page does not want.~~ Rejected as a walk of a range, and
+  built since as a walk of the step's named keys in the index's order
+  ([O197](../optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)), which reads only those
+  keys. The page still sums its walks' waits, since a walk of a step can end short of the page's bound too.
 - **A shorter page deadline for an ordered page.** It bounds a page's time whatever held it, where F128's bound
   measures what its device held back.
 

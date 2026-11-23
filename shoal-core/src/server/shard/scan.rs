@@ -66,7 +66,7 @@ use crate::server::step_clock::PolledCpu;
 use crate::server::steps::Steps;
 use crate::server::tables::walk::aggregate::AggregateBody;
 use crate::server::tables::walk::rows::RowsBody;
-use crate::server::tables::walk::{PartitionBody, WalkedPartition, PACED_BOUND};
+use crate::server::tables::walk::{NamedKeys, PartitionBody, WalkedPartition, PACED_BOUND};
 use crate::shared::aggregates::{AggregateTerm, MAX_AGGREGATE_TERMS};
 use crate::server::ServerError;
 use crate::shared::identity::{BucketId, GroupId, NodeId, ShardAddr, TableId};
@@ -776,6 +776,10 @@ struct PageTask<D: ShoalDatabase> {
     /// The table's order index on this executor, for an ordered page
     /// ([F166](../../../../docs/src/features/ordered-pages.md))
     order: Option<std::rc::Rc<OrderIndex>>,
+    /// The last partition a page in rows holds whole, once a chunk its walk wrote was shed and its
+    /// body cut back to it: which entry an ordered page of whole rows covered last
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    cut_through: Option<u64>,
 }
 
 /// What reading one of a page's tablets came to
@@ -793,7 +797,8 @@ enum TabletRead {
 /// ([F166](../../../../docs/src/features/ordered-pages.md))
 const ORDERED_STEP: u64 = 256;
 
-/// The entries an ordered page of whole rows reads its index by a step, each a walk of its partition
+/// The entries an ordered page of whole rows reads its index by a step, their partitions one walk
+/// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
 const ORDERED_ROWS_STEP: u64 = 32;
 
 /// The work an ordered page counts for each removal its index's range passed over: a short entry's bytes,
@@ -833,6 +838,29 @@ enum WalkedTablet {
     },
     /// Refused where it stood, by its page's first walk of it alone
     Refused,
+    /// Refused where an earlier walk of the page left it, read no further and nothing of it taken
+    Stopped {
+        /// Where the earlier walk left it
+        key: u64,
+    },
+}
+
+/// What one walk of a page's tablet reads
+enum Within {
+    /// A span of its keys, from past a key it covered or inside the partition at that key
+    Span {
+        /// The lowest key read
+        low: u64,
+        /// The highest key read
+        high: u64,
+        /// The last key of the tablet the scan covered, if it covered one
+        after: Option<u64>,
+        /// Where the scan stands inside the partition at `after`, if it handed it out part way
+        resume: Option<Vec<u8>>,
+    },
+    /// Some partitions, named in the order the walk hands them out: a step of an ordered page's index
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    Named(Arc<NamedKeys>),
 }
 
 /// Why a page stopped reading its tablets
@@ -1200,6 +1228,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             match self.walk_tablet(tablet, page, after, resume.take(), left).await? {
                 WalkedTablet::Done => return Ok(TabletRead::Done),
                 WalkedTablet::Refused => return Ok(TabletRead::Refused),
+                WalkedTablet::Stopped { key } => return Ok(TabletRead::Left(key)),
                 WalkedTablet::Left { key, again } => {
                     // read on from where the walk stopped while it stopped at its own bound, moved, and no
                     // bound of the page is met; the page's progress moves first, so whatever stops the
@@ -1218,8 +1247,10 @@ impl<D: ShoalDatabase> PageTask<D> {
     }
 
     /// Read an ordered page's one tablet from its order index: its live entries from where the page stands
-    /// to its upper bound, in order, handed out as entries or, for whole rows, each partition walked where it
-    /// lies, within what the page has left ([F166](../../../../docs/src/features/ordered-pages.md))
+    /// to its upper bound, in order, handed out as entries or, for whole rows, a step's partitions walked at
+    /// once where they lie and handed out in the index's order, within what the page has left
+    /// ([F166](../../../../docs/src/features/ordered-pages.md),
+    /// [O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
     ///
     /// The index is read a step of entries at a time, each step's index pages read off its device paced by
     /// the device after it, and their bytes counted as the page's work. The page's position is the last
@@ -1316,20 +1347,58 @@ impl<D: ShoalDatabase> PageTask<D> {
             if covered.is_some() && Self::ordered_paced_out(page, pace.as_ref()) {
                 break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
             }
-            for at in 0..range.len() {
-                if whole_rows {
-                    // the entry's partition walked where it lies, its rows through the page's row spec
-                    let id = range.id(at);
+            if whole_rows {
+                // the step's partitions walked at once, named in the index's order from its first entry not
+                // yet covered, their rows through the page's row spec in that order, and as many walks as
+                // their own bounds take
+                // ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+                let mut next = 0usize;
+                while next < range.len() {
+                    let named = Arc::new(NamedKeys::new((next..range.len()).map(|at| range.id(at))));
                     let left = covered.as_ref().map(|_| tablet_range(tablet).0);
-                    match self.walk_span(tablet, (id, id), page, None, None, left).await {
-                        Ok(WalkedTablet::Done) => {}
-                        // not handed out whole, its page out of room, or its copy refused under it
-                        Ok(WalkedTablet::Left { .. }) => break 'steps OrderedRead::Stopped(ScanEnded::AnswerBytes),
-                        Ok(WalkedTablet::Refused) => break 'steps OrderedRead::Refused,
-                        Err(Stop::Ended(ended)) => break 'steps OrderedRead::Stopped(ended),
+                    self.cut_through = None;
+                    match self.walk_span(tablet, Within::Named(named.clone()), page, left).await {
+                        // every partition it names read: the step is covered to its last entry
+                        Ok(WalkedTablet::Done) => {
+                            next = range.len();
+                            covered = Some(range.key(next - 1).to_vec());
+                        }
+                        // left at the last it covered, in the index's order: the step is covered to there, and
+                        // read on from it while the walk stopped at a bound of its own and none of the page's is
+                        // met; anything else ends the page there
+                        Ok(WalkedTablet::Left { key, again }) => {
+                            let moved = Self::cover_named(&range, &named, &mut next, key, &mut covered);
+                            let room = self.ordered_bound(page, &chunks, deadline).is_none()
+                                && !Self::ordered_paced_out(page, pace.as_ref());
+                            if !(again && moved && room) {
+                                break 'steps OrderedRead::Stopped(self.ordered_end(page, &chunks, deadline));
+                            }
+                            continue;
+                        }
+                        // refused where an earlier walk of the page left it, or by its first walk alone
+                        Ok(WalkedTablet::Stopped { .. } | WalkedTablet::Refused) => break 'steps OrderedRead::Refused,
+                        // a chunk shed inside the walk's rows ends the page at the last partition its body holds
+                        // whole, which is that partition's entry, never the entry before the walk
+                        Err(Stop::Ended(ended)) => {
+                            if let Some(through) = self.cut_through.take() {
+                                Self::cover_named(&range, &named, &mut next, through, &mut covered);
+                            }
+                            break 'steps OrderedRead::Stopped(ended);
+                        }
                         Err(Stop::Refused(refusal)) => break 'steps OrderedRead::Walk(refusal),
                     }
-                } else {
+                    // a bound met after a walk ends the page past what it covered
+                    if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
+                        break 'steps OrderedRead::Stopped(ended);
+                    }
+                    // and so does a second's wait for its devices, its index's reads and its walks together
+                    // (F128, Resolved #444)
+                    if Self::ordered_paced_out(page, pace.as_ref()) {
+                        break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+                    }
+                }
+            } else {
+                for at in 0..range.len() {
                     // the entry handed out as the index holds it, gathered into a chunk of a step's bytes
                     let entry = OrderedEntry {
                         encoding: range.key(at).to_vec(),
@@ -1349,16 +1418,15 @@ impl<D: ShoalDatabase> PageTask<D> {
                         }
                         Self::sync_body(page);
                     }
-                }
-                covered = Some(range.key(at).to_vec());
-                // a bound met after an entry ends the page past it
-                if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
-                    break 'steps OrderedRead::Stopped(ended);
-                }
-                // and so does a second's wait for its devices, its index's reads and its walks of whole rows
-                // together, which no walk of one partition meets alone (F128, Resolved #444)
-                if Self::ordered_paced_out(page, pace.as_ref()) {
-                    break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+                    covered = Some(range.key(at).to_vec());
+                    // a bound met after an entry ends the page past it
+                    if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
+                        break 'steps OrderedRead::Stopped(ended);
+                    }
+                    // and so does a second's wait for its devices, its index's reads included (F128, Resolved #444)
+                    if Self::ordered_paced_out(page, pace.as_ref()) {
+                        break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+                    }
                 }
             }
             match range.resume() {
@@ -1414,9 +1482,19 @@ impl<D: ShoalDatabase> PageTask<D> {
                 page.ended = ScanEnded::Budget;
                 Ok(TabletRead::Left(tablet_range(tablet).0))
             }
-            (OrderedRead::Pending | OrderedRead::Refused | OrderedRead::Failed | OrderedRead::Walk(_), Some(covered)) => {
+            (OrderedRead::Pending | OrderedRead::Refused | OrderedRead::Failed, Some(covered)) => {
                 page.position = covered;
                 page.ended = ScanEnded::Deadline;
+                Ok(TabletRead::Left(tablet_range(tablet).0))
+            }
+            // a walk refused after the page covered an entry ends it there, by its budget where the budget
+            // shed a chunk of its rows and nothing of it was whole (O197)
+            (OrderedRead::Walk(refusal), Some(covered)) => {
+                page.position = covered;
+                page.ended = match refusal.code {
+                    ErrorCode::Shedding => ScanEnded::Budget,
+                    _ => ScanEnded::Deadline,
+                };
                 Ok(TabletRead::Left(tablet_range(tablet).0))
             }
             // stopped before it covered anything: ended short, refused for now, or refused as its walk was
@@ -1441,6 +1519,60 @@ impl<D: ShoalDatabase> PageTask<D> {
                 "an ordered page could not read its index",
             ))),
             (OrderedRead::Walk(refusal), None) => Err(Stop::Refused(refusal)),
+        }
+    }
+
+    /// Mark the entries of an ordered page's step from the first not yet covered as covered while each
+    /// one's partition comes at or before a key in its walk's order, and say whether any was: a walk of
+    /// named keys hands its partitions out in their order, so what it covered is a prefix of the step
+    /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+    ///
+    /// An entry whose partition an earlier entry of the walk named is covered with it. A key the walk
+    /// does not name covers nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `range` - The step's entries, in the index's order
+    /// * `named` - The walk's keys, the step's partitions from `next` in that order
+    /// * `next` - The first entry of the step not yet covered, moved past those covered
+    /// * `key` - The last key the walk covered
+    /// * `covered` - The last encoding the page covered, set to the last entry covered
+    fn cover_named(
+        range: &RangeRead,
+        named: &NamedKeys,
+        next: &mut usize,
+        key: u64,
+        covered: &mut Option<Vec<u8>>,
+    ) -> bool {
+        // where the walk left off in its order
+        let Some(through) = named.rank(key) else {
+            return false;
+        };
+        // every entry whose partition comes at or before it, in the index's order
+        let from = *next;
+        while *next < range.len() && named.rank(range.id(*next)).is_some_and(|rank| rank <= through) {
+            *next += 1;
+        }
+        // the last of them is where the page stands
+        if *next > from {
+            *covered = Some(range.key(*next - 1).to_vec());
+        }
+        *next > from
+    }
+
+    /// Why an ordered page of whole rows ends where a walk left it part way: the bound it met, its bytes or
+    /// its work when its next partition did not fit them, or short, its devices having held it back (O197)
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page so far
+    /// * `chunks` - The entries gathered and not yet placed, none for whole rows
+    /// * `deadline` - When the page's time on its shard ends
+    fn ordered_end(&self, page: &ScanRead, chunks: &OrderedChunks, deadline: Instant) -> ScanEnded {
+        match self.ordered_bound(page, chunks, deadline) {
+            Some(ended) => ended,
+            None if self.full => page.ended,
+            None => ScanEnded::Deadline,
         }
     }
 
@@ -1518,22 +1650,24 @@ impl<D: ShoalDatabase> PageTask<D> {
         left: Option<u64>,
     ) -> Result<WalkedTablet, Stop> {
         // the tablet's whole range of keys
-        self.walk_span(tablet, tablet_range(tablet), page, after, resume, left)
+        let (low, high) = tablet_range(tablet);
+        self.walk_span(tablet, Within::Span { low, high, after, resume }, page, left)
             .await
     }
 
-    /// Read one walk of a span of a tablet's keys into the page, within what the page has left: its whole
-    /// range for a page of its keys, or one partition's key for an ordered page of whole rows (F166)
+    /// Read one walk of a tablet into the page, within what the page has left: a span of its keys for a
+    /// page of its keys, or a step of its index's partitions, named in the index's order, for an ordered
+    /// page of whole rows (F166,
+    /// [O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
     ///
-    /// As [`PageTask::walk_tablet`], whose rules it keeps.
+    /// As [`PageTask::walk_tablet`], whose rules it keeps. A walk of named keys is left at the last of them
+    /// it covered, in their order.
     ///
     /// # Arguments
     ///
     /// * `tablet` - The tablet
-    /// * `span` - The lowest and the highest key read, both in the tablet
+    /// * `within` - What the walk reads: a span of the tablet's keys, or keys named in their order
     /// * `page` - The page so far
-    /// * `after` - The last key of the tablet the scan covered, if it covered one
-    /// * `resume` - Where the scan stands inside the partition at `after`, if it handed it out part way
     /// * `left` - The key this page's last walk of the tablet left it at, if one did
     ///
     /// # Errors
@@ -1542,16 +1676,24 @@ impl<D: ShoalDatabase> PageTask<D> {
     async fn walk_span(
         &mut self,
         tablet: u16,
-        span: (u64, u64),
+        within: Within,
         page: &mut ScanRead,
-        after: Option<u64>,
-        resume: Option<Vec<u8>>,
         left: Option<u64>,
     ) -> Result<WalkedTablet, Stop> {
         // what the page has left of its rows, and of its answer and its work together
         let rows_left = u64::from(self.ask.rows).saturating_sub(page.rows).max(1);
         let bytes_left = self.ask.read_chunk(page.bytes, page.work);
-        let (low, high) = span;
+        // a span from past where the scan stands, or named keys between their least and greatest
+        let (low, high, after, resume, keys) = match within {
+            Within::Span { low, high, after, resume } => (low, high, after, resume, None),
+            Within::Named(named) => {
+                let (Some(low), Some(high)) = (named.least(), named.greatest()) else {
+                    // a walk of no key reads nothing, and its tablet is read to its end as far as it goes
+                    return Ok(WalkedTablet::Done);
+                };
+                (low, high, None, None, Some(named))
+            }
+        };
         let ask = WalkAsk {
             table: self.ask.table,
             tablet,
@@ -1609,6 +1751,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             progress: self.progress.clone(),
             paged: true,
             resume,
+            keys,
         };
         if self.loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
             return Err(stop(
@@ -1636,7 +1779,7 @@ impl<D: ShoalDatabase> PageTask<D> {
         if moved {
             // a tablet this page read part of ends the page where its last walk left it
             if let Some(key) = left {
-                return Ok(WalkedTablet::Left { key, again: false });
+                return Ok(WalkedTablet::Stopped { key });
             }
             page.refusals.push(ScanRefusal {
                 tablet,
@@ -1676,7 +1819,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             {
                 // a tablet this page read part of ends the page where its last walk left it
                 if let Some(key) = left {
-                    return Ok(WalkedTablet::Left { key, again: false });
+                    return Ok(WalkedTablet::Stopped { key });
                 }
                 page.refusals.push(ScanRefusal {
                     tablet,
@@ -1763,6 +1906,8 @@ impl<D: ShoalDatabase> PageTask<D> {
                 // ([item 389](../../../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md))
                 Ok(Err(shed)) => {
                     let through = body.cut_to_whole();
+                    // which entry an ordered page of whole rows covered last, its body in its index's order (O197)
+                    self.cut_through = through;
                     page.position.clear();
                     page.bytes = body.len();
                     page.rows = body.rows();
@@ -2061,6 +2206,7 @@ where
             groups,
             count_only,
             order,
+            cut_through: None,
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();

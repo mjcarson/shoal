@@ -24,7 +24,7 @@ use shoal::shared::protocol::scan::{
     OrderedPage, PageExpect, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget,
     TabletSet, CLIENT_CAP_ORDERED_SCANS, CLIENT_CAP_SCANS, SCAN_MAX_ANSWER_BYTES,
 };
-use shoal::shared::protocol::stats::ScanFigures;
+use shoal::shared::protocol::stats::{OrderStats, ScanFigures};
 use shoal::shared::protocol::stream::CLIENT_CAP_STREAMS;
 use shoal::shared::protocol::{self, handshake};
 use shoal::shared::traits::{PartitionKeySupport, QuerySupport, RkyvSupport, ShoalUnsortedTable};
@@ -559,10 +559,37 @@ async fn write_days(client: &Client, sensor: u64, days: u32) -> Result<(), TestE
     Ok(())
 }
 
+/// Wait until every shard's order index of the readings has committed its delta, which a start's replay fills
+/// and its compactor commits on a task of its own after the node is ready
+///
+/// # Arguments
+///
+/// * `pool` - The node
+async fn wait_index_committed(pool: &ShoalPool<PageDb>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // each shard's index's figures, its delta's bytes among them
+        let delta: u64 = pool
+            .replication_verb(shoal::server::replication::ReplicationVerb::OrderStats { table: TableId::of("Reading") })
+            .expect("the shards answered")
+            .into_iter()
+            .filter_map(|answer| answer.ok().and_then(|json| serde_json::from_value::<OrderStats>(json).ok()))
+            .map(|stats| stats.delta_bytes)
+            .sum();
+        if delta == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the index never committed its delta: {delta} bytes");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// An ordered page's reads of its index take a place among its device's scan reads and teach the device what a
 /// byte costs, as every scan read does, so a read of entries alone on a device nothing else scans is held to its
 /// share: a covering read of some 360 index pages, cold after a restart, counts its device busy, learns its cost and
-/// then waits for its share ([item 449](../../docs/src/appendix/known-issues.md))
+/// then waits for its share ([item 449](../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md)).
+/// It reads once the start's replay is committed to the index's runs: read before, its first pages came from the
+/// delta in memory, fewer than a mebibyte of them reached the device, and no window was learned from (2026-11-23)
 #[tokio::test]
 async fn an_ordered_pages_index_reads_take_a_place_and_teach_their_device() -> Result<(), TestError> {
     use std::os::unix::fs::MetadataExt;
@@ -578,6 +605,8 @@ async fn an_ordered_pages_index_reads_take_a_place_and_teach_their_device() -> R
     let device = std::fs::metadata(temp_dir.path()).expect("a root").dev();
     let index_device = pool.scan_paces().into_iter().find(|pace| pace.device() == device).expect("the index's device's pace");
     assert_eq!((index_device.cost(), index_device.busy_time()), (0, Duration::ZERO), "something scanned the device first");
+    // every entry in the index's runs on its device, none in its delta
+    wait_index_committed(&pool).await;
     let (entries, answers) = entries_of(&client, &bounds(9, None, false), 256).await?;
     assert_eq!(entries.len(), 36_000);
     assert!(answers.iter().all(|answer| answer.partitions_read == 0), "a covering page read a partition");
@@ -592,7 +621,9 @@ async fn an_ordered_pages_index_reads_take_a_place_and_teach_their_device() -> R
 /// A read teaches its device the bytes the device read, never only its record's: ordered pages of 400 whole rows
 /// of about a hundred bytes each, each partition a read of its own from archives on a device nothing else reads,
 /// teach that device a cost, their reads' blocks a mebibyte and more where their records came to some 40 KB
-/// ([item 449](../../docs/src/appendix/known-issues.md))
+/// ([item 449](../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md)). Each page hands out one row,
+/// so each is a lone read: since O197 a page of several rows reads a step's records in one wave, its neighbours on
+/// disk joined into runs, and these 400 came to a few dozen reads, far short of the mebibyte a cost is learned from
 #[tokio::test]
 async fn a_lone_small_records_read_teaches_its_device_the_block_it_read() -> Result<(), TestError> {
     use std::os::unix::fs::MetadataExt;
@@ -626,7 +657,8 @@ async fn a_lone_small_records_read_teaches_its_device_the_block_it_read() -> Res
     let device = std::fs::metadata(archives.path()).expect("a root").dev();
     let archived = pool.scan_paces().into_iter().find(|pace| pace.device() == device).expect("the archives' device's pace");
     assert_eq!(archived.cost(), 0, "something scanned the archives' device first");
-    let (rows, answers) = rows_of(&client, &spec, 64).await?;
+    // a page a row, its one partition a lone read of its archive
+    let (rows, answers) = rows_of(&client, &spec, 1).await?;
     assert_eq!(rows.len(), 400);
     let read: u64 = answers.iter().map(|answer| u64::from(answer.partitions_read)).sum();
     assert_eq!(read, 400, "every row was not read from its archive");
@@ -694,6 +726,156 @@ async fn an_ordered_page_its_device_holds_back_ends_short() -> Result<(), TestEr
         }
     }
     assert_eq!(got, want);
+    pool.exit()?;
+    Ok(())
+}
+
+/// What a read of some pages' whole rows asked of the node's walks: the walks it made, and the resident keys
+/// their captures looked at
+///
+/// # Arguments
+///
+/// * `before` - The node's scan figures before the read
+/// * `after` - Its scan figures after it
+fn walks_between(before: &ScanFigures, after: &ScanFigures) -> (u64, u64) {
+    // a scan's walk is counted a page of its class when it is answered, and its capture a step of it
+    let walks = after.scan.pages - before.scan.pages;
+    let keys = after.scan.captures.all.keys - before.scan.captures.all.keys;
+    (walks, keys)
+}
+
+/// Wait until none of a tablet's partitions is resident, which a node that evicts what it archived reaches soon
+/// after its start
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `tablet` - The tablet
+async fn wait_evicted(client: &Client, tablet: u16) {
+    // a driver's walk of the tablet counts what is resident, until nothing is
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while resident_in(client, tablet).await > 0 {
+        assert!(Instant::now() < deadline, "the rows never left memory");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A page of whole rows walks a step of its index's partitions at once, never one an entry: a sensor's 200 days
+/// in pages of 64 rows take a walk a step, and a walk more a page at most, each capture looking at its step's
+/// keys alone, never at every resident key of the tablet, and hand their rows out in the index's order,
+/// resident and after a restart that reads every row from its archive
+/// ([O197](../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
+#[tokio::test]
+async fn an_ordered_page_of_whole_rows_walks_a_step_at_once() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = |evicting: bool| {
+        let mut conf = utils::build_config(&temp_dir);
+        if evicting {
+            conf.resources.memory = 1;
+        }
+        conf
+    };
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    let model = write(&client).await?;
+    let want: Vec<Reading> = model.range((5, 0)..(5, 200)).map(|(_, row)| row.clone()).collect();
+    let spec = bounds(5, None, true);
+    // a step is 32 of the index's entries, and a page's rows may end one inside a step
+    let most = |pages: usize| 200u64.div_ceil(32) + pages as u64;
+    // resident: every row from memory
+    let before = figures(&pool);
+    let (rows, answers) = rows_of(&client, &spec, 64).await?;
+    let (walks, keys) = walks_between(&before, &figures(&pool));
+    assert_eq!(rows, want);
+    assert!(walks <= most(answers.len()), "{walks} walks for 200 rows in {} pages", answers.len());
+    assert!(keys <= 200, "the walks' captures looked at {keys} resident keys for 200 rows");
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // archived: started again with every shard loop evicting what has been compacted
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(true)).await?;
+    wait_evicted(&client, spec.tablet().expect("a tablet")).await;
+    let before = figures(&pool);
+    let (rows, answers) = rows_of(&client, &spec, 64).await?;
+    let (walks, keys) = walks_between(&before, &figures(&pool));
+    assert_eq!(rows, want);
+    let read: u64 = answers.iter().map(|answer| u64::from(answer.partitions_read)).sum();
+    assert_eq!(read, 200, "every row was not read from its archive");
+    assert!(walks <= most(answers.len()), "{walks} walks for 200 archived rows in {} pages", answers.len());
+    assert!(keys <= 200, "the walks' captures looked at {keys} resident keys for 200 rows");
+    pool.exit()?;
+    Ok(())
+}
+
+/// Read a range's whole rows through ordered pages of some answer bytes each, every page holding at least one row
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `spec` - The range, with its row spec
+/// * `answer_bytes` - The most bytes a page's answer holds
+async fn rows_by_bytes(client: &Client, spec: &OrderedSpec, answer_bytes: u32) -> Result<Vec<Reading>, TestError> {
+    let mut got = Vec::new();
+    let mut position = Vec::new();
+    loop {
+        let mut page = ordered_page(spec, TableId::of("Reading"), &position, 1_000);
+        page.answer_bytes = answer_bytes;
+        let (answer, body) = client.ask_scan_page(&page).await?;
+        answer.check_against(&page, page.body_bound()).expect("the answer is its page's");
+        let rows = RowsPage::<Reading>::read_ordered(body, &expect_of(&answer)).expect("rows a client reads");
+        let rows = rows.into_rows().expect("its rows");
+        // a page always moves its range on by a row, one ending inside a step handing out what it covered; only
+        // the page after one that ended at the range's last row finds nothing left and finishes the tablet
+        assert!(
+            !rows.is_empty() || answer.cursor().is_none(),
+            "a page of {answer_bytes} bytes handed out no row: {answer:?}"
+        );
+        got.extend(rows);
+        match answer.cursor() {
+            Some(cursor) => {
+                assert!(cursor.position > position, "a page moved its range back or nowhere");
+                position = cursor.position;
+            }
+            None => return Ok(got),
+        }
+    }
+}
+
+/// A page of whole rows that ends inside a step of its index, its answer full before the step's partitions are
+/// all handed out, ends at the last row it handed out, and the pages after it hand out every row once and in the
+/// index's order, resident and archived (O197)
+#[tokio::test]
+async fn an_ordered_page_ending_inside_a_step_hands_out_each_row_once() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = |evicting: bool| {
+        let mut conf = utils::build_config(&temp_dir);
+        if evicting {
+            conf.resources.memory = 1;
+        }
+        conf
+    };
+    // sensor 8's forty days, each row some 8 KiB, so a page of 20 KiB holds two
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    let mut want = Vec::new();
+    for step in 0..40u32 {
+        let day = (step * 17) % 40;
+        let row = Reading {
+            sensor: 8,
+            day,
+            value: i64::from(day),
+            note: format!("{day:08x}").repeat(1_024),
+        };
+        client.send_one(row.clone()).await?;
+        want.push(row);
+    }
+    want.sort_by_key(|row| row.day);
+    let spec = bounds(8, None, true);
+    assert_eq!(rows_by_bytes(&client, &spec, 20 << 10).await?, want);
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // and archived, every row read from its archive
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(true)).await?;
+    wait_evicted(&client, spec.tablet().expect("a tablet")).await;
+    assert_eq!(rows_by_bytes(&client, &spec, 20 << 10).await?, want);
+    assert_eq!(rows_by_bytes(&client, &spec, 60 << 10).await?, want);
     pool.exit()?;
     Ok(())
 }
@@ -981,6 +1163,96 @@ async fn scans_past_a_shards_places_are_served_in_turn() -> Result<(), TestError
                 assert_eq!(rows, want[&sensor], "sensor {sensor}'s rows, in {took:?}");
             }
             Err(error) => panic!("a scan past its shard's places was starved: {error:?}"),
+        }
+    }
+    pool.exit()?;
+    Ok(())
+}
+
+/// What an ordered page of whole rows costs, resident and after a restart: one sensor's `DAYS` days (20,000
+/// unless set) of rows of about a hundred bytes read whole through the client's ordered scan, `ROUNDS` times
+/// each (4 unless set), each read's rows a second and the walks and archive reads it made a row, its storage
+/// under `SHOAL_ORDERED_DIR` or cargo's own; printed rather than judged, for O197's before and after.
+/// `SENSORS` (1 unless set) writes that many sensors' days day-major, so each archive a compaction job writes
+/// holds a stretch of every sensor's, and `NOTE` pads each row by that many bytes: sixty-four sensors of 4 KiB
+/// rows scatter the read sensor's records over archives past a disk's own cache, as M27's exit's layouts did
+/// ([O197](../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)):
+/// `SHOAL_ORDERED_DIR=/optane/o197 taskset -c 12-15 cargo test --release -p shoal --test ordered_pages -- --ignored
+/// --nocapture what_an_ordered_page_of_whole_rows_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a page of whole rows costs, printed rather than judged"]
+async fn what_an_ordered_page_of_whole_rows_costs() -> Result<(), TestError> {
+    let knob = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (days, rounds) = (u32::try_from(knob("DAYS", 20_000)).unwrap_or(20_000), knob("ROUNDS", 4));
+    let (sensors, note) = (knob("SENSORS", 1), usize::try_from(knob("NOTE", 0)).unwrap_or(0));
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_ORDERED_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // resident: room for every row; archived: started again evicting what it archived
+    let conf = |evicting: bool| {
+        let mut conf = utils::build_config(&temp_dir);
+        conf.resources.memory = if evicting { 1 } else { 2 << 30 };
+        conf
+    };
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    // every sensor's days day-major, sensor 11 among them, a bundle of 1,024 rows at a time, each padded
+    let rows: Vec<(u64, u32)> = (0..days).flat_map(|day| (0..sensors).map(move |at| (11 + at, day))).collect();
+    for chunk in rows.chunks(1_024) {
+        let mut bundle = client.query();
+        for (sensor, day) in chunk {
+            let mut row = reading(*sensor, *day, i64::from(*day));
+            row.note.push_str(&"-".repeat(note));
+            bundle = bundle.add(row);
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write was refused");
+        }
+    }
+    let tablet = bounds(11, None, true).tablet().expect("a tablet");
+    println!("| State | Round | Seconds | Rows a second | Walks a row | Archive reads a row | Pages |");
+    println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    let (mut client, mut pool) = (client, pool);
+    for state in ["resident", "archived"] {
+        if state == "archived" {
+            pool.exit()?;
+            drop(client);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            (client, pool) = utils::start_with_conf::<PageDb>(conf(true)).await?;
+            wait_evicted(&client, tablet).await;
+        }
+        for round in 0..rounds {
+            // every row handed out and decoded, as a caller reading the sensor in order reads it
+            let before = figures(&pool);
+            let started = Instant::now();
+            let scan = ReadingScan::under(ReadingPlacement { sensor: 11 });
+            let mut stream = client.ordered_rows(scan.rows())?.start().await?;
+            let mut rows = 0u64;
+            while let Some(row) = stream.next().await {
+                row?;
+                rows += 1;
+            }
+            let took = started.elapsed();
+            assert_eq!(rows, u64::from(days));
+            let after = figures(&pool);
+            let (walks, _) = walks_between(&before, &after);
+            let reads = after.scan.reads - before.scan.reads;
+            let pages = after.client.ordered_pages - before.client.ordered_pages;
+            #[allow(clippy::cast_precision_loss)]
+            let per_row = |count: u64| count as f64 / rows as f64;
+            #[allow(clippy::cast_precision_loss)]
+            let rate = rows as f64 / took.as_secs_f64();
+            println!(
+                "| {state} | {round} | {:.3} | {rate:.0} | {:.3} | {:.3} | {pages} |",
+                took.as_secs_f64(),
+                per_row(walks),
+                per_row(reads)
+            );
         }
     }
     pool.exit()?;
