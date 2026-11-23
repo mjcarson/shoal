@@ -347,13 +347,17 @@ nodes:
       - integration: "An ordered page of entries is counted in its class's pages, and each of its index's steps by a step clock beside captures and encodes"
   - id: "I451"
     title: "Item 451: the bench records an ordered page with no time, under its client's first member"
+    status: done
     needs: ["F168"]
-    docs: ["../../../appendix/known-issues.md#451-the-bench-records-a-clients-ordered-page-with-no-time-under-its-clients-first-member"]
+    docs: ["../../../appendix/resolved/ordered-pages-recorded-by-tablet.md"]
     description:
-      why: "An ordered arm's pages carry no held, read, queued or paced time and every one is named for europa, so a capture's page times and member shares are not figures."
-      what: "An ordered arm records its waits in its scan operations alone, or the client hands out each tablet's pages' facts as a scan of rows does. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+      why: "An ordered arm recorded each take of 256 entries as a page under the driver's first member with a hold, a read, a queue and a pace of 1 µs, and so did every client page of a scan or a listing, so a capture's page times and an ordered read's member shares were not figures."
+      what: "The client's ordered stream keeps each tablet's page's facts once asked, and the bench records each under the member that answered it and whether it led, as a scan of rows is, each take's wait one of its scan operations; a page records a time only where its answer carries one, which a client's never does, as the user chose on 2026-11-23."
     acceptance:
-      - integration: "An ordered arm's capture records no page time it did not measure, and names the member that answered a page or none"
+      - integration: { text: "A cluster's ordered read of entries and of whole rows records every page its tablets read under the member that answered it, none under the driver's first member, each a leading copy's, and no hold, read, queue or pace", test: "examples/bench_dataset/tests/stats.rs::a_clusters_ordered_scan_is_recorded_by_its_tablets_pages", status: met }
+      - integration: { text: "A cluster's scan through client pages records no hold, read, queue or pace a page", test: "examples/bench_dataset/tests/stats.rs::a_clusters_scan_is_read_through_client_pages", status: met }
+      - unit: { text: "A page with no times is counted and given none beside a walk's that has them, and a run's line prints no hold for untimed pages", test: "shoal-loadgen/src/window.rs::a_page_with_no_times_is_given_none", status: met }
+      - integration: { text: "A spread's ordered scan keeps, once asked, every page its tablets read, each one tablet's, its entries and bytes all of the scan's, and none unasked", test: "shoal/tests/ordered_scans.rs::an_ordered_scan_keeps_each_tablets_pages_facts_once_asked", status: met }
   - id: "m27-exit"
     title: "M27's exit on the lab, first run"
     status: done

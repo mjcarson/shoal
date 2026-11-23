@@ -33,7 +33,7 @@
 mod cluster;
 pub mod ordered;
 
-pub use ordered::{OrderedBuilder, OrderedStream};
+pub use ordered::{OrderedBuilder, OrderedPageFacts, OrderedStream};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;

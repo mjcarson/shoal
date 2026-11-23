@@ -2021,6 +2021,12 @@ cargo test -p bench-dataset --test objects an_ordered_run_writes_a_capture
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_ordered_scan a_cluster_answers_no_ordered_page
 # since M27's exit the `scan` event reads a declared table's every placement value the preload wrote in turn
 # (`ScanDriver::order_every_client`), its entries or, with `--order-rows` and an event table alone, its whole rows
+# and since Resolved #451 an ordered read's pages are its tablets' own, each recorded under the member that answered it
+# and whether it led, from the facts the client's ordered stream keeps once asked (`OrderedStream::keep_page_facts`),
+# and no client page is given a hold, read, queue or pace, which its answer does not carry (`PageFigures::times`)
+cargo test -p bench-dataset --test stats -- a_clusters
+cargo test -p shoal --test ordered_scans an_ordered_scan_keeps_each_tablets_pages_facts_once_asked
+cargo test -p shoal-loadgen --lib a_page_with_no_times_is_given_none
 # M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
 # target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off

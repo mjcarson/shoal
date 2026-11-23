@@ -562,8 +562,9 @@ What it would be on the fix was not run.
 ## Limitations
 
 - **A client's page reports no held, paced or read time to the bench.** The bench's page figures are the admin walk's:
-  through client pages each reads 0.001, and the page's own time on its node is read from the node's scan figures, which
-  every capture keeps a member.
+  through client pages each ~~reads~~ read 0.001, a time of nothing, until
+  [Resolved #451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md), since which a capture records none for them; the page's own time on
+  its node is read from the node's scan figures, which every capture keeps a member.
 - **The bench's `taken` a member is 0 through pages**: what a member's streams took from the others' lanes is not counted.
   The page's answering member is (`member`, `led`), and the shares above are read from those.
 - **The bench counts a row as a partition through pages**, and a page's resident and archived partitions as none, so

@@ -58,8 +58,10 @@ the time; the preferred leader is the one the scan's dealing is judged by too.
 ## Limitations
 
 - **A client's scan draws its own order**, from its id; the run's seed draws the walk's alone.
-- **No hold or read times a page on client pages**: the capture's per-member histograms of them stay empty, and the node's
-  figures are where they are read.
+- **No hold or read times a page on client pages**: the capture's per-member histograms of them ~~stay empty~~ held a
+  time of 1 µs for every page, read as 0.001 ms, until [Resolved #451](../appendix/resolved/ordered-pages-recorded-by-tablet.md),
+  and since then stay empty, a page's times recorded only where its answer carries them (`PageFigures::times`). The
+  node's figures are where they are read.
 - **Tablets taken from another member's lane are not counted on client pages**, since the client's driver takes them
   inside its state.
 - **A cluster that has not activated the scans' wire version** refuses a client's scan by name (`WireVersion`); such a
@@ -70,7 +72,9 @@ the time; the preferred leader is the one the scan's dealing is judged by too.
 
 - **A spec that names no scan path is the walk's**, and is written without it.
 - **A client's scan in the bench goes through a client routed by topology.**
-- **Every client page is recorded under the member that answered it**, never under the member the client was made for.
+- **Every client page is recorded under the member that answered it**, never under the member the client was made for,
+  and an ordered read's pages by the same rule, each its tablet's own (`PageNames`, since Resolved #451).
+- **A client page is given no time**: its answer carries none.
 
 ## Performance
 
@@ -85,7 +89,7 @@ tablets' leaders, at most 64.
 | `a_scan_reads_through_client_pages_unless_named` (`shoaladm`'s `bench::args`) | A run scans by the walk unless told otherwise, or a path it does not know is taken |
 | `a_scan_reads_the_copies_its_flag_names` (`shoaladm`'s `bench::args`, `leaders` since F154) | `--scan-copies leaders` is refused |
 | `a_clients_scan_is_driven_and_recorded_a_page_at_a_time` (`bench-dataset`'s `scans`, since F154 by path too) | A standalone node's client scan is not recorded under its member, or the driver's path does not read it |
-| `a_clusters_scan_is_read_through_client_pages` (`bench-dataset`'s `stats`) | A cluster's scan through the bench misses an item, is recorded under no member, or its leading copy's pages are not counted |
+| `a_clusters_scan_is_read_through_client_pages` (`bench-dataset`'s `stats`) | A cluster's scan through the bench misses an item, is recorded under no member, or its leading copy's pages are not counted, or, since Resolved #451, a page is given a time |
 
 The digest-pinned spec tests (`table_arm_ids_are_unchanged`, `a_spec_naming_no_copies_keeps_its_digest`, the object arms'
 and `an_arm_beside_a_scan_keeps_its_id`) name the walk, as a spec before F154 did.

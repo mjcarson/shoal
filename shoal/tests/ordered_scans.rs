@@ -235,6 +235,49 @@ async fn a_spread_scan_merges_its_buckets_in_order() -> Result<(), TestError> {
     Ok(())
 }
 
+/// A spread value's ordered scan keeps, once asked, what each page its tablets read was: each one tablet's page,
+/// asked of the node, every entry handed out in one of them; and a scan not asked keeps none
+/// ([item 451](../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md))
+#[tokio::test]
+async fn an_ordered_scan_keeps_each_tablets_pages_facts_once_asked() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<OrderedDb>(utils::build_config(&temp_dir)).await?;
+    let docs = write_docs(&client).await?;
+    let placement = DocPlacement { tenant: "acme".to_owned() };
+    let tablets: std::collections::BTreeSet<u16> = Doc::placement_tablets(&placement).into_iter().collect();
+    // five entries a page, so each of its four tablets reads several, taken sixteen at a time
+    let mut stream = client.ordered(DocScan::under(placement.clone())).page(5, 0, 0).start().await?;
+    stream.keep_page_facts();
+    let (mut got, mut read) = (Vec::new(), Vec::new());
+    while let Some(page) = stream.next_page(16).await {
+        got.extend(page?);
+        read.extend(stream.take_page_facts());
+    }
+    read.extend(stream.take_page_facts());
+    assert_eq!(got, doc_entries(&docs, "acme"));
+    // every page its tablets' scans were answered, each of one of its tablets and asked of the node's endpoints
+    let stats = stream.stats();
+    assert_eq!(read.len() as u64, stats.pages, "{stats:?}");
+    assert!(read.len() >= 2 * tablets.len(), "{} pages", read.len());
+    for page in &read {
+        assert!(page.facts.node.is_none() && page.rows <= 5, "{page:?}");
+        assert!(page.facts.tablets.len() <= 1, "a tablet's page read another tablet: {page:?}");
+        assert!(page.facts.tablets.iter().all(|read| tablets.contains(&read.tablet)), "{page:?}");
+    }
+    let read_tablets: std::collections::BTreeSet<u16> =
+        read.iter().flat_map(|page| page.facts.tablets.iter().map(|read| read.tablet)).collect();
+    assert_eq!(read_tablets, tablets);
+    // every entry handed out came in one of them, and every byte its scans counted
+    assert_eq!(read.iter().map(|page| page.rows).sum::<u64>(), got.len() as u64);
+    assert_eq!(read.iter().map(|page| page.bytes).sum::<u64>(), stats.bytes);
+    // and a scan not asked to keep them keeps none, its entries the same
+    let mut stream = client.ordered(DocScan::under(placement)).page(5, 0, 0).start().await?;
+    assert_eq!(drain(&mut stream).await?, got);
+    assert!(stream.take_page_facts().is_empty());
+    pool.exit()?;
+    Ok(())
+}
+
 /// Whole rows come in their declared order, each read where it lies, before a restart and after one
 #[tokio::test]
 async fn an_ordered_scan_of_whole_rows_reads_them_in_order() -> Result<(), TestError> {

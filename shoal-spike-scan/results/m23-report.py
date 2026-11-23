@@ -627,6 +627,13 @@ def device_secs(run, members):
 GROUPS = (("Zen1 hosts'", ("titan", "hyperion")), ("europa's", ("europa",)))
 
 
+def timed(summary, quantile):
+    """A page time's quantile, or none where no page of the arm was timed: a client's pages carry no
+    hold, read or pace, and since item 451 a capture records none for them rather than a time of nothing"""
+    summary = summary or {}
+    return summary.get(quantile) if summary.get("count") else None
+
+
 def scan_alone(run, idle=None):
     """A scan arm's figures, the hosts' counters over the whole run over every partition its
     members read in it, and with the idle cluster's cpu sampled before it, the cpu a partition
@@ -636,9 +643,9 @@ def scan_alone(run, idle=None):
     out = {
         "partitions a second": scan.get("partitions_per_sec"),
         "MiB a second": (scan.get("bytes_per_sec") or 0) / (1 << 20),
-        "page read p99 ms": (scan.get("read") or {}).get("p99_ms"),
-        "page held p99 ms": (scan.get("held") or {}).get("p99_ms"),
-        "page paced p50 ms": (scan.get("paced") or {}).get("p50_ms"),
+        "page read p99 ms": timed(scan.get("read"), "p99_ms"),
+        "page held p99 ms": timed(scan.get("held"), "p99_ms"),
+        "page paced p50 ms": timed(scan.get("paced"), "p50_ms"),
     }
     pages = scan.get("pages") or 0
     if pages:

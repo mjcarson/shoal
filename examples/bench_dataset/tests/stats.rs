@@ -356,5 +356,122 @@ async fn a_clusters_scan_is_read_through_client_pages() {
     assert_eq!(scan.members.get("one").map(|member| member.pages), Some(scan.pages), "{:?}", scan.members);
     // the one member leads every group, so every page is a leading copy's
     assert_eq!(scan.members["one"].led, scan.pages);
+    // and no page is given a hold, a read, a queue or a pace, which a client's answer does not carry (item 451)
+    let timed = [&scan.held, &scan.read, &scan.queued, &scan.paced].map(|times| times.count);
+    assert_eq!(timed, [0; 4], "a client's page recorded a time it never measured: {scan:?}");
+    pool.exit().expect("the node stops");
+}
+
+/// A cluster's ordered scan through the bench is recorded by the pages its tablets read: each under the
+/// member that answered it and counted as a leading copy's where that member led, with no hold or read
+/// time, which a client's answer does not carry, rather than every page a time of nothing under the
+/// driver's first member ([item 451](../../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clusters_ordered_scan_is_recorded_by_its_tablets_pages() {
+    use shoal::shared::identity::NodeId;
+    use shoal::shared::protocol::PROTOCOL_VERSION;
+    use shoal_loadgen::dataset::Dataset;
+    use shoal_loadgen::driver::{send_options, ArmClock, Driver};
+    use shoal_loadgen::feed::{prepare, Preload, ScanOptions};
+    use shoal_loadgen::progress::Progress;
+    use shoal_loadgen::scans::{ScanDriver, ScanMember, ScanPath, SCAN_KIND};
+    use shoal_loadgen::spec::ReadLevel;
+    use shoal_loadgen::window::Window;
+    use std::sync::Mutex;
+    let storage = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let ports = (PEER_PORTS.0 + 30, PEER_PORTS.1 + 30);
+    let mut pool = ShoalPool::<Catalog>::start(conf(&storage, ports)).expect("the node starts");
+    let addr = pool.ready(Duration::from_secs(60)).expect("the node is ready").to_string();
+    initialize(&pool, &addr).await;
+    // the ordered pages' wire version activated, as a bootstrap activates the newest
+    let response = tokio::task::block_in_place(|| {
+        let version = pool.topology().expect("a topology").version;
+        pool.admin(AdminRequest {
+            op: shoal::uuid::Uuid::new_v4(),
+            expected_version: version,
+            kind: AdminKind::Activate { wire: PROTOCOL_VERSION },
+        })
+    })
+    .expect("an admin answer");
+    assert!(matches!(response.outcome, Ok(AdminOutcome::Applied { .. })), "{:?}", response.outcome);
+    // the readings preloaded whole, every sensor's placement value kept
+    let client = Arc::new(Shoal::<CatalogClient>::new(&addr).await.expect("the client connects"));
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dataset-ordered");
+    let dataset = Dataset::open::<CatalogClient>(&root).expect("the dataset is usable");
+    let options = ScanOptions {
+        preload: Preload::Percent(100.0),
+        ..ScanOptions::default()
+    };
+    let tables: Vec<_> = dataset
+        .files
+        .iter()
+        .map(|file| prepare::<CatalogClient>(file, &options).expect("the file scans"))
+        .collect();
+    let placements = tables[0].placements();
+    let driver = Driver::new(vec![client.clone()], tables, send_options(ReadLevel::Default), 4);
+    let (preloaded, _) = driver.preload(64, 256, &Progress::none()).await;
+    assert_eq!(Window::sum(&preloaded).insert.failed(), 0);
+    // the scans through a client routed by topology, the driver's first member one that answers nothing
+    let routed = Arc::new(
+        Shoal::<CatalogClient>::builder()
+            .endpoint(&addr)
+            .routing(shoal::client::Routing::Topology)
+            .build()
+            .await
+            .expect("a routed client"),
+    );
+    let members = vec![
+        ScanMember {
+            name: "first".to_string(),
+            node: Some(NodeId(shoal::uuid::Uuid::from_u128(1))),
+            client: client.clone(),
+        },
+        ScanMember {
+            name: "one".to_string(),
+            node: Some(pool.identity().node),
+            client: client.clone(),
+        },
+    ];
+    let scans = ScanDriver::new(members)
+        .with_path(ScanPath::Pages, Some(routed))
+        .with_placements([("Reading".to_string(), Arc::new(placements))].into_iter().collect());
+    // every sensor's days in turn, entries and whole rows, each asked until the activation reaches the node's
+    // map, which a page below it is refused by name
+    for rows in [false, true] {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (end, seconds) = loop {
+            let seconds = Arc::new(Mutex::new(Vec::new()));
+            let clock = ArmClock::start(Duration::from_secs(120));
+            let end = scans.order_every_client("Reading", rows, 3, &clock, &seconds).await;
+            if end.finished || Instant::now() > deadline {
+                break (end, seconds);
+            }
+            assert!(
+                end.failure.as_deref().is_some_and(|why| why.contains("WireVersion")),
+                "a cluster's ordered scan failed otherwise: {end:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert!(end.finished, "rows {rows}: {end:?}");
+        assert_eq!(end.partitions, 600, "rows {rows}: {end:?}");
+        let total = Window::sum(seconds.lock().expect("the seconds").iter());
+        let summary = total.summary(end.took);
+        let scan = summary.scan.as_ref().expect("the windows saw the scans' pages");
+        // every page its tablets read, each under the member that answered it, none under the first member's name
+        assert_eq!(scan.pages, end.pages, "rows {rows}: {scan:?}");
+        assert_eq!(scan.rows, 600, "rows {rows}: {scan:?}");
+        assert_eq!(
+            scan.members.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["one"],
+            "rows {rows}: a page was recorded under a member that did not answer it"
+        );
+        // the one member leads every group, so every page is a leading copy's
+        assert_eq!((scan.members["one"].pages, scan.members["one"].led), (scan.pages, scan.pages), "rows {rows}");
+        // and no page is given a time its answer does not carry
+        let timed = [&scan.held, &scan.read, &scan.queued, &scan.paced].map(|times| times.count);
+        assert_eq!(timed, [0; 4], "rows {rows}: an ordered page recorded a time it never measured: {scan:?}");
+        // while each take of the merge's entries or rows is timed as one of the scan's operations
+        assert!(summary.kinds[SCAN_KIND].ok >= 6, "rows {rows}: {:?}", summary.kinds[SCAN_KIND]);
+    }
     pool.exit().expect("the node stops");
 }

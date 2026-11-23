@@ -99,6 +99,22 @@ fn scan_histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 60_000_000, 2).expect("the scan histogram bounds are valid")
 }
 
+/// How long one page of a scan held and read on its shard, as an admin walk's answer says it; a client's page's
+/// answer says none of it ([item 451](../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageTimes {
+    /// How long it held its shard's loop, in microseconds
+    pub held_us: u64,
+    /// How long its reads took off the loop, in microseconds
+    pub read_us: u64,
+    /// How long it waited from its admission to its capture, in microseconds; zero from a build
+    /// before [F117](../../docs/src/features/scan-class.md)
+    pub queued_us: u64,
+    /// How long its reads waited for their device's idle time or its trickle, in microseconds, a
+    /// part of `read_us`; zero from a build before [F119](../../docs/src/features/scan-pacing.md)
+    pub paced_us: u64,
+}
+
 /// What one page of a scan held, as its answer says it
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageFigures {
@@ -114,16 +130,9 @@ pub struct PageFigures {
     pub archived: u64,
     /// How many archived records had moved under it and were looked up again
     pub reprobed: u64,
-    /// How long it held its shard's loop, in microseconds
-    pub held_us: u64,
-    /// How long its reads took off the loop, in microseconds
-    pub read_us: u64,
-    /// How long it waited from its admission to its capture, in microseconds; zero from a build
-    /// before [F117](../../docs/src/features/scan-class.md)
-    pub queued_us: u64,
-    /// How long its reads waited for their device's idle time or its trickle, in microseconds, a
-    /// part of `read_us`; zero from a build before [F119](../../docs/src/features/scan-pacing.md)
-    pub paced_us: u64,
+    /// How long it held and read on its shard, when its answer says: none for a client's page, so its member's
+    /// histograms of them hold only the pages that were timed, never a time of nothing (item 451)
+    pub times: Option<PageTimes>,
     /// Whether the copy that answered it led its group when the page began
     /// ([X38](../../docs/src/future-work/scans/copies-two-ways.md)); never on a standalone node
     pub led: bool,
@@ -248,17 +257,20 @@ impl ScanWindow {
         self.resident += page.resident;
         self.archived += page.archived;
         self.reprobed += page.reprobed;
-        // and the member's, with whether its copy led and how long the page held and read
+        // and the member's, with whether its copy led
         let mine = self.members.entry(member.to_string()).or_default();
         mine.pages += 1;
         mine.led += u64::from(page.led);
         mine.partitions += page.partitions;
         mine.rows += page.rows;
         mine.bytes += page.bytes;
-        mine.held.saturating_record(page.held_us.max(1));
-        mine.read.saturating_record(page.read_us.max(1));
-        mine.queued.saturating_record(page.queued_us.max(1));
-        mine.paced.saturating_record(page.paced_us.max(1));
+        // and how long the page held and read, only where its answer said, each at least the histograms' least
+        if let Some(times) = page.times {
+            mine.held.saturating_record(times.held_us.max(1));
+            mine.read.saturating_record(times.read_us.max(1));
+            mine.queued.saturating_record(times.queued_us.max(1));
+            mine.paced.saturating_record(times.paced_us.max(1));
+        }
     }
 
     /// Count a tablet a member's streams took up from another member's lane
@@ -963,12 +975,12 @@ impl WindowSummary {
                 self.bundle.p50_ms, self.bundle.p99_ms
             ));
         }
-        // a scan's partitions and its loop holds, with what it was refused for now
+        // a scan's partitions and its loop holds where its pages were timed, with what it was refused for now
         if let Some(scan) = self.scan.as_ref().filter(|scan| scan.pages > 0) {
-            let mut part = format!(
-                "scanned {:.0} partitions/s held p99 {:.2}ms",
-                scan.partitions_per_sec, scan.held.p99_ms
-            );
+            let mut part = format!("scanned {:.0} partitions/s", scan.partitions_per_sec);
+            if scan.held.count > 0 {
+                part.push_str(&format!(" held p99 {:.2}ms", scan.held.p99_ms));
+            }
             if scan.shed + scan.waited > 0 {
                 part.push_str(&format!(" shed {} waited {}", scan.shed, scan.waited));
             }
@@ -991,7 +1003,7 @@ impl WindowSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpKind, Outcome, PageFigures, Window, WindowSummary};
+    use super::{OpKind, Outcome, PageFigures, PageTimes, Window, WindowSummary};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1096,10 +1108,12 @@ mod tests {
             resident: 40,
             archived: 60,
             reprobed: 1,
-            held_us,
-            read_us,
-            queued_us: 30,
-            paced_us: 400,
+            times: Some(PageTimes {
+                held_us,
+                read_us,
+                queued_us: 30,
+                paced_us: 400,
+            }),
             led: false,
         };
         let mut first = Window::default();
@@ -1155,6 +1169,51 @@ mod tests {
         reads.record(&OpKind::Read, Outcome::Ok(Duration::from_millis(1)));
         let written = serde_json::to_string(&reads.summary(Duration::from_secs(1))).expect("a summary writes");
         assert!(!written.contains("\"scan\""), "{written}");
+    }
+
+    /// A page whose answer carries no time is counted, and given none: a client's page records no hold, read,
+    /// queue or pace beside a walk's that does ([item 451](../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md))
+    #[test]
+    fn a_page_with_no_times_is_given_none() {
+        let mut window = Window::default();
+        // a client's page, which says only what it handed out and whether its member led
+        let untimed = PageFigures {
+            partitions: 7,
+            rows: 7,
+            bytes: 700,
+            led: true,
+            ..PageFigures::default()
+        };
+        window.scan_mut().page("titan", &untimed);
+        window.scan_mut().page("titan", &untimed);
+        // and a walk's, beside it under another member
+        let timed = PageFigures {
+            partitions: 3,
+            rows: 3,
+            times: Some(PageTimes {
+                held_us: 50,
+                read_us: 2_000,
+                queued_us: 10,
+                paced_us: 0,
+            }),
+            ..PageFigures::default()
+        };
+        window.scan_mut().page("europa", &timed);
+        let summary = Window::sum([&window]).summary(Duration::from_secs(1));
+        let scanned = summary.scan.as_ref().expect("a window that saw pages says so");
+        // every page counted, the untimed ones' member with no time at all
+        assert_eq!((scanned.pages, scanned.rows), (3, 17));
+        let titan = &scanned.members["titan"];
+        assert_eq!((titan.pages, titan.led, titan.rows), (2, 2, 14));
+        assert_eq!([titan.held.count, titan.read.count, titan.queued.count, titan.paced.count], [0; 4]);
+        // the scan's times are the timed page's alone, a pace of nothing at the histograms' least
+        assert_eq!([scanned.held.count, scanned.read.count, scanned.paced.count], [1; 3]);
+        assert!((scanned.read.max_ms - 2.0).abs() < 0.05, "{:?}", scanned.read);
+        // and a window whose pages none were timed says no hold
+        let mut client = Window::default();
+        client.scan_mut().page("titan", &untimed);
+        let line = Window::sum([&client]).summary(Duration::from_secs(1)).line();
+        assert!(line.contains("scanned 7 partitions/s") && !line.contains("held"), "{line}");
     }
 
     /// A window written before supplied kinds and bytes reads, with none of either (F69)

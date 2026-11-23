@@ -29,7 +29,12 @@ each tablet resumed past its own tablet's bytes and the rest of that encoding.
   strictly ascending.
 - **The merge.** `OrderedStream::next` has every tablet not finished hold its next in hand, those that hold none asked
   at once, and hands out the least past its tablet's two bytes, which no other tablet holds. An entry at or before one
-  already handed out ends the scan by name.
+  already handed out ends the scan by name. Since [Resolved #451](../appendix/resolved/ordered-pages-recorded-by-tablet.md)
+  a tablet takes its scan's pages whole (`next_page_with_facts`) and holds each page's rest behind its head.
+- **Its pages' facts, once asked** (Resolved #451). `keep_page_facts` keeps what each page its tablets read was,
+  until `take_page_facts` takes it: an `OrderedPageFacts` a page, its tablet's `PageFacts` (the node asked, when, the
+  tablet it read), the entries or rows it handed out and its body's bytes. A stream not asked keeps none. The bench's
+  ordered kind records each under the member that answered it ([F168](bench-ordered-scans.md)).
 - **The checkpoint** is a `ScanToken` of kind 3: the scan's identity (the table, the ordered fingerprint, a digest of
   its bounds as tablet 0's and its row spec, the level and the cluster), every tablet not finished, a cursor for each
   at its first key holding its own tablet's bytes and the rest of the last encoding handed out, and the floors of every
@@ -82,6 +87,9 @@ each tablet resumed past its own tablet's bytes and the rest of that encoding.
 - **Entries go out strictly ascending past their tablets' bytes**, and a scan that would hand one out of order ends.
 - **A checkpoint's every cursor is its own tablet's**, holding a position its tablet's bounds hold.
 - **A tablet's scan reads its one tablet**, so its pages are ordered pages of one tablet each.
+- **A tablet holding any entry, its head or its page's rest, is unfinished** in a checkpoint (Resolved #451).
+- **A page's facts are kept only once asked, and only until taken**, each fill's in its own tablet first, since the
+  tablets fill at once.
 
 ## Performance
 
@@ -95,6 +103,7 @@ exit beside the reference cell.
 | `an_ordered_scan_hands_out_a_placement_values_partitions_in_order` (`shoal/tests/ordered_scans.rs`) | A sensor's entries between two days, nine a page, differ from its live rows' in day order, or a limit is passed |
 | `a_spread_scan_merges_its_buckets_in_order` (`ordered_scans.rs`) | A tenant's documents over four tablets, five a page, come out other than names ascending and revisions descending, whole or bounded |
 | `an_ordered_scan_of_whole_rows_reads_them_in_order` (`ordered_scans.rs`) | Whole rows come out of their order, resident or archived, of one tablet or a spread's |
+| `an_ordered_scan_keeps_each_tablets_pages_facts_once_asked` (`ordered_scans.rs`, since Resolved #451) | A spread's stream keeps no page's facts once asked, or keeps them unasked, or a page's facts name another tablet or miss an entry or a byte its scans counted |
 | `an_ordered_scan_resumes_from_its_checkpoint` (`ordered_scans.rs`) | A spread scan's checkpoint resumed on a fresh client hands out more or less than what was left, or another scan's checkpoint is taken |
 | `an_ordered_scan_reads_a_clusters_placement_value_in_order` (`shoal/tests/cluster_fixture.rs`) | A cluster's sensor read at `Quorum` or `One`, seven a page, differs from the model, or its checkpoint resumed on a fresh client does |
 | `a_cluster_answers_no_ordered_page_before_its_activation` (`cluster_fixture.rs`) | A cluster below wire 22 answers an ordered scan, or one past it does not |

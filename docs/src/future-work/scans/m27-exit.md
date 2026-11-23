@@ -289,7 +289,8 @@ held by the byte ceiling alone, and after the rows' read it paid the cost their 
 
 **A bench gap**: the bench records an ordered page with no time and every page under its client's first member, so a
 capture's ordered page times and member shares are not figures and the report prints neither
-([item 451](../../appendix/known-issues.md#451-the-bench-records-a-clients-ordered-page-with-no-time-under-its-clients-first-member)).
+([item 451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md), since resolved: an ordered read's pages are its tablets', each under the
+member that answered it, and a client's page is given no time).
 
 ## The reference cell before and after
 
@@ -356,7 +357,7 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [448](../../appendix/resolved/order-index-merges-a-level-at-once.md) | An order index merges one stretch at a time, so commits pile up past a manifest's 256 runs | ~~Open, High, modelled~~ Resolved before the exit again: one merge a level at once, and a commit at a full manifest waits |
 | [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) | A device's cost a byte is taught by a lone small record's read, the index's reads teach nothing, and it holds every later scan | ~~Open, Medium~~ Resolved before the exit again: a read charged and taught the pages it reads, at least 4 KiB each, and the index's reads holding places |
 | [450](../../appendix/known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps) | An ordered page of entries is counted in no scan class's pages or steps | Open, Low |
-| [451](../../appendix/known-issues.md#451-the-bench-records-a-clients-ordered-page-with-no-time-under-its-clients-first-member) | The bench records an ordered page with no time, under its client's first member | Open, Low |
+| [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) | The bench records an ordered page with no time, under its client's first member | ~~Open, Low~~ Resolved before the exit again: each page its tablets read recorded under the member that answered it, and no client page given a time |
 
 [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone), an ordered page
 of whole rows walking each partition alone, was measured here for the first time.
@@ -401,8 +402,9 @@ M27 is delivered. These are put to the user:
   cause not traced, and nothing is judged on it.
 - **Prediction 13 is judged on `alone`, after a read of rows**, as written; `fresh` was added after the quick pass found
   `alone` reading on what the rows' walks taught, and is set beside it.
-- **The bench's ordered pages carry no time or member** (item 451), so no page time or member share of an ordered read
-  is recorded, and an ordered page of entries no scan step (item 450).
+- **The bench's ordered pages carry no time or member** (item 451, since resolved: a member, and no time, since a
+  client's answer carries none), so no page time or member share of an ordered read is recorded, and an ordered page
+  of entries no scan step (item 450).
 - **The cell's windows before a read of rows are of resident rows**, since the rows capture follows the entries capture
   with no restart, so its before is lower than the entries capture's, and its read clause is judged against that.
 - **The in-process covering pages all ran after the driver's check**, whose whole rows taught each device its cost, so no

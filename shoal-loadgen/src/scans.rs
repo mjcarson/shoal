@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use shoal::client::scans::PageFacts;
 use shoal::client::Shoal;
 use shoal::shared::identity::{NodeId, TableId};
 use shoal::shared::placement::TABLET_COUNT;
@@ -57,7 +58,7 @@ use crate::driver::{ArmClock, ArmOutcome};
 use crate::progress::{BenchEvent, Progress};
 use crate::results::{SecondPhase, SecondSample};
 use crate::seed::Seeded;
-use crate::window::{OpKind, Outcome, PageFigures, Window};
+use crate::window::{OpKind, Outcome, PageFigures, PageTimes, ScanWindow, Window};
 
 /// The name a scan's pages are recorded under among a window's kinds
 pub const SCAN_KIND: &str = "scan";
@@ -118,8 +119,10 @@ const TOPOLOGY_WAIT: Duration = Duration::from_secs(5);
 /// it looks at the clock again
 const QUEUE_WAIT: Duration = Duration::from_millis(50);
 
-/// The entries or rows an ordered arm counts as one page of its scan (F168)
-const ORDERED_PAGE: usize = 256;
+/// The entries or rows an ordered arm takes from its scan at a time, the wait for each one of its `scan` operations
+/// (F168); a take, never a page, since its scan merges its tablets' pages, each of which is recorded as the page it
+/// was ([item 451](../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md))
+const ORDERED_TAKE: usize = 256;
 
 /// A scan arm: one table scanned whole, or one bucket listed whole, again and again, with this many
 /// pages in flight
@@ -840,9 +843,12 @@ where
         client_end(started, true, pages, read, None)
     }
 
-    /// Read one placement value of a declared table whole through a client's ordered scan, a page of its entries or
-    /// rows at a time, each recorded in the arm's windows, and say whether it was read to its end before the arm's
-    /// clock ran out
+    /// Read one placement value of a declared table whole through a client's ordered scan, a take of its entries or
+    /// rows at a time, and say whether it was read to its end before the arm's clock ran out
+    ///
+    /// Each take's wait is one of the arm's `scan` operations, and each page its tablets read is recorded as a scan's
+    /// page under the member that answered it, with no time, which a client's answer does not carry
+    /// ([item 451](../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md)).
     ///
     /// # Arguments
     ///
@@ -852,8 +858,8 @@ where
     /// * `started` - When the read this is part of began
     /// * `clock` - The arm's clock
     /// * `seconds` - The arm's windows
-    /// * `pages` - The pages read so far, added to
-    /// * `read` - The entries or rows read so far, added to
+    /// * `pages` - The pages its tablets read so far, added to
+    /// * `read` - The entries or rows handed out so far, added to
     ///
     /// # Errors
     ///
@@ -883,41 +889,47 @@ where
             Ok(running) => running,
             Err(error) => return Err(format!("{query} could not start: {error:?}")),
         };
+        // what each page its tablets read was, kept so each is recorded under the member that answered it
+        running.keep_page_facts();
         let kind = OpKind::Supplied(Arc::from(SCAN_KIND));
-        let alone = self.alone();
-        let mut bytes = 0u64;
+        // who answered each page, judged once its start has heard the client's first map
+        let names = self.page_names(&client, table);
+        let (mut asked_again, mut refused) = (0u64, 0u64);
         loop {
             // a scan stopped part way is dropped, which cancels the pages it has in flight
             if !clock.live() {
                 return Ok(false);
             }
             let asked = Instant::now();
-            match running.next_page(ORDERED_PAGE).await {
+            let taken = running.next_page(ORDERED_TAKE).await;
+            let waited = asked.elapsed();
+            // the pages its tablets read for it, a take that failed or found the end included, and what the scan asked
+            // again and what its copies refused since the take before
+            let read_pages = running.take_page_facts();
+            let stats = running.stats();
+            let again = stats.asked_again.saturating_sub(asked_again);
+            let refusals = stats.refused.saturating_sub(refused);
+            (asked_again, refused) = (stats.asked_again, stats.refused);
+            // a take hands out at least one entry or row, so the read's first is the one before which none was
+            let first = *read == 0 && matches!(taken, Some(Ok(_)));
+            record(seconds, clock, |window| {
+                if matches!(taken, Some(Ok(_))) {
+                    window.record(&kind, Outcome::Ok(waited));
+                }
+                let scan = window.scan_mut();
+                for page in &read_pages {
+                    scan.page(&names.member(&page.facts), &names.figures(&page.facts, page.rows, page.bytes));
+                }
+                count_asked_again(scan, again, refusals);
+                if first {
+                    scan.first_page_us.push(micros(started.elapsed()));
+                }
+            });
+            *pages += read_pages.len() as u64;
+            match taken {
                 None => return Ok(true),
                 Some(Err(error)) => return Err(format!("a page of {query} was refused: {error:?}")),
-                Some(Ok(page)) => {
-                    let waited = asked.elapsed();
-                    let stats = running.stats();
-                    let count = page.len() as u64;
-                    let figures = PageFigures {
-                        partitions: count,
-                        rows: count,
-                        bytes: stats.bytes.saturating_sub(bytes),
-                        ..PageFigures::default()
-                    };
-                    bytes = stats.bytes;
-                    let first = *pages == 0;
-                    record(seconds, clock, |window| {
-                        window.record(&kind, Outcome::Ok(waited));
-                        let scan = window.scan_mut();
-                        scan.page(&alone, &figures);
-                        if first {
-                            scan.first_page_us.push(micros(started.elapsed()));
-                        }
-                    });
-                    *pages += 1;
-                    *read += count;
-                }
+                Some(Ok(page)) => *read += page.len() as u64,
             }
         }
     }
@@ -1499,6 +1511,26 @@ where
         self.members.first().map_or_else(|| "alone".to_string(), |member| member.name.clone())
     }
 
+    /// Who answered a client's pages of a table: every member's name by its node, and the routes the client has
+    /// heard, which a scan reads once its start has heard the client's first map
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The client the scan's pages go through
+    /// * `table` - The table, by name
+    fn page_names(&self, client: &Shoal<S>, table: &str) -> PageNames {
+        PageNames {
+            names: self
+                .members
+                .iter()
+                .filter_map(|member| member.node.map(|node| (node, member.name.clone())))
+                .collect(),
+            alone: self.alone(),
+            routes: client.topology().as_ref().and_then(RouteTable::from_frame),
+            table: TableId::of(table),
+        }
+    }
+
     /// Read a client's scan to its end page by page, recording each page under the member that answered it
     /// and whether it led most of the tablets it read
     ///
@@ -1526,16 +1558,8 @@ where
         S: Sync,
     {
         let kind = OpKind::Supplied(Arc::from(SCAN_KIND));
-        // each member's name by its node, and the routes its leaders are judged by
-        let names: BTreeMap<NodeId, String> = self
-            .members
-            .iter()
-            .filter_map(|member| member.node.map(|node| (node, member.name.clone())))
-            .collect();
-        let alone = self.alone();
-        let table_id = TableId::of(table);
-        // the leaders a page is judged by, read once its start has heard the client's first map
-        let routes = client.topology().as_ref().and_then(RouteTable::from_frame);
+        // who answered each page, judged once its start has heard the client's first map
+        let names = self.page_names(client, table);
         let (mut pages, mut rows, mut bytes) = (0u64, 0u64, 0u64);
         let (mut refused, mut asked_again) = (0u64, 0u64);
         loop {
@@ -1559,34 +1583,10 @@ where
                     let waited = asked.elapsed();
                     let stats = running.stats();
                     let read = rows_of(&page);
-                    // the member that answered it, and whether it led most of the tablets it read
-                    let member = facts.node.map_or_else(
-                        || alone.clone(),
-                        |node| names.get(&node).cloned().unwrap_or_else(|| node.to_string()),
-                    );
-                    let led = match (&routes, facts.node) {
-                        (Some(routes), Some(node)) => {
-                            let leading = facts
-                                .tablets
-                                .iter()
-                                .filter(|read| {
-                                    routes
-                                        .leader(table_id, usize::from(read.tablet))
-                                        .is_some_and(|leader| leader.node == node)
-                                })
-                                .count();
-                            leading * 2 > facts.tablets.len()
-                        }
-                        _ => false,
-                    };
-                    // its rows, which its partitions are counted as, as its end counts them
-                    let figures = PageFigures {
-                        partitions: read,
-                        rows: read,
-                        bytes: stats.bytes.saturating_sub(bytes),
-                        led,
-                        ..PageFigures::default()
-                    };
+                    // the member that answered it and its rows, which its partitions are counted as, as its end counts
+                    // them, and whether it led most of the tablets it read
+                    let member = names.member(&facts);
+                    let figures = names.figures(&facts, read, stats.bytes.saturating_sub(bytes));
                     // what the scan asked again and what its copies refused since the page before
                     let again = stats.asked_again.saturating_sub(asked_again);
                     let refusals = stats.refused.saturating_sub(refused);
@@ -1595,14 +1595,7 @@ where
                         window.record(&kind, Outcome::Ok(waited));
                         let scan = window.scan_mut();
                         scan.page(&member, &figures);
-                        scan.shed += again;
-                        if refusals > 0 {
-                            scan.waited += refusals;
-                            *scan.waits.entry("Refused".to_string()).or_default() += refusals;
-                            scan.wait_samples
-                                .entry("Refused".to_string())
-                                .or_insert_with(|| "a copy refused a tablet, which was asked of another".to_string());
-                        }
+                        count_asked_again(scan, again, refusals);
                         if pages == 0 {
                             scan.first_page_us.push(micros(started.elapsed()));
                         }
@@ -1881,11 +1874,102 @@ fn figures_of(answer: &WalkAnswer) -> PageFigures {
         resident: u64::from(answer.resident),
         archived: u64::from(answer.archived),
         reprobed: u64::from(answer.reprobed),
-        held_us: answer.held_us,
-        read_us: answer.read_us,
-        queued_us: answer.queued_us,
-        paced_us: answer.paced_us,
+        // a walk's answer says how long it held and read, as a client's page's never does
+        times: Some(PageTimes {
+            held_us: answer.held_us,
+            read_us: answer.read_us,
+            queued_us: answer.queued_us,
+            paced_us: answer.paced_us,
+        }),
         led: answer.led == Some(true),
+    }
+}
+
+/// Who answered a client's pages, read off the facts each page carries: a member by its node, and whether it led most
+/// of the tablets a page read by the route table the scan's start heard ([F154](../../docs/src/features/bench-client-scans.md),
+/// [item 451](../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md))
+struct PageNames {
+    /// Each member's name by its node
+    names: BTreeMap<NodeId, String>,
+    /// The name a page asked of the client's endpoints is recorded under: the first member's
+    alone: String,
+    /// The leaders a page is judged by, none on a node alone
+    routes: Option<RouteTable>,
+    /// The table the pages read
+    table: TableId,
+}
+
+impl PageNames {
+    /// The member that answered a page: its node's name, or the node itself for one no member names, or the first
+    /// member's for a page asked of the client's endpoints
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - What the page was
+    fn member(&self, facts: &PageFacts) -> String {
+        facts.node.map_or_else(
+            || self.alone.clone(),
+            |node| self.names.get(&node).cloned().unwrap_or_else(|| node.to_string()),
+        )
+    }
+
+    /// Whether the member that answered a page was the preferred leader of most of the tablets it read
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - What the page was
+    fn led(&self, facts: &PageFacts) -> bool {
+        let (Some(routes), Some(node)) = (&self.routes, facts.node) else {
+            return false;
+        };
+        // the tablets it read whose preferred leader is the node it was asked of
+        let leading = facts
+            .tablets
+            .iter()
+            .filter(|read| {
+                routes
+                    .leader(self.table, usize::from(read.tablet))
+                    .is_some_and(|leader| leader.node == node)
+            })
+            .count();
+        leading * 2 > facts.tablets.len()
+    }
+
+    /// What a client's page held, as a scan's window counts it: its rows, which its partitions are counted as, its
+    /// bytes and whether its member led, and no time, which a client's answer does not carry
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - What the page was
+    /// * `rows` - The rows it handed out or counted
+    /// * `bytes` - Its answer's bytes, as its scan counts them
+    fn figures(&self, facts: &PageFacts, rows: u64, bytes: u64) -> PageFigures {
+        PageFigures {
+            partitions: rows,
+            rows,
+            bytes,
+            led: self.led(facts),
+            ..PageFigures::default()
+        }
+    }
+}
+
+/// Count what a client's scan asked again and what its copies refused since its last page was recorded, as a walk's
+/// sheds and waits are counted (F154)
+///
+/// # Arguments
+///
+/// * `scan` - The scan's window
+/// * `again` - The pages it asked again
+/// * `refusals` - The tablets its copies refused, each asked of another
+fn count_asked_again(scan: &mut ScanWindow, again: u64, refusals: u64) {
+    scan.shed += again;
+    if refusals > 0 {
+        scan.waited += refusals;
+        *scan.waits.entry("Refused".to_string()).or_default() += refusals;
+        scan.wait_samples
+            .entry("Refused".to_string())
+            .or_insert_with(|| "a copy refused a tablet, which was asked of another".to_string());
     }
 }
 

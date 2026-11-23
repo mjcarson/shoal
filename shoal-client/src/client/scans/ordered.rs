@@ -16,7 +16,12 @@
 //!
 //! **A checkpoint names the last encoding handed out**: every tablet not finished goes on past it, its
 //! tablet's bytes and the rest of the encoding, so a scan resumed from it hands out exactly what is left.
+//!
+//! **A page's facts are its tablet's page's own**: where that one page was asked and what it handed out, kept
+//! only once a caller asks to keep them, so a scan whose caller never takes them holds none
+//! ([item 451](../../../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md)).
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use rkyv::bytecheck::CheckBytes;
@@ -40,11 +45,26 @@ use shoal_proto::shared::scan_lanes::Prefer;
 use shoal_proto::shared::traits::{QuerySupport, RkyvSupport, ShoalProjection, ShoalTableSupport};
 use uuid::Uuid;
 
-use super::{PageReader, Scan, ScanOf, ScanStats};
+use super::{PageFacts, PageReader, Scan, ScanOf, ScanStats};
 use crate::client::Shoal;
 
 /// An entry or a row an ordered page handed out, beside its encoding, which the merge orders by
 type Keyed<T> = (Vec<u8>, T);
+
+/// One page a tablet of an ordered scan read, for a tool that records where an ordered scan's pages were
+/// answered ([item 451](../../../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md))
+///
+/// An ordered scan hands out its tablets' entries merged, so what it hands out at a time is no one page; each of
+/// these is one tablet's page, as the scan of that tablet read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderedPageFacts {
+    /// What the page was: the node it was asked of, when, and the tablet it read
+    pub facts: PageFacts,
+    /// The entries or rows it handed out
+    pub rows: u64,
+    /// The bytes its answer's body held, as its scan counts them
+    pub bytes: u64,
+}
 
 /// An ordered scan about to be started: what it reads, and how its pages are asked
 pub struct OrderedBuilder<'a, S: QuerySupport, T> {
@@ -294,7 +314,9 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
             tablets.push(TabletStream {
                 tablet,
                 scan: stream,
+                rest: VecDeque::new(),
                 head: None,
+                read: Vec::new(),
                 done: false,
             });
         }
@@ -313,6 +335,8 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
             handed: 0,
             done: false,
             failed: None,
+            keep_facts: false,
+            kept: Vec::new(),
         })
     }
 }
@@ -323,10 +347,56 @@ struct TabletStream<'a, S: QuerySupport, T> {
     tablet: u16,
     /// Its scan, over the one tablet
     scan: Scan<'a, S, Keyed<T>>,
+    /// The rest of the page its scan handed out last, behind its head, in order
+    rest: VecDeque<Keyed<T>>,
     /// The next it handed out, not yet handed on
     head: Option<Keyed<T>>,
+    /// The pages its scan handed out since the merge last took them, with what each was
+    read: Vec<OrderedPageFacts>,
     /// Whether its scan has handed out everything
     done: bool,
+}
+
+impl<S: QuerySupport + Sync, T> TabletStream<'_, S, T> {
+    /// Put its next in hand: the next of the page it holds, or of its scan's next page, or nothing once its
+    /// scan has handed out everything
+    ///
+    /// # Errors
+    ///
+    /// Whatever ended its scan, by name.
+    async fn fill(&mut self) -> Result<(), Errors> {
+        loop {
+            // the rest of the page it holds first
+            if let Some(item) = self.rest.pop_front() {
+                self.head = Some(item);
+                return Ok(());
+            }
+            // its scan's next page whole, with what it was, its bytes its scan's count moved by over it: a scan of one
+            // tablet asks its next page only once the one before is answered, so the move is that page's alone
+            let before = self.scan.stats().bytes;
+            match self.scan.next_page_with_facts().await {
+                Some(Ok((items, facts))) => {
+                    self.read.push(OrderedPageFacts {
+                        facts,
+                        rows: items.len() as u64,
+                        bytes: self.scan.stats().bytes.saturating_sub(before),
+                    });
+                    // a page that handed out nothing is read past to the next
+                    self.rest = items.into();
+                }
+                Some(Err(error)) => return Err(error),
+                None => {
+                    self.done = true;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Whether it has nothing more to hand on: its scan has handed out everything and the merge took all of it
+    fn finished(&self) -> bool {
+        self.done && self.head.is_none() && self.rest.is_empty()
+    }
 }
 
 /// A running ordered scan: its tablets' scans, merged by their entries' encodings
@@ -355,6 +425,10 @@ pub struct OrderedStream<'a, S: QuerySupport, T> {
     done: bool,
     /// An error a page met after it gathered some, handed out by the next call (Resolved #439)
     failed: Option<Errors>,
+    /// Whether what each of its tablets' pages was is kept for its caller to take (item 451)
+    keep_facts: bool,
+    /// What each page its tablets read was, since its caller last took them; empty unless kept
+    kept: Vec<OrderedPageFacts>,
 }
 
 impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
@@ -376,22 +450,20 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
             .tablets
             .iter_mut()
             .filter(|tablet| tablet.head.is_none() && !tablet.done)
-            .map(|tablet| async move {
-                match tablet.scan.next().await {
-                    Some(Ok(item)) => {
-                        tablet.head = Some(item);
-                        Ok(())
-                    }
-                    Some(Err(error)) => Err(error),
-                    None => {
-                        tablet.done = true;
-                        Ok(())
-                    }
-                }
-            });
+            .map(TabletStream::fill);
+        let filled = futures::future::join_all(waits).await;
+        // the pages they read meanwhile, kept for a caller that asked for them and let go otherwise, the
+        // pages of a fill that failed among them
+        for tablet in &mut self.tablets {
+            if self.keep_facts {
+                self.kept.append(&mut tablet.read);
+            } else {
+                tablet.read.clear();
+            }
+        }
         // a tablet whose scan failed ends the scan: its scan has ended, and would read as finished next
         // (Resolved #439)
-        if let Some(error) = futures::future::join_all(waits).await.into_iter().find_map(Result::err) {
+        if let Some(error) = filled.into_iter().find_map(Result::err) {
             self.done = true;
             return Some(Err(error));
         }
@@ -437,8 +509,8 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
                     *at = (*at).max(floor.boundary);
                 }
             }
-            // a tablet whose scan is done and whose next was handed on is finished
-            if !(tablet.done && tablet.head.is_none()) {
+            // a tablet whose scan is done and whose every entry was handed on is finished
+            if !tablet.finished() {
                 unfinished.insert(tablet.tablet);
             }
         }
@@ -507,6 +579,24 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
     #[must_use]
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Keep what each page its tablets' scans read was, from here on, until it is taken
+    /// ([item 451](../../../../docs/src/appendix/resolved/ordered-pages-recorded-by-tablet.md))
+    ///
+    /// For a tool that records where an ordered scan's pages were answered: each is kept until
+    /// [`OrderedStream::take_page_facts`] takes it, so a caller that keeps them takes them as it reads.
+    pub fn keep_page_facts(&mut self) {
+        self.keep_facts = true;
+    }
+
+    /// What each page its tablets' scans read was since this was last taken, tablet by tablet and each tablet's in the
+    /// order it read them: none unless [`OrderedStream::keep_page_facts`] asked for them
+    ///
+    /// A page is read when the merge needs its tablet's next, so a call of `next` or `next_page` may read
+    /// several pages, or none, and the last pages of its tablets may be read ahead of what it hands out.
+    pub fn take_page_facts(&mut self) -> Vec<OrderedPageFacts> {
+        std::mem::take(&mut self.kept)
     }
 
     /// What its tablets' scans have done, summed
