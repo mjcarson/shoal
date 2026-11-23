@@ -13,9 +13,9 @@
 //! looked up as a function in the whole workspace.
 //!
 //! Since M22 the scans plan's tables are too ([F122](../../docs/src/features/scan-oracle.md)), against
-//! `future-work/scans/milestones.md` and M22 to M28, a name once across all three parts. Its tables
-//! put the gate second (`| Test | Gate | Proves |`) where the others put the milestone third, so a
-//! table's milestone column is read from its header.
+//! `future-work/scans/milestones.md` and M22 to M28 (and M40 since W43), a name once across all
+//! three parts. Its tables put the gate second (`| Test | Gate | Proves |`) where the others put
+//! the milestone third, so a table's milestone column is read from its header.
 //!
 //! A row whose test is a run on the lab rather than a function says so in its *Proves* cell with
 //! `**Lab exit**` and links the page that records the run; once its milestone is delivered it is
@@ -62,10 +62,12 @@ const OBJECT_STORAGE: Chapter = Chapter {
     umbrellas: &[],
 };
 
-/// Scans, W1 to W42 of the future work's scans plan, gated by M22 to M28
+/// Scans, W1 to W43 of the future work's scans plan, gated by M22 to M28 and, since W43, M40
+///
+/// M29 to M39 are the volumes' and the filesystem's, whose plans hold no acceptance tables yet.
 const SCANS: Chapter = Chapter {
     dir: "future-work/scans",
-    milestones: &["M22", "M23", "M24", "M25", "M26", "M27", "M28"],
+    milestones: &["M22", "M23", "M24", "M25", "M26", "M27", "M28", "M40"],
     umbrellas: &[],
 };
 
@@ -499,7 +501,7 @@ fn object_acceptance_tables_name_real_tests_and_valid_gates() {
 /// delivered, and a gate on its milestones page (M22's row, F122)
 ///
 /// The plan's tables are held to the other two parts' rules: a test is named once across all
-/// three, a row names one of M22 to M28 and that gate's section names the row's page, and every
+/// three, a row names one of M22 to M28 or M40 and that gate's section names the row's page, and every
 /// test a delivered gate names is a function in the workspace. A table's gate is its second column.
 #[test]
 fn scan_acceptance_tables_name_real_tests_and_valid_gates() {

@@ -237,15 +237,19 @@ since places by level are served in turn. Both are among M27's fixes.
 
 ## Acceptance tests
 
-| Test | Where | Gate |
+The names are the rows' until M40's design names its tests. A row of the lab's is an exit, not a function: its
+*Proves* cell links the page that records its run once there is one, by [Resolved #360](../../appendix/resolved/lab-exit-rows.md)'s
+rule.
+
+| Test | Gate | Proves |
 | --- | --- | --- |
-| The reference cell within W7's budget beside a whole scan at Bulk, on every lab host | The lab | **Lab exit** |
-| A whole scan alone at Bulk reads at least three quarters of its rate with no pace | The lab | **Lab exit** |
-| A Critical get's p99 beside Standard gets at saturation within its p99 alone | The lab | **Lab exit** |
-| A rebuild and a scrub finish under Standard load at saturation, their floor held | The lab | **Lab exit** |
-| A request naming Critical without its grant is refused by name | Integration | M40 |
-| A node built before levels answers a request naming one at its kind's default | Integration | M40 |
-| Every I/O on a device is counted at its level, a WAL's syncs among them | Unit | M40 |
+| `the_reference_cell_holds_its_budget_beside_a_bulk_scan` | M40 | The reference cell within W7's budget beside a whole scan at Bulk, on every lab host. **Lab exit**, its record not yet run |
+| `a_bulk_scan_alone_reads_near_its_unpaced_rate` | M40 | A whole scan alone at Bulk reads at least three quarters of its rate with no pace. **Lab exit**, its record not yet run |
+| `a_critical_get_holds_its_p99_beside_standard_gets` | M40 | A Critical get's p99 beside Standard gets at saturation within its p99 alone. **Lab exit**, its record not yet run |
+| `a_rebuild_and_a_scrub_finish_under_standard_load` | M40 | A rebuild and a scrub finish under Standard load at saturation, their floor held. **Lab exit**, its record not yet run |
+| `a_critical_request_without_its_grant_is_refused` | M40 | An integration test: a request naming Critical without its grant is refused by name |
+| `a_node_before_levels_runs_a_named_one_at_its_default` | M40 | An integration test: a node built before levels answers a request naming one at its kind's default |
+| `every_io_on_a_device_is_counted_at_its_level` | M40 | A unit test: every I/O on a device is counted at its level, a WAL's syncs among them |
 
 ## Questions for Q63
 

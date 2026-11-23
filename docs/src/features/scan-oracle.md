@@ -57,7 +57,8 @@ real cluster: the test records what it was told and the ledger judges it.
   a page, each write's token kept; the history goes to the oracle, and a failure leaves it as JSON
   under `CARGO_TARGET_TMPDIR` to replay.
 - **The acceptance check** (`shoal-bench/tests/acceptance_tables.rs`) reads the scans plan's tables
-  beside the other two parts', against `future-work/scans/milestones.md` and M22 to M28, a table's
+  beside the other two parts', against `future-work/scans/milestones.md` and M22 to M28 (and M40, latency levels,
+  since 2026-11-23), a table's
   milestone column read from its header (`milestone_column`), since the plan's tables put the gate
   second.
 
