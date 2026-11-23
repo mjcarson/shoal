@@ -125,7 +125,9 @@ cargo run -p shoal-model --release --example stripe_search -- report target/lab/
 # development host (the fencing failure filed as item 100 was a race of the clone's own, since
 # resolved). Every glommio process a user runs shares that user's 8 MiB of locked memory, which
 # io_uring charges each ring and registered buffer to: never run two glommio test binaries at once,
-# and kill a hung one before the next run, or a store's start is refused *Cannot allocate memory*. The
+# and kill a hung one before the next run, or a store's start is refused *Cannot allocate memory*
+# (since glommio 25d2c35 the refusal names RLIMIT_MEMLOCK and how to raise it, as getting-started/building.md does;
+# europa's logins have it unlimited since 2026-11-23, /etc/security/limits.d/90-shoal-memlock.conf). The
 # object lane's tests register 64 KiB a store for it, since six of them at once spent 8 MiB alone SHOAL_CHILD_LOG wants an absolute path - a child runs in its own directory, and an empty value logs nothing since M23 (before, it logged into `shoal/`) - and a
 # targeted run: one suite run under it wrote 54 GB and failed twenty-two tests on the I/O
 cargo test -p shoal --test cluster_fixture -- --test-threads 6

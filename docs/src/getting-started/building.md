@@ -116,6 +116,37 @@ Because tests spawn real per-core executors, they are sensitive to the machine's
 cluster fixture in `shoal/tests/cluster/` ([F36](../features/cluster-harness.md)) additionally
 allocates whole physical cores per child and records when the machine is too small to isolate them.
 
+### `Cannot allocate memory`: the locked-memory limit
+
+**Every glommio executor locks memory for its io_uring rings and registered buffers against the
+locked-memory limit of the user that runs it** (`RLIMIT_MEMLOCK`), and every executor that user
+runs shares it. Ubuntu gives a login 8 MiB. A test binary at its default thread count, such as
+`cargo test -p shoal-core --lib` at 32 threads, or two glommio test binaries at once, can spend it,
+and the next executor's start is refused:
+
+```text
+io_uring could not create the main ring: Cannot allocate memory (os error 12). io_uring charges what it locks for
+its rings and registered buffers to the locked memory of the user that makes them (RLIMIT_MEMLOCK, 8192 KiB now), ...
+```
+
+Before glommio's `25d2c35` the error was a bare `Os { code: 12, kind: OutOfMemory, message:
+"Cannot allocate memory" }` from `LocalExecutor::default()`, or a store's start refused with it.
+Which tests fail depends on timing, so a run can pass once and fail the next. **Raise the limit,
+on Ubuntu:**
+
+```bash
+ulimit -l                                                    # the limit now, in KiB
+sudo prlimit --pid $$ --memlock=unlimited:unlimited          # this shell and what it starts, at once
+echo "$USER - memlock unlimited" | sudo tee /etc/security/limits.d/90-memlock.conf
+                                                             # every later login (pam_limits); log in again
+```
+
+A shell started before the `limits.d` file keeps its old limit until you log in again; `prlimit` on
+the shell, or on the program the tests run under, raises it now. A systemd unit takes
+`LimitMEMLOCK=infinity`, which every node `shoaladm` deploys has (`deploy/unit.rs`). Where the limit
+cannot be raised, run fewer executors at once: `cargo test -- --test-threads 6`, and one glommio
+test binary at a time.
+
 ## Features
 
 | Crate | Feature | Effect |
