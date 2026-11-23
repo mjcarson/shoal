@@ -102,8 +102,9 @@ did.
 
 ## Still open
 
-- **One merge runs at a time**, so a merge of a high level holds every smaller one, and runs of level 0 pile up
-  behind it. See [item 448](../known-issues.md).
+- ~~**One merge runs at a time**, so a merge of a high level holds every smaller one, and runs of level 0 pile up
+  behind it. See [item 448](../known-issues.md).~~ Merges of different levels run at once since
+  [Resolved #448](order-index-merges-a-level-at-once.md), one a level, and a commit at a full manifest waits for one.
 - **An index written before the fix keeps the runs it stranded** below a fall. Only lab indexes and test indexes
   were written so.
 

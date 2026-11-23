@@ -63,7 +63,9 @@ cargo test -p shoal-bench --features hotpath --test hotpath_profile
 # and the engine's futures keep four of room under the compiler's query depth of 128 with hotpath
 # on: every nested future is four layout frames, `hotpath` adds one future to each method, and
 # the hotpath build stopped compiling once F76's index write sat under the map's commit (item
-# 229). A chain that creeps back toward 128 fails these two before it fails a build
+# 229). A chain that creeps back toward 128 fails these two before it fails a build. Run them after
+# any change to the engine's storage: they found the hotpath build broken since F165, a constant put
+# between `measure_all` and its impl block (Resolved #452), and the bench schema at 105 to 112
 cargo rustc -p shoal-core --lib --features hotpath --profile=check -- -Z crate-attr='recursion_limit="112"'
 cargo rustc -p shoal-bench --lib --features hotpath --profile=check -- -Z crate-attr='recursion_limit="112"'
 # and the device store's load beside a server (F85, which removed X9's `x9` feature it replaces),
@@ -1961,10 +1963,18 @@ cargo test -p shoal-client --lib a_spreads_tablets_share_their_pages
 cargo test -p shoal --test ordered_pages -- an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on \
     an_ordered_page_its_device_holds_back_ends_short
 # and an order index's merges beside its commits (Resolved #447): the lowest level that has four adjacent runs merges
-# its oldest four, so a commit landing under a merge strands no run and levels never fall; item 448, one merge at a
-# time letting commits pile up past a manifest's 256 runs behind a large one, is open
+# its oldest four, so a commit landing under a merge strands no run and levels never fall; ~~item 448, one merge at a
+# time letting commits pile up past a manifest's 256 runs behind a large one, is open~~
 cargo test -p shoal-core --lib -- order_index::merge::tests::commits_landing_during_a_merge_strand_no_run \
     order_index::tests::a_commit_during_a_merge_strands_no_run
+# and merges of different levels at once (Resolved #448): one a level, a level a merge reads passed over whole, each a
+# task of its own (`OrderIndex::start_merges`, `end_merges`), its stretch reserved and given back on every way out; a
+# commit at a full manifest merges or waits for one before it seals anything (`hold_for_room`), and goes on when
+# nothing can lower its runs. A test's gate holds a merge of a level before its install (`gate_merges`)
+cargo test -p shoal-core --lib -- order_index::merge::tests::one_merge_a_level_holds_the_runs_down \
+    order_index::tests::a_commit_under_a_large_merge order_index::tests::a_commit_past_a_full_manifest \
+    order_index::tests::a_commit_with_nothing_to_merge order_index::tests::a_merge_dropped_or_failed \
+    order_index::tests::merges_of_two_levels_run_at_once
 # and the bench's ordered kind (F168): `--order-tables <Table>` arms `order/{Table}[/rows][/c{n}]/none` of ordered scans of
 # one placement value after another, drawn from the preload's rows (`DatasetRow::placement_clause`, `ShqlLiteral`,
 # `TableSource::placements`), `--order-rows` for whole rows; the `scan` event reads a declared table in order. bench-dataset's

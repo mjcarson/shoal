@@ -44,9 +44,11 @@ product's code and judge it through a lab branch.
   (`resume`).
 - **`commit(Through)`** writes every map at or below a generation, or all of them, into a run. It returns only once
   the run and a manifest naming it are durable.
-- **`merge_due()`** runs one merge the rule asks for, if any.
+- **`merge_due()`** runs one merge the rule asks for, if any, of a stretch no merge under way holds. Since
+  [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md) `start_merges` starts every one the rule allows, each a task
+  of its own, and `end_merges` waits for them.
 - **`figures()`** counts the index's commits, merges, rewrites, runs, open generations, delta bytes, page reads and
-  yields. **`close()`** closes every file.
+  yields, and since Resolved #448 the merges under way and the commits that waited for room. **`close()`** closes every file.
 
 ## Design choices
 
@@ -100,7 +102,9 @@ product's code and judge it through a lab branch.
     and the newest four were then never the four its install left.
   - An entry is rewritten once a level, about log4 of its commits: 3.0 times over 64 commits of one size, 5.7 over
     10,000.
-  - An index holds at most three runs a level.
+  - An index holds ~~at most three runs a level~~ about three runs a level, beside the runs a merge of their level
+    under way leaves behind it: merges of different levels run at once, one a level, since
+    [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md).
   - Removals are dropped only by a merge that makes the oldest run.
 - **A merge walks its inputs where they lie.**
   - Each input is read 64 KiB at a time, the next block's read in flight on a task of its own while the last is
@@ -221,9 +225,11 @@ product's code and judge it through a lab branch.
 - **More yields for the same work.** A step that ends before a unit it has no room for ends sooner: titan's commits
   and merge took 31% more polls in F162's timing, and 3 to 7% more cpu an entry.
 - **A merge is unpaced.** It reads its inputs as fast as its device answers, as F76's merges do.
-- **One merge runs at a time.** A merge of a high level holds every smaller one, and runs of level 0 pile up behind it
+- ~~**One merge runs at a time.** A merge of a high level holds every smaller one, and runs of level 0 pile up behind it
   past the 256 a manifest names, after which every commit is refused
-  ([item 448](../appendix/known-issues.md#448-an-order-index-merges-one-stretch-at-a-time-so-its-commits-pile-up-behind-a-large-merge-past-what-a-manifest-names)).
+  (item 448).~~ **Merges too slow for their commits hold them.** Merges of different levels run at once since
+  [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md), and a commit at a full manifest waits for one rather
+  than being refused, so where the merges cannot keep up the writes behind the commits wait.
 - **A close goes through the shard's ring.** It took 7 to 35 µs of a shard's cpu in one poll on europa and titan,
   inside every bound measured, but not off the shard.
 - **The delta is charged, not bounded.** Its bytes are counted (`figures().delta_bytes`), ~~and nothing holds a
@@ -262,6 +268,9 @@ product's code and judge it through a lab branch.
 - **The merge rule never assumes the newest run is where the last merge left off**, since merges run beside commits,
   and a merge takes four adjacent runs of one level whose older neighbour is of a higher one, so levels never fall
   ([Resolved #447](../appendix/resolved/order-index-merges-strand-no-run.md)).
+- **One merge a level at once, a level any of whose runs a merge holds passed over whole**, each merge a task of its
+  own and its stretch given back on every way out; and a commit makes room in its manifest before it seals anything
+  ([Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md)).
 
 ## Performance
 
@@ -381,6 +390,9 @@ europa and titan against this index, beside the same table placed by its whole k
 | `many_commits_rewrite_an_entry_once_a_level` (`merge.rs`) | The rule rewrites an entry more than once a level, or holds more than three runs a level |
 | `commits_landing_during_a_merge_strand_no_run` (`merge.rs`, Resolved #447) | With each merge landing a commit late, the runs pass three a level and their levels fall: 2,503 after 10,000 commits under the old rule |
 | `a_commit_during_a_merge_strands_no_run` (Resolved #447) | A commit under a merge leaves four runs of level 1 never merged: five runs at rest where two are due |
+| `one_merge_a_level_holds_the_runs_down` (`merge.rs`, [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md)) | `plan` takes no held runs; or merges a level at once hold more than 32 runs at a merge speed of 16 to 140 commits' entries a commit's time, a level falls, or a commit waiting at a full manifest lets the runs past it |
+| `a_commit_under_a_large_merge_is_merged_with_its_level`, `merges_of_two_levels_run_at_once_on_tasks_of_their_own` (Resolved #448) | Four runs of level 0 beside a merge of level 1 under way are never merged until it ends, or the merges' tasks never run two levels at once and ending them does not wait |
+| `a_commit_past_a_full_manifest_waits_for_a_merge`, `a_commit_with_nothing_to_merge_goes_on_past_its_hold`, `a_merge_dropped_or_failed_gives_its_stretch_back` (Resolved #448) | The 257th commit is refused; or a commit waits for a merge that never comes; or a merge's stretch stays held after it is dropped or fails |
 | `every_flipped_byte_of_a_page_is_refused`, `a_page_whose_checksum_passes_is_still_held_to_its_bounds` (`page.rs`) | A changed page is read, or a page that passes its checksum is read past its bounds |
 | `a_page_reads_back_every_entry_where_it_lies`, `a_page_holds_an_entry_at_its_bounds` (`page.rs`) | A page loses an entry, or cannot hold one at its bounds |
 | `a_manifest_reads_back_and_refuses_what_no_save_wrote` (`manifest.rs`) | A manifest naming a run twice or past its next id is read |

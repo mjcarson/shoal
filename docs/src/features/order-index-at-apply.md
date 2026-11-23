@@ -55,8 +55,9 @@ also found [item 435](../appendix/resolved/replayed-intent-logs-compacted.md), f
   declared table's merge reads the old copy of every partition it deletes, which
   [O150](../appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole)
   skips for the rest.
-- **Merges run on a task of their own** beside the compactor, one at a time, so a cut or an install queued behind a job
-  never waits for a merge.
+- **Merges run on a task of their own** beside the compactor, ~~one at a time~~ one a level at once since
+  [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md), each a task, so a cut or an install queued behind a job
+  never waits for a merge and a large merge never holds a small one.
 - **A declared table's group never checkpoints past what it applied** (`advance_checkpoints`): a segment re-handed after
   an install merges before its replay puts the entry, and a checkpoint past the replay would lose it to a crash.
 - **The order check** (`ReplicationVerb::OrderCheck`, the fixture's `ORDER_CHECK <table>`) compares a shard's index with

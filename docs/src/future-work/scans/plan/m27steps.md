@@ -257,16 +257,29 @@ nodes:
       - unit: { text: "With each merge landing one to three commits late, 10,000 commits hold three runs a level beside those commits, no level falling", test: "shoal-core/src/server/tables/storage/fs/order_index/merge.rs::commits_landing_during_a_merge_strand_no_run", status: met }
       - unit: { text: "A commit under a merge leaves two runs at rest once every merge due is taken", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_commit_during_a_merge_strands_no_run", status: met }
   - id: "I448"
-    title: "Item 448: an order index merges one stretch at a time"
+    title: "Item 448: an order index merged one stretch at a time"
+    status: done
     needs: ["I447"]
-    docs: ["../../../appendix/known-issues.md#448-an-order-index-merges-one-stretch-at-a-time-so-its-commits-pile-up-behind-a-large-merge-past-what-a-manifest-names"]
+    docs: ["../../../appendix/resolved/order-index-merges-a-level-at-once.md"]
     description:
-      why: "A merge of a high level holds every smaller one, so commits pile up behind it past the 256 runs a manifest names, after which every commit is refused and the table's compactor ends on that shard: modelled at the exit's merge speeds within two to thirty hours."
-      what: "One merge a level at once, each of a stretch no other merge holds, the shard's merge time shared among them. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+      why: "A merge of a high level held every smaller one, so commits piled up behind it past the 256 runs a manifest names, after which every commit was refused and the table's compactor ended on that shard: modelled at the exit's merge speeds within two to thirty hours."
+      what: "Merges of different levels run at once, one a level, each a task of its own sharing the queue's time, and a commit at a full manifest merges or waits for one rather than being refused."
     acceptance:
-      - unit: "With one merge a level at once and the speed shared, a model of the exit's merge speeds, 19 to 140 commits' entries in a commit's time, holds at most 32 runs over 100,000 commits"
-      - unit: "A commit landing while a merge of a high level runs is merged with its level's runs, never held behind the large merge"
-      - integration: "An index committing faster than its largest merge holds its runs bounded and never refuses a commit"
+      - unit: { text: "With one merge a level at once and the speed shared, a model of the exit's merge speeds, 16 to 140 commits' entries in a commit's time, holds at most 32 runs over 100,000 commits: 25 to 27", test: "shoal-core/src/server/tables/storage/fs/order_index/merge.rs::one_merge_a_level_holds_the_runs_down", status: met }
+      - unit: { text: "A commit landing while a merge of a high level runs is merged with its level's runs, never held behind the large merge", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_commit_under_a_large_merge_is_merged_with_its_level", status: met }
+      - integration: { text: "An index committing faster than its merges holds its runs within a manifest and never refuses a commit", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_commit_past_a_full_manifest_waits_for_a_merge", status: met }
+      - unit: { text: "A dropped or failed merge gives its stretch back, and a commit with nothing to merge goes on past its hold", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_merge_dropped_or_failed_gives_its_stretch_back", status: met }
+      - unit: { text: "Merges of two levels run at once on tasks of their own, and ending the merges waits for both", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::merges_of_two_levels_run_at_once_on_tasks_of_their_own", status: met }
+  - id: "I452"
+    title: "Item 452: the hotpath build's attribute had moved onto a constant"
+    status: done
+    needs: ["F165"]
+    docs: ["../../../appendix/resolved/hotpath-attribute-on-its-impl.md"]
+    description:
+      why: "F165 put a constant between `fs.rs`'s `hotpath::measure_all` and the impl block it measures, so no build with `hotpath` had compiled since, and the runbook's check of the engine's future depth could not run."
+      what: "The constant sits above the attribute, the `hotpath` builds compile again, and the engine and the bench schema stand within the runbook's depth of 112."
+    acceptance:
+      - unit: { text: "shoal-core and shoal-bench compile with `hotpath` at a recursion limit of 112, the runbook's two `cargo rustc` lines: shoal-core within 96, the bench schema 105 to 112", status: met }
   - id: "I449"
     title: "Item 449: a device's scan cost a byte taught by a lone small record's read"
     needs: ["F128", "F166"]

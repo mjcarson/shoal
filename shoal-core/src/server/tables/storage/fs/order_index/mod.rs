@@ -46,7 +46,7 @@ use lru::LruCache;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -56,8 +56,8 @@ use tracing::{event, instrument, Level};
 use delta::{Cursor, DeltaTree, LeafPool};
 use filter::{key_hash, ChunkPool};
 use key::{admit, Cover, EntryRef, OrderKey, OrderValue};
-use manifest::Manifest;
-use merge::{merge_runs, plan, Budget, StepCosts, Unit};
+use manifest::{Manifest, MOST_RUNS};
+use merge::{merge_runs, plan, Budget, MergePlan, StepCosts, Unit};
 use page::{PageView, PAGE};
 use run::{corrupt, is_not_found, OrderRun, RunWriter};
 
@@ -75,6 +75,22 @@ const REMOVALS_A_RANGE: usize = 1024;
 
 /// The generations a delta holds open past which it warns that its compactions are behind (F164)
 const OPEN_GENERATIONS_WARN: u64 = 64;
+
+/// The merges an index runs at once, each a task of its own: one a level, and an index reaches sixteen levels only
+/// past 4^16 commits ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+const MERGE_TASKS: u64 = 16;
+
+/// The runs past which an index warns that its merges are behind its commits: about three a level is its rest
+const RUNS_WARN: u64 = 64;
+
+/// How long a commit waiting for room in a manifest waits for a merge under way before it looks again
+const HOLD_POLL: Duration = Duration::from_millis(1);
+
+/// How long a commit waits for room before it warns of it
+const HOLD_WARN: Duration = Duration::from_secs(1);
+
+/// The least time between two warnings of an index's runs
+const RUNS_WARN_EVERY: Duration = Duration::from_secs(10);
 
 /// The most entries a step of a commit walks of its sealed maps, whether or not they fill a page
 const STEP_ENTRIES: usize = 4096;
@@ -195,6 +211,15 @@ pub struct OrderFigures {
     pub pooled_leaves: u64,
     /// Filter chunks the pool holds for the next runs
     pub pooled_chunks: u64,
+    /// Commits that waited for a merge before they could add a run a manifest names
+    /// ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+    pub holds: u64,
+    /// How long those commits waited, nanoseconds
+    pub held_ns: u64,
+    /// Merges under way now, one a level at most
+    pub merging: u64,
+    /// The most merges under way at once
+    pub merging_max: u64,
 }
 
 /// One generation's entries not yet in a run
@@ -440,6 +465,48 @@ impl RangeCursor {
     }
 }
 
+/// A merge the rule chose, its inputs held from every other merge until it installs them or gives up
+/// ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+struct Reservation<I: Deref<Target = OrderIndex>> {
+    /// The index, borrowed by a merge a caller awaits and counted by a merge's task
+    index: I,
+    /// The stretch it merges and the level it makes
+    step: MergePlan,
+    /// Its inputs' ids, by which its stretch is given back
+    ids: [u64; FAN_IN],
+    /// Its inputs, newest first, until its merge takes them
+    inputs: Vec<Rc<OrderRun>>,
+    /// Whether it makes the oldest run, below which a removal hides nothing
+    into_oldest: bool,
+    /// Whether its stretch is still held
+    held: bool,
+}
+
+impl<I: Deref<Target = OrderIndex>> Reservation<I> {
+    /// Give its stretch back, if it still holds it, and count the merges under way again
+    fn release(&mut self) {
+        // once, by its inputs' ids
+        if !self.held {
+            return;
+        }
+        self.held = false;
+        let first = self.ids[0];
+        let merging = {
+            let mut reserved = self.index.reserved.borrow_mut();
+            reserved.retain(|(_, ids)| ids[0] != first);
+            reserved.len() as u64
+        };
+        self.index.figures.borrow_mut().merging = merging;
+    }
+}
+
+impl<I: Deref<Target = OrderIndex>> Drop for Reservation<I> {
+    /// Give its stretch back on any way out, a merge dropped under way or a task never spawned among them
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// One table's order index on one shard
 #[derive(Debug)]
 pub struct OrderIndex {
@@ -468,8 +535,18 @@ pub struct OrderIndex {
     marks: Semaphore,
     /// One install at a time: the runs computed, saved and installed together
     installs: Semaphore,
-    /// Whether a merge is under way
-    merging: Cell<bool>,
+    /// The stretches the merges under way hold, each its inputs' level and their ids: one merge a level at once, and
+    /// none taking a run another holds
+    /// ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+    reserved: RefCell<Vec<(u8, [u64; FAN_IN])>>,
+    /// A place for each merge under way, so a close waits for every one
+    merge_tasks: Rc<Semaphore>,
+    /// Whether the index is closing, after which no merge's task starts
+    closing: Cell<bool>,
+    /// The runs at which a commit waits for a merge before it adds one: a manifest's most, fewer in a test
+    hold_at: Cell<usize>,
+    /// When it last warned of its runs, held or past [`RUNS_WARN`]
+    warned_runs: Cell<Option<Instant>>,
     /// How long a step of a commit or a merge may run
     step: Cell<Duration>,
     /// What each kind of a step's units has cost, learned by its budgets and kept between them
@@ -501,6 +578,12 @@ pub struct OrderIndex {
     /// Commits a test has asked to fail once their run is written
     #[cfg(test)]
     fail_commits: Cell<u32>,
+    /// Merges a test has asked to fail once their run is written
+    #[cfg(test)]
+    fail_merges: Cell<u32>,
+    /// A gate a test shuts on merges of a level and above, each waiting before its install while it is shut
+    #[cfg(test)]
+    merge_gate: RefCell<Option<(u8, Rc<Cell<bool>>)>>,
 }
 
 impl OrderIndex {
@@ -531,7 +614,11 @@ impl OrderIndex {
             commits: Semaphore::new(1),
             marks: Semaphore::new(1),
             installs: Semaphore::new(1),
-            merging: Cell::new(false),
+            reserved: RefCell::new(Vec::new()),
+            merge_tasks: Rc::new(Semaphore::new(MERGE_TASKS)),
+            closing: Cell::new(false),
+            hold_at: Cell::new(MOST_RUNS),
+            warned_runs: Cell::new(None),
             step: Cell::new(STEP),
             costs: Cell::new(StepCosts::SEED),
             figures: RefCell::new(OrderFigures::default()),
@@ -546,6 +633,10 @@ impl OrderIndex {
             warned_open: Cell::new(None),
             #[cfg(test)]
             fail_commits: Cell::new(0),
+            #[cfg(test)]
+            fail_merges: Cell::new(0),
+            #[cfg(test)]
+            merge_gate: RefCell::new(None),
         };
         // the manifest's runs, each read back whole; one that cannot be read refuses the index
         let loaded = Manifest::load(&index.manifest_path()).await?;
@@ -1435,6 +1526,9 @@ impl OrderIndex {
     /// with nothing awaited between, so a read finds each entry in a map or a run throughout. A failure
     /// removes the run's file and leaves the maps sealed and readable for the commit that retries it.
     ///
+    /// A commit whose run would pass the runs a manifest names first waits for a merge to make room, before
+    /// it seals anything ([`OrderIndex::hold_for_room`]), so it is never refused for its index's runs.
+    ///
     /// # Arguments
     ///
     /// * `through` - The point it commits to
@@ -1449,6 +1543,8 @@ impl OrderIndex {
         // one at a time, in turn
         let _turn = self.commits.acquire_permit(1).await?;
         let started = Instant::now();
+        // room for its run in a manifest made first, by a merge, before anything is sealed (Resolved #448)
+        self.hold_for_room().await?;
         let mut budget = self.budget();
         // every open map the point covers sealed, and the entries every sealed map holds counted
         let (keys, maps) = {
@@ -1520,6 +1616,10 @@ impl OrderIndex {
             drop(figures);
             // the maps taken give their bytes back to the shard's memory
             self.settle_charge(bytes);
+            // runs far past a level's three are merges behind the commits: said, at most every ten seconds
+            if runs > RUNS_WARN && self.warn_of_runs_due() {
+                event!(Level::WARN, msg = "an order index holds many runs; its merges are behind its commits", shard = %self.shard, runs);
+            }
             sealed
         };
         let report = CommitReport {
@@ -1622,12 +1722,16 @@ impl OrderIndex {
         }
     }
 
-    /// Merge the runs the rule says are due, if any and if no merge is under way: one merge a call
+    /// Merge the runs the rule says are due, if any that no merge under way holds: one merge a call, beside any of
+    /// other levels under way
+    /// ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
     ///
-    /// The merged run replaces its inputs, found again by id wherever commits since have put them;
-    /// it is computed, saved and installed under the same lock as a commit's. A read that holds an input
+    /// The merged run replaces its inputs, found again by id wherever commits and other merges since have put
+    /// them; it is computed, saved and installed under the same lock as a commit's. A read that holds an input
     /// keeps reading it, and the input is closed once none does and its file removed after: only once the
-    /// manifest that drops it is durable, and never while it is open.
+    /// manifest that drops it is durable, and never while it is open. A merge here takes a place among the merges
+    /// under way, as a merge's task does, so a close waits for it too; with no place left, or none due, it merges
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -1635,27 +1739,131 @@ impl OrderIndex {
     /// refuses the merge with its inputs installed as they were.
     #[instrument(name = "OrderIndex::merge_due", skip_all, err(Debug))]
     pub async fn merge_due(&self) -> Result<Option<MergeReport>, ServerError> {
-        // one merge at a time
-        if self.merging.replace(true) {
-            return Ok(None);
-        }
-        let merged = self.merge_once().await;
-        self.merging.set(false);
-        merged
-    }
-
-    /// One merge the rule asks for, if it asks for one
-    async fn merge_once(&self) -> Result<Option<MergeReport>, ServerError> {
-        let started = Instant::now();
-        // the rule over the runs as they stand
-        let runs = self.runs.borrow().clone();
-        let shape: Vec<(u8, u64)> = runs.iter().map(|run| (run.level, run.entries)).collect();
-        let Some(step) = plan(&shape) else {
+        // a place among the merges under way, then a stretch no other merge holds
+        let Ok(_place) = self.merge_tasks.try_acquire_permit(1) else {
             return Ok(None);
         };
-        let inputs: Vec<Rc<OrderRun>> = runs[step.from..step.to].to_vec();
-        let into_oldest = step.to == runs.len();
-        drop(runs);
+        let Some(reserved) = Self::reserve_due(self) else {
+            return Ok(None);
+        };
+        self.merge_reserved(reserved).await
+    }
+
+    /// Start every merge the rule allows now, each a task of its own in the caller's task queue, so merges of
+    /// different levels run at once and a large one never holds a small one (Resolved #448)
+    ///
+    /// Each task, its merge installed, starts the merges that made due before it gives its place back; one that
+    /// fails starts nothing, and the next job's call tries again, so a device that refuses a merge is never asked
+    /// to write it over and over. A task is spawned into its queue, never run inside the caller: this glommio polls
+    /// a task `spawn_local` makes before the call returns, which would run a merge's first step inside the
+    /// caller's. And merges are never polled together in one future, which would hold the shard for a step of
+    /// each: tasks of one queue take its turns one step at a time, so the merges under way share its time evenly.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index
+    pub fn start_merges(index: &Rc<OrderIndex>) {
+        // none once the index is closing
+        if index.closing.get() {
+            return;
+        }
+        let queue = glommio::executor().current_task_queue();
+        loop {
+            // a place for the task, then a stretch no merge holds, both made before the task so a spawn that fails
+            // gives both back
+            let Ok(place) = index.merge_tasks.try_acquire_static_permit(1) else {
+                return;
+            };
+            let Some(reserved) = Self::reserve_due(index.clone()) else {
+                return;
+            };
+            let merge = async move {
+                let index = reserved.index.clone();
+                match index.merge_reserved(reserved).await {
+                    // the merges it made due started while it still holds its place, so a close that waits for every
+                    // place never waits for one started after it
+                    Ok(Some(_)) => OrderIndex::start_merges(&index),
+                    Ok(None) => (),
+                    Err(error) => {
+                        event!(Level::WARN, msg = "an order index merge failed; the next job's turn tries again", shard = %index.shard, ?error);
+                    }
+                }
+                drop(place);
+            };
+            match glommio::spawn_local_into(merge, queue) {
+                Ok(task) => drop(task.detach()),
+                Err(error) => {
+                    event!(Level::WARN, msg = "an order index merge could not be spawned", shard = %index.shard, ?error);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// End the index's merges: none starts from here, and every one under way is waited for to its end
+    ///
+    /// A merge under way runs on rather than being cancelled, so whatever comes after finds every run installed
+    /// or retired. Asked again, it returns at once.
+    pub async fn end_merges(&self) {
+        // no task starts from here, then every place waited for and the places closed for good
+        self.closing.set(true);
+        if let Ok(places) = self.merge_tasks.acquire_permit(MERGE_TASKS).await {
+            self.merge_tasks.close();
+            drop(places);
+        }
+    }
+
+    /// Reserve the merge the rule allows over the runs as they stand and the stretches merges under way hold, with
+    /// nothing awaited between, if it allows one
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index, as the reservation holds it
+    fn reserve_due<I: Deref<Target = OrderIndex>>(index: I) -> Option<Reservation<I>> {
+        // the rule over every run, each held or not by a merge under way
+        let (inputs, step, into_oldest) = {
+            let runs = index.runs.borrow();
+            let reserved = index.reserved.borrow();
+            let shape: Vec<(u8, u64)> = runs.iter().map(|run| (run.level, run.entries)).collect();
+            let held: Vec<bool> = runs.iter().map(|run| reserved.iter().any(|(_, ids)| ids.contains(&run.id))).collect();
+            let step = plan(&shape, &held)?;
+            (runs[step.from..step.to].to_vec(), step, step.to == runs.len())
+        };
+        // its inputs held from every other merge until it installs them or gives up, and the merges counted
+        let mut ids = [0u64; FAN_IN];
+        for (id, run) in ids.iter_mut().zip(&inputs) {
+            *id = run.id;
+        }
+        let merging = {
+            let mut reserved = index.reserved.borrow_mut();
+            reserved.push((inputs[0].level, ids));
+            reserved.len() as u64
+        };
+        let mut figures = index.figures.borrow_mut();
+        figures.merging = merging;
+        figures.merging_max = figures.merging_max.max(merging);
+        drop(figures);
+        Some(Reservation {
+            index,
+            step,
+            ids,
+            inputs,
+            into_oldest,
+            held: true,
+        })
+    }
+
+    /// Merge a reserved stretch into one run of the next level and install it in the stretch's place, the
+    /// stretch given back as it installs, or on whatever other way out it takes
+    ///
+    /// # Arguments
+    ///
+    /// * `reserved` - The merge, its inputs held
+    async fn merge_reserved<I: Deref<Target = OrderIndex>>(&self, mut reserved: Reservation<I>) -> Result<Option<MergeReport>, ServerError> {
+        let started = Instant::now();
+        // the stretch and what it makes, its inputs taken
+        let (step, into_oldest) = (reserved.step, reserved.into_oldest);
+        let inputs = std::mem::take(&mut reserved.inputs);
         // the merged run, sized by its inputs
         let keys: u64 = inputs.iter().map(|run| run.entries).sum();
         let pages: usize = inputs.iter().map(|run| run.pages as usize).sum::<usize>() + inputs.len();
@@ -1667,6 +1875,18 @@ impl OrderIndex {
             return Err(error);
         }
         let merged = writer.finish(&mut budget).await?.map(Rc::new);
+        // a test's merge failed here, its run written and not installed, as one whose manifest is refused is
+        #[cfg(test)]
+        if self.fail_merges.get() > 0 {
+            self.fail_merges.set(self.fail_merges.get() - 1);
+            if let Some(merged) = merged {
+                self.discard(merged, &mut budget).await;
+            }
+            return Err(ServerError::GlommioGeneric("a test failed this merge".to_string()));
+        }
+        // a test's gate on merges of this level holds it here, its run written and not installed
+        #[cfg(test)]
+        self.wait_at_gate(step.level.saturating_sub(1)).await;
         // installed in its inputs' place, saved first, in a step of its own
         budget.make_room(Unit::Turn).await;
         {
@@ -1678,8 +1898,9 @@ impl OrderIndex {
                     && current[*start..start + inputs.len()].iter().zip(&inputs).all(|(held, input)| held.id == input.id)
             });
             let Some(start) = placed else {
-                // only commits change the runs beside a merge, and they only add the newest, so this is a
-                // mistake of the index's own: the merge is let go rather than installed wrong
+                // commits only add the newest run and other merges replace only the stretches they hold, so a held
+                // stretch never moves apart: this is a mistake of the index's own, and the merge is let go rather
+                // than installed wrong
                 event!(Level::ERROR, msg = "an order index merge's inputs moved under it", shard = %self.shard);
                 if let Some(merged) = merged {
                     self.discard(merged, &mut budget).await;
@@ -1697,9 +1918,11 @@ impl OrderIndex {
                 }
                 return Err(error);
             }
-            // nothing awaited from here until its inputs are retired
+            // nothing awaited from here until its inputs are retired and its stretch given back, so the merges it
+            // makes due and a commit waiting for room see it installed at once
             let runs = next.len() as u64;
             *self.runs.borrow_mut() = Rc::new(next);
+            reserved.release();
             self.retired.borrow_mut().extend(inputs.iter().cloned());
             let mut figures = self.figures.borrow_mut();
             figures.merges += 1;
@@ -1721,8 +1944,78 @@ impl OrderIndex {
         drop(merged);
         self.reap(&mut budget).await;
         self.figures.borrow_mut().yields += budget.yields();
+        // a long merge's costs land last, over what its index's other steps learned meanwhile: all of them are
+        // learned of the same kinds on the same shard, so the last word is as good as any
         self.costs.set(budget.costs());
         Ok(Some(report))
+    }
+
+    /// Make room in a manifest for a commit's run: while the runs fill what one names, a merge no other holds
+    /// taken here, or the merges under way waited for, so a commit is never refused for its index's runs
+    /// ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+    ///
+    /// Only commits add runs and the caller holds the commits' turn, so from here to its install the runs can only
+    /// fall. Where no merge is due and none is under way nothing can lower them, and the commit goes on: runs whose
+    /// levels never fall come to that only past 86 levels. Every pass merges, waits or ends, so it never spins. It
+    /// holds the commit's job, and so the writes behind its checkpoint: the debt of merges too slow for their
+    /// commits is pushed back on the writes, where a refused commit ended the table's compactor.
+    ///
+    /// # Errors
+    ///
+    /// A merge taken here that failed, once no merge is under way to wait for.
+    async fn hold_for_room(&self) -> Result<(), ServerError> {
+        let mut held: Option<Instant> = None;
+        let mut failed: Option<ServerError> = None;
+        let mut warned = false;
+        let outcome = loop {
+            // room for one more run
+            if self.runs.borrow().len() < self.hold_at.get() {
+                break Ok(());
+            }
+            let since = *held.get_or_insert_with(|| {
+                self.figures.borrow_mut().holds += 1;
+                Instant::now()
+            });
+            // a merge no other holds taken here, until one fails: boxed, so every chain that commits is not laid out
+            // with a merge's whole chain inside it, past the compiler's query depth under `hotpath`
+            // ([Resolved #229](../../../../../../../docs/src/appendix/resolved/hotpath-build.md))
+            if failed.is_none() {
+                match Box::pin(self.merge_due()).await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => (),
+                    Err(error) => {
+                        event!(Level::WARN, msg = "an order index merge a waiting commit took failed", shard = %self.shard, ?error);
+                        failed = Some(error);
+                    }
+                }
+            }
+            // with none under way nothing lowers the runs: the commit goes on, or fails as its merge did
+            if self.reserved.borrow().is_empty() {
+                break failed.map_or(Ok(()), Err);
+            }
+            // or the merges under way waited for, said once a commit has waited a second
+            if !warned && since.elapsed() >= HOLD_WARN && self.warn_of_runs_due() {
+                warned = true;
+                let (runs, merging) = (self.runs.borrow().len(), self.reserved.borrow().len());
+                event!(Level::WARN, msg = "an order index commit waits for its merges to make room for its run", shard = %self.shard, runs, merging);
+            }
+            glommio::timer::sleep(HOLD_POLL).await;
+        };
+        // how long it waited, counted
+        if let Some(since) = held {
+            self.figures.borrow_mut().held_ns += u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
+        outcome
+    }
+
+    /// Whether a warning of the index's runs is due, at most every ten seconds, marked as given if it is
+    fn warn_of_runs_due(&self) -> bool {
+        // due if never given, or not for a while
+        let due = self.warned_runs.get().is_none_or(|last| last.elapsed() >= RUNS_WARN_EVERY);
+        if due {
+            self.warned_runs.set(Some(Instant::now()));
+        }
+        due
     }
 
     /// The id the next run takes, never taken again
@@ -1807,8 +2100,11 @@ impl OrderIndex {
     /// A file that cannot be closed, or a retired run's that cannot be removed.
     #[instrument(name = "OrderIndex::close", skip_all, err(Debug))]
     pub async fn close(&self) -> Result<(), ServerError> {
-        // no commit or install under way
+        // no merge's task starts from here, then no commit under way, every merge ended, and no install under way:
+        // the merges waited for before the install's lock is taken, which each of them takes to install
+        self.closing.set(true);
         let _turn = self.commits.acquire_permit(1).await?;
+        self.end_merges().await;
         let _install = self.installs.acquire_permit(1).await?;
         // the delta goes with the index, so nothing of it stays charged to the shard
         self.settle_charge(0);
@@ -1849,6 +2145,54 @@ impl OrderIndex {
     #[cfg(test)]
     pub fn fail_next_commits(&self, commits: u32) {
         self.fail_commits.set(commits);
+    }
+
+    /// Fail the next merges once their run is written, before the manifest names it
+    ///
+    /// # Arguments
+    ///
+    /// * `merges` - How many
+    #[cfg(test)]
+    pub fn fail_next_merges(&self, merges: u32) {
+        self.fail_merges.set(merges);
+    }
+
+    /// Have a commit wait for room at fewer runs than a manifest names
+    ///
+    /// # Arguments
+    ///
+    /// * `runs` - The runs at which a commit waits for a merge before it adds one
+    #[cfg(test)]
+    pub fn hold_commits_at(&self, runs: usize) {
+        self.hold_at.set(runs);
+    }
+
+    /// Hold every merge of a level and above before its install while a gate is shut
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The least level of the runs a held merge reads
+    /// * `shut` - Whether the gate is shut, which the test opens by setting it false
+    #[cfg(test)]
+    pub fn gate_merges(&self, level: u8, shut: Rc<Cell<bool>>) {
+        *self.merge_gate.borrow_mut() = Some((level, shut));
+    }
+
+    /// Wait while a test's gate is shut on merges of a level
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level of the runs the merge reads
+    #[cfg(test)]
+    async fn wait_at_gate(&self, level: u8) {
+        // the gate read again after every sleep, never held across one
+        loop {
+            let shut = self.merge_gate.borrow().as_ref().is_some_and(|(from, shut)| level >= *from && shut.get());
+            if !shut {
+                return;
+            }
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
     }
 }
 

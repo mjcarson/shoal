@@ -5,7 +5,10 @@
 //! quarter of it, and so rewrote every entry 4.7 to 6.2 times in 40 s; and it parsed sixteen pages at a
 //! time into owned entries, so a poll ran to a millisecond and a half. Here runs merge by tiering: four
 //! of a level into one of the next, so an entry is rewritten once a level, about log4 of the commits that
-//! made it, and an index holds at most three runs a level. A merge walks each input's pages where they
+//! made it, and an index holds about three runs a level beside those a merge of their level under way waits
+//! behind. Merges of different levels run at once, one a level
+//! ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md)), so a
+//! large merge never holds a small one. A merge walks each input's pages where they
 //! lie, reads the next 64 KiB of each ahead of its walk, copies an entry's bytes only into the page it
 //! writes, and gives the shard up before any unit of its work that what such units have cost says would
 //! carry its step past [`STEP`] ([`Budget`]).
@@ -350,21 +353,41 @@ pub struct MergePlan {
 /// and every merge after made a level fall and stranded a run, past the manifest's 256 by the thousandth
 /// commit where each merge landed a commit late.
 ///
+/// Merges run at once, one a level: a level any of whose runs a merge under way holds is passed over whole, and no
+/// stretch holding a held run is taken (item 448). Passing over only the held runs would not do: of a level's
+/// runs, a newer four merged while its oldest four do would land a run of the next level above runs of their own,
+/// and the level would fall. A level's merge under way already takes its oldest four, so every run older than them
+/// is of a higher level, and a merge of a lower level lands newer than them.
+///
 /// # Arguments
 ///
 /// * `runs` - Each run's level and entries, newest first
+/// * `held` - Whether a merge under way holds each run, by its place; a run past its end is held by none
 #[must_use]
-pub fn plan(runs: &[(u8, u64)]) -> Option<MergePlan> {
+pub fn plan(runs: &[(u8, u64)], held: &[bool]) -> Option<MergePlan> {
     // fewer than four runs merge nothing
     if runs.len() < FAN_IN {
         return None;
     }
-    // every stretch of four adjacent runs of one level from the oldest, the lowest level's oldest kept
+    // the levels a merge under way reads, each a bit
+    let held_at = |at: usize| held.get(at).copied().unwrap_or(false);
+    let mut busy = [0u64; 4];
+    for (at, (level, _)) in runs.iter().enumerate() {
+        if held_at(at) {
+            busy[usize::from(*level) / 64] |= 1u64 << (level % 64);
+        }
+    }
+    let merging = |level: u8| busy[usize::from(level) / 64] & (1u64 << (level % 64)) != 0;
+    // every stretch of four adjacent runs of one level no merge reads, from the oldest, the lowest level's oldest kept
     let mut chosen: Option<(u8, MergePlan)> = None;
     for from in (0..=runs.len() - FAN_IN).rev() {
         let level = runs[from].0;
         let lower = chosen.map_or(true, |(chosen_level, _)| level < chosen_level);
-        if lower && runs[from..from + FAN_IN].iter().all(|(run_level, _)| *run_level == level) {
+        if lower
+            && !merging(level)
+            && runs[from..from + FAN_IN].iter().all(|(run_level, _)| *run_level == level)
+            && !(from..from + FAN_IN).any(held_at)
+        {
             chosen = Some((
                 level,
                 MergePlan {
@@ -656,7 +679,7 @@ mod tests {
         for commits in 1..=10_000u64 {
             runs.insert(0, (0, commit));
             committed += commit;
-            while let Some(step) = plan(&runs) {
+            while let Some(step) = plan(&runs, &[]) {
                 let entries: u64 = runs[step.from..step.to].iter().map(|(_, entries)| *entries).sum();
                 merged += entries;
                 runs.splice(step.from..step.to, [(step.level, entries)]);
@@ -676,11 +699,11 @@ mod tests {
             }
         }
         // fewer than four of a level merge nothing, and four of one do
-        assert_eq!(plan(&[(0, 1); FAN_IN - 1]), None);
-        assert_eq!(plan(&[(0, 1), (0, 1), (0, 1), (1, 1)]), None);
-        assert_eq!(plan(&[(0, 1); FAN_IN]).map(|step| (step.from, step.to, step.level)), Some((0, FAN_IN, 1)));
+        assert_eq!(plan(&[(0, 1); FAN_IN - 1], &[]), None);
+        assert_eq!(plan(&[(0, 1), (0, 1), (0, 1), (1, 1)], &[]), None);
+        assert_eq!(plan(&[(0, 1); FAN_IN], &[]).map(|step| (step.from, step.to, step.level)), Some((0, FAN_IN, 1)));
         // four of a level under a newer run of a lower one merge, the oldest four of five, the lowest level first
-        let shape = |runs: &[(u8, u64)]| plan(runs).map(|step| (step.from, step.to, step.level));
+        let shape = |runs: &[(u8, u64)]| plan(runs, &[]).map(|step| (step.from, step.to, step.level));
         assert_eq!(shape(&[(0, 1), (1, 1), (1, 1), (1, 1), (1, 1), (3, 1)]), Some((1, 5, 2)));
         assert_eq!(shape(&[(1, 1); 5]), Some((1, 5, 2)));
         assert_eq!(shape(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 1), (1, 1), (1, 1), (1, 1)]), Some((0, 4, 1)));
@@ -715,7 +738,7 @@ mod tests {
                             merging = None;
                         }
                         Some(_) => break,
-                        None => match plan(&runs) {
+                        None => match plan(&runs, &[]) {
                             Some(step) => merging = Some((step, lag)),
                             None => break,
                         },
@@ -733,5 +756,103 @@ mod tests {
             }
             assert!(most <= 32, "{most} runs at the most, each merge landing {lag} commits late");
         }
+    }
+
+    /// The runs the rule leaves with merges of different levels under way at once, one a level, a commit's time of
+    /// merging shared evenly among them and each installed in its inputs' place, found by their ids wherever commits
+    /// and other merges have put them; a commit lands each commit's time, a run of one entry, and the most runs held
+    /// at once and the commits that landed are said
+    ///
+    /// # Arguments
+    ///
+    /// * `speed` - The entries every merge under way reads together in a commit's time
+    /// * `commits` - How many commits' times it runs
+    /// * `hold` - The runs at which a commit waits for a merge rather than landing, if any
+    fn levels_at_once(speed: u64, commits: u64, hold: Option<usize>) -> (usize, u64) {
+        // a commit's time of one merge's work in units every count of merges up to sixteen divides
+        const SCALE: u64 = 720_720;
+        // the runs newest first as their id, level, entries and whether a merge holds them, and each merge under way
+        // as its inputs' ids, the level it makes and the work it has left
+        let mut runs: Vec<(u64, u8, u64, bool)> = Vec::new();
+        let mut merges: Vec<([u64; FAN_IN], u8, u64)> = Vec::new();
+        let (mut next_id, mut most, mut landed) = (0u64, 0usize, 0u64);
+        for _ in 0..commits {
+            // a commit lands newest, unless it waits at the runs a manifest names
+            if hold.is_none_or(|hold| runs.len() < hold) {
+                runs.insert(0, (next_id, 0, 1, false));
+                next_id += 1;
+                landed += 1;
+            }
+            // the commit's time of merging shared evenly among the merges under way
+            if !merges.is_empty() {
+                let share = speed * SCALE / merges.len() as u64;
+                for merge in &mut merges {
+                    merge.2 = merge.2.saturating_sub(share);
+                }
+            }
+            loop {
+                // every merge that is done installed in its inputs' place, found by their ids
+                merges.retain(|(ids, level, left)| {
+                    if *left > 0 {
+                        return true;
+                    }
+                    let from = runs.iter().position(|run| run.0 == ids[0]).expect("a merge's inputs are installed");
+                    assert!(
+                        runs[from..from + FAN_IN].iter().zip(ids).all(|(run, id)| run.0 == *id),
+                        "a merge's inputs moved apart"
+                    );
+                    let entries = runs[from..from + FAN_IN].iter().map(|run| run.2).sum();
+                    runs.splice(from..from + FAN_IN, [(next_id, *level, entries, false)]);
+                    next_id += 1;
+                    false
+                });
+                // then every merge the rule allows begun, its inputs held, until it allows none
+                let shape: Vec<(u8, u64)> = runs.iter().map(|run| (run.1, run.2)).collect();
+                let held: Vec<bool> = runs.iter().map(|run| run.3).collect();
+                let Some(step) = plan(&shape, &held) else {
+                    break;
+                };
+                let mut ids = [0u64; FAN_IN];
+                for (id, run) in ids.iter_mut().zip(&mut runs[step.from..step.to]) {
+                    *id = run.0;
+                    run.3 = true;
+                }
+                let entries: u64 = runs[step.from..step.to].iter().map(|run| run.2).sum();
+                merges.push((ids, step.level, entries * SCALE));
+            }
+            // levels never falling, one merge a level, none sharing a run, and a waiting commit's bound kept
+            assert!(runs.windows(2).all(|pair| pair[0].1 <= pair[1].1), "a level fell at a merge speed of {speed}");
+            let mut levels: Vec<u8> = merges.iter().map(|(_, level, _)| *level).collect();
+            levels.sort_unstable();
+            levels.dedup();
+            assert_eq!(levels.len(), merges.len(), "two merges of one level at once");
+            assert_eq!(runs.iter().filter(|run| run.3).count(), merges.len() * FAN_IN, "a run held by two merges or none");
+            assert!(hold.is_none_or(|hold| runs.len() <= hold), "{} runs past a waiting commit's {hold:?}", runs.len());
+            most = most.max(runs.len());
+        }
+        (most, landed)
+    }
+
+    /// One merge a level at once, the merging shared among them, holds the runs down at every speed M27's exit
+    /// measured, a merge reading 19 to 81 commits' entries in a commit's time, and at 16 and 140 beside them; where
+    /// merges are too slow for the commits, a commit that waits at a full manifest keeps the runs within it, and the
+    /// commits still land ([item 448](../../../../../../../docs/src/appendix/known-issues.md))
+    #[test]
+    fn one_merge_a_level_holds_the_runs_down() {
+        use super::super::manifest::MOST_RUNS;
+        // every commit lands, and the runs stay far within a manifest
+        for speed in [16, 19, 50, 81, 140] {
+            let (most, landed) = levels_at_once(speed, 100_000, None);
+            assert_eq!(landed, 100_000);
+            assert!(most <= 32, "{most} runs at once at a merge speed of {speed}");
+        }
+        // merges reading four commits' entries in a commit's time fall behind whatever runs at once, and pass a
+        // manifest's runs within a few thousand commits
+        let (most, _) = levels_at_once(4, 5_000, None);
+        assert!(most > MOST_RUNS, "{most} runs at the most at a merge speed of 4");
+        // a commit that waits at a full manifest keeps the runs within it, and the commits still land
+        let (most, landed) = levels_at_once(4, 100_000, Some(MOST_RUNS));
+        assert!(most <= MOST_RUNS);
+        assert!(landed >= 25_000, "{landed} commits landed in 100,000 commits' time at a merge speed of 4");
     }
 }

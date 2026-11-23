@@ -111,8 +111,9 @@ as they do now.
 - **A table's compaction and an order index's merges stay where they are.** Their debt is the writes': a compactor
   held behind a steady foreground holds a node past its memory
   ([item 216](../../appendix/known-issues.md#216-writes-faster-than-a-nodes-merges-hold-it-past-its-memory-budget)),
-  and an index whose merges fall behind its commits refuses them once a manifest is full
-  ([item 448](../../appendix/known-issues.md#448-an-order-index-merges-one-stretch-at-a-time-so-its-commits-pile-up-behind-a-large-merge-past-what-a-manifest-names)).
+  and an index whose merges fall behind its commits ~~refuses them once a manifest is full (item 448)~~ holds them once
+  a manifest is full, and so the writes behind them, since its merges run a level at once
+  ([Resolved #448](../../appendix/resolved/order-index-merges-a-level-at-once.md)).
 
 ### A device
 

@@ -659,11 +659,6 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     /// ([F43](../../../../../docs/src/features/node-recovery.md)); empty after a restart, when
     /// the loop's checkpoint stands in for it.
     merged: HashMap<GroupId, WalLogId>,
-    /// Whether a task merging the table's order index is under way, so a job spawns at most one
-    /// ([F164](../../../../../docs/src/features/order-index-at-apply.md))
-    order_merging: std::rc::Rc<std::cell::Cell<bool>>,
-    /// The last task spawned to merge the table's order index, awaited at shutdown before it closes
-    order_merges: Option<glommio::task::JoinHandle<()>>,
     /// The row type this table contains
     row_kind: PhantomData<R>,
 }
@@ -810,8 +805,6 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     .clamp(1, 99),
             ),
             merged: HashMap::new(),
-            order_merging: std::rc::Rc::new(std::cell::Cell::new(false)),
-            order_merges: None,
             row_kind: PhantomData,
         };
         Ok(compactor)
@@ -2738,48 +2731,22 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         Ok(())
     }
 
-    /// Merge the table's order index's runs as its rule asks, on a task of its own beside this
-    /// compactor, so a cut or an install queued behind a job never waits for a merge (F164)
-    fn spawn_order_merges(&mut self) {
-        // a table that declares no order has nothing to merge, and one merging already is left to it
-        let Some(order) = self.map.order() else {
-            return;
-        };
-        if self.order_merging.replace(true) {
-            return;
-        }
-        let merging = self.order_merging.clone();
-        let merges = glommio::spawn_local_into(
-            async move {
-                // every merge the rule asks for, one after another, each in its own steps
-                loop {
-                    match order.merge_due().await {
-                        Ok(Some(_)) => (),
-                        Ok(None) => break,
-                        Err(error) => {
-                            event!(Level::WARN, msg = "an order index merge failed; the next job's turn tries again", ?error);
-                            break;
-                        }
-                    }
-                }
-                merging.set(false);
-            },
-            glommio::executor().current_task_queue(),
-        );
-        match merges {
-            Ok(task) => self.order_merges = Some(task.detach()),
-            Err(error) => {
-                self.order_merging.set(false);
-                event!(Level::WARN, msg = "an order index merge could not be spawned", ?error);
-            }
+    /// Merge the table's order index's runs as its rule asks, every merge it allows now on a task of its own beside
+    /// this compactor, so a cut or an install queued behind a job never waits for a merge (F164), and one a level
+    /// at once, so a large merge never holds a small one
+    /// ([Resolved #448](../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+    fn spawn_order_merges(&self) {
+        // a table that declares no order has nothing to merge, and a merge's task starts the next it makes due
+        if let Some(order) = self.map.order() {
+            super::order_index::OrderIndex::start_merges(&order);
         }
     }
 
     /// Shutdown this compactor
     async fn shutdown(&mut self) -> Result<(), ServerError> {
-        // a merge of the order index under way ends before its index closes
-        if let Some(merges) = self.order_merges.take() {
-            merges.await;
+        // the order index's merges under way end before its index closes, and none starts after
+        if let Some(order) = self.map.order() {
+            order.end_merges().await;
         }
         // an active archive nothing was written to was never created, so there is nothing to
         // close or remove, only the map's intents to make durable
@@ -2932,8 +2899,6 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         match job {
             CompactionJob::IntentLog { path, generation } => {
                 let _ = self.compact_intent(path, generation).await?;
-                // and the order index's merges its commit made due, off this job (F164)
-                self.spawn_order_merges();
             }
             CompactionJob::Segment {
                 path,
@@ -2943,8 +2908,6 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             } => {
                 self.compact_segment(path, generation, frames, positions)
                     .await?;
-                // and the order index's merges its commit made due, off this job (F164)
-                self.spawn_order_merges();
             }
             // a cut and an install answer the shard with their own outcome, so only the
             // channel to it can fail here
@@ -3016,6 +2979,10 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 return Ok(AfterJob::Stop);
             }
         }
+        // and the order index's merges its commits made due, a merge a level on tasks of their own beside this
+        // compactor: a segment's or a log's commit, and an install's or a drop's reconcile, all add runs (F164,
+        // Resolved #448)
+        self.spawn_order_merges();
         Ok(AfterJob::Continue)
     }
 

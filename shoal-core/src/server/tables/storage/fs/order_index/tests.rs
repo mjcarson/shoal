@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use tempfile::TempDir;
 
+use super::manifest::MOST_RUNS;
 use super::merge::{StepCosts, Unit, CHECK_ENTRIES};
 use super::{OrderIndex, OrderRefusal, Probe, RangeRead, Through, MAX_COVER, MAX_KEY, STEP};
 use crate::server::step_clock::{thread_cpu_ns, CountedCpu};
@@ -566,6 +567,242 @@ fn a_commit_during_a_merge_strands_no_run() {
         while index.merge_due().await.expect("a merge").is_some() {}
         assert_eq!(index.figures().runs, 2, "the newest commit's run and one of level 2");
         agrees(&index, &model).await;
+        index.close().await.expect("a close");
+    });
+}
+
+/// A merge of a high level under way leaves the runs commits land beside it to a merge of their own level: four
+/// commits land while four runs of level 1 merge, held before their install, each removing days those runs hold, and
+/// a second merge takes the four of level 0 at once, every entry answered as the model says
+/// ([item 448](../../../../../../../docs/src/appendix/known-issues.md))
+#[test]
+fn a_commit_under_a_large_merge_is_merged_with_its_level() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        index.set_step(Duration::ZERO);
+        let mut model = Model::new();
+        // sixteen generations of 300 days of their own value, every four merged into a run of level 1
+        for generation in 1..=16u64 {
+            for day in 0..300u32 {
+                let encoding = key(generation, day);
+                index.put(&encoding, u64::from(day), &[], generation).expect("a put");
+                model.insert(encoding, Some((u64::from(day), Vec::new())));
+            }
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+            if generation % 4 == 0 {
+                index.merge_due().await.expect("a merge").expect("four of level 0 are due");
+            }
+        }
+        assert_eq!(index.figures().runs, 4, "four runs of level 1");
+        // the four of level 1 merge, held before their install
+        let shut = Rc::new(Cell::new(true));
+        index.gate_merges(1, shut.clone());
+        let large = index.merge_due();
+        let beside = async {
+            // four commits land beside it, each removing days its inputs hold
+            for generation in 17..=20u64 {
+                for day in 0..100u32 {
+                    let removed = key(generation - 16, day * 3);
+                    index.remove(&removed, generation).expect("a removal");
+                    model.insert(removed, None);
+                }
+                index.commit(Through::Generation(generation)).await.expect("a commit");
+            }
+            // and the merge of their own level is not held behind the large one
+            let small = index.merge_due().await.expect("a merge");
+            shut.set(false);
+            small
+        };
+        let (large, small) = futures::join!(large, beside);
+        let large = large.expect("the large merge").expect("four of level 1 were due");
+        assert_eq!(large.level, 2);
+        let small = small.expect("four of level 0 were due beside a merge of level 1 under way");
+        assert_eq!((small.level, small.inputs), (1, 4));
+        // every merge after them taken, and every entry answered as the model says
+        while index.merge_due().await.expect("a merge").is_some() {}
+        agrees(&index, &model).await;
+        index.close().await.expect("a close");
+    });
+}
+
+/// A commit never adds a run past what a manifest names: with every merge held before its install, a commit that
+/// would make the 257th run waits for a merge rather than being refused, and every commit lands once the merges are
+/// let go ([item 448](../../../../../../../docs/src/appendix/known-issues.md))
+#[test]
+fn a_commit_past_a_full_manifest_waits_for_a_merge() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        let mut model = Model::new();
+        let mut write = |index: &OrderIndex, generation: u64| {
+            for day in 0..4u32 {
+                let encoding = key(generation, day);
+                index.put(&encoding, u64::from(day), &[], generation).expect("a put");
+                model.insert(encoding, Some((u64::from(day), Vec::new())));
+            }
+        };
+        // four commits, then every merge held before its install from the first
+        for generation in 1..=4u64 {
+            write(&index, generation);
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        let shut = Rc::new(Cell::new(true));
+        index.gate_merges(0, shut.clone());
+        let merged = index.merge_due();
+        // commits past what a manifest names, each landing or failing the test by name
+        let committed = async {
+            for generation in 5..=300u64 {
+                write(&index, generation);
+                if let Err(error) = index.commit(Through::Generation(generation)).await {
+                    panic!("commit {generation} was refused at {} runs: {error:?}", index.figures().runs);
+                }
+            }
+        };
+        // and the gate let go once a commit waits for a merge, never before
+        let opened = async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            while index.figures().holds == 0 {
+                assert!(std::time::Instant::now() < deadline, "no commit waited for a merge");
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(index.figures().runs, MOST_RUNS as u64, "a commit waited before the manifest was full");
+            shut.set(false);
+        };
+        let (merged, (), ()) = futures::join!(merged, committed, opened);
+        merged.expect("the merge").expect("four of level 0 were due");
+        // no manifest named more runs than it can, and every entry is answered
+        assert!(index.figures().runs_max <= MOST_RUNS as u64, "{} runs at once", index.figures().runs_max);
+        while index.merge_due().await.expect("a merge").is_some() {}
+        agrees(&index, &model).await;
+        index.close().await.expect("a close");
+    });
+}
+
+/// A commit past its hold with no merge due and none under way goes on rather than waiting for a merge that never
+/// comes: three runs of level 0 under a hold of two
+/// ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+#[test]
+fn a_commit_with_nothing_to_merge_goes_on_past_its_hold() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        index.hold_commits_at(2);
+        let mut model = Model::new();
+        // three commits, the third past the hold with fewer than four runs of any level
+        for generation in 1..=3u64 {
+            for day in 0..10u32 {
+                let encoding = key(generation, day);
+                index.put(&encoding, u64::from(day), &[], generation).expect("a put");
+                model.insert(encoding, Some((u64::from(day), Vec::new())));
+            }
+            let committed = glommio::timer::timeout(Duration::from_secs(30), async {
+                Ok(index.commit(Through::Generation(generation)).await)
+            });
+            committed.await.expect("a commit with nothing to merge went on").expect("a commit");
+        }
+        let figures = index.figures();
+        assert_eq!((figures.runs, figures.holds, figures.merging), (3, 1, 0));
+        agrees(&index, &model).await;
+        index.close().await.expect("a close");
+    });
+}
+
+/// A merge dropped under way, and one that fails, each give their stretch back, so the next merge of their level
+/// takes it ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+#[test]
+fn a_merge_dropped_or_failed_gives_its_stretch_back() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        let mut model = Model::new();
+        // four runs of level 0
+        for generation in 1..=4u64 {
+            for day in 0..50u32 {
+                let encoding = key(generation, day);
+                index.put(&encoding, u64::from(day), &[], generation).expect("a put");
+                model.insert(encoding, Some((u64::from(day), Vec::new())));
+            }
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        // a merge held at its gate and dropped there gives its stretch back
+        let shut = Rc::new(Cell::new(true));
+        index.gate_merges(0, shut.clone());
+        let merge = index.merge_due();
+        let dropped = glommio::timer::timeout(Duration::from_millis(200), async { Ok(merge.await) }).await;
+        assert!(dropped.is_err(), "the merge waited at its gate");
+        assert_eq!(index.figures().merging, 0, "a dropped merge's stretch is free");
+        shut.set(false);
+        // and a merge that fails gives it back too
+        index.fail_next_merges(1);
+        assert!(index.merge_due().await.is_err(), "the test failed this merge");
+        assert_eq!(index.figures().merging, 0, "a failed merge's stretch is free");
+        // so the next merge of their level takes the four
+        let merged = index.merge_due().await.expect("a merge").expect("four of level 0 are due");
+        assert_eq!((merged.level, merged.inputs), (1, 4));
+        assert_eq!((index.figures().runs, index.figures().merging_max), (1, 1));
+        agrees(&index, &model).await;
+        index.close().await.expect("a close");
+    });
+}
+
+/// Merges of two levels run at once, each on a task of its own: one of level 1 held at its gate while one of level
+/// 0 runs to its end beside it, and ending the merges waits for both and starts none after
+/// ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
+#[test]
+fn merges_of_two_levels_run_at_once_on_tasks_of_their_own() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = Rc::new(OrderIndex::open(&maps, "Shard-0").await.expect("an index"));
+        index.set_step(Duration::ZERO);
+        let mut model = Model::new();
+        let write = |index: &OrderIndex, model: &mut Model, generation: u64| {
+            for day in 0..200u32 {
+                let encoding = key(generation, day);
+                index.put(&encoding, u64::from(day), &[], generation).expect("a put");
+                model.insert(encoding, Some((u64::from(day), Vec::new())));
+            }
+        };
+        // sixteen commits, every four merged into a run of level 1, then four more of level 0
+        for generation in 1..=20u64 {
+            write(&index, &mut model, generation);
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+            if generation % 4 == 0 && generation <= 16 {
+                index.merge_due().await.expect("a merge").expect("four of level 0 are due");
+            }
+        }
+        assert_eq!((index.figures().runs, index.figures().merges), (8, 4));
+        // both begun at once, the merge of level 1 held at its gate
+        let shut = Rc::new(Cell::new(true));
+        index.gate_merges(1, shut.clone());
+        OrderIndex::start_merges(&index);
+        assert_eq!(index.figures().merging, 2, "a merge of each level begun");
+        // the merge of level 0 runs to its end beside the held one
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while index.figures().merges < 5 {
+            assert!(std::time::Instant::now() < deadline, "the merge of level 0 never installed");
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!((index.figures().merging, index.figures().runs), (1, 5), "the merge of level 1 still held");
+        // ending the merges waits for the held one once its gate opens
+        shut.set(false);
+        index.end_merges().await;
+        let figures = index.figures();
+        assert_eq!((figures.merging, figures.merging_max, figures.merges, figures.runs), (0, 2, 6, 2));
+        agrees(&index, &model).await;
+        // and no merge starts after, whether a task's or one asked for
+        for generation in 21..=24u64 {
+            write(&index, &mut model, generation);
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        OrderIndex::start_merges(&index);
+        assert_eq!(index.figures().merging, 0);
+        assert!(index.merge_due().await.expect("no merge").is_none());
         index.close().await.expect("a close");
     });
 }

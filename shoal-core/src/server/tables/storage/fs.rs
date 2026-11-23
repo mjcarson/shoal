@@ -137,11 +137,13 @@ pub struct FileSystem<D: ShoalDatabase> {
     failed: bool,
 }
 
-#[cfg_attr(feature = "hotpath", hotpath::measure_all)]
 /// The tablets an order index made again from its archives reads at once, so what it holds is bounded by
 /// their partitions ([F165](../../../../docs/src/features/order-index-carried.md))
 const ORDER_REBUILD_TABLETS: usize = 64;
 
+// the attribute stays on the impl block it measures: an item put between them takes it, and `measure_all`
+// refuses anything but a module or an impl block ([Resolved #452](../../../../docs/src/appendix/resolved/hotpath-attribute-on-its-impl.md))
+#[cfg_attr(feature = "hotpath", hotpath::measure_all)]
 impl<D: ShoalDatabase> FileSystem<D> {
     /// Stop writing to this table's intent log, having found that it failed
     ///
