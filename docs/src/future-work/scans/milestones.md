@@ -474,10 +474,10 @@ ordered scan, [F169](../../features/shql-ordered-scan.md) SHQL's and shoalctl's,
 [F168](../../features/bench-ordered-scans.md) the bench's kind. **Reviewed the same day**, a fresh review and a security
 review of the whole change: seven findings fixed in it, [Resolved #436](../../appendix/resolved/order-index-follows-its-merges.md)
 (a merge's index commit moved before its archives are seen) to [#440](../../appendix/resolved/ordered-scan-review-edges.md)
-and [#442](../../appendix/resolved/ordered-spread-shares-its-pages.md), and one filed,
-[item 441](../../appendix/known-issues.md#441-a-get-an-update-or-a-delete-of-a-key-refused-as-a-collision-reaches-the-other-keys-partition):
-a key refused as a collision is still answered as the other by a get, an update or a delete, whose commands carry
-only its identity.
+and [#442](../../appendix/resolved/ordered-spread-shares-its-pages.md), and one filed, item 441: a key refused as a
+collision is still answered as the other by a get, an update or a delete, whose commands carry only its identity,
+[resolved](../../appendix/resolved/key-named-beside-its-identity.md) since 2026-11-23: every query of a declared table
+names its key beside its identity.
 
 **Delivers.** The `place`, `order` and `cover` attributes and a table's `spread`; `OrderedKey` and the
 derive's encodings; the order index in each tablet, kept at apply and compaction and carried by an

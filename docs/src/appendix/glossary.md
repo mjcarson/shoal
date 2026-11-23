@@ -899,6 +899,11 @@ placement fields' and its order fields' `OrderedKey` encodings, which compare by
 do, at most 1,024 bytes ([F163](../features/declared-order.md)). An *entry* is an encoding, the
 partition's identity and its *cover*, the bytes of the fields `#[shoal(cover)]` names.
 
+**Key names** — What a query of a declared table names each key it reads or writes by beside its identity:
+the key's order encoding, kept by identity in `KeyEncodings`, so a partition whose identity two keys share
+is answered or changed only as the key named. A table that declares no order names nothing, `()`
+([Resolved #441](resolved/key-named-beside-its-identity.md)).
+
 **Spread** — The tablets a declared order scatters one placement value's partitions over,
 `#[shoal_table(.., spread = N)]`, a power of two a declaration must name; each partition's *bucket* is its
 order encoding's hash below N, and an ordered scan of the value merges its buckets' tablets

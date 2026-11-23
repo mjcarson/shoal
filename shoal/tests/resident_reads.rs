@@ -699,6 +699,7 @@ async fn unsorted_row_data(harness: &mut Harness, key: u64) -> Result<Option<Str
         filters: None,
         limit: None,
         projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
+        names: Default::default(),
     });
     let answered = match harness
         .db
@@ -991,6 +992,7 @@ fn an_unsorted_get_waits_on_an_applys_read_rather_than_asking_again() {
                 filters: None,
                 limit: None,
                 projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
+                names: Default::default(),
             };
             let answered = harness
                 .db
@@ -1191,6 +1193,7 @@ fn unsorted_gets_reusing_an_id_are_answered_apart() {
                 filters: None,
                 limit: None,
                 projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
+                names: Default::default(),
             });
             let answered = harness
                 .db
@@ -1226,6 +1229,7 @@ fn unsorted_gets_reusing_an_id_are_answered_apart() {
                 filters: None,
                 limit: None,
                 projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
+                names: Default::default(),
             });
             let Some(answered) = harness
                 .db

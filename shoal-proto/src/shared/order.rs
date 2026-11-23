@@ -12,7 +12,9 @@
 //! **A declared table's identity is its placement's tablet over its whole key's hash**: the top
 //! [`TABLET_BITS`] of the placement fields' hash, and below them the whole key's, so every partition
 //! of one placement value (and one spread bucket) is in one tablet, and a get, an insert or a delete
-//! still routes by one key. A client and a node compute it with the same derived code.
+//! still routes by one key. A client and a node compute it with the same derived code. Two keys of one
+//! tablet may share it, so every query of a declared table names its key's encoding beside it
+//! ([`key_names`](super::key_names), item 441).
 //!
 //! **An entry's encoding is its tablet's two bytes, then its placement fields', then its order
 //! fields'**, at most [`MAX_ORDER_KEY`] bytes, so one tablet's entries lie together in a shard's
@@ -42,6 +44,16 @@ pub const MAX_SPREAD: u32 = TABLET_COUNT as u32;
 /// The bytes of an encoding's tablet, at its head
 pub const ORDER_TABLET_BYTES: usize = 2;
 
+/// The version of a declared table's queries' and intents' archived bytes, moved by hand and mixed into
+/// a declared row's fingerprint after its spread
+///
+/// A declared table's queries name their keys beside their identities, which an undeclared table's do
+/// not, so their archived bytes are a declared table's own. Moving this moves every declared table's
+/// fingerprint and nothing else, so a client, a peer, a committed schema or a backup from a build that
+/// archives them otherwise is refused by name rather than misread. **Move it with any change to what a
+/// declared table's queries or intents archive as** ([item 441](../../../docs/src/appendix/resolved/key-named-beside-its-identity.md)).
+pub const DECLARED_LAYOUT_VERSION: u64 = 1;
+
 /// The bits of a partition's identity below its tablet's
 const LOW_BITS: u64 = u64::MAX >> TABLET_BITS;
 
@@ -55,6 +67,9 @@ pub enum OrderEntryError {
     KeyTooLong(usize),
     /// Its covered fields are past [`MAX_ORDER_COVER`] bytes, this many
     CoverTooLong(usize),
+    /// A query of a declared table names some key it reads or writes by no order encoding, or names its
+    /// keys in buffers that do not hold together ([item 441](../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+    KeyUnnamed,
 }
 
 impl std::fmt::Display for OrderEntryError {
@@ -72,6 +87,10 @@ impl std::fmt::Display for OrderEntryError {
             OrderEntryError::CoverTooLong(bytes) => write!(
                 f,
                 "a row's covered fields are {bytes} bytes, past the {MAX_ORDER_COVER} an entry covers"
+            ),
+            OrderEntryError::KeyUnnamed => write!(
+                f,
+                "a query of a table that declares an order names a key by no order encoding beside its identity"
             ),
         }
     }

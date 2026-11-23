@@ -273,6 +273,10 @@ into a new directory. The refusals say so now rather than naming a milestone.
   at the floor refuses before it can negotiate.
 - **The client lane writes at `CLIENT_WIRE_VERSION` and the fingerprint folds it.** Moving one
   without the other orphans every client.
+- **A declared table's queries and intents are its own bytes, versioned by `DECLARED_LAYOUT_VERSION`**, which a
+  declared row's fingerprint folds after its spread: moving it moves every declared table's fingerprint and no
+  other, so a change to those bytes refuses a client, a peer or a committed schema of the other layout by name
+  ([Resolved #441](../appendix/resolved/key-named-beside-its-identity.md)). An undeclared table's names are zero-sized, and its bytes are frozen.
 - **`MIN_PEER_VERSION <= CLIENT_WIRE_VERSION <= PROTOCOL_VERSION`**, asserted at compile time.
 - **`apply_activate` reads the command's `members` and the members' phases, never the records'
   wire fields.** The records are not the same on every replica; the command is.

@@ -99,6 +99,10 @@ pub enum UnsortedIntents<T: ShoalUnsortedTable + RkyvSupport> {
     Insert(T),
     Delete {
         partition_key: u64,
+        /// What the deleted key is named by beside its identity, nothing for a table that declares no
+        /// order: a replicated delete's every copy holds the row it deletes to the key it names
+        /// ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+        names: T::KeyNames,
     },
     Update(UnsortedUpdate<T>),
     /// A write applied only if its condition holds, judged where it is applied
@@ -130,8 +134,9 @@ where
     /// # Arguments
     ///
     /// * `partition_key`- The partition key for the row that is being deleted
-    pub fn delete(partition_key: u64) -> Self {
-        UnsortedIntents::Delete { partition_key }
+    /// * `names` - What its key is named by beside its identity (item 441)
+    pub fn delete(partition_key: u64, names: T::KeyNames) -> Self {
+        UnsortedIntents::Delete { partition_key, names }
     }
 
     /// build an update intent
@@ -152,7 +157,7 @@ where
         // each guarded write is the plain intent of the same name
         match write {
             UnsortedWrite::Insert { row, .. } => UnsortedIntents::Insert(row),
-            UnsortedWrite::Delete { partition_key } => UnsortedIntents::Delete { partition_key },
+            UnsortedWrite::Delete { partition_key, names } => UnsortedIntents::Delete { partition_key, names },
             UnsortedWrite::Update(update) => UnsortedIntents::Update(update),
         }
     }
@@ -162,7 +167,7 @@ where
         // every intent names its partition, an insert through its row
         match self {
             UnsortedIntents::Insert(row) => row.get_partition_key(),
-            UnsortedIntents::Delete { partition_key } => *partition_key,
+            UnsortedIntents::Delete { partition_key, .. } => *partition_key,
             UnsortedIntents::Update(update) => update.partition_key,
             UnsortedIntents::Conditional(conditional) => conditional.partition_key(),
         }
@@ -880,6 +885,18 @@ where
         meta.stamps.set_durability(self.storage.durability());
         // keep the failure this query was released with, if a read it was parked on gave up
         let failed = meta.failed.take();
+        // a declared table's query names every key it reads or writes beside its identity, a write's
+        // within the bound its log keeps; one that does not is refused before it reads or logs anything,
+        // a write's name past the bound as a row past it is (item 441)
+        if let Some(error) = query.names_error() {
+            let refused = match error {
+                crate::shared::order::OrderEntryError::KeyTooLong(_) if query.is_write() => {
+                    refused_write(meta, ConditionRefusal::OrderEntry)
+                }
+                error => refuse(meta, ResponseError::new(ErrorCode::InvalidRequest, error.to_string())),
+            };
+            return apply_failure(open(refused), failed);
+        }
         // a write the device has not kept up with is shed before it is committed, rather than
         // growing the pending queue by arrival rate times fsync latency. A write released from a
         // parked read is judged again here, which is sound: it has committed nothing yet
@@ -907,7 +924,7 @@ where
             // with rows it did not have to copy first
             UnsortedQuery::Get(get) => self.get(meta, get, seal).await,
             // delete a row from this partition
-            UnsortedQuery::Delete { key } => open(self.delete(meta, key).await),
+            UnsortedQuery::Delete { key, names } => open(self.delete(meta, key, names).await),
             // update a row in this partition
             UnsortedQuery::Update(update) => open(self.update(meta, update).await),
             // check if data exists in this partition
@@ -1268,8 +1285,9 @@ where
         match self.partitions.get(&exists_query.partition_key) {
             // this partition is loaded into memory
             Some(partition) => {
-                // check if this partition is deserialized or accessible
-                let exists = match partition {
+                // check if this partition is deserialized or accessible, another key's row of a declared
+                // table's identity existing for none of the keys this names (item 441)
+                let exists = partition.is_named(&exists_query.names) && match partition {
                     // this partition is deserialized
                     MaybeLoaded::Loaded { partition, .. } => match &partition.row {
                         // this partitions row still exists so check any filters
@@ -1352,11 +1370,13 @@ where
     ///
     /// * `meta` - The metadata about this delete query
     /// * `key` - The key to the partition to dlete data from
+    /// * `names` - What its key is named by beside its identity (item 441)
     #[instrument(name = "PersistentTable::delete", skip_all)]
     async fn delete<P>(
         &mut self,
         mut meta: QueryMetadata,
         key: u64,
+        names: R::KeyNames,
     ) -> Option<(Uuid, Uuid, StageStamps, Response<P>)>
     where
         for<'a> <<R as ShoalTableSupport>::UpdateData as Archive>::Archived: CheckBytes<
@@ -1368,10 +1388,18 @@ where
             Some(partition) => {
                 // a partition that has already been deleted has nothing left to delete
                 if !partition.is_tombstoned() {
+                    // another key's row of a declared table's identity is refused by name, nothing logged:
+                    // the key this names was never stored there (item 441)
+                    if !partition.is_named(&names) {
+                        if let Some(order) = &self.order {
+                            order.note_collision();
+                        }
+                        return refused_write(meta, ConditionRefusal::KeyCollision);
+                    }
                     // get the size of the partition we are about to delete
                     let old_size = partition.size();
                     // wrap our key in a delete intent
-                    let intent = UnsortedIntents::<R>::delete(key);
+                    let intent = UnsortedIntents::<R>::delete(key, names);
                     // wite this delete to our intent log, or refuse it having changed nothing
                     let pos = match self.storage.commit(&intent).await {
                         Ok(pos) => pos,
@@ -1420,7 +1448,7 @@ where
                 // this partition may still be on disk so check there before
                 // telling our client it doesn't exist
                 match self
-                    .block_on_load(key, &meta, UnsortedQuery::Delete { key }, true)
+                    .block_on_load(key, &meta, UnsortedQuery::Delete { key, names }, true)
                     .await
                 {
                     // wait for this partition to be loaded and this query replayed
@@ -1484,6 +1512,21 @@ where
                 _ => (),
             }
         }
+        // and a delete or an update of a declared table's key is held to its name before its condition,
+        // against a resident partition; one read from disk below is judged when the query replays (item 441)
+        let names = match &conditional.write {
+            UnsortedWrite::Insert { .. } => None,
+            UnsortedWrite::Delete { names, .. } => Some(names),
+            UnsortedWrite::Update(update) => Some(&update.names),
+        };
+        if let (Some(names), Some(resident)) = (names, self.partitions.get(&key)) {
+            if !resident.is_named(names) {
+                if let Some(order) = &self.order {
+                    order.note_collision();
+                }
+                return refused_write(meta, ConditionRefusal::KeyCollision);
+            }
+        }
         // judge the condition against the row as we hold it, or read it from disk first
         let judged = match self.partitions.get(&key) {
             // the partition is resident, so judge its row where it lies
@@ -1519,7 +1562,7 @@ where
         // the condition held, so commit the write it guarded as the plain write it is
         match conditional.write {
             UnsortedWrite::Insert { row, .. } => self.insert(meta, row).await,
-            UnsortedWrite::Delete { partition_key } => self.delete(meta, partition_key).await,
+            UnsortedWrite::Delete { partition_key, names } => self.delete(meta, partition_key, names).await,
             UnsortedWrite::Update(update) => self.update(meta, update).await,
         }
     }
@@ -1550,6 +1593,14 @@ where
             Some(partition) => {
                 // a partition whose row has been deleted has nothing to update
                 if !partition.is_tombstoned() {
+                    // another key's row of a declared table's identity is refused by name, nothing logged:
+                    // the key this names was never stored there (item 441)
+                    if !partition.is_named(&update.names) {
+                        if let Some(order) = &self.order {
+                            order.note_collision();
+                        }
+                        return refused_write(meta, ConditionRefusal::KeyCollision);
+                    }
                     // a declared table's update held to its entry's bound before it is logged (F164)
                     if self.order.is_some() {
                         if let order::UpdateJudged::TooLong(_) = order::judge_update(partition, &update.update) {
@@ -1690,6 +1741,11 @@ where
             Strategy<Pool, rkyv::rancor::Error>,
         >,
     {
+        // a declared table's write names its key beside its identity, within the bound its log keeps,
+        // or is refused by name before it is proposed (item 441)
+        if let Some(error) = query.names_error() {
+            return Err(ServerError::Shoal(crate::server::errors::ShoalError::OrderEntry(error)));
+        }
         // a declared table's row whose entry passes its bound is refused by name before it is
         // proposed; its copies would refuse it at apply too (F164)
         if R::DECLARED_ORDER {
@@ -1716,7 +1772,7 @@ where
                 row.get_partition_key(),
                 UnsortedIntents::Insert(row.clone()),
             ),
-            UnsortedQuery::Delete { key } => (*key, UnsortedIntents::<R>::delete(*key)),
+            UnsortedQuery::Delete { key, names } => (*key, UnsortedIntents::<R>::delete(*key, names.clone())),
             UnsortedQuery::Update(update) => (
                 update.partition_key,
                 UnsortedIntents::<R>::update(update.clone()),
@@ -1788,9 +1844,18 @@ where
                 // replace whatever this rows partition held
                 self.apply_insert(row, generation, skip_disk)
             }
-            ArchivedUnsortedIntents::Delete { partition_key } => {
+            ArchivedUnsortedIntents::Delete { partition_key, names } => {
+                // decode what the deleted key is named by, nothing for a table that declares no order
+                let names = match rkyv::deserialize::<R::KeyNames, rkyv::rancor::Error>(names) {
+                    Ok(names) => names,
+                    Err(error) => {
+                        return ApplyStep::Refused(format!(
+                            "the command's key names do not decode: {error}"
+                        ))
+                    }
+                };
                 // delete the row under this key, reading it first if it may be on disk
-                self.apply_delete(partition_key.to_native(), generation, skip_disk)
+                self.apply_delete(partition_key.to_native(), &names, generation, skip_disk)
             }
             ArchivedUnsortedIntents::Update(archived) => {
                 // decode the update this command carries
@@ -1838,6 +1903,27 @@ where
                         _ => (),
                     }
                 }
+                // and a delete or an update of a declared table's key is held to its name before its
+                // condition, refused by name on every copy whatever another key's row would say (item 441)
+                let names = match &conditional.write {
+                    UnsortedWrite::Insert { .. } => None,
+                    UnsortedWrite::Delete { names, .. } => Some(names),
+                    UnsortedWrite::Update(update) => Some(&update.names),
+                };
+                if let Some(names) = names {
+                    match self.partitions.get(&key) {
+                        Some(partition) if !partition.is_named(names) => {
+                            if let Some(order) = &self.order {
+                                order.note_collision();
+                            }
+                            return refused_by(ConditionRefusal::KeyCollision);
+                        }
+                        Some(_) => (),
+                        // the row may be on disk, which only a read can say
+                        None if !skip_disk => return ApplyStep::NeedsLoad(key),
+                        None => (),
+                    }
+                }
                 // judge the condition against the state every earlier command left
                 let judged = match self.partitions.get(&key) {
                     // the partition is resident, so judge its row where it lies
@@ -1857,8 +1943,8 @@ where
                 // the condition held, so apply the write it guarded as the plain write it is
                 match conditional.write {
                     UnsortedWrite::Insert { row, .. } => self.apply_insert(row, generation, skip_disk),
-                    UnsortedWrite::Delete { partition_key } => {
-                        self.apply_delete(partition_key, generation, skip_disk)
+                    UnsortedWrite::Delete { partition_key, names } => {
+                        self.apply_delete(partition_key, &names, generation, skip_disk)
                     }
                     UnsortedWrite::Update(update) => {
                         self.apply_update(update, generation, skip_disk)
@@ -1925,14 +2011,23 @@ where
     /// # Arguments
     ///
     /// * `key` - The key of the partition to delete
+    /// * `names` - What its key is named by beside its identity (item 441)
     /// * `generation` - The WAL generation the command's frame is in
     /// * `skip_disk` - Whether to answer without reading, because a read was already tried
-    fn apply_delete(&mut self, key: u64, generation: u64, skip_disk: bool) -> ApplyStep {
+    fn apply_delete(&mut self, key: u64, names: &R::KeyNames, generation: u64, skip_disk: bool) -> ApplyStep {
         // tombstone the row if there is a live one to tombstone
         let deleted = match self.partitions.get_mut(&key) {
             Some(partition) => {
                 if partition.is_tombstoned() {
                     false
+                } else if !partition.is_named(names) {
+                    // another key's row of a declared table's identity is refused by name on every copy,
+                    // its frame kept out of every archive: a compactor would fold it by its identity over
+                    // the other key's row (item 441)
+                    if let Some(order) = &self.order {
+                        order.note_collision();
+                    }
+                    return refused_by(ConditionRefusal::KeyCollision);
                 } else {
                     // a declared table's entry goes in the same apply as its row (F164)
                     if let Some(order) = &self.order {
@@ -1983,6 +2078,13 @@ where
             Some(partition) => {
                 if partition.is_tombstoned() {
                     false
+                } else if !partition.is_named(&update.names) {
+                    // another key's row of a declared table's identity is refused by name on every copy,
+                    // its frame kept out of every archive (item 441)
+                    if let Some(order) = &self.order {
+                        order.note_collision();
+                    }
+                    return refused_by(ConditionRefusal::KeyCollision);
                 } else {
                     // a declared table's update is held to its entry's bound before it changes
                     // anything, and its moved cover put in the same apply (F164)
@@ -3008,7 +3110,7 @@ where
         // only an update needs its base row to already be there
         match intent {
             // a declared table's delete removes its row's entry, which only its row can say (F164)
-            ArchivedUnsortedIntents::Delete { partition_key } if T::DECLARED_ORDER => {
+            ArchivedUnsortedIntents::Delete { partition_key, .. } if T::DECLARED_ORDER => {
                 to_load.insert(partition_key.to_native());
             }
             // we don't need to load inserts or deletes to replay its intent
@@ -3247,7 +3349,7 @@ where
                     None => *memory_usage.borrow_mut() += size,
                 }
             }
-            UnsortedIntents::Delete { partition_key } => {
+            UnsortedIntents::Delete { partition_key, .. } => {
                 // a declared table's entry removed with its row, which the start loaded (F164)
                 if let (Some(order), Some(partition)) = (order, partitions.get(&partition_key)) {
                     order::remove_partition(order, partition, generation);

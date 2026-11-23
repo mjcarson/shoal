@@ -283,7 +283,10 @@ A persistent unsorted table that names placement and order fields and a spread
 `{Row}Order` (its order fields) and `{Row}Entry` (both and its covered fields, what an ordered scan
 hands out), and implements `OrderedTable` on the row. Its partition identity is its placement's
 tablet over its whole key's hash, and its `ShoalUnsortedTable` impl writes each row's index entry,
-live or archived. An ordered scan of one placement value starts from the table's scan:
+live or archived. Two keys of one tablet may share that identity, so every query its builders make, a
+get, an exists, an update and a delete, names its key's order encoding beside it as well (`KeyNames`,
+written by the generated `name_key`), and a node answers or changes only a row of the key named
+([Resolved #441](../appendix/resolved/key-named-beside-its-identity.md)). An ordered scan of one placement value starts from the table's scan:
 
 ```rust
 // one sensor's days 100 to 199, in day order, as entries

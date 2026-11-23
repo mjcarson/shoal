@@ -1063,7 +1063,9 @@ kind and SHQL's need the client; the review needs all of them, and the exit the 
 
 **The exit was run on 2026-11-22** ([the record](m27-exit.md)): six of its fifteen predictions missed, and it left
 items 445, 446 and 448 to 451 open. The user decided the same day that every one of them is fixed, and O197 applied, no
-longer optional, before M27 is delivered, and that the exit is run again on them: `m27-exit-again` needs all seven.
+longer optional, before M27 is delivered, and that the exit is run again on them: `m27-exit-again` needs all seven,
+and since 2026-11-23 [Resolved #441](../../appendix/resolved/key-named-beside-its-identity.md) too, whose key names add an encoding and a
+comparison to every declared get the exit measures.
 
 ```reef
 focus = "m27steps"

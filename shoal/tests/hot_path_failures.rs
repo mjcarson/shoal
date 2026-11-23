@@ -497,6 +497,7 @@ async fn unsorted_data(tables: &mut Tables) -> Result<Option<String>, String> {
         filters: None,
         limit: None,
         projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
+        names: Default::default(),
     });
     let answered = tables
         .db
@@ -677,7 +678,7 @@ fn an_unsorted_write_a_table_cannot_commit_is_refused_and_changes_nothing() {
                 let answered = tables
                     .db
                     .unsorted
-                    .handle(meta(), UnsortedQuery::Delete { key }, never_sealed_unsorted)
+                    .handle(meta(), UnsortedQuery::Delete { key, names: Default::default() }, never_sealed_unsorted)
                     .await;
                 check!(
                     error_code(&answered) == Some(ErrorCode::StorageWrite),
@@ -799,6 +800,7 @@ fn an_unsorted_read_the_loader_cannot_take_is_answered() {
                     filters: None,
                     limit: None,
                     projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
+                    names: Default::default(),
                 });
                 let answered = tables
                     .db

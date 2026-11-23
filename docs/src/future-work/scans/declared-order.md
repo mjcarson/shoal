@@ -102,7 +102,9 @@ Every encoding is held by a property test that the bytes compare as the values d
   value is in one tablet, on one group.
 - **Its identity is still its whole key.** The partition's `u64` is the placement tablet's twelve bits
   above the low fifty-two bits of the whole key's hash. The client computes it with the same derived
-  code as the server, so a get, an insert or a delete routes as it does today, by one key.
+  code as the server, so a get, an insert or a delete routes as it does today, by one key. Two keys of a
+  tablet may share it, so each query names its key's encoding beside it as well
+  ([Resolved #441](../../appendix/resolved/key-named-beside-its-identity.md)).
 
 ```mermaid
 flowchart LR
@@ -161,7 +163,9 @@ page that asks for those fields only is answered from the index alone. Since Q40
   key's `u64` under another encoding and is refused by name, `KeyCollision`, rather than overwrite a
   partition. As built ([F164](../../features/order-index-at-apply.md)), the partition's own row decides: a
   resident one at once, an archived one the archive map's memory rules out or a read brings in, so every copy
-  refuses alike, and a refused frame never reaches an archive.
+  refuses alike, and a refused frame never reaches an archive. Every other query of the refused key names its
+  key's encoding beside its identity since [Resolved #441](../../appendix/resolved/key-named-beside-its-identity.md),
+  so a get answers nothing of the other key's row and a write of it is refused `KeyCollision` too.
 
 ### An ordered scan
 

@@ -687,6 +687,29 @@ fn a_client_compiles_a_declared_order_and_its_scan() {
         assert_eq!(inside, (301..=307).contains(&day), "day {day}");
     }
     assert_eq!(Reading::SPREAD, 2);
+    // and a get and a delete of a key name it beside its identity, by the bytes its row's key encodes to,
+    // which a node holds the partition's row to ([item 441](../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+    use shoal::shared::key_names::KeyNamesSupport;
+    use shoal::shared::queries::UnsortedQuery;
+    use shoal_client_check::{OrderCheckDbQueryKinds, ReadingDelete, ReadingGet};
+    let row = Reading { sensor: 7, day: 300, value: 1.0 };
+    let id = row.get_partition_key();
+    let mut key = Vec::new();
+    assert!(row.order_key(id, &mut key));
+    for query in [
+        OrderCheckDbQueryKinds::from(ReadingGet::new(vec![(7, 300)])),
+        OrderCheckDbQueryKinds::from(ReadingDelete::new(7, 300)),
+    ] {
+        // the schema's one table, so every query is a reading's
+        let OrderCheckDbQueryKinds::Reading(query) = query;
+        assert_eq!(query.names_error(), None);
+        let named = match &query {
+            UnsortedQuery::Get(get) => get.names.names(id, &key),
+            UnsortedQuery::Delete { names, .. } => names.names(id, &key),
+            other => panic!("not a query built here: {other:?}"),
+        };
+        assert!(named, "{query:?}");
+    }
 }
 
 /// A client with no engine reads a declared table in order: its entries and its whole rows, merged over a

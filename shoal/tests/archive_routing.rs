@@ -260,6 +260,7 @@ fn flat_get(count: u64) -> UnsortedQuery<FlatRow> {
         filters: None,
         limit: None,
         projection: FlatRowProjection::default(),
+        names: Default::default(),
     })
 }
 
@@ -380,7 +381,7 @@ fn a_write_is_routed_to_one_shard_and_never_narrowed() {
                 value: "payload".to_string(),
             },
         },
-        UnsortedQuery::Delete { key: 7 },
+        UnsortedQuery::Delete { key: 7, names: Default::default() },
     ];
     for query in &writes {
         let bytes = archive(query);
@@ -416,6 +417,7 @@ fn a_gets_limit_and_partition_order_read_the_same_off_the_archive() {
         filters: None,
         limit: Some(11),
         projection: FlatRowProjection::default(),
+        names: Default::default(),
     });
     let bytes = archive(&query);
     let archived = rkyv::access::<ArchivedUnsortedQuery<FlatRow>, rkyv::rancor::Error>(&bytes)

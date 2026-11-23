@@ -319,6 +319,12 @@ nodes:
     description:
       why: "F76's run open summed its trailer's footer offset and length unguarded, so a corrupt trailer panicked a debug build and had a release build read past off_t or ask glommio for a terabyte's buffer."
       what: "The sum is checked, and a run whose trailer names a footer past its file is refused as corrupt, never read."
+  - id: "I453"
+    title: "Item 453: a key of an undeclared table whose whole hash another key's has shares its partition"
+    docs: ["../../../appendix/known-issues.md#453-a-key-of-an-undeclared-table-whose-whole-hash-another-keys-has-shares-its-partition-and-its-insert-replaces-it"]
+    description:
+      why: "A table that declares no order identifies a partition by its whole key's 64-bit hash and refuses no colliding insert, so the second key silently replaces the first's row, and every query of either reaches it."
+      what: "Every table's insert refused `KeyCollision` against its partition's live row, and every query naming its key beside its identity, as item 441 did for a declared table: every table's query and intent bytes, `CLIENT_WIRE_VERSION` and fingerprints move."
   - id: "O193"
     title: "O193 An order index's runs grow as the log of its commits"
     optional: true

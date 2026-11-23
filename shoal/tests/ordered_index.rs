@@ -476,6 +476,133 @@ async fn a_colliding_key_is_refused_by_name() -> Result<(), TestError> {
     Ok(())
 }
 
+/// What one query of the refused key did, as a person reads it
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `query` - The query
+async fn outcome_of<Q: Into<IndexDbQueryKinds>>(client: &Client, query: Q) -> Result<String, TestError> {
+    // an applied write, one that found no row, or a refusal by name
+    match client.send_one(query).await {
+        Ok(_) => Ok("applied".to_owned()),
+        Err(Errors::QueryDidNotSucceed { .. }) => Ok("found no row".to_owned()),
+        Err(Errors::Refused { reason, .. }) => Ok(format!("refused {reason:?}")),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Read every reading a get of several keys answers
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `keys` - The sensors and days the get names, in its order
+async fn get_all(client: &Client, keys: Vec<(u64, u32)>) -> Result<Vec<Reading>, TestError> {
+    match client.send_one(ReadingGet::new(keys)).await {
+        Ok(response) => Ok(response
+            .access::<Reading>()?
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| <Reading as RkyvSupport>::deserialize(row).expect("a row"))
+                    .collect()
+            })
+            .unwrap_or_default()),
+        Err(Errors::QueryDidNotSucceed { .. }) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Send every query a client can name the refused key of the colliding pair by, and say what reached the
+/// other key's row: each finding a line, none when every query was held to its own key
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `stored` - The first key's row as it is stored
+async fn reaches_of_the_refused_key(client: &Client, stored: &Reading) -> Result<Vec<String>, TestError> {
+    use shoal::shared::queries::ConditionalWrite;
+    let (first, second) = COLLIDING;
+    let mut found = Vec::new();
+    // a get of the refused key answers nothing
+    if let Some(row) = get(client, 7, second).await? {
+        found.push(format!("a get of the refused day {second} answered {row:?}"));
+    }
+    // a get naming both answers the stored row alone, whichever it names first
+    for keys in [vec![(7, second), (7, first)], vec![(7, first), (7, second)]] {
+        let rows = get_all(client, keys.clone()).await?;
+        if rows != vec![stored.clone()] {
+            found.push(format!("a get of {keys:?} answered {rows:?}"));
+        }
+    }
+    // an exists of the refused key answers false
+    if client.exists(ReadingExists::new((7, second))).await? {
+        found.push("an exists of the refused day answered true".to_owned());
+    }
+    // an update, a delete, and each made conditional on a row existing, refused by name
+    let update = ReadingUpdate {
+        partition_key: (7, second),
+        value: Some(-5),
+        note: None,
+        payload: None,
+    };
+    let refused = format!("refused {:?}", ConditionRefusal::KeyCollision);
+    let outcomes = [
+        ("an update", outcome_of(client, update.clone()).await?),
+        ("a delete", outcome_of(client, ReadingDelete::new(7, second)).await?),
+        ("a conditional update", outcome_of(client, update.if_matches(ReadingFilter)).await?),
+        (
+            "a conditional delete",
+            outcome_of(client, ReadingDelete::new(7, second).if_matches(ReadingFilter)).await?,
+        ),
+    ];
+    for (kind, outcome) in outcomes {
+        if outcome != refused {
+            found.push(format!("{kind} of the refused day was {outcome}"));
+        }
+    }
+    // and the stored row is as it was
+    let now = get(client, 7, first).await?;
+    if now.as_ref() != Some(stored) {
+        found.push(format!("the stored day {first} reads back as {now:?}"));
+    }
+    Ok(found)
+}
+
+/// A key refused as a collision is held to its own key by every other query: a get answers nothing, an exists
+/// false, and an update, a delete and each made conditional are refused `KeyCollision`, the other key's row left as
+/// it was, resident, archived and after a restart ([item 441](../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+#[tokio::test]
+async fn a_key_refused_as_a_collision_reaches_no_other_keys_row() -> Result<(), TestError> {
+    let (first, second) = COLLIDING;
+    let temp_dir = utils::test_dir();
+    let conf = || utils::build_pressured_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    // the first key's row stored, the second's refused
+    let stored = reading(7, first, 1);
+    assert_eq!(refusal_of(&client, stored.clone()).await?, None);
+    assert_eq!(refusal_of(&client, reading(7, second, 2)).await?, Some(ConditionRefusal::KeyCollision));
+    // every query of the second held to its own key while the first is resident
+    let mut found = reaches_of_the_refused_key(&client, &stored).await?;
+    // again once the first is evicted and archived, read back from disk to be judged
+    for day in 100..400u32 {
+        client.send_one(reading(9, day, i64::from(day))).await?;
+    }
+    let archived = reaches_of_the_refused_key(&client, &stored).await?;
+    found.extend(archived.into_iter().map(|line| format!("archived: {line}")));
+    // and after a restart, nothing of the refused key's writes reached the archives or the index
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<IndexDb>(conf()).await?;
+    let restarted = reaches_of_the_refused_key(&client, &stored).await?;
+    found.extend(restarted.into_iter().map(|line| format!("restarted: {line}")));
+    let checked = check(&pool)?;
+    pool.exit()?;
+    assert!(found.is_empty(), "the refused key reached the other key's row:\n{}", found.join("\n"));
+    assert!(checked.agrees(), "{checked:?}");
+    Ok(())
+}
+
 /// A row whose entry passes its bound is refused by name, as an insert and as an update, and changes
 /// nothing
 #[tokio::test]

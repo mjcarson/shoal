@@ -452,6 +452,7 @@ async fn unsorted_data(tables: &mut Tables, partition: &str) -> Result<Option<St
         filters: None,
         limit: None,
         projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
+        names: Default::default(),
     });
     match tables
         .db
@@ -574,7 +575,7 @@ fn an_unsorted_log_that_fails_a_write_answers_what_it_cannot_know() {
             let answered = tables
                 .db
                 .unsorted
-                .handle(meta(), UnsortedQuery::Delete { key }, never_sealed_unsorted)
+                .handle(meta(), UnsortedQuery::Delete { key, names: Default::default() }, never_sealed_unsorted)
                 .await;
             check!(
                 error_code(&answered) == Some(ErrorCode::StorageWrite),

@@ -512,6 +512,10 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         let partition_key_hashes: Vec<u64> = partition_keys.iter()
                             .map(|pk| <#inner_type as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(pk))
                             .collect();
+                        // and name each key beside it, as a typed get does (item 441)
+                        let names = ::shoal::shared::key_names::name_keys::<#inner_type>(
+                            partition_keys.iter().zip(partition_key_hashes.iter().copied()),
+                        );
                         // Wrap in UnsortedQuery::Get and then in QueryKinds
                         let unsorted_query = ::shoal::shared::queries::UnsortedQuery::Get(
                             ::shoal::shared::queries::UnsortedGet {
@@ -519,6 +523,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                                 filters: get_query.filters,
                                 limit: get_query.limit,
                                 projection,
+                                names,
                             }
                         );
                         Ok(#query_ident::#variant_ident(unsorted_query))

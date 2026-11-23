@@ -18,6 +18,7 @@ use std::marker::PhantomData;
 use std::ops::{Bound, Deref};
 use std::time::Instant;
 
+use crate::shared::key_names::KeyNamesSupport;
 use crate::shared::partitions::{ArchivedSortedPartitionLayout, ArchivedUnsortedPartitionLayout};
 use crate::shared::queries::{
     ConditionRefusal, SortRange, SortSelect, SortedExists, SortedGet, SortedUpdate, UnsortedGet,
@@ -722,6 +723,44 @@ where
         }
     }
 
+    /// Whether this partition's live row is a key a query names beside its identity
+    ///
+    /// Always for a table that declares no order, whose identity is its key's, and for a tombstone,
+    /// which no query reads or writes as a row. Two keys of a declared table's tablet may share an
+    /// identity, so its live row is held to the names by its key's encoding, written where it lies into
+    /// a buffer the thread keeps ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - What the query names its keys by
+    pub fn is_named(&self, names: &R::KeyNames) -> bool {
+        // a table that declares no order names nothing and holds every row to it, decided at compile time
+        if !R::DECLARED_ORDER {
+            return true;
+        }
+        crate::shared::order::with_scratch(|key| match self {
+            // a live row's key encoded where it lies, a tombstone named by every query of its identity
+            MaybeLoaded::Loaded { partition, .. } => match &partition.row {
+                MaybeRow::Row(row) => {
+                    row.order_key(partition.key, key);
+                    names.names(partition.key, key)
+                }
+                MaybeRow::Tombstone => true,
+            },
+            MaybeLoaded::Accessible(read) => {
+                let access = read.archived();
+                match &access.row {
+                    ArchivedMaybeRow::Row(row) => {
+                        let id = access.key.to_native();
+                        R::order_key_archived(row, id, key);
+                        names.names(id, key)
+                    }
+                    ArchivedMaybeRow::Tombstone => true,
+                }
+            }
+        })
+    }
+
     /// Get some rows from this partition
     ///
     /// Returns true if data was returned and false if it wasn't
@@ -737,6 +776,10 @@ where
     ) -> bool {
         // a get that already holds every row it asked for has nothing to take from us
         if params.limit_reached(found.len()) {
+            return false;
+        }
+        // another key's row of a declared table's identity is not a row this get named (item 441)
+        if !self.is_named(&params.names) {
             return false;
         }
         // if this row is loaded then use the get on the row
@@ -2726,6 +2769,9 @@ mod tests {
     /// here lets the same fixture cover an unsorted partition without a second copy
     /// of every supporting trait.
     impl ShoalUnsortedTable for TestRow {
+        /// The fixture declares no order, so its queries name their keys by nothing (item 441)
+        type KeyNames = ();
+
         fn update(&mut self, update: &UnsortedUpdate<Self>) {
             self.data = update.update.clone();
         }
@@ -2766,6 +2812,7 @@ mod tests {
             UnsortedWrite::Update(UnsortedUpdate {
                 partition_key: 0,
                 update: data.to_owned(),
+                names: Default::default(),
             })
         };
         let (prune, _) = apply_unsorted(
@@ -2782,7 +2829,7 @@ mod tests {
                 // and a delete expecting four is refused too
                 conditional(
                     WriteCondition::Matches("four".to_owned()),
-                    UnsortedWrite::Delete { partition_key: 0 },
+                    UnsortedWrite::Delete { partition_key: 0, names: Default::default() },
                 ),
             ],
         );
@@ -2804,6 +2851,7 @@ mod tests {
             vec![UnsortedIntents::Update(UnsortedUpdate {
                 partition_key: 0,
                 update: "updated".to_owned(),
+                names: Default::default(),
             })],
         );
         // we ended with no row data, so this partition is pruned
@@ -2825,10 +2873,11 @@ mod tests {
             &mut loaded,
             vec![
                 UnsortedIntents::Insert(TestRow::new("a")),
-                UnsortedIntents::Delete { partition_key: 0 },
+                UnsortedIntents::Delete { partition_key: 0, names: Default::default() },
                 UnsortedIntents::Update(UnsortedUpdate {
                     partition_key: 0,
                     update: "updated".to_owned(),
+                    names: Default::default(),
                 }),
             ],
         );
@@ -2851,6 +2900,7 @@ mod tests {
             vec![UnsortedIntents::Update(UnsortedUpdate {
                 partition_key: 0,
                 update: "updated".to_owned(),
+                names: Default::default(),
             })],
         );
         // we still hold live row data so nothing is pruned
@@ -2887,14 +2937,16 @@ mod tests {
                 UnsortedWrite::Update(UnsortedUpdate {
                     partition_key: 0,
                     update: data.to_owned(),
+                    names: Default::default(),
                 })
             };
             match code {
                 0 => UnsortedIntents::Insert(written("a", "new")),
-                1 => UnsortedIntents::Delete { partition_key: 0 },
+                1 => UnsortedIntents::Delete { partition_key: 0, names: Default::default() },
                 2 => UnsortedIntents::Update(UnsortedUpdate {
                     partition_key: 0,
                     update: "updated".to_owned(),
+                    names: Default::default(),
                 }),
                 3 => conditional(
                     WriteCondition::Absent,
@@ -2907,11 +2959,11 @@ mod tests {
                 5 => conditional(WriteCondition::Matches("new".to_owned()), update("was new")),
                 6 => conditional(
                     WriteCondition::Matches("new".to_owned()),
-                    UnsortedWrite::Delete { partition_key: 0 },
+                    UnsortedWrite::Delete { partition_key: 0, names: Default::default() },
                 ),
                 _ => conditional(
                     WriteCondition::Absent,
-                    UnsortedWrite::Delete { partition_key: 0 },
+                    UnsortedWrite::Delete { partition_key: 0, names: Default::default() },
                 ),
             }
         };
@@ -4666,6 +4718,7 @@ mod tests {
             filters: None,
             limit,
             projection: TestProjectionKind::Full,
+            names: Default::default(),
         }
     }
 
@@ -4705,6 +4758,7 @@ mod tests {
             .update(&UnsortedUpdate {
                 partition_key: 0,
                 update: "updated".to_owned(),
+                names: Default::default(),
             })
             .expect("an archive this test wrote deserializes")
             .expect("an archived partition has to be deserialized to be updated");
@@ -4722,6 +4776,7 @@ mod tests {
             .update(&UnsortedUpdate {
                 partition_key: 0,
                 update: "updated".to_owned(),
+                names: Default::default(),
             })
             .expect("a loaded partition is updated without being read")
             .is_none());
@@ -4806,6 +4861,141 @@ mod tests {
             .map(|(name, now, then)| format!("{name}: {now} (frozen at {then})"))
             .collect();
         assert!(moved.is_empty(), "the engine's partitions archive to other bytes: {moved:#?}");
+    }
+
+    /// An undeclared table's queries and intents archive to bytes frozen before a declared table's
+    /// queries began naming their keys ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+    ///
+    /// Every client of an undeclared table, every forward between nodes, every tablet group's WAL and
+    /// every standalone intent log holds these bytes, so naming a declared table's keys must leave them
+    /// exactly as they were: an undeclared table's names are zero sized. The values were frozen on the
+    /// tree before the names were added; one that moves means a log or a client from before no longer
+    /// reads.
+    #[test]
+    fn undeclared_queries_and_intents_archive_to_frozen_bytes() {
+        use crate::shared::protocol::fingerprint::{mix_bytes, SEED};
+        use crate::shared::queries::{UnsortedExists, UnsortedQuery};
+        // a row of the fixture's three strings, and its update
+        let row = || TestRow {
+            partition_key: "partition".to_owned(),
+            sort_key: String::new(),
+            data: "only".to_owned(),
+        };
+        let update = || UnsortedUpdate::<TestRow> {
+            partition_key: 7,
+            update: "updated".to_owned(),
+            names: Default::default(),
+        };
+        // a conditional write of each kind, guarded by a filter
+        let conditional = |write| UnsortedConditional::<TestRow> {
+            condition: WriteCondition::Matches("filter".to_owned()),
+            write,
+        };
+        // every query an undeclared table is sent, archived as a bundle holds it
+        let queries: Vec<(&str, UnsortedQuery<TestRow>)> = vec![
+            (
+                "get",
+                UnsortedQuery::Get(UnsortedGet {
+                    partition_keys: vec![7, 9],
+                    filters: Some("filter".to_owned()),
+                    limit: Some(3),
+                    projection: TestProjectionKind::default(),
+                    names: Default::default(),
+                }),
+            ),
+            (
+                "exists",
+                UnsortedQuery::Exists(UnsortedExists {
+                    partition_key: 7,
+                    filters: Some("filter".to_owned()),
+                    names: Default::default(),
+                }),
+            ),
+            ("delete", UnsortedQuery::Delete { key: 7, names: Default::default() }),
+            ("update", UnsortedQuery::Update(update())),
+            (
+                "conditional insert",
+                UnsortedQuery::Conditional(conditional(UnsortedWrite::Insert { key: 7, row: row() })),
+            ),
+            (
+                "conditional delete",
+                UnsortedQuery::Conditional(conditional(UnsortedWrite::Delete {
+                    partition_key: 7,
+                    names: Default::default(),
+                })),
+            ),
+            ("conditional update", UnsortedQuery::Conditional(conditional(UnsortedWrite::Update(update())))),
+        ];
+        // every intent a tablet group's WAL or an intent log holds of one
+        let intents: Vec<(&str, UnsortedIntents<TestRow>)> = vec![
+            ("insert intent", UnsortedIntents::Insert(row())),
+            ("delete intent", UnsortedIntents::Delete { partition_key: 7, names: Default::default() }),
+            ("update intent", UnsortedIntents::Update(update())),
+            (
+                "conditional intent",
+                UnsortedIntents::Conditional(conditional(UnsortedWrite::Delete {
+                    partition_key: 7,
+                    names: Default::default(),
+                })),
+            ),
+        ];
+        // each archive's length and bytes, by its name
+        let mut found: Vec<(String, u64)> = Vec::new();
+        for (name, query) in &queries {
+            let bytes = RkyvSupport::serialize(query).expect("a query archives");
+            found.push((format!("{name} length"), bytes.len() as u64));
+            found.push((format!("{name} bytes"), mix_bytes(SEED, &bytes)));
+        }
+        for (name, intent) in &intents {
+            let bytes = RkyvSupport::serialize(intent).expect("an intent archives");
+            found.push((format!("{name} length"), bytes.len() as u64));
+            found.push((format!("{name} bytes"), mix_bytes(SEED, &bytes)));
+        }
+        // and the archived enums' own size, which decides where a root is read from
+        type Query = <UnsortedQuery<TestRow> as Archive>::Archived;
+        type Intent = <UnsortedIntents<TestRow> as Archive>::Archived;
+        found.push(("query size".to_owned(), std::mem::size_of::<Query>() as u64));
+        found.push(("intent size".to_owned(), std::mem::size_of::<Intent>() as u64));
+        // frozen on the tree before a declared table's keys were named (2026-11-23, item 441)
+        let frozen: [(&str, u64); 24] = [
+            ("get length", 80),
+            ("get bytes", 16_727_260_043_918_196_020),
+            ("exists length", 64),
+            ("exists bytes", 8_891_759_958_118_251_263),
+            ("delete length", 64),
+            ("delete bytes", 2_103_211_744_227_298_816),
+            ("update length", 64),
+            ("update bytes", 4_142_925_374_849_234_153),
+            ("conditional insert length", 80),
+            ("conditional insert bytes", 12_103_994_582_892_079_416),
+            ("conditional delete length", 64),
+            ("conditional delete bytes", 17_426_835_857_413_107_175),
+            ("conditional update length", 64),
+            ("conditional update bytes", 14_623_745_649_032_057_348),
+            ("insert intent length", 80),
+            ("insert intent bytes", 6_725_054_475_375_760_555),
+            ("delete intent length", 64),
+            ("delete intent bytes", 10_416_288_515_068_456_003),
+            ("update intent length", 64),
+            ("update intent bytes", 3_289_016_604_357_824_384),
+            ("conditional intent length", 64),
+            ("conditional intent bytes", 17_714_342_510_786_683_033),
+            ("query size", 64),
+            ("intent size", 64),
+        ];
+        // every value that moved, so one run names all of them
+        assert_eq!(found.len(), frozen.len(), "every archive is frozen");
+        let moved: Vec<String> = found
+            .iter()
+            .zip(frozen.iter())
+            .filter(|((_, now), (_, then))| now != then)
+            .map(|((name, now), (_, then))| format!("(\"{name}\", {now}), // frozen at {then}"))
+            .collect();
+        assert!(
+            moved.is_empty(),
+            "an undeclared table's queries or intents archive to other bytes:\n{}",
+            moved.join("\n")
+        );
     }
 
     /// The engine's partitions archive as `shoal-proto`'s layouts, and read through them as the

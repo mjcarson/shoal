@@ -93,6 +93,7 @@ fn get(count: usize) -> UnsortedGet<RoutedRow> {
         filters: None,
         limit: None,
         projection: RoutedRowProjection::default(),
+        names: Default::default(),
     }
 }
 

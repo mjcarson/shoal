@@ -38859,6 +38859,43 @@ async fn a_declared_tables_copies_keep_their_indexes_at_apply() -> Result<(), Fi
             other => panic!("a colliding insert under a pinned identity was answered {other:?}"),
         }
     }
+    // and every other query of the refused key is held to its own key on every copy: a get at One and at
+    // Quorum answers nothing, and an update, a delete and a conditional delete are refused by name, their
+    // frames kept out of every archive, so the first key's row reads back as it was below
+    // ([item 441](../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+    {
+        use cluster::schema::ReadingFilter;
+        use shoal::client::{ReadLevel, SendOptions};
+        use shoal::shared::queries::ConditionalWrite;
+        for level in [ReadLevel::One, ReadLevel::Quorum] {
+            let read = client
+                .send_one_with(ReadingGet::new(vec![(7, second)]), &SendOptions::new().read(level))
+                .await;
+            let rows = match &read {
+                Ok(response) => response.access::<Reading>().map_err(ok)?.map_or(0, |rows| rows.len()),
+                Err(shoal::client::Errors::QueryDidNotSucceed { .. }) => 0,
+                Err(error) => panic!("a get of the refused key at {level:?} failed: {error:?}"),
+            };
+            assert_eq!(rows, 0, "a get of the refused key at {level:?} answered the other key's row");
+        }
+        let update = ReadingUpdate { partition_key: (7, second), value: Some(-5) };
+        let refused: [(&str, Result<_, _>); 3] = [
+            ("an update", client.send_one(update).await),
+            ("a delete", client.send_one(ReadingDelete::new(7, second)).await),
+            (
+                "a conditional delete",
+                client.send_one(ReadingDelete::new(7, second).if_matches(ReadingFilter)).await,
+            ),
+        ];
+        for (kind, answer) in refused {
+            match answer {
+                Err(shoal::client::Errors::Refused { reason, .. }) => {
+                    assert_eq!(reason, ConditionRefusal::KeyCollision, "{kind} of the refused key");
+                }
+                other => panic!("{kind} of the refused key was answered {other:?}"),
+            }
+        }
+    }
     // every copy's index agrees with its rows once its segments are merged
     for node in 0..3 {
         wait_order_agrees(&mut cluster, node, model.len() as u64, Duration::from_secs(60))?;

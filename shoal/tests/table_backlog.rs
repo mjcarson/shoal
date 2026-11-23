@@ -491,6 +491,7 @@ fn unsorted_get(partition_keys: Vec<u64>) -> UnsortedQuery<UnsortedRow> {
         filters: None,
         limit: None,
         projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
+        names: Default::default(),
     })
 }
 

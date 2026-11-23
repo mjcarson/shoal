@@ -36,6 +36,10 @@ pub trait ExistsQuery {}
 
 impl RkyvSupport for String {}
 
+/// Nothing archives as nothing, which a table that declares no order names its keys by
+/// ([item 441](../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+impl RkyvSupport for () {}
+
 pub trait RkyvSupport: Archive
     + for<'a> Serialize<Strategy<Serializer<AlignedVec, ArenaHandle<'a>, Share>, rkyv::rancor::Error>>
     + Sized

@@ -332,6 +332,13 @@ bundles.
 `QueryKinds` is generated per database — one variant per table, wrapping that table's
 `SortedQuery<T>` or `UnsortedQuery<T>` (`shoal-derive/src/structs/query_kinds.rs`).
 
+An unsorted table's get, exists, delete and update carry `names: T::KeyNames` beside their partitions'
+identities ([Resolved #441](../appendix/resolved/key-named-beside-its-identity.md)). It is `()` for a table that declares no order, which
+archives to no bytes, so such a table's queries are exactly what they were, and `KeyEncodings` for one that
+does: each named key's identity and order encoding, sorted by identity. A declared table's queries are
+therefore its own bytes, which `DECLARED_LAYOUT_VERSION` mixes into its fingerprint, so a client of another
+layout is refused at the hello by name.
+
 ### `ResponseKinds`
 
 Also generated. It has one variant per table, mirroring `QueryKinds`, **and one per projection** —

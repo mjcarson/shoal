@@ -1954,10 +1954,21 @@ cargo test -p shoal --test ordered_scans
 cargo test -p shoal-proto --lib an_ordered_scan
 cargo test -p shoal --test ordered_scans shql_scan_under
 # M27's review (Resolved #436 to #440, #442): a page's removals are its work, a spread's pages of entries share 16 MiB, and
-# SHQL's edges; a key refused as a collision is still answered as the other by a get, an update or a delete (item 441)
+# SHQL's edges; ~~a key refused as a collision is still answered as the other by a get, an update or a delete (item 441)~~
 cargo test -p shoal --test ordered_pages a_page_passing_over_removals_is_held_to_its_work
 cargo test -p shoal --test declared_order
 cargo test -p shoal-client --lib a_spreads_tablets_share_their_pages
+# and a key refused as a collision held to its own key by every other query (Resolved #441): a declared table's get,
+# exists, update and delete name the key's order encoding beside its identity (`KeyNames`, `KeyEncodings` kept by
+# identity), every read and apply holds the partition's live row to it (`MaybeLoaded::is_named`), a write of another
+# key's row refused `KeyCollision` and its frame excluded; an undeclared table's names are `()`, its queries' and
+# intents' bytes frozen, and `DECLARED_LAYOUT_VERSION` moves a declared row's fingerprint alone
+cargo test -p shoal --test ordered_index a_key_refused_as_a_collision_reaches_no_other_keys_row
+cargo test -p shoal --test declared_order a_key_is_named_as_its_row_encodes_it
+cargo test -p shoal --test fingerprint a_declared_tables_fingerprint_is_frozen_at_its_layout_version
+cargo test -p shoal-proto --lib key_names
+cargo test -p shoal-core --lib undeclared_queries_and_intents_archive_to_frozen_bytes
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_declared_tables_copies_keep_their_indexes_at_apply
 # and what M27's exit found (Resolved #443, #444): an ordered page's index reads paced by the device its table's maps lie
 # on, never its archives', the archives on a second device (`/dev/shm` unless SHOAL_SECOND_DEVICE_DIR names one; the row
 # skips by name without one), and a page of whole rows its device holds back ending short past a second; ~~item 445, a
@@ -2552,7 +2563,11 @@ go through `shoal`.**
   config, no I/O), `client/errors.rs`, `stamps.rs`, and since F74 `shared/placement.rs` (the
   tablet and placement rule, and the preferred leader) and `shared/routes.rs` (a client's route
   table), and since M25 `shared/scan_lanes.rs` (a scan's tablets dealt to a lane a member and taken from the
-  others', X38's rule, pure and seeded by its caller), and since F85 `shared/devices.rs` (a device's spec and report), `shared/poolmap.rs` (the
+  others', X38's rule, pure and seeded by its caller), and since [Resolved #441](docs/src/appendix/resolved/key-named-beside-its-identity.md)
+  `shared/key_names.rs` (what a declared table's queries name their keys by beside their identities: **names kept by
+  identity, never by a query's position, `()` for an undeclared table so its queries' and intents' bytes never move,
+  every read and apply of a declared partition held to them, and `DECLARED_LAYOUT_VERSION` moved with any change to
+  what a declared table's queries or intents archive as**), and since F85 `shared/devices.rs` (a device's spec and report), `shared/poolmap.rs` (the
   pool map, its eras and seats), `shared/pool_placement.rs` (placement, readiness, fitted weights
   and exceptions) and `shared/rendezvous.rs` (the frozen log2 table every weighted choice reads,
   the lead score's too), and since F86 `shared/stripes.rs` (a stripe row's next states, labels and

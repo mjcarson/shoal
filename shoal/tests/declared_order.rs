@@ -234,6 +234,87 @@ fn an_entry_reads_back_as_its_rows_fields() {
     assert!(refused.to_string().contains("covered fields"), "{refused}");
 }
 
+/// Hold a row's key to the names its key's values give, live and archived, and return its key's encoding
+///
+/// # Arguments
+///
+/// * `row` - The row
+/// * `values` - Its key's values
+fn named_as_its_row<R>(row: &R, values: &<R as PartitionKeySupport>::PartitionKey) -> Vec<u8>
+where
+    R: ShoalUnsortedTable,
+    <R as rkyv::Archive>::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+        rkyv::rancor::Strategy<
+            rkyv::validation::Validator<
+                rkyv::validation::archive::ArchiveValidator<'a>,
+                rkyv::validation::shared::SharedValidator,
+            >,
+            rkyv::rancor::Error,
+        >,
+    >,
+{
+    use shoal::shared::key_names::{name_key, KeyNamesSupport};
+    // the row's key encoded live, and where it lies archived, the same bytes
+    let id = row.get_partition_key();
+    assert_eq!(R::get_partition_key_from_values(values), id, "a row and its key share an identity");
+    let (mut live, mut archived) = (Vec::new(), Vec::new());
+    assert!(row.order_key(id, &mut live));
+    let bytes = shoal::shared::traits::RkyvSupport::serialize(row).expect("it archives");
+    let access = rkyv::access::<<R as rkyv::Archive>::Archived, rkyv::rancor::Error>(&bytes).expect("it validates");
+    assert!(R::order_key_archived(access, id, &mut archived));
+    assert_eq!(live, archived);
+    // the names its key's values give name it, and its entry's encoding is the same bytes
+    let names = name_key::<R>(values, id);
+    assert!(names.covers(&[id]) && names.names(id, &live));
+    let (mut entry, mut cover) = (Vec::new(), Vec::new());
+    assert!(row.order_entry(id, &mut entry, &mut cover).expect("an entry"));
+    assert_eq!(entry, live);
+    live
+}
+
+/// Every query of a declared table names its key by the bytes its row's key encodes to, live and
+/// archived, ascending and descending, at a spread of one and of four, and holds no other key to it; an
+/// undeclared table's queries name nothing
+/// ([item 441](../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+#[test]
+fn a_key_is_named_as_its_row_encodes_it() {
+    use shoal::shared::key_names::{name_key, name_keys, KeyNamesSupport};
+    use shoal::shared::queries::UnsortedQuery;
+    // a reading, ascending at a spread of one, and a document, ascending then descending at four
+    let first = named_as_its_row(&reading(7, 300), &(7, 300));
+    named_as_its_row(&doc("acme", "report", 3), &("acme".to_owned(), "report".to_owned(), 3));
+    // another key under the same identity, as a colliding key is, is not named
+    let id = reading(7, 300).get_partition_key();
+    let names = name_key::<Reading>(&(7, 301), id);
+    assert!(names.covers(&[id]) && !names.names(id, &first));
+    // a get of several keys names each, in whatever order they were asked for, a repeat once
+    let keys = vec![(7u64, 302u32), (7, 300), (9, 1), (7, 300)];
+    let ids: Vec<u64> = keys.iter().map(Reading::get_partition_key_from_values).collect();
+    let names = name_keys::<Reading>(keys.iter().zip(ids.iter().copied()));
+    assert!(names.covers(&ids) && names.names(id, &first) && names.len() == 3);
+    // and so does each query the client builds: a get, a delete, an exists and an update
+    for query in [
+        OrderDbQueryKinds::from(ReadingGet::new(keys.clone())),
+        OrderDbQueryKinds::from(ReadingDelete::new(7, 300)),
+        OrderDbQueryKinds::from(ReadingExists::new((7, 300))),
+        OrderDbQueryKinds::from(ReadingUpdate { partition_key: (7, 300), value: Some(1.0) }),
+    ] {
+        let OrderDbQueryKinds::Reading(query) = query else {
+            panic!("a reading's query");
+        };
+        assert_eq!(query.names_error(), None, "{query:?}");
+        match &query {
+            UnsortedQuery::Get(get) => assert!(get.names.covers(&ids) && get.names.names(id, &first)),
+            UnsortedQuery::Delete { key, names } => assert!(names.covers(&[*key]) && names.names(id, &first)),
+            UnsortedQuery::Exists(exists) => assert!(exists.names.names(id, &first)),
+            UnsortedQuery::Update(update) => assert!(update.names.names(id, &first)),
+            other => panic!("not a query built here: {other:?}"),
+        }
+    }
+    // an undeclared table's queries name nothing, in a type of no size
+    assert_eq!(std::mem::size_of::<<Placed as ShoalUnsortedTable>::KeyNames>(), 0);
+}
+
 /// A declared table whose fields are named `reader`, `encoding` and `cover` reads its entries back as any
 /// other does ([Resolved #440](../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
 #[test]

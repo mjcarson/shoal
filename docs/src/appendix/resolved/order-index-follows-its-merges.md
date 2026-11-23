@@ -99,8 +99,10 @@ Error: NotReady("node 2's order index never agreed with 118 partitions: {\"decla
 
 ## Still open
 
-- **A key refused as a collision is still answered as the other key** by a get, an update or a delete, whose commands
-  carry only the identity: [item 441](../known-issues.md#441-a-get-an-update-or-a-delete-of-a-key-refused-as-a-collision-reaches-the-other-keys-partition).
+- ~~**A key refused as a collision is still answered as the other key** by a get, an update or a delete, whose commands
+  carry only the identity: item 441.~~ [Resolved #441](key-named-beside-its-identity.md) (2026-11-23): every query of a
+  declared table names its key beside its identity, and a write of another key's row is refused `KeyCollision`, its
+  frame excluded as this page's refused repeats are.
 - **A declared table's merge reads every partition it deletes**, which O150 skipped: what that costs a delete-heavy
   load is not measured.
 

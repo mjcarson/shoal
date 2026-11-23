@@ -439,6 +439,81 @@ mod persistent {
     }
 }
 
+/// A schema of one table that declares an order, whose fingerprint is frozen at the layout version of
+/// a declared table's queries and intents ([item 441](../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+mod declared {
+    use deepsize2::DeepSizeOf;
+    use rkyv::{Archive, Deserialize, Serialize};
+    use shoal::storage::FileSystem;
+    use shoal::tables::PersistentUnsortedTable;
+    use shoal_derive::{db, ShoalUnsortedTable};
+
+    /// A sensor's reading a day, in day order under its sensor
+    #[derive(
+        Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf,
+    )]
+    #[rkyv(derive(Debug))]
+    #[shoal_table(db = "Telemetry", spread = 1)]
+    pub struct Reading {
+        /// The sensor, which places its partition
+        #[shoal(partition, place)]
+        pub sensor: u64,
+        /// The day, which orders a sensor's partitions
+        #[shoal(partition, order)]
+        pub day: u32,
+        /// What it read, covered
+        #[shoal(update, cover)]
+        pub value: i64,
+    }
+
+    /// A schema of the one declared table
+    #[db]
+    pub struct Telemetry {
+        /// The readings
+        pub readings: PersistentUnsortedTable<Reading, FileSystem>,
+    }
+}
+
+/// A declared table's fingerprint is frozen with the version of its queries' and intents' bytes
+///
+/// A declared table's queries name their keys beside their identities, which an undeclared table's do
+/// not, so `DECLARED_LAYOUT_VERSION` is mixed into a declared row's fingerprint, and moves it alone: a
+/// client, a peer or a committed schema from a build that archives a declared table's queries
+/// otherwise is refused by name rather than misread. These were frozen with the version at 1, when a
+/// declared table's queries first named their keys; a change to those bytes moves the version, and
+/// these with it, in the same change. `schema_ids_are_frozen` holds every undeclared schema still
+/// ([item 441](../../docs/src/appendix/resolved/key-named-beside-its-identity.md)).
+#[test]
+fn a_declared_tables_fingerprint_is_frozen_at_its_layout_version() {
+    use shoal::shared::order::DECLARED_LAYOUT_VERSION;
+    assert_eq!(DECLARED_LAYOUT_VERSION, 1, "a moved version re-freezes the values below");
+    // the declared row's own fingerprint, and the schema's id and fingerprint that fold it
+    let frozen: [(&str, u64, u64); 3] = [
+        (
+            "declared row",
+            <declared::Reading as TableSchemaSupport>::SCHEMA_FINGERPRINT,
+            9_277_204_956_270_636_790,
+        ),
+        (
+            "declared schema id",
+            declared::TelemetryClient::SCHEMA_ID,
+            8_034_733_618_257_301_891,
+        ),
+        (
+            "declared schema fingerprint",
+            declared::TelemetryClient::SCHEMA_FINGERPRINT,
+            3_909_884_199_710_360_139,
+        ),
+    ];
+    // every constant that moved, so one run names all of them
+    let moved: Vec<String> = frozen
+        .iter()
+        .filter(|(_, now, then)| now != then)
+        .map(|(name, now, then)| format!("{name}: {now} (frozen at {then})"))
+        .collect();
+    assert!(moved.is_empty(), "a declared table's constants moved: {moved:#?}");
+}
+
 /// The schema ids of schemas that have not changed are frozen
 ///
 /// Two nodes compare a schema id at their hello, so a change to how the macro walks a schema

@@ -70,14 +70,7 @@ pub fn add(
             // members are the partition fields in declaration order with the placement fields first
             let row_place: Vec<_> = order.place.iter().map(|(ident, _)| quote! { &self.#ident }).collect();
             let row_order: Vec<_> = order.order.iter().map(|(ident, _, _)| quote! { &self.#ident }).collect();
-            let tuple_index = |field: &syn::Ident| {
-                let position = partition_fields
-                    .iter()
-                    .position(|(ident, _)| ident == field)
-                    .expect("a declared field is a partition field");
-                let index = syn::Index::from(position);
-                quote! { &values.#index }
-            };
+            let tuple_index = |field: &syn::Ident| crate::order::key_value(partition_fields, field);
             let values_place: Vec<_> = order.place.iter().map(|(ident, _)| tuple_index(ident)).collect();
             let values_order: Vec<_> = order.order.iter().map(|(ident, _, _)| tuple_index(ident)).collect();
             let hash_row = crate::order::placement_hash(order, &row_place, &row_order);

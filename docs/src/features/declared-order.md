@@ -39,7 +39,9 @@ approved on 2026-11-22, fixed what W8 left in outline ([as planned](../future-wo
 - **The identity.** A declared row's `u64` is the top twelve bits of its placement fields' hash, and under a spread of
   more than one of that hash and its bucket, the order encoding's hash's low bits, over the low 52 bits of its whole
   key's hash (`shoal::shared::order::ordered_identity`). Every partition of one placement value is in one tablet, or
-  in the spread's few, and a get, an insert or a delete still routes by one key. The same derived code computes it on
+  in the spread's few, and a get, an insert or a delete still routes by one key. Two keys of a tablet may share it, so
+  since [Resolved #441](../appendix/resolved/key-named-beside-its-identity.md) every query names its key's order encoding beside it
+  (`ShoalUnsortedTable::KeyNames`), and a node holds the partition's row to that name. The same derived code computes it on
   a client and a node, from a row and from its key's values.
 - **An entry.** `ShoalUnsortedTable::order_entry` writes a row's encoding, its tablet's two bytes then its placement
   fields' and its order fields' `OrderedKey` encodings, and its cover, its covered fields' `CoverValue` bytes;
@@ -56,7 +58,8 @@ approved on 2026-11-22, fixed what W8 left in outline ([as planned](../future-wo
   entries, `.rows()` one handing out rows; its `tablets()` and `bounds(tablet)` are what a page reads between
   (`shoal-proto/src/shared/queries/ordered.rs`). F166 and F167 serve and drive it.
 - **The fingerprint.** A declared field's roles take role bits 4 (place), 5 (order), 6 (descending) and 7 (cover),
-  and the spread is mixed in after every field, only where an order is declared.
+  and the spread is mixed in after every field, only where an order is declared, and after it since Resolved #441
+  `DECLARED_LAYOUT_VERSION`, the version of a declared table's queries' and intents' bytes.
 
 ## Design choices
 
@@ -109,6 +112,9 @@ approved on 2026-11-22, fixed what W8 left in outline ([as planned](../future-wo
 
 - **A client and a node compute a declared identity with the same derived code**, from a row and from its key's
   values alike; every undeclared table's hash is unchanged (`partition_keys_hash_to_frozen_values`).
+- **A key's name is the bytes `order_key` writes for its row**, from its values on a client and its row on a node, and
+  `DECLARED_LAYOUT_VERSION` moves with any change to what a declared table's queries or intents archive as
+  ([Resolved #441](../appendix/resolved/key-named-beside-its-identity.md)).
 - **An encoding compares as its values do, is prefix free, and decodes to its value**, for every type the derive
   encodes, ascending and descending (`every_encoding_compares_as_its_values_do`).
 - **A row's entry live and archived are the same bytes**, so an index rebuilt from archives agrees with one kept at

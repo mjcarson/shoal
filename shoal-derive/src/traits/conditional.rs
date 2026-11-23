@@ -44,12 +44,13 @@ pub fn add_unsorted(stream: &mut proc_macro2::TokenStream, name: &Ident) {
 
             /// Turn this update into the table's own update, hashing its partition key
             fn into_write(self) -> Self::Write {
-                // hash the partition key to get the u64 key
+                // hash the partition key to get the u64 key, and name the key beside it (item 441)
                 let partition_key = <#name as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&self.partition_key);
+                let names = ::shoal::shared::key_names::name_key::<#name>(&self.partition_key, partition_key);
                 // keep just the values this update sets
                 let update = #update_data_name::from(self);
                 ::shoal::shared::queries::UnsortedWrite::Update(
-                    ::shoal::shared::queries::UnsortedUpdate { partition_key, update },
+                    ::shoal::shared::queries::UnsortedUpdate { partition_key, update, names },
                 )
             }
         }
@@ -61,9 +62,10 @@ pub fn add_unsorted(stream: &mut proc_macro2::TokenStream, name: &Ident) {
 
             /// Turn this delete into the table's own delete, hashing its partition key
             fn into_write(self) -> Self::Write {
-                // hash the partition key to get the u64 key
+                // hash the partition key to get the u64 key, and name the key beside it (item 441)
                 let partition_key = <#name as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&self.partition_key);
-                ::shoal::shared::queries::UnsortedWrite::Delete { partition_key }
+                let names = ::shoal::shared::key_names::name_key::<#name>(&self.partition_key, partition_key);
+                ::shoal::shared::queries::UnsortedWrite::Delete { partition_key, names }
             }
         }
     });

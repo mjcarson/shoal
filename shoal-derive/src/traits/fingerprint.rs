@@ -100,11 +100,17 @@ pub fn row_expr(
         .collect();
     // start from the name of the type itself so two identical field lists still differ
     let type_name = name.to_string();
-    // a declared order's spread after every field, mixed only where an order is declared
+    // a declared order's spread after every field, then the version of a declared table's queries' and
+    // intents' bytes, which name their keys beside their identities (item 441), both mixed only where an
+    // order is declared
     let spread = order.map(|order| {
         let spread = u64::from(order.spread);
         quote! {
             let hash = ::shoal::shared::protocol::fingerprint::mix_u64(hash, #spread);
+            let hash = ::shoal::shared::protocol::fingerprint::mix_u64(
+                hash,
+                ::shoal::shared::order::DECLARED_LAYOUT_VERSION,
+            );
         }
     });
     quote! {

@@ -106,8 +106,11 @@ also found [item 435](../appendix/resolved/replayed-intent-logs-compacted.md), f
   ([F165](../appendix/todos.md#m27-the-rest-of-the-order-index)), and a scrub does not check it. Until then a copy
   installed from a snapshot keeps the entries it had.~~ Carried since [F165](order-index-carried.md) (2026-11-22): each of
   those paths makes its tablets' entries again from their archives, and a scrub checks them.
-- **A get, an update or a delete of a key refused as a collision reaches the other key's partition**, since each carries
-  only the identity ([item 441](../appendix/known-issues.md#441-a-get-an-update-or-a-delete-of-a-key-refused-as-a-collision-reaches-the-other-keys-partition)).
+- ~~**A get, an update or a delete of a key refused as a collision reaches the other key's partition**, since each carries
+  only the identity (item 441).~~ Since [Resolved #441](../appendix/resolved/key-named-beside-its-identity.md) (2026-11-23) every query names
+  its key's encoding beside its identity: another key's row answers a get nothing and an exists false, and refuses an
+  update, a delete and a conditional one `KeyCollision`, on every copy at apply, its frame excluded as a colliding
+  insert's is.
 - **The delta is charged, not bounded.** It is bounded by how far a table's compactions are behind its log, and a node
   past its memory sees it as what eviction cannot free.
 - **The reference cell's A/B on titan is taken once at M27's exit**, over every step, since no step touches an undeclared

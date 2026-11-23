@@ -287,6 +287,24 @@ pub(crate) fn placement_hash(
     }
 }
 
+/// A placement or order field reached from a key's tuple of values, `&values.N`: the tuple's members are
+/// the partition fields in declaration order with the placement fields first, and a declared table has
+/// at least two, so its key is always a tuple
+///
+/// # Arguments
+///
+/// * `partition_fields` - The row's partition fields, in declaration order
+/// * `field` - The placement or order field
+pub(crate) fn key_value(partition_fields: &[(Ident, Type)], field: &Ident) -> TokenStream {
+    // the field's place among the partition fields is its member of the tuple
+    let position = partition_fields
+        .iter()
+        .position(|(ident, _)| ident == field)
+        .expect("a declared field is a partition field");
+    let index = syn::Index::from(position);
+    quote! { &values.#index }
+}
+
 /// The statements that append each order field's encoding to a buffer, a descending one inverted
 ///
 /// # Arguments
@@ -313,11 +331,13 @@ fn order_encodes(decl: &OrderDecl, values: &[TokenStream], out: &TokenStream) ->
 /// * `stream` - The stream to extend
 /// * `name` - The row's name
 /// * `decl` - Its declaration
+/// * `partition_fields` - The row's partition fields, in declaration order, which a key's tuple holds
 /// * `update_fields` - The fields an update may set, whose new values a cover takes
 pub(crate) fn add(
     stream: &mut TokenStream,
     name: &Ident,
     decl: &OrderDecl,
+    partition_fields: &[(Ident, Type)],
     update_fields: &[(Ident, Type)],
 ) -> TokenStream {
     // the generated types' names
@@ -362,6 +382,11 @@ pub(crate) fn add(
             OrderDir::Desc => quote! { ::shoal::shared::traits::encode_archived_desc::<#ty>(&row.#ident, key); },
         })
         .collect();
+    // a key's encoding from its tuple of values, the same bytes its row's encoding is, which each of the
+    // table's queries names its key by (item 441)
+    let values_place: Vec<TokenStream> = place_idents.iter().map(|ident| key_value(partition_fields, ident)).collect();
+    let values_order: Vec<TokenStream> = order_idents.iter().map(|ident| key_value(partition_fields, ident)).collect();
+    let values_order_encodes = order_encodes(decl, &values_order, &quote! { key });
     // a cover as an update would leave it: each covered field an update sets taken from the update
     let updates: Vec<&Ident> = update_fields.iter().map(|(ident, _)| ident).collect();
     let updated_covers: Vec<TokenStream> = decl
@@ -566,6 +591,43 @@ pub(crate) fn add(
     quote! {
         const DECLARED_ORDER: bool = true;
 
+        type KeyNames = ::shoal::shared::key_names::KeyEncodings;
+
+        fn name_key(
+            values: &<Self as ::shoal::shared::traits::PartitionKeySupport>::PartitionKey,
+            id: u64,
+            names: &mut Self::KeyNames,
+        ) {
+            // the key's encoding as its row's is written, in a buffer the thread keeps, named beside its
+            // identity whatever its length: the node holds a write's name to an encoding's bound
+            ::shoal::shared::order::with_scratch(|key| {
+                ::shoal::shared::order::start_encoding(id, key);
+                #(::shoal::shared::traits::OrderedKey::encode_ordered(#values_place, key);)*
+                #(#values_order_encodes)*
+                names.push(id, key);
+            });
+        }
+
+        fn order_key(&self, id: u64, key: &mut ::std::vec::Vec<u8>) -> bool {
+            // the tablet's bytes, the placement fields' encodings, then the order fields'
+            ::shoal::shared::order::start_encoding(id, key);
+            #(::shoal::shared::traits::OrderedKey::encode_ordered(&self.#place_idents, key);)*
+            #(#row_order_encodes)*
+            true
+        }
+
+        fn order_key_archived(
+            row: &<Self as ::shoal::rkyv::Archive>::Archived,
+            id: u64,
+            key: &mut ::std::vec::Vec<u8>,
+        ) -> bool {
+            // the same bytes, read where the row lies archived
+            ::shoal::shared::order::start_encoding(id, key);
+            #(<#place_types as ::shoal::shared::traits::OrderedKey>::encode_archived(&row.#place_idents, key);)*
+            #(#archived_order_encodes)*
+            true
+        }
+
         fn shql_ordered(
             parsed: &::shoal::shared::queries::parser::ParsedScan,
             query: &str,
@@ -580,10 +642,8 @@ pub(crate) fn add(
             key: &mut ::std::vec::Vec<u8>,
             cover: &mut ::std::vec::Vec<u8>,
         ) -> ::std::result::Result<bool, ::shoal::shared::order::OrderEntryError> {
-            // the tablet's bytes, the placement fields' encodings, then the order fields'
-            ::shoal::shared::order::start_encoding(id, key);
-            #(::shoal::shared::traits::OrderedKey::encode_ordered(&self.#place_idents, key);)*
-            #(#row_order_encodes)*
+            // the key's encoding, held to its bound
+            <Self as ::shoal::shared::traits::ShoalUnsortedTable>::order_key(self, id, key);
             if key.len() > ::shoal::shared::order::MAX_ORDER_KEY {
                 return Err(::shoal::shared::order::OrderEntryError::KeyTooLong(key.len()));
             }
@@ -602,10 +662,8 @@ pub(crate) fn add(
             key: &mut ::std::vec::Vec<u8>,
             cover: &mut ::std::vec::Vec<u8>,
         ) -> ::std::result::Result<bool, ::shoal::shared::order::OrderEntryError> {
-            // the same bytes, read where the row lies archived
-            ::shoal::shared::order::start_encoding(id, key);
-            #(<#place_types as ::shoal::shared::traits::OrderedKey>::encode_archived(&row.#place_idents, key);)*
-            #(#archived_order_encodes)*
+            // the same bytes, read where the row lies archived, held to their bound
+            <Self as ::shoal::shared::traits::ShoalUnsortedTable>::order_key_archived(row, id, key);
             if key.len() > ::shoal::shared::order::MAX_ORDER_KEY {
                 return Err(::shoal::shared::order::OrderEntryError::KeyTooLong(key.len()));
             }

@@ -342,11 +342,12 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     traits::conditional::add_unsorted(&mut output, name);
     // generate the ShoalTableSupport implementation
     tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
-    // a declared order's placement, order and entry types, and the items its table impl gains
+    // a declared order's placement, order and entry types, and the items its table impl gains; a table
+    // that declares none names its keys by nothing (item 441)
     let order_items = declared
         .as_ref()
-        .map(|declared| order::add(&mut output, name, declared, &update_fields))
-        .unwrap_or_default();
+        .map(|declared| order::add(&mut output, name, declared, &partition_fields, &update_fields))
+        .unwrap_or_else(|| quote! { type KeyNames = (); });
     // generate the ShoalUnsortedTable implementation, with the field it keeps apart if it names one
     tables::unsorted::add(
         &mut output,

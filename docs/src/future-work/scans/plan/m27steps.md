@@ -183,12 +183,19 @@ nodes:
       - unit: { text: "A literal past an i64 that a u64 holds is a value", test: "shoal-proto/src/shared/queries/parser/tests.rs::an_integer_past_an_i64_is_a_u64", status: met }
       - integration: { text: "A table with fields named reader, encoding and cover compiles and reads back", test: "shoal/tests/declared_order.rs::fields_named_as_the_derives_locals_read_back", status: met }
   - id: "I441"
-    title: "Item 441: a get, an update or a delete of a key refused as a collision reaches the other key's partition"
+    title: "Item 441: a get, an update or a delete of a key refused as a collision reached the other key's partition"
+    status: done
     needs: ["F164"]
-    docs: ["../../../appendix/known-issues.md#441-a-get-an-update-or-a-delete-of-a-key-refused-as-a-collision-reaches-the-other-keys-partition"]
+    docs: ["../../../appendix/resolved/key-named-beside-its-identity.md"]
     description:
-      why: "Those commands carry only a partition's identity, so a key refused as a collision is answered, changed or deleted as the key it collided with."
-      what: "A declared table's get, update and delete carry their key's encoding, held to the row at every read and apply: a wire change."
+      why: "Those commands carried only a partition's identity, so a key refused as a collision was answered, changed or deleted as the key it collided with: a delete of it removed the other key's row."
+      what: "Every query of a declared table names its key's order encoding beside its identity, kept by identity, and every read and apply holds the partition's live row to it: another key's row answers nothing and refuses a write `KeyCollision`, its frame excluded. Undeclared tables' bytes are unchanged; `DECLARED_LAYOUT_VERSION` moved declared fingerprints, the user's choice over a wire version."
+    acceptance:
+      - integration: { text: "A get, an exists, an update, a delete and a conditional write of a key refused as a collision reach nothing of the other key's row, resident, archived and after a restart", test: "shoal/tests/ordered_index.rs::a_key_refused_as_a_collision_reaches_no_other_keys_row", status: met }
+      - integration: { text: "On a cluster a get of the refused key at One and Quorum answers nothing, and its update, delete and conditional delete are refused `KeyCollision` on every copy", test: "shoal/tests/cluster_fixture.rs::a_declared_tables_copies_keep_their_indexes_at_apply", status: met }
+      - unit: { text: "A key's name is its row's key encoding, live and archived, ascending and descending, at spreads of one and four", test: "shoal/tests/declared_order.rs::a_key_is_named_as_its_row_encodes_it", status: met }
+      - unit: { text: "An undeclared table's queries and intents archive to the bytes frozen before the fix", test: "shoal-core/src/server/tables/partitions.rs::undeclared_queries_and_intents_archive_to_frozen_bytes", status: met }
+      - unit: { text: "A declared table's fingerprint is frozen at its layout version", test: "shoal/tests/fingerprint.rs::a_declared_tables_fingerprint_is_frozen_at_its_layout_version", status: met }
   - id: "I442"
     title: "Item 442: a spread's ordered scan held a page's default a tablet"
     status: done
@@ -336,11 +343,11 @@ nodes:
       - perf: { text: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows: held beside entries; beside whole rows the read p99 rose 1.67 times", status: unmet }
   - id: "m27-exit-again"
     title: "M27's exit again, on its fixes"
-    needs: ["m27-exit", "I445", "I446", "I448", "I449", "I450", "I451", "O197"]
+    needs: ["m27-exit", "I441", "I445", "I446", "I448", "I449", "I450", "I451", "O197"]
     docs: ["../m27-exit.md#before-m27-is-delivered", "../milestones.md#m27-ordered-scans-by-declared-order"]
     description:
       why: "The first run missed six predictions and left six items open, which the user decided to fix before M27 is delivered; what the fixes change is measured only by running the exit again."
-      what: "The writes legs again on both hosts, titan's `rw50` among them, the pages leg on every layout and the side cluster's four rounds, on the commit that fixes items 445, 446 and 448 to 451 and applies O197, judged as the first run was, and the record's answers set beside the first run's."
+      what: "The writes legs again on both hosts, titan's `rw50` among them, the pages leg on every layout and the side cluster's four rounds, on the commit that fixes items 445, 446 and 448 to 451 and applies O197, judged as the first run was, and the record's answers set beside the first run's. Item 441's fix too, since 2026-11-23: it adds a key's encoding and a comparison to every declared get the exit measures."
     acceptance:
       - perf: "W12's declared-order line held on the index's part on europa and titan, titan's `rw50` get p99 among it, the step clause against the longer of the ALU and memory controls"
       - perf: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows"

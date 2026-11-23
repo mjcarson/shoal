@@ -748,6 +748,7 @@
   - [438. An ordered page's removals were no work](appendix/resolved/ordered-page-steps-held-to-their-work.md)
   - [439. A client's ordered scan's edges](appendix/resolved/ordered-stream-edges.md)
   - [440. Five edges of the declared order](appendix/resolved/ordered-scan-review-edges.md)
+  - [441. A key refused as a collision reached another's row](appendix/resolved/key-named-beside-its-identity.md)
   - [442. A spread's ordered scan held a page a tablet](appendix/resolved/ordered-spread-shares-its-pages.md)
   - [443. An ordered page's index paced by its archives' device](appendix/resolved/ordered-index-paced-by-its-own-device.md)
   - [444. An ordered page of whole rows never ended short](appendix/resolved/ordered-page-ends-short-when-paced.md)

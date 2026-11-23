@@ -63,6 +63,54 @@ pub trait ShoalUnsortedTable:
     /// their order encodings ([F163](../../../../docs/src/features/declared-order.md))
     const DECLARED_ORDER: bool = false;
 
+    /// What this table's queries name their keys by beside their identities: `()`, nothing, for a table
+    /// that declares no order, and its keys' order encodings for one that does, whose keys may share an
+    /// identity in a tablet ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+    type KeyNames: crate::shared::key_names::KeyNamesSupport;
+
+    /// Name a key by its values beside its identity, as each of this table's queries carries it
+    ///
+    /// A table that declares no order names nothing. One that does pushes the bytes
+    /// [`ShoalUnsortedTable::order_key`] writes for the key's row, whatever their length: the node
+    /// holds a write's name to an encoding's bound, since a conversion into a query cannot fail.
+    ///
+    /// # Arguments
+    ///
+    /// * `values` - The key's values
+    /// * `id` - The key's identity
+    /// * `names` - The query's names, put in order by their builder once every key is pushed
+    fn name_key(values: &Self::PartitionKey, id: u64, names: &mut Self::KeyNames) {
+        // a table that declares no order names nothing
+        let _ = (values, id, names);
+    }
+
+    /// Write this row's key's order encoding, its entry's encoding without its cover or a bound
+    ///
+    /// Returns false, writing nothing, for a table that declares no order. The buffer is emptied first.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The row's partition identity, whose top bits are its tablet
+    /// * `key` - Where its order encoding is written
+    fn order_key(&self, id: u64, key: &mut Vec<u8>) -> bool {
+        // a table that declares no order has no encoding
+        let _ = (id, key);
+        false
+    }
+
+    /// The same, of this table's row where it lies archived
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The archived row
+    /// * `id` - The row's partition identity
+    /// * `key` - Where its order encoding is written
+    fn order_key_archived(row: &<Self as rkyv::Archive>::Archived, id: u64, key: &mut Vec<u8>) -> bool {
+        // a table that declares no order has no encoding
+        let _ = (row, id, key);
+        false
+    }
+
     /// Bind a SHQL ordered `SCAN` of this table, refused by name for a table that declares no order
     /// ([F169](../../../../docs/src/features/shql-ordered-scan.md))
     ///
