@@ -73,7 +73,9 @@ scan would not evict what point lookups cached.
 - **Its reads keep to the page's pace and budget.** Every read of the device a cursor makes is admitted first through a
   `RunReads` its caller hands down through `Scan::next_with`: a scan page's `PageMapReads` covers the read's buffer from
   its draws on the scan budget (F118), takes its bytes from its device's pace (F119, F128) and holds a place among the
-  device's scan reads (F128) only while it is in flight. A driver's page, the compactor's merge and a scan of the whole
+  device's scan reads (F128) only while it is in flight. ~~That device was the one the table's archives are on~~ That
+  device is the one the map lies on since [Resolved #445](scan-map-reads-paced-by-their-device.md), another than the archives' where the
+  roots are apart. A driver's page, the compactor's merge and a scan of the whole
   map pass `Unpaced`. A read the budget has no room for ends the page short where it stands, as a record's does, or
   sheds it if it covered nothing.
 - **They are counted.** Each class's walk figures carry `map_reads`, `map_bytes` and `map_cached`, a node's summed from

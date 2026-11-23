@@ -72,8 +72,8 @@ another, which counts what scans read of it as any device's pace does.
 
 ## Still open
 
-- **A scan's reads of its table's map are paced and placed on the archives' device** too, the same mistake in an
-  older path: [item 445](../known-issues.md#445-a-scans-reads-of-its-tables-map-are-paced-and-placed-on-its-archives-device).
+- ~~**A scan's reads of its table's map are paced and placed on the archives' device** too, the same mistake in an
+  older path: item 445.~~ They take their map's own device's pace since [Resolved #445](scan-map-reads-paced-by-their-device.md).
 - **An index read is charged at what the device's record reads have shown a byte costs**, learned from reads of
   partitions walked alone: on the SSD layout that cost holds a covering page at about 285 a second at one in flight.
   M27's exit records it.
@@ -91,5 +91,5 @@ another, which counts what scans read of it as any device's pace does.
 - [F119](../../features/scan-pacing.md) and [F128](../../features/device-time-pace.md), a device's pace.
 - [Resolved #444](ordered-page-ends-short-when-paced.md), found with it: a page of whole rows its device held back
   never ended short.
-- [Resolved #392](scan-map-reads-paced-and-read-ahead.md), which paced a scan's reads of its map, by the archives'
-  device (item 445).
+- [Resolved #392](scan-map-reads-paced-and-read-ahead.md), which paced a scan's reads of its map, ~~by the archives'
+  device (item 445)~~ by the map's own device since [Resolved #445](scan-map-reads-paced-by-their-device.md).

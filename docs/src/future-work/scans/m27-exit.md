@@ -350,7 +350,7 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | --- | --- | --- |
 | [443](../../appendix/resolved/ordered-index-paced-by-its-own-device.md) | An ordered page's index reads were paced by its archives' device | Resolved at `3b4d4916` |
 | [444](../../appendix/resolved/ordered-page-ends-short-when-paced.md) | An ordered page of whole rows never ended short for its device | Resolved at `3b4d4916` |
-| [445](../../appendix/known-issues.md#445-a-scans-reads-of-its-tables-map-are-paced-and-placed-on-its-archives-device) | A scan's reads of its table's map are paced by its archives' device | Open, Low |
+| [445](../../appendix/resolved/scan-map-reads-paced-by-their-device.md) | A scan's reads of its table's map are paced by its archives' device | ~~Open, Low~~ Resolved before the exit again: a page's map reads take their map's own device's pace |
 | [446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn) | One principal's scans past a shard's places can starve | Open, Medium, reproduced and its test ignored |
 | [447](../../appendix/resolved/order-index-merges-strand-no-run.md) | A commit landing under an order index's merge stranded runs | Resolved at `1bb9593c` |
 | [448](../../appendix/resolved/order-index-merges-a-level-at-once.md) | An order index merges one stretch at a time, so commits pile up past a manifest's 256 runs | ~~Open, High, modelled~~ Resolved before the exit again: one merge a level at once, and a commit at a full manifest waits |

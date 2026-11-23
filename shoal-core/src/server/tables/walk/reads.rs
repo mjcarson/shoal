@@ -504,7 +504,7 @@ impl PendingWalk {
             // the next partition looked ahead to, looked further for once every one is
             if at == self.reads.ahead.len() {
                 // a read of the map's runs it makes drawn and paced as the page's reads are (item 392)
-                let mut map_reads = PageMapReads::new(pace.as_deref_mut(), draws.as_deref_mut());
+                let mut map_reads = PageMapReads::new(self.map_pace.as_mut().or(pace.as_deref_mut()), draws.as_deref_mut());
                 let next = match self.archived.next_with(&mut map_reads).await {
                     // and one its budget has no room for is the wave's shed (item 392)
                     Err(ServerError::Shoal(ShoalError::ScanBudget { needed, limit, .. })) => {

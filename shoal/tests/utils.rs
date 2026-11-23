@@ -76,6 +76,22 @@ pub fn test_dir() -> TempDir {
     TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("Failed to create temp dir")
 }
 
+/// A directory on another device than a test's own, for its archives: under `SHOAL_SECOND_DEVICE_DIR`, or
+/// `/dev/shm`'s, none where neither is on another device
+///
+/// # Arguments
+///
+/// * `beside` - The test's own directory
+pub fn second_device_dir(beside: &TempDir) -> Option<TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    // a root named for it, or the host's shared memory, which takes direct reads since Linux 6.6
+    let root = std::env::var_os("SHOAL_SECOND_DEVICE_DIR").map_or_else(|| "/dev/shm".into(), std::path::PathBuf::from);
+    let dir = TempDir::new_in(&root).ok()?;
+    let device = |path: &std::path::Path| std::fs::metadata(path).map(|meta| meta.dev()).ok();
+    // only another device than the test's own is any use
+    (device(dir.path())? != device(beside.path())?).then_some(dir)
+}
+
 /// Create a default config for tests
 ///
 /// The archive map is paged at a small delta and cache, so a test that writes a few hundred

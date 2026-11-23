@@ -456,22 +456,6 @@ async fn an_ordered_page_of_whole_rows_reads_them_in_order() -> Result<(), TestE
     Ok(())
 }
 
-/// A directory on another device than a test's own, for its archives: under `SHOAL_SECOND_DEVICE_DIR`, or
-/// `/dev/shm`'s, none where neither is on another device
-///
-/// # Arguments
-///
-/// * `beside` - The test's own directory
-fn second_device_dir(beside: &tempfile::TempDir) -> Option<tempfile::TempDir> {
-    use std::os::unix::fs::MetadataExt;
-    // a root named for it, or the host's shared memory, which takes direct reads since Linux 6.6
-    let root = std::env::var_os("SHOAL_SECOND_DEVICE_DIR").map_or_else(|| "/dev/shm".into(), std::path::PathBuf::from);
-    let dir = tempfile::TempDir::new_in(&root).ok()?;
-    let device = |path: &std::path::Path| std::fs::metadata(path).map(|meta| meta.dev()).ok();
-    // only another device than the test's own is any use
-    (device(dir.path())? != device(beside.path())?).then_some(dir)
-}
-
 /// How many of a tablet's partitions are resident, by a driver's walk of it, which nothing paces
 ///
 /// # Arguments
@@ -519,7 +503,7 @@ async fn an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on() -> Re
     use std::os::unix::fs::MetadataExt;
     let temp_dir = utils::test_dir();
     // the archives on a device of their own, the maps and the index on the test's
-    let Some(archives) = second_device_dir(&temp_dir) else {
+    let Some(archives) = utils::second_device_dir(&temp_dir) else {
         eprintln!("skipped: no directory on a second device beside {} (SHOAL_SECOND_DEVICE_DIR)", temp_dir.path().display());
         return Ok(());
     };
@@ -748,7 +732,7 @@ async fn ordered_scans_of_whole_rows_at_once() -> Result<(), TestError> {
     let (sensors, days, scans) = (knob("SENSORS", 64), knob("DAYS", 100) as u32, knob("SCANS", 16));
     let ceiling = std::env::var("CEILING").ok().and_then(|v| v.parse::<u64>().ok());
     let temp_dir = utils::test_dir();
-    let Some(archives) = second_device_dir(&temp_dir) else {
+    let Some(archives) = utils::second_device_dir(&temp_dir) else {
         eprintln!("skipped: no second device");
         return Ok(());
     };

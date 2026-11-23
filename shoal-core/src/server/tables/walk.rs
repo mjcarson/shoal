@@ -741,7 +741,9 @@ impl PageDraws {
 /// or not, and those reads keep to what its reads of records keep to: their buffer drawn from the
 /// scan budget before it is allocated (F118), their bytes taken from the device's pace (F119,
 /// F128) and their place among the device's scan reads in flight (F128), held only while the read
-/// is in flight. A driver's page has neither and waits for nothing (F129).
+/// is in flight. A driver's page has neither and waits for nothing (F129). The device is the one
+/// the map lies on, beside the table's other maps on the latency root, which is another than its
+/// archives' where the roots are apart ([item 445](../../../../docs/src/appendix/resolved/scan-map-reads-paced-by-their-device.md)).
 pub(super) struct PageMapReads<'a> {
     /// A scan page's pace through its device, none for a driver's page or a node that paces nothing
     pace: Option<&'a mut PagePace>,
@@ -1265,6 +1267,10 @@ pub struct PendingWalk {
     /// Whether anything still waits for a scan's page, which its reads alone look at while they wait
     /// for a place among its device's reads, none for a page nothing waits on (item 355)
     watch: Option<Arc<PageWatch>>,
+    /// A scan page's pace for its reads of its archive map where the map lies on another device than its
+    /// archives, none where both are on one device and the page's own pace stands for both
+    /// ([item 445](../../../../docs/src/appendix/resolved/scan-map-reads-paced-by-their-device.md))
+    map_pace: Option<PagePace>,
     /// The resident keys of its tablet its capture looked at, which a node's figures count the
     /// capture's step by ([F130](../../../../docs/src/features/loop-steps-by-kind.md))
     looked_up: u64,
@@ -2231,6 +2237,7 @@ impl PendingWalk {
             encoder: None,
             device: None,
             watch: None,
+            map_pace: None,
             looked_up: 0,
             parts: CaptureParts::default(),
             edge: None,
@@ -2290,6 +2297,8 @@ impl PendingWalk {
         // a scan page's reads alone hold their places among its device's scan reads (F128)
         self.device = pace.as_ref().map(|pace| pace.device().clone());
         self.watch = pace.as_ref().and_then(PagePace::watch);
+        // and its reads of its map those of the device the map lies on, which may be another (item 445)
+        self.map_pace = pace.as_ref().and_then(|pace| self.map_pace_beside(pace));
         loop {
             // a page its waiter gave up ends at its next step, reading nothing more (item 355)
             if pace.as_ref().is_some_and(PagePace::abandoned) {
@@ -2299,7 +2308,7 @@ impl PendingWalk {
             let resident_key = self.resident.front().map(|(key, _)| *key);
             let archived_key = match self
                 .reads
-                .head(&mut self.archived, &mut PageMapReads::new(pace.as_mut(), draws.as_mut()))
+                .head(&mut self.archived, &mut PageMapReads::new(self.map_pace.as_mut().or(pace.as_mut()), draws.as_mut()))
                 .await
             {
                 Ok(key) => key,
@@ -2610,7 +2619,10 @@ impl PendingWalk {
                 let more = !self.resident.is_empty()
                     || match self
                         .reads
-                        .head(&mut self.archived, &mut PageMapReads::new(pace.as_mut(), draws.as_mut()))
+                        .head(
+                            &mut self.archived,
+                            &mut PageMapReads::new(self.map_pace.as_mut().or(pace.as_mut()), draws.as_mut()),
+                        )
                         .await
                     {
                         Ok(key) => key.is_some(),
@@ -3159,6 +3171,27 @@ impl PendingWalk {
         map.read_record_shared(entry).await
     }
 
+    /// A scan page's pace for its reads of its archive map, where the map lies on another device than its
+    /// archives: the maps' device's, counting the page's progress where its own pace does; none where both lie on
+    /// one device, or the node paces nothing there
+    /// ([item 445](../../../../docs/src/appendix/resolved/scan-map-reads-paced-by-their-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `pace` - The page's pace through its archives' device
+    fn map_pace_beside(&self, pace: &PagePace) -> Option<PagePace> {
+        // the device the map lies on, by its number, against the one the page's records are read from
+        let maps = self.archived.inner.as_ref()?.0.maps_pace()?.clone();
+        (maps.device() != pace.device().device()).then(|| PagePace::reporting(maps, pace.watch()))
+    }
+
+    /// How long the page's reads of its map waited for a device of their own, which its records' device's
+    /// waits are summed with: none where its map shares its archives' device (item 445)
+    fn map_waited(&self) -> Duration {
+        // the map's own pace's waits, if it has one
+        self.map_pace.as_ref().map_or(Duration::ZERO, PagePace::waited)
+    }
+
     /// Where a scan's page that its device has held back past its bound ends, once it has covered
     /// a key and no read a wave paid for is still ahead of its merge: at the last key it covered,
     /// handed out or found to hold no live row (F128, item 371)
@@ -3171,7 +3204,7 @@ impl PendingWalk {
         // the merge's waits and its readers' together, and a wave's reads handed out first
         let pace = pace?;
         let last = page.covered?;
-        let waited = pace.waited() + self.reads.paced() >= PACED_BOUND;
+        let waited = pace.waited() + self.map_waited() + self.reads.paced() >= PACED_BOUND;
         (waited && !self.reads.holds_reads()).then_some(last)
     }
 
@@ -3194,7 +3227,7 @@ impl PendingWalk {
         page.next = next;
         page.held = draws.as_ref().map_or(0, |draws| draws.held);
         page.drawn = draws.map(|draws| draws.permits).unwrap_or_default();
-        page.paced = pace.map_or_else(Default::default, PagePace::waited) + self.reads.paced();
+        page.paced = pace.map_or_else(Default::default, PagePace::waited) + self.map_waited() + self.reads.paced();
         page.reads += self.reads.issued();
         // and what its readers spent on their own cpu (F157)
         page.reader_cpu_ns = self.reads.cpu_ns();

@@ -228,14 +228,15 @@ nodes:
     acceptance:
       - integration: { text: "A page of 24 rows on a ceiling of 32 KiB a second ends short with some of them inside four seconds, and its pages read every row once", test: "shoal/tests/ordered_pages.rs::an_ordered_page_its_device_holds_back_ends_short", status: met }
   - id: "I445"
-    title: "Item 445: a scan's reads of its table's map are paced by its archives' device"
+    title: "Item 445: a scan's reads of its table's map were paced by its archives' device"
+    status: done
     needs: ["I392"]
-    docs: ["../../../appendix/known-issues.md#445-a-scans-reads-of-its-tables-map-are-paced-and-placed-on-its-archives-device"]
+    docs: ["../../../appendix/resolved/scan-map-reads-paced-by-their-device.md"]
     description:
-      why: "Found beside item 443: a walk page's map reads take its archives' device's pace and a place among its reads, though the map lies on the latency root."
-      what: "A page's map reads through the maps' own device's pace and places. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+      why: "Found beside item 443: a walk page's map reads took its archives' device's pace and a place among its reads, though the map lies on the latency root."
+      what: "A scan's page keeps a second pace for its map's reads where the map lies on another device, so they take that device's share, places and cost, their waits summed with the page's."
     acceptance:
-      - integration: "A scan's page over archives on another device takes none of that device's pace or places for its map's reads, and its maps' own"
+      - integration: { text: "A scan's page over archives on another device takes every byte of its map's reads from its maps' own device's pace, and nothing else of it", test: "shoal/tests/tablet_walk.rs::a_scans_map_reads_are_paced_by_the_device_the_map_lies_on", status: met }
   - id: "I446"
     title: "Item 446: one principal's scans past a shard's places can starve"
     needs: ["F148"]

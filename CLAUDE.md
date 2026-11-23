@@ -1958,10 +1958,13 @@ cargo test -p shoal --test declared_order
 cargo test -p shoal-client --lib a_spreads_tablets_share_their_pages
 # and what M27's exit found (Resolved #443, #444): an ordered page's index reads paced by the device its table's maps lie
 # on, never its archives', the archives on a second device (`/dev/shm` unless SHOAL_SECOND_DEVICE_DIR names one; the row
-# skips by name without one), and a page of whole rows its device holds back ending short past a second; item 445, a
-# scan's reads of its map paced by its archives' device, is the same mistake left open
+# skips by name without one), and a page of whole rows its device holds back ending short past a second; ~~item 445, a
+# scan's reads of its map paced by its archives' device, is the same mistake left open~~ and a scan's reads of its map
+# paced by the device the map lies on too, a second pace a page keeps where it is another than its archives' (Resolved
+# #445, `PendingWalk::map_pace_beside`)
 cargo test -p shoal --test ordered_pages -- an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on \
     an_ordered_page_its_device_holds_back_ends_short
+cargo test -p shoal --test tablet_walk a_scans_map_reads_are_paced_by_the_device_the_map_lies_on
 # and an order index's merges beside its commits (Resolved #447): the lowest level that has four adjacent runs merges
 # its oldest four, so a commit landing under a merge strands no run and levels never fall; ~~item 448, one merge at a
 # time letting commits pile up past a manifest's 256 runs behind a large one, is open~~
@@ -2596,8 +2599,9 @@ go through `shoal`.**
     [Resolved #392](docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md) a walk page's view is
     `ArchiveMap::scan_walk`, whose cursors read the map's runs sixteen pages ahead into a scans' cache of the index's
     own (`PagedIndex::scan_cache`, `scan_cache_bytes`), apart from the point lookups' cache: **every read a scan's page
-    makes of its map is admitted through the `RunReads` its page hands down** (`PageMapReads`: its draws, its device's
-    pace and read slot), **never `Unpaced` but for a driver's page, a merge or a whole scan**, and **a merge forgets a
+    makes of its map is admitted through the `RunReads` its page hands down** (`PageMapReads`: its draws, **the pace
+    and read slot of the device the map lies on**, never its archives' since Resolved #445), **never `Unpaced` but for
+    a driver's page, a merge or a whole scan**, and **a merge forgets a
     retired run's pages from the scans' cache**, which holds pages and never a run's handle
   - `server/devices/` - A node's devices ([F85](docs/src/features/devices-and-pools.md)): the
     claim (`claim.rs`, three outcomes, a path never created), the probe (`probe.rs`, tmpfs and btrfs

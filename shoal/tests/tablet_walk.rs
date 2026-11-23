@@ -597,6 +597,50 @@ async fn a_walk_reads_its_tables_map_ahead_and_counts_it() -> Result<(), TestErr
     Ok(())
 }
 
+/// A scan's reads of its table's map are paced by the device the map lies on, never by the device its archives
+/// are on: a scan of a table whose archives are on another device takes every byte of its map's reads from its
+/// maps' device's pace, and nothing else of it
+/// ([item 445](../../docs/src/appendix/known-issues.md))
+#[tokio::test]
+async fn a_scans_map_reads_are_paced_by_the_device_the_map_lies_on() -> Result<(), TestError> {
+    use std::os::unix::fs::MetadataExt;
+    let temp_dir = utils::test_dir();
+    // the archives on a device of their own, the maps on the test's
+    let Some(archives) = utils::second_device_dir(&temp_dir) else {
+        eprintln!("skipped: no directory on a second device beside {} (SHOAL_SECOND_DEVICE_DIR)", temp_dir.path().display());
+        return Ok(());
+    };
+    // a map whose entries go to its runs every 512 partitions
+    let mut conf = utils::build_config(&temp_dir);
+    conf.storage.default.filesystem.map = ArchiveMapConf::default().delta_entries(512);
+    conf.storage.default.filesystem.throughput_sensitive.path = archives.path().into();
+    let (client, pool) = utils::start_with_conf::<WalkDb>(conf.clone()).await?;
+    let items: Vec<Item> = (0..8_000).map(|id| item(id, 1)).collect();
+    insert_all(&client, items).await?;
+    // a start compacts every table's intent logs, so after one every partition is in its map's runs
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<WalkDb>(conf).await?;
+    let device = |path: &std::path::Path| std::fs::metadata(path).expect("a root").dev();
+    let pace_of = |device: u64| pool.scan_paces().into_iter().find(|pace| pace.device() == device);
+    let maps = pace_of(device(temp_dir.path())).expect("a pace of the device the maps lie on");
+    let taken = |pace: &shoal::server::scans::TablePace| pace.idle_bytes() + pace.trickled_bytes();
+    // walked in pages of sixty four as a scan's pages, which pace their reads
+    let (before, maps_before) = (walks(&pool), taken(&maps));
+    CLASS.with(|asked| asked.set(WalkClass::Scan));
+    let walk = walk_tablets(&pool, "Item", every_tablet(), 64);
+    CLASS.with(|asked| asked.set(WalkClass::Driver));
+    let after = walks(&pool);
+    assert_eq!(walk.partitions.len(), 8_000);
+    // the map was read, and every byte of it was taken from its own device's pace, which nothing else took
+    let map_bytes = after.scan.map_bytes - before.scan.map_bytes;
+    assert!(map_bytes > 0, "the scan read nothing of its map");
+    assert_eq!(taken(&maps) - maps_before, map_bytes, "the maps' device paced other bytes than the map's reads");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// Partitions evicted to their archives are walked from the archives, and again after a restart
 #[tokio::test]
 async fn an_archived_tablet_walks_from_its_archives() -> Result<(), TestError> {
