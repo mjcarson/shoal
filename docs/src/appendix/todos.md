@@ -4035,6 +4035,12 @@ never counted, and their sums are a class's `merge_cpu_ns` and `task_cpu_ns`. A 
 yields, so what is left is counting each poll as a step, its length beside the step clause's bound, which the sums
 do not say.
 
+**And for an ordered page's index since [item 450](resolved/ordered-index-steps-counted.md)** (2026-11-23): each step
+of its index, its range read and, for a page of entries, its entries handed out, is one future each of whose polls is
+a step (`StepPolls`), counted as the scan class's `indexes` kind. What is left is the same for a page's merge, its
+folds and a page in rows' handling of its walks' rows: `StepPolls` around each unit between two offers, its figures
+carried back with the page's outcome as an ordered page's are.
+
 ## A node's huge pages, a deployment's choice
 
 Left out of [O157](optimizations.md#o157-a-nodes-heap-on-transparent-huge-pages) (2026-11-06), whose A/B

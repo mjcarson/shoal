@@ -65,7 +65,11 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   partition of the walk was whole. Since [Resolved #444](../appendix/resolved/ordered-page-ends-short-when-paced.md)
   the page sums its walks' and its index's waits for their devices and ends short past a second (`PACED_BOUND`)
   once it covered an entry, as a walk does.
-- **Figures.** `ScanPageFigures::ordered_pages` and `entries_ordered`, among a node's pages answered in rows.
+- **Figures.** `ScanPageFigures::ordered_pages` and `entries_ordered`, among a node's pages answered in rows. Since
+  [item 450](../appendix/resolved/ordered-index-steps-counted.md) a page of entries is one of its scan class's
+  `pages` too, by why it ended, its entries among the class's `rows`, and every hold of its core by a step of its
+  index is a step of the class's `indexes` kind, timed a poll at a time; a page of whole rows is counted by its
+  walks as before, its index's steps beside them.
 
 ## Design choices
 
@@ -119,6 +123,9 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
 - **A marked tablet is never read by an ordered page**, nor a step's entries handed out once it was marked as they were
   read.
 - **Everything a step passed over is the page's work, and every step offers its core up** (Resolved #438).
+- **Everything a step of the index does on the page's task, but a page of whole rows' walks, is inside the future
+  whose polls are its steps**, a page of entries' last chunk placed among it, so no hold of the core goes untimed
+  and none is split in two ([item 450](../appendix/resolved/ordered-index-steps-counted.md)).
 - **The index's reads take the pace of the device the index lies on, beside its maps**, never its archives' device's
   (Resolved #443), and **a page's waits for its devices are summed across its walks and its index**, which it ends
   short past (Resolved #444).
@@ -134,7 +141,9 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
 A page of entries reads the index alone: 256 entries a step, copied from the delta and read from the runs' cached
 pages, and no partition (`a_covering_page_reads_no_partition` holds it to none). A page of whole rows ~~costs a walk an
 entry~~ costs a walk a step of 32 entries since O197, whose figures are on its entry. Their figures on the lab are taken
-at M27's exit, and again at its exit on its fixes.
+at M27's exit, and again at its exit on its fixes. Each hold of a page's core by a step of its index is timed since
+[item 450](../appendix/resolved/ordered-index-steps-counted.md), a step clock's three system calls a hold, whose
+cost beside a step is on that page.
 
 ## Tests
 

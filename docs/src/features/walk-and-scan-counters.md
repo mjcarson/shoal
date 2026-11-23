@@ -19,7 +19,7 @@ Every shard counts its walk pages into a `WalkClassFigures` a class, a driver's 
 
 | Figure | Counted |
 | --- | --- |
-| `pages` | Pages answered |
+| `pages` | Pages answered: a walk's each, a client's scan counted by its tablets' walks, and since [item 450](../appendix/resolved/ordered-index-steps-counted.md) an ordered page of entries, whose read of its index is its walk |
 | `shed_full` | Pages refused because the shard was reading as many of the class as it admits |
 | `refused` | Pages refused for any other cause than a shed: a copy that could not answer, a tablet that moved, an install begun under the page |
 | `ended_limit`, `ended_bytes`, `ended_short`, `ended_range` | Why each answered page ended: its bound of partitions, its bound of bytes, short on its budget, or the end of its range |
@@ -27,7 +27,7 @@ Every shard counts its walk pages into a `WalkClassFigures` a class, a driver's 
 | `partitions`, `rows`, `bytes` | What the pages handed out |
 | `resident_bytes` | Bytes copied off the loop from resident partitions |
 | `reads` | Archive reads issued, a chain's records a read each |
-| `steps`, `steps_past`, `longest_step_us` | Steps the pages held their loop for, a capture each until M23's encodes add theirs; those past 100 µs, 1 ms and 10 ms; and the longest since the node started. Since [F130](loop-steps-by-kind.md) every step is counted by its kind too, a capture's apart from an encode step's (`captures`, `encodes`), each with its own cpu beside its wall and what it looked at and copied; these three keep counting every step by the wall |
+| `steps`, `steps_past`, `longest_step_us` | Steps the pages held their loop for, a capture each until M23's encodes add theirs; those past 100 µs, 1 ms and 10 ms; and the longest since the node started. Since [F130](loop-steps-by-kind.md) every step is counted by its kind too, a capture's apart from an encode step's (`captures`, `encodes`), each with its own cpu beside its wall and what it looked at and copied, and since [item 450](../appendix/resolved/ordered-index-steps-counted.md) an ordered page's steps of its index (`indexes`); these three keep counting every step by the wall |
 
 A node's `ScanFigures` holds both classes, summed over its shards by the control thread as a shard's
 evictions are ([F104](memory-in-a-capture.md)), beside the node's own: its scan budget's peak and the

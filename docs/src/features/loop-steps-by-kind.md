@@ -27,6 +27,7 @@ count, the first box of [what is left of M23](../future-work/scans/whats-left-to
 | --- | --- | --- | --- | --- |
 | `captures` | A page's capture: its tablet's resident keys looked at, its own selected, each planned or captured, its archive's view taken (`Shard::read_page`) | Every resident key of the tablet | What it copied: none for a planned page, a captured page's whole partitions | Copied off the loop |
 | `encodes` | An encode step: a planned partition looked up again and a piece of it, the whole of it or its archive's bytes taken (`Shard::encode_step`) | One | A piece's rows, a whole partition's live rows, an overlay's rows; none for one shared or a shadow | Copied off the loop |
+| `indexes` | Since [item 450](../appendix/resolved/ordered-index-steps-counted.md), an ordered page's step of its order index on its page's task: a range of the index read and merged and, for a page of entries, handed out into its chunks, each hold of its core a step (`PageTask::read_ordered`, `StepPolls`) | The live entries and removals its range looked at | The entries it handed out; none for a page of whole rows, whose walks hand its rows out | The entries' bytes |
 
 Each kind is a `StepFigures`:
 
@@ -47,8 +48,18 @@ the steps past 100 µs by the wall alone, whose thread was off its cpu for part 
 
 **The figures from before stay as they were.** `steps`, `steps_past` and `longest_step_us` count
 every step by the wall in whole microseconds, as F123 does, from the same sample. So
-`captures.all.steps + encodes.all.steps` is `steps`, and every capture of the first exit compares
+~~`captures.all.steps + encodes.all.steps` is `steps`~~ `captures.all.steps + encodes.all.steps +
+indexes.all.steps` is `steps` since item 450, and every capture of the first exit compares
 with a run of this build. A bound is judged in whole microseconds by both.
+
+**Since [item 450](../appendix/resolved/ordered-index-steps-counted.md) (2026-11-23) an ordered page's index
+steps are a third kind**, timed where they run, on the page's task in the scan queue, not on the loop. A step of
+the index awaits its index's pages, its pace and its budget, so no one clock spans it: it is one future, and each
+poll of it is a step (`StepPolls`, `step_clock.rs`), its clock started as the poll begins and stopped as it
+returns. A poll is a hold of the core from where the page took it up to where an await of it waited or the step
+ended before its offer. The page's task counts its holds into figures of its own, which reach its shard's loop with
+its outcome (`Scanned::ordered`) and are added to the scan class whatever the page came to. A page of entries is
+one of the class's `pages` too, which no walk counts.
 
 **A long step says what held it at DEBUG**: its kind, class, table, tablet, wall and own cpu in µs,
 keys, rows and bytes, and since [item 353](../appendix/resolved/capture-allocations.md) its shard, its shard's cpu and the four counts below. It
@@ -69,7 +80,7 @@ counts, besides:
 | `past_switched` | The steps past 100 µs by the wall whose thread left its cpu inside them |
 
 **And a node keeps its scan steps by shard** (`NodeStats::scan_steps_by_shard`): each shard's
-captures and encode steps (`StepCounts`: steps, wall, own cpu, past 100 µs by the wall and on its own
+captures and encode steps, and since item 450 its index steps (`StepCounts`: steps, wall, own cpu, past 100 µs by the wall and on its own
 cpu, faulted, switched, faults) beside the cpu its executor is pinned to. A shard reads its cpu once,
 from its own thread's affinity as it starts (`pinned_cpu`), and its report carries it
 (`ShardReplication::cpu`). A capture keeps the list a member (`ServerSample::scan_shards`), so a long
@@ -119,6 +130,9 @@ A standalone node's shard answers `ReadVerb::Walks` with its figures, for a test
   shard's loop longer than 100 µs", and W5's loop steps are a page's selection and view and its
   encode steps ([W5](../future-work/scans/tablet-reader.md#what-it-costs)). The scan queue's work, a
   page's merge and F127's folds, shares the executor but is judged by the cell's p99 (below).
+  ~~Nothing else~~ Since [item 450](../appendix/resolved/ordered-index-steps-counted.md) an ordered page's steps
+  of its index too, which run in the scan queue: a page of entries takes no loop step at all, so without them the
+  step clause held beside one by default.
 - **The thread's cpu clock, read twice a step.** It is the only source that tells a step's own work
   from its thread being off its cpu, to the nanosecond, as the step ends. Two reads cost a Zen1 host
   1.25 µs a step (Performance). Read at every stop. ~~Since
@@ -203,7 +217,9 @@ A standalone node's shard answers `ReadVerb::Walks` with its figures, for a test
   a node's sums name the part.
 - **Timing the scan queue's steps.** A unit of the merge awaits archive reads between its yields, so
   its clock would have to restart at every await, or count an I/O wait as its wall. Filed in
-  [todos.md](../appendix/todos.md#the-scan-queues-steps-timed).
+  [todos.md](../appendix/todos.md#the-scan-queues-steps-timed). Taken for an ordered page's index steps alone
+  since [item 450](../appendix/resolved/ordered-index-steps-counted.md), each poll a step, which restarts the
+  clock at every await that waits without touching any.
 - **A histogram of step times.** A count past three bounds subtracts across a run, which a capture
   needs. A histogram a shard would cost a bucket's lookup a step for a figure the step clause does not
   read.
@@ -215,7 +231,9 @@ A standalone node's shard answers `ReadVerb::Walks` with its figures, for a test
 
 - **The scan queue's steps are not timed**: a page's merge and its folds run between yields in the
   scan queue, on the same executor, and hold its cpu as long. They are judged by the cell's p99, not
-  by a step's bound.
+  by a step's bound. An ordered page's index steps are the exception since
+  [item 450](../appendix/resolved/ordered-index-steps-counted.md); a page in rows' handling of its walks' rows,
+  on its task, is not.
 - **A capture's clock covers its `walk_tablet`**: the checks before it (`walk_host`, `walk_copy`) and
   what follows it, a budget draw, a map insert and the read task scheduled, are outside it. glommio's
   `spawn_local_into` schedules the task in its own queue and never polls it inside the call, so what
@@ -250,7 +268,9 @@ A standalone node's shard answers `ReadVerb::Walks` with its figures, for a test
 ## Invariants to uphold
 
 - **A step's clock is started and stopped on its loop's thread with nothing awaited between**: a
-  thread's cpu clock is its own, and a step that awaited would count its wait as its wall.
+  thread's cpu clock is its own, and a step that awaited would count its wait as its wall. An index step's
+  clock is started and stopped inside one poll (`StepPolls`), so it holds the same way
+  ([item 450](../appendix/resolved/ordered-index-steps-counted.md)).
 - **A step's own cpu is never more than its wall**, read inside it and clamped, so
   `past_by_wall_alone` never underflows and `past_cpu` never passes `past`.
 - ~~**A step's own cpu is read at its stop wherever it is judged, sampled or teaches** (O152): every step
@@ -340,6 +360,10 @@ noise.
 | `a_samples_shard_steps_round_trip` (`shoal-loadgen/src/results.rs`) | Item 353: a capture's sample keeps each member's scan steps by shard with their cpus |
 | `a_captures_parts_are_counted_by_the_part_that_held_it` (`shoal-proto/src/shared/protocol/stats.rs`) | Item 353's fix: a capture's rest is its wall less its parts, never below zero; a capture past 100 µs on its own cpu counts among the long ones by the part that took the most, one long by the wall alone only among every one; shards add up with the longest on its own cpu kept whole; figures from before read as none |
 | `a_captures_parts_are_timed_where_they_end` (`shoal-core/src/server/step_clock.rs`) | Item 353's fix: a part's time is counted in it and no other, from where the last part ended, with what its plan and its view took |
+| `each_poll_of_a_future_is_a_step` (`shoal-core/src/server/step_clock.rs`) | Item 450: a future's work before an await that waited and its work after it are two steps, the wait in neither |
+| `an_index_step_is_counted_beside_captures_and_encodes` (`shoal-proto/src/shared/protocol/stats.rs`) | Item 450: an index step among its own kind's and every step's, the three kinds summing to `steps`, kept by shard, figures from before read as none |
+| `an_ordered_page_of_entries_is_counted_with_its_index_steps` (`shoal/tests/ordered_steps.rs`) | Item 450: a node's pages of entries counted as pages by their ends, their index steps with the entries they looked at and handed out, and a read of whole rows' index steps beside its walks |
+| `an_index_steps_hold_is_timed_on_its_own_cpu` (`shoal/tests/ordered_steps.rs`) | Item 450: index steps spun 300 µs past 100 µs both ways, slept 1 ms past it by the wall alone and switched |
 | `a_scan_counts_and_times_what_its_view_took` (`shoal-core/src/server/tables/storage/fs/index/mod.rs`) | Item 353's fix: the map's scan counts the delta entries it copied in its ranges and the runs it took, an empty one none, and times the copy of 10,000 entries longer than the copy of one |
 | `a_capture_is_timed_by_its_parts` (`shoal/tests/scan_encodes.rs`) | Item 353's fix: a page's capture of each class counts its parts with its one key planned, its parts and rest its step's wall exactly; a part spun 300 µs (`faults::stretch_capture_part`) is the part that held the long capture, and a stretch of the step its rest; a stretched view counted by the rest of its view, its delta and runs inside its time; the pages hand out what they always did |
 

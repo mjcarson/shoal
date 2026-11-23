@@ -234,7 +234,7 @@ Medians over the four rounds, the range in brackets. The whole set is
 | Handed out | 4,194,304 entries in every round | 236,032 to 327,936 rows, cut at 1,200 s |
 | Whole read, s | 30.8 [29.6, 31.4] | |
 | Entries or rows a second during | 133,186 [131,072, 139,810] | 210 [196, 257] |
-| Scan steps past 100 µs in the capture | 0, none counted (item 450) | 7.5 [5, 10] |
+| Scan steps past 100 µs in the capture | 0, none counted (item 450, since resolved) | 7.5 [5, 10] |
 | Longest scan step, µs | none counted | 196 [161, 249] |
 | `Resident` evictions | 0 | 0 |
 
@@ -258,7 +258,8 @@ every sequence once in every round.
 steps, at 114 to 249 µs, most of them past 100 µs by the wall and not by their own cpu, with involuntary switches inside
 them, the residual M23 found ([item 353](../../appendix/resolved/capture-allocations.md)) at 0.4 a 10,000 where
 Big's was 11.4. Europa's longest was 23 to 33 µs. Beside entries no step was counted at all: an ordered page of entries
-is in no class's figures ([item 450](../../appendix/known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps)).
+is in no class's figures ([item 450](../../appendix/resolved/ordered-index-steps-counted.md), since resolved: its pages are
+counted and each hold of its core by a step of its index is a scan step, which the exit again reads).
 
 ### Ordered scans alone
 
@@ -356,7 +357,7 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [447](../../appendix/resolved/order-index-merges-strand-no-run.md) | A commit landing under an order index's merge stranded runs | Resolved at `1bb9593c` |
 | [448](../../appendix/resolved/order-index-merges-a-level-at-once.md) | An order index merges one stretch at a time, so commits pile up past a manifest's 256 runs | ~~Open, High, modelled~~ Resolved before the exit again: one merge a level at once, and a commit at a full manifest waits |
 | [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) | A device's cost a byte is taught by a lone small record's read, the index's reads teach nothing, and it holds every later scan | ~~Open, Medium~~ Resolved before the exit again: a read charged and taught the pages it reads, at least 4 KiB each, and the index's reads holding places |
-| [450](../../appendix/known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps) | An ordered page of entries is counted in no scan class's pages or steps | Open, Low |
+| [450](../../appendix/resolved/ordered-index-steps-counted.md) | An ordered page of entries is counted in no scan class's pages or steps | ~~Open, Low~~ Resolved before the exit again: a page of entries one of its class's pages, and each hold of its core by a step of its index a step of a kind of its own; its timing found [item 455](../../appendix/known-issues.md#455-an-ordered-page-of-entries-index-step-that-places-a-chunk-can-hold-its-core-past-100-µs) |
 | [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) | The bench records an ordered page with no time, under its client's first member | ~~Open, Low~~ Resolved before the exit again: each page its tablets read recorded under the member that answered it, and no client page given a time |
 
 [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone), an ordered page
@@ -404,7 +405,7 @@ M27 is delivered. These are put to the user:
   `alone` reading on what the rows' walks taught, and is set beside it.
 - **The bench's ordered pages carry no time or member** (item 451, since resolved: a member, and no time, since a
   client's answer carries none), so no page time or member share of an ordered read is recorded, and an ordered page
-  of entries no scan step (item 450).
+  of entries no scan step (item 450, since resolved).
 - **The cell's windows before a read of rows are of resident rows**, since the rows capture follows the entries capture
   with no restart, so its before is lower than the entries capture's, and its read clause is judged against that.
 - **The in-process covering pages all ran after the driver's check**, whose whole rows taught each device its cost, so no

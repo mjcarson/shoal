@@ -1787,6 +1787,19 @@ mod tests {
         let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &BTreeMap::from([(0, driver)]), 0);
         assert!(stats.scan_steps_by_shard.is_empty());
         assert_eq!(stats.scans.driver.encodes.past[0], 1);
+        // a node whose shard took only an ordered page's index steps keeps it by shard, its steps summed
+        // ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+        let mut ordered = ShardReplication {
+            shard: 1,
+            cpu: Some(4),
+            ..ShardReplication::default()
+        };
+        ordered.scans.scan.step(StepKind::Index, &StepSample { wall_ns: 150_000, cpu_ns: 140_000, ..StepSample::default() });
+        let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &BTreeMap::from([(1, ordered)]), 0);
+        let kept = &stats.scan_steps_by_shard;
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].shard, kept[0].cpu, kept[0].indexes.steps, kept[0].indexes.past_cpu), (1, Some(4), 1, 1));
+        assert_eq!((stats.scans.scan.steps, stats.scans.scan.indexes.past[0]), (1, 1));
     }
 
     /// A node's evictions are its shards' summed, and its cache's figures are the ones every shard

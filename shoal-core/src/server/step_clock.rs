@@ -39,6 +39,13 @@
 //! executor runs between its polls are theirs. The thread's clock is read at each poll's start and
 //! end, two system calls a poll; a poll of a scan's work is a step of 64 KiB, or the part of one
 //! before an await, so the reads are a few parts in a thousand of what it times.
+//!
+//! **A task's step is timed a poll at a time**
+//! ([item 450](../../../docs/src/appendix/resolved/ordered-index-steps-counted.md)): an ordered page's step
+//! of its order index runs on its page's task and awaits its index's pages, its pace and its budget, so no one
+//! clock can span it. Each poll of it is a step of its own ([`StepPolls`]), its clock started as the poll
+//! begins and stopped as it returns, so the invariant above holds of it: a poll never spans an await that
+//! waited, and an await that did not wait is the work it was.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -338,6 +345,53 @@ impl<F: Future + Unpin, C: FnMut(u64) + Unpin> Future for CountedCpu<F, C> {
     }
 }
 
+/// A future each of whose polls is a step of its task's work on its core, timed by a [`StepClock`] and
+/// handed to a count as the poll ends
+/// ([item 450](../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+///
+/// A poll is the task's work from where it took its core up, as it began or as an await of it was resumed,
+/// to where it could give it up, an await that waited or its end. So a step is never timed across a wait,
+/// and a step that awaited something ready at once counts that await as the work it was.
+pub struct StepPolls<F, C> {
+    /// The future
+    inner: F,
+    /// What each poll's time is handed to
+    count: C,
+}
+
+impl<F: Future + Unpin, C: FnMut(StepTime) + Unpin> StepPolls<F, C> {
+    /// Time each poll of a future as a step
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - The future, pinned if it is not `Unpin`
+    /// * `count` - What each poll's time is handed to, as the poll ends
+    #[must_use]
+    pub fn new(inner: F, count: C) -> Self {
+        StepPolls { inner, count }
+    }
+}
+
+impl<F: Future + Unpin, C: FnMut(StepTime) + Unpin> Future for StepPolls<F, C> {
+    /// The future's output
+    type Output = F::Output;
+
+    /// Poll the future under a step's clock, and hand the step's time to the count
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The poll's context
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // nothing in it is pinned in place: the inner future and the count are Unpin
+        let this = self.get_mut();
+        // the clock started and stopped inside the poll, so nothing it times waited
+        let clock = StepClock::start();
+        let polled = Pin::new(&mut this.inner).poll(context);
+        (this.count)(clock.stop());
+        polled
+    }
+}
+
 /// A capture's clock of its parts, by the wall alone: when its last part ended, and what each part
 /// has taken so far
 /// ([item 353](../../../docs/src/appendix/resolved/capture-allocations.md))
@@ -582,6 +636,41 @@ mod tests {
                 drop(dropped);
                 assert!(counted.get() >= 2_000_000, "a first poll of 2 ms counted {} ns", counted.get());
                 assert!(counted.get() < 4_000_000, "a first poll of 2 ms counted {} ns", counted.get());
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// Each poll of a future is a step of its own: its work before an await that waited is one step and its
+    /// work after it another, the wait in neither, and each step's own cpu is inside its wall
+    /// ([item 450](../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    #[test]
+    fn each_poll_of_a_future_is_a_step() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                // 3 ms of its own, a 20 ms wait, then 2 ms more, each poll's time kept
+                let mut steps = Vec::new();
+                let timed = super::StepPolls::new(
+                    Box::pin(async {
+                        spin_cpu(3_000_000);
+                        glommio::timer::sleep(Duration::from_millis(20)).await;
+                        spin_cpu(2_000_000);
+                        7
+                    }),
+                    |time| steps.push(time),
+                );
+                assert_eq!(timed.await, 7);
+                // the work before the wait and the work after it, two steps at least, neither holding the wait
+                assert!(steps.len() >= 2, "{steps:?}");
+                let (first, last) = (steps[0], steps[steps.len() - 1]);
+                assert!(first.cpu_ns >= 3_000_000, "a first step of 3 ms counted {first:?}");
+                assert!(last.cpu_ns >= 2_000_000, "a last step of 2 ms counted {last:?}");
+                for step in &steps {
+                    let wall_ns = u64::try_from(step.wall.as_nanos()).expect("a short wall");
+                    assert!(step.cpu_ns <= wall_ns, "{step:?}");
+                    assert!(step.wall < Duration::from_millis(20), "a step held the 20 ms wait: {step:?}");
+                }
             })
             .expect("an executor")
             .join()

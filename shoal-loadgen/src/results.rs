@@ -1239,6 +1239,8 @@ mod tests {
             cpu: Some(cpu),
             captures: StepCounts { steps: 40, past: 1, past_cpu, ..StepCounts::default() },
             encodes: StepCounts { steps: 900, past_cpu_faulted: 1, past_faults: 30, ..StepCounts::default() },
+            // and an ordered page's index steps since item 450
+            indexes: StepCounts { steps: 12, past: 1, ..StepCounts::default() },
         };
         let mut sample = ServerSample {
             at_ms: 4000,

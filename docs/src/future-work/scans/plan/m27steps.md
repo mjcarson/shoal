@@ -338,13 +338,26 @@ nodes:
       - integration: { text: "An ordered page's index reads take a place among its device's scan reads, teach its cost, and a read of entries alone on a device nothing else scans is held to its share", test: "shoal/tests/ordered_pages.rs::an_ordered_pages_index_reads_take_a_place_and_teach_their_device", status: met }
   - id: "I450"
     title: "Item 450: an ordered page of entries is counted in no scan class's pages or steps"
+    status: done
     needs: ["F130", "F166"]
-    docs: ["../../../appendix/known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps"]
+    docs: ["../../../appendix/resolved/ordered-index-steps-counted.md"]
     description:
       why: "Its index's steps run on its page's task timed by no step clock, so a node's figures show no step of it, and M27's exit's step clause held beside entries by default."
-      what: "An ordered page counted in its class's pages and each index step timed by a step clock of its own kind. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+      what: "A page of entries is one page of its scan class, and each step of its index is one future whose every poll is a step of a kind of its own (`indexes`), counted on its shard's loop; fixed before M27 is delivered, as the user decided on 2026-11-22."
     acceptance:
-      - integration: "An ordered page of entries is counted in its class's pages, and each of its index's steps by a step clock beside captures and encodes"
+      - integration: { text: "An ordered page of entries is counted in its class's pages by its end, and each of its index's steps by a step clock beside captures and encodes, a page of whole rows' index steps beside its walks", test: "shoal/tests/ordered_steps.rs::an_ordered_page_of_entries_is_counted_with_its_index_steps", status: met }
+      - integration: { text: "An index step held on its own cpu is past 100 µs both ways, and one held off it by the wall alone", test: "shoal/tests/ordered_steps.rs::an_index_steps_hold_is_timed_on_its_own_cpu", status: met }
+      - unit: { text: "A future's work before and after an await that waited is two steps, the wait in neither", test: "shoal-core/src/server/step_clock.rs::each_poll_of_a_future_is_a_step", status: met }
+      - unit: { text: "An index step counts among its own kind's and every step's, kept by shard, and figures from before read as none", test: "shoal-proto/src/shared/protocol/stats.rs::an_index_step_is_counted_beside_captures_and_encodes", status: met }
+  - id: "I455"
+    title: "Item 455: an ordered page of entries' index step that places a chunk can hold its core past 100 µs"
+    needs: ["F166"]
+    docs: ["../../../appendix/known-issues.md#455-an-ordered-page-of-entries-index-step-that-places-a-chunk-can-hold-its-core-past-100-µs"]
+    description:
+      why: "A step that fills a 64 KiB chunk of entries serializes and places it before it offers its core up, about 48 µs beside the step's own 50, so resident pages' steps pass W12's 100 µs, which item 450's figures now count."
+      what: "No step of an ordered page of entries holds its core past 100 µs for its chunk: a chunk placed in a step of its own, or chunks and steps small enough together."
+    acceptance:
+      - integration: "An ordered read of resident entries takes no index step past 100 µs on its own cpu for a chunk's placement"
   - id: "I451"
     title: "Item 451: the bench records an ordered page with no time, under its client's first member"
     status: done

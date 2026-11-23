@@ -36,6 +36,7 @@
 //! with a draw of the bytes the page has left, and what it drew past what it came to hold goes
 //! back before the next tablet draws.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -62,8 +63,10 @@ use crate::server::messages::{ReadWaits, ServerMsg};
 use crate::server::replication::{DataConfig, GroupMachine};
 use crate::server::scan_shares::{HeldBytes, ScanPrincipal, PRINCIPAL_HELD_SHARE};
 use crate::server::scans::{OwedPage, PageWatch};
-use crate::server::step_clock::PolledCpu;
+use crate::server::faults;
+use crate::server::step_clock::{PolledCpu, StepPolls, StepTime};
 use crate::server::steps::Steps;
+use crate::shared::protocol::stats::{StepKind, WalkClassFigures, STEP_BOUNDS_US};
 use crate::server::tables::walk::aggregate::AggregateBody;
 use crate::server::tables::walk::rows::RowsBody;
 use crate::server::tables::walk::{NamedKeys, PartitionBody, WalkedPartition, PACED_BOUND};
@@ -734,6 +737,113 @@ pub struct Scanned {
     /// The page's task's own cpu across its polls, in nanoseconds
     /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
     pub cpu_ns: u64,
+    /// What an ordered page's task counted of itself: its index's steps, and whether it was a page of
+    /// entries, which no walk counts; none for any other page
+    /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    pub ordered: Option<Box<OrderedCounts>>,
+}
+
+/// What an ordered page's task counted of itself, which its shard's loop adds to its scan class's figures
+/// as the task ends ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+#[derive(Debug, Default)]
+pub struct OrderedCounts {
+    /// Every hold of its core its index's steps took, each counted as a step of the index's kind
+    pub steps: WalkClassFigures,
+    /// Whether it was a page of entries: a page of whole rows is counted by its walks, and one of entries
+    /// by nothing else
+    pub entries: bool,
+}
+
+/// What a step of an ordered page's index looked at and handed out since the last hold of its core was
+/// counted, which the next hold's count takes
+/// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+#[derive(Debug, Default)]
+struct StepTally {
+    /// The index's entries it looked at, live and removed
+    keys: Cell<u64>,
+    /// The entries it handed out into the page's chunks
+    rows: Cell<u64>,
+    /// Their bytes
+    bytes: Cell<u64>,
+}
+
+impl StepTally {
+    /// Count the entries a range of the index looked at
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The live entries and the removals it passed over
+    fn looked(&self, keys: u64) {
+        self.keys.set(self.keys.get().saturating_add(keys));
+    }
+
+    /// Count an entry handed out into the page's chunks
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Its bytes
+    fn handed(&self, bytes: u64) {
+        self.rows.set(self.rows.get().saturating_add(1));
+        self.bytes.set(self.bytes.get().saturating_add(bytes));
+    }
+
+    /// Take what was counted since the last take, as the keys, the rows and the bytes of a step's sample
+    fn take(&self) -> (u64, u64, u64) {
+        (self.keys.take(), self.rows.take(), self.bytes.take())
+    }
+}
+
+/// Where an ordered page's index steps run, which a long one's event names
+/// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+#[derive(Debug, Clone, Copy)]
+struct StepAt {
+    /// The page's table
+    table: TableId,
+    /// The page's tablet
+    tablet: u16,
+    /// The shard the page is read on
+    shard: usize,
+    /// The cpu that shard's executor is pinned to, if one
+    cpu: Option<u32>,
+}
+
+/// Count one hold of an ordered page's core by a step of its index among the page's index steps, with what
+/// the step looked at and handed out since the hold before it, and say so at DEBUG if it held its core past
+/// W12's 100 µs, naming its table and tablet, never an encoding
+/// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+///
+/// # Arguments
+///
+/// * `held` - The page's index steps so far
+/// * `tally` - What the step looked at and handed out since the last hold was counted
+/// * `time` - The hold, as its clock read it
+/// * `at` - Where the step ran
+fn count_index_step(held: &mut WalkClassFigures, tally: &StepTally, time: StepTime, at: &StepAt) {
+    // the hold as a step of the index's kind, with what was counted since the last
+    let (keys, rows, bytes) = tally.take();
+    let sample = time.sample(keys, rows, bytes);
+    held.step(StepKind::Index, &sample);
+    // a long one said by what held it and where, as a walk's long step is
+    if sample.wall_us() > STEP_BOUNDS_US[0] {
+        event!(
+            Level::DEBUG,
+            msg = "an ordered page's index step held its core past 100 us",
+            kind = ?StepKind::Index,
+            table = at.table.0,
+            tablet = at.tablet,
+            shard = at.shard,
+            cpu = ?at.cpu,
+            wall_us = sample.wall_us(),
+            cpu_us = sample.cpu_us(),
+            keys = sample.keys,
+            rows = sample.rows,
+            bytes = sample.bytes,
+            minor_faults = sample.kernel.minor_faults,
+            major_faults = sample.kernel.major_faults,
+            voluntary_switches = sample.kernel.voluntary_switches,
+            involuntary_switches = sample.kernel.involuntary_switches
+        );
+    }
 }
 
 /// One admitted page, read by a task in the scan queue
@@ -780,6 +890,13 @@ struct PageTask<D: ShoalDatabase> {
     /// body cut back to it: which entry an ordered page of whole rows covered last
     /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
     cut_through: Option<u64>,
+    /// The shard the page is read on, which a long index step's event names
+    shard: usize,
+    /// The cpu that shard's executor is pinned to, if one
+    cpu: Option<u32>,
+    /// What an ordered page counted of itself, set once it read its tablet's index, posted to its shard's
+    /// loop as its task ends ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    ordered: Option<Box<OrderedCounts>>,
 }
 
 /// What reading one of a page's tablets came to
@@ -1032,9 +1149,17 @@ fn nanos_of(duration: Duration) -> u64 {
 }
 
 impl<D: ShoalDatabase> PageTask<D> {
-    /// Read the page: each of its tablets that holds something, in order, until a bound
+    /// Read the page, and say what an ordered page counted of itself as it did
+    /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
     #[instrument(name = "PageTask::run", skip_all)]
-    async fn run(mut self) -> Result<ScanRead, WalkRefusal> {
+    async fn run(mut self) -> (Result<ScanRead, WalkRefusal>, Option<Box<OrderedCounts>>) {
+        // the page, then what it counted, whatever it came to
+        let outcome = self.read_page().await;
+        (outcome, self.ordered.take())
+    }
+
+    /// Read the page: each of its tablets that holds something, in order, until a bound
+    async fn read_page(&mut self) -> Result<ScanRead, WalkRefusal> {
         let mut page = ScanRead {
             table: self.ask.table,
             partitions: Vec::new(),
@@ -1257,6 +1382,11 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// encoding it covered, handed out or passed over, which the next page reads on past; its progress is
     /// its tablet's first key, or its last once the range is read to its end.
     ///
+    /// Each step of the index, its range read and, for a page of entries, its entries handed out and the
+    /// page's last chunk placed if it ends there, is one future each of whose polls is a step of the index's
+    /// kind, timed by a step clock and counted where the page's task ends
+    /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md)).
+    ///
     /// # Arguments
     ///
     /// * `tablet` - The tablet
@@ -1295,57 +1425,136 @@ impl<D: ShoalDatabase> PageTask<D> {
         let mut placed: Option<Vec<u8>> = None;
         // the entry being gathered last, so a chunk placed knows the last encoding it holds
         let mut gathered: Option<Vec<u8>> = None;
+        // what each step of the index looked at and handed out, each hold of the page's core by it counted among
+        // the page's index steps, and where they run, which a long one's event names
+        // ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+        let tally = StepTally::default();
+        let mut held = WalkClassFigures::default();
+        let step_at = StepAt {
+            table: self.ask.table,
+            tablet,
+            shard: self.shard,
+            cpu: self.cpu,
+        };
         let outcome = 'steps: loop {
-            // a tablet whose entries are being made again from its archives is read no further (F165)
-            if index.is_pending(tablet) {
-                break 'steps OrderedRead::Pending;
-            }
-            // a page its waiter gave up reads nothing more, and a bound met ends it
-            if given_up() {
-                break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
-            }
-            if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
-                break 'steps OrderedRead::Stopped(ended);
-            }
-            // a step of entries, no more than the page has rows left for
-            let rows_left = u64::from(self.ask.rows)
-                .saturating_sub(page.rows + chunks.len() as u64)
-                .max(1);
-            let step = if whole_rows { ORDERED_ROWS_STEP } else { ORDERED_STEP };
-            // truncation cannot happen: the step is a few hundred entries at most
-            #[allow(clippy::cast_possible_truncation)]
-            let limit = rows_left.min(step) as usize;
-            if let Err(error) = index.range(&from, &spec.upper, limit, &mut range).await {
-                // a page given up while a read of its index waited for its place ends there, as any scan read's does
-                if given_up() {
-                    break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
-                }
-                event!(Level::WARN, msg = "an ordered page could not read its index", tablet, error = ?error);
-                break 'steps OrderedRead::Failed;
-            }
-            // a tablet marked while the step read is read no further and the step's entries let go, since they
-            // may be entries its archives no longer hold (Resolved #438)
-            if index.is_pending(tablet) {
-                break 'steps OrderedRead::Pending;
-            }
-            // the removals the step passed over are the page's work as its entries are, so a range of nothing
-            // but removals ends at the page's work (Resolved #438)
-            page.work = page.work.saturating_add(range.removed.saturating_mul(ORDERED_REMOVAL_WORK));
-            // the index's pages the step read off its device, counted as the page's work and paced after it
-            let read_bytes = range.page_reads * INDEX_PAGE_BYTES;
-            page.work = page.work.saturating_add(read_bytes);
-            page.from_archives = page.from_archives.saturating_add(read_bytes);
-            if read_bytes > 0 {
-                if let Some(pace) = pace.as_mut() {
-                    if !pace.take(read_bytes).await {
-                        break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+            // the step's read of its index and, for a page of entries, their handing out and the page's last chunk
+            // placed if it ends here, all in one future, each of whose polls is a step of the index's kind: so every
+            // hold of the core it takes is timed, none across a wait and none split in two (item 450)
+            let ended = {
+                let step = std::pin::pin!(async {
+                    let ended = 'step: {
+                        // a tablet whose entries are being made again from its archives is read no further (F165)
+                        if index.is_pending(tablet) {
+                            break 'step Some(OrderedRead::Pending);
+                        }
+                        // a page its waiter gave up reads nothing more, and a bound met ends it
+                        if given_up() {
+                            break 'step Some(OrderedRead::Stopped(ScanEnded::Deadline));
+                        }
+                        if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
+                            break 'step Some(OrderedRead::Stopped(ended));
+                        }
+                        // a step of entries, no more than the page has rows left for
+                        let rows_left = u64::from(self.ask.rows)
+                            .saturating_sub(page.rows + chunks.len() as u64)
+                            .max(1);
+                        let per_step = if whole_rows { ORDERED_ROWS_STEP } else { ORDERED_STEP };
+                        // truncation cannot happen: the step is a few hundred entries at most
+                        #[allow(clippy::cast_possible_truncation)]
+                        let limit = rows_left.min(per_step) as usize;
+                        if let Err(error) = index.range(&from, &spec.upper, limit, &mut range).await {
+                            // a page given up while a read of its index waited for its place ends there, as any scan
+                            // read's does
+                            if given_up() {
+                                break 'step Some(OrderedRead::Stopped(ScanEnded::Deadline));
+                            }
+                            event!(Level::WARN, msg = "an ordered page could not read its index", tablet, error = ?error);
+                            break 'step Some(OrderedRead::Failed);
+                        }
+                        // a test's stretch of the step, inside the hold that read its range
+                        faults::stretch_step(StepKind::Index);
+                        // what the step looked at: its live entries and the removals it passed over
+                        tally.looked(range.len() as u64 + range.removed);
+                        // a tablet marked while the step read is read no further and the step's entries let go, since
+                        // they may be entries its archives no longer hold (Resolved #438)
+                        if index.is_pending(tablet) {
+                            break 'step Some(OrderedRead::Pending);
+                        }
+                        // the removals the step passed over are the page's work as its entries are, so a range of
+                        // nothing but removals ends at the page's work (Resolved #438)
+                        page.work = page.work.saturating_add(range.removed.saturating_mul(ORDERED_REMOVAL_WORK));
+                        // the index's pages the step read off its device, counted as the page's work and paced after it
+                        let read_bytes = range.page_reads * INDEX_PAGE_BYTES;
+                        page.work = page.work.saturating_add(read_bytes);
+                        page.from_archives = page.from_archives.saturating_add(read_bytes);
+                        if read_bytes > 0 {
+                            if let Some(pace) = pace.as_mut() {
+                                if !pace.take(read_bytes).await {
+                                    break 'step Some(OrderedRead::Stopped(ScanEnded::Deadline));
+                                }
+                            }
+                        }
+                        // a page its devices have held back its bound ends short at what it covered, before the
+                        // step's entries, as a scan's walk does (F128, Resolved #444)
+                        if covered.is_some() && Self::ordered_paced_out(page, pace.as_ref()) {
+                            break 'step Some(OrderedRead::Stopped(ScanEnded::Deadline));
+                        }
+                        // a page of whole rows walks the step's partitions after it, each walk's steps on its loop
+                        // counted as captures and encode steps
+                        if whole_rows {
+                            break 'step None;
+                        }
+                        for at in 0..range.len() {
+                            // the entry handed out as the index holds it, gathered into a chunk of a step's bytes
+                            let entry = OrderedEntry {
+                                encoding: range.key(at).to_vec(),
+                                id: range.id(at),
+                                cover: range.cover(at).to_vec(),
+                            };
+                            page.work = page.work.saturating_add(entry.weight());
+                            tally.handed(entry.weight());
+                            gathered = Some(entry.encoding.clone());
+                            if chunks.push(entry) {
+                                match chunks.place(page.rows_body.as_mut().expect("an ordered page answers in rows"), &self.budget, &mut self.steps, &given_up).await {
+                                    Ok(Ok(())) => placed = gathered.clone(),
+                                    Ok(Err(_)) => break 'step Some(OrderedRead::Shed),
+                                    Err(error) => {
+                                        event!(Level::WARN, msg = "an ordered page's entries could not be written", error = ?error);
+                                        break 'step Some(OrderedRead::Failed);
+                                    }
+                                }
+                                Self::sync_body(page);
+                            }
+                            covered = Some(range.key(at).to_vec());
+                            // a bound met after an entry ends the page past it
+                            if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
+                                break 'step Some(OrderedRead::Stopped(ended));
+                            }
+                            // and so does a second's wait for its devices, its index's reads included (F128, Resolved
+                            // #444)
+                            if Self::ordered_paced_out(page, pace.as_ref()) {
+                                break 'step Some(OrderedRead::Stopped(ScanEnded::Deadline));
+                            }
+                        }
+                        // read on from just above where the step went, or the range is done
+                        match Self::read_on(&range, &mut covered, &mut from) {
+                            true => None,
+                            false => Some(OrderedRead::Done),
+                        }
+                    };
+                    // a page of entries that ends in this step places its last chunk in it, so the hold that ends the
+                    // page is one step; a page of whole rows gathers none
+                    match ended {
+                        Some(read) if !whole_rows => {
+                            Some(self.place_last(read, &mut chunks, page, &given_up, gathered.as_deref(), &mut placed).await)
+                        }
+                        ended => ended,
                     }
-                }
-            }
-            // a page its devices have held back its bound ends short at what it covered, before the step's
-            // entries, as a scan's walk does (F128, Resolved #444)
-            if covered.is_some() && Self::ordered_paced_out(page, pace.as_ref()) {
-                break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
+                });
+                StepPolls::new(step, |time| count_index_step(&mut held, &tally, time, &step_at)).await
+            };
+            if let Some(read) = ended {
+                break 'steps read;
             }
             if whole_rows {
                 // the step's partitions walked at once, named in the index's order from its first entry not
@@ -1397,66 +1606,20 @@ impl<D: ShoalDatabase> PageTask<D> {
                         break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
                     }
                 }
-            } else {
-                for at in 0..range.len() {
-                    // the entry handed out as the index holds it, gathered into a chunk of a step's bytes
-                    let entry = OrderedEntry {
-                        encoding: range.key(at).to_vec(),
-                        id: range.id(at),
-                        cover: range.cover(at).to_vec(),
-                    };
-                    page.work = page.work.saturating_add(entry.weight());
-                    gathered = Some(entry.encoding.clone());
-                    if chunks.push(entry) {
-                        match chunks.place(page.rows_body.as_mut().expect("an ordered page answers in rows"), &self.budget, &mut self.steps, &given_up).await {
-                            Ok(Ok(())) => placed = gathered.clone(),
-                            Ok(Err(_)) => break 'steps OrderedRead::Shed,
-                            Err(error) => {
-                                event!(Level::WARN, msg = "an ordered page's entries could not be written", error = ?error);
-                                break 'steps OrderedRead::Failed;
-                            }
-                        }
-                        Self::sync_body(page);
-                    }
-                    covered = Some(range.key(at).to_vec());
-                    // a bound met after an entry ends the page past it
-                    if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
-                        break 'steps OrderedRead::Stopped(ended);
-                    }
-                    // and so does a second's wait for its devices, its index's reads included (F128, Resolved #444)
-                    if Self::ordered_paced_out(page, pace.as_ref()) {
-                        break 'steps OrderedRead::Stopped(ScanEnded::Deadline);
-                    }
+                // read on from just above where the step went, or the range is done
+                if !Self::read_on(&range, &mut covered, &mut from) {
+                    break 'steps OrderedRead::Done;
                 }
-            }
-            match range.resume() {
-                // passed over as far as the step went, and read on from just above it
-                Some(resume) => {
-                    covered = Some(resume[..resume.len() - 1].to_vec());
-                    from = resume.to_vec();
-                }
-                None => break 'steps OrderedRead::Done,
             }
             // every step offers its core up if anything waits for it, whatever it handed out: a step of
             // removals alone hands out nothing, and its range's reads may all have been cached (Resolved #438)
             self.steps.offer().await;
         };
-        // the entries gathered last placed, unless the page was shed or failed
-        let mut outcome = outcome;
-        if !matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) {
-            match chunks.place(page.rows_body.as_mut().expect("an ordered page answers in rows"), &self.budget, &mut self.steps, &given_up).await {
-                Ok(Ok(())) => {
-                    if gathered.is_some() {
-                        placed = gathered.clone();
-                    }
-                }
-                Ok(Err(_)) => outcome = OrderedRead::Shed,
-                Err(error) => {
-                    event!(Level::WARN, msg = "an ordered page's entries could not be written", error = ?error);
-                    outcome = OrderedRead::Failed;
-                }
-            }
-        }
+        // the page's index steps, counted on its shard's loop as its task ends whatever it came to, and whether it was
+        // a page of entries, which no walk counts as a page (item 450)
+        let counted = self.ordered.get_or_insert_with(Box::default);
+        counted.steps.absorb(&held);
+        counted.entries = !whole_rows;
         Self::sync_body(page);
         // a page whose entries were let go ends at the last its body holds
         if matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) && !whole_rows {
@@ -1520,6 +1683,73 @@ impl<D: ShoalDatabase> PageTask<D> {
             ))),
             (OrderedRead::Walk(refusal), None) => Err(Stop::Refused(refusal)),
         }
+    }
+
+    /// Move an ordered page past where a step of its index went, or say its range is read to its upper bound
+    /// ([F166](../../../../docs/src/features/ordered-pages.md))
+    ///
+    /// Returns whether there is more to read.
+    ///
+    /// # Arguments
+    ///
+    /// * `range` - The step's read of the index
+    /// * `covered` - The last encoding the page covered, moved to just below where the step stopped
+    /// * `from` - Where the next step reads from, moved to where the step stopped
+    fn read_on(range: &RangeRead, covered: &mut Option<Vec<u8>>, from: &mut Vec<u8>) -> bool {
+        match range.resume() {
+            // passed over as far as the step went, and read on from just above it
+            Some(resume) => {
+                *covered = Some(resume[..resume.len() - 1].to_vec());
+                *from = resume.to_vec();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Place the last chunk of entries an ordered page gathered, in the step that ends the page, and say what
+    /// the page came to: shed or failed where the chunk could not be placed
+    /// ([F166](../../../../docs/src/features/ordered-pages.md),
+    /// [item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `outcome` - How the page's read of its tablet ended
+    /// * `chunks` - The entries gathered and not yet placed
+    /// * `page` - The page so far, whose body takes the chunk
+    /// * `given_up` - Whether the page's waiter gave it up, so a draw waiting for room stops
+    /// * `gathered` - The last entry gathered, if any
+    /// * `placed` - The last entry the page's body holds, moved to the last gathered once its chunk is placed
+    async fn place_last(
+        &mut self,
+        outcome: OrderedRead,
+        chunks: &mut OrderedChunks,
+        page: &mut ScanRead,
+        given_up: &dyn Fn() -> bool,
+        gathered: Option<&[u8]>,
+        placed: &mut Option<Vec<u8>>,
+    ) -> OrderedRead {
+        // a page whose entries were let go places none
+        if matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) {
+            return outcome;
+        }
+        // the entries gathered last placed, its body's last entry moved to them
+        let body = page.rows_body.as_mut().expect("an ordered page answers in rows");
+        let outcome = match chunks.place(body, &self.budget, &mut self.steps, given_up).await {
+            Ok(Ok(())) => {
+                if let Some(gathered) = gathered {
+                    *placed = Some(gathered.to_vec());
+                }
+                outcome
+            }
+            Ok(Err(_)) => OrderedRead::Shed,
+            Err(error) => {
+                event!(Level::WARN, msg = "an ordered page's entries could not be written", error = ?error);
+                OrderedRead::Failed
+            }
+        };
+        Self::sync_body(page);
+        outcome
     }
 
     /// Mark the entries of an ordered page's step from the first not yet covered as covered while each
@@ -2207,6 +2437,10 @@ where
             count_only,
             order,
             cut_through: None,
+            // where its index's steps run, which a long one names (item 450)
+            shard: self.shard_id,
+            cpu: self.walks.cpu(),
+            ordered: None,
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();
@@ -2215,8 +2449,8 @@ where
         let spawned = glommio::spawn_local_into(
             async move {
                 // the task's own cpu read across its polls alone, its waits for its walks never
-                // counted as its work (F157)
-                let (outcome, cpu_ns) = PolledCpu::new(Box::pin(task.run())).await;
+                // counted as its work (F157), and what an ordered page counted of itself (item 450)
+                let ((outcome, ordered), cpu_ns) = PolledCpu::new(Box::pin(task.run())).await;
                 let _ = loop_tx
                     .send(ServerMsg::Scanned(Box::new(Scanned {
                         reply,
@@ -2224,6 +2458,7 @@ where
                         watch,
                         principal,
                         cpu_ns,
+                        ordered,
                     })))
                     .await;
             },
@@ -2647,6 +2882,10 @@ where
         self.walks.pages = self.walks.pages.saturating_sub(1);
         // what its task spent on this shard's cpu, whatever the page came to (F157)
         self.walks.count_task_cpu(scanned.cpu_ns);
+        // an ordered page's index steps, whatever it came to, since each held this shard's core (item 450)
+        if let Some(ordered) = scanned.ordered.as_deref() {
+            self.walks.count_index_steps(&ordered.steps);
+        }
         // and its principal's place with it (F148)
         self.walks.shares.release(&scanned.principal);
         // a page its waiter gave up answers nobody, its draws dropping with it here (item 355)
@@ -2654,8 +2893,14 @@ where
             self.walks.count_abandoned(WalkClass::Scan);
             return;
         }
-        if let Err(refusal) = &scanned.outcome {
-            self.walks.count_refusal(WalkClass::Scan, refusal);
+        match &scanned.outcome {
+            Err(refusal) => self.walks.count_refusal(WalkClass::Scan, refusal),
+            // an ordered page of entries answered, which no walk counted: a page of its class, or a refusal where
+            // its one tablet was refused, as a walk's is (item 450)
+            Ok(read) if scanned.ordered.as_deref().is_some_and(|ordered| ordered.entries) => {
+                self.walks.count_ordered_page(read.ended, read.rows, read.bytes, !read.refusals.is_empty());
+            }
+            Ok(_) => (),
         }
         let _ = scanned.reply.try_send(scanned.outcome);
     }

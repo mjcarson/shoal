@@ -2027,6 +2027,15 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_ordered_scan a
 cargo test -p bench-dataset --test stats -- a_clusters
 cargo test -p shoal --test ordered_scans an_ordered_scan_keeps_each_tablets_pages_facts_once_asked
 cargo test -p shoal-loadgen --lib a_page_with_no_times_is_given_none
+# an ordered page of entries one page of its node's scan class, and each hold of its core by a step of its index a step of a
+# kind of its own, `indexes`, timed a poll at a time (`StepPolls`, Resolved #450): its own binary, since a row stretches the
+# index's steps through `faults::stretch_steps`, which is process wide; the ignored timing reads a sensor's 50,000 entries
+# resident and after a restart, its storage where SHOAL_ORDERED_DIR names
+cargo test -p shoal --test ordered_steps
+cargo test -p shoal-core --lib -- each_poll_of_a_future_is_a_step a_nodes_scan_steps_are_kept_by_shard
+cargo test -p shoal-proto --lib -- an_index_step_is_counted_beside_captures_and_encodes an_ordered_page_is_counted_by_its_end
+SHOAL_ORDERED_DIR=/optane/i450 taskset -c 12-15 cargo test --release -p shoal --test ordered_steps -- --ignored --nocapture \
+    what_an_index_step_costs
 # M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
 # target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off
@@ -2723,7 +2732,12 @@ go through `shoal`.**
     started and stopped on its loop's thread with nothing awaited between**, and `steps`,
     `steps_past` and `longest_step_us` keep counting every step by the wall. **Every step's own cpu is read at its
     stop**: [O152](docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound)'s read only past
-    100 µs, sampled or teaching, was measured on the lab and not taken. Since item 353 a long
+    100 µs, sampled or teaching, was measured on the lab and not taken. Since
+    [Resolved #450](docs/src/appendix/resolved/ordered-index-steps-counted.md) an ordered page's steps of its index,
+    on its page's task, are a third kind (`indexes`): **each step is one future each of whose polls is a step
+    (`StepPolls`), its clock started and stopped inside the poll, and everything the step does but a page of whole
+    rows' walks is inside it, a page of entries' last chunk placed in the step that ends it**; a page of entries is one
+    of its class's `pages`, which no walk counts. Since item 353 a long
     step's page faults and switches are read from its thread's counters outside its clock, **the
     stop's read only past 100 µs by the wall**, and a node keeps its scan steps by shard beside each
     shard's pinned cpu (`pinned_cpu`, `NodeStats::scan_steps_by_shard`). Since item 353's fix a capture

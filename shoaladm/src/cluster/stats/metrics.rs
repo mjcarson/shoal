@@ -1055,7 +1055,8 @@ pub const METRICS: &[Metric] = &[
         unit: Unit::Count,
         columns: &[],
         help: "Pages of scans the member answered since it started, each a tablet's partitions read \
-               from memory and its archives on a shard's scan queue, paced by its device.",
+               from memory and its archives on a shard's scan queue, paced by its device, or an \
+               ordered page of entries read from its tablet's order index (item 450).",
         read: Reader::Member(|stats| count(stats.scans.scan.pages)),
         under_load: Expect::Quiet("only a scan asks a scan's pages, which a run of reads and inserts does not"),
     },
@@ -1077,8 +1078,8 @@ pub const METRICS: &[Metric] = &[
         unit: Unit::Count,
         columns: &[],
         help: "Steps a scan's pages held a shard's loop for longer than 100 µs by the wall since \
-               the member started, a capture or an encode each, their own cpu or not: the next \
-               figure counts those past it on the thread's own cpu.",
+               the member started, a capture, an encode or an ordered page's step of its index each, \
+               their own cpu or not: the next figure counts those past it on the thread's own cpu.",
         read: Reader::Member(|stats| count(stats.scans.scan.steps_past[0])),
         under_load: Expect::Quiet("only a scan's pages take a scan's steps, which a run of reads and inserts asks none of"),
     },
@@ -1090,9 +1091,15 @@ pub const METRICS: &[Metric] = &[
         columns: &[],
         help: "Steps a scan's pages held a shard's loop for longer than 100 µs on the thread's own \
                cpu since the member started (F130): W12's foreground budget fails a scan with any. \
-               A step past 100 µs by the wall alone had its thread preempted for part of it.",
+               A step past 100 µs by the wall alone had its thread preempted for part of it. An \
+               ordered page's steps of its index are counted since item 450.",
         read: Reader::Member(|stats| {
-            count(stats.scans.scan.captures.past_cpu[0].saturating_add(stats.scans.scan.encodes.past_cpu[0]))
+            let scan = &stats.scans.scan;
+            count(
+                scan.captures.past_cpu[0]
+                    .saturating_add(scan.encodes.past_cpu[0])
+                    .saturating_add(scan.indexes.past_cpu[0]),
+            )
         }),
         under_load: Expect::Quiet("only a scan's pages take a scan's steps, which a run of reads and inserts asks none of"),
     },

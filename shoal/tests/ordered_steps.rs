@@ -1,0 +1,407 @@
+//! An ordered page counted among its node's scan figures
+//! ([item 450](../../docs/src/appendix/known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps))
+//!
+//! An ordered page reads its tablet's order index a step at a time on its page's task. A page of entries is
+//! counted among its scan class's pages, and each of its index's steps is timed by a step clock of a kind of
+//! its own beside a walk's captures and encode steps. Its own binary, since a row stretches the index's steps
+//! through `faults::stretch_steps`, which is process wide, so the rows take their turns.
+
+use deepsize2::DeepSizeOf;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::client::Shoal;
+use shoal::server::faults;
+use shoal::shared::identity::TableId;
+use shoal::shared::ordered::{ordered_fingerprint, OrderedEntry, OrderedSpec};
+use shoal::shared::placement::tablet_range;
+use shoal::shared::protocol::scan::{
+    OrderedPage, PageExpect, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget,
+    SCAN_MAX_ANSWER_BYTES,
+};
+use shoal::shared::protocol::stats::{ScanFigures, StepKind, WalkClassFigures};
+use shoal::shared::traits::{QuerySupport, RkyvSupport};
+use shoal::storage::FileSystem;
+use shoal::tables::PersistentUnsortedTable;
+use shoal::ShoalPool;
+use shoal_derive::{db, ShoalUnsortedTable};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use uuid::Uuid;
+
+mod utils;
+
+use utils::TestError;
+
+/// One sensor's reading a day, in day order under its sensor, its value covered
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "StepDb", spread = 1)]
+pub struct Reading {
+    /// The sensor, which places its partition
+    #[shoal(partition, place)]
+    pub sensor: u64,
+    /// The day, which orders a sensor's partitions
+    #[shoal(partition, order)]
+    pub day: u32,
+    /// What the sensor read, covered
+    #[shoal(update, cover)]
+    pub value: i64,
+    /// A note no entry covers
+    #[shoal(update)]
+    pub note: String,
+}
+
+/// The schema every row here belongs to
+#[db]
+pub struct StepDb {
+    /// The readings, which declare an order
+    pub readings: PersistentUnsortedTable<Reading, FileSystem>,
+}
+
+/// A client of the schema
+type Client = Shoal<StepDbClient>;
+
+/// The days every sensor reads
+const DAYS: u32 = 200;
+
+/// Held by each row for its whole length: a stretch of the index's steps is process wide
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Take a row's turn, whichever row before it panicked, with no index step stretched
+fn turn() -> MutexGuard<'static, ()> {
+    let turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    faults::stretch_steps(StepKind::Index, None);
+    turn
+}
+
+/// Write two sensors' days in a scattered order, and delete every seventh of sensor 2's from day 3
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn write(client: &Client) -> Result<(), TestError> {
+    for sensor in [2u64, 4] {
+        for step in 0..DAYS {
+            // a day in a scattered order, every one once
+            let day = (step * 73) % DAYS;
+            client
+                .send_one(Reading {
+                    sensor,
+                    day,
+                    value: i64::from(day),
+                    note: format!("note {day}"),
+                })
+                .await?;
+        }
+    }
+    for day in (3..DAYS).step_by(7) {
+        client.send_one(ReadingDelete::new(2, day)).await?;
+    }
+    Ok(())
+}
+
+/// The bounds of every day of a sensor, in its tablet
+///
+/// # Arguments
+///
+/// * `sensor` - The sensor
+/// * `rows` - For whole rows, the scan's row spec
+fn bounds(sensor: u64, rows: bool) -> OrderedSpec {
+    let scan = ReadingScan::under(ReadingPlacement { sensor });
+    let tablet = scan.tablets()[0];
+    let (lower, upper) = scan.bounds(tablet);
+    OrderedSpec {
+        lower,
+        upper,
+        rows: rows.then(|| RkyvSupport::serialize(&ReadingScan::new().spec()).expect("a spec archives").to_vec()),
+    }
+}
+
+/// An ordered page of a sensor's days, at a position or its lower bound
+///
+/// # Arguments
+///
+/// * `spec` - The page's bounds
+/// * `position` - Where the page before it left the range, empty for none
+/// * `rows` - The most entries or rows it hands out
+fn ordered_page(spec: &OrderedSpec, position: &[u8], rows: u32) -> ScanPage {
+    let tablet = spec.tablet().expect("its bounds are in a tablet");
+    let table = TableId::of("Reading");
+    let fingerprint = StepDbClient::table_fingerprint_of(table).map(ordered_fingerprint).unwrap_or(0);
+    ScanPage {
+        page: Uuid::now_v7(),
+        scan: Uuid::now_v7(),
+        target: table.0,
+        fingerprint,
+        layout: 0,
+        kind: ScanTarget::Ordered,
+        level: None,
+        body: ScanBody::Rows,
+        tablet_bits: 12,
+        groups: false,
+        rows,
+        answer_bytes: 0,
+        work: 0,
+        deadline_ms: 0,
+        tablets: [tablet].into_iter().collect(),
+        cursors: match position.is_empty() {
+            true => Vec::new(),
+            false => vec![ScanCursor {
+                key: tablet_range(tablet).0,
+                position: position.to_vec(),
+            }],
+        },
+        floors: Vec::new(),
+        terms: Vec::new(),
+        spec: spec.encode(),
+    }
+}
+
+/// What an answer says of its body, for a client's reader
+///
+/// # Arguments
+///
+/// * `answer` - The answer's head
+fn expect_of(answer: &ScanAnswer) -> PageExpect {
+    PageExpect {
+        layout: answer.layout,
+        body_len: answer.body_len,
+        chunks: answer.chunks,
+        partitions: answer.partitions_out,
+        rows: answer.rows_out,
+        reached: answer.reached,
+        max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
+        cut: false,
+    }
+}
+
+/// Read a sensor's range through ordered pages of some entries or rows each, each held to its page before the
+/// next asks past it, and say how many it handed out and what each page answered
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `spec` - The range
+/// * `rows` - The most entries or rows a page hands out
+async fn read(client: &Client, spec: &OrderedSpec, rows: u32) -> Result<(u64, Vec<ScanAnswer>), TestError> {
+    let (mut handed, mut answers, mut position) = (0u64, Vec::new(), Vec::new());
+    loop {
+        let page = ordered_page(spec, &position, rows);
+        let (answer, body) = client.ask_scan_page(&page).await?;
+        answer.check_against(&page, page.body_bound()).expect("the answer is its page's");
+        // every entry or row read back, so the page's figures are of what a client took
+        handed += match spec.rows.is_some() {
+            true => RowsPage::<Reading>::read_ordered(body, &expect_of(&answer))
+                .expect("rows a client reads")
+                .into_rows()
+                .expect("its rows")
+                .len() as u64,
+            false => {
+                let read: Vec<OrderedEntry> = OrderedPage::read(body, &expect_of(&answer), &spec.from(&position), &spec.upper)
+                    .expect("an ordered page a client reads")
+                    .into_entries()
+                    .expect("its entries");
+                read.len() as u64
+            }
+        };
+        let cursor = answer.cursor();
+        answers.push(answer);
+        match cursor {
+            Some(cursor) => position = cursor.position,
+            None => break,
+        }
+    }
+    Ok((handed, answers))
+}
+
+/// A node's scan figures, its shards' summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn figures(pool: &ShoalPool<StepDb>) -> ScanFigures {
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures = serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// Every ordered page of entries is one page of its node's scan class, counted by why it ended with what it
+/// handed out, and every step its index read held its core for is a scan step
+#[tokio::test]
+async fn an_ordered_page_of_entries_is_counted_with_its_index_steps() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<StepDb>(utils::build_config(&temp_dir)).await?;
+    write(&client).await?;
+    // sensor 2's days, seventeen entries a page, its removals passed over
+    let before = figures(&pool).scan;
+    let (entries, answers) = read(&client, &bounds(2, false), 17).await?;
+    let after = figures(&pool).scan;
+    let pages = answers.len() as u64;
+    assert!(pages >= 8 && entries > 150, "{pages} pages of {entries} entries");
+    assert_eq!(answers.last().map(|answer| answer.ended), Some(ScanEnded::Tablets));
+    // every page among its class's pages, every one but the last at its rows and the last at its range's end,
+    // with the entries it handed out
+    assert_eq!(after.pages - before.pages, pages, "an ordered page of entries is one page of its class");
+    assert_eq!(after.ended_limit - before.ended_limit, pages - 1);
+    assert_eq!(after.ended_range - before.ended_range, 1);
+    assert_eq!(after.rows - before.rows, entries);
+    assert!(after.bytes > before.bytes);
+    // it read no partition and took no walk's step
+    assert_eq!(
+        (after.partitions, after.resident, after.archived),
+        (before.partitions, before.resident, before.archived)
+    );
+    assert_eq!(after.captures.all.steps + after.encodes.all.steps, before.captures.all.steps + before.encodes.all.steps);
+    // its index's steps, a step a page at least, the entries they looked at and handed out, each one's own
+    // cpu inside its wall, and every step among every step the class counts
+    let (now, then) = (after.indexes.all, before.indexes.all);
+    assert!(now.steps - then.steps >= pages, "{} index steps for {pages} pages", now.steps - then.steps);
+    assert_eq!(now.rows - then.rows, entries, "every entry handed out counted once");
+    assert!(now.keys - then.keys >= entries, "{} entries looked at", now.keys - then.keys);
+    assert!(now.bytes > then.bytes);
+    assert!(now.cpu_ns - then.cpu_ns <= now.wall_ns - then.wall_ns);
+    assert_eq!(after.steps - before.steps, now.steps - then.steps, "an index step is a step of its class");
+    let steps = |scan: &WalkClassFigures| scan.captures.all.steps + scan.encodes.all.steps + scan.indexes.all.steps;
+    assert_eq!(steps(&after), after.steps, "the kinds' steps are every step");
+    // a read of whole rows: its pages counted by their walks, as before, and its index's steps beside them
+    let before = figures(&pool).scan;
+    let (rows, answers) = read(&client, &bounds(4, true), 10).await?;
+    let after = figures(&pool).scan;
+    let pages = answers.len() as u64;
+    assert_eq!(rows, u64::from(DAYS));
+    // every page but the last, which found its range's end and walked nothing, as a scan's page over tablets
+    // that hold nothing counts no walk
+    assert!(after.pages - before.pages >= pages - 1, "{} walk pages for {pages} pages", after.pages - before.pages);
+    assert!(after.captures.all.steps > before.captures.all.steps, "its walks' captures counted");
+    let (now, then) = (after.indexes.all, before.indexes.all);
+    assert!(now.steps - then.steps >= pages, "{} index steps for {pages} pages", now.steps - then.steps);
+    assert!(now.keys - then.keys >= rows, "{} entries looked at", now.keys - then.keys);
+    // its index's steps hand nothing out themselves: its walks do
+    assert_eq!((now.rows - then.rows, now.bytes - then.bytes), (0, 0));
+    assert_eq!(steps(&after) - steps(&before), after.steps - before.steps);
+    pool.exit()?;
+    Ok(())
+}
+
+/// Stops a test's stretch of the index's steps however the test ends
+struct Unstretch;
+
+impl Drop for Unstretch {
+    /// Stop stretching
+    fn drop(&mut self) {
+        faults::stretch_steps(StepKind::Index, None);
+    }
+}
+
+/// An index step held 300 µs on its own cpu is past 100 µs by the wall and on its cpu, and one held 1 ms off
+/// its cpu is past it by the wall alone, switched out inside it: each step's hold is timed, its wait for
+/// nothing else in it
+#[tokio::test]
+async fn an_index_steps_hold_is_timed_on_its_own_cpu() -> Result<(), TestError> {
+    let _turn = turn();
+    let _unstretch = Unstretch;
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<StepDb>(utils::build_config(&temp_dir)).await?;
+    write(&client).await?;
+    // every step's range read held 300 µs more on its thread's cpu: one stretched step a page at least
+    faults::stretch_steps(StepKind::Index, Some((Duration::from_micros(300), faults::Stretch::Spin)));
+    let before = figures(&pool).scan.indexes;
+    let (_, answers) = read(&client, &bounds(4, false), 17).await?;
+    let after = figures(&pool).scan.indexes;
+    let pages = answers.len() as u64;
+    assert!(after.past[0] - before.past[0] >= pages, "{:?} past 100 µs for {pages} pages", after.past);
+    assert!(after.past_cpu[0] - before.past_cpu[0] >= pages, "{:?} past on their cpu", after.past_cpu);
+    assert!(after.long.cpu_ns - before.long.cpu_ns >= pages * 300_000);
+    assert!(after.longest.cpu_ns >= 300_000, "{:?}", after.longest);
+    // held 1 ms off its cpu, as a preemption holds it: past 100 µs by the wall alone, switched inside it
+    faults::stretch_steps(StepKind::Index, Some((Duration::from_millis(1), faults::Stretch::Sleep)));
+    let before = figures(&pool).scan.indexes;
+    let (_, answers) = read(&client, &bounds(2, false), 17).await?;
+    let after = figures(&pool).scan.indexes;
+    faults::stretch_steps(StepKind::Index, None);
+    let pages = answers.len() as u64;
+    assert!(after.past[0] - before.past[0] >= pages, "{:?} past 100 µs for {pages} pages", after.past);
+    assert!(
+        after.past_by_wall_alone() - before.past_by_wall_alone() >= pages,
+        "{} past by the wall alone for {pages} pages",
+        after.past_by_wall_alone() - before.past_by_wall_alone()
+    );
+    assert!(after.past_switched - before.past_switched >= pages);
+    assert!(after.longest.wall_ns >= 1_000_000 && after.longest.cpu_ns < after.longest.wall_ns / 2, "{:?}", after.longest);
+    pool.exit()?;
+    Ok(())
+}
+
+/// What an ordered page of entries' index steps cost on their shard, each hold of its core by the wall and on
+/// its own cpu, over a sensor of 50,000 days read in pages of 4,096 entries, before and after a restart, which
+/// reads its runs: a timing, ignored, run in release where `SHOAL_ORDERED_DIR` names a filesystem
+#[tokio::test]
+#[ignore = "a timing, run in release"]
+async fn what_an_index_step_costs() -> Result<(), TestError> {
+    let _turn = turn();
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_ORDERED_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    let conf = || utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<StepDb>(conf()).await?;
+    // one sensor's 50,000 days, a bundle of 1,024 rows at a time
+    let days: Vec<u32> = (0..50_000).collect();
+    for chunk in days.chunks(1_024) {
+        let mut bundle = client.query();
+        for day in chunk {
+            bundle = bundle.add(Reading {
+                sensor: 9,
+                day: *day,
+                value: i64::from(*day),
+                note: String::new(),
+            });
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write was refused");
+        }
+    }
+    // each read of every day, its index's steps beside what it handed out
+    #[allow(clippy::cast_precision_loss)]
+    let measure = |label: &str, before: &ScanFigures, after: &ScanFigures, entries: u64| {
+        let (now, then) = (after.scan.indexes, before.scan.indexes);
+        let steps = (now.all.steps - then.all.steps).max(1);
+        println!(
+            "{label}: {entries} entries in {} pages, {steps} index steps: {:.1} us mean by the wall, {:.1} us on \
+             their own cpu, {} past 100 us by the wall and {} on their cpu, the longest {:.1} us",
+            after.scan.pages - before.scan.pages,
+            (now.all.wall_ns - then.all.wall_ns) as f64 / steps as f64 / 1_000.0,
+            (now.all.cpu_ns - then.all.cpu_ns) as f64 / steps as f64 / 1_000.0,
+            now.past[0] - then.past[0],
+            now.past_cpu[0] - then.past_cpu[0],
+            now.longest.wall_ns as f64 / 1_000.0,
+        );
+    };
+    for round in 0..3 {
+        let before = figures(&pool);
+        let (entries, _) = read(&client, &bounds(9, false), 4_096).await?;
+        measure(&format!("resident, round {round}"), &before, &figures(&pool), entries);
+    }
+    pool.exit()?;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // its rows archived by the next start's merge, its index read from its runs
+    let (client, pool) = utils::start_with_conf::<StepDb>(conf()).await?;
+    for round in 0..3 {
+        let before = figures(&pool);
+        let (entries, _) = read(&client, &bounds(9, false), 4_096).await?;
+        measure(&format!("after a restart, round {round}"), &before, &figures(&pool), entries);
+    }
+    pool.exit()?;
+    Ok(())
+}

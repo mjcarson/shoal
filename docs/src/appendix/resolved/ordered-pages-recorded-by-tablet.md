@@ -123,9 +123,11 @@ prints none for an arm whose pages were not timed (`timed`), where it printed 0.
   as a measurement.
 - **A client's page counts no resident or archived partition**, and no tablet taken from another member's lane
   ([F154's limitations](../../features/bench-client-scans.md#limitations)).
-- **A node counts no step of an ordered page of entries**
-  ([item 450](../known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps)), so
-  the node's figures do not hold those pages' times either.
+- ~~**A node counts no step of an ordered page of entries**
+  ([item 450](ordered-index-steps-counted.md)), so
+  the node's figures do not hold those pages' times either.~~ Since [Resolved #450](ordered-index-steps-counted.md)
+  a node counts an ordered page of entries among its scan class's pages and each hold of its core by a step of its
+  index among its steps.
 
 ## Tests
 
@@ -144,5 +146,5 @@ prints none for an arm whose pages were not timed (`timed`), where it printed 0.
   ordered arm now shares.
 - [M27's exit](../../future-work/scans/m27-exit.md), which found it, and
   [M25's exit](../../future-work/scans/m25-exit.md#limitations), whose reports printed the time of nothing.
-- [Item 450](../known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps), an
-  ordered page of entries counted on no node.
+- [Item 450](ordered-index-steps-counted.md), an
+  ordered page of entries counted on no node, since resolved.

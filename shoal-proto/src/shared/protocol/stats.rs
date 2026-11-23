@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::shared::identity::NodeId;
+use crate::shared::protocol::scan::ScanEnded;
 use crate::shared::responses::ResponseActionNames;
 
 /// The kinds a node's answers to its clients are counted by, in the order every array of them
@@ -1120,7 +1121,7 @@ impl EvictionFigures {
 /// step passes the first ([M23](../../../../docs/src/future-work/scans/milestones.md#m23-the-walk-rebuilt-for-load))
 pub const STEP_BOUNDS_US: [u64; 3] = [100, 1_000, 10_000];
 
-/// The kinds of step a walk page holds its shard's loop for
+/// The kinds of step a scan's page holds its shard's core for
 /// ([F130](../../../../docs/src/features/loop-steps-by-kind.md))
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepKind {
@@ -1130,6 +1131,11 @@ pub enum StepKind {
     /// An encode step: a planned partition looked up again and a piece of it, the whole of it or its
     /// archive's bytes taken, and since F137 the small planned partitions after it, each whole
     Encode,
+    /// An ordered page's step of its order index, on its page's task: a range of the index's entries read
+    /// and merged and, for a page of entries, handed out into its chunks, each hold of its core apart where an
+    /// await of it waited
+    /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    Index,
 }
 
 /// What the kernel did to a thread inside one step: the page faults it took and the times it was
@@ -1670,7 +1676,9 @@ impl CapturePartFigures {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WalkClassFigures {
-    /// Pages answered
+    /// Pages answered: a walk's each, a client's scan counted by its tablets' walks, and since
+    /// [item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md) an ordered page of
+    /// entries, whose index read is its walk
     pub pages: u64,
     /// Pages refused before they were read because the shard read as many of the class as it admits
     pub shed_full: u64,
@@ -1705,7 +1713,8 @@ pub struct WalkClassFigures {
     pub resident_bytes: u64,
     /// Archive reads issued, a chain's records a read each
     pub reads: u64,
-    /// Steps the pages held their loop for: captures, and since M23 encode steps
+    /// Steps the pages held their loop for: captures, and since M23 encode steps, and since item 450 an
+    /// ordered page's index steps
     pub steps: u64,
     /// Those of them that held it past each of [`STEP_BOUNDS_US`]
     pub steps_past: [u64; 3],
@@ -1716,6 +1725,10 @@ pub struct WalkClassFigures {
     pub captures: StepFigures,
     /// The steps that were encode steps, each with its own cpu, rows and bytes (F130)
     pub encodes: StepFigures,
+    /// The steps that were an ordered page's steps of its order index, each hold of its core with its own
+    /// cpu, the entries it looked at and the entries and bytes it handed out; none from a build before
+    /// [item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md)
+    pub indexes: StepFigures,
     /// The captures taken apart, each part by the wall
     /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
     pub capture_parts: CapturePartFigures,
@@ -1763,7 +1776,35 @@ impl WalkClassFigures {
         match kind {
             StepKind::Capture => self.captures.count(sample),
             StepKind::Encode => self.encodes.count(sample),
+            StepKind::Index => self.indexes.count(sample),
         }
+    }
+
+    /// Count an ordered page of entries answered, which no walk counts: one page, why it ended, and the
+    /// entries and bytes it handed out
+    /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    ///
+    /// Its end is read as a walk page's is: the end of its range, its bound of rows as a walk's bound of
+    /// partitions, its bound of answer bytes, and short for anything else, its work, its deadline, its
+    /// devices or the scan budget.
+    ///
+    /// # Arguments
+    ///
+    /// * `ended` - Why the page ended
+    /// * `entries` - The entries it handed out
+    /// * `bytes` - The bytes its body held
+    pub fn count_ordered(&mut self, ended: ScanEnded, entries: u64, bytes: u64) {
+        // one page, by why it ended
+        self.pages += 1;
+        match ended {
+            ScanEnded::Tablets => self.ended_range += 1,
+            ScanEnded::Rows => self.ended_limit += 1,
+            ScanEnded::AnswerBytes => self.ended_bytes += 1,
+            ScanEnded::Work | ScanEnded::Deadline | ScanEnded::Budget => self.ended_short += 1,
+        }
+        // and what it handed out, its entries among the rows as a client's figures count them
+        self.rows += entries;
+        self.bytes += bytes;
     }
 
     /// Add another shard's figures to these, the longest step kept as the longer
@@ -1794,9 +1835,10 @@ impl WalkClassFigures {
         }
         // and the longest step the longer of the two
         self.longest_step_us = self.longest_step_us.max(other.longest_step_us);
-        // each kind's own figures (F130)
+        // each kind's own figures (F130), an ordered page's index steps among them (item 450)
         self.captures.absorb(&other.captures);
         self.encodes.absorb(&other.encodes);
+        self.indexes.absorb(&other.indexes);
         // and the captures by their parts (item 353)
         self.capture_parts.absorb(&other.capture_parts);
         // and what the pages read of their maps (item 392)
@@ -2214,6 +2256,9 @@ pub struct ShardScanSteps {
     pub captures: StepCounts,
     /// Its scan pages' encode steps
     pub encodes: StepCounts,
+    /// Its ordered pages' steps of their order indexes; none from a build before
+    /// [item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md)
+    pub indexes: StepCounts,
 }
 
 impl ShardScanSteps {
@@ -2231,13 +2276,14 @@ impl ShardScanSteps {
             cpu,
             captures: StepCounts::of(&figures.scan.captures),
             encodes: StepCounts::of(&figures.scan.encodes),
+            indexes: StepCounts::of(&figures.scan.indexes),
         }
     }
 
-    /// Whether the shard took no scan step
+    /// Whether the shard took no scan step of any kind
     #[must_use]
     pub fn is_idle(&self) -> bool {
-        self.captures.steps == 0 && self.encodes.steps == 0
+        self.captures.steps == 0 && self.encodes.steps == 0 && self.indexes.steps == 0
     }
 }
 
@@ -3329,6 +3375,72 @@ mod tests {
         old.as_object_mut().expect("an object").remove("scan_steps_by_shard");
         let read: NodeStats = serde_json::from_value(old).expect("read without them");
         assert!(read.scan_steps_by_shard.is_empty());
+    }
+
+    /// An ordered page's index step is counted among its own kind's beside captures and encode steps and
+    /// among every step by the wall, shards' add up, a shard's index steps are kept by shard and make it no
+    /// longer idle, and figures from a build before them read as no index step
+    /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    #[test]
+    fn an_index_step_is_counted_beside_captures_and_encodes() {
+        let mut figures = WalkClassFigures::default();
+        // a capture, and two index steps: one short of 256 entries handed out, one of 300 µs on its own cpu
+        figures.step(StepKind::Capture, &held(30));
+        figures.step(StepKind::Index, &StepSample { wall_ns: 40_000, cpu_ns: 39_000, keys: 260, rows: 256, bytes: 20_000, ..StepSample::default() });
+        figures.step(StepKind::Index, &StepSample { wall_ns: 300_000, cpu_ns: 300_000, keys: 256, rows: 256, bytes: 21_000, ..StepSample::default() });
+        // every step among every step by the wall, and the kinds' steps summing to them
+        assert_eq!((figures.steps, figures.steps_past, figures.longest_step_us), (3, [1, 0, 0], 300));
+        assert_eq!(figures.captures.all.steps + figures.encodes.all.steps + figures.indexes.all.steps, figures.steps);
+        // the index steps among their own kind's alone, what they looked at and handed out with them
+        assert_eq!((figures.indexes.all.steps, figures.indexes.past, figures.indexes.past_cpu), (2, [1, 0, 0], [1, 0, 0]));
+        assert_eq!((figures.indexes.all.keys, figures.indexes.all.rows, figures.indexes.all.bytes), (516, 512, 41_000));
+        assert_eq!((figures.captures.all.steps, figures.encodes.all.steps), (1, 0));
+        assert_eq!(figures.indexes.longest.wall_ns, 300_000);
+        // a second shard's add up, its longer longest kept whole
+        let mut other = WalkClassFigures::default();
+        other.step(StepKind::Index, &StepSample { wall_ns: 900_000, cpu_ns: 100_000, keys: 1, ..StepSample::default() });
+        let mut node = figures;
+        node.absorb(&other);
+        assert_eq!((node.indexes.all.steps, node.indexes.past_by_wall_alone()), (3, 1));
+        assert_eq!((node.indexes.longest.keys, node.longest_step_us), (1, 900));
+        // a shard with index steps alone is kept by shard, never idle
+        let mut shard = ScanFigures::default();
+        shard.scan.step(StepKind::Index, &held(20));
+        let kept = ShardScanSteps::of(1, Some(3), &shard);
+        assert_eq!((kept.indexes.steps, kept.captures.steps, kept.encodes.steps), (1, 0, 0));
+        assert!(!kept.is_idle());
+        // a class's figures and a shard's kinds from a build before item 450 read as no index step
+        let mut old = serde_json::to_value(figures).expect("figures as json");
+        old.as_object_mut().expect("an object").remove("indexes");
+        let read: WalkClassFigures = serde_json::from_value(old).expect("read without them");
+        assert_eq!((read.steps, read.captures.all.steps, read.indexes), (3, 1, StepFigures::default()));
+        let mut old = serde_json::to_value(kept).expect("a shard's kinds as json");
+        old.as_object_mut().expect("an object").remove("indexes");
+        let read: ShardScanSteps = serde_json::from_value(old).expect("read without them");
+        assert_eq!(read.indexes, StepCounts::default());
+        assert!(read.is_idle());
+    }
+
+    /// An ordered page of entries is one page of its class, counted by why it ended as a walk page is, with
+    /// the entries and bytes it handed out
+    /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    #[test]
+    fn an_ordered_page_is_counted_by_its_end() {
+        let mut figures = WalkClassFigures::default();
+        figures.count_ordered(ScanEnded::Rows, 17, 1_200);
+        figures.count_ordered(ScanEnded::AnswerBytes, 40, 65_536);
+        figures.count_ordered(ScanEnded::Tablets, 3, 200);
+        for ended in [ScanEnded::Work, ScanEnded::Deadline, ScanEnded::Budget] {
+            figures.count_ordered(ended, 0, 0);
+        }
+        assert_eq!(figures.pages, 6);
+        assert_eq!(
+            (figures.ended_limit, figures.ended_bytes, figures.ended_range, figures.ended_short),
+            (1, 1, 1, 3)
+        );
+        assert_eq!((figures.rows, figures.bytes), (60, 66_936));
+        // it reads no partition and takes no step: its index's steps are counted apart
+        assert_eq!((figures.partitions, figures.resident, figures.archived, figures.steps), (0, 0, 0, 0));
     }
 
     /// A capture's parts are counted among every capture's, and a capture past 100 µs on its own cpu

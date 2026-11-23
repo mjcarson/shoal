@@ -265,7 +265,8 @@ def carries_kernel_events(capture):
 def scan_step_kinds(capture):
     """The scan class's steps by kind on every member since the restart before a capture, from the
     last sample that carries scan figures: each kind's counts summed, or None for a capture from
-    before F130, whose figures count no kind"""
+    before F130, whose figures count no kind. An ordered page's index steps are a kind since item 450,
+    left out of a capture from before it"""
     last = None
     for entry in capture.get("arms", []):
         for run in entry.get("runs", []):
@@ -277,9 +278,12 @@ def scan_step_kinds(capture):
     kinds = {}
     for figures in last.values():
         scan = (figures or {}).get("scan") or {}
-        for kind in ("captures", "encodes"):
+        for kind in ("captures", "encodes", "indexes"):
             counts = kind_counts(scan, kind)
             if counts is None:
+                # a capture from before item 450 counts no index step, and is read as before
+                if kind == "indexes":
+                    continue
                 return None
             kinds[kind] = tuple(a + b for a, b in zip(kinds.get(kind, (0,) * len(counts)), counts))
     return kinds or None
@@ -716,7 +720,10 @@ def round_figures(rounds):
             put(rows, key, "scan steps past 100 us on their own cpu in the capture", round_, sum(own.values()))
             put(rows, key, "scan steps past 100 us by the wall alone in the capture", round_,
                 sum(past.values()) - sum(own.values()))
-            for kind, name in (("captures", "captures"), ("encodes", "encode steps")):
+            for kind, name in (("captures", "captures"), ("encodes", "encode steps"), ("indexes", "index steps")):
+                # index steps only where the capture counts them (item 450)
+                if kind not in past:
+                    continue
                 put(rows, key, f"scan {name} past 100 us in the capture, by the wall", round_, past[kind])
                 put(rows, key, f"scan {name} past 100 us in the capture, on their own cpu", round_, own[kind])
         run = arm(capture, "rw50/b1/scan")

@@ -1198,8 +1198,9 @@ pub enum Stretch {
 /// Whether a test lengthens any kind of step, so the check costs one load until it does
 static STEPS_STRETCHED: AtomicBool = AtomicBool::new(false);
 
-/// How each kind of step is lengthened, a capture's first and an encode step's second
-static STEP_STRETCHES: Mutex<[Option<(std::time::Duration, Stretch)>; 2]> = Mutex::new([None, None]);
+/// How each kind of step is lengthened, a capture's first, an encode step's second and an ordered page's
+/// index step's third ([item 450](../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+static STEP_STRETCHES: Mutex<[Option<(std::time::Duration, Stretch)>; 3]> = Mutex::new([None, None, None]);
 
 /// Where a kind of step's stretch is kept
 ///
@@ -1210,6 +1211,7 @@ fn stretch_slot(kind: crate::shared::protocol::stats::StepKind) -> usize {
     match kind {
         crate::shared::protocol::stats::StepKind::Capture => 0,
         crate::shared::protocol::stats::StepKind::Encode => 1,
+        crate::shared::protocol::stats::StepKind::Index => 2,
     }
 }
 

@@ -66,7 +66,7 @@ use crate::server::conf::Scans;
 use crate::server::faults;
 use crate::server::scan_shares::{FairShare, PrincipalHolds, ScanPrincipal};
 use crate::server::scans::{OwedPage, PagePace, PageWatch};
-use crate::shared::protocol::scan::SCAN_PAGES_A_CONNECTION;
+use crate::shared::protocol::scan::{ScanEnded, SCAN_PAGES_A_CONNECTION};
 use crate::server::step_clock::{PolledCpu, StepClock};
 use crate::server::steps::{Steps, STEP};
 use crate::shared::protocol::admin::{
@@ -1057,6 +1057,36 @@ impl Walks {
         // only a scan's pages have a task of their own
         let figures = &mut self.figures.scan;
         figures.task_cpu_ns = figures.task_cpu_ns.saturating_add(cpu_ns);
+    }
+
+    /// Count an ordered page's index steps among this shard's scan steps, each hold of its core a step of
+    /// the index's kind ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `steps` - The page's index steps, as its task counted them
+    pub(super) fn count_index_steps(&mut self, steps: &WalkClassFigures) {
+        // summed into the scan class as a shard's figures are summed into a node's
+        self.figures.scan.absorb(steps);
+    }
+
+    /// Count an ordered page of entries answered, which no walk counts: a page of the scan class by why it
+    /// ended, or a refusal where its one tablet was refused, as a walk refused is
+    /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `ended` - Why the page ended
+    /// * `entries` - The entries it handed out
+    /// * `bytes` - The bytes its body held
+    /// * `refused` - Whether its tablet was refused where it stood
+    pub(super) fn count_ordered_page(&mut self, ended: ScanEnded, entries: u64, bytes: u64, refused: bool) {
+        // its tablet refused, it read nothing a page counts
+        if refused {
+            self.figures.scan.refused += 1;
+            return;
+        }
+        self.figures.scan.count_ordered(ended, entries, bytes);
     }
 
     /// Count a page of a class refused: its class's shed, or any refusal but the budget's, which
