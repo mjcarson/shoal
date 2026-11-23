@@ -40,6 +40,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | ✅ A listing's fields kept apart from inline bytes (X19's decision; [F155](../../features/listing-fields-apart.md), 2026-11-17) |
 | M27 | Ordered scans by declared order | ✅ Q40 (settled 2026-11-19, by X21) | ~~The order index redesigned and judged again, its first step (Q40's decision)~~ ✅ ([F162](../../features/order-index-storage.md), [judged](m27-index-lab.md) 2026-11-21); ~~its step's tail ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it))~~ ✅ ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it), [judged](m27-index-lab.md#o196-on-the-lab) 2026-11-21); ~~its stalls inside a unit ([item 434](../../appendix/resolved/memory-wide-stalls.md))~~ ✅ europa's memory's, not the index's ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md), traced 2026-11-22) |
 | M28 | The ordered listing | Q41 | — |
+| M40 | Latency levels a request names, proposed 2026-11-22 ([W43](latency-levels.md)) | Q63 | Items 446 and 449, M27's fixes |
 
 ## The gates
 
@@ -500,7 +501,10 @@ scan cost a byte climbed from nothing. Ordered reads are paced as background sca
 ([O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)), so X21's rule 2
 missed on its disks, and what a read of small rows teaches a device holds every scan after it
 ([item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it)).
-The exit fixed items 443, 444 and 447 on the way and filed 445, 446, 448 and 449 to 451.
+The exit fixed items 443, 444 and 447 on the way and filed 445, 446, 448 and 449 to 451. **Decided with the user the
+same day**: every one of those six is fixed and O197 applied before M27 is delivered, and the exit is run again on them;
+and a scan's pace is to be replaced by latency levels a request names ([M40](#m40-latency-levels-a-request-names)),
+planned and not yet built.
 
 *Not at this gate*: an ordered listing.
 
@@ -510,6 +514,27 @@ The exit fixed items 443, 444 and 447 on the way and filed 445, 446, 448 and 449
 **Delivers.** A listing in the byte order of paths, with a prefix, a delimiter's common prefixes and a
 continuation, on the layout X22 chose ([W9](bucket-listing.md#the-ordered-listing-a-later-gate)).
 **Acceptance** and **evidence** are set at its gate.
+
+### M40. Latency levels a request names
+
+**Proposed 2026-11-22, with the user, not to be built yet.** The number continues the book's sequence: M29 to M39 are
+the volumes' and the filesystem's. **Closed before it.** Q63, by [X43](spikes.md#x43-latency-levels-priced) and design
+([W43](latency-levels.md)), with the user. **Needs** M27's fixes of items
+[446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn)
+and [449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it):
+places by level are served in turn, and the floor is F128's share with its cost learned right.
+
+**Delivers.** A request names its latency level, Critical, Standard or Bulk, in two of its frame's flag bits, an older
+node running it at its kind's default; Critical by a grant alone; and each level honoured at each resource: a shard's
+loop and task queues, a device's gate counting every I/O at its level, a WAL's syncs among them, with each SQE's I/O
+priority, a link's gate, a shard's scan places and its scan budget, and the object store's executors. A scan's pace stops
+binding on an idle cluster and becomes a floor at Bulk while a higher level uses its device or link.
+
+**Acceptance.** [W43](latency-levels.md#acceptance-tests)'s rows.
+
+**Evidence/exit.** The reference cell within W7's budget beside a whole scan at Bulk on every lab host; a whole scan
+alone at Bulk at three quarters or more of its unpaced rate; a Critical get's p99 beside Standard gets at saturation
+within its p99 alone; a rebuild and a scrub finishing under Standard load at saturation.
 
 ## Beside the gates
 

@@ -1,0 +1,262 @@
+# W43. Latency levels a request names
+
+**Proposed 2026-11-22, not built.** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
+latency need among two or three levels in place of a scan's fixed pace, so a scan is slow only where something faster
+needs the resources it would take, and so queries are not the highest priority by default. This page is the design;
+[Q63](contract.md#questions-to-answer) settles its choices, [X43](spikes.md#x43-latency-levels-priced) measures what it
+rests on, and [M40](milestones.md#m40-latency-levels-a-request-names) builds it.
+
+## Context
+
+A scan is held to its pace whether anything competes with it or not. Three caps bind always:
+
+- **A device's byte ceiling**, 100 MiB a second for every shard's scans of it together
+  ([F119](../../features/scan-pacing.md)).
+- **A device's time**, 75 ms of its busy time a second, at what the scans' own reads have shown a byte costs
+  ([F128](../../features/device-time-pace.md)).
+- **A link's share**, a quarter of each link's speed for the scan answers leaving by it
+  ([F147](../../features/scan-link-pace.md)).
+
+They were chosen to hold [W7's budget](isolation.md#the-budget), the reference cell beside a scan, and they do; but they
+cost a scan the same on an idle cluster. On M27's exit an ordered read of whole rows alone after a restart kept titan's
+and hyperion's SSDs busy 73 and 80 ms a second, the share, with nothing else on them, and read 1,315 rows a second. M26's
+listing of `Inline` alone read 26,463 entries a second at its devices' share. A scan's answers leave a node at a quarter
+of its gigabit whatever else is on the link.
+
+Not every cap is a pace: a shard's cpu is already shared out by glommio's task queues, which give an idle core's whole
+time to whatever queue has work, and a scan's encode steps run from the loop's second inbox only while no message
+waits. What does not give way is the device and the link.
+
+## What exists today
+
+| Resource | What a scan takes | Gives way when idle |
+| --- | --- | --- |
+| A shard's cpu | Its steps in the scan queue (`Shares::Static(100)`, `Latency::Matters(100 µs)`) beside the loop's queue (1,000 shares, 500 µs) and the medium queue a get's partition reads run in (500, 100 ms); its encode steps from the second inbox, while no message waits or once every 10 ms and fifty holds ([F117](../../features/scan-class.md)) | Yes |
+| An object executor's cpu | Three queues at a 100 µs goal; a rebuild, a move and a scrub wait for their slice's foreground and recovery | Partly |
+| A device | F119's ceiling, its trickle while a foreground read is in flight, F128's share of busy time, sixteen scan reads in flight | **No** |
+| A link | F147's quarter of the link, set on each socket by `SO_MAX_PACING_RATE` | **No** |
+| A shard's places and the scan budget | Two scan pages in flight a shard, drawn in turn, shares by principal ([F148](../../features/scan-shares.md)) | Yes, though a shed page is not served in turn ([item 446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn)) |
+
+## glommio's rings and queues, read for this
+
+The question put with the proposal was whether a level could be a glommio latency ring. Read in the fork at its
+current head (`4fb93d2`):
+
+- **An executor has three rings, chosen by a request's kind, never by its task queue** (`Reactor::ring_for_source`,
+  `sys/uring.rs`). Disk reads and writes go to the poll ring if their device polls and to the main ring otherwise;
+  socket receives, accepts and connects go to the latency ring; everything else to the main ring. A source carries
+  `IoRequirements`, a latency, which nothing reads to choose a ring. glommio keeps busy requests off the latency ring on
+  purpose: "the more request we issue there, the less effective it becomes".
+- **The latency ring is a preemption signal.** `need_preempt` reads its completion queue's head and tail
+  (`preempt_pointers`), one comparison and no syscall. The ring holds the preempt timer, armed at the shortest latency
+  among the active `Latency::Matters` queues, and the eventfd another thread's wake lands on.
+- **Task queues are picked by virtual runtime weighted by shares** (`executor/mod.rs`), a fair scheduler that gives an
+  idle executor's whole time to any queue with work. A queue's latency only sets how soon the preempt timer fires.
+  Preemption is cooperative: a task yields where it checks.
+- **Every SQE has an `ioprio` field** (`uring_sys`), which nothing sets.
+
+So **a level is not a ring.** The rings are three submission paths sorted by the kind of I/O. Every ring's requests to
+one device land in the same device queue, so none orders the device: every NVMe on the lab runs the `none` scheduler,
+which ignores an SQE's priority. A ring per level would add rings to poll and submit at every turn of every executor.
+What glommio gives a level cheaply is **a task queue**, its shares and its latency, and the latency ring's preemption.
+One ring change is worth measuring: a Critical request's disk reads routed to the latency ring (`ring_for_source`
+reading the source's `IoRequirements`), so their completion preempts a Bulk step at once rather than at the next timer.
+Critical is rare by its grant, which is what keeps the ring effective.
+
+## The design
+
+### The levels
+
+Three a request may name, and one none may:
+
+| Level | Taken by default by | Means |
+| --- | --- | --- |
+| System | The control plane, replication rounds and heartbeats, a WAL's syncs | Above every other; never named by a request, so no load holds a lease or a vote ([item 284](../../appendix/resolved/a-burst-starves-its-replication.md)) |
+| Critical | Nothing: a request names it, and its principal holds a grant for it | Ahead of every other request at every resource |
+| Standard | Gets, inserts, updates and deletes, SHQL's `SELECT`, object operations, ordered scans | Today's foreground |
+| Bulk | Whole scans of a table, listings, aggregates; rebuilds, moves, scrubs, backups | Takes whatever the others leave, all of it while nothing else is there, and is guaranteed a floor while something is |
+
+The defaults are [Q63](contract.md#questions-to-answer)'s to settle. Queries are never the highest by default: a
+client asks for Critical, and only a principal granted it gets it.
+
+### On the wire
+
+**Two of a frame header's free flag bits** (9 and 10 of the sixteen; 0 to 8 are spent) on a request frame, a bundle
+(`Queries`), a scan page (`ScanPage`) or an object operation (`ObjectOp`): `00` its kind's default, `01` Critical, `10`
+Standard, `11` Bulk. A peer round trips a bit it does not know and never refuses one
+([F10](../../features/framing-and-protocol-evolution.md), `Flags`), so a node built before levels runs the request at
+its kind's default: **no capability and no wire version**, and the hello's full capability byte is not touched. A
+forward, a run of a bundle and a gather's share carry the level the same way between peers.
+
+### Who may name one
+
+**Critical takes a grant**, a privilege `critical` that `read` and `write` never imply and `all` holds, judged where
+the request is admitted, beside its table's grant. Standard and Bulk take none: a client may always ask for less. A
+request naming a level its principal is not granted is refused by name, never quietly lowered, so a client
+misconfigured finds out (Q63). Within a level, [F148](../../features/scan-shares.md)'s shares between principals hold
+as they do now.
+
+### A shard's cpu
+
+- **The loop**: a message carries its level. At each turn the loop moves what its inbox holds into a queue a level, all
+  on its own thread, and handles the highest level that has one. A lower level is guaranteed a message after a bounded
+  run of higher ones or a bounded time, as the second inbox is today (once every 10 ms and fifty holds). The
+  inbox-to-inbox channels stay one a pair of shards, so nothing in the shards' channel layout changes.
+- **The tasks a request spawns** (a gather's waits, a read barrier, a page's task, a partition's load, an object
+  operation) are spawned into its level's queue: Critical's new queue above today's, Standard's today's loop and medium
+  queues, Bulk's today's scan queue. A queue costs a few hundred bytes and a heap entry; a request costs nothing more
+  than a spawn into another handle.
+- **What a step yields to is unchanged**: Bulk's steps yield where scan steps yield now, on `need_preempt`, which a
+  higher level's work coming in raises through the latency ring.
+- **A table's compaction and an order index's merges stay where they are.** Their debt is the writes': a compactor
+  held behind a steady foreground holds a node past its memory
+  ([item 216](../../appendix/known-issues.md#216-writes-faster-than-a-nodes-merges-hold-it-past-its-memory-budget)),
+  and an index whose merges fall behind its commits refuses them once a manifest is full
+  ([item 448](../../appendix/known-issues.md#448-an-order-index-merges-one-stretch-at-a-time-so-its-commits-pile-up-behind-a-large-merge-past-what-a-manifest-names)).
+
+### A device
+
+A device's pace (`TablePace`, `server/scans.rs`, one a device a node's shards share) becomes **a gate by level**:
+
+- **Every I/O on the device is counted at its level**: a get's partition read and a scan's, a WAL's writes and syncs,
+  a table's merges' and an order index's writes, at Standard with the writes they pay for, the object store's reads
+  and writes on the device's slices. Each level keeps the last time one of
+  its I/Os was in flight on a cache line of the shard's own, as F119's foreground counters are.
+- **Critical and Standard I/O is never held.** Whether Standard is held to a depth while Critical is in flight is
+  X43's to answer.
+- **Bulk I/O is work-conserving with a floor.** While no Standard or Critical I/O has been in flight on the device
+  within a hold time, Bulk may keep up to sixteen reads in flight and is paced by nothing. Otherwise it is held to its
+  floor: one read in flight, or a few, and the floor's share of the device's time a second, F128's share with
+  [item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it)
+  fixed. **The share becomes a floor under contention, not a ceiling always.**
+- **Each SQE carries its level's I/O priority** (`ioprio`: real time, best effort, idle), a change in glommio's fork.
+  The lab's disks run `mq-deadline`, which honours it; the NVMe's `none` ignores it. It costs nothing where it does
+  nothing.
+
+[X18](table-reads-paced.md) is why the gate counts what F119's idle check did not. Idle gating changed nothing there
+because it never engaged: a device rarely had a foreground read in flight with the cell's rows warm, and the cell's
+inserts paid for the WAL's flushes on the scan's device. The read tail followed how many scan reads waited ahead of a
+foreground read, not their bytes. So the gate counts a WAL's syncs as Standard I/O, and it bounds Bulk's depth, never
+its bytes.
+
+### A link
+
+F147's pace binds always. Under levels a connection's level sets its socket's priority (`SO_PRIORITY`), and **a Bulk
+connection is paced to its floor's share of its link only while a Standard or Critical connection has sent on that link
+within the hold time**, unpaced otherwise: the device's gate, a link at a time, the pace set again at most once a
+millisecond a connection. The other way is the host's queueing discipline: `sch_fq`'s three bands by a packet's priority
+(Linux 6.8 and later). Every lab NIC runs `fq_codel`, which has none, and fq's bands weight rather than order. Neither
+way governs a switch port two senders share, as a client's port is when every member answers its scan. [M24's
+confirmation](../../appendix/resolved/paced-scan-reads-and-inserts.md) found any steady quarter of the lab's gigabit
+doubling the cell's read p99, so that case is X43's too.
+
+### Places and memory
+
+A shard's scan places are kept by level, so a Standard scan never waits for a place behind Bulk pages, and within a
+level a page past the places waits in turn (item 446's fix). The scan budget's draws are served in turn by level, then
+by arrival.
+
+### The object store
+
+An object operation's foreground runs at its request's level, Standard by default; a rebuild and a move at Bulk; a
+scrub at Bulk with the lowest floor. Each object executor's three queues become the levels' queues, and its slices'
+I/O goes through its device's gate as a table's does.
+
+### The settings
+
+`scans.ceiling`, `scans.trickle`, `scans.device_time` and `scans.link_share` stop being caps. What remains is the
+floor (`levels.bulk.device_time`, `levels.bulk.link_share`, `levels.bulk.depth`) and the hold time. Whether the old
+keys are read as the floor's for a release, or refused by name, is Q63's.
+
+### The client
+
+A request names its level on the client's builders: `client.at(Level::Critical).send(..)`, a scan's
+`.level(Level::Standard)`, SHQL's `AT BULK` before a statement, a level picker in shoalctl, and the bench's `--level`
+for an arm and its event. A client without a level sends `00`, its kinds' defaults.
+
+## Alternatives rejected
+
+- **A ring per level.** The rings are submission paths sorted by the kind of I/O; none orders a device, and each more
+  is one more to poll and submit at every turn.
+- **Every foreground disk read on the latency ring.** glommio's own warning: a ring that completes at every read
+  preempts at every read, and stops meaning anything.
+- **The kernel's I/O priority alone.** The lab's NVMe run `none`, which ignores it; `mq-deadline` on them costs a lock
+  a request, which X43 can price but which is not a default to choose blind.
+- **A deadline a request names, an SLO.** A scheduler can order levels; what a deadline bounds, a query's
+  `query_deadline` already does.
+- **The pace kept and its share raised.** It still binds on an idle cluster, and raises the cell's tail when it does
+  not.
+- **A priority by principal alone.** One principal runs interactive gets and bulk scans both.
+- **A cap a principal sets on its own scans**: what it does not know is what else is on the device.
+
+## What it costs
+
+A request's level is two bits it already had room for and a branch where it is admitted. A device's gate reads one
+timestamp a level before each Bulk read, as F119 reads its foreground counters now; a foreground I/O stores one. A
+link's gate sets a socket's pace at most once a millisecond. Critical's task queue is one more queue an executor.
+
+## What it breaks
+
+- **A Bulk scan beside a steady foreground reads at its floor**, as slowly as today beside the reference cell. The gain
+  is where nothing competes.
+- **W7's budget is judged with the scan at Bulk.** A scan named Standard is held to no budget: it is an equal.
+- **A WAL's batch is shared**: a Bulk write syncs with every other in its batch, so a level orders a write's cpu and
+  admission, never its log.
+- **No host governs a switch's port.**
+
+## Invariants to uphold
+
+- **System is above every level, and no request names it.**
+- **Every I/O on a device is counted at its level by its gate**, a WAL's syncs among them.
+- **Bulk never starves**: its floor holds under any load, so a rebuild, a move and a scrub finish.
+- **What a write leaves owing is never Bulk**: a table's compaction and an order index's merges keep pace with the
+  writes that made them.
+- **A level never widens a grant**: Critical by grant alone, and a request's table grant judged as before.
+- **An older node runs a request at its kind's default**, never refuses it for its level.
+
+## Prerequisites
+
+[Item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it),
+since the floor is F128's share and its cost must be right, and
+[item 446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn),
+since places by level are served in turn. Both are among M27's fixes.
+
+## How it would be measured
+
+[X43](spikes.md#x43-latency-levels-priced), on the lab before any of it is built:
+
+1. **The cpu**: a Critical get beside Standard gets at saturation and a Bulk scan's steps, three queues on a lab
+   branch, its disk reads on the main ring and on the latency ring.
+2. **A device**: on the 970 EVOs, europa's Optane and a disk, a Standard read stream at 100, 1,000 and 10,000 a second
+   beside a WAL's syncs, and Bulk reads under the gate at depths of 1 to 16 and holds of 0.5 to 20 ms; and the disks
+   under `mq-deadline` with each level's `ioprio`.
+3. **A link**: a Standard connection's p99 beside a Bulk stream on one gigabit link, F147's share against the link's
+   gate and fq's bands, and two members answering one client.
+4. **The whole**: the reference cell beside a full scan of `Big` at Bulk, and `Big` alone, today's pace against the
+   gate.
+
+## Acceptance tests
+
+| Test | Where | Gate |
+| --- | --- | --- |
+| The reference cell within W7's budget beside a whole scan at Bulk, on every lab host | The lab | **Lab exit** |
+| A whole scan alone at Bulk reads at least three quarters of its rate with no pace | The lab | **Lab exit** |
+| A Critical get's p99 beside Standard gets at saturation within its p99 alone | The lab | **Lab exit** |
+| A rebuild and a scrub finish under Standard load at saturation, their floor held | The lab | **Lab exit** |
+| A request naming Critical without its grant is refused by name | Integration | M40 |
+| A node built before levels answers a request naming one at its kind's default | Integration | M40 |
+| Every I/O on a device is counted at its level, a WAL's syncs among them | Unit | M40 |
+
+## Questions for Q63
+
+- **The defaults**: is an ordered scan Standard, as a range query, or Bulk, as a scan? Is an aggregate Bulk?
+- **A level past a grant**: refused by name, as preferred, or lowered to the highest granted?
+- **Two levels or three**: Critical exists so the default need not be the highest; without it Standard is the
+  highest and the default both.
+- **The old settings**: read as the floor's for a release, or refused by name at a node's start?
+
+## Related
+
+[W7](isolation.md), [F117](../../features/scan-class.md), [F119](../../features/scan-pacing.md),
+[F128](../../features/device-time-pace.md), [F147](../../features/scan-link-pace.md),
+[F148](../../features/scan-shares.md), [X18](table-reads-paced.md), [M27's exit](m27-exit.md).

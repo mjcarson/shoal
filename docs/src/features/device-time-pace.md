@@ -175,6 +175,12 @@ both new settings through to every node's file as written
 
 ## Limitations
 
+- **The share binds on an idle device too**: a scan alone takes 75 ms a second of a device nothing else uses. M27's exit
+  measured it, an ordered read of whole rows alone keeping the 970 EVOs busy 73 and 80 ms a second
+  ([M27's exit](../future-work/scans/m27-exit.md)). [W43](../future-work/scans/latency-levels.md) proposes a request's
+  latency level in its place, the share a floor at the lowest level while a higher one uses the device; not built.
+- **A cost is learned from a read's own records' span** and never from an ordered page's index reads
+  ([item 449](../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it)).
 - **A cost learned beside a busy foreground is higher**, so the scan slows there, which is what the
   share is for. A device kept busy can hold a scan below its trickle, as a disk's share always does
   (0.6 MiB a second at 75 ms). A scan still never stops while its device answers.

@@ -49,6 +49,7 @@ filesystem.
 | ✅ X40 | Saved positions between pages, priced, [reported](saved-positions-priced.md): built as F150 | Whether W5's optional row is built | M24 | ~~An afternoon~~ Done 2026-11-15 |
 | ✅ X41 | A scan answer's hop between shards, priced, [reported](answer-hop-priced.md): measured, not taken | Whether W6's hand-off is built | M24 | ~~An afternoon to build, half a day on the lab~~ Done 2026-11-15, in process |
 | ✅ X42 | Scan work on executors of its own, priced, [reported](scan-executors-priced.md): measured, not taken | Q37, asked again after M25 | M25, F157's figures | Done 2026-11-18, in process |
+| X43 | Latency levels, priced ([below](#x43-latency-levels-priced)) | Q63 | Item 449 | Two days to build, a day on the lab |
 
 ## The spikes
 
@@ -310,6 +311,21 @@ run.
 | **Depends on** | M25, done; F157 |
 | **Cost** | A morning |
 
+### X43. Latency levels, priced
+
+**Planned 2026-11-22**, from [W43](latency-levels.md), the user's proposal after M27's exit that a request name its
+latency need among a few levels in place of a scan's fixed pace. Nothing of it is built.
+
+| Field | |
+| --- | --- |
+| **Question** | Can a scan at the lowest level take everything a device and a link leave idle and still keep W7's budget beside the reference cell, and what does each level's mechanism cost and buy: glommio's task queues and its latency ring for the cpu, a device's gate and the kernel's I/O priority for the device, a link's gate or the host's queueing bands for the link? |
+| **What would change the design** | Written before any run: if no hold time and depth keeps the cell's read p99 within W7's budget beside a Bulk scan on a kind of device while letting a Bulk scan alone read at least three quarters of its unpaced rate there, the levels cannot replace the pace on that kind of device, and its pace stays; if routing a Critical read to the latency ring buys a Critical get under 20 µs at its p99, the ring change is dropped; if a link's gate cannot hold a Standard connection's p99 beside a Bulk stream where two members answer one client, the link keeps F147's share |
+| **Method** | A lab branch of three task queues a shard by level and a device gate by level, every I/O counted, the WAL's syncs among them. Four legs: a Critical get beside Standard gets at saturation and a Bulk scan's steps, in process, its disk reads on the main ring and on the latency ring; a Standard read stream at 100, 1,000 and 10,000 a second beside a WAL's syncs and Bulk reads at depths of 1 to 16 and holds of 0.5 to 20 ms, on each kind of device, and the disks under `mq-deadline` with each level's `ioprio`; a Standard connection beside a Bulk stream on one gigabit link, F147's share against a link's gate and `sch_fq`'s bands, one member and then two answering one client; and the reference cell beside a whole scan of `Big` at Bulk, and `Big` alone, today's pace against the gate, on M23's harness |
+| **Where** | europa's Optane and disk, titan's and hyperion's 970 EVOs and disks, the lab's gigabit links |
+| **Records** | Each leg's foreground p99 and rate beside the Bulk side's rate and depth, by device, hold and depth; the cell's clauses against W7's budget; each level's queue time a request |
+| **Depends on** | [Item 449](../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it), so the pace it is set against learns its cost right |
+| **Cost** | Two days to build the lab branch, a day on the lab |
+
 ## What has to be on the record before each gate
 
 | Gate | Decided first |
@@ -320,6 +336,7 @@ run.
 | M26 | ~~What a listing reads, by X19~~ Decided 2026-11-07 by X19 and the user: a listing's fields kept apart from inline bytes, required before M26 ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
 | M27 | ~~Q40, by X21~~ Q40 settled 2026-11-19 by X21, with the user ([the record](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)): the index redesigned as M27's first step, an ordered scan answering from it by default, a declaration naming its spread |
 | M28 | Q41, by X22 |
+| M40 | Q63, by X43 and design, with the user |
 
 ## Related
 

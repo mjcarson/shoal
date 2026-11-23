@@ -154,6 +154,10 @@ into a table, so its budget is the whole of what it costs a node's memory, and a
 
 ### Device
 
+*Since 2026-11-22 [W43](latency-levels.md) proposes, with the user, that a scan's pace give way: a request names its
+latency level, and a scan at the lowest takes everything its devices and links leave idle, held to a floor only while a
+higher level uses them. Not built; what follows is the design as built.*
+
 **A scan reads a device in its idle time, under a ceiling, with a trickle.** A run of archive is
 issued only while its shard has no foreground partition read in flight, and draws its bytes from a
 token bucket each device has, shared by every shard of the node on it, as an object slice's

@@ -1061,8 +1061,33 @@ The steps are drawn in the order they are built. Only these arrows are needs: th
 declaration; the index carried and the shard's page need the index at apply; the client needs the page; the bench's
 kind and SHQL's need the client; the review needs all of them, and the exit the review.
 
+**The exit was run on 2026-11-22** ([the record](m27-exit.md)): six of its fifteen predictions missed, and it left
+items 445, 446 and 448 to 451 open. The user decided the same day that every one of them is fixed, and O197 applied, no
+longer optional, before M27 is delivered, and that the exit is run again on them: `m27-exit-again` needs all seven.
+
 ```reef
 focus = "m27steps"
+direction = "LR"
+page = "whole-plan.md"
+```
+
+## Latency levels a request names
+
+Proposed by the user on 2026-11-22, after M27's exit, and planned, not built: a request names its latency level,
+Critical, Standard or Bulk, in place of a scan's fixed pace, so a scan is slow only where something faster needs what it
+would take, and queries are not the highest priority by default ([W43](latency-levels.md)). Critical is a grant;
+Standard is the default of queries and Bulk of whole scans. A level is no glommio ring: the rings are submission paths
+sorted by the kind of I/O, and none orders a device. Each level is a task queue on a shard's cpu, and a gate by level on
+each device and link, where Bulk takes everything idle and is held to a floor while a higher level is there.
+
+[X43](spikes.md#x43-latency-levels-priced) prices each mechanism on the lab, against the pace with item 449's cost
+learned right, and [Q63](contract.md#questions-to-answer) is settled with the user on its figures. M40's steps are a
+sketch Q63 may move; only these arrows are needs: every step reads the wire's level, a device's gate needs item 449 and a
+shard's places item 446, and the object store needs a shard's levels and a device's gate.
+
+```reef
+focus = "latency-levels"
+expand = ["m40steps"]
 direction = "LR"
 page = "whole-plan.md"
 ```

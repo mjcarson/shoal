@@ -82,12 +82,14 @@ nodes:
       - integration: { text: "A page without the table's `scan` grant is refused by name, and one on a connection not granted ordered pages ends it", test: "shoal/tests/ordered_pages.rs::an_ordered_page_on_a_connection_not_granted_one_ends_it", status: met }
   - id: "O197"
     title: "O197 An ordered page of whole rows walks each partition alone"
-    optional: true
     needs: ["F166"]
     docs: ["../../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone"]
     description:
-      why: "A page of whole rows walks each entry's partition alone: a message to its shard's loop and a planned walk an entry, beside the read itself."
-      what: "One walk of a step's partitions, their keys sorted for the reads and the partitions handed out in the index's order."
+      why: "A page of whole rows walks each entry's partition alone: a message to its shard's loop and a planned walk an entry, beside the read itself. M27's exit measured it: 1,315 rows a second alone after a restart on the side cluster, 12 to 14 partitions a second on a disk in process."
+      what: "One walk of a step's partitions, their keys sorted for the reads and the partitions handed out in the index's order. Taken before M27 is delivered, as the user decided on 2026-11-22, no longer optional."
+    acceptance:
+      - integration: "A page of whole rows makes one walk a step of its index, never one an entry, and hands its rows out in the index's order"
+      - perf: "On the side cluster, ordered scans of whole rows alone after a restart read past the first run's 1,315 a second"
   - id: "F167"
     title: "F167 A client's ordered scan"
     status: done
@@ -231,14 +233,16 @@ nodes:
     docs: ["../../../appendix/known-issues.md#445-a-scans-reads-of-its-tables-map-are-paced-and-placed-on-its-archives-device"]
     description:
       why: "Found beside item 443: a walk page's map reads take its archives' device's pace and a place among its reads, though the map lies on the latency root."
-      what: "A page's map reads through the maps' own device's pace and places; no gate waits on it."
+      what: "A page's map reads through the maps' own device's pace and places. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+    acceptance:
+      - integration: "A scan's page over archives on another device takes none of that device's pace or places for its map's reads, and its maps' own"
   - id: "I446"
     title: "Item 446: one principal's scans past a shard's places can starve"
     needs: ["F148"]
     docs: ["../../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn"]
     description:
       why: "A page that finds its shard's scan places taken is shed at once and its scan waits up to 250 ms, while a scan whose page just ended asks again at once and takes the place back: M27's exit's sixteen ordered scans at once went sixty seconds without a page."
-      what: "Pages past a shard's places served in turn, queued in the order they came or a freed place held for the scan shed longest ago."
+      what: "Pages past a shard's places served in turn, queued in the order they came or a freed place held for the scan shed longest ago, the choice the fix's to put to the user. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
     acceptance:
       - integration: { text: "Six ordered scans of whole rows at once over one place a shard all read every row within a patience of 8 s", test: "shoal/tests/ordered_pages.rs::scans_past_a_shards_places_are_served_in_turn", status: unmet }
   - id: "I447"
@@ -258,31 +262,44 @@ nodes:
     docs: ["../../../appendix/known-issues.md#448-an-order-index-merges-one-stretch-at-a-time-so-its-commits-pile-up-behind-a-large-merge-past-what-a-manifest-names"]
     description:
       why: "A merge of a high level holds every smaller one, so commits pile up behind it past the 256 runs a manifest names, after which every commit is refused and the table's compactor ends on that shard: modelled at the exit's merge speeds within two to thirty hours."
-      what: "One merge a level at once, each of a stretch no other merge holds, the shard's merge time shared among them."
+      what: "One merge a level at once, each of a stretch no other merge holds, the shard's merge time shared among them. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+    acceptance:
+      - unit: "With one merge a level at once and the speed shared, a model of the exit's merge speeds, 19 to 140 commits' entries in a commit's time, holds at most 32 runs over 100,000 commits"
+      - unit: "A commit landing while a merge of a high level runs is merged with its level's runs, never held behind the large merge"
+      - integration: "An index committing faster than its largest merge holds its runs bounded and never refuses a commit"
   - id: "I449"
     title: "Item 449: a device's scan cost a byte taught by a lone small record's read"
     needs: ["F128", "F166"]
     docs: ["../../../appendix/known-issues.md#449-a-devices-scan-cost-a-byte-is-taught-by-a-lone-small-records-whole-read-and-holds-every-later-scan-at-it"]
     description:
       why: "An ordered page's index reads never teach its device a cost, so a read of entries alone is held to no share; and a page of whole rows reads each partition alone, each read teaching its whole latency over a record of about 150 bytes: the cost climbs from nothing for minutes, the device five times over its share meanwhile, then holds every later scan on the device at 3 to 7 µs a byte, an ordered read of entries crawling at 429 a second against 284,585 after a restart."
-      what: "A read teaches the bytes its device read, an index's page read teaches as any scan read does, and a window closes at a mebibyte or a second of busy time."
+      what: "A read teaches the bytes its device read, its span rounded out to its read's alignment, and an index's page read takes a place and teaches as any scan read does. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+    acceptance:
+      - unit: "A lone record of 150 bytes read whole teaches its device the cost of the block it read, not its own bytes"
+      - unit: "An ordered page's index reads take a place among its device's scan reads and teach its cost"
+      - integration: "An ordered read of entries alone on a device nothing else scans is held to its device's share"
+      - perf: "On the side cluster, ordered scans alone read as fast after a read of whole rows as after a restart, and a read of whole rows holds its devices to their share from its first minute"
   - id: "I450"
     title: "Item 450: an ordered page of entries is counted in no scan class's pages or steps"
     needs: ["F130", "F166"]
     docs: ["../../../appendix/known-issues.md#450-an-ordered-page-of-entries-is-counted-in-no-scan-classs-pages-or-steps"]
     description:
       why: "Its index's steps run on its page's task timed by no step clock, so a node's figures show no step of it, and M27's exit's step clause held beside entries by default."
-      what: "An ordered page counted in its class's pages and each index step timed by a step clock of its own kind."
+      what: "An ordered page counted in its class's pages and each index step timed by a step clock of its own kind. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+    acceptance:
+      - integration: "An ordered page of entries is counted in its class's pages, and each of its index's steps by a step clock beside captures and encodes"
   - id: "I451"
     title: "Item 451: the bench records an ordered page with no time, under its client's first member"
     needs: ["F168"]
     docs: ["../../../appendix/known-issues.md#451-the-bench-records-a-clients-ordered-page-with-no-time-under-its-clients-first-member"]
     description:
       why: "An ordered arm's pages carry no held, read, queued or paced time and every one is named for europa, so a capture's page times and member shares are not figures."
-      what: "An ordered arm records its waits in its scan operations alone, or the client hands out each tablet's pages' facts as a scan of rows does."
+      what: "An ordered arm records its waits in its scan operations alone, or the client hands out each tablet's pages' facts as a scan of rows does. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+    acceptance:
+      - integration: "An ordered arm's capture records no page time it did not measure, and names the member that answered a page or none"
   - id: "m27-exit"
-    title: "M27's exit on the lab"
-    status: in-progress
+    title: "M27's exit on the lab, first run"
+    status: done
     needs: ["m27-review", "I443", "I444", "I447"]
     docs: ["../m27-exit.md", "../milestones.md#m27-ordered-scans-by-declared-order"]
     performance:
@@ -299,10 +316,22 @@ nodes:
           after: [2.13, 2.13, 2.13]
     description:
       why: "M27 is not delivered until X21's prices are confirmed on what was built and W7's budget is measured beside ordered scans."
-      what: "X21's legs again in process on europa and titan, judged as the first step was, and the reference cell beside ordered scans on a side cluster, recorded with their predictions."
+      what: "Run and recorded 2026-11-22: X21's legs in process on europa and titan and the reference cell beside ordered scans on a side cluster. Six of fifteen predictions missed and six items were left open, which the user decided on 2026-11-22 to fix before M27 is delivered, and to run the exit again on them."
     acceptance:
-      - perf: "W12's declared-order line held on the index's part on europa and titan, the step clause against the longer of the ALU and memory controls"
+      - perf: { text: "W12's declared-order line held on the index's part on europa and titan, the step clause against the longer of the ALU and memory controls: held but for titan's `rw50` get p99, its range 8 µs above `off`'s", status: unmet }
+      - perf: { text: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows: held beside entries; beside whole rows the read p99 rose 1.67 times", status: unmet }
+  - id: "m27-exit-again"
+    title: "M27's exit again, on its fixes"
+    needs: ["m27-exit", "I445", "I446", "I448", "I449", "I450", "I451", "O197"]
+    docs: ["../m27-exit.md#before-m27-is-delivered", "../milestones.md#m27-ordered-scans-by-declared-order"]
+    description:
+      why: "The first run missed six predictions and left six items open, which the user decided to fix before M27 is delivered; what the fixes change is measured only by running the exit again."
+      what: "The writes legs again on both hosts, titan's `rw50` among them, the pages leg on every layout and the side cluster's four rounds, on the commit that fixes items 445, 446 and 448 to 451 and applies O197, judged as the first run was, and the record's answers set beside the first run's."
+    acceptance:
+      - perf: "W12's declared-order line held on the index's part on europa and titan, titan's `rw50` get p99 among it, the step clause against the longer of the ALU and memory controls"
       - perf: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows"
+      - perf: "Ordered scans alone read as fast after a read of whole rows as after a restart"
+      - perf: "No device's scans busy past their share in an ordered read's first minutes"
 ---
 # M27's steps and its exit
 

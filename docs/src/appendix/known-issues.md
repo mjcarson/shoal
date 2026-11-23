@@ -996,11 +996,14 @@ device learned, its scans' busy time and its pages' waits, by capture; and by th
 titan's SSD layout, each arm's device reads and busy time beside its pages
 ([pages-day-ssd.jsonl](../../../shoal-spike-scan/results/m27-exit/pages-ssd/x21/titan/pages-day-ssd.jsonl)).
 
-**Fix direction:** a read teaches the bytes its device read, its span rounded out to its map's read alignment; an index's
-page read takes a place among its device's scan reads and teaches as any scan read does; and a window closes at a
-mebibyte or at a second of the device's busy time, whichever comes first, so a device read in small records learns, and
-learns again, within seconds. Whether a learned cost should outlive the scans that taught it at all is the choice beside
-those.
+**Fix direction:** a read teaches the bytes its device read, its span rounded out to its map's read alignment, so a
+lone record of 150 bytes teaches a block's cost and a window of a mebibyte is 256 reads of 4 KiB, not 7,000; and an
+index's page read takes a place among its device's scan reads and teaches as any scan read does, so a read of entries
+is held to its share and teaches its device what its reads cost. A window closed by time was F128's first form and was
+rejected there, since one stalled read set every byte's cost
+([F128](../features/device-time-pace.md#alternatives-rejected)). Whether a learned cost should outlive the scans that
+taught it is the choice beside those, and [W43](../future-work/scans/latency-levels.md) asks whether a scan's pace
+should bind at all while nothing else uses its device.
 
 ### 446. One principal's scans past a shard's places can starve: a shed page is not served in turn
 

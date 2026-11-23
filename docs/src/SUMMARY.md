@@ -345,6 +345,7 @@
     - [W12. Performance, and the benchmarks that judge it](future-work/scans/performance.md)
     - [W13. The contract and the questions](future-work/scans/contract.md)
     - [W42. A scan's speed beside ScyllaDB's](future-work/scans/scan-speed.md)
+    - [W43. Latency levels a request names](future-work/scans/latency-levels.md)
     - [Exploratory spikes](future-work/scans/spikes.md)
       - [X16. The walk beside the foreground, measured](future-work/scans/walk-beside-the-foreground.md)
       - [X17. A page rebuilt](future-work/scans/page-rebuilt.md)

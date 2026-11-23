@@ -188,12 +188,13 @@ another system cites where it was read, or says it was recalled.
 
 ## Numbering
 
-`W` pages are numbered once across this part and never reused: Scans has W1 to W13 and W42, ~~and the next plan
+`W` pages are numbered once across this part and never reused: Scans has W1 to W13, W42 and W43, ~~and the next plan
 begins at W14~~ Block volumes W14 to W27 and A network filesystem W28 to W41, and the next plan begins at
-~~W42~~ W43, Scans having taken W42 on 2026-10-29. Everything else continues the book's own sequences, so a number names one thing in this book:
+~~W42~~ ~~W43~~ W44, Scans having taken W42 on 2026-10-29 and W43 on 2026-11-22. Everything else continues the book's own sequences, so a number names one thing in this book:
 requirements from R19, contract properties from P20, questions from Q33, spikes from X16 and milestones
 from M22 were Scans'; from R27, P27, Q43, X23 and M29 Block volumes'; from R34, P36, Q53, X31 and M35 A
-network filesystem's; Scans then took Q62 and X37, X38 on 2026-11-14, and X39 to X41 on 2026-11-15; and the next are R42, P45, ~~Q62, X37~~ Q63, ~~X38~~ ~~X39~~ X42 and M40. When a plan's work ships, `F` pages say
+network filesystem's; Scans then took Q62 and X37, X38 on 2026-11-14, X39 to X41 on 2026-11-15, X42 on 2026-11-18, and Q63, X43 and M40
+on 2026-11-22; and the next are R42, P45, ~~Q62, X37~~ ~~Q63~~ Q64, ~~X38~~ ~~X39~~ ~~X42~~ X44 and ~~M40~~ M41. When a plan's work ships, `F` pages say
 what was built and what it cost, and the `W` pages stay the design record, as the object storage part's
 `S` pages did.
 
