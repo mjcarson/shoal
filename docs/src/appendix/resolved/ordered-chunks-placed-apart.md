@@ -75,8 +75,8 @@ at, handed out and placed, and of every placement's own cpu, in more runs of the
 - **At half, none did**: in eight runs, 3,552 placements took 21.1 µs on their own cpu on average, 38 µs at the 99th
   percentile and 60 µs at most.
 - **The nine holds past 100 µs on their own cpu in those 48 reads** (101 to 134 µs) each read a range of 256 entries
-  and handed all of them out, and placed nothing: a step's own work, filed as
-  [item 461](../known-issues.md#461-an-ordered-page-of-entries-step-of-256-entries-can-hold-its-core-past-100-µs-on-its-own-cpu).
+  and handed all of them out, and placed nothing: a step's own work, filed as item 461 and since
+  [resolved](ordered-entries-handed-out-in-place.md).
 
 ## The fix
 
@@ -117,10 +117,11 @@ bytes still passed 100 µs on its own cpu, much of it the faults of its fresh ro
   Halving it halves both its serialization and the pages it faults in.
 - **Halving a step's entries**, which the item's fix direction raised. It would double the range reads, and the
   placements are below the bound without it. The steps that still pass are a step's own work, item 461's.
-- **Entries kept back to back in the chunk**, rather than an `OrderedEntry` of two owned vectors each, serialized from
+- ~~**Entries kept back to back in the chunk**, rather than an `OrderedEntry` of two owned vectors each, serialized from
   a borrowed shape that archives as `OrderedEntry` does. It would cut both the hand-out and the placement, but it needs
   an archived shape held to `OrderedEntry`'s bytes, and it changes the hand-out, not where the placement runs: item
-  461's fix direction.
+  461's fix direction.~~ Not taken here, and since taken by [Resolved #461](ordered-entries-handed-out-in-place.md): a chunk's entries are kept back to
+  back in buffers kept from chunk to chunk, its root archived from them by shapes held to an owned chunk's bytes.
 
 ## Invariants to uphold
 
@@ -145,8 +146,10 @@ bytes still passed 100 µs on its own cpu, much of it the faults of its fresh ro
 
 - **A page whose chunk fills at its range's last entry and whose placement then meets the page's answer bytes**
   ends past the range's trailing removals, where before it ended at that entry. Both are positions the page covered.
-- **A step of 256 entries can still pass 100 µs on its own cpu**, at most once a read of about 330 holds on europa, its
-  own work and the faults inside it ([item 461](../known-issues.md#461-an-ordered-page-of-entries-step-of-256-entries-can-hold-its-core-past-100-µs-on-its-own-cpu)).
+- ~~**A step of 256 entries can still pass 100 µs on its own cpu**, at most once a read of about 330 holds on europa, its
+  own work and the faults inside it (item 461).~~
+  Resolved by [Resolved #461](ordered-entries-handed-out-in-place.md): a step's hand-out copies its entries back to back and asks the allocator for
+  nothing, its own cpu about halved.
 - **No lab figure.** The Zen1 hosts are slower than europa;
   [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the index steps on the lab.
 
@@ -168,5 +171,5 @@ bytes still passed 100 µs on its own cpu, much of it the faults of its fresh ro
   whose rows body places them.
 - [F130](../../features/loop-steps-by-kind.md), the step clock, and W12's step clause, which
   [M27's exit](../../future-work/scans/m27-exit.md) judges.
-- [Item 461](../known-issues.md#461-an-ordered-page-of-entries-step-of-256-entries-can-hold-its-core-past-100-µs-on-its-own-cpu),
-  the steps it left past the bound, found by its attribution.
+- [Resolved #461](ordered-entries-handed-out-in-place.md), the steps it left past the bound, found by its attribution, and the hand-out it left as it
+  was.

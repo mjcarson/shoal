@@ -54,7 +54,11 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   gathered into chunks of ~~a step's bytes~~ half a step's bytes since
   [Resolved #455](../appendix/resolved/ordered-chunks-placed-apart.md) (`CHUNK_BYTES`), each drawn from the scan
   budget once before it is made (`tables/walk/ordered.rs`), placed in a step of its own after the core is offered up,
-  and its root serialized into a buffer reserved at its size. For whole rows ~~each entry's partition is walked alone, a walk of the one key~~ since
+  and its root serialized into a buffer reserved at its size. ~~Each entry is gathered as an `OrderedEntry` of two owned
+  vectors~~ Since [Resolved #461](../appendix/resolved/ordered-entries-handed-out-in-place.md) a step copies each
+  entry's bytes back to back into the chunk's buffers, kept from chunk to chunk, and takes the page's place once, at
+  its last entry; the root is archived from those buffers by shapes held to an owned chunk's bytes, and the page's
+  deadline is read at each step's start, never an entry. For whole rows ~~each entry's partition is walked alone, a walk of the one key~~ since
   [O197](../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) a step's
   partitions are one walk of their keys, named in the index's order (`Within::Named`, [a walk of named
   keys](tablet-walk.md#a-walk-of-named-keys)). It goes through the same walk, pacing, budget and floors as any scan
@@ -138,6 +142,9 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   last partition the body holds whole, since the body is in that order (O197). Mapped by key, or left at the entry
   before the walk, a page would hand out rows twice or skip them.
 - **`ORDERED_LAYOUT_VERSION` moves with any change to an `OrderedEntry`'s archived bytes or its chunk's root.**
+- **A chunk's root is the bytes owned entries' would be**, archived from its buffers by `EntryRef` and `ChunkRef`, which
+  keep an `OrderedEntry`'s and a `GetRows`'s fields in their order, and **a warmed step's hand-out asks the allocator
+  for nothing**: the chunk's buffers are cleared and never taken ([Resolved #461](../appendix/resolved/ordered-entries-handed-out-in-place.md)).
 - **A cluster grants bit 7 only once wire 22 is activated**, and a node ends a connection that sends kind 3 ungranted.
 
 ## Performance
@@ -148,7 +155,11 @@ entry~~ costs a walk a step of 32 entries since O197, whose figures are on its e
 at M27's exit, and again at its exit on its fixes. Each hold of a page's core by a step of its index is timed since
 [item 450](../appendix/resolved/ordered-index-steps-counted.md), a step clock's three system calls a hold, whose
 cost beside a step is on that page. Since [Resolved #455](../appendix/resolved/ordered-chunks-placed-apart.md) a
-chunk's placement is a step of its own, 21 µs on europa on average and 60 at most, and a resident step 32 to 35 µs.
+chunk's placement is a step of its own, ~~21 µs on europa on average and 60 at most, and a resident step 32 to 35 µs~~
+and since [Resolved #461](../appendix/resolved/ordered-entries-handed-out-in-place.md), its entries handed out in
+place, a placement takes 9.2 µs on europa on average and 35 at most, a step's hand-out of 256 entries 3.2 µs, and a
+resident step 15.9 to 18.4 µs on its own cpu on average against 31.4 to 33.6 before it. A pool's first range read
+can still pass 100 µs on its own cpu ([item 462](../appendix/known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu)).
 
 ## Tests
 

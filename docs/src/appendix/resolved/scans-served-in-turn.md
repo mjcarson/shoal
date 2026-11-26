@@ -113,6 +113,9 @@ level down. The user chose this over a queue on the shard on 2026-11-26.
   to whichever scan asks first.
 - **Not measured on the lab.** M27's exit's run again (`m27-exit-again`) runs the mixed layout's sixteen scans on this
   fix.
+- **A scan that never asks again keeps its turn for 500 ms**, so a principal asking each page under a new scan's
+  identity is shed by its own shed scans for as long as it asks within that ([item 463](../known-issues.md#463-a-principals-new-scan-gives-its-place-way-to-its-own-shed-scans-that-never-ask-again)),
+  found by `one_principals_waits_never_take_every_waiting_place` failing intermittently since this fix.
 
 ## Tests
 

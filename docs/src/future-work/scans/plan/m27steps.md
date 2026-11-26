@@ -363,13 +363,68 @@ nodes:
       - unit: { text: "A chunk's root is serialized into the buffer reserved at its size, never grown, its bytes an owned chunk's", test: "shoal-core/src/server/tables/walk/ordered.rs::a_chunks_root_is_never_grown", status: met }
   - id: "I461"
     title: "Item 461: an ordered page of entries' step of 256 entries can hold its core past 100 µs on its own cpu"
+    status: done
     needs: ["I455"]
-    docs: ["../../../appendix/known-issues.md#461-an-ordered-page-of-entries-step-of-256-entries-can-hold-its-core-past-100-µs-on-its-own-cpu"]
+    docs: ["../../../appendix/resolved/ordered-entries-handed-out-in-place.md"]
     description:
       why: "A step's range read and its hand-out of 256 entries, each copied into two owned vectors and cloned twice more, passed 100 µs on its own cpu nine times in 48 reads on europa, placing nothing."
-      what: "No step of an ordered page of entries holds its core past 100 µs on its own cpu for its own work: its hand-out made cheaper, or its entries fewer."
+      what: "A step copies its entries back to back into its chunk's buffers, kept from chunk to chunk, archives a chunk's root from them by shapes held to an owned chunk's bytes, and takes the page's place once a step with no clock read an entry: its hand-out asks the allocator for nothing once warm, a sixth of its cpu before."
     acceptance:
-      - integration: "An ordered read of entries takes no index step past 100 µs on its own cpu, resident or after a restart"
+      - integration: { text: "An ordered read of entries takes no index step past 100 µs on its own cpu, resident or after a restart", test: "shoal/tests/ordered_steps.rs::what_an_index_step_costs", status: unmet }
+      - unit: { text: "A warmed step's hand-out of 256 entries asks the allocator for nothing", test: "shoal-core/src/server/shard/scan.rs::a_warmed_steps_hand_out_asks_the_allocator_for_nothing", status: met }
+      - unit: { text: "A warmed chunk's entries allocate nothing as they are gathered, and its serialization only its root", test: "shoal-core/src/server/tables/walk/ordered.rs::a_warmed_chunk_allocates_only_its_root", status: met }
+      - unit: { text: "A chunk's root archived from its buffers is an owned chunk's bytes, reserved exactly and never grown, fresh or reused", test: "shoal-core/src/server/tables/walk/ordered.rs::a_chunks_root_is_never_grown", status: met }
+    performance:
+      note: "europa, release, `taskset -c 12-15`, powersave, the index on the Optane: item 450's timing `what_an_index_step_costs`, the tree before (`bf6ecd17`) and after in the order before, after, after, before, twice, each run three reads of 50,000 entries resident and three after a restart. The step means are [median, lo, hi] of the 12 reads a side; the hand-out, placement and past-100 figures are from a throwaway print of every hold in the same order again, 24 reads a side. The two holds still past 100 µs after are a run's first range read, item 462."
+      metrics:
+        - name: "A resident index step on its own cpu, mean"
+          key: "index-step-cpu-us"
+          unit: µs
+          better: lower
+          before: [32.1, 31.4, 33.6]
+          after: [17.0, 15.9, 18.4]
+        - name: "An index step after a restart on its own cpu, mean"
+          key: "index-step-restart-cpu-us"
+          unit: µs
+          better: lower
+          before: [19.9, 11.8, 28.5]
+          after: [11.6, 6.8, 18.5]
+        - name: "A step's hand-out of 256 entries on its own cpu, mean"
+          key: "ordered-hand-out-cpu-us"
+          unit: µs
+          better: lower
+          before: 19.7
+          after: 3.2
+        - name: "A chunk's placement on its own cpu, mean"
+          key: "ordered-placement-cpu-us"
+          unit: µs
+          better: lower
+          before: 21.2
+          after: 9.2
+        - name: "Index holds past 100 µs on their own cpu, in 24 reads"
+          key: "index-steps-past-100-cpu"
+          better: lower
+          before: 6
+          after: 2
+  - id: "I462"
+    title: "Item 462: a pool's first ordered range read can hold its core past 100 µs on its own cpu"
+    needs: ["I461"]
+    docs: ["../../../appendix/known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu"]
+    description:
+      why: "A pool's first range read of an ordered page, 256 entries of its order index read cold, passed 100 µs on its own cpu twice in 24 reads on europa, at 100.1 and 101.7 µs, once the hand-out was cheap."
+      what: "No step of an ordered page of entries holds its core past 100 µs on its own cpu, a pool's first read included: a page's buffers kept by its shard from page to page, or fewer entries a step while cold."
+    acceptance:
+      - integration: "An ordered read of entries takes no index step past 100 µs on its own cpu, a pool's first read included, resident or after a restart"
+  - id: "I463"
+    title: "Item 463: a principal's new scan gives its place way to its own shed scans that never ask again"
+    needs: ["I446"]
+    docs: ["../../../appendix/known-issues.md#463-a-principals-new-scan-gives-its-place-way-to-its-own-shed-scans-that-never-ask-again"]
+    description:
+      why: "Since Resolved #446 a shed scan keeps its turn for 500 ms after its last shed even if it never asks again, so a principal asking each page under a new scan's identity is shed by its own shed scans for as long as it keeps asking: the #405 fixture row fails 6 of 20 runs alone."
+      what: "A principal's new scan is never shed for a scan of its own that will not ask again: a turn held only by a scan that asked again since it was shed, or forgotten at a client's shed wait."
+    acceptance:
+      - integration: "`one_principals_waits_never_take_every_waiting_place` passes every run alone and at six threads, its bob asking under one scan's identity as a client does"
+      - integration: "A principal's one-page scans, each a new scan, are each answered within their patience beside its other waiting scans"
   - id: "I451"
     title: "Item 451: the bench records an ordered page with no time, under its client's first member"
     status: done

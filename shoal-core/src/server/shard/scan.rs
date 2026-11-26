@@ -965,6 +965,79 @@ enum OrderedRead {
     Failed,
 }
 
+/// Where a step's hand-out of its range's entries stopped (F166)
+enum HandedOut {
+    /// Every entry from where it began, to the range's end
+    All,
+    /// A chunk an entry filled ended the step, the range's entries from this one still to hand out
+    Full(usize),
+    /// A bound the page met after an entry ended it there
+    Stopped(OrderedRead),
+}
+
+/// Hand a step's range of its index out into an ordered page's chunks from an entry on, in the index's order,
+/// until the range ends, a chunk fills or a bound the page meets after an entry ends it
+/// ([F166](../../../../docs/src/features/ordered-pages.md))
+///
+/// Each entry's bytes are copied from the range's buffers into the chunk's, and the page's place is taken once, at
+/// the last entry handed out, so a step whose chunks have held as many entries before asks the allocator for nothing
+/// ([item 461](../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md)).
+///
+/// # Arguments
+///
+/// * `range` - The step's read of the index
+/// * `start` - The first entry of the range still to hand out
+/// * `chunks` - The page's entries gathered and not yet placed
+/// * `covered` - The last encoding the page covered, moved to the last entry handed out
+/// * `handed` - Told each entry's weight once it is gathered, the page's chunks as they then stand, and says
+///   whether a bound the page met ends it there
+fn hand_out(
+    range: &RangeRead,
+    start: usize,
+    chunks: &mut OrderedChunks,
+    covered: &mut Option<Vec<u8>>,
+    mut handed: impl FnMut(&OrderedChunks, u64) -> Option<OrderedRead>,
+) -> HandedOut {
+    // where the hand-out stopped, and the last entry it handed out
+    let (mut out, mut last) = (HandedOut::All, None);
+    for at in start..range.len() {
+        // the entry gathered into a chunk of `CHUNK_BYTES` as the index holds it, its bytes copied where it lies
+        let (encoding, cover) = (range.key(at), range.cover(at));
+        let full = chunks.push(encoding, range.id(at), cover);
+        last = Some(at);
+        // a bound met after an entry ends the page past it
+        if let Some(read) = handed(chunks, OrderedEntry::weight_of(encoding.len(), cover.len())) {
+            out = HandedOut::Stopped(read);
+            break;
+        }
+        // a chunk the entry filled ends the step, so the next places it alone (item 455), unless it was the range's
+        // last entry
+        if full && at + 1 < range.len() {
+            out = HandedOut::Full(at + 1);
+            break;
+        }
+    }
+    // the page's place taken once, at the last entry the step handed out, before any range read overwrites it
+    if let Some(last) = last {
+        cover_to(covered, range.key(last));
+    }
+    out
+}
+
+/// Move the last encoding an ordered page covered to an encoding, into the buffer it holds already if it holds one
+/// ([item 461](../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md))
+///
+/// # Arguments
+///
+/// * `covered` - The last encoding the page covered
+/// * `encoding` - Where it covered to now
+fn cover_to(covered: &mut Option<Vec<u8>>, encoding: &[u8]) {
+    // the buffer kept, its bytes replaced
+    let buffer = covered.get_or_insert_with(Vec::new);
+    buffer.clear();
+    buffer.extend_from_slice(encoding);
+}
+
 /// What one walk of a page's tablet came to
 enum WalkedTablet {
     /// Read to its end
@@ -1447,11 +1520,9 @@ impl<D: ShoalDatabase> PageTask<D> {
             range.read_through(pace.device().clone(), watch.clone());
         }
         let mut chunks = OrderedChunks::default();
-        // the last encoding the page covered, handed out or passed over, and the last its body holds
+        // the last encoding the page covered, handed out or passed over; the last its body holds is its chunks'
+        // (item 461)
         let mut covered: Option<Vec<u8>> = None;
-        let mut placed: Option<Vec<u8>> = None;
-        // the entry being gathered last, so a chunk placed knows the last encoding it holds
-        let mut gathered: Option<Vec<u8>> = None;
         // the next entry of the last range read still to hand out, once a chunk an entry of it filled ended its step:
         // the next step places the chunk alone, and the one after hands the rest out without reading the range again
         // ([item 455](../../../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md))
@@ -1492,7 +1563,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                             let body = page.rows_body.as_mut().expect("an ordered page answers in rows");
                             let serialized = |bytes| tally.placed(bytes);
                             match chunks.place(body, &self.budget, &mut self.steps, &given_up, &serialized).await {
-                                Ok(Ok(())) => placed = gathered.clone(),
+                                Ok(Ok(())) => (),
                                 Ok(Err(_)) => break 'step Some(OrderedRead::Shed),
                                 Err(error) => {
                                     event!(Level::WARN, msg = "an ordered page's entries could not be written", error = ?error);
@@ -1561,39 +1632,29 @@ impl<D: ShoalDatabase> PageTask<D> {
                                 0
                             }
                         };
-                        // where the step stopped handing out: the range's end, or past the entry that filled a chunk
-                        let mut next = range.len();
-                        for at in start..range.len() {
-                            // the entry handed out as the index holds it, gathered into a chunk of `CHUNK_BYTES`
-                            let entry = OrderedEntry {
-                                encoding: range.key(at).to_vec(),
-                                id: range.id(at),
-                                cover: range.cover(at).to_vec(),
-                            };
-                            page.work = page.work.saturating_add(entry.weight());
-                            tally.handed(entry.weight());
-                            gathered = Some(entry.encoding.clone());
-                            let full = chunks.push(entry);
-                            covered = Some(range.key(at).to_vec());
+                        // a second's wait for its devices, its index's reads included, ends the page past an entry
+                        // (F128, Resolved #444): read once, since nothing the hand-out does moves it
+                        let paced_out = Self::ordered_paced_out(page, pace.as_ref());
+                        // the step's entries handed out, each counted as the page's work, and each bound the page
+                        // has met after one ending it past that entry; its deadline is read at each step's start,
+                        // never an entry (item 461)
+                        let handed = |chunks: &OrderedChunks, weight: u64| {
+                            page.work = page.work.saturating_add(weight);
+                            tally.handed(weight);
                             // a bound met after an entry ends the page past it
-                            if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
-                                break 'step Some(OrderedRead::Stopped(ended));
+                            if let Some(ended) = self.ordered_limit(page, chunks) {
+                                return Some(OrderedRead::Stopped(ended));
                             }
-                            // and so does a second's wait for its devices, its index's reads included (F128, Resolved
-                            // #444)
-                            if Self::ordered_paced_out(page, pace.as_ref()) {
-                                break 'step Some(OrderedRead::Stopped(ScanEnded::Deadline));
+                            paced_out.then_some(OrderedRead::Stopped(ScanEnded::Deadline))
+                        };
+                        match hand_out(&range, start, &mut chunks, &mut covered, handed) {
+                            HandedOut::All => (),
+                            // the range's entries past a filled chunk are handed out after it is placed
+                            HandedOut::Full(next) => {
+                                handing = Some(next);
+                                break 'step None;
                             }
-                            // a chunk the entry filled ends the step, so the next places it alone (item 455)
-                            if full {
-                                next = at + 1;
-                                break;
-                            }
-                        }
-                        // the range's entries past a filled chunk are handed out after it is placed
-                        if next < range.len() {
-                            handing = Some(next);
-                            break 'step None;
+                            HandedOut::Stopped(read) => break 'step Some(read),
                         }
                         // read on from just above where the step went, or the range is done
                         match Self::read_on(&range, &mut covered, &mut from) {
@@ -1672,15 +1733,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             outcome if whole_rows || chunks.is_empty() || matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) => outcome,
             outcome => {
                 self.steps.offer().await;
-                let step = std::pin::pin!(self.place_last(
-                    outcome,
-                    &mut chunks,
-                    page,
-                    &given_up,
-                    gathered.as_deref(),
-                    &mut placed,
-                    &tally
-                ));
+                let step = std::pin::pin!(self.place_last(outcome, &mut chunks, page, &given_up, &tally));
                 StepPolls::new(step, |time| count_index_step(&mut held, &tally, time, &step_at)).await
             }
         };
@@ -1692,7 +1745,7 @@ impl<D: ShoalDatabase> PageTask<D> {
         Self::sync_body(page);
         // a page whose entries were let go ends at the last its body holds
         if matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) && !whole_rows {
-            covered = placed;
+            covered = chunks.placed_last().map(<[u8]>::to_vec);
         }
         // a page left part way ends by the reason its read says, which the page keeps once no bound of its own
         // is met, as a tablet left for want of room does
@@ -1766,10 +1819,11 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// * `from` - Where the next step reads from, moved to where the step stopped
     fn read_on(range: &RangeRead, covered: &mut Option<Vec<u8>>, from: &mut Vec<u8>) -> bool {
         match range.resume() {
-            // passed over as far as the step went, and read on from just above it
+            // passed over as far as the step went, and read on from just above it, into the buffers each holds
             Some(resume) => {
-                *covered = Some(resume[..resume.len() - 1].to_vec());
-                *from = resume.to_vec();
+                cover_to(covered, &resume[..resume.len() - 1]);
+                from.clear();
+                from.extend_from_slice(resume);
                 true
             }
             None => false,
@@ -1788,34 +1842,24 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// * `chunks` - The entries gathered and not yet placed
     /// * `page` - The page so far, whose body takes the chunk
     /// * `given_up` - Whether the page's waiter gave it up, so a draw waiting for room stops
-    /// * `gathered` - The last entry gathered, if any
-    /// * `placed` - The last entry the page's body holds, moved to the last gathered once its chunk is placed
     /// * `tally` - What the page's index steps did, which counts the chunk's bytes
-    #[allow(clippy::too_many_arguments)]
     async fn place_last(
         &mut self,
         outcome: OrderedRead,
         chunks: &mut OrderedChunks,
         page: &mut ScanRead,
         given_up: &dyn Fn() -> bool,
-        gathered: Option<&[u8]>,
-        placed: &mut Option<Vec<u8>>,
         tally: &StepTally,
     ) -> OrderedRead {
         // a page whose entries were let go places none
         if matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) {
             return outcome;
         }
-        // the entries gathered last placed, its body's last entry moved to them
+        // the entries gathered last placed, its body's last entry moved to them by the chunks
         let body = page.rows_body.as_mut().expect("an ordered page answers in rows");
         let serialized = |bytes| tally.placed(bytes);
         let outcome = match chunks.place(body, &self.budget, &mut self.steps, given_up, &serialized).await {
-            Ok(Ok(())) => {
-                if let Some(gathered) = gathered {
-                    *placed = Some(gathered.to_vec());
-                }
-                outcome
-            }
+            Ok(Ok(())) => outcome,
             Ok(Err(_)) => OrderedRead::Shed,
             Err(error) => {
                 event!(Level::WARN, msg = "an ordered page's entries could not be written", error = ?error);
@@ -1904,16 +1948,28 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// * `chunks` - The entries gathered and not yet placed
     /// * `deadline` - When the page's time on its shard ends
     fn ordered_bound(&self, page: &ScanRead, chunks: &OrderedChunks, deadline: Instant) -> Option<ScanEnded> {
+        // what it counted, then its time
+        self.ordered_limit(page, chunks)
+            .or_else(|| (Instant::now() >= deadline).then_some(ScanEnded::Deadline))
+    }
+
+    /// The bound of what an ordered page counts that it has met, if it has met one: its rows, its answer's bytes or
+    /// its work, its entries gathered and not yet placed counted as handed out. Read after every entry a step hands
+    /// out, so it reads no clock: the page's deadline is read at every step's start
+    /// ([item 461](../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page so far
+    /// * `chunks` - The entries gathered and not yet placed
+    fn ordered_limit(&self, page: &ScanRead, chunks: &OrderedChunks) -> Option<ScanEnded> {
         if page.rows + chunks.len() as u64 >= u64::from(self.ask.rows) {
             return Some(ScanEnded::Rows);
         }
         if page.bytes + chunks.bytes() >= self.ask.answer_bytes {
             return Some(ScanEnded::AnswerBytes);
         }
-        if page.work >= self.ask.work {
-            return Some(ScanEnded::Work);
-        }
-        (Instant::now() >= deadline).then_some(ScanEnded::Deadline)
+        (page.work >= self.ask.work).then_some(ScanEnded::Work)
     }
 
     /// The page's rows and bytes, as its body holds them
@@ -3653,8 +3709,68 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::last_not_refused;
+    use super::{hand_out, last_not_refused, HandedOut};
+    use crate::server::alloc_count::allocations_of;
+    use crate::server::tables::storage::fs::order_index::RangeRead;
+    use crate::server::tables::walk::ordered::OrderedChunks;
     use crate::shared::placement::tablet_range;
+
+    /// A step of an ordered page of entries hands its range of 256 entries out asking the allocator for nothing once
+    /// its chunks have been gathered and placed before, whatever chunk it hands them into: its entries are copied back
+    /// to back into the chunk's buffers and the page's place is taken once, at the step's end
+    /// ([item 461](../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md))
+    #[test]
+    fn a_warmed_steps_hand_out_asks_the_allocator_for_nothing() {
+        // a step's 256 entries of a sensor's shape: its tablet's two bytes and twelve of its value and day, a partition
+        // in that tablet, and eight bytes of cover
+        let keys: Vec<Vec<u8>> = (0..256u64)
+            .map(|day| {
+                let mut key = vec![0, 7];
+                key.extend_from_slice(&9u64.to_be_bytes());
+                key.extend_from_slice(&u32::try_from(day).expect("a day").to_be_bytes());
+                key
+            })
+            .collect();
+        let cover = 7i64.to_le_bytes();
+        let range = RangeRead::of_entries(
+            keys.iter()
+                .enumerate()
+                .map(|(day, key)| (key.as_slice(), (7u64 << 52) | day as u64, cover.as_slice())),
+        );
+        let (mut chunks, mut covered) = (OrderedChunks::default(), None);
+        // a step's hand-out, every bound left unmet, and its chunk placed once it fills, as a page's steps go: the
+        // allocations its hand-out made, never its placement's
+        let step = |chunks: &mut OrderedChunks, covered: &mut Option<Vec<u8>>| {
+            let (mut start, mut made) = (0, 0);
+            loop {
+                let (handed, by) = allocations_of(|| hand_out(&range, start, chunks, covered, |_, _| None));
+                made += by;
+                match handed {
+                    HandedOut::Full(next) => {
+                        chunks.serialize().expect("a chunk serializes");
+                        start = next;
+                    }
+                    HandedOut::All => break,
+                    HandedOut::Stopped(_) => unreachable!("no bound is met"),
+                }
+            }
+            // a chunk the range's last entry filled is placed by the next step
+            if chunks.is_full() {
+                chunks.serialize().expect("a chunk serializes");
+            }
+            made
+        };
+        // the page's first steps, which fill and place chunks enough for every buffer to have held one
+        for _ in 0..8 {
+            step(&mut chunks, &mut covered);
+        }
+        // then each step's hand-out, into a chunk just placed and into one part gathered alike
+        for _ in 0..4 {
+            let gathering = chunks.len();
+            let made = step(&mut chunks, &mut covered);
+            assert_eq!(made, 0, "a step's hand-out of 256 entries into a chunk of {gathering} allocated {made} times");
+        }
+    }
 
     /// A page's progress goes as far as the last of its tablets it did not refuse, past a refused
     /// one and never into it ([item 387](../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md))

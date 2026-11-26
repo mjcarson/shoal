@@ -94,8 +94,21 @@ impl OrderedEntry {
     /// The bytes an entry holds in a page's answer, for its bounds
     #[must_use]
     pub fn weight(&self) -> u64 {
+        Self::weight_of(self.encoding.len(), self.cover.len())
+    }
+
+    /// The bytes an entry of an encoding and a cover of these lengths holds in a page's answer, for its bounds, which
+    /// a shard reckons from its index's bytes without making the entry
+    /// ([item 461](../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `encoding` - Its encoding's length
+    /// * `cover` - Its cover's length
+    #[must_use]
+    pub const fn weight_of(encoding: usize, cover: usize) -> u64 {
         // its encoding, its cover, and what its archived shape holds around them
-        (self.encoding.len() + self.cover.len() + 24) as u64
+        (encoding + cover + 24) as u64
     }
 }
 

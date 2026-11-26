@@ -360,7 +360,9 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [450](../../appendix/resolved/ordered-index-steps-counted.md) | An ordered page of entries is counted in no scan class's pages or steps | ~~Open, Low~~ Resolved before the exit again: a page of entries one of its class's pages, and each hold of its core by a step of its index a step of a kind of its own; its timing found [item 455](../../appendix/resolved/ordered-chunks-placed-apart.md) |
 | [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) | The bench records an ordered page with no time, under its client's first member | ~~Open, Low~~ Resolved before the exit again: each page its tablets read recorded under the member that answered it, and no client page given a time |
 | [455](../../appendix/resolved/ordered-chunks-placed-apart.md) | An ordered page of entries' index step that places a chunk can hold its core past 100 µs | Found by item 450's timing; resolved before the exit again: each chunk placed in a step of its own after the core is offered up, its root serialized into a buffer reserved at its size |
-| [461](../../appendix/known-issues.md#461-an-ordered-page-of-entries-step-of-256-entries-can-hold-its-core-past-100-µs-on-its-own-cpu) | An ordered page of entries' step of 256 entries can hold its core past 100 µs on its own cpu | Open, Low on europa: found by item 455's attribution, a step's own work at most once a read |
+| [461](../../appendix/resolved/ordered-entries-handed-out-in-place.md) | An ordered page of entries' step of 256 entries can hold its core past 100 µs on its own cpu | ~~Open, Low on europa: found by item 455's attribution, a step's own work at most once a read~~ Resolved before the exit again: a step's entries copied back to back into its chunk's kept buffers and the page's place taken once a step, a step's own cpu about halved on europa |
+| [462](../../appendix/known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu) | A pool's first ordered range read can hold its core past 100 µs on its own cpu | Open, Low on europa: found by item 461's attribution, a range read's own work in a run's first read, twice in 24 reads |
+| [463](../../appendix/known-issues.md#463-a-principals-new-scan-gives-its-place-way-to-its-own-shed-scans-that-never-ask-again) | A principal's new scan gives its place way to its own shed scans that never ask again | Open, Medium: a regression of Resolved #446, found by Resolved #461's workspace run, `one_principals_waits_never_take_every_waiting_place` failing alone 6 of 20 runs at `bf6ecd17` |
 
 [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone), an ordered page
 of whole rows walking each partition alone, was measured here for the first time.
@@ -395,7 +397,15 @@ M27 is delivered. These are put to the user:
 - **Prediction 14**, the Zen1 hosts' preempted captures, M23's residual: record as missed.
 - **Item 461**, a step of 256 entries past 100 µs on its own cpu at most once a read on europa, found by
   [Resolved #455](../../appendix/resolved/ordered-chunks-placed-apart.md)'s attribution once no step placed a chunk:
-  whether to fix it before M27 is delivered, and how (a cheaper hand-out, or fewer entries a step).
+  whether to fix it before M27 is delivered, and how (a cheaper hand-out, or fewer entries a step). Fixed since by the
+  cheaper hand-out ([Resolved #461](../../appendix/resolved/ordered-entries-handed-out-in-place.md)), a step's entries
+  as many as before.
+- **Item 462**, a pool's first ordered range read past 100 µs on its own cpu, twice in 24 reads on europa, found by
+  Resolved #461's attribution: its range read alone, in a run's first read, one with 32 minor faults. Whether it is to
+  be fixed before M27 is delivered, and how (a page's buffers kept by its shard, or fewer entries a step while cold).
+- **Item 463**, #446's turn kept for 500 ms by a scan that never asks again, so a principal asking each page under a new
+  scan's identity is shed by its own shed scans: #446 was to be fixed before M27 is delivered, so this is too, unless
+  the user decides otherwise.
 
 ## Limitations
 

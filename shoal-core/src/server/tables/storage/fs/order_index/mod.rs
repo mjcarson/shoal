@@ -424,6 +424,22 @@ impl RangeRead {
         self.ids.push(id);
     }
 
+    /// A range holding these live entries in this order, as a read of the index would, for the unit tests of
+    /// what hands a range's entries out
+    ///
+    /// # Arguments
+    ///
+    /// * `entries` - Each entry's encoding, partition and cover
+    #[cfg(test)]
+    pub(crate) fn of_entries<'a>(entries: impl IntoIterator<Item = (&'a [u8], u64, &'a [u8])>) -> Self {
+        // every entry added as a run's would be
+        let mut range = RangeRead::default();
+        for (key, id, cover) in entries {
+            range.push(key, id, cover);
+        }
+        range
+    }
+
     /// Add a live entry the range copied from the delta to the answer
     ///
     /// # Arguments

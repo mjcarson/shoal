@@ -2046,6 +2046,10 @@ SHOAL_ORDERED_DIR=/optane/i450 taskset -c 12-15 cargo test --release -p shoal --
 # `stretch_steps` holds a step's range read, and no index step holds both
 cargo test -p shoal --test ordered_steps a_chunks_placement_is_a_step_of_its_own
 cargo test -p shoal-core --lib a_chunks_root_is_never_grown
+# and a step's entries copied back to back into its chunk's buffers, kept from chunk to chunk, its root archived from
+# there by shapes that archive as `OrderedEntry` and its `GetRows` do, and the page's place taken once a step with no
+# clock read an entry (Resolved #461): a warmed step's hand-out asks the allocator for nothing, a warmed chunk its root alone
+cargo test -p shoal-core --lib -- a_warmed_steps_hand_out_asks_the_allocator_for_nothing a_warmed_chunk_allocates_only_its_root
 # M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
 # target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off
@@ -3232,6 +3236,10 @@ go through `shoal`.**
   archives'** (`ArchiveMap::maps_pace`, Resolved #443) after each step, **its waits summed across its walks and its
   index** and the page ended short past a second (Resolved #444), and its position the
   last encoding it covered. **`ORDERED_LAYOUT_VERSION` moves with any change to an `OrderedEntry`'s archived bytes.**
+  Since [Resolved #461](docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md) a chunk keeps its entries
+  back to back in buffers it never gives up and archives its root from them (`tables/walk/ordered.rs`): **`EntryRef` and
+  `ChunkRef` keep an `OrderedEntry`'s and a `GetRows`'s fields in their order**, so a field added to either is added to
+  its shape, and `a_chunks_root_is_never_grown` holds the bytes to an owned chunk's.
   Wire 22
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
