@@ -70,3 +70,11 @@ pub fn allocations_of<T>(call: impl FnOnce() -> T) -> (T, u64) {
     let after = MADE.with(Cell::get);
     (made, after - before)
 }
+
+/// How many allocations this thread has made so far, for a test that counts what an await made on its own
+/// thread, which [`allocations_of`] cannot hold across
+/// ([item 462](../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+pub fn made() -> u64 {
+    // this thread's count alone
+    MADE.with(Cell::get)
+}

@@ -385,6 +385,14 @@ nodes:
     description:
       why: "`project::tests::cargo_metadata_is_read` asserts the target directory is named `target`, so it fails under any `CARGO_TARGET_DIR` of another name, such as `/optane/shoal-target`."
       what: "The test asserts the directory `CARGO_TARGET_DIR` names where it is set, and passes under any target directory."
+  - id: "I464"
+    title: "Item 464: a cut follower's leader holds almost every sealed WAL segment past its budget on the Optane"
+    docs: ["../../../appendix/known-issues.md#464-a-cut-followers-leader-holds-almost-every-sealed-wal-segment-past-its-budget-with-the-fixture-on-the-optane"]
+    description:
+      why: "`retention_and_recovery_memory_are_bounded` cuts a follower and writes 16 MB through its leader under a 4 MiB `retained_bytes`; with the fixture on the Optane's XFS the sealed WAL reached 15 to 16 MB though 18 purges were forced, failing alone 2 of 3 runs and 2 of 4 at the commit before, passing on btrfs."
+      what: "Why a forced purge leaves the oldest segments held on the faster device is known from a failing run's child logs, and the bound F43 promises holds there, or the row judges what it is meant to."
+    acceptance:
+      - integration: "`retention_and_recovery_memory_are_bounded` passes alone on the Optane's XFS as on btrfs, its leader's sealed WAL under three times its budget"
 ---
 # Found on the way, any time
 

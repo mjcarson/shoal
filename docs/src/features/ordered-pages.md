@@ -158,8 +158,11 @@ cost beside a step is on that page. Since [Resolved #455](../appendix/resolved/o
 chunk's placement is a step of its own, ~~21 µs on europa on average and 60 at most, and a resident step 32 to 35 µs~~
 and since [Resolved #461](../appendix/resolved/ordered-entries-handed-out-in-place.md), its entries handed out in
 place, a placement takes 9.2 µs on europa on average and 35 at most, a step's hand-out of 256 entries 3.2 µs, and a
-resident step 15.9 to 18.4 µs on its own cpu on average against 31.4 to 33.6 before it. A pool's first range read
-can still pass 100 µs on its own cpu ([item 462](../appendix/known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu)).
+resident step 15.9 to 18.4 µs on its own cpu on average against 31.4 to 33.6 before it. ~~A pool's first range read
+can still pass 100 µs on its own cpu~~ Since [Resolved #462](../appendix/resolved/ordered-range-copy-held-to-its-answer.md)
+a range copies of each delta map only what it can answer, and a page's range read and chunks are its shard thread's from
+page to page: a resident step takes 9.3 to 11.9 µs on its own cpu on average, a resident range read 11.3 µs against 23.8,
+and no hold of 48 reads on europa passed 100 µs on its own cpu, a run's first read's longest 51.2 µs.
 
 ## Tests
 

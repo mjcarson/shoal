@@ -2050,6 +2050,12 @@ cargo test -p shoal-core --lib a_chunks_root_is_never_grown
 # there by shapes that archive as `OrderedEntry` and its `GetRows` do, and the page's place taken once a step with no
 # clock read an entry (Resolved #461): a warmed step's hand-out asks the allocator for nothing, a warmed chunk its root alone
 cargo test -p shoal-core --lib -- a_warmed_steps_hand_out_asks_the_allocator_for_nothing a_warmed_chunk_allocates_only_its_root
+# and a range's copy of each delta map held to what it can answer, as many live entries as it hands back or removals as it
+# passes over, and an ordered page's range read and chunks kept by its shard's thread from page to page (Resolved #462): a
+# warmed range read asks the allocator for nothing, and a shard's next page takes its last page's buffers emptied
+cargo test -p shoal-core --lib -- a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer \
+    a_range_over_a_newer_maps_removals_answers_the_whole_range a_warmed_range_read_allocates_nothing \
+    a_shards_next_ordered_page_takes_the_last_ones_buffers
 # M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
 # target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off
@@ -3239,7 +3245,11 @@ go through `shoal`.**
   Since [Resolved #461](docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md) a chunk keeps its entries
   back to back in buffers it never gives up and archives its root from them (`tables/walk/ordered.rs`): **`EntryRef` and
   `ChunkRef` keep an `OrderedEntry`'s and a `GetRows`'s fields in their order**, so a field added to either is added to
-  its shape, and `a_chunks_root_is_never_grown` holds the bytes to an owned chunk's.
+  its shape, and `a_chunks_root_is_never_grown` holds the bytes to an owned chunk's. Since
+  [Resolved #462](docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md) **a range copies of each delta
+  map at most as many live entries as it hands back and as many removals as it passes over**, a map stopped short
+  bounding what it answers, and **a page's `RangeRead` and `OrderedChunks` are its shard thread's** (`OrderedScratch`),
+  **given back with no run, page, pace or place of the page's in them**.
   Wire 22
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first

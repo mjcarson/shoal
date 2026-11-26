@@ -297,6 +297,9 @@ pub struct RangeRead {
     horizon_set: bool,
     /// The encoding being taken, copied so the run cursors can move past it
     taken: Vec<u8>,
+    /// The runs' cursors, emptied after each range and kept for the next, so a range over runs allocates none
+    /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+    cursors: Vec<RangeCursor>,
     /// The device whose scan reads a read of a page takes its place among, and what waits for the page that
     /// reads, set by a scan's page and kept from range to range; none for a range nothing paces
     /// ([item 449](../../../../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
@@ -377,6 +380,14 @@ impl RangeRead {
         self.places = Some((device, watch));
     }
 
+    /// How many of the delta's entries the last range copied, every map's together, for the tests that hold a
+    /// range's copy to what it can answer
+    /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+    #[cfg(test)]
+    pub(crate) fn copied_len(&self) -> usize {
+        self.copied.len()
+    }
+
     /// The lower bound to ask the same range from next, if it stopped before its upper bound
     #[must_use]
     pub fn resume(&self) -> Option<&[u8]> {
@@ -402,6 +413,34 @@ impl RangeRead {
         self.horizon.clear();
         self.horizon_set = false;
         self.taken.clear();
+    }
+
+    /// Empty it of everything a page left in it, the device its reads took their places on among it, so it can be
+    /// kept for another page, every buffer kept
+    /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+    pub fn reset(&mut self) {
+        // the answers and the scratch, then what this page named
+        self.clear();
+        self.cursors.clear();
+        self.places = None;
+    }
+
+    /// The bytes its buffers hold room for, which a thread keeping it between pages bounds
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        // every buffer's room, its entries' sizes times their counts
+        self.keys.capacity()
+            + self.key_ends.capacity() * size_of::<u32>()
+            + self.covers.capacity()
+            + self.cover_ends.capacity() * size_of::<u32>()
+            + self.ids.capacity() * size_of::<u64>()
+            + self.resume.capacity()
+            + self.copied_keys.capacity()
+            + self.copied_covers.capacity()
+            + self.copied.capacity() * size_of::<Copied>()
+            + self.horizon.capacity()
+            + self.taken.capacity()
+            + self.cursors.capacity() * size_of::<RangeCursor>()
     }
 
     /// Add a live entry a run held to the answer
@@ -434,10 +473,22 @@ impl RangeRead {
     pub(crate) fn of_entries<'a>(entries: impl IntoIterator<Item = (&'a [u8], u64, &'a [u8])>) -> Self {
         // every entry added as a run's would be
         let mut range = RangeRead::default();
-        for (key, id, cover) in entries {
-            range.push(key, id, cover);
-        }
+        range.push_entries(entries);
         range
+    }
+
+    /// Add these live entries after what it holds, in this order, as a read of the index would, for the unit tests
+    /// of what keeps a range's buffers between pages
+    ///
+    /// # Arguments
+    ///
+    /// * `entries` - Each entry's encoding, partition and cover
+    #[cfg(test)]
+    pub(crate) fn push_entries<'a>(&mut self, entries: impl IntoIterator<Item = (&'a [u8], u64, &'a [u8])>) {
+        // every entry added as a run's would be
+        for (key, id, cover) in entries {
+            self.push(key, id, cover);
+        }
     }
 
     /// Add a live entry the range copied from the delta to the answer
@@ -475,6 +526,7 @@ impl RangeRead {
 }
 
 /// A run being read by a range: the page it is at, through the index's cache
+#[derive(Debug)]
 struct RangeCursor {
     /// The run
     run: Rc<OrderRun>,
@@ -1327,8 +1379,10 @@ impl OrderIndex {
     /// removal passed over
     ///
     /// The delta is copied and the runs taken before anything is awaited, so an apply, a commit or a
-    /// merge under the range changes nothing it reads. Each map is copied a bounded share at most, and
-    /// the range stops at the least encoding a map was copied to that has more past it, saying where to
+    /// merge under the range changes nothing it reads. Each map is copied until it has given as many live
+    /// entries as the range answers or as many removals as it passes over, never more
+    /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md)),
+    /// and the range stops at the least encoding a map was copied to that has more past it, saying where to
     /// ask again (`RangeRead::resume`): past it a run's entry could be shadowed by a delta's entry the
     /// range never copied. It stops too once it has passed over its share of removals.
     ///
@@ -1344,7 +1398,7 @@ impl OrderIndex {
     /// A run's page that cannot be read, or whose checks fail, refuses the range.
     pub async fn range(&self, lower: &[u8], upper: &[u8], limit: usize, out: &mut RangeRead) -> Result<(), ServerError> {
         // the delta copied and the runs pinned in one step, then the runs read
-        let Some(pinned) = self.begin_range(lower, upper, limit, out) else {
+        let Some(pinned) = self.begin_range(lower, upper, limit, REMOVALS_A_RANGE, out) else {
             return Ok(());
         };
         self.finish_range(pinned, lower, upper, limit, REMOVALS_A_RANGE as u64, out).await
@@ -1364,8 +1418,8 @@ impl OrderIndex {
     /// * `out` - Where the copy, and once read every live entry, go
     #[must_use]
     pub fn snapshot(&self, lower: &[u8], upper: &[u8], out: &mut RangeRead) -> Option<PinnedRuns> {
-        // a share no map reaches, so every entry of the range is copied
-        self.begin_range(lower, upper, usize::MAX / 2, out)
+        // shares no map reaches, so every entry of the range is copied
+        self.begin_range(lower, upper, usize::MAX / 2, usize::MAX, out)
     }
 
     /// Read a snapshot's runs and merge them with its copy, every live entry of its range answered
@@ -1387,6 +1441,11 @@ impl OrderIndex {
 
     /// A range's first step: every map's share of it copied and the runs pinned, with nothing awaited
     ///
+    /// A map's share is as many live entries as the range hands back and as many removals as it passes over,
+    /// whichever it reaches first: the range can answer no more of it, and a map stopped short bounds what the
+    /// range answers, so a share smaller than the range could use only ends the range sooner
+    /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md)).
+    ///
     /// Returns none for a range that holds nothing to read.
     ///
     /// # Arguments
@@ -1394,35 +1453,47 @@ impl OrderIndex {
     /// * `lower` - The lower bound, inclusive
     /// * `upper` - The upper bound, exclusive
     /// * `limit` - The most live entries the range will hand back
+    /// * `max_removed` - The most removals it passes over
     /// * `out` - Where the copies go
-    fn begin_range(&self, lower: &[u8], upper: &[u8], limit: usize, out: &mut RangeRead) -> Option<PinnedRuns> {
+    fn begin_range(
+        &self,
+        lower: &[u8],
+        upper: &[u8],
+        limit: usize,
+        max_removed: usize,
+        out: &mut RangeRead,
+    ) -> Option<PinnedRuns> {
         out.clear();
         if lower >= upper || limit == 0 {
             return None;
         }
         // the runs as they stand, and every map's share of the range copied, in one step
         let runs = self.runs.borrow().clone();
-        let share = limit.saturating_add(REMOVALS_A_RANGE);
         let mut horizon = false;
         {
             let deltas = self.deltas.borrow();
             for (rank, map) in deltas.maps.iter().rev().enumerate() {
-                // its entries from the lower bound, up to the upper one or its share
+                // its entries from the lower bound, up to the upper one, or until it has given as many live entries
+                // as the range hands back or as many removals as it passes over (item 462)
                 let mut cursor = map.entries.seek(Bound::Included(lower));
-                let mut copied = 0usize;
+                let (mut live, mut removed) = (0usize, 0usize);
                 let mut last: Option<&[u8]> = None;
                 while let Some((key, value)) = map.entries.at(cursor) {
-                    if key.as_bytes() >= upper || copied == share {
+                    if key.as_bytes() >= upper || live == limit || removed == max_removed {
                         break;
                     }
                     copy_entry(out, key.as_bytes(), value, rank);
-                    copied += 1;
+                    match value {
+                        OrderValue::Live { .. } => live += 1,
+                        OrderValue::Removed => removed += 1,
+                    }
                     last = Some(key.as_bytes());
                     cursor = map.entries.next(cursor);
                 }
+                // more of the range past where it stopped, which only a share reached leaves
                 let more = map.entries.at(cursor).is_some_and(|(key, _)| key.as_bytes() < upper);
                 // a map with more past its share bounds what the range may answer
-                if let (true, Some(last)) = (copied == share && more, last) {
+                if let (true, Some(last)) = (more, last) {
                     if !horizon || last < out.horizon.as_slice() {
                         out.horizon.clear();
                         out.horizon.extend_from_slice(last);
@@ -1463,17 +1534,17 @@ impl OrderIndex {
     ) -> Result<(), ServerError> {
         let PinnedRuns(runs) = pinned;
         let horizon = out.horizon_set;
-        // every run from its first entry at or above the lower bound
-        let mut cursors: Vec<RangeCursor> = runs
-            .iter()
-            .map(|run| RangeCursor {
-                run: run.clone(),
-                page: run.seek(lower),
-                at: 0,
-                bytes: None,
-                done: run.pages == 0,
-            })
-            .collect();
+        // every run from its first entry at or above the lower bound, into the cursors the caller's buffers keep
+        // (item 462)
+        let mut cursors = std::mem::take(&mut out.cursors);
+        cursors.clear();
+        cursors.extend(runs.iter().map(|run| RangeCursor {
+            run: run.clone(),
+            page: run.seek(lower),
+            at: 0,
+            bytes: None,
+            done: run.pages == 0,
+        }));
         for cursor in &mut cursors {
             self.fill(cursor, lower, out).await?;
         }
@@ -1555,8 +1626,10 @@ impl OrderIndex {
                 break Ok(());
             }
         };
-        // the buffer kept for the next range
+        // the buffers kept for the next range, the cursors emptied so no run nor page is held past it
         out.taken = taken;
+        cursors.clear();
+        out.cursors = cursors;
         answered
     }
 

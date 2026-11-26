@@ -370,7 +370,7 @@ nodes:
       why: "A step's range read and its hand-out of 256 entries, each copied into two owned vectors and cloned twice more, passed 100 µs on its own cpu nine times in 48 reads on europa, placing nothing."
       what: "A step copies its entries back to back into its chunk's buffers, kept from chunk to chunk, archives a chunk's root from them by shapes held to an owned chunk's bytes, and takes the page's place once a step with no clock read an entry: its hand-out asks the allocator for nothing once warm, a sixth of its cpu before."
     acceptance:
-      - integration: { text: "An ordered read of entries takes no index step past 100 µs on its own cpu, resident or after a restart", test: "shoal/tests/ordered_steps.rs::what_an_index_step_costs", status: unmet }
+      - integration: { text: "An ordered read of entries takes no index step past 100 µs on its own cpu, resident or after a restart", test: "shoal/tests/ordered_steps.rs::what_an_index_step_costs", status: met }
       - unit: { text: "A warmed step's hand-out of 256 entries asks the allocator for nothing", test: "shoal-core/src/server/shard/scan.rs::a_warmed_steps_hand_out_asks_the_allocator_for_nothing", status: met }
       - unit: { text: "A warmed chunk's entries allocate nothing as they are gathered, and its serialization only its root", test: "shoal-core/src/server/tables/walk/ordered.rs::a_warmed_chunk_allocates_only_its_root", status: met }
       - unit: { text: "A chunk's root archived from its buffers is an owned chunk's bytes, reserved exactly and never grown, fresh or reused", test: "shoal-core/src/server/tables/walk/ordered.rs::a_chunks_root_is_never_grown", status: met }
@@ -408,13 +408,54 @@ nodes:
           after: 2
   - id: "I462"
     title: "Item 462: a pool's first ordered range read can hold its core past 100 µs on its own cpu"
+    status: done
     needs: ["I461"]
-    docs: ["../../../appendix/known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu"]
+    docs: ["../../../appendix/resolved/ordered-range-copy-held-to-its-answer.md"]
     description:
       why: "A pool's first range read of an ordered page, 256 entries of its order index read cold, passed 100 µs on its own cpu twice in 24 reads on europa, at 100.1 and 101.7 µs, once the hand-out was cheap."
-      what: "No step of an ordered page of entries holds its core past 100 µs on its own cpu, a pool's first read included: a page's buffers kept by its shard from page to page, or fewer entries a step while cold."
+      what: "A range copies each delta map only until it has given as many live entries as it answers or removals as it passes over, keeps its run cursors, and a page's range read and chunks are its shard thread's from page to page: a resident range read less than half its cost, and no index hold past 100 µs on its own cpu, a run's first read included."
+      details: |
+        The range read copied each delta map's share of its limit and its removals together, 1,280 entries a map, to answer
+        256, sorting them all, and every page grew those buffers from empty, so a process's first page faulted fresh heap
+        pages inside a step. Neither of the item's two directions alone was the cause; the copy was.
     acceptance:
-      - integration: "An ordered read of entries takes no index step past 100 µs on its own cpu, a pool's first read included, resident or after a restart"
+      - integration: { text: "An ordered read of entries takes no index step past 100 µs on its own cpu, a pool's first read included, resident or after a restart", test: "shoal/tests/ordered_steps.rs::what_an_index_step_costs", status: met }
+      - unit: { text: "A range of 256 over maps of 2,000 live entries copies no more than 256 of each", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer", status: met }
+      - unit: { text: "A range over a run's and an older map's entries that a newer map's removals shadow answers every live entry at any limit, each range moving on", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_range_over_a_newer_maps_removals_answers_the_whole_range", status: met }
+      - unit: { text: "A range read into warmed buffers over a map and a run asks the allocator for nothing", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_warmed_range_read_allocates_nothing", status: met }
+      - unit: { text: "A shard's next ordered page takes its last page's buffers emptied, fills them asking the allocator for nothing, keeps the larger of two, and lets go of a pair past the bound", test: "shoal-core/src/server/tables/walk/ordered.rs::a_shards_next_ordered_page_takes_the_last_ones_buffers", status: met }
+    performance:
+      note: "europa, release, `taskset -c 12-15`, powersave, the index on the Optane: item 450's timing `what_an_index_step_costs`, the tree before (`e234cef6`) and after in the order before, after, after, before, four times, each run three reads of 50,000 entries resident and three after a restart. The step means are [median, lo, hi] of the 24 reads of each kind a side; the range read, longest-hold and past-100 figures are from a throwaway print of every hold in the same order again, 48 reads a side."
+      metrics:
+        - name: "A resident index step on its own cpu, mean"
+          key: "index-step-cpu-us"
+          unit: µs
+          better: lower
+          before: [17.6, 16.2, 26.3]
+          after: [11.0, 9.3, 11.9]
+        - name: "An index step after a restart on its own cpu, mean"
+          key: "index-step-restart-cpu-us"
+          unit: µs
+          better: lower
+          before: [12.6, 6.6, 19.0]
+          after: [11.1, 7.0, 14.3]
+        - name: "A resident step's range read on its own cpu, mean"
+          key: "ordered-range-read-cpu-us"
+          unit: µs
+          better: lower
+          before: 23.8
+          after: 11.3
+        - name: "A run's first resident read, its longest index hold on its own cpu"
+          key: "ordered-first-read-longest-cpu-us"
+          unit: µs
+          better: lower
+          before: 107.2
+          after: 51.2
+        - name: "Index holds past 100 µs on their own cpu, in 48 reads"
+          key: "index-steps-past-100-cpu"
+          better: lower
+          before: 2
+          after: 0
   - id: "I463"
     title: "Item 463: a principal's new scan gives its place way to its own shed scans that never ask again"
     needs: ["I446"]

@@ -27,9 +27,16 @@
 //!
 //! **Entries go into the body in the index's order**, never by their partitions' keys.
 //!
+//! **A page's range read and chunks are its shard thread's**, taken as it begins and given back emptied as it ends
+//! ([item 462](../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md)): an
+//! [`OrderedScratch`] holds no run, page, pace or place of its own once given back, and never leaves its thread.
+//!
 //! [`GetRows`]: crate::shared::responses::GetRows
 
+use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rkyv::rancor::Fallible;
@@ -41,6 +48,7 @@ use rkyv::{Archive, Place, Serialize};
 use super::rows::{held_bytes, Chunk, RowsBody};
 use crate::server::budget::{Budget, Shed, DRAW_WAIT};
 use crate::server::steps::{Steps, STEP};
+use crate::server::tables::storage::fs::order_index::RangeRead;
 use crate::server::ServerError;
 use crate::shared::ordered::{ArchivedOrderedEntry, OrderedEntry};
 use crate::shared::protocol::scan::ChunkKind;
@@ -70,6 +78,16 @@ const ENTRY_ALIGN: u64 = align_of::<ArchivedOrderedEntry>() as u64;
 // so the reckoning pads only once, after the entries' bytes
 const _: () = assert!(ENTRY_SHAPE % align_of::<ArchivedRowGroup>() as u64 == 0);
 const _: () = assert!(GROUP_SHAPE % align_of::<ArchivedGetRows<OrderedEntry>>() as u64 == 0);
+
+/// The most bytes of buffers a thread keeps of an ordered page for the page after it: a page's range read and
+/// chunks grown past it, by entries of long encodings or wide covers, are let go as every page's were
+/// ([item 462](../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+const SCRATCH_KEPT_BYTES: usize = 512 << 10;
+
+std::thread_local! {
+    /// The range read and chunks of this thread's last ordered page, emptied and kept for the next (item 462)
+    static ORDERED_SCRATCH: RefCell<Option<(RangeRead, OrderedChunks)>> = const { RefCell::new(None) };
+}
 
 /// An ordered page's entries being gathered into a chunk, back to back in buffers kept from chunk to chunk
 /// ([item 461](../../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md))
@@ -177,6 +195,31 @@ impl OrderedChunks {
         self.cover_ends.clear();
         self.ids.clear();
         self.bytes = 0;
+    }
+
+    /// Empty it of everything a page left in it, what its body held among it, so it can be kept for another page,
+    /// every buffer kept
+    /// ([item 462](../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+    fn reset(&mut self) {
+        // the chunk being gathered, then the page's last chunks
+        self.clear();
+        self.groups.clear();
+        self.serialized_last.clear();
+        self.placed_last.clear();
+        self.placed_any = false;
+    }
+
+    /// The bytes its buffers hold room for, which a thread keeping it between pages bounds
+    fn held_bytes(&self) -> usize {
+        // every buffer's room, its entries' sizes times their counts
+        self.keys.capacity()
+            + self.key_ends.capacity() * size_of::<u32>()
+            + self.covers.capacity()
+            + self.cover_ends.capacity() * size_of::<u32>()
+            + self.ids.capacity() * size_of::<u64>()
+            + self.groups.capacity() * size_of::<RowGroup>()
+            + self.serialized_last.capacity()
+            + self.placed_last.capacity()
     }
 
     /// The bytes the chunk being gathered will serialize to: every entry's encoding and cover, padded once to
@@ -287,6 +330,80 @@ impl OrderedChunks {
     }
 }
 
+/// An ordered page's read of its index and its entries being gathered, in buffers its shard's thread keeps from page to
+/// page, given back emptied as the page ends whichever way it ends
+/// ([item 462](../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+///
+/// A page's first range read and its first chunk grew their buffers from empty, so every page's first steps asked
+/// the allocator for them, and a process's first page met the heap's fresh pages. A page takes the buffers the
+/// thread's last page gave back, as a capture takes its scratch
+/// ([F136](../../../../../docs/src/features/capture-allocates-nothing.md)), so only a shard's first page grows them.
+/// It never leaves its thread, which its marker holds it to.
+pub struct OrderedScratch {
+    /// The page's reads of its index
+    pub range: RangeRead,
+    /// Its entries being gathered into chunks
+    pub chunks: OrderedChunks,
+    /// What keeps a page's buffers on the thread whose they are
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl OrderedScratch {
+    /// The buffers this thread's last page gave back, emptied, or fresh ones if it kept none: another page holds
+    /// them, or none has ended on it yet
+    #[must_use]
+    pub fn take() -> Self {
+        // the thread's kept pair, a thread being torn down keeping none
+        let (range, chunks) = ORDERED_SCRATCH
+            .try_with(|kept| kept.borrow_mut().take())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        OrderedScratch {
+            range,
+            chunks,
+            _thread: PhantomData,
+        }
+    }
+
+    /// The bytes its buffers hold room for
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        // the range read's room and the chunks' together
+        self.range.held_bytes() + self.chunks.held_bytes()
+    }
+}
+
+impl std::fmt::Debug for OrderedScratch {
+    /// What it holds room for, never its entries
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("OrderedScratch").field("held_bytes", &self.held_bytes()).finish()
+    }
+}
+
+impl Drop for OrderedScratch {
+    /// Empty its buffers of the page's entries, runs and places, and keep them for the thread's next page, unless
+    /// they grew past what a thread keeps or the thread kept larger ones meanwhile
+    fn drop(&mut self) {
+        // nothing of the page's left: no run, page or device held past it
+        self.range.reset();
+        self.chunks.reset();
+        let held = self.held_bytes();
+        if held > SCRATCH_KEPT_BYTES {
+            return;
+        }
+        let parts = (std::mem::take(&mut self.range), std::mem::take(&mut self.chunks));
+        // a thread being torn down keeps nothing
+        let _ = ORDERED_SCRATCH.try_with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let larger = kept.as_ref().is_none_or(|(range, chunks)| range.held_bytes() + chunks.held_bytes() < held);
+            if larger {
+                *kept = Some(parts);
+            }
+        });
+    }
+}
+
 /// An entry of a chunk being gathered as its root archives it: an [`OrderedEntry`]'s archived shape, its bytes
 /// borrowed from the chunk's buffers, so a chunk is serialized as owned entries would be without one being made
 /// ([item 461](../../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md))
@@ -387,7 +504,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::OrderedChunks;
+    use super::{OrderedChunks, OrderedScratch, SCRATCH_KEPT_BYTES};
     use crate::shared::ordered::OrderedEntry;
     use crate::shared::responses::{GetRows, RowGroup};
 
@@ -475,5 +592,67 @@ mod tests {
         let (root, made) = crate::server::alloc_count::allocations_of(|| chunks.serialize().expect("a chunk serializes"));
         assert!(root.1 > 600, "{} entries a chunk", root.1);
         assert_eq!(made, 1, "a warmed chunk's serialization allocated {made} times, its root once");
+    }
+
+    /// A shard's next ordered page takes the buffers its last page gave back, emptied of that page's entries and its
+    /// body's last, and fills them again asking the allocator for nothing; two pages at once on a thread leave the
+    /// larger kept, and buffers grown past what a thread keeps are let go
+    /// ([item 462](../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+    #[test]
+    fn a_shards_next_ordered_page_takes_the_last_ones_buffers() {
+        // on a thread of its own, so no other test's page left it anything
+        std::thread::spawn(move || {
+            // a step's 256 entries of a sensor's shape into the range, and handed out into the chunk
+            let keys: Vec<Vec<u8>> = (0..256u32)
+                .map(|day| {
+                    let mut key = vec![0, 7];
+                    key.extend_from_slice(&9u64.to_be_bytes());
+                    key.extend_from_slice(&day.to_be_bytes());
+                    key
+                })
+                .collect();
+            let cover = 7i64.to_le_bytes();
+            let fill = |scratch: &mut OrderedScratch| {
+                let entries = keys.iter().enumerate().map(|(day, key)| (key.as_slice(), day as u64, cover.as_slice()));
+                scratch.range.push_entries(entries);
+                for (day, key) in keys.iter().enumerate() {
+                    scratch.chunks.push(key, day as u64, &cover);
+                }
+            };
+            // a thread's first page grows its buffers from nothing, and its body held a chunk
+            {
+                let mut first = OrderedScratch::take();
+                assert_eq!(first.held_bytes(), 0);
+                fill(&mut first);
+                first.chunks.placed_last.extend_from_slice(&keys[255]);
+                first.chunks.placed_any = true;
+            }
+            // the next takes them, emptied of the first's entries and of what its body held, and fills them again
+            // asking the allocator for nothing
+            let mut second = OrderedScratch::take();
+            let kept = second.held_bytes();
+            assert!(kept > 0, "the first page's buffers were kept");
+            assert!(second.range.is_empty() && second.chunks.is_empty());
+            assert!(second.chunks.placed_last().is_none() && second.chunks.bytes() == 0);
+            let ((), made) = crate::server::alloc_count::allocations_of(|| fill(&mut second));
+            assert_eq!(made, 0, "a page's first step into kept buffers allocated {made} times");
+            // a page beside it makes its own, and the larger of the two is kept whichever ends first
+            let mut beside = OrderedScratch::take();
+            assert_eq!(beside.held_bytes(), 0);
+            beside.chunks.push(&keys[0], 0, &cover);
+            let small = beside.held_bytes();
+            assert!(small < kept);
+            drop(beside);
+            drop(second);
+            let third = OrderedScratch::take();
+            assert_eq!(third.held_bytes(), kept, "the larger page's buffers were kept");
+            // buffers grown past what a thread keeps are let go
+            let mut grown = third;
+            grown.chunks.keys.reserve(SCRATCH_KEPT_BYTES + 1);
+            drop(grown);
+            assert_eq!(OrderedScratch::take().held_bytes(), 0, "a page's buffers past the bound were kept");
+        })
+        .join()
+        .expect("the thread's pages");
     }
 }

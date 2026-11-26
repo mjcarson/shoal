@@ -41,7 +41,10 @@ product's code and judge it through a lab branch.
   would have to read.
 - **`range(lower, upper, limit, &mut RangeRead)`** reads the live entries between two encodings, in order, into
   buffers the caller keeps. It stops at its limit, or at its share of removals, saying where to ask again
-  (`resume`).
+  (`resume`). ~~Each delta map is copied up to its limit and its share of removals together~~ Since
+  [Resolved #462](../appendix/resolved/ordered-range-copy-held-to-its-answer.md) each delta map is copied until it has
+  given as many live entries as the range hands back or as many removals as it passes over, whichever comes first, and
+  its run cursors are kept in the buffers too, so a warmed range read allocates nothing.
 - **`commit(Through)`** writes every map at or below a generation, or all of them, into a run. It returns only once
   the run and a manifest naming it are durable.
 - **`merge_due()`** runs one merge the rule asks for, if any, of a stretch no merge under way holds. Since
@@ -381,6 +384,9 @@ europa and titan against this index, beside the same table placed by its whole k
 | `a_map_from_a_full_pool_allocates_nothing` (`delta.rs`) | A map built from a pool a map of its size filled allocates |
 | `an_entry_at_its_bounds_round_trips_and_past_them_is_refused` | The longest key and cover do not round-trip, or one past them is kept |
 | `a_range_stops_at_its_share_and_resumes` | A range passes over removals without bound, or a run's entries shadowed by the delta are answered |
+| `a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer` (Resolved #462) | A range of 256 copies more of a map than it can answer, its removals' share beside its live entries (1,280 before the fix) |
+| `a_range_over_a_newer_maps_removals_answers_the_whole_range` (Resolved #462) | A map's copy stopped at its live entries loses an entry a newer map's removals shadow, or a range stops without moving on |
+| `a_warmed_range_read_allocates_nothing` (Resolved #462) | A range over a map and a run into warmed buffers allocates: its run cursors made anew each range |
 | `a_commit_and_a_merge_give_the_shard_up_a_page_at_a_time` | A commit or a merge writes more than a page between polls at a step of zero |
 | `a_unit_its_step_has_no_room_for_waits_for_the_next` (O196) | A unit begins where its cost leaves its step no room: with every unit costing a whole millisecond's step, 19 polls held a commit's 361 units with the old check |
 | `an_index_learns_its_units_costs_within_its_step` (O196) | A kind of unit a commit or a merge does is never learned, or is learned past the step |

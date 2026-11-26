@@ -411,6 +411,123 @@ fn a_range_stops_at_its_share_and_resumes() {
     });
 }
 
+/// A range copies no more of each of the delta's maps than it can answer: a range of 256 over maps of 2,000 live
+/// entries copies 256 of each, never a share for removals it meets none of beside them
+/// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+#[test]
+fn a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // one map of a sensor's 2,000 live days
+        for day in 0..2_000u32 {
+            index.put(&key(5, day), u64::from(day), &[9; 8], 1).expect("a put");
+        }
+        let mut read = RangeRead::default();
+        index.range(&key(5, 0), &key(6, 0), 256, &mut read).await.expect("a range");
+        let days: Vec<u64> = (0..read.len()).map(|at| read.id(at)).collect();
+        assert_eq!(days, (0..256u64).collect::<Vec<_>>());
+        assert!(read.resume().is_some());
+        let copied = read.copied_len();
+        assert!(copied <= 256, "a range of 256 over one map of 2,000 copied {copied} of its entries");
+        // two maps, another sensor's even days in one and its odd days in the next
+        for day in (0..4_000u32).step_by(2) {
+            index.put(&key(7, day), u64::from(day), &[9; 8], 2).expect("a put");
+        }
+        for day in (1..4_000u32).step_by(2) {
+            index.put(&key(7, day), u64::from(day), &[9; 8], 3).expect("a put");
+        }
+        index.range(&key(7, 0), &key(8, 0), 256, &mut read).await.expect("a range");
+        let days: Vec<u64> = (0..read.len()).map(|at| read.id(at)).collect();
+        assert_eq!(days, (0..256u64).collect::<Vec<_>>());
+        let copied = read.copied_len();
+        assert!(copied <= 2 * 256, "a range of 256 over two maps of 2,000 copied {copied} of their entries");
+        // and every day of each, in order, asked again from where each range stopped
+        let whole_range = whole(&index, &key(7, 0), &key(8, 0), 256).await;
+        let days: Vec<u64> = whole_range.into_iter().map(|(_, id, _)| id).collect();
+        assert_eq!(days, (0..4_000u64).collect::<Vec<_>>());
+        index.close().await.expect("a close");
+    });
+}
+
+/// A range over a run's and an older map's live entries that a newer map's removals shadow answers every live
+/// entry whatever its limit, each range moving on from where the last stopped (item 462)
+#[test]
+fn a_range_over_a_newer_maps_removals_answers_the_whole_range() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // a sensor's first 1,500 live days in a run, and its next 1,500 in a map
+        for day in 0..1_500u32 {
+            index.put(&key(8, day), u64::from(day), &[1; 8], 1).expect("a put");
+        }
+        index.commit(Through::All).await.expect("a commit");
+        for day in 1_500..3_000u32 {
+            index.put(&key(8, day), u64::from(day), &[2; 8], 2).expect("a put");
+        }
+        // a newer map's removals of its first 1,200 days and of every third day after them
+        for day in (0..1_200u32).chain((1_200..3_000u32).filter(|day| day % 3 == 0)) {
+            index.remove(&key(8, day), 3).expect("a removal");
+        }
+        let expected: Vec<u64> = (1_200..3_000u64).filter(|day| day % 3 != 0).collect();
+        for limit in [1usize, 10, 256, 4_096] {
+            // every range from where the last stopped, each moving on
+            let mut read = RangeRead::default();
+            let mut from = key(8, 0);
+            let mut days = Vec::new();
+            loop {
+                index.range(&from, &key(9, 0), limit, &mut read).await.expect("a range");
+                assert!(read.len() <= limit);
+                days.extend((0..read.len()).map(|at| read.id(at)));
+                match read.resume() {
+                    Some(resume) => {
+                        assert!(resume > from.as_slice(), "a range of {limit} did not move on from {from:?}");
+                        from = resume.to_vec();
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(days, expected, "a range of {limit}");
+        }
+        index.close().await.expect("a close");
+    });
+}
+
+/// A range read into buffers a range of as many entries filled before asks the allocator for nothing, over the
+/// delta's maps and a run's pages alike (item 462)
+#[test]
+fn a_warmed_range_read_allocates_nothing() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // a sensor's 2,000 days in a run, and every other one of them overwritten in the delta
+        for day in 0..2_000u32 {
+            index.put(&key(5, day), u64::from(day), &[1; 8], 1).expect("a put");
+        }
+        index.commit(Through::All).await.expect("a commit");
+        for day in (0..2_000u32).step_by(2) {
+            index.put(&key(5, day), u64::from(day) + 1, &[2; 8], 2).expect("an overwrite");
+        }
+        // a first range fills the buffers and caches the run's pages it reads
+        let (lower, upper) = (key(5, 0), key(6, 0));
+        let mut read = RangeRead::default();
+        index.range(&lower, &upper, 256, &mut read).await.expect("a range");
+        assert_eq!(read.len(), 256);
+        assert!(read.page_reads > 0, "the run's pages were read");
+        // the same range again, every page it reads cached, so nothing in it awaits a device
+        let before = crate::server::alloc_count::made();
+        index.range(&lower, &upper, 256, &mut read).await.expect("a range");
+        let made = crate::server::alloc_count::made() - before;
+        assert_eq!(read.len(), 256);
+        assert_eq!(read.page_reads, 0, "every page was cached");
+        assert_eq!(made, 0, "a warmed range of 256 over a map and a run allocated {made} times");
+        index.close().await.expect("a close");
+    });
+}
+
 /// A commit and a merge give the shard up at least once a page at a step of zero, so neither ever
 /// holds it for more than a page's work
 #[test]

@@ -88,7 +88,7 @@ cpu clock read around the hand-out), the same eight runs in the same order again
 - **The two holds still past 100 µs** (100.1 and 101.7 µs) each spent 6 to 8 µs handing out, so the rest was its range
   read. Both fell in a run's first resident read, one with 32 minor faults and the other with none. Every later read
   of either kind held its core 59.1 µs at most, and a pool's first read after its restart 87.8 µs at most. They are
-  filed as [item 462](../known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu).
+  filed as [item 462](ordered-range-copy-held-to-its-answer.md).
 
 The lab's Zen1 hosts are slower than europa.
 
@@ -125,7 +125,7 @@ stays.
 
 - **Halving a step's entries**, the item's other direction. It would halve the hand-out and the range read alike, at
   twice the range reads and steps a page. The hand-out alone was most of the excess, and its fix leaves a range step at
-  24 µs on average; the range read's cold first read is item 462's.
+  24 µs on average; the range read's cold first read is [item 462](ordered-range-copy-held-to-its-answer.md)'s.
 - **A bulk copy of a range's slices**, every entry from the start to the first bound met copied in one
   `extend_from_slice` a buffer. It needs each bound reckoned ahead of the copy, and a copy of 256 entries' bytes is not
   where the hand-out's time went: at 3.2 µs a step the loop is no longer worth it.
@@ -156,14 +156,17 @@ stays.
 
 ## Still open
 
-- **A pool's first ordered range read can still pass 100 µs on its own cpu**, its range read's own work while the
-  process is cold, twice in 24 reads on europa
-  ([item 462](../known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu)).
+- ~~**A pool's first ordered range read can still pass 100 µs on its own cpu**, its range read's own work while the
+  process is cold, twice in 24 reads on europa~~ Resolved since by
+  [Resolved #462](ordered-range-copy-held-to-its-answer.md): the range read copied 1,280 entries of each delta map to
+  answer 256, and now copies what it can answer.
 - **No lab figure.** The Zen1 hosts are slower than europa;
   [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the index steps on the lab.
-- **Each page's buffers start empty**: a page's `RangeRead` and `OrderedChunks` are its own, so each page's first steps
+- ~~**Each page's buffers start empty**: a page's `RangeRead` and `OrderedChunks` are its own, so each page's first steps
   grow them. A shard's thread could keep them from page to page, as a capture's are
-  ([F136](../../features/capture-allocates-nothing.md)), which item 462 may want.
+  ([F136](../../features/capture-allocates-nothing.md)), which item 462 may want.~~ Since
+  [Resolved #462](ordered-range-copy-held-to-its-answer.md) a shard's thread keeps them (`OrderedScratch`), so only a
+  shard's first page grows them.
 
 ## Tests
 
@@ -184,5 +187,5 @@ stays.
 - [F166](../../features/ordered-pages.md), the ordered page and its chunks.
 - [F136](../../features/capture-allocates-nothing.md) and [item 353](capture-allocations.md), a capture's step held to
   no allocation the same way, and the counting allocator.
-- [Item 462](../known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu), the
-  range read left past the bound on a cold first read.
+- [Resolved #462](ordered-range-copy-held-to-its-answer.md), the
+  range read left past the bound on a cold first read, and the page's buffers kept by its shard.

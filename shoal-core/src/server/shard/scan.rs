@@ -77,7 +77,7 @@ use crate::shared::listing::listing_fingerprint;
 use crate::shared::ordered::{ordered_fingerprint, OrderedEntry, OrderedSpec};
 use crate::server::scans::PagePace;
 use crate::server::tables::storage::fs::order_index::{OrderIndex, RangeRead, INDEX_PAGE_BYTES};
-use crate::server::tables::walk::ordered::OrderedChunks;
+use crate::server::tables::walk::ordered::{OrderedChunks, OrderedScratch};
 use crate::shared::placement::tablet_range;
 use crate::shared::protocol::read::ReadLevel;
 use crate::shared::protocol::admin::{WalkClass, SCAN_MAX_BYTES, WALK_MAX_LIMIT};
@@ -1515,11 +1515,14 @@ impl<D: ShoalDatabase> PageTask<D> {
         // the device the index lies on paces the pages it reads, and each read of a page takes its place among that
         // device's scan reads, which teaches it what a byte costs as every scan read does (item 449)
         let mut pace = index.pace().map(|pace| PagePace::reporting(pace, watch.clone()));
-        let mut range = RangeRead::default();
+        // the range read and the chunks the shard's last page gave back, emptied, so only a shard's first page grows
+        // their buffers; given back as the page ends, whichever way it ends
+        // ([item 462](../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
+        let mut scratch = OrderedScratch::take();
+        let OrderedScratch { range, chunks, .. } = &mut scratch;
         if let Some(pace) = pace.as_ref() {
             range.read_through(pace.device().clone(), watch.clone());
         }
-        let mut chunks = OrderedChunks::default();
         // the last encoding the page covered, handed out or passed over; the last its body holds is its chunks'
         // (item 461)
         let mut covered: Option<Vec<u8>> = None;
@@ -1554,7 +1557,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                         if given_up() {
                             break 'step Some(OrderedRead::Stopped(ScanEnded::Deadline));
                         }
-                        if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
+                        if let Some(ended) = self.ordered_bound(page, chunks, deadline) {
                             break 'step Some(OrderedRead::Stopped(ended));
                         }
                         // a chunk the step before filled is placed alone, the core offered up between them, and the
@@ -1586,7 +1589,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                                 // truncation cannot happen: the step is a few hundred entries at most
                                 #[allow(clippy::cast_possible_truncation)]
                                 let limit = rows_left.min(per_step) as usize;
-                                if let Err(error) = index.range(&from, &spec.upper, limit, &mut range).await {
+                                if let Err(error) = index.range(&from, &spec.upper, limit, range).await {
                                     // a page given up while a read of its index waited for its place ends there, as
                                     // any scan read's does
                                     if given_up() {
@@ -1647,7 +1650,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                             }
                             paced_out.then_some(OrderedRead::Stopped(ScanEnded::Deadline))
                         };
-                        match hand_out(&range, start, &mut chunks, &mut covered, handed) {
+                        match hand_out(range, start, chunks, &mut covered, handed) {
                             HandedOut::All => (),
                             // the range's entries past a filled chunk are handed out after it is placed
                             HandedOut::Full(next) => {
@@ -1657,7 +1660,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                             HandedOut::Stopped(read) => break 'step Some(read),
                         }
                         // read on from just above where the step went, or the range is done
-                        match Self::read_on(&range, &mut covered, &mut from) {
+                        match Self::read_on(range, &mut covered, &mut from) {
                             true => None,
                             false => Some(OrderedRead::Done),
                         }
@@ -1688,11 +1691,11 @@ impl<D: ShoalDatabase> PageTask<D> {
                         // read on from it while the walk stopped at a bound of its own and none of the page's is
                         // met; anything else ends the page there
                         Ok(WalkedTablet::Left { key, again }) => {
-                            let moved = Self::cover_named(&range, &named, &mut next, key, &mut covered);
-                            let room = self.ordered_bound(page, &chunks, deadline).is_none()
+                            let moved = Self::cover_named(range, &named, &mut next, key, &mut covered);
+                            let room = self.ordered_bound(page, chunks, deadline).is_none()
                                 && !Self::ordered_paced_out(page, pace.as_ref());
                             if !(again && moved && room) {
-                                break 'steps OrderedRead::Stopped(self.ordered_end(page, &chunks, deadline));
+                                break 'steps OrderedRead::Stopped(self.ordered_end(page, chunks, deadline));
                             }
                             continue;
                         }
@@ -1702,14 +1705,14 @@ impl<D: ShoalDatabase> PageTask<D> {
                         // whole, which is that partition's entry, never the entry before the walk
                         Err(Stop::Ended(ended)) => {
                             if let Some(through) = self.cut_through.take() {
-                                Self::cover_named(&range, &named, &mut next, through, &mut covered);
+                                Self::cover_named(range, &named, &mut next, through, &mut covered);
                             }
                             break 'steps OrderedRead::Stopped(ended);
                         }
                         Err(Stop::Refused(refusal)) => break 'steps OrderedRead::Walk(refusal),
                     }
                     // a bound met after a walk ends the page past what it covered
-                    if let Some(ended) = self.ordered_bound(page, &chunks, deadline) {
+                    if let Some(ended) = self.ordered_bound(page, chunks, deadline) {
                         break 'steps OrderedRead::Stopped(ended);
                     }
                     // and so does a second's wait for its devices, its index's reads and its walks together
@@ -1719,7 +1722,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                     }
                 }
                 // read on from just above where the step went, or the range is done
-                if !Self::read_on(&range, &mut covered, &mut from) {
+                if !Self::read_on(range, &mut covered, &mut from) {
                     break 'steps OrderedRead::Done;
                 }
             }
@@ -1733,7 +1736,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             outcome if whole_rows || chunks.is_empty() || matches!(outcome, OrderedRead::Shed | OrderedRead::Failed) => outcome,
             outcome => {
                 self.steps.offer().await;
-                let step = std::pin::pin!(self.place_last(outcome, &mut chunks, page, &given_up, &tally));
+                let step = std::pin::pin!(self.place_last(outcome, chunks, page, &given_up, &tally));
                 StepPolls::new(step, |time| count_index_step(&mut held, &tally, time, &step_at)).await
             }
         };

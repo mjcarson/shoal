@@ -361,7 +361,7 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) | The bench records an ordered page with no time, under its client's first member | ~~Open, Low~~ Resolved before the exit again: each page its tablets read recorded under the member that answered it, and no client page given a time |
 | [455](../../appendix/resolved/ordered-chunks-placed-apart.md) | An ordered page of entries' index step that places a chunk can hold its core past 100 µs | Found by item 450's timing; resolved before the exit again: each chunk placed in a step of its own after the core is offered up, its root serialized into a buffer reserved at its size |
 | [461](../../appendix/resolved/ordered-entries-handed-out-in-place.md) | An ordered page of entries' step of 256 entries can hold its core past 100 µs on its own cpu | ~~Open, Low on europa: found by item 455's attribution, a step's own work at most once a read~~ Resolved before the exit again: a step's entries copied back to back into its chunk's kept buffers and the page's place taken once a step, a step's own cpu about halved on europa |
-| [462](../../appendix/known-issues.md#462-a-pools-first-ordered-range-read-can-hold-its-core-past-100-µs-on-its-own-cpu) | A pool's first ordered range read can hold its core past 100 µs on its own cpu | Open, Low on europa: found by item 461's attribution, a range read's own work in a run's first read, twice in 24 reads |
+| [462](../../appendix/resolved/ordered-range-copy-held-to-its-answer.md) | A pool's first ordered range read can hold its core past 100 µs on its own cpu | ~~Open, Low on europa: found by item 461's attribution, a range read's own work in a run's first read, twice in 24 reads~~ Resolved before the exit again: a range's copy of each delta map held to what it can answer, a fifth of what it copied, and a page's range read and chunks kept by its shard from page to page |
 | [463](../../appendix/known-issues.md#463-a-principals-new-scan-gives-its-place-way-to-its-own-shed-scans-that-never-ask-again) | A principal's new scan gives its place way to its own shed scans that never ask again | Open, Medium: a regression of Resolved #446, found by Resolved #461's workspace run, `one_principals_waits_never_take_every_waiting_place` failing alone 6 of 20 runs at `bf6ecd17` |
 
 [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone), an ordered page
@@ -403,6 +403,9 @@ M27 is delivered. These are put to the user:
 - **Item 462**, a pool's first ordered range read past 100 µs on its own cpu, twice in 24 reads on europa, found by
   Resolved #461's attribution: its range read alone, in a run's first read, one with 32 minor faults. Whether it is to
   be fixed before M27 is delivered, and how (a page's buffers kept by its shard, or fewer entries a step while cold).
+  Fixed since by the first and by a range's copy of each delta map held to what it can answer
+  ([Resolved #462](../../appendix/resolved/ordered-range-copy-held-to-its-answer.md)), a step's entries as many as
+  before.
 - **Item 463**, #446's turn kept for 500 ms by a scan that never asks again, so a principal asking each page under a new
   scan's identity is shed by its own shed scans: #446 was to be fixed before M27 is delivered, so this is too, unless
   the user decides otherwise.
