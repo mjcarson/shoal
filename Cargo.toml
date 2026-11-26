@@ -1,3 +1,7 @@
+# `profile-rustflags` lets the dev profile below compress its debug info without touching
+# .cargo/config.toml, whose rustflags every benchmark capture's provenance is judged by
+cargo-features = ["profile-rustflags"]
+
 [workspace]
 resolver = "2"
 
@@ -73,3 +77,11 @@ criterion = { version = "0.7", features = ["html_reports"] }
 [patch.crates-io]
 openraft = { path = "../openraft" }
 base2histogram = { path = "../base2histogram" }
+
+# a dev or test binary's debug info compressed by its linker: about four fifths of every test
+# binary is DWARF (449 MB of a 576 MB `scans`), and zlib takes it to 220 MB. The code is the same,
+# so a test runs as it did, and a panic's backtrace keeps its file and line. Never zstd: std's
+# backtrace cannot read zstd's sections and prints a frame's name without its line. Release builds
+# are untouched, so no benchmark's binary moves
+[profile.dev]
+rustflags = ["-Clink-arg=-Wl,--compress-debug-sections=zlib"]
