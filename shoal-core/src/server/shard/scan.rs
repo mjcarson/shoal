@@ -61,7 +61,7 @@ use crate::server::budget::{Budget, Permit, DRAW_WAIT};
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::{ReadWaits, ServerMsg};
 use crate::server::replication::{DataConfig, GroupMachine};
-use crate::server::scan_shares::{HeldBytes, ScanPrincipal, PRINCIPAL_HELD_SHARE};
+use crate::server::scan_shares::{GaveWay, HeldBytes, ScanPrincipal, PRINCIPAL_HELD_SHARE};
 use crate::server::scans::{OwedPage, PageWatch};
 use crate::server::faults;
 use crate::server::step_clock::{PolledCpu, StepPolls, StepTime};
@@ -630,6 +630,9 @@ pub struct ScanCall {
     /// Who the page is for, whose share of its host's scan class it takes
     /// ([F148](../../../../docs/src/features/scan-shares.md))
     pub principal: ScanPrincipal,
+    /// The scan the page is of, the same on every page of it, whose turn among its principal's scans
+    /// it takes a place in ([item 446](../../../../docs/src/appendix/resolved/scans-served-in-turn.md))
+    pub scan: Uuid,
     /// Who the page's waiting place is counted against: its principal, or on a node that
     /// authenticates nobody its connection ([Resolved #401](../../../../docs/src/appendix/resolved/anonymous-scan-share.md))
     pub holder: ScanPrincipal,
@@ -734,6 +737,8 @@ pub struct Scanned {
     pub watch: Option<Arc<PageWatch>>,
     /// Who the page was for, whose place in its shard's scan class goes back with the page's (F148)
     pub principal: ScanPrincipal,
+    /// The scan it was of, whose place goes back with it too (item 446)
+    pub scan: Uuid,
     /// The page's task's own cpu across its polls, in nanoseconds
     /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
     pub cpu_ns: u64,
@@ -2383,11 +2388,11 @@ where
                 } => return self.wait_for_copies(call, waits, failed, floors_refused),
             },
         };
-        // a shard reads a few scan pages at once and sheds the rest (F116), the principal shed
-        // counted as waiting for a place (F148)
+        // a shard reads a few scan pages at once and sheds the rest (F116), the principal and the
+        // scan shed counted as waiting for a place (F148, item 446)
         let now = Instant::now();
         if let Some(admits) = self.walks.full(WalkClass::Scan) {
-            self.walks.shares.shed(&call.principal, now);
+            self.walks.shares.shed(&call.principal, call.scan, now);
             return Err(WalkRefusal::shed(
                 ErrorCode::Shedding,
                 format!("this shard is reading {admits} scan pages already"),
@@ -2395,16 +2400,31 @@ where
             ));
         }
         // a free place, which the page's principal gives way to another waiting here that holds no
-        // more places than it, so one tenant's scans never take every place others ask for (F148)
-        if !self.walks.shares.admit(&call.principal, now) {
-            return Err(WalkRefusal::shed(
-                ErrorCode::Shedding,
-                format!(
-                    "{} holds its share of this shard's scan class while another principal waits for a place",
-                    call.principal
-                ),
-                super::walk::ShedCause::Share,
-            ));
+        // more places than it, so one tenant's scans never take every place others ask for (F148),
+        // and its scan to another of its principal's by the same rule, so the scan whose page just
+        // ended never takes back every place it frees from the scans shed beside it (item 446)
+        match self.walks.shares.admit(&call.principal, call.scan, now) {
+            Ok(()) => {}
+            Err(GaveWay::Share) => {
+                return Err(WalkRefusal::shed(
+                    ErrorCode::Shedding,
+                    format!(
+                        "{} holds its share of this shard's scan class while another principal waits for a place",
+                        call.principal
+                    ),
+                    super::walk::ShedCause::Share,
+                ));
+            }
+            Err(GaveWay::Turn) => {
+                return Err(WalkRefusal::shed(
+                    ErrorCode::Shedding,
+                    format!(
+                        "this shard's scan class gives its free place to another of {}'s scans, which waited for it longer",
+                        call.principal
+                    ),
+                    super::walk::ShedCause::Turn,
+                ));
+            }
         }
         // a tablet that holds nothing is finished here, by its table's counts, and read by no page
         let read: Vec<u16> = mine
@@ -2445,7 +2465,7 @@ where
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();
         let (reply, watch) = (call.reply, call.progress);
-        let principal = call.principal.clone();
+        let (principal, scan) = (call.principal.clone(), call.scan);
         let spawned = glommio::spawn_local_into(
             async move {
                 // the task's own cpu read across its polls alone, its waits for its walks never
@@ -2457,6 +2477,7 @@ where
                         outcome,
                         watch,
                         principal,
+                        scan,
                         cpu_ns,
                         ordered,
                     })))
@@ -2470,9 +2491,9 @@ where
                 task.detach();
                 Ok(())
             }
-            // never begun: its principal's place goes back as it was taken
+            // never begun: its principal's place, and its scan's, go back as they were taken
             Err(error) => {
-                self.walks.shares.release(&call.principal);
+                self.walks.shares.release(&call.principal, call.scan);
                 Err(WalkRefusal::new(
                     ErrorCode::Internal,
                     format!("the page's reads could not be started: {error}"),
@@ -2694,9 +2715,10 @@ where
         failed: BTreeSet<GroupId>,
         floors_refused: u64,
     ) -> Result<(), WalkRefusal> {
-        // a page its class could not take now is shed before it waits, its principal counted waiting
+        // a page its class could not take now is shed before it waits, its principal and its scan
+        // counted waiting
         if let Some(admits) = self.walks.full(WalkClass::Scan) {
-            self.walks.shares.shed(&call.principal, Instant::now());
+            self.walks.shares.shed(&call.principal, call.scan, Instant::now());
             return Err(WalkRefusal::shed(
                 ErrorCode::Shedding,
                 format!("this shard is reading {admits} scan pages already"),
@@ -2886,8 +2908,8 @@ where
         if let Some(ordered) = scanned.ordered.as_deref() {
             self.walks.count_index_steps(&ordered.steps);
         }
-        // and its principal's place with it (F148)
-        self.walks.shares.release(&scanned.principal);
+        // and its principal's place with it (F148), and its scan's (item 446)
+        self.walks.shares.release(&scanned.principal, scanned.scan);
         // a page its waiter gave up answers nobody, its draws dropping with it here (item 355)
         if scanned.watch.as_deref().is_some_and(PageWatch::is_abandoned) {
             self.walks.count_abandoned(WalkClass::Scan);
@@ -3449,6 +3471,8 @@ where
                         permit: Some(permit),
                         progress: Some(watch.clone()),
                         principal,
+                        // the scan its pages share a turn among its principal's by (item 446)
+                        scan: page.scan,
                         holder,
                         waited: None,
                     };

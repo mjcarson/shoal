@@ -1144,6 +1144,9 @@ where
             progress: None,
             // asked by this node of itself, in process (F148), which holds its own
             principal: scan_shares::ScanPrincipal::Internal,
+            // every page this node asks of itself one scan, as one principal's pages were before
+            // their scans took turns (item 446)
+            scan: uuid::Uuid::nil(),
             holder: scan_shares::ScanPrincipal::Internal,
             // and waiting on nothing yet (F152)
             waited: None,

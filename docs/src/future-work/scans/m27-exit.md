@@ -353,7 +353,7 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [443](../../appendix/resolved/ordered-index-paced-by-its-own-device.md) | An ordered page's index reads were paced by its archives' device | Resolved at `3b4d4916` |
 | [444](../../appendix/resolved/ordered-page-ends-short-when-paced.md) | An ordered page of whole rows never ended short for its device | Resolved at `3b4d4916` |
 | [445](../../appendix/resolved/scan-map-reads-paced-by-their-device.md) | A scan's reads of its table's map are paced by its archives' device | ~~Open, Low~~ Resolved before the exit again: a page's map reads take their map's own device's pace |
-| [446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn) | One principal's scans past a shard's places can starve | Open, Medium, reproduced and its test ignored |
+| [446](../../appendix/resolved/scans-served-in-turn.md) | One principal's scans past a shard's places can starve | ~~Open, Medium, reproduced and its test ignored~~ Resolved before the exit again: a scan gives a free place way to another of its principal's that waited longer |
 | [447](../../appendix/resolved/order-index-merges-strand-no-run.md) | A commit landing under an order index's merge stranded runs | Resolved at `1bb9593c` |
 | [448](../../appendix/resolved/order-index-merges-a-level-at-once.md) | An order index merges one stretch at a time, so commits pile up past a manifest's 256 runs | ~~Open, High, modelled~~ Resolved before the exit again: one merge a level at once, and a commit at a full manifest waits |
 | [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) | A device's cost a byte is taught by a lone small record's read, the index's reads teach nothing, and it holds every later scan | ~~Open, Medium~~ Resolved before the exit again: a read charged and taught the pages it reads, at least 4 KiB each, and the index's reads holding places |
@@ -388,7 +388,8 @@ M27 is delivered. These are put to the user:
   read of small rows: to fix before M27 is delivered, and then the side cluster's rounds again.
 - **Item 448**, the merges one at a time, which within hours at the exit's loads would refuse a declared table's commits
   and end its compactor on a shard: to fix within M27. Fixed since ([Resolved #448](../../appendix/resolved/order-index-merges-a-level-at-once.md)).
-- **Item 446**, scans past a shard's places: which of its two fixes.
+- **Item 446**, scans past a shard's places: which of its two fixes. The turn among a principal's scans, chosen with the
+  user on 2026-11-26 and built since ([Resolved #446](../../appendix/resolved/scans-served-in-turn.md)); the queue on the shard is [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard), not taken.
 - **Prediction 14**, the Zen1 hosts' preempted captures, M23's residual: record as missed.
 
 ## Limitations

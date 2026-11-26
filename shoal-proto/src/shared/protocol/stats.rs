@@ -2027,6 +2027,11 @@ pub struct ScanPageFigures {
     /// Of the pages shed, those whose principal's answered and unwritten pages held its share of the
     /// node's scan budget (F148)
     pub shed_held: u64,
+    /// Of the pages shed, those whose scan gave a free place of its shard's scan class way to another
+    /// of its principal's scans that waited longer
+    /// ([item 446](../../../../docs/src/appendix/resolved/scans-served-in-turn.md))
+    #[serde(default)]
+    pub shed_turn: u64,
     /// The read barriers a cluster's pages took, one a group a page named no floor for at `Quorum`
     /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
     pub barriers: u64,
@@ -2088,6 +2093,7 @@ impl ScanPageFigures {
         self.stalled += other.stalled;
         self.shed_share += other.shed_share;
         self.shed_held += other.shed_held;
+        self.shed_turn += other.shed_turn;
         self.barriers += other.barriers;
         self.barrier_hops += other.barrier_hops;
         self.barriers_failed += other.barriers_failed;

@@ -40,6 +40,13 @@ hold is counted by connection.
   holding no more places than its own, the one waiting longest first, in which case it gives the place way: shed
   `Shedding` by name, *holds its share of this shard's scan class while another principal waits for a place*, and
   counted as waiting itself. A principal's place is given back as its page ends, where the class's is.
+- **And among one principal's scans, by the same rule a level down**, since [Resolved #446](../appendix/resolved/scans-served-in-turn.md). A scan is known by
+  the identity every page of it carries (`ScanCall::scan`, the page's `scan`), and `FairShare` counts the places each
+  scan holds and the scans shed lately beside the principals. Once the principal's share lets a page take a free place,
+  its scan still gives the place way to another scan of the same principal waiting there with no more places than its
+  own, the one shed longest ago first: shed `Shedding` by name, *this shard's scan class gives its free place to another
+  of principal X's scans, which waited for it longer*. Before it, the scan whose page just ended asked again at once and
+  took back every place it freed, and the scans shed beside it waited out their patience.
 - **One principal's unwritten answers hold at most half the scan budget** (`PrincipalHolds`, the node's, and
   `HeldBytes`, an answer's). Each answer's draws are counted against its principal by a guard its body holds
   beside them, from its answer until its last frame is written or it is dropped. A page whose principal holds
@@ -49,7 +56,8 @@ hold is counted by connection.
   reserves what it will first draw against its principal as it is admitted, by one compare and swap that refuses it
   past the share, so pages being read count as answers waiting to be written do and a burst cannot pass the share.
 - **The figures say which**: `ScanPageFigures::shed_share` and `shed_held` count the pages shed for each, beside
-  `shed`, which counts every shed page as before.
+  `shed`, which counts every shed page as before, and since Resolved #446 `shed_turn` those shed for another of their
+  principal's scans' turn.
 
 ## Design choices
 
@@ -88,6 +96,7 @@ hold is counted by connection.
   older builds refuse, and nothing yet asks for unequal tenants.
 - **A queue of waiting pages, served in turn.** The node holds nothing between pages, and a client asks a shed
   page again; holding pages in a queue would hold their draws and their connections' places while they wait.
+  Looked at again for item 446, whose other direction it was, and filed as [O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard), not taken.
 
 ## Limitations
 
@@ -99,12 +108,15 @@ hold is counted by connection.
 - **An operator's walk of the scan class is attributed to nobody.** An admin walk asked as a scan's page (the
   bench's cluster driver) takes a place in its shard's class and carries no principal past its connection's
   start; it neither yields nor is yielded to. It is an admin's.
-- **A place may idle up to half a second** for a principal that was shed and then stopped asking.
-- **A principal is waiting only once it was shed**, so a class whose pages end together can pass to the principal
+- **A place may idle up to half a second** for a principal that was shed and then stopped asking, or a scan. And since
+  [Resolved #446](../appendix/resolved/scans-served-in-turn.md) a place freed while one principal's scans outnumber a shard's places idles until the scan it is
+  held for asks again, up to its shed wait of a quarter second at each handoff ([O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) would keep it busy).
+- **A principal is waiting only once it was shed**, and a scan too, so a class whose pages end together can pass to the principal
   that asks first, whole, and back again: on a loaded host two principals asking two pages each held the class in
   turns, both places at a time, and nothing was shed for a share. The turns are fair over time, since each is as
   likely to ask first; it is a principal asking more pages at once that the share holds back.
-- **A split scan's parts are one principal's**, sharing its share, as they should.
+- **A split scan's parts are one principal's**, sharing its share, as they should; each part is a scan of its own, so
+  since Resolved #446 they take turns with each other and the principal's other scans.
 - **No weights.** Every principal's share is equal.
 - **A cluster answers no client's scan before M25**, so a share across a cluster's nodes is M25's: each node shares
   its own, which is what a page reaches.
@@ -120,6 +132,9 @@ hold is counted by connection.
   refused.
 - **A principal yields only to one that waits**, shed at that shard within `FAIR_SHARE_WAIT`; a principal nobody
   contends with is never shed for its share.
+- **A scan's place is taken and given back with its principal's, and its turn is judged after its principal's share**
+  ([Resolved #446](../appendix/resolved/scans-served-in-turn.md)): a turn only ever hands a place to a scan of the same principal, and a scan yields only to
+  one of its principal's scans that waits.
 - **What an answer holds is counted against its principal by a guard its body holds** (`HeldBytes` in
   `AnswerHolds`), never by a pair of calls, so an answer dropped unwritten gives its bytes back too.
 - **The held share is judged before a page draws**, at its coordinator, ~~by what answers hold~~ by what answers and
@@ -146,10 +161,13 @@ tenant's is the share it gives up, by design.
 | `a_principal_that_stops_asking_waits_no_more` (`server::scan_shares`) | A principal that went away keeps a place idle for ever |
 | `a_principals_held_bytes_are_counted_until_its_answers_go` (`server::scan_shares`) | A principal's count drifts from what its answers hold, or a principal nothing holds is never forgotten |
 
+Since [Resolved #446](../appendix/resolved/scans-served-in-turn.md) the rows above name a scan, one a principal, and the scans' turns are that page's rows.
+
 ## Related
 
 - [W7](../future-work/scans/isolation.md#admission), whose later addition this is.
 - [F116](scan-admission.md), the scan class, and [F118](scan-budget.md), the budget, which this shares out.
 - [Resolved #380](../appendix/resolved/unread-scan-answers-bounded.md), whose larger half this is.
 - [Resolved #386](../appendix/resolved/scan-pages-held-to-the-bound.md), a connection's own bound.
+- [Resolved #446](../appendix/resolved/scans-served-in-turn.md), the same rule among one principal's scans.
 - [The *After M24* box](../future-work/scans/whats-left-todo.md#finishing-after-m24).

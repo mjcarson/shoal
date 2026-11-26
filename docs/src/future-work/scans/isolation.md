@@ -231,7 +231,8 @@ brings a stale copy current. A page past the count is refused `Shedding`, as a p
 count is today, and the driver backs off with jitter. A count a principal, so one tenant's scans
 cannot take every shard's class, is a later addition that changes no frame. ✅ Built after M24 as
 [F148](../../features/scan-shares.md) (2026-11-15): a shard's class is shared fairly among the principals that
-contend for it, a lone tenant keeping all of it, and one principal's answers waiting to be written hold at most
+contend for it, a lone tenant keeping all of it, and since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md)
+among one principal's scans by the same rule, and one principal's answers waiting to be written hold at most
 half the node's scan budget, each shed by name.
 
 ### Network

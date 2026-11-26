@@ -1106,10 +1106,9 @@ async fn ordered_scans_of_whole_rows_at_once() -> Result<(), TestError> {
 /// One principal's scans more than its shard's places are each served in turn: six scans of whole rows at once
 /// over a shard place each, their device held to a ceiling so every page ends short after a second's wait, all
 /// read every row with a patience of eight seconds, none starved by the scans that keep their places by asking
-/// again at once ([item 446](../../docs/src/appendix/known-issues.md)); ignored while item 446 is open, since it
-/// fails there by the starvation it reproduces
+/// again at once, since each scan gives a free place way to another of its principal's that waited longer
+/// ([Resolved #446](../../docs/src/appendix/resolved/scans-served-in-turn.md))
 #[tokio::test]
-#[ignore]
 async fn scans_past_a_shards_places_are_served_in_turn() -> Result<(), TestError> {
     let temp_dir = utils::test_dir();
     // six sensors' forty days, each row some 8 KiB, written at the node's own pace

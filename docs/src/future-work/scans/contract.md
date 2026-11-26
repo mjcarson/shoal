@@ -471,7 +471,7 @@ quarter of its link with nothing else on them, and what a read of small rows tau
 
 | What moved | How |
 | --- | --- |
-| M27's delivery | Waits on items 445, 446 and 448 to 451 fixed and O197 applied, then the exit run again on them ([the record](m27-exit.md#before-m27-is-delivered)); 445, 448, 449, [450](../../appendix/resolved/ordered-index-steps-counted.md), [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) and [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) done since |
+| M27's delivery | Waits on items 445, 446 and 448 to 451 fixed and O197 applied, then the exit run again on them ([the record](m27-exit.md#before-m27-is-delivered)); 445, [446](../../appendix/resolved/scans-served-in-turn.md), 448, 449, [450](../../appendix/resolved/ordered-index-steps-counted.md), [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) and [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) done since |
 | A scan's pace | Proposed to give way: a request names its latency level, Critical, Standard or Bulk, a scan at Bulk taking whatever the others leave and held to a floor only while they are there ([W43](latency-levels.md)); not built, and not to be built before Q63 is settled |
 | Q63 | Opened, before M40, [X43](spikes.md#x43-latency-levels-priced)'s and the user's to settle |
 

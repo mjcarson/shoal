@@ -1978,6 +1978,11 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_declared_tables
 cargo test -p shoal --test ordered_pages -- an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on \
     an_ordered_page_its_device_holds_back_ends_short
 cargo test -p shoal --test tablet_walk a_scans_map_reads_are_paced_by_the_device_the_map_lies_on
+# and one principal's scans past a shard's places served in turn (Resolved #446): a scan, known by the identity its pages
+# carry, gives a free place way to another of its principal's waiting with no more places, F148's share a level down, a
+# shed for it counted as `shed_turn`; the share's model, and six ordered scans of whole rows over one place a shard
+cargo test -p shoal-core --lib scan_shares
+cargo test -p shoal --test ordered_pages scans_past_a_shards_places_are_served_in_turn
 # and what a device's scans teach it (Resolved #449): every scan read charged to its pace and taught by the whole blocks
 # it touches, each the larger of its map's alignment and 4 KiB (`DEVICE_BLOCK`), a wave's second of pace counted in
 # them, and an ordered page's index reads holding places among its device's scan reads (`RangeRead::read_through`).

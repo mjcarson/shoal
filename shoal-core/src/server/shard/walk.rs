@@ -644,6 +644,10 @@ pub enum ShedCause {
     /// Its principal held its share of its shard's scan class while another waited
     /// ([F148](../../../../docs/src/features/scan-shares.md))
     Share,
+    /// Its scan held as many places of its shard's scan class as another scan of its principal that
+    /// waited longer, whose turn the free place was
+    /// ([item 446](../../../../docs/src/appendix/resolved/scans-served-in-turn.md))
+    Turn,
 }
 
 impl WalkRefusal {
@@ -1103,10 +1107,15 @@ impl Walks {
             self.client.shed_share += 1;
             return;
         }
+        // and one shed for another of its principal's scans' turn too (item 446)
+        if refusal.shed == Some(ShedCause::Turn) {
+            self.client.shed_turn += 1;
+            return;
+        }
         let figures = self.class_figures(class);
         match refusal.shed {
             Some(ShedCause::Full) => figures.shed_full += 1,
-            Some(ShedCause::Budget | ShedCause::Share) => (),
+            Some(ShedCause::Budget | ShedCause::Share | ShedCause::Turn) => (),
             None => figures.refused += 1,
         }
     }

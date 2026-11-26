@@ -503,7 +503,7 @@ missed on its disks, and what a read of small rows teaches a device holds every 
 ([item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md), since resolved).
 The exit fixed items 443, 444 and 447 on the way and filed 445, 446, 448 and 449 to 451. **Decided with the user the
 same day**: every one of those six is fixed and O197 applied before M27 is delivered, and the exit is run again on them (items
-445, 448, 449, [450](../../appendix/resolved/ordered-index-steps-counted.md) and [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) fixed and [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) applied since, a step of an ordered page's partitions one walk in the index's order);
+445, [446](../../appendix/resolved/scans-served-in-turn.md), 448, 449, [450](../../appendix/resolved/ordered-index-steps-counted.md) and [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) fixed and [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) applied since, a step of an ordered page's partitions one walk in the index's order);
 and a scan's pace is to be replaced by latency levels a request names ([M40](#m40-latency-levels-a-request-names)),
 planned and not yet built.
 
@@ -521,7 +521,7 @@ continuation, on the layout X22 chose ([W9](bucket-listing.md#the-ordered-listin
 **Proposed 2026-11-22, with the user, not to be built yet.** The number continues the book's sequence: M29 to M39 are
 the volumes' and the filesystem's. **Closed before it.** Q63, by [X43](spikes.md#x43-latency-levels-priced) and design
 ([W43](latency-levels.md)), with the user. **Needs** M27's fixes of items
-[446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn)
+[446](../../appendix/resolved/scans-served-in-turn.md) (resolved)
 and [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) (resolved):
 places by level are served in turn, and the floor is F128's share with its cost learned right.
 

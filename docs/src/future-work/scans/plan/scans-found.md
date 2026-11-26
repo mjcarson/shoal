@@ -347,6 +347,44 @@ nodes:
     description:
       why: "mimalloc returns a thread's freed memory once its 100 ms delay passes, every range due at once, which on a loaded lab shard was 24 to 55 bursts past 100 µs in 42 s, up to 3.7 ms, inside whatever poll freed, the order index's reap and sync among them."
       what: "A node returns freed memory without holding a shard's poll for milliseconds, by a purge it schedules between polls, smaller bursts, MADV_FREE or mimalloc v3, measured on its resident set beside the cell; M27's first step's last run had it off."
+  - id: "O198"
+    title: "O198 A page past a shard's scan places waits on the shard"
+    optional: true
+    needs: ["I446"]
+    docs: ["../../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard"]
+    description:
+      why: "Since item 446's fix a place freed while one principal's scans outnumber a shard's places is held for the scan shed longest ago, idle until that scan asks again, up to a 250 ms shed wait at every handoff."
+      what: "A page that finds its shard's scan class full waits on the shard, its first draw given back, and starts as a place frees, so no place idles between turns; taken only once the idle places are measured costing a scan's rate."
+  - id: "I456"
+    title: "Item 456: a disk's first apply batch after cheap applies runs many bounds long"
+    docs: ["../../../appendix/known-issues.md#456-a-disks-apply-batch-is-sized-by-what-its-last-applies-cost-so-the-first-batch-after-they-cost-more-runs-many-bounds-long"]
+    description:
+      why: "A rotational slice sizes a batch by what its last applies cost, so after cheap applies its next batch takes up to 128 and runs whole: on the Optane 64 applies ran 658 ms against a 50 ms bound, a read waiting 628 ms."
+      what: "A batch of applies is held to its bound however cheap the applies before it were, and the test judges the bound rather than the device under it."
+  - id: "I457"
+    title: "Item 457: a devices test of a disk whose kernel names no cache reads the host's disk"
+    docs: ["../../../appendix/known-issues.md#457-a-devices-test-of-a-disk-whose-kernel-names-no-cache-starts-it-on-a-filesystem-the-claim-probes"]
+    description:
+      why: "A test's disk facts that name no write cache leave it to the kernel, so on XFS over the Optane, which reports `write through`, the disk meant to be refused as `write cache is unknown` starts."
+      what: "A test can say the kernel names no cache, and `rotational_device_with_its_cache_on_is_refused` passes whatever disk its directory is on."
+  - id: "I458"
+    title: "Item 458: the failed-rotation test finds the start's rotated log gone on XFS"
+    docs: ["../../../appendix/known-issues.md#458-the-failed-rotation-test-finds-the-starts-own-rotated-log-gone-between-its-two-reads-on-xfs"]
+    description:
+      why: "`a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is` reads a rotated log the start left, gone by its second read, on the Optane's XFS, so it fails there and passes on btrfs."
+      what: "What took the start's rotated log is known, and the test judges only what its failed rotation left."
+  - id: "I459"
+    title: "Item 459: a killed member never seen down with the fixture's storage on the Optane"
+    docs: ["../../../appendix/known-issues.md#459-maintenance_suspends_automatic_removal-never-sees-its-killed-member-down-with-its-storage-on-the-optane"]
+    description:
+      why: "`maintenance_suspends_automatic_removal` kills node one and node zero still saw it `up` after 30 s, with the fixture's storage on the Optane's XFS, twice; on btrfs it passes in 17 s."
+      what: "Why node zero's detector never judged the killed member down there is known from its children's logs, and fixed or the row made to wait on what it needs."
+  - id: "I460"
+    title: "Item 460: shoaladm's metadata test assumes a target directory named target"
+    docs: ["../../../appendix/known-issues.md#460-shoaladms-metadata-test-assumes-a-target-directory-named-target"]
+    description:
+      why: "`project::tests::cargo_metadata_is_read` asserts the target directory is named `target`, so it fails under any `CARGO_TARGET_DIR` of another name, such as `/optane/shoal-target`."
+      what: "The test asserts the directory `CARGO_TARGET_DIR` names where it is set, and passes under any target directory."
 ---
 # Found on the way, any time
 

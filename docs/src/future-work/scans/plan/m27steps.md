@@ -282,13 +282,14 @@ nodes:
       - integration: { text: "A scan's page over archives on another device takes every byte of its map's reads from its maps' own device's pace, and nothing else of it", test: "shoal/tests/tablet_walk.rs::a_scans_map_reads_are_paced_by_the_device_the_map_lies_on", status: met }
   - id: "I446"
     title: "Item 446: one principal's scans past a shard's places can starve"
+    status: done
     needs: ["F148"]
-    docs: ["../../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn"]
+    docs: ["../../../appendix/resolved/scans-served-in-turn.md"]
     description:
       why: "A page that finds its shard's scan places taken is shed at once and its scan waits up to 250 ms, while a scan whose page just ended asks again at once and takes the place back: M27's exit's sixteen ordered scans at once went sixty seconds without a page."
-      what: "Pages past a shard's places served in turn, queued in the order they came or a freed place held for the scan shed longest ago, the choice the fix's to put to the user. To be fixed before M27 is delivered, as the user decided on 2026-11-22."
+      what: "A freed place is held for the scan of its principal shed longest ago: a scan, known by the identity its pages carry, gives a free place way to another of its principal's waiting with no more places, F148's share a level down, as the user chose on 2026-11-26. Fixed before M27 is delivered, as the user decided on 2026-11-22."
     acceptance:
-      - integration: { text: "Six ordered scans of whole rows at once over one place a shard all read every row within a patience of 8 s", test: "shoal/tests/ordered_pages.rs::scans_past_a_shards_places_are_served_in_turn", status: unmet }
+      - integration: { text: "Six ordered scans of whole rows at once over one place a shard all read every row within a patience of 8 s", test: "shoal/tests/ordered_pages.rs::scans_past_a_shards_places_are_served_in_turn", status: met }
   - id: "I447"
     title: "Item 447: a commit that landed while an order index merged stranded runs"
     status: done

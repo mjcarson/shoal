@@ -35,7 +35,7 @@ waits. What does not give way is the device and the link.
 | An object executor's cpu | Three queues at a 100 µs goal; a rebuild, a move and a scrub wait for their slice's foreground and recovery | Partly |
 | A device | F119's ceiling, its trickle while a foreground read is in flight, F128's share of busy time, sixteen scan reads in flight | **No** |
 | A link | F147's quarter of the link, set on each socket by `SO_MAX_PACING_RATE` | **No** |
-| A shard's places and the scan budget | Two scan pages in flight a shard, drawn in turn, shares by principal ([F148](../../features/scan-shares.md)) | Yes, though a shed page is not served in turn ([item 446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn)) |
+| A shard's places and the scan budget | Two scan pages in flight a shard, drawn in turn, shares by principal ([F148](../../features/scan-shares.md)) | Yes, ~~though a shed page is not served in turn~~ a freed place held for the scan of its principal shed there longest ago since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md) |
 
 ## glommio's rings and queues, read for this
 
@@ -153,7 +153,8 @@ doubling the cell's read p99, so that case is X43's too.
 ### Places and memory
 
 A shard's scan places are kept by level, so a Standard scan never waits for a place behind Bulk pages, and within a
-level a page past the places waits in turn (item 446's fix). The scan budget's draws are served in turn by level, then
+level a freed place goes to the scan shed there longest ago, as item 446's fix gives it among one principal's scans
+([Resolved #446](../../appendix/resolved/scans-served-in-turn.md)). The scan budget's draws are served in turn by level, then
 by arrival.
 
 ### The object store
@@ -218,7 +219,7 @@ link's gate sets a socket's pace at most once a millisecond. Critical's task que
 
 [Item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) (resolved),
 since the floor is F128's share and its cost must be right, and
-[item 446](../../appendix/known-issues.md#446-one-principals-scans-past-a-shards-places-can-starve-a-shed-page-is-not-served-in-turn),
+[item 446](../../appendix/resolved/scans-served-in-turn.md) (resolved),
 since places by level are served in turn. Both are among M27's fixes.
 
 ## How it would be measured

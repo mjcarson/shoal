@@ -6540,3 +6540,15 @@ committed, the test's own race ([Tests That Fail Under Load](flaky-tests.md#left
 reads its step's small records in a few runs, short of the mebibyte a cost is learned from, which is the point of O197.
 
 
+
+### O198. A page past a shard's scan places waits on the shard
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found fixing [item 446](resolved/scans-served-in-turn.md) (2026-11-26), whose other direction it was. The user chose the turn among a principal's scans instead |
+| **Impact** | **Not measured.** Since item 446's fix, a place freed while one principal's scans outnumber a shard's places is held for the scan shed longest ago, and others are shed meanwhile. It is idle until that scan asks again, up to its shed wait of 250 ms (`SHED_WAIT_MAX`) at every handoff: about a tenth of a place on pages of a second, as a device's share holds a scan to, and more on short pages. A page held on the shard and started as a place frees would leave no place idle |
+| **Difficulty** | Moderate. A page that finds its class full waits on its shard's loop, in the order the turns choose, and starts as a place frees. A queued page has drawn its first chunk of the scan budget, up to a mebibyte by default (`SCAN_DEFAULT_ANSWER_BYTES`). It gives that draw back while it waits and draws it again off the loop once its place is held, as a cluster's page waiting on its floors does ([F152](../features/cluster-scan-pages.md)). Its deadline counts from its place and its waiter's patience is renewed. Past the queue's bound a page is shed as now, and the turns hold the queue's door as they hold the class's |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | State a page held on every shard, each a principal's waiting places bounded as F152's waits are ([Resolved #405](resolved/scan-waits-shared.md)), and a cancel or a connection's end that has to find a queued page. Taken only once a measurement shows the idle places costing a scan's rate |
+| **Benchmark** | More scans than a shard's places, at short pages and at paced ones: `scans_past_a_shards_places_are_served_in_turn` (`shoal/tests/ordered_pages.rs`) timed, and the bench's scans at `--scan-streams` past a shard's `scans.pages_in_flight` |
