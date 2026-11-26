@@ -352,13 +352,24 @@ nodes:
       - unit: { text: "An index step counts among its own kind's and every step's, kept by shard, and figures from before read as none", test: "shoal-proto/src/shared/protocol/stats.rs::an_index_step_is_counted_beside_captures_and_encodes", status: met }
   - id: "I455"
     title: "Item 455: an ordered page of entries' index step that places a chunk can hold its core past 100 µs"
+    status: done
     needs: ["F166"]
-    docs: ["../../../appendix/known-issues.md#455-an-ordered-page-of-entries-index-step-that-places-a-chunk-can-hold-its-core-past-100-µs"]
+    docs: ["../../../appendix/resolved/ordered-chunks-placed-apart.md"]
     description:
       why: "A step that fills a 64 KiB chunk of entries serializes and places it before it offers its core up, about 48 µs beside the step's own 50, so resident pages' steps pass W12's 100 µs, which item 450's figures now count."
-      what: "No step of an ordered page of entries holds its core past 100 µs for its chunk: a chunk placed in a step of its own, or chunks and steps small enough together."
+      what: "Each chunk of an ordered page's entries is placed in a step of its own after the core is offered up, the page's last among them; a chunk is half a step's bytes, its root serialized into a buffer reserved at its size and drawn once; chosen with the user on 2026-11-26."
     acceptance:
-      - integration: "An ordered read of resident entries takes no index step past 100 µs on its own cpu for a chunk's placement"
+      - integration: { text: "An ordered read of resident entries takes no index step past 100 µs on its own cpu for a chunk's placement", test: "shoal/tests/ordered_steps.rs::a_chunks_placement_is_a_step_of_its_own", status: met }
+      - unit: { text: "A chunk's root is serialized into the buffer reserved at its size, never grown, its bytes an owned chunk's", test: "shoal-core/src/server/tables/walk/ordered.rs::a_chunks_root_is_never_grown", status: met }
+  - id: "I461"
+    title: "Item 461: an ordered page of entries' step of 256 entries can hold its core past 100 µs on its own cpu"
+    needs: ["I455"]
+    docs: ["../../../appendix/known-issues.md#461-an-ordered-page-of-entries-step-of-256-entries-can-hold-its-core-past-100-µs-on-its-own-cpu"]
+    description:
+      why: "A step's range read and its hand-out of 256 entries, each copied into two owned vectors and cloned twice more, passed 100 µs on its own cpu nine times in 48 reads on europa, placing nothing."
+      what: "No step of an ordered page of entries holds its core past 100 µs on its own cpu for its own work: its hand-out made cheaper, or its entries fewer."
+    acceptance:
+      - integration: "An ordered read of entries takes no index step past 100 µs on its own cpu, resident or after a restart"
   - id: "I451"
     title: "Item 451: the bench records an ordered page with no time, under its client's first member"
     status: done

@@ -451,6 +451,17 @@ where
     body.place(placed, permit, budget, steps, given_up).await
 }
 
+/// What a chunk of a root's bytes holds of the scan budget once it is in a page's body: its root, its head, and
+/// its padding at most, which a chunk drawn by it before it is made draws once
+/// ([item 455](../../../../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md))
+///
+/// # Arguments
+///
+/// * `root` - The bytes its root comes to
+pub(super) fn held_bytes(root: u64) -> u64 {
+    root + CHUNK_HEAD_LEN as u64 + 16
+}
+
 /// A chunk made and about to be placed into a page's body: its root, and what its head says of it
 pub(super) struct Chunk<'a> {
     /// Its root, serialized
@@ -498,7 +509,7 @@ impl RowsBody {
             kind,
         } = chunk;
         // what it drew past what it came to goes back, and what it came to past its draw is drawn
-        let held = root.len() as u64 + CHUNK_HEAD_LEN as u64 + 16;
+        let held = held_bytes(root.len() as u64);
         let mut more = None;
         if held > permit.bytes() {
             match budget.draw_until(held - permit.bytes(), DRAW_WAIT, given_up).await {

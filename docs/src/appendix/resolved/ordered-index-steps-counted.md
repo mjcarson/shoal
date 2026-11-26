@@ -55,9 +55,11 @@ exit's captures and the page's source (2026-11-22).
   work it was. This is what [todos](../todos.md#the-scan-queues-steps-timed) named as the way ("counting each poll as
   a step").
 - In `PageTask::read_ordered` each step is one such future: its checks, its range read, the page's work and the
-  index's pace and, for a page of entries, its entries handed out into chunks and its resume. Where a page of entries
+  index's pace and, for a page of entries, its entries handed out into chunks and its resume. ~~Where a page of entries
   ends in the step, its last chunk is placed inside the same future (`place_last`), so the hold that ends the page is
-  one step and is never split in two. A page of whole rows walks its step's partitions after the future, and their
+  one step and is never split in two.~~ Since [Resolved #455](ordered-chunks-placed-apart.md) every chunk, the page's last among them, is placed in a step of
+  its own after the core is offered up, each such step one more future of the same kind, so no hold both reads a range
+  and places a chunk. A page of whole rows walks its step's partitions after the future, and their
   steps are counted on the loop as captures and encode steps, as before.
 - `faults::stretch_step(StepKind::Index)` lengthens the hold that read the step's range, for a test.
 
@@ -98,8 +100,8 @@ So the clock is 1.4 to 2.5% of a resident step and 2.4 to 8% of one reading the 
 pages split a step into more holds: 5 to 15 ns an entry. And a resident page's steps do pass 100 µs. A throwaway
 timer around each chunk's placement inside a step, not kept, measured 144 placements of about 1,425 entries each at
 47.8 µs on average and 117 µs at most: a step that fills a chunk serializes and places it before it offers its core
-up, and runs to about 100 µs. That is filed as
-[item 455](../known-issues.md#455-an-ordered-page-of-entries-index-step-that-places-a-chunk-can-hold-its-core-past-100-µs).
+up, and runs to about 100 µs. That was filed as item 455, since fixed
+([Resolved #455](ordered-chunks-placed-apart.md)).
 
 ## Alternatives rejected
 
@@ -112,7 +114,9 @@ up, and runs to about 100 µs. That is filed as
   answers, which are not the index's, and a poll runs on past an offer that nothing took, so several steps of the
   index would be timed as one hold.
 - **The last chunk placed after the step, as before.** Its placement follows the step's last poll on the core with
-  nothing between, so timing it apart would split one hold into two shorter steps and hide the longer.
+  nothing between, so timing it apart would split one hold into two shorter steps and hide the longer. ~~Rejected
+  outright~~ Taken since [Resolved #455](ordered-chunks-placed-apart.md), with the core offered up between the two: with an offer between them they are two
+  holds, which is what makes them two steps.
 - **Every ordered page counted once in `pages`.** A page of whole rows is counted by its walks, and counting it again
   would count it twice. A class's pages count reading units, and a page of entries' read of its index is its one.
 - **A page of entries' entries among the class's `partitions`.** An entry names a partition but hands none out.
@@ -122,8 +126,10 @@ up, and runs to about 100 µs. That is filed as
 ## Invariants to uphold
 
 - **Everything a step of the index does on the page's task, but a page of whole rows' walks, is inside the future
-  whose polls are its steps.** Work moved out of it holds the core untimed. A page of entries' last chunk is placed
-  inside the step that ends the page.
+  whose polls are its steps.** Work moved out of it holds the core untimed. ~~A page of entries' last chunk is placed
+  inside the step that ends the page.~~ A chunk of entries, the page's last among them, is placed in a future of the
+  same kind of its own, and only after the core is offered up ([Resolved #455](ordered-chunks-placed-apart.md)): never moved out of every future, and never
+  timed apart without an offer between.
 - **A step clock is started and stopped inside one poll** (`StepPolls`), so it never spans a wait.
 - **An index step is counted once, among every step and among its kind's, from one sample**, so the three kinds' steps
   are `steps`.
@@ -141,8 +147,9 @@ up, and runs to about 100 µs. That is filed as
   scan's page over tablets that hold nothing counts no walk. Its index step is counted.
 - **A step split by a wait counts what it looked at and handed out in the hold that did it**: a step that waited for
   an index page counts its keys in the hold its range ended in.
-- **Index steps that place a chunk pass 100 µs**, measured in process above
-  ([item 455](../known-issues.md#455-an-ordered-page-of-entries-index-step-that-places-a-chunk-can-hold-its-core-past-100-µs)).
+- ~~**Index steps that place a chunk pass 100 µs**, measured in process above
+  (item 455).~~
+  Fixed since: every chunk is placed in a step of its own ([Resolved #455](ordered-chunks-placed-apart.md)).
 - **No lab figure yet.** [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the
   index steps on the lab for the first time, and its ordered entries' rate with the clock in it.
 
@@ -168,5 +175,4 @@ up, and runs to about 100 µs. That is filed as
   steps.
 - [M27's exit](../../future-work/scans/m27-exit.md), which found it, and
   [item 451](ordered-pages-recorded-by-tablet.md), found beside it.
-- [Item 455](../known-issues.md#455-an-ordered-page-of-entries-index-step-that-places-a-chunk-can-hold-its-core-past-100-µs),
-  what the figures found.
+- [Resolved #455](ordered-chunks-placed-apart.md), what the figures found.

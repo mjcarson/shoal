@@ -2041,6 +2041,11 @@ cargo test -p shoal-core --lib -- each_poll_of_a_future_is_a_step a_nodes_scan_s
 cargo test -p shoal-proto --lib -- an_index_step_is_counted_beside_captures_and_encodes an_ordered_page_is_counted_by_its_end
 SHOAL_ORDERED_DIR=/optane/i450 taskset -c 12-15 cargo test --release -p shoal --test ordered_steps -- --ignored --nocapture \
     what_an_index_step_costs
+# and each chunk of an ordered page's entries placed in a step of its own after the core is offered up, its root serialized
+# into a buffer reserved at its size and drawn once (Resolved #455): `faults::stretch_chunk_places` holds every placement as
+# `stretch_steps` holds a step's range read, and no index step holds both
+cargo test -p shoal --test ordered_steps a_chunks_placement_is_a_step_of_its_own
+cargo test -p shoal-core --lib a_chunks_root_is_never_grown
 # M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
 # target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off
@@ -2741,7 +2746,9 @@ go through `shoal`.**
     [Resolved #450](docs/src/appendix/resolved/ordered-index-steps-counted.md) an ordered page's steps of its index,
     on its page's task, are a third kind (`indexes`): **each step is one future each of whose polls is a step
     (`StepPolls`), its clock started and stopped inside the poll, and everything the step does but a page of whole
-    rows' walks is inside it, a page of entries' last chunk placed in the step that ends it**; a page of entries is one
+    rows' walks is inside it, ~~a page of entries' last chunk placed in the step that ends it~~ every chunk of entries,
+    the page's last among them, placed in a step of its own after the core is offered up, never beside a range's read**
+    ([Resolved #455](docs/src/appendix/resolved/ordered-chunks-placed-apart.md)); a page of entries is one
     of its class's `pages`, which no walk counts. Since item 353 a long
     step's page faults and switches are read from its thread's counters outside its clock, **the
     stop's read only past 100 µs by the wall**, and a node keeps its scan steps by shard beside each

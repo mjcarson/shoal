@@ -357,8 +357,10 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [447](../../appendix/resolved/order-index-merges-strand-no-run.md) | A commit landing under an order index's merge stranded runs | Resolved at `1bb9593c` |
 | [448](../../appendix/resolved/order-index-merges-a-level-at-once.md) | An order index merges one stretch at a time, so commits pile up past a manifest's 256 runs | ~~Open, High, modelled~~ Resolved before the exit again: one merge a level at once, and a commit at a full manifest waits |
 | [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) | A device's cost a byte is taught by a lone small record's read, the index's reads teach nothing, and it holds every later scan | ~~Open, Medium~~ Resolved before the exit again: a read charged and taught the pages it reads, at least 4 KiB each, and the index's reads holding places |
-| [450](../../appendix/resolved/ordered-index-steps-counted.md) | An ordered page of entries is counted in no scan class's pages or steps | ~~Open, Low~~ Resolved before the exit again: a page of entries one of its class's pages, and each hold of its core by a step of its index a step of a kind of its own; its timing found [item 455](../../appendix/known-issues.md#455-an-ordered-page-of-entries-index-step-that-places-a-chunk-can-hold-its-core-past-100-µs) |
+| [450](../../appendix/resolved/ordered-index-steps-counted.md) | An ordered page of entries is counted in no scan class's pages or steps | ~~Open, Low~~ Resolved before the exit again: a page of entries one of its class's pages, and each hold of its core by a step of its index a step of a kind of its own; its timing found [item 455](../../appendix/resolved/ordered-chunks-placed-apart.md) |
 | [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) | The bench records an ordered page with no time, under its client's first member | ~~Open, Low~~ Resolved before the exit again: each page its tablets read recorded under the member that answered it, and no client page given a time |
+| [455](../../appendix/resolved/ordered-chunks-placed-apart.md) | An ordered page of entries' index step that places a chunk can hold its core past 100 µs | Found by item 450's timing; resolved before the exit again: each chunk placed in a step of its own after the core is offered up, its root serialized into a buffer reserved at its size |
+| [461](../../appendix/known-issues.md#461-an-ordered-page-of-entries-step-of-256-entries-can-hold-its-core-past-100-µs-on-its-own-cpu) | An ordered page of entries' step of 256 entries can hold its core past 100 µs on its own cpu | Open, Low on europa: found by item 455's attribution, a step's own work at most once a read |
 
 [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone), an ordered page
 of whole rows walking each partition alone, was measured here for the first time.
@@ -391,6 +393,9 @@ M27 is delivered. These are put to the user:
 - **Item 446**, scans past a shard's places: which of its two fixes. The turn among a principal's scans, chosen with the
   user on 2026-11-26 and built since ([Resolved #446](../../appendix/resolved/scans-served-in-turn.md)); the queue on the shard is [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard), not taken.
 - **Prediction 14**, the Zen1 hosts' preempted captures, M23's residual: record as missed.
+- **Item 461**, a step of 256 entries past 100 µs on its own cpu at most once a read on europa, found by
+  [Resolved #455](../../appendix/resolved/ordered-chunks-placed-apart.md)'s attribution once no step placed a chunk:
+  whether to fix it before M27 is delivered, and how (a cheaper hand-out, or fewer entries a step).
 
 ## Limitations
 

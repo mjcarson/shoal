@@ -1255,6 +1255,46 @@ pub fn stretch_step(kind: crate::shared::protocol::stats::StepKind) {
     }
 }
 
+/// Whether a test lengthens an ordered page's placements of its chunks, so the check costs one load until it does
+static CHUNK_PLACES_STRETCHED: AtomicBool = AtomicBool::new(false);
+
+/// How an ordered page's placement of a chunk of its entries is lengthened, if it is
+static CHUNK_PLACE_STRETCH: Mutex<Option<(std::time::Duration, Stretch)>> = Mutex::new(None);
+
+/// Lengthen every ordered page's placement of a chunk of its entries, after its draw and before it is serialized,
+/// or stop ([item 455](../../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md))
+///
+/// Beside [`stretch_steps`] of the index's kind, which lengthens the hold that read a step's range, a test sees
+/// whether a range's read and a chunk's placement ever share a step. Process wide, as every stretch is.
+///
+/// # Arguments
+///
+/// * `stretch` - How long and how, none to stop
+pub fn stretch_chunk_places(stretch: Option<(std::time::Duration, Stretch)>) {
+    // the stretch first, then whether it is set, so no placement reads the flag without it
+    let mut held = CHUNK_PLACE_STRETCH.lock().unwrap_or_else(PoisonError::into_inner);
+    *held = stretch;
+    CHUNK_PLACES_STRETCHED.store(held.is_some(), Ordering::Release);
+}
+
+/// Lengthen a chunk's placement as a test asked: nothing, at one load, unless one did
+pub fn stretch_chunk_place() {
+    // nothing stretched: one load
+    if !CHUNK_PLACES_STRETCHED.load(Ordering::Acquire) {
+        return;
+    }
+    let stretch = *CHUNK_PLACE_STRETCH.lock().unwrap_or_else(PoisonError::into_inner);
+    match stretch {
+        // on the thread's own cpu until it has spent the time
+        Some((time, Stretch::Spin)) => spin_on_cpu(u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)),
+        // off its cpu, as a preemption holds it
+        Some((time, Stretch::Sleep)) => std::thread::sleep(time),
+        // on its cpu in the kernel, a page fault at a time
+        Some((_, Stretch::Touch(bytes))) => touch_fresh_pages(bytes),
+        None => (),
+    }
+}
+
 /// Whether a test lengthens any timed part of a capture, so the check costs one load until it does
 static CAPTURE_PARTS_STRETCHED: AtomicBool = AtomicBool::new(false);
 

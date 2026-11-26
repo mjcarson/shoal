@@ -51,8 +51,10 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   device its maps lie on since [Resolved #443](../appendix/resolved/ordered-index-paced-by-its-own-device.md): the
   archives' device paced it, a disk's share for an SSD's reads), each
   removal it passed over 64 bytes of work, and every step offering its core up (Resolved #438). Entries are
-  gathered into chunks of a step's bytes, each drawn from the scan budget before it is made
-  (`tables/walk/ordered.rs`). For whole rows ~~each entry's partition is walked alone, a walk of the one key~~ since
+  gathered into chunks of ~~a step's bytes~~ half a step's bytes since
+  [Resolved #455](../appendix/resolved/ordered-chunks-placed-apart.md) (`CHUNK_BYTES`), each drawn from the scan
+  budget once before it is made (`tables/walk/ordered.rs`), placed in a step of its own after the core is offered up,
+  and its root serialized into a buffer reserved at its size. For whole rows ~~each entry's partition is walked alone, a walk of the one key~~ since
   [O197](../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) a step's
   partitions are one walk of their keys, named in the index's order (`Within::Named`, [a walk of named
   keys](tablet-walk.md#a-walk-of-named-keys)). It goes through the same walk, pacing, budget and floors as any scan
@@ -124,8 +126,10 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   read.
 - **Everything a step passed over is the page's work, and every step offers its core up** (Resolved #438).
 - **Everything a step of the index does on the page's task, but a page of whole rows' walks, is inside the future
-  whose polls are its steps**, a page of entries' last chunk placed among it, so no hold of the core goes untimed
-  and none is split in two ([item 450](../appendix/resolved/ordered-index-steps-counted.md)).
+  whose polls are its steps**, ~~a page of entries' last chunk placed among it~~ every chunk of entries placed in a
+  future of its own after the core is offered up (Resolved #455), so no hold of the core goes untimed, none is split
+  in two ([item 450](../appendix/resolved/ordered-index-steps-counted.md)), and none both reads a range and places a
+  chunk.
 - **The index's reads take the pace of the device the index lies on, beside its maps**, never its archives' device's
   (Resolved #443), and **a page's waits for its devices are summed across its walks and its index**, which it ends
   short past (Resolved #444).
@@ -143,7 +147,8 @@ pages, and no partition (`a_covering_page_reads_no_partition` holds it to none).
 entry~~ costs a walk a step of 32 entries since O197, whose figures are on its entry. Their figures on the lab are taken
 at M27's exit, and again at its exit on its fixes. Each hold of a page's core by a step of its index is timed since
 [item 450](../appendix/resolved/ordered-index-steps-counted.md), a step clock's three system calls a hold, whose
-cost beside a step is on that page.
+cost beside a step is on that page. Since [Resolved #455](../appendix/resolved/ordered-chunks-placed-apart.md) a
+chunk's placement is a step of its own, 21 µs on europa on average and 60 at most, and a resident step 32 to 35 µs.
 
 ## Tests
 

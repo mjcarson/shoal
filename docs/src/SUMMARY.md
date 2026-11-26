@@ -761,6 +761,7 @@
   - [451. The bench's client pages timed by nothing](appendix/resolved/ordered-pages-recorded-by-tablet.md)
   - [452. The `hotpath` build's attribute on a constant](appendix/resolved/hotpath-attribute-on-its-impl.md)
   - [454. An ordered page shed at a chunk ended by its deadline](appendix/resolved/ordered-page-shed-ends-by-its-budget.md)
+  - [455. An ordered page's chunk placed in a step of its own](appendix/resolved/ordered-chunks-placed-apart.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

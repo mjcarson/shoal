@@ -3,8 +3,11 @@
 //!
 //! An ordered page reads its tablet's order index a step at a time on its page's task. A page of entries is
 //! counted among its scan class's pages, and each of its index's steps is timed by a step clock of a kind of
-//! its own beside a walk's captures and encode steps. Its own binary, since a row stretches the index's steps
-//! through `faults::stretch_steps`, which is process wide, so the rows take their turns.
+//! its own beside a walk's captures and encode steps. Each chunk of a page's entries is placed in a step of its own,
+//! the core offered up before it
+//! ([item 455](../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md)).
+//! Its own binary, since a row stretches the index's steps through `faults::stretch_steps` and a chunk's placement
+//! through `faults::stretch_chunk_places`, which are process wide, so the rows take their turns.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -17,7 +20,8 @@ use shoal::shared::protocol::scan::{
     OrderedPage, PageExpect, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget,
     SCAN_MAX_ANSWER_BYTES,
 };
-use shoal::shared::protocol::stats::{ScanFigures, StepKind, WalkClassFigures};
+use shoal::server::tables::walk::ordered::CHUNK_BYTES;
+use shoal::shared::protocol::stats::{ScanFigures, StepFigures, StepKind, WalkClassFigures};
 use shoal::shared::traits::{QuerySupport, RkyvSupport};
 use shoal::storage::FileSystem;
 use shoal::tables::PersistentUnsortedTable;
@@ -66,10 +70,11 @@ const DAYS: u32 = 200;
 /// Held by each row for its whole length: a stretch of the index's steps is process wide
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// Take a row's turn, whichever row before it panicked, with no index step stretched
+/// Take a row's turn, whichever row before it panicked, with no index step nor chunk's placement stretched
 fn turn() -> MutexGuard<'static, ()> {
     let turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     faults::stretch_steps(StepKind::Index, None);
+    faults::stretch_chunk_places(None);
     turn
 }
 
@@ -289,13 +294,14 @@ async fn an_ordered_page_of_entries_is_counted_with_its_index_steps() -> Result<
     Ok(())
 }
 
-/// Stops a test's stretch of the index's steps however the test ends
+/// Stops a test's stretch of the index's steps and of its chunks' placements however the test ends
 struct Unstretch;
 
 impl Drop for Unstretch {
     /// Stop stretching
     fn drop(&mut self) {
         faults::stretch_steps(StepKind::Index, None);
+        faults::stretch_chunk_places(None);
     }
 }
 
@@ -334,6 +340,148 @@ async fn an_index_steps_hold_is_timed_on_its_own_cpu() -> Result<(), TestError> 
     );
     assert!(after.past_switched - before.past_switched >= pages);
     assert!(after.longest.wall_ns >= 1_000_000 && after.longest.cpu_ns < after.longest.wall_ns / 2, "{:?}", after.longest);
+    pool.exit()?;
+    Ok(())
+}
+
+/// The sensor written with days enough for a page's entries to fill several chunks
+const LONG_SENSOR: u64 = 6;
+
+/// The days the long sensor reads: four whole chunks of entries and part of a fifth
+const LONG_DAYS: u32 = 3_000;
+
+/// How long each stretched part of an index step is held on its cpu: one placement and one range read together are
+/// past twice it, and either alone, with a debug build's own work, is under it
+const PART_STRETCH: Duration = Duration::from_millis(20);
+
+/// Write the long sensor's days, a bundle of 1,024 rows at a time
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn write_long(client: &Client) -> Result<(), TestError> {
+    let days: Vec<u32> = (0..LONG_DAYS).collect();
+    for chunk in days.chunks(1_024) {
+        // a bundle of the days, every one a row of its own
+        let mut bundle = client.query();
+        for day in chunk {
+            bundle = bundle.add(Reading {
+                sensor: LONG_SENSOR,
+                day: *day,
+                value: i64::from(*day),
+                note: String::new(),
+            });
+        }
+        // every write answered, none refused
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write was refused");
+        }
+    }
+    Ok(())
+}
+
+/// How many of a sensor's entries fill a chunk: a page places a chunk once its entries' weights come to a chunk's
+/// bytes, and every one of a sensor's entries weighs the same
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `sensor` - The sensor
+async fn entries_a_chunk(client: &Client, sensor: u64) -> Result<u32, TestError> {
+    // one entry of the sensor, read back as a client reads it
+    let spec = bounds(sensor, false);
+    let page = ordered_page(&spec, &[], 1);
+    let (answer, body) = client.ask_scan_page(&page).await?;
+    let entries: Vec<OrderedEntry> = OrderedPage::read(body, &expect_of(&answer), &spec.from(&Vec::new()), &spec.upper)
+        .expect("an ordered page a client reads")
+        .into_entries()
+        .expect("its entries");
+    // the fewest entries whose weights reach a chunk's bytes
+    let weight = entries.first().expect("the sensor has an entry").weight();
+    Ok(u32::try_from(CHUNK_BYTES.div_ceil(weight)).expect("a chunk's entries fit"))
+}
+
+/// Read a sensor's range in pages of some entries with every range read and every chunk's placement held on its cpu,
+/// and say what the read's index steps came to and what its pages answered
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `sensor` - The sensor
+/// * `rows` - The most entries a page hands out
+async fn read_stretched(
+    client: &Client,
+    pool: &ShoalPool<StepDb>,
+    sensor: u64,
+    rows: u32,
+) -> Result<(StepFigures, StepFigures, u64, Vec<ScanAnswer>), TestError> {
+    let before = figures(pool).scan.indexes;
+    let (entries, answers) = read(client, &bounds(sensor, false), rows).await?;
+    let after = figures(pool).scan.indexes;
+    Ok((before, after, entries, answers))
+}
+
+/// A chunk of an ordered page's entries is placed in a step of its own, the core offered up before it: with each range
+/// read and each placement held 20 ms on its cpu, no index step holds both, whether the chunk filled inside a step,
+/// at the page's rows bound, or is the last a page gathered
+/// ([item 455](../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md))
+#[tokio::test]
+async fn a_chunks_placement_is_a_step_of_its_own() -> Result<(), TestError> {
+    let _turn = turn();
+    let _unstretch = Unstretch;
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<StepDb>(utils::build_config(&temp_dir)).await?;
+    write(&client).await?;
+    write_long(&client).await?;
+    let full = entries_a_chunk(&client, LONG_SENSOR).await?;
+    assert!(full > 256 && full < LONG_DAYS / 2, "{full} entries a chunk");
+    // every range read and every placement held on the thread's own cpu, inside their steps
+    faults::stretch_steps(StepKind::Index, Some((PART_STRETCH, faults::Stretch::Spin)));
+    faults::stretch_chunk_places(Some((PART_STRETCH, faults::Stretch::Spin)));
+    let stretch = u64::try_from(PART_STRETCH.as_nanos()).expect("a stretch's nanoseconds fit");
+    // each read held to the same rule: every stretch ran, and none ran in a step beside another
+    let judge = |label: &str, before: &StepFigures, after: &StepFigures, answers: &[ScanAnswer]| {
+        let pages = answers.len() as u64;
+        let chunks: u64 = answers.iter().map(|answer| u64::from(answer.chunks)).sum();
+        // a range read a page at least and every chunk placed were each held a stretch on their cpu
+        assert!(
+            after.long.cpu_ns - before.long.cpu_ns >= (pages + chunks) * stretch,
+            "{label}: {} ns held past 100 us for {pages} pages and {chunks} chunks",
+            after.long.cpu_ns - before.long.cpu_ns
+        );
+        // and no step held two: a chunk's placement is never in the step that read a range
+        assert!(
+            after.longest.cpu_ns < 2 * stretch,
+            "{label}: a step held its cpu {} ns, a range read and a placement together",
+            after.longest.cpu_ns
+        );
+    };
+    // sensor 2 in pages of 17: each page's last chunk placed after the step that ended it
+    let (before, after, entries, answers) = read_stretched(&client, &pool, 2, 17).await?;
+    assert!(answers.len() >= 8 && entries > 150, "{} pages of {entries} entries", answers.len());
+    assert!(answers.iter().all(|answer| answer.chunks <= 1), "a page of 17 entries is one chunk");
+    judge("pages of 17", &before, &after, &answers);
+    // the long sensor in one page: two chunks filled inside steps, the rest of each step's entries handed out after
+    let (before, after, entries, answers) = read_stretched(&client, &pool, LONG_SENSOR, 4_096).await?;
+    assert_eq!(entries, u64::from(LONG_DAYS), "every day handed out once");
+    assert_eq!(answers.len(), 1, "the long sensor fits one page");
+    let chunks = LONG_DAYS.div_ceil(full);
+    assert!(chunks >= 3, "{chunks} chunks of {full} entries");
+    assert_eq!(answers[0].chunks, chunks, "the chunks filled inside the page and its last");
+    assert_eq!(answers[0].ended, ScanEnded::Tablets);
+    judge("one page of 4,096", &before, &after, &answers);
+    // and in pages of a chunk's entries: each chunk filled by the entry that meets the page's rows
+    let (before, after, entries, answers) = read_stretched(&client, &pool, LONG_SENSOR, full).await?;
+    assert_eq!(entries, u64::from(LONG_DAYS), "every day handed out once");
+    assert!(
+        answers.iter().all(|answer| answer.chunks == 1),
+        "{:?} chunks a page",
+        answers.iter().map(|answer| answer.chunks).collect::<Vec<_>>()
+    );
+    assert!(answers[..answers.len() - 1].iter().all(|answer| answer.ended == ScanEnded::Rows));
+    judge("pages of a chunk", &before, &after, &answers);
     pool.exit()?;
     Ok(())
 }

@@ -377,7 +377,7 @@ nodes:
     title: "Item 459: a killed member never seen down with the fixture's storage on the Optane"
     docs: ["../../../appendix/known-issues.md#459-maintenance_suspends_automatic_removal-never-sees-its-killed-member-down-with-its-storage-on-the-optane"]
     description:
-      why: "`maintenance_suspends_automatic_removal` kills node one and node zero still saw it `up` after 30 s, with the fixture's storage on the Optane's XFS, twice; on btrfs it passes in 17 s."
+      why: "`maintenance_suspends_automatic_removal` kills node one and node zero still saw it `up` after 30 s, with the fixture's storage on the Optane's XFS, twice; on btrfs it passes in 17 s. `removal_grace_survives_control_leader_restart` fails there the same way, twice alone."
       what: "Why node zero's detector never judged the killed member down there is known from its children's logs, and fixed or the row made to wait on what it needs."
   - id: "I460"
     title: "Item 460: shoaladm's metadata test assumes a target directory named target"
