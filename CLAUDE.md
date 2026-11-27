@@ -2315,6 +2315,10 @@ Decided with the user on 2026-11-27, once the results directories had reached 2.
     `ObjectStore` and the lab branches, has a new hash. `main` and the other branches are unchanged.
   - *The map.* `../shoal-benchmarks/shoal-commit-map.txt` maps each old hash to its new one, and a cited hash in the
     docs was rewritten through it. A hash older than the rewrite, in a capture or a record, is translated there.
+  - *reef still names old hashes.* Its service recorded six nodes' work records (start, pin, captures) and eight
+    nodes' text before the rewrite, and has no command that rewrites a recorded hash. `../shoal-benchmarks/reef-pin-map.md`
+    (and `.json`) lists every one with its new commit or tree, for fixing reef later. The checkout's
+    `refs/reef/start/scans/*` already point at the new pins.
 
 ### Commit first, then capture
 
