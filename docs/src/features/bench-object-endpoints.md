@@ -153,7 +153,10 @@ to commit; a slim one is what the comparison's charts are drawn from.
 ### The comparison's charts
 
 `shoal-bench render-stores` reads the comparison's slim captures under
-`shoal-spike/results/stores/<leg>/`, one a store, a leg and a redundancy group. It writes a fixed
+~~`shoal-spike/results/stores/<leg>/`~~ `../shoal-benchmarks/shoal-spike/results/stores/<leg>/`, the sibling repository
+every lab run's data has been kept in since 2026-11-27, one a store, a leg and a redundancy group. Without that
+repository beside this one it refuses by name, rather than write every fragment over as not measured, and
+`the_committed_fragments_are_current` skips by name. It writes a fixed
 set of fragments under `docs/src/object-storage/store-comparison/`, which the comparison's page
 includes: a glance and a detail of each leg and group, and every capture's facts. Each is drawn
 in the book's themed inline SVG (`render/chart`), through mirror structs of the capture, since the

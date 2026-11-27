@@ -3,7 +3,8 @@
 //!
 //! `shoal-bench render-stores` reads every slim capture under [`RESULTS_DIR`] - one a store, a
 //! leg and a redundancy group, `<system>-<group>[-default][-drift].json`, as
-//! `shoal-spike/results/stores-lab.sh fetch` writes them - and writes a fixed set of fragments
+//! `shoal-spike/results/stores-lab.sh fetch` writes them into the sibling repository
+//! `../shoal-benchmarks`, where every lab run's data is kept - and writes a fixed set of fragments
 //! under [`FRAGMENT_DIR`], which [the comparison's page](../../../docs/src/object-storage/store-comparison.md)
 //! pulls in with `{{#include}}`. The page is written by hand, and the fragments never are.
 //!
@@ -46,7 +47,10 @@ use capture::{Capture, Run, split_id};
 use verdict::{Interval, Verdict, judge};
 
 /// Where the comparison's slim captures are, by leg, relative to the repository root
-pub const RESULTS_DIR: &str = "shoal-spike/results/stores";
+///
+/// They are in the sibling repository `../shoal-benchmarks` at the path they had here, since
+/// every lab run's data is kept there (CLAUDE.md, "Benchmark data lives in ../shoal-benchmarks").
+pub const RESULTS_DIR: &str = "../shoal-benchmarks/shoal-spike/results/stores";
 
 /// Where the fragments are written, relative to the repository root
 pub const FRAGMENT_DIR: &str = "docs/src/object-storage/store-comparison";
@@ -968,7 +972,7 @@ fn detail(results: &Results, leg: &Leg, group: &Group) -> Result<String> {
 fn facts(results: &Results) -> String {
     let mut out = notice();
     if results.captures.is_empty() {
-        out.push_str("*Not measured yet: no capture is under `shoal-spike/results/stores/`.*\n");
+        let _ = write!(out, "*Not measured yet: no capture is under `{RESULTS_DIR}/`.*\n");
         return out;
     }
     out.push_str("| Leg | Capture | Store | Version | Bench commit | Started | Driver | Hosts' governors | Complete | Preload read back |\n");
@@ -1062,8 +1066,18 @@ pub fn included(page: &str) -> Vec<String> {
 /// When a capture cannot be read, a chart drawn, a fragment written, or with `--check` when a
 /// fragment differs or the page includes another set.
 pub fn run(root: &Path, check: bool) -> Result<i32> {
+    // refuse a tree without the captures beside it: they would read as none and every fragment
+    // would be written over as not measured
+    let results_dir = root.join(RESULTS_DIR);
+    if !results_dir.is_dir() {
+        bail!(
+            "{} is not there: the comparison's captures are in the sibling repository ../shoal-benchmarks, \
+             which must be checked out beside this one",
+            results_dir.display()
+        );
+    }
     // every fragment, built before any is written
-    let results = Results::read(&root.join(RESULTS_DIR))?;
+    let results = Results::read(&results_dir)?;
     let built = render(&results)?;
     let dir = root.join(FRAGMENT_DIR);
     // the page's includes are the set, exactly, once the page exists

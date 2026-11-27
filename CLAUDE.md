@@ -2212,8 +2212,9 @@ ssh titan sh -s -- 1 <deadline, unix seconds> 12500 12501 12502 < shoal-spike/re
 python3 -I shoal-spike/results/stores-ab-sockets.py <samples> target/lab/stores/captures/ssd/<capture>...
 python3 -I shoal-spike/results/stores-ab-idle.py <samples> put100/s64k/c1/ target/lab/stores/captures/ssd/<capture>...
 # the comparison's charts and tables, a fixed set of fragments the page includes, drawn from the
-# slim captures under shoal-spike/results/stores/; --check, and `cargo test -p shoal-bench --test
-# store_comparison`, refuse a stale fragment or a page that includes another set
+# slim captures under ../shoal-benchmarks/shoal-spike/results/stores/; --check, and `cargo test -p shoal-bench --test
+# store_comparison`, refuse a stale fragment or a page that includes another set; without the sibling repository
+# render-stores refuses by name and the test skips
 cargo run -p shoal-bench --release -- render-stores
 cargo run -p shoal-bench --release -- render-stores --check
 # the whole path against a node in process, nothing schema specific in it, and a real profile build.
@@ -2299,7 +2300,12 @@ Decided with the user on 2026-11-27, once the results directories had reached 2.
 - **Read a run's captures at the sibling path.** The command lines in this file name each run's results directory as
   this repository spells it, so a report over captures reads `../shoal-benchmarks/<that path>`, and its markdown
   output is written here at `<that path>`. A book page links a data file at its sibling path,
-  `../shoal-benchmarks/...` past the climb to this repository's root.
+  `../shoal-benchmarks/...` past the climb to this repository's root; a data path a page names in prose keeps
+  this repository's spelling and is read at the sibling path too.
+- **One program reads data from there**: `shoal-bench render-stores` and its `store_comparison` test take the store
+  comparison's slim captures from `../shoal-benchmarks/shoal-spike/results/stores` (`stores::RESULTS_DIR`). Without
+  the sibling it refuses by name and the test skips. A generated fragment shows the commit each capture recorded, a
+  hash from before the rewrite, which the map translates.
 - **Commit the data in the sibling repository in the same session as the record here**, its message naming the
   shoal commit the record is in (`Shoal-Commit: <hash>`).
 - **`docs/perf/runs/` and `docs/perf/baselines/` stay here.** They are shoal-bench's corpus and frozen baseline,
