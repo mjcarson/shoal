@@ -44,11 +44,16 @@ nodes:
       why: "With five shards' io_uring workers on two cpus every WAL sync went through two of a 970 EVO's hardware queues, and a Zen1 node's WAL batch took 16.5 ms where it took 12.0."
       what: "Once a remedy is chosen with the user, a node's syncs keep enough of its drive's queues with the workers off the shards' cpus, so O147's move can be weighed as a default again."
   - id: "polled-queues"
-    title: "Polled NVMe queues, the WAL apart"
-    docs: ["../milestones.md#beside-the-gates", "../scan-speed.md#the-levers-in-the-order-they-land"]
+    title: "X44 Polled NVMe queues, the WAL apart, priced"
+    status: in-progress
+    docs: ["../host-settings-priced.md", "../spikes.md#x44-polled-nvme-queues-and-the-wal-apart-priced", "../milestones.md#beside-the-gates"]
     description:
       why: "A scan's archive reads share their device with the WAL's synced flushes, one of W42's factors against ScyllaDB, and each read completes by an interrupt rather than on glommio's poll ring."
       what: "Once priced on the rebuilt walk, an operator knows what polled NVMe queues on a host, and a WAL on a device apart from the archives, buy a scan and the foreground beside it."
+    acceptance:
+      - feature: "Each side ran its setting and only it: on B every archive drive and the Zen1 hosts' `/xfs` volume read `io_poll` 1 and their controllers took fewer interrupts a request, on C the Zen1 hosts' WAL flushes landed on the null device, and every host matched its snapshot after the run"
+      - performance: "Twelve side-rounds of a Big round and a cell round, `A C B B C A A C B B C A`, each figure quoted by side with its median, its range and whether the ranges are disjoint"
+      - feature: "The record sets each setting's effect on the scan and on the cell against the predictions written first, and Tuning says what an operator should do"
 ---
 # After M23
 

@@ -7,7 +7,7 @@
 #   ssh titan sh -s -- <deadline, unix seconds> < shoal-spike-scan/results/m23-fall-sample.sh > titan.log &
 #
 # Each sample is a line `@ <unix seconds>`, then the /proc/diskstats lines of every whole NVMe
-# (the only devices that count flushes: an LV and a partition report none) and every dm device,
+# (the only devices that count flushes: an LV and a partition report none), every dm device and null_blk device,
 # then /proc/stat's `cpu` line, then a line `# threads <pid>` and one line a thread of the node:
 # `<tid> <utime> <stime> <comm>`, in clock ticks.
 set -u
@@ -18,8 +18,8 @@ pid=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
     # the time first, as nanoseconds since the epoch, which GNU's and uutils' `date` both print
     echo "@ $(date +%s.%N)" || exit 0
-    # every whole NVMe and every device-mapper device, never a partition
-    grep -E " (nvme[0-9]+n[0-9]+|dm-[0-9]+) " /proc/diskstats
+    # every whole NVMe and every device-mapper device, never a partition, and since X44 the null device a WAL may be on
+    grep -E " (nvme[0-9]+n[0-9]+|dm-[0-9]+|nullb[0-9]+) " /proc/diskstats
     # the host's cpu in ticks, every core together
     grep -E "^cpu " /proc/stat
     # the node, found once and again only when it has gone

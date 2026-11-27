@@ -1228,6 +1228,21 @@ CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_ORDER="A B C C B A A B C C B A" AB_A_IOW
     LAB=target/lab/<x> OUT=<out> sh shoal-spike-scan/results/m23-lab.sh start
 python3 -I shoal-spike-scan/results/o147-threads-report.py <out>
 python3 -I shoal-spike-scan/results/cell-ab-report.py <out>/cell --pair A,C
+# X44 (2026-11-27): a side's hosts moved, its build not. BIGCELL_ONLY=1 runs each side-round of AB_ORDER as a Big round then
+# a cell round. AB_<side>_POLL=<n> gives every archive drive n polled NVMe queues, which a drive takes up only when its
+# driver probes it (a live reset keeps the queue count it was probed at), so the Zen1 hosts boot again with
+# `nvme.poll_queues` in a GRUB drop-in, every boot pinned to the kernel they ran at the run's start, and europa's Optane, never
+# its root's drive, is unbound and bound again with /optane and /optane2 unmounted around it. Every host is booted (or bound)
+# once into the run's state first, a host moves only where its side changes, a boot that polls nothing or leaves a drive fewer
+# interrupt-driven queues stops the run (POLL_FEWER_OK=1 lets the second pass), and the trap boots everything back and removes
+# the drop-in. AB_<side>_WALDEV=null puts the Zen1 hosts' latency root (WAL, control log, maps) on a memory-backed null_blk
+# (NULL_GB, 6) with XFS under discard, made fresh a cluster, their archives left on /xfs. m23-dev-snap.sh reads every drive's
+# counters, interrupts, queues by type and io_poll at a round's start, capture and end, which x44-report.py reads by side
+BIGCELL_ONLY=1 AB_ORDER="A C B B C A A C B B C A" AB_B_POLL=4 AB_C_WALDEV=null LAB=target/lab/x44 OUT=shoal-spike-scan/results/x44 \
+    BUILD=$PWD/target/lab/x44/wt sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/x44-report.py shoal-spike-scan/results/x44
+python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/x44/m23 --pair A,B   # and A,C
+python3 -I shoal-spike-scan/results/cell-ab-report.py shoal-spike-scan/results/x44/cell --pair A,C   # and A,B
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"

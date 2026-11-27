@@ -32,6 +32,8 @@
 #       sh shoal-spike-scan/results/m23-lab.sh start   # O147's cell, three sides
 #   BIG_ONLY=1 AB_SIDES=1 AB_A_BENCH="--scan-copies followers" AB_B_BENCH="--scan-copies voters" \
 #       sh shoal-spike-scan/results/m23-lab.sh start   # X38's Big rounds, one worktree, the driver's copies A against B
+#   BIGCELL_ONLY=1 AB_ORDER="A C B B C A A C B B C A" AB_B_POLL=4 AB_C_WALDEV=null \
+#       sh shoal-spike-scan/results/m23-lab.sh start   # X44: a side-round's Big round then its cell round, hosts moved by side
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -284,6 +286,35 @@ AB_A_BENCH=${AB_A_BENCH:-}
 AB_B_BENCH=${AB_B_BENCH:-}
 AB_C_BENCH=${AB_C_BENCH:-}
 BENCH_FLAGS=${BENCH_FLAGS:-}
+# X44 (2026-11-27): a side's hosts moved for its rounds, its build and settings unchanged. AB_<side>_POLL gives
+# the drive under every host's tables that many polled NVMe queues (`nvme.poll_queues`), so glommio's poll ring
+# takes their reads and writes. A drive takes them up only when its driver first probes it, never at a reset,
+# which keeps the queue count it probed. The Zen1 hosts' 970 EVOs are their roots' drives, so each host is booted
+# again with them on its kernel's command line, every boot of the run pinned to the kernel the host ran at its
+# start; europa's Optane, never its root's drive, is unbound and bound again. A host is moved only where the side
+# before ran another setting, so AB_ORDER keeps a polled side's rounds together, and every host is booted (or
+# bound) once into the run's own state before its first round. AB_<side>_WALDEV=null puts the Zen1 hosts'
+# latency root, their WAL, control log and archive maps, on a memory-backed null_blk of NULL_GB with XFS, made
+# fresh before each of the side's clusters and removed after it, their archives left on /xfs: a device apart
+# whose flushes cost nothing. europa's WAL stays on its Optane, which writes through and flushes nothing
+AB_A_POLL=${AB_A_POLL:-}
+AB_B_POLL=${AB_B_POLL:-}
+AB_C_POLL=${AB_C_POLL:-}
+AB_A_WALDEV=${AB_A_WALDEV:-}
+AB_B_WALDEV=${AB_B_WALDEV:-}
+AB_C_WALDEV=${AB_C_WALDEV:-}
+POLL=${POLL:-}
+WALDEV=${WALDEV:-}
+POLL_HOSTS="titan hyperion"
+POLL_GRUB=/etc/default/grub.d/99-shoal-m23-poll.cfg
+NULL_GB=${NULL_GB:-6}
+NULL_MOUNT=/var/tmp/shoal-m23-wal
+# a drive left with fewer interrupt-driven queues than it had, its poll queues taken out of them, stops the run
+# unless named: a node's syncs through fewer queues cost a quarter of its inserts (O171)
+POLL_FEWER_OK=${POLL_FEWER_OK:-}
+# a round's device evidence at its start and end (m23-dev-snap.sh): every NVMe's counters and interrupts, its
+# queues by type, every device's io_poll
+DEV_SNAP=$(dirname "$0")/m23-dev-snap.sh
 # KEYWORD_ONLY's and BIG_ONLY's rounds one side against another (AB_SIDES=1, 2026-11-08, the scans plan's
 # After M23 optional box): round n is the nth side of AB_ORDER, its build AB_A's or AB_B's and its
 # environment AB_A_ENV's or AB_B_ENV's, as a cell side-round's are; the side is written beside the round's
@@ -377,7 +408,13 @@ snapshot_host() {
     mkdir -p "$sn_dir"
     on "$sn_host" "systemctl list-unit-files --state=enabled --no-legend --plain | awk '{print \$1}' | sort" > "$sn_dir/units-enabled.txt"
     on "$sn_host" "systemctl list-units --all --plain --no-legend 'shoal-*' | awk '{print \$1, \$3}' | sort" > "$sn_dir/units-shoal.txt"
-    on "$sn_host" "ls -d /xfs/shoal-m23* /optane/shoal-m23* /hdd/shoal-m23* /opt/shoal-deploy/m23* $NODE_DROPIN 2>/dev/null; ls /etc/sysctl.d | sort" > "$sn_dir/paths.txt"
+    on "$sn_host" "ls -d /xfs/shoal-m23* /optane/shoal-m23* /hdd/shoal-m23* /opt/shoal-deploy/m23* $NODE_DROPIN $NULL_MOUNT* 2>/dev/null; ls /etc/sysctl.d | sort" > "$sn_dir/paths.txt"
+    # the kernel, how it boots and what X44 moves: every NVMe drive's queues and polling, the null device
+    on "$sn_host" "uname -r; cat /proc/cmdline; ls /etc/default/grub.d | sort; sudo -n grep -E '^ *set default=' /boot/grub/grub.cfg | grep -v next_entry | head -n 1; \
+        echo poll_queues \$(cat /sys/module/nvme/parameters/poll_queues); \
+        for d in /sys/block/nvme*n*; do echo \$(basename \$d) \$(cat \$d/device/model) mq \$(ls \$d/mq | wc -l) io_poll \$(cat \$d/queue/io_poll); done; \
+        for d in /sys/block/dm-*; do [ -e \$d ] && echo \$(basename \$d) \$(cat \$d/dm/name) io_poll \$(cat \$d/queue/io_poll); done; \
+        echo null_blk \$(lsmod | grep -c '^null_blk '); findmnt -n $NULL_MOUNT; findmnt -n -o SOURCE,TARGET /optane /optane2 2>/dev/null; true" > "$sn_dir/devices.txt"
     on "$sn_host" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; systemctl is-active shoal-tmdb; \
         systemctl is-active e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
         cat /proc/sys/net/ipv4/tcp_slow_start_after_idle" > "$sn_dir/state.txt"
@@ -410,13 +447,18 @@ cmd_verify() {
 # the hosts held for a run, and put back
 
 hold() {
-    for h in $HOSTS; do
-        [ -s "$LAB/governor-$h" ] || on "$h" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor" > "$LAB/governor-$h"
-        on "$h" "sudo systemctl stop shoal-tmdb e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
-            while systemctl show -p ActiveState --value apt-daily.service apt-daily-upgrade.service | grep -qx -e active -e activating -e deactivating; do sleep 10; done; \
-            sudo cpupower frequency-set -g performance > /dev/null"
-        changed "$h: shoal-tmdb, e2scrub_all.timer, fstrim.timer, apt-daily.timer and apt-daily-upgrade.timer stopped; governor performance (was $(cat "$LAB/governor-$h"))"
-    done
+    for h in $HOSTS; do hold_host "$h"; done
+}
+
+# one host held: its tmdb node and timers stopped, its governor at performance, the governor it had kept once,
+# so a host booted again under the run (X44) is held again with what it had before the run
+hold_host() {
+    h=$1
+    [ -s "$LAB/governor-$h" ] || on "$h" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor" > "$LAB/governor-$h"
+    on "$h" "sudo systemctl stop shoal-tmdb e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
+        while systemctl show -p ActiveState --value apt-daily.service apt-daily-upgrade.service | grep -qx -e active -e activating -e deactivating; do sleep 10; done; \
+        sudo cpupower frequency-set -g performance > /dev/null"
+    changed "$h: shoal-tmdb, e2scrub_all.timer, fstrim.timer, apt-daily.timer and apt-daily-upgrade.timer stopped; governor performance (was $(cat "$LAB/governor-$h"))"
 }
 
 restore() {
@@ -437,6 +479,8 @@ restore() {
 roots_ok() {
     for h in $HOSTS; do
         case $h in europa) ro_roots="/optane" ;; *) ro_roots="/xfs" ;; esac
+        # and the null device a Zen1 host's WAL is on, on a side that puts it there (X44)
+        if [ "$WALDEV" = null ] && [ "$h" != europa ]; then ro_roots="$ro_roots $NULL_MOUNT"; fi
         for ro_root in $ro_roots; do
             ro_used=$(on "$h" "df --output=pcent $ro_root | tail -n 1 | tr -dc '0-9'")
             [ "${ro_used:-100}" -lt 85 ] || die "$h's $ro_root is ${ro_used}% full"
@@ -554,6 +598,14 @@ inventory() {
     if [ -n "${IOWQ:-}" ]; then
         in_iowq="      io_worker_cpus: $IOWQ"
     fi
+    # the Zen1 hosts' roots: one on /xfs, or on a side that puts their WAL apart (X44) the latency root, which
+    # holds the WAL, the control log and the archive maps, on the null device and the archives left on /xfs
+    if [ "${WALDEV:-}" = null ]; then
+        in_zen1_roots="      latency: $NULL_MOUNT/shoal-m23
+      throughput: /xfs/shoal-m23"
+    else
+        in_zen1_roots="      latency: /xfs/shoal-m23"
+    fi
     # a scan setting moved from the product's default for a trial run, as SCANS="device_reads: 16"
     if [ -n "${SCANS:-}" ]; then
         in_scans="scans:
@@ -587,7 +639,7 @@ $in_iowq
     lead_weight: 2
   v1000:
     storage:
-      latency: /xfs/shoal-m23
+$in_zen1_roots
     resources:
       cores: 5
       memory: $NODE_MEMORY
@@ -720,11 +772,16 @@ teardown() {
         *) m23_cmd destroy -i "$LAB/inventories/m23.yml" --yes ;;
     esac
     CURRENT=
+    # the null device a side's WAL was on goes with its cluster (X44)
+    waldev_clean
 }
 
 # the cluster bootstrapped fresh from an inventory
 bootstrap() {
     bs_segment=${1:-${SEGMENT:-}}
+    # the hosts as the round's side has them (X44): its drives' polled queues, and the null device its WAL is on
+    poll_want "${POLL:-0}"
+    if [ "${WALDEV:-}" = null ]; then waldev_setup; elif [ -n "${WALDEV:-}" ]; then die "WALDEV names $WALDEV, not null"; fi
     inventory "$bs_segment" "$LAB/inventories/m23.yml"
     roots_ok
     no_bench_cluster
@@ -853,9 +910,9 @@ cell_round() {
             && die "$LAB/captures/$ce_prefix-$ce_which is there already: another LAB, or OVERWRITE=1 to take it again"
     done
     case $ce_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ ;;
-        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ; POLL=$AB_A_POLL; WALDEV=$AB_A_WALDEV ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ; POLL=$AB_B_POLL; WALDEV=$AB_B_WALDEV ;;
+        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ; POLL=$AB_C_POLL; WALDEV=$AB_C_WALDEV ;;
         *) die "AB_ORDER names $ce_side, not A, B or C" ;;
     esac
     build_ok
@@ -863,9 +920,10 @@ cell_round() {
     if [ -n "${QUICK:-}" ]; then ce_secs=15; ce_warm=5; ce_rest=5; fi
     ce_dir=$LAB/captures/$ce_prefix-mem
     mkdir -p "$ce_dir"
-    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]" > "$ce_dir/side.txt"
+    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; poll [${POLL:-none}]; waldev [${WALDEV:-with the archives}]" > "$ce_dir/side.txt"
     node_env_set
     bootstrap
+    dev_snap "$ce_dir/devices.txt" start
     node_env_read "$ce_dir/env.txt"
     node_rss "$ce_dir/rss.txt" ready
     capture "$ce_prefix-load" "$CELL_LOAD" "$CELL_PRELOAD"
@@ -874,10 +932,12 @@ cell_round() {
     ( while :; do m23_cmd stats -i "$LAB/inventories/m23.yml" --json --watch 1; sleep 1; done ) \
         > "$ce_dir/stats.json" 2> "$ce_dir/stats.err" &
     ce_stats=$!
-    # a WAL mode's A/B reads every host's whole NVMe each second, which alone counts its flushes (F138)
-    if [ -n "$AB_A_WAL$AB_B_WAL" ]; then
+    # a WAL mode's A/B reads every host's whole NVMe each second, which alone counts its flushes (F138), as an
+    # A/B of the hosts' drives or of the WAL's device does (X44)
+    if [ -n "$AB_A_WAL$AB_B_WAL" ] || hosts_moved; then
         samplers_start "$ce_dir" $(($(date +%s) + 1800)) "$SAMPLER_CPU"
     fi
+    dev_snap "$ce_dir/devices.txt" capture
     capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1" "$CELL_PRELOAD"
     # and hyperion restarted under the cell, timed to caught up (O149)
     if [ -n "$CELL_RESTART" ]; then
@@ -891,7 +951,8 @@ cell_round() {
         grep -q '^exit 0$' "$ce_dir/restart.txt" || die "hyperion's restart under the cell did not catch up: $ce_dir/restart.txt"
     fi
     kill_tree "$ce_stats"
-    if [ -n "$AB_A_WAL$AB_B_WAL" ]; then
+    dev_snap "$ce_dir/devices.txt" end
+    if [ -n "$AB_A_WAL$AB_B_WAL" ] || hosts_moved; then
         samplers_stop
         gzip -f "$ce_dir"/samples-*.log
     fi
@@ -1052,6 +1113,270 @@ nic_restore() {
     done
 }
 
+# ---------------------------------------------------------------------------------------------
+# X44: a side's drives' polled queues, and the null device its WAL is on
+
+# whether the run moves any drive's polled queues
+poll_run() {
+    [ -n "$AB_A_POLL$AB_B_POLL$AB_C_POLL$POLL" ]
+}
+
+# whether the run moves any host for a side, its drives or its WAL's device
+hosts_moved() {
+    poll_run || [ -n "$AB_A_WALDEV$AB_B_WALDEV$AB_C_WALDEV$WALDEV" ]
+}
+
+# the polled queues a host's drive has as the run left it, or `host` while the run has not moved it
+poll_state() {
+    if [ -s "$LAB/poll-$1" ]; then cat "$LAB/poll-$1"; else echo host; fi
+}
+
+# the drive under a host's tables, a whole disk's name, from the mount its roots are under
+root_drive() {
+    on "$1" "lsblk -s -n -o NAME,TYPE \"\$(findmnt -n -o SOURCE $2)\" | awk '\$2 == \"disk\" { gsub(/[^a-z0-9]/, \"\", \$1); print \$1 }'"
+}
+
+# a host booted again and waited for: its next boot answering ssh and done starting, ten minutes at most
+reboot_host() {
+    rb_host=$1
+    rb_was=$(on "$rb_host" "cat /proc/sys/kernel/random/boot_id")
+    [ -n "$rb_was" ] || die "$rb_host gave no boot id"
+    # a timer of systemd's own, so the ssh that asks for the reboot returns before it
+    on "$rb_host" "sudo -n systemd-run --quiet --on-active=3 systemctl reboot" || die "$rb_host refused its reboot"
+    changed "$rb_host: rebooted"
+    rb_tries=0
+    while :; do
+        sleep 10
+        rb_now=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$rb_host" \
+            "cat /proc/sys/kernel/random/boot_id" 2>/dev/null) || rb_now=""
+        if [ -n "$rb_now" ] && [ "$rb_now" != "$rb_was" ]; then break; fi
+        rb_tries=$((rb_tries + 1))
+        [ "$rb_tries" -lt 60 ] || die "$rb_host did not come back within ten minutes of its reboot"
+    done
+    # its boot done, so nothing it starts at boot starts under the hold
+    on "$rb_host" "timeout 300 systemctl is-system-running --wait > /dev/null 2>&1; true"
+}
+
+# a Zen1 host booted again with n polled queues on its NVMe drive, 0 for none, every boot of the run on the
+# kernel the host ran at the run's start (a drive takes poll queues up only when its driver probes it, which
+# for a root's drive is at boot), checked and held again
+poll_boot() {
+    pb_host=$1; pb_n=$2
+    [ -s "$LAB/kernel-$pb_host" ] || on "$pb_host" "uname -r" > "$LAB/kernel-$pb_host"
+    pb_kver=$(cat "$LAB/kernel-$pb_host")
+    # the run's boot entry, that kernel under GRUB's advanced submenu: a host with a newer kernel installed
+    # would boot that one by its own default
+    pb_entry=$(on "$pb_host" "sub=\$(sudo -n grep -m 1 -oE 'gnulinux-advanced-[0-9a-f-]+' /boot/grub/grub.cfg); \
+        ent=\$(sudo -n grep -m 1 -oE 'gnulinux-$pb_kver-advanced-[0-9a-f-]+' /boot/grub/grub.cfg); \
+        [ -n \"\$sub\" ] && [ -n \"\$ent\" ] && echo \"\$sub>\$ent\"")
+    [ -n "$pb_entry" ] || die "$pb_host's GRUB names no entry for its kernel $pb_kver"
+    # kept before anything is written, pending until the boot is checked, so a run that dies on the way still
+    # boots the host back
+    echo "$pb_n pending" > "$LAB/poll-$pb_host"
+    if [ "$pb_n" -gt 0 ]; then pb_cmdline="GRUB_CMDLINE_LINUX=\"\$GRUB_CMDLINE_LINUX nvme.poll_queues=$pb_n\""; else pb_cmdline=""; fi
+    printf '# X44 (m23-lab.sh): every boot of the run on the kernel it began on, and its drive'"'"'s poll queues\nGRUB_DEFAULT="%s"\n%s\n' \
+        "$pb_entry" "$pb_cmdline" \
+        | ssh -o BatchMode=yes "$pb_host" "sudo -n tee $POLL_GRUB > /dev/null && sudo -n update-grub > /dev/null 2>&1" \
+        || die "$pb_host's $POLL_GRUB could not be written, or update-grub failed"
+    # the default GRUB boots with no one-time entry asked, never the line that takes one
+    pb_default=$(on "$pb_host" "sudo -n grep -E '^ *set default=' /boot/grub/grub.cfg | grep -v next_entry | head -n 1")
+    case $pb_default in *"$pb_entry"*) ;; *) die "$pb_host's grub.cfg says $pb_default, not $pb_entry" ;; esac
+    changed "$pb_host: $POLL_GRUB written, every boot on $pb_kver at nvme.poll_queues=$pb_n; update-grub"
+    reboot_host "$pb_host"
+    # what the boot took: its kernel, the driver's queues by type, and whether the drive and the volume its
+    # tables are on poll
+    pb_got=$(on "$pb_host" "uname -r")
+    [ "$pb_got" = "$pb_kver" ] || die "$pb_host booted $pb_got, not $pb_kver"
+    pb_param=$(on "$pb_host" "cat /sys/module/nvme/parameters/poll_queues")
+    [ "$pb_param" = "$pb_n" ] || die "$pb_host's nvme poll_queues reads $pb_param, not $pb_n"
+    pb_split=$(on "$pb_host" "sudo -n journalctl -k -b --no-pager | grep -oE 'nvme[0-9]+: [0-9]+/[0-9]+/[0-9]+ default/read/poll queues' | tail -n 1")
+    pb_disk=$(root_drive "$pb_host" /xfs)
+    pb_dm=$(on "$pb_host" "basename \"\$(readlink -f \"\$(findmnt -n -o SOURCE /xfs)\")\"")
+    pb_drive_poll=$(on "$pb_host" "cat /sys/block/$pb_disk/queue/io_poll")
+    pb_dm_poll=$(on "$pb_host" "cat /sys/block/$pb_dm/queue/io_poll")
+    changed "$pb_host: booted $pb_got at nvme.poll_queues=$pb_n: ${pb_split:-no queue line in its kernel log}; io_poll $pb_disk $pb_drive_poll, $pb_dm (/xfs) $pb_dm_poll"
+    pb_default_q=$(echo "$pb_split" | sed -n 's/.*: \([0-9]*\)\/[0-9]*\/[0-9]* .*/\1/p')
+    pb_poll_q=$(echo "$pb_split" | sed -n 's/.*: [0-9]*\/[0-9]*\/\([0-9]*\) .*/\1/p')
+    [ -n "$pb_default_q" ] || die "$pb_host's kernel log says nothing of its drive's queues"
+    if [ "$pb_n" -eq 0 ]; then
+        [ "$pb_poll_q" = 0 ] && [ "$pb_drive_poll" = 0 ] && [ "$pb_dm_poll" = 0 ] \
+            || die "$pb_host polls with no poll queues asked: $pb_split, io_poll $pb_drive_poll $pb_dm_poll"
+        # the interrupt-driven queues the drive keeps with none polled, which a polled boot is held to
+        [ -s "$LAB/queues-$pb_host" ] || echo "$pb_default_q" > "$LAB/queues-$pb_host"
+    else
+        [ "$pb_poll_q" = "$pb_n" ] || die "$pb_host's drive took ${pb_poll_q:-no} poll queues of $pb_n: $pb_split"
+        [ "$pb_drive_poll" = 1 ] || die "$pb_host's $pb_disk reads io_poll $pb_drive_poll with $pb_n poll queues"
+        [ "$pb_dm_poll" = 1 ] || die "$pb_host's $pb_dm, its /xfs volume, reads io_poll $pb_dm_poll with $pb_n poll queues on its drive: no read of its tables would poll"
+        if [ -s "$LAB/queues-$pb_host" ] && [ "$pb_default_q" -lt "$(cat "$LAB/queues-$pb_host")" ] && [ -z "$POLL_FEWER_OK" ]; then
+            die "$pb_host's drive keeps $pb_default_q interrupt-driven queues with $pb_n polled, where it kept $(cat "$LAB/queues-$pb_host"): POLL_FEWER_OK=1 runs it so"
+        fi
+    fi
+    echo "$pb_n" > "$LAB/poll-$pb_host"
+    hold_host "$pb_host"
+}
+
+# europa's Optane bound again at n polled queues, 0 for none, its mounts taken down and put back, and the
+# module's own value put back at once; never the drive / is on
+optane_bind() {
+    ob_n=$1
+    ob_src=$(findmnt -n -o SOURCE /optane) || die "europa's /optane is not mounted"
+    ob_uuid=$(findmnt -n -o UUID /optane)
+    ob_disk=$(root_drive europa /optane)
+    ob_pci=$(basename "$(readlink -f "/sys/block/$ob_disk/device/device")")
+    ob_root=$(root_drive europa /)
+    ob_rootpci=$(basename "$(readlink -f "/sys/block/$ob_root/device/device")")
+    { [ -n "$ob_uuid" ] && [ -n "$ob_pci" ] && [ -n "$ob_rootpci" ] && [ "$ob_pci" != "$ob_rootpci" ]; } \
+        || die "europa's /optane ($ob_src, $ob_disk at ${ob_pci:-?}) shares its root's drive ($ob_root at ${ob_rootpci:-?}), or one was not found"
+    ob_loop=""
+    if mountpoint -q /optane2; then ob_loop=1; fi
+    # nothing of the run's, the tmdb node's or anybody's left open on it
+    ob_users=$(sudo -n fuser -m /optane 2>/dev/null; if [ -n "$ob_loop" ]; then sudo -n fuser -m /optane2 2>/dev/null; fi)
+    [ -z "$(echo "$ob_users" | tr -d ' \n')" ] || die "europa's /optane is held open by $ob_users"
+    # kept before anything is changed, pending until the drive is checked, so a run that dies on the way binds it back
+    echo "$ob_n pending" > "$LAB/poll-europa"
+    ob_param=$(cat /sys/module/nvme/parameters/poll_queues)
+    if [ -n "$ob_loop" ]; then sudo -n umount /optane2 || die "europa's /optane2 would not unmount"; fi
+    sudo -n umount /optane || die "europa's /optane would not unmount"
+    changed "europa: /optane${ob_loop:+ and /optane2} unmounted"
+    ob_since=$(date '+%Y-%m-%d %H:%M:%S')
+    echo "$ob_n" | sudo -n tee /sys/module/nvme/parameters/poll_queues > /dev/null || die "europa refused nvme poll_queues=$ob_n"
+    echo "$ob_pci" | sudo -n tee /sys/bus/pci/drivers/nvme/unbind > /dev/null || die "europa's Optane ($ob_pci) would not unbind"
+    echo "$ob_pci" | sudo -n tee /sys/bus/pci/drivers/nvme/bind > /dev/null || die "europa's Optane ($ob_pci) would not bind again"
+    # the module's own value back at once, so no drive probed later takes the run's
+    echo "$ob_param" | sudo -n tee /sys/module/nvme/parameters/poll_queues > /dev/null
+    changed "europa: the Optane ($ob_pci) unbound and bound again at nvme poll_queues=$ob_n, the module's own $ob_param put back"
+    ob_tries=0
+    until [ -e "/dev/disk/by-uuid/$ob_uuid" ]; do
+        sleep 1; ob_tries=$((ob_tries + 1))
+        [ "$ob_tries" -lt 60 ] || die "europa's Optane came back with no filesystem $ob_uuid"
+    done
+    sudo -n mount /optane || die "europa's /optane would not mount again"
+    if [ -n "$ob_loop" ]; then sudo -n mount /optane2 || die "europa's /optane2 would not mount again"; fi
+    changed "europa: /optane${ob_loop:+ and /optane2} mounted again"
+    ob_disk=$(root_drive europa /optane)
+    ob_split=$(sudo -n journalctl -k --since "$ob_since" --no-pager | grep -oE 'nvme[0-9]+: [0-9]+/[0-9]+/[0-9]+ default/read/poll queues' | tail -n 1)
+    ob_poll=$(cat "/sys/block/$ob_disk/queue/io_poll")
+    changed "europa: the Optane is $ob_disk: ${ob_split:-no queue line in its kernel log}; io_poll $ob_poll"
+    ob_default_q=$(echo "$ob_split" | sed -n 's/.*: \([0-9]*\)\/[0-9]*\/[0-9]* .*/\1/p')
+    ob_poll_q=$(echo "$ob_split" | sed -n 's/.*: [0-9]*\/[0-9]*\/\([0-9]*\) .*/\1/p')
+    [ -n "$ob_default_q" ] || die "europa's kernel log says nothing of its Optane's queues"
+    if [ "$ob_n" -eq 0 ]; then
+        { [ "$ob_poll_q" = 0 ] && [ "$ob_poll" = 0 ]; } || die "europa's Optane polls with no poll queues asked: $ob_split, io_poll $ob_poll"
+        [ -s "$LAB/queues-europa" ] || echo "$ob_default_q" > "$LAB/queues-europa"
+    else
+        [ "$ob_poll_q" = "$ob_n" ] || die "europa's Optane took ${ob_poll_q:-no} poll queues of $ob_n: $ob_split"
+        [ "$ob_poll" = 1 ] || die "europa's $ob_disk reads io_poll $ob_poll with $ob_n poll queues"
+        if [ -s "$LAB/queues-europa" ] && [ "$ob_default_q" -lt "$(cat "$LAB/queues-europa")" ] && [ -z "$POLL_FEWER_OK" ]; then
+            die "europa's Optane keeps $ob_default_q interrupt-driven queues with $ob_n polled, where it kept $(cat "$LAB/queues-europa"): POLL_FEWER_OK=1 runs it so"
+        fi
+    fi
+    echo "$ob_n" > "$LAB/poll-europa"
+}
+
+# every host's drive at n polled queues, each moved only where the run left it otherwise, the Zen1 hosts booted
+# at once; nothing in a run that moves no drive
+poll_want() {
+    pw_n=${1:-0}
+    poll_run || return 0
+    case $pw_n in '' | *[!0-9]*) die "POLL names $pw_n, not a number of queues" ;; esac
+    pw_pids=""
+    for pw_host in $POLL_HOSTS; do
+        if [ "$(poll_state "$pw_host")" != "$pw_n" ]; then
+            poll_boot "$pw_host" "$pw_n" &
+            pw_pids="$pw_pids $!"
+        fi
+    done
+    if [ "$(poll_state europa)" != "$pw_n" ]; then
+        optane_bind "$pw_n" &
+        pw_pids="$pw_pids $!"
+    fi
+    pw_failed=""
+    for pw_pid in $pw_pids; do wait "$pw_pid" || pw_failed=1; done
+    [ -z "$pw_failed" ] || die "a host's drive did not take $pw_n polled queues: $CHANGES says which"
+}
+
+# every host's drive in the run's own state before its first round, no polled queues, so every round runs on a
+# host booted, or a drive bound, for the run whatever its side; a state another run never put back stops it
+poll_begin() {
+    poll_run || return 0
+    for pg_host in $POLL_HOSTS europa; do
+        [ ! -e "$LAB/poll-$pg_host" ] || die "$LAB/poll-$pg_host holds a drive's state never put back: put it back by hand first"
+    done
+    poll_want 0
+}
+
+# every drive the run moved put back: a Zen1 host booted again at no polled queues where it has any, then its
+# drop-in removed, so its next boot is its own default again; europa's Optane bound again at none. Said
+# loudly and never fatal, since a trap runs it
+poll_restore() {
+    pr_pids=""
+    for pr_host in $POLL_HOSTS; do
+        [ -s "$LAB/poll-$pr_host" ] || continue
+        if [ "$(cat "$LAB/poll-$pr_host")" != 0 ]; then
+            ( poll_boot "$pr_host" 0 ) &
+            pr_pids="$pr_pids $!"
+        fi
+    done
+    for pr_pid in $pr_pids; do wait "$pr_pid" || echo "m23-lab: a Zen1 host was not booted back at no polled queues: $CHANGES says which" >&2; done
+    for pr_host in $POLL_HOSTS; do
+        [ -s "$LAB/poll-$pr_host" ] || continue
+        if [ "$(cat "$LAB/poll-$pr_host")" != 0 ]; then
+            echo "m23-lab: $pr_host still boots at $(cat "$LAB/poll-$pr_host") polled queues: boot it back by hand" >&2
+        elif on "$pr_host" "sudo -n rm -f $POLL_GRUB && sudo -n update-grub > /dev/null 2>&1"; then
+            changed "$pr_host: $POLL_GRUB removed, update-grub: its next boot is its own default again"
+            rm -f "$LAB/poll-$pr_host"
+        else
+            echo "m23-lab: $pr_host's $POLL_GRUB was not removed: remove it and run update-grub by hand" >&2
+        fi
+    done
+    if [ -s "$LAB/poll-europa" ]; then
+        if [ "$(cat "$LAB/poll-europa")" != 0 ]; then
+            ( optane_bind 0 ) || echo "m23-lab: europa's Optane was not bound back at no polled queues: bind it again by hand" >&2
+        fi
+        [ "$(cat "$LAB/poll-europa")" != 0 ] || rm -f "$LAB/poll-europa"
+    fi
+}
+
+# the null device a Zen1 host's WAL is on (X44): a memory-backed null_blk of NULL_GB with XFS, mounted with
+# discard so a removed segment gives its memory back, made fresh for one cluster on every Zen1 host
+waldev_setup() {
+    for wd_host in $POLL_HOSTS; do
+        [ ! -e "$LAB/waldev-$wd_host" ] || die "$LAB/waldev-$wd_host holds a null device never removed: remove it by hand first"
+        [ "$(on "$wd_host" "lsmod | grep -c '^null_blk '")" = 0 ] || die "$wd_host has null_blk loaded already"
+        echo made > "$LAB/waldev-$wd_host"
+        on "$wd_host" "sudo -n modprobe null_blk nr_devices=1 gb=$NULL_GB queue_mode=2 bs=4096 memory_backed=1 discard=1 \
+            && sudo -n mkfs.xfs -q -f /dev/nullb0 && sudo -n mkdir -p $NULL_MOUNT && sudo -n mount -o discard /dev/nullb0 $NULL_MOUNT" \
+            || die "$wd_host's null device could not be made"
+        changed "$wd_host: null_blk loaded (gb=$NULL_GB queue_mode=2 bs=4096 memory_backed=1 discard=1), XFS on /dev/nullb0 at $NULL_MOUNT, discard"
+    done
+}
+
+# every null device waldev_setup made taken away, whichever way a cluster ends; never fatal
+waldev_clean() {
+    for wc_host in $POLL_HOSTS; do
+        [ -s "$LAB/waldev-$wc_host" ] || continue
+        if on "$wc_host" "if mountpoint -q $NULL_MOUNT; then sudo -n umount $NULL_MOUNT; fi; sudo -n rmdir $NULL_MOUNT 2>/dev/null; \
+            if lsmod | grep -q '^null_blk '; then sudo -n rmmod null_blk; fi; ! lsmod | grep -q '^null_blk '"; then
+            changed "$wc_host: $NULL_MOUNT unmounted and removed, null_blk unloaded"
+            rm -f "$LAB/waldev-$wc_host"
+        else
+            echo "m23-lab: $wc_host's null device was not taken away: unmount $NULL_MOUNT and rmmod null_blk by hand" >&2
+        fi
+    done
+}
+
+# a round's device evidence (X44): every host's m23-dev-snap.sh at a moment of the round, appended to a file
+dev_snap() {
+    hosts_moved || return 0
+    for ds_host in $HOSTS; do
+        if [ "$ds_host" = europa ]; then
+            sh "$DEV_SNAP" "$2"
+        else
+            ssh -o BatchMode=yes "$ds_host" sh -s -- "$2" < "$DEV_SNAP"
+        fi
+    done >> "$1"
+}
+
 # item 357's run: the rounds' own preload on a fresh cluster, which every round of the exit begins with,
 # and the cluster destroyed; the capture keeps what every member shed by cause and what the preload
 # sent again by code (preload-sheds-waited-out.md), which m23-preload-report.py reads
@@ -1075,14 +1400,14 @@ ab_side() {
     [ -n "${AB_SIDES:-}${REWRITE_ONLY:-}" ] || return 0
     as_side=$(echo "$AB_ORDER" | awk -v n="$1" '{ print $n }')
     case $as_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ; BENCH_FLAGS=$AB_A_BENCH ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ; BENCH_FLAGS=$AB_B_BENCH ;;
-        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ; BENCH_FLAGS=$AB_C_BENCH ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ; BENCH_FLAGS=$AB_A_BENCH; POLL=$AB_A_POLL; WALDEV=$AB_A_WALDEV ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ; BENCH_FLAGS=$AB_B_BENCH; POLL=$AB_B_POLL; WALDEV=$AB_B_WALDEV ;;
+        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ; BENCH_FLAGS=$AB_C_BENCH; POLL=$AB_C_POLL; WALDEV=$AB_C_WALDEV ;;
         *) die "AB_ORDER names no side A, B or C for round $1" ;;
     esac
     build_ok
     mkdir -p "$LAB/captures"
-    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; bench [$BENCH_FLAGS]" \
+    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; bench [$BENCH_FLAGS]; poll [${POLL:-none}]; waldev [${WALDEV:-with the archives}]" \
         > "$LAB/captures/m23-r$1-side.txt"
 }
 
@@ -1195,6 +1520,7 @@ big_round() {
     bootstrap
     SCANS=$br_saved
     cp "$LAB/inventories/m23.yml" "$br_dir/inventory.yml"
+    dev_snap "$br_dir/devices.txt" start
     capture "$br_prefix-load" "$LOAD" "$PRELOAD"
     restart_settled "$br_dir/restart.txt"
     node_env_read "$LAB/captures/$br_prefix-env.txt"
@@ -1204,7 +1530,9 @@ big_round() {
     m23_cmd stats -i "$LAB/inventories/m23.yml" --json --watch 1 > "$br_dir/stats.json" 2> "$br_dir/stats.err" &
     # kept with the samplers, so a way out that stops them stops it too
     SAMPLERS="$SAMPLERS $!"
+    dev_snap "$br_dir/devices.txt" capture
     capture "$br_prefix-big" "$br_common $TIMES $BIG $BENCH_FLAGS" "$PRELOAD"
+    dev_snap "$br_dir/devices.txt" end
     samplers_stop
     gzip -f "$br_dir"/samples-*.log "$br_dir/stats.json"
     teardown
@@ -1642,8 +1970,10 @@ cmd_run() {
     CURRENT=
     FALL_MADE=""
     SAMPLERS=""
-    trap 'samplers_stop; fall_clean; teardown; mixed_clean; node_env_gone; nic_restore; restore' EXIT
+    trap 'samplers_stop; fall_clean; teardown; waldev_clean; mixed_clean; node_env_gone; nic_restore; poll_restore; restore' EXIT
     trap 'exit 143' INT TERM
+    # every drive a run moves put in the run's own state first (X44), the hosts held again as each boots
+    poll_begin
     if [ -n "${DRIVERS_ONLY:-}" ]; then
         drivers_ok
         [ -n "${QUICK:-}" ] && DRIVER_ROUNDS=1
@@ -1714,6 +2044,20 @@ cmd_run() {
             big_round "$rn_round"
             rn_round=$((rn_round + 1))
         done
+    elif [ -n "${BIGCELL_ONLY:-}" ]; then
+        # X44: a side-round of AB_ORDER is its Big round then its cell round, both on the hosts as its side has
+        # them, so a side that moves its hosts moves them once for both
+        [ -s "$SAMPLER" ] || die "no sampler at $SAMPLER"
+        [ -s "$DEV_SNAP" ] || die "no device snapshot script at $DEV_SNAP"
+        AB_SIDES=1
+        [ -n "${QUICK:-}" ] && AB_ORDER=$(quick_order)
+        rn_round=1
+        for rn_side in $AB_ORDER; do
+            ab_side "$rn_round"
+            big_round "$rn_round"
+            cell_round "$rn_round" "$rn_side"
+            rn_round=$((rn_round + 1))
+        done
     elif [ -n "${REPLAY_ONLY:-}" ]; then
         [ -s "$SAMPLER" ] || die "no sampler at $SAMPLER"
         # every replay host free of the run's own directory and with fio, before anything is made
@@ -1773,6 +2117,7 @@ cmd_start() {
     cp "$0" "$LAB/run/m23-lab.sh"
     cp "$SAMPLER" "$LAB/run/m23-fall-sample.sh"
     cp "$CPU_SAMPLER" "$LAB/run/m23-cpu-sample.sh"
+    cp "$DEV_SNAP" "$LAB/run/m23-dev-snap.sh"
     # refusing a manual stop or restart, as the stores legs' units do (Resolved #306), with a user
     # unit's open files raised past its soft 1024
     sudo systemd-run --unit=m23-lab --collect -p User="$(id -un)" -p Group="$(id -gn)" \
@@ -1811,6 +2156,10 @@ cmd_start() {
         --setenv=AB_A_IOWQ="$AB_A_IOWQ" --setenv=AB_B_IOWQ="$AB_B_IOWQ" --setenv=AB_C_IOWQ="$AB_C_IOWQ" --setenv=IOWQ="$IOWQ" \
         --setenv=AB_A_BENCH="$AB_A_BENCH" --setenv=AB_B_BENCH="$AB_B_BENCH" --setenv=AB_C_BENCH="$AB_C_BENCH" \
         --setenv=BENCH_FLAGS="$BENCH_FLAGS" \
+        --setenv=AB_A_POLL="$AB_A_POLL" --setenv=AB_B_POLL="$AB_B_POLL" --setenv=AB_C_POLL="$AB_C_POLL" --setenv=POLL="$POLL" \
+        --setenv=AB_A_WALDEV="$AB_A_WALDEV" --setenv=AB_B_WALDEV="$AB_B_WALDEV" --setenv=AB_C_WALDEV="$AB_C_WALDEV" \
+        --setenv=WALDEV="$WALDEV" --setenv=NULL_GB="$NULL_GB" --setenv=POLL_FEWER_OK="$POLL_FEWER_OK" \
+        --setenv=BIGCELL_ONLY="${BIGCELL_ONLY:-}" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"
 }
@@ -1849,7 +2198,7 @@ cmd_fetch() {
         case $name in
             *-mem)
                 mkdir -p "$OUT/cell/$name"
-                cp "$dir/side.txt" "$dir/env.txt" "$dir/rss.txt" "$dir/restart.txt" "$OUT/cell/$name/" 2>/dev/null
+                cp "$dir/side.txt" "$dir/env.txt" "$dir/rss.txt" "$dir/restart.txt" "$dir/devices.txt" "$OUT/cell/$name/" 2>/dev/null
                 # and every host's samples where a WAL mode's A/B took them (F138)
                 cp "$dir"/samples-*.log.gz "$OUT/cell/$name/" 2>/dev/null
                 gzip -c "$dir/stats.json" > "$OUT/cell/$name/stats.json.gz" ;;
@@ -1900,7 +2249,7 @@ cmd_fetch() {
             mkdir -p "$OUT/samples/$name"
             cp "$dir/scans.txt" "$dir/disks.txt" "$OUT/samples/$name/" 2>/dev/null
             # and a round's side, its restart's times (O149), a replay round's settings and each fio's times and figures
-            for fe_file in "$dir/side.txt" "$dir/restart.txt" "$dir/replay.txt" "$dir"/replay-*.txt "$dir"/fio-*.json; do
+            for fe_file in "$dir/side.txt" "$dir/restart.txt" "$dir/devices.txt" "$dir/inventory.yml" "$dir/replay.txt" "$dir"/replay-*.txt "$dir"/fio-*.json; do
                 if [ -f "$fe_file" ]; then cp "$fe_file" "$OUT/samples/$name/"; fi
             done
             continue

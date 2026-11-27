@@ -359,6 +359,7 @@
       - [X40. Saved positions between pages, priced](future-work/scans/saved-positions-priced.md)
       - [X41. A scan answer's hop between shards, priced](future-work/scans/answer-hop-priced.md)
       - [X42. Scan work on executors of its own, priced](future-work/scans/scan-executors-priced.md)
+      - [X44. Polled NVMe queues and the WAL apart, priced](future-work/scans/host-settings-priced.md)
     - [Milestones](future-work/scans/milestones.md)
       - [M23's exit on the lab](future-work/scans/m23-exit.md)
       - [M24's exit on the lab](future-work/scans/m24-exit.md)

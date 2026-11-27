@@ -50,6 +50,7 @@ filesystem.
 | ✅ X41 | A scan answer's hop between shards, priced, [reported](answer-hop-priced.md): measured, not taken | Whether W6's hand-off is built | M24 | ~~An afternoon to build, half a day on the lab~~ Done 2026-11-15, in process |
 | ✅ X42 | Scan work on executors of its own, priced, [reported](scan-executors-priced.md): measured, not taken | Q37, asked again after M25 | M25, F157's figures | Done 2026-11-18, in process |
 | X43 | Latency levels, priced ([below](#x43-latency-levels-priced)) | Q63 | Item 449 | Two days to build, a day on the lab |
+| X44 | Polled NVMe queues and the WAL apart, priced ([below](#x44-polled-nvme-queues-and-the-wal-apart-priced)) | What W42's two host-level levers buy, for [Tuning](../../operations/tuning.md) | M23 | A day to build, six hours on the lab |
 
 ## The spikes
 
@@ -325,6 +326,23 @@ latency need among a few levels in place of a scan's fixed pace. Nothing of it i
 | **Records** | Each leg's foreground p99 and rate beside the Bulk side's rate and depth, by device, hold and depth; the cell's clauses against W7's budget; each level's queue time a request |
 | **Depends on** | [Item 449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) (resolved), so the pace it is set against learns its cost right |
 | **Cost** | Two days to build the lab branch, a day on the lab |
+
+### X44. Polled NVMe queues and the WAL apart, priced
+
+**Filed 2026-11-27**, from [W42](scan-speed.md#the-levers-in-the-order-they-land)'s two host-level levers. The scans
+plan placed them after M23 ([beside the gates](milestones.md#beside-the-gates)), to be priced on the rebuilt walk.
+Neither is a setting Shoal makes: one is a host's kernel option, and the other a deployment's choice of roots, which
+`latency` and `throughput` already allow. The record is [its page](host-settings-priced.md).
+
+| Field | |
+| --- | --- |
+| **Question** | What do polled NVMe queues on a host, and a node's WAL on a device apart from its archives, buy a scan and the foreground beside it, on the rebuilt walk? |
+| **What would change the design** | Neither changes Shoal's code: each is an operator's choice. What the figures say goes into [Tuning](../../operations/tuning.md). A setting that helps a scan with no foreground figure disjointly worse is advised there; one that costs is advised against there, with its cost. A finding that a Shoal setting or default should move to follow either is filed, not done here |
+| **Method** | M23's harness, `m23-lab.sh`, in `BIGCELL_ONLY` side-rounds on the side cluster `m23`: each a Big round (the cell beside a whole scan of `Big`, the cell alone, `Big` alone), then a cell round (the cell alone at `rw50` and `insert100`). Three sides on one build, `A C B B C A A C B B C A`. A is the hosts as they are. B has `nvme.poll_queues=4` on every archive drive: the Zen1 hosts booted with it on the kernel's command line, since a live reset keeps the queue count a drive was probed at, and europa's Optane unbound and bound again. C has the Zen1 hosts' `latency` root on a memory-backed null_blk with XFS. Every round's drives are read at its start, its capture and its end (`m23-dev-snap.sh`). The predictions are `shoal-spike-scan/results/x44/predictions.md`, written first |
+| **Where** | titan's and hyperion's 970 EVOs, europa's Optane, the lab's gigabit links |
+| **Records** | The cell's rate and p99 beside the scan and alone, the scan's time beside the cell and its rate and cpu alone, by side; each drive's interrupts a completed request, flushes a second and queues by type; the WAL device's writes and flushes |
+| **Depends on** | M23 (done), O149's 40 MiB segments (done) |
+| **Cost** | A day to build the harness, five to six hours on the lab |
 
 ## What has to be on the record before each gate
 
