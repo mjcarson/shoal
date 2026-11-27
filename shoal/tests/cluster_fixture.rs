@@ -32441,7 +32441,9 @@ async fn a_failed_barrier_refuses_its_groups_tablets_for_now() -> Result<(), Fix
 /// `Note` once the scans' wire version is activated. Alice sends eight pages at once to node one, each
 /// at a floor a thousand entries past its copy of a group, so each would wait its 250 ms: a shard holds
 /// eight waiting, and all eight hers would shed bob's. Past her half, four, hers are shed, and bob's
-/// page beside them is waited for and refused for its floor as hers are.
+/// page beside them is waited for and refused for its floor as hers are. Bob asks his page again under
+/// one scan's identity, as a client's driver does, each ask a fresh page
+/// ([Resolved #463](../../docs/src/appendix/resolved/scan-turn-after-asking-again.md)).
 #[tokio::test(flavor = "multi_thread")]
 async fn one_principals_waits_never_take_every_waiting_place() -> Result<(), FixtureError> {
     use shoal::server::AdminKind;
@@ -32507,12 +32509,15 @@ async fn one_principals_waits_never_take_every_waiting_place() -> Result<(), Fix
     tokio::time::sleep(Duration::from_millis(60)).await;
     // bob's page beside them is waited for and refused for its floor, never shed for her waiting
     // pages; shed by the class's fair share once its wait is done (F148), as hers may be, it is asked
-    // again, as a client asks
+    // again, as a client asks: a fresh page of the same scan (Resolved #463)
     let waiting_shed = "waiting on their floors and barriers";
+    let bob_scan = uuid::Uuid::now_v7();
     let mut tries = 0;
     loop {
         tries += 1;
-        match bob.ask_scan_page(&at_floor(here + 1_000)).await {
+        let mut page = at_floor(here + 1_000);
+        page.scan = bob_scan;
+        match bob.ask_scan_page(&page).await {
             Ok((answer, _)) => {
                 assert_eq!(refusal_of(&answer, tablet), Some(ErrorCode::Unavailable), "{answer:?}");
                 break;

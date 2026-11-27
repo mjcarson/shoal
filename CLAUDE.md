@@ -1983,6 +1983,12 @@ cargo test -p shoal --test tablet_walk a_scans_map_reads_are_paced_by_the_device
 # shed for it counted as `shed_turn`; the share's model, and six ordered scans of whole rows over one place a shard
 cargo test -p shoal-core --lib scan_shares
 cargo test -p shoal --test ordered_pages scans_past_a_shards_places_are_served_in_turn
+# and a scan's turn held only once it asked again since it was first shed (Resolved #463): a scan shed once and gone holds
+# none, so a principal asking each page under a new scan's identity is never shed by its own earlier asks; the share's
+# model, one-page scans each a new scan beside a driven one on one place, and #405's row asking again under one scan
+cargo test -p shoal-core --lib scan_shares::tests::a_scan_shed_once_and_gone_holds_no_turn
+cargo test -p shoal --test scans a_principals_new_scans_are_never_held_by_its_scans_that_never_ask_again
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 one_principals_waits_never_take_every_waiting_place
 # and what a device's scans teach it (Resolved #449): every scan read charged to its pace and taught by the whole blocks
 # it touches, each the larger of its map's alignment and 4 KiB (`DEVICE_BLOCK`), a wave's second of pace counted in
 # them, and an ordered page's index reads holding places among its device's scan reads (`RangeRead::read_through`).

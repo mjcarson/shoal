@@ -232,7 +232,8 @@ count is today, and the driver backs off with jitter. A count a principal, so on
 cannot take every shard's class, is a later addition that changes no frame. ✅ Built after M24 as
 [F148](../../features/scan-shares.md) (2026-11-15): a shard's class is shared fairly among the principals that
 contend for it, a lone tenant keeping all of it, and since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md)
-among one principal's scans by the same rule, and one principal's answers waiting to be written hold at most
+among one principal's scans by the same rule, a scan's turn held only once it asked again since it was shed
+([Resolved #463](../../appendix/resolved/scan-turn-after-asking-again.md)), and one principal's answers waiting to be written hold at most
 half the node's scan budget, each shed by name.
 
 ### Network

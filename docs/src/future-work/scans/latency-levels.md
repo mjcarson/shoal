@@ -153,9 +153,10 @@ doubling the cell's read p99, so that case is X43's too.
 ### Places and memory
 
 A shard's scan places are kept by level, so a Standard scan never waits for a place behind Bulk pages, and within a
-level a freed place goes to the scan shed there longest ago, as item 446's fix gives it among one principal's scans
-([Resolved #446](../../appendix/resolved/scans-served-in-turn.md)). The scan budget's draws are served in turn by level, then
-by arrival.
+level a freed place goes to the scan shed there longest ago that asked again since, as item 446's fix gives it among one
+principal's scans ([Resolved #446](../../appendix/resolved/scans-served-in-turn.md),
+[Resolved #463](../../appendix/resolved/scan-turn-after-asking-again.md)). The scan budget's draws are served in turn by
+level, then by arrival.
 
 ### The object store
 

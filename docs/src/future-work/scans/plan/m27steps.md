@@ -458,14 +458,16 @@ nodes:
           after: 0
   - id: "I463"
     title: "Item 463: a principal's new scan gives its place way to its own shed scans that never ask again"
+    status: done
     needs: ["I446"]
-    docs: ["../../../appendix/known-issues.md#463-a-principals-new-scan-gives-its-place-way-to-its-own-shed-scans-that-never-ask-again"]
+    docs: ["../../../appendix/resolved/scan-turn-after-asking-again.md"]
     description:
       why: "Since Resolved #446 a shed scan keeps its turn for 500 ms after its last shed even if it never asks again, so a principal asking each page under a new scan's identity is shed by its own shed scans for as long as it keeps asking: the #405 fixture row fails 6 of 20 runs alone."
-      what: "A principal's new scan is never shed for a scan of its own that will not ask again: a turn held only by a scan that asked again since it was shed, or forgotten at a client's shed wait."
+      what: "A scan holds a turn only once it has asked again since it was first shed, so a scan shed once and gone holds none and a principal's new scans are never shed by its own earlier asks; the principal's share is unchanged, as the user chose on 2026-11-26."
     acceptance:
-      - integration: "`one_principals_waits_never_take_every_waiting_place` passes every run alone and at six threads, its bob asking under one scan's identity as a client does"
-      - integration: "A principal's one-page scans, each a new scan, are each answered within their patience beside its other waiting scans"
+      - integration: { text: "`one_principals_waits_never_take_every_waiting_place` passes every run alone and at six threads, its bob asking under one scan's identity as a client does", test: "shoal/tests/cluster_fixture.rs::one_principals_waits_never_take_every_waiting_place", status: met }
+      - integration: { text: "A principal's one-page scans, each a new scan, are each answered within their patience beside its other waiting scans", test: "shoal/tests/scans.rs::a_principals_new_scans_are_never_held_by_its_scans_that_never_ask_again", status: met }
+      - unit: { text: "Twenty new scans each shed once while a class of one is held hold no turn: every new scan after the place frees takes it, and a scan that asked again holds its turn", test: "shoal-core/src/server/scan_shares.rs::a_scan_shed_once_and_gone_holds_no_turn", status: met }
   - id: "I451"
     title: "Item 451: the bench records an ordered page with no time, under its client's first member"
     status: done

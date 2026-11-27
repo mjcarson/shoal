@@ -46,7 +46,10 @@ hold is counted by connection.
   its scan still gives the place way to another scan of the same principal waiting there with no more places than its
   own, the one shed longest ago first: shed `Shedding` by name, *this shard's scan class gives its free place to another
   of principal X's scans, which waited for it longer*. Before it, the scan whose page just ended asked again at once and
-  took back every place it freed, and the scans shed beside it waited out their patience.
+  took back every place it freed, and the scans shed beside it waited out their patience. Since
+  [Resolved #463](../appendix/resolved/scan-turn-after-asking-again.md) **a scan holds a turn only once it has asked again
+  since it was first shed**, so a scan shed once and gone holds none, and a principal asking each page under a new
+  scan's identity is never shed by its own earlier asks.
 - **One principal's unwritten answers hold at most half the scan budget** (`PrincipalHolds`, the node's, and
   `HeldBytes`, an answer's). Each answer's draws are counted against its principal by a guard its body holds
   beside them, from its answer until its last frame is written or it is dropped. A page whose principal holds
@@ -108,7 +111,9 @@ hold is counted by connection.
 - **An operator's walk of the scan class is attributed to nobody.** An admin walk asked as a scan's page (the
   bench's cluster driver) takes a place in its shard's class and carries no principal past its connection's
   start; it neither yields nor is yielded to. It is an admin's.
-- **A place may idle up to half a second** for a principal that was shed and then stopped asking, or a scan. And since
+- **A place may idle up to half a second** for a principal that was shed and then stopped asking, or a scan that asked
+  again since it was shed and then stopped ([Resolved #463](../appendix/resolved/scan-turn-after-asking-again.md): one
+  shed once and gone holds none). And since
   [Resolved #446](../appendix/resolved/scans-served-in-turn.md) a place freed while one principal's scans outnumber a shard's places idles until the scan it is
   held for asks again, up to its shed wait of a quarter second at each handoff ([O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) would keep it busy).
 - **A principal is waiting only once it was shed**, and a scan too, so a class whose pages end together can pass to the principal
@@ -134,7 +139,9 @@ hold is counted by connection.
   contends with is never shed for its share.
 - **A scan's place is taken and given back with its principal's, and its turn is judged after its principal's share**
   ([Resolved #446](../appendix/resolved/scans-served-in-turn.md)): a turn only ever hands a place to a scan of the same principal, and a scan yields only to
-  one of its principal's scans that waits.
+  one of its principal's scans that waits, and since [Resolved #463](../appendix/resolved/scan-turn-after-asking-again.md)
+  that asked again since it was first shed. **Every shed of a scan goes through `FairShare::shed`**, where its ask again
+  is seen.
 - **What an answer holds is counted against its principal by a guard its body holds** (`HeldBytes` in
   `AnswerHolds`), never by a pair of calls, so an answer dropped unwritten gives its bytes back too.
 - **The held share is judged before a page draws**, at its coordinator, ~~by what answers hold~~ by what answers and
@@ -170,4 +177,5 @@ Since [Resolved #446](../appendix/resolved/scans-served-in-turn.md) the rows abo
 - [Resolved #380](../appendix/resolved/unread-scan-answers-bounded.md), whose larger half this is.
 - [Resolved #386](../appendix/resolved/scan-pages-held-to-the-bound.md), a connection's own bound.
 - [Resolved #446](../appendix/resolved/scans-served-in-turn.md), the same rule among one principal's scans.
+- [Resolved #463](../appendix/resolved/scan-turn-after-asking-again.md), which holds a scan's turn to one that asked again.
 - [The *After M24* box](../future-work/scans/whats-left-todo.md#finishing-after-m24).

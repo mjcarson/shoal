@@ -13,8 +13,12 @@
 //! - **and fairly among one principal's scans** ([item 446](../../../docs/src/appendix/resolved/scans-served-in-turn.md)):
 //!   by the same rule a level down, a scan, known by the identity every page of it carries, gives a
 //!   free place way to another scan of its principal shed there lately that holds no more places than
-//!   it. A scan whose page just ended asks again at once, and without this took back every place it
-//!   freed from the scans shed beside it, which waited out their patience;
+//!   it and has asked again since it was first shed
+//!   ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md)). A scan whose
+//!   page just ended asks again at once, and without this took back every place it freed from the
+//!   scans shed beside it, which waited out their patience; and a scan shed once that never asked
+//!   again held its turn, so a principal asking each page under a new scan's identity was shed by its
+//!   own shed scans for as long as it asked;
 //! - **a node's scan budget, held unwritten at most half by one principal** ([`PrincipalHolds`],
 //!   [`HeldBytes`]): what a principal's answered pages hold while their answers wait to be written is
 //!   counted, and its next page is shed while that is half the budget or more.
@@ -33,8 +37,11 @@
 //! **A principal yields only to one that waits**: shed at this shard within [`FAIR_SHARE_WAIT`],
 //! longer than a client waits before asking a shed page again. A principal nobody contends with is
 //! never shed for its share. **A scan yields only to a scan of its own principal that waits**, by the
-//! same bound, so a place held for a scan that stopped asking is idle no longer than that, and a
-//! scan alone on its shard is never shed for its turn.
+//! same bound, **and that asked again since it was first shed** (item 463), so a place held for a scan
+//! that stopped asking is idle no longer than that, a scan shed once and gone holds none, and a scan
+//! alone on its shard is never shed for its turn. **Every shed of a scan is counted through
+//! [`FairShare::shed`]**, the class's full one and both of `admit`'s, since a scan's ask again is seen
+//! only there.
 //!
 //! **A scan's place is counted under the identity its pages carry**, the same on every page of it
 //! (`ScanPage::scan`), and taken and given back with its principal's.
@@ -42,6 +49,7 @@
 //! **What an answer holds is counted against its principal until the answer is written or dropped**,
 //! by a guard ([`HeldBytes`]) the answer's body holds beside its draws, never by a pair of calls.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -125,6 +133,17 @@ struct Waiting {
 /// ([item 446](../../../docs/src/appendix/resolved/scans-served-in-turn.md))
 type ScanKey = (ScanPrincipal, Uuid);
 
+/// A scan shed by a shard's scan class lately
+#[derive(Debug, Clone, Copy)]
+struct ScanWaiting {
+    /// When it was first and last shed, as a principal's are
+    waited: Waiting,
+    /// Whether it asked again since it was first shed, which its turn needs: a scan shed once that
+    /// never asks again holds no place for itself
+    /// ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md))
+    asked_again: bool,
+}
+
 /// Why a shard's scan class gave a free place way to another
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GaveWay {
@@ -146,8 +165,8 @@ pub struct FairShare {
     waiting: HashMap<ScanPrincipal, Waiting>,
     /// The places each scan holds in the class (item 446)
     scans: HashMap<ScanKey, usize>,
-    /// The scans the class shed lately (item 446)
-    scans_waiting: HashMap<ScanKey, Waiting>,
+    /// The scans the class shed lately (item 446), and whether each asked again since (item 463)
+    scans_waiting: HashMap<ScanKey, ScanWaiting>,
 }
 
 impl FairShare {
@@ -176,8 +195,8 @@ impl FairShare {
     ///
     /// The scan gives the place way, and is counted as waiting itself, to a principal waiting here
     /// that holds no more places than its own, the one waiting longest first (F148); and failing
-    /// that to another scan of its own principal waiting here that holds no more places than it, the
-    /// one waiting longest first (item 446).
+    /// that to another scan of its own principal waiting here that holds no more places than it and
+    /// has asked again since it was first shed, the one waiting longest first (items 446 and 463).
     ///
     /// # Arguments
     ///
@@ -192,7 +211,7 @@ impl FairShare {
         // a principal or a scan shed longer ago than a retry takes waits no more
         let waits = |waiting: &Waiting| now.saturating_duration_since(waiting.last) < FAIR_SHARE_WAIT;
         self.waiting.retain(|_, waiting| waits(waiting));
-        self.scans_waiting.retain(|_, waiting| waits(waiting));
+        self.scans_waiting.retain(|_, waiting| waits(&waiting.waited));
         // this principal's standing: the places it holds, and how long it has waited if it has
         let holds = self.holds(who);
         let since = self.waiting.get(who).map_or(now, |waiting| waiting.since);
@@ -207,14 +226,17 @@ impl FairShare {
         }
         // and this scan's among its principal's: another of its scans waiting that holds fewer, or as
         // many and has waited longer, takes it, so the scan whose page just ended never takes back
-        // every place it frees (item 446)
+        // every place it frees (item 446); but only one that asked again since it was first shed, so a
+        // scan shed once that never comes back holds nothing for itself, and a principal asking each
+        // page under a new scan's identity is never shed by the ones it asked before (item 463)
         let key = (who.clone(), scan);
         let scan_holds = self.scans.get(&key).copied().unwrap_or(0);
-        let scan_since = self.scans_waiting.get(&key).map_or(now, |waiting| waiting.since);
+        let scan_since = self.scans_waiting.get(&key).map_or(now, |waiting| waiting.waited.since);
         let turn = self.scans_waiting.iter().any(|((principal, other), waiting)| {
             principal == who
                 && *other != scan
-                && (self.scan_holds(principal, *other), waiting.since) < (scan_holds, scan_since)
+                && waiting.asked_again
+                && (self.scan_holds(principal, *other), waiting.waited.since) < (scan_holds, scan_since)
         });
         if turn {
             self.shed(who, scan, now);
@@ -230,19 +252,32 @@ impl FairShare {
 
     /// Count a scan and its principal as waiting: the class shed its page, full or for a share
     ///
+    /// A scan shed again while it waits has asked again since it was first shed, which its turn needs
+    /// ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md)).
+    ///
     /// # Arguments
     ///
     /// * `who` - The scan's principal
     /// * `scan` - The scan's identity
     /// * `now` - The time now
     pub fn shed(&mut self, who: &ScanPrincipal, scan: Uuid, now: Instant) {
+        // the principal waits from its first shed, and its last moves on
         let waiting = self.waiting.entry(who.clone()).or_insert(Waiting { since: now, last: now });
         waiting.last = now;
-        let waiting = self
-            .scans_waiting
-            .entry((who.clone(), scan))
-            .or_insert(Waiting { since: now, last: now });
-        waiting.last = now;
+        // and so does the scan, which once already waiting has asked again
+        match self.scans_waiting.entry((who.clone(), scan)) {
+            Entry::Occupied(mut entry) => {
+                let waiting = entry.get_mut();
+                waiting.waited.last = now;
+                waiting.asked_again = true;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(ScanWaiting {
+                    waited: Waiting { since: now, last: now },
+                    asked_again: false,
+                });
+            }
+        }
     }
 
     /// Give a scan's place back, and its principal's, as its page ends
@@ -460,10 +495,11 @@ mod tests {
         assert_eq!((share.holds(&a), share.holds(&b)), (1, 1));
     }
 
-    /// Asks of a class of two by several, one a principal or one a scan: each round the place held
-    /// longest ends and its holder frees it, then every one not holding asks in turn from the one that
-    /// freed it, that one first, as a scan whose page just ended asks again at once; a thousand rounds,
-    /// and how many places each took
+    /// Asks of a class of two by several, one a principal or one a scan: each round every one not
+    /// holding asks while the class is full and is shed, as a shed scan asks again after its wait
+    /// (item 463), then the place held longest ends and its holder frees it, and every one not holding
+    /// asks in turn from the one that freed it, that one first, as a scan whose page just ended asks
+    /// again at once; a thousand rounds, and how many places each took
     ///
     /// # Arguments
     ///
@@ -488,6 +524,12 @@ mod tests {
         }
         for _ in 0..1_000 {
             now += Duration::from_millis(1);
+            // every one not holding asks again while the class is full, and is shed
+            for (index, (who, scan)) in askers.iter().enumerate() {
+                if !held.contains(&index) {
+                    share.shed(who, *scan, now);
+                }
+            }
             // the place held longest ends
             let freeing = held.pop_front().expect("the class is full");
             let (who, scan) = &askers[freeing];
@@ -542,15 +584,18 @@ mod tests {
         let now = Instant::now();
         let tenant = named("tenant");
         let (x, y) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        // x holds the class's one place, and y is shed for it
+        // x holds the class's one place, and y is shed for it and asks again while it is full
         assert!(share.admit(&tenant, x, now).is_ok());
         share.shed(&tenant, y, now);
+        share.shed(&tenant, y, now + Duration::from_millis(1));
         // x's page ends and x asks again at once: it gives the place way to y, waiting holding none
         share.release(&tenant, x);
         assert_eq!(share.admit(&tenant, x, now + Duration::from_millis(1)), Err(GaveWay::Turn));
         assert_eq!(share.scans(), (2, 0), "both scans wait, and neither holds a place");
-        // y asks within its shed wait and takes it; then x, waiting longer than y holding as many
+        // y asks within its shed wait and takes it, and x asks again while y holds it; then x, waiting
+        // longer than y holding as many
         assert!(share.admit(&tenant, y, now + Duration::from_millis(5)).is_ok());
+        share.shed(&tenant, x, now + Duration::from_millis(5));
         share.release(&tenant, y);
         assert_eq!(share.admit(&tenant, y, now + Duration::from_millis(6)), Err(GaveWay::Turn));
         assert!(share.admit(&tenant, x, now + Duration::from_millis(7)).is_ok());
@@ -571,18 +616,61 @@ mod tests {
         let now = Instant::now();
         let tenant = named("tenant");
         let (x, gone, wide) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        // a scan shed and asking again once more before it goes quiet
         share.shed(&tenant, gone, now);
+        share.shed(&tenant, gone, now + Duration::from_millis(2));
         assert_eq!(share.admit(&tenant, x, now + Duration::from_millis(10)), Err(GaveWay::Turn));
         // a retry later than the wait, and no scan waits: x takes the place
-        assert!(share.admit(&tenant, x, now + FAIR_SHARE_WAIT + Duration::from_millis(1)).is_ok());
+        assert!(share.admit(&tenant, x, now + FAIR_SHARE_WAIT + Duration::from_millis(3)).is_ok());
         assert_eq!(share.scans(), (0, 1), "a scan waits only until it takes a place");
-        // a scan holding two places waits for a third: x, holding one, never gives way to it
-        let later = now + FAIR_SHARE_WAIT + Duration::from_millis(2);
+        // a scan holding two places waits for a third, asking again: x, holding one, never gives way
+        // to it
+        let later = now + FAIR_SHARE_WAIT + Duration::from_millis(4);
         assert!(share.admit(&tenant, wide, later).is_ok());
         assert!(share.admit(&tenant, wide, later).is_ok());
         share.shed(&tenant, wide, later);
+        share.shed(&tenant, wide, later + Duration::from_millis(1));
         assert!(share.admit(&tenant, x, later + Duration::from_millis(1)).is_ok());
         assert_eq!(share.holds(&tenant), 4);
+    }
+
+    /// A scan shed once that never asks again holds no turn, so a principal asking each page under a
+    /// new scan's identity is never shed by the ones it asked before; a scan that asked again since it
+    /// was shed holds its turn as before ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md))
+    #[test]
+    fn a_scan_shed_once_and_gone_holds_no_turn() {
+        let mut share = FairShare::default();
+        let mut now = Instant::now();
+        let tenant = named("tenant");
+        // a class of one held, and twenty new scans of its principal each asking once while it is full
+        let holder = Uuid::from_u128(1);
+        assert!(share.admit(&tenant, holder, now).is_ok());
+        for scan in 0..20u128 {
+            now += Duration::from_millis(5);
+            share.shed(&tenant, Uuid::from_u128(100 + scan), now);
+        }
+        // the place freed, a new scan of the principal takes it, none of those before it asking again
+        share.release(&tenant, holder);
+        now += Duration::from_millis(5);
+        let first = Uuid::from_u128(200);
+        assert_eq!(share.admit(&tenant, first, now), Ok(()), "a new scan gave way to scans that never asked again");
+        // and so does each new scan after it, asked 20 ms apart, each freeing its place as it ends
+        share.release(&tenant, first);
+        for scan in 1..20u128 {
+            now += Duration::from_millis(20);
+            let next = Uuid::from_u128(200 + scan);
+            assert_eq!(share.admit(&tenant, next, now), Ok(()), "new scan {scan} gave way to scans that never asked again");
+            share.release(&tenant, next);
+        }
+        // a scan shed and then asking again while the class is full holds its turn over a new scan
+        let held = Uuid::from_u128(300);
+        let waiter = Uuid::from_u128(301);
+        assert!(share.admit(&tenant, held, now).is_ok());
+        share.shed(&tenant, waiter, now + Duration::from_millis(1));
+        share.shed(&tenant, waiter, now + Duration::from_millis(3));
+        share.release(&tenant, held);
+        assert_eq!(share.admit(&tenant, Uuid::from_u128(302), now + Duration::from_millis(4)), Err(GaveWay::Turn));
+        assert!(share.admit(&tenant, waiter, now + Duration::from_millis(6)).is_ok());
     }
 
     /// A principal that stops asking waits no longer than a retry takes, so a place goes back to

@@ -2530,7 +2530,9 @@ where
         // a free place, which the page's principal gives way to another waiting here that holds no
         // more places than it, so one tenant's scans never take every place others ask for (F148),
         // and its scan to another of its principal's by the same rule, so the scan whose page just
-        // ended never takes back every place it frees from the scans shed beside it (item 446)
+        // ended never takes back every place it frees from the scans shed beside it (item 446), but
+        // only to one that asked again since it was first shed, so a scan shed once and gone holds
+        // nothing (item 463)
         match self.walks.shares.admit(&call.principal, call.scan, now) {
             Ok(()) => {}
             Err(GaveWay::Share) => {

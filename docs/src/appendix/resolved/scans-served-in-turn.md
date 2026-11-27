@@ -94,9 +94,10 @@ level down. The user chose this over a queue on the shard on 2026-11-26.
   `handle_scanned` gives both back, and a page whose task never started gives both back as it is refused.
 - **The principal's share is judged before the scan's turn.** A turn only ever hands a place to a scan of the same
   principal. A principal never gains a place over another by running more scans.
-- **A scan yields only to a scan of its own principal that waits**, shed at that shard within `FAIR_SHARE_WAIT`. A scan
-  alone on its shard is never shed for a turn, and a place held for a scan that stopped asking is idle no longer than
-  that.
+- **A scan yields only to a scan of its own principal that waits**, shed at that shard within `FAIR_SHARE_WAIT`, **and
+  since [Resolved #463](scan-turn-after-asking-again.md) one that asked again since it was first shed**. A scan alone on
+  its shard is never shed for a turn, a place held for a scan that stopped asking is idle no longer than that, and a
+  scan shed once and gone holds none.
 - **`FAIR_SHARE_WAIT` stays past the longest a client waits before it asks a shed page again**, a quarter second, and a
   round trip. Otherwise a scan still asking is forgotten between its asks, and the scan that freed the place takes it
   back as before.
@@ -113,9 +114,12 @@ level down. The user chose this over a queue on the shard on 2026-11-26.
   to whichever scan asks first.
 - **Not measured on the lab.** M27's exit's run again (`m27-exit-again`) runs the mixed layout's sixteen scans on this
   fix.
-- **A scan that never asks again keeps its turn for 500 ms**, so a principal asking each page under a new scan's
-  identity is shed by its own shed scans for as long as it asks within that ([item 463](../known-issues.md#463-a-principals-new-scan-gives-its-place-way-to-its-own-shed-scans-that-never-ask-again)),
-  found by `one_principals_waits_never_take_every_waiting_place` failing intermittently since this fix.
+- ~~**A scan that never asks again keeps its turn for 500 ms**, so a principal asking each page under a new scan's
+  identity is shed by its own shed scans for as long as it asks within that (item 463), found by
+  `one_principals_waits_never_take_every_waiting_place` failing intermittently since this fix.~~ Since
+  [Resolved #463](scan-turn-after-asking-again.md) **a scan holds a turn only once it has asked again since it was first
+  shed**, so a scan shed once and gone holds none. One that asked again and then went away still holds its turn for up
+  to 500 ms.
 
 ## Tests
 
@@ -125,6 +129,10 @@ level down. The user chose this over a queue on the shard on 2026-11-26.
 | `one_principals_scans_on_a_class_of_two_take_turns` (`shoal-core`'s `server::scan_shares`) | Six scans of one principal on a class of two: the two that hold the class keep it, `[501, 501, 0, 0, 0, 0]`; an unauthenticated client's alike |
 | `a_scan_gives_way_to_another_of_its_principals_waiting_with_fewer` (`server::scan_shares`) | A scan whose page ended takes its place back while its sibling waits holding none |
 | `a_scan_that_stops_asking_holds_no_place` (`server::scan_shares`) | A place is held for a scan that went away past a retry's wait, or a scan gives way to one holding more places than it |
+
+Since [Resolved #463](scan-turn-after-asking-again.md) the waiting scans of `turns()` and of the last two rows ask
+again while the class is full, as a scan the driver reads does, since a scan holds a turn only once it has asked
+again. With the scan rule turned off the six scans still starve, `[501, 501, 0, 0, 0, 0]`.
 
 F148's rows in `server::scan_shares` (`a_lone_principal_takes_every_place`,
 `a_holder_gives_way_to_a_principal_waiting_with_fewer`, `three_principals_on_a_class_of_two_take_turns`,

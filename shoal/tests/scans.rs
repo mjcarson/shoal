@@ -919,6 +919,107 @@ async fn two_principals_share_a_shards_scan_class() -> Result<(), TestError> {
     Ok(())
 }
 
+/// A page of a scan of every film, whole, asked as a scan of its own: a fresh page and a fresh scan
+fn film_page() -> shoal::shared::protocol::scan::ScanPage {
+    use shoal::shared::partitions::PARTITION_LAYOUT;
+    use shoal::shared::protocol::scan::{ScanBody, ScanPage, ScanTarget};
+    use shoal::shared::traits::RkyvSupport;
+    ScanPage {
+        page: uuid::Uuid::now_v7(),
+        scan: uuid::Uuid::now_v7(),
+        target: TableId::of("Film").0,
+        fingerprint: DriveDbClient::table_fingerprint_of(TableId::of("Film")).expect("the table's fingerprint"),
+        layout: PARTITION_LAYOUT,
+        kind: ScanTarget::Table,
+        level: None,
+        body: ScanBody::Partitions,
+        tablet_bits: 12,
+        groups: false,
+        rows: 0,
+        answer_bytes: 0,
+        work: 0,
+        deadline_ms: 0,
+        tablets: TabletSet::all(),
+        cursors: Vec::new(),
+        floors: Vec::new(),
+        terms: Vec::new(),
+        spec: RkyvSupport::serialize(&FilmScan::new().spec()).expect("a spec archives").to_vec(),
+    }
+}
+
+/// A principal's one-page scans, each a new scan, are each answered within their patience beside its
+/// other waiting scans: a scan shed that never asks again holds no turn
+/// ([item 463](../../docs/src/appendix/resolved/scan-turn-after-asking-again.md))
+///
+/// A node of one executor whose scan class reads one page at once, held by a page whose reads are held.
+/// Beside it the principal, every client of a node that authenticates nobody, starts a scan of the table
+/// through the driver, which is shed and asks again under its identity as a client does, and ten one-page
+/// scans one after another, each ask a new scan's, asked again as a new scan 20 ms after a shed. Once the
+/// hold is let go every one-page scan is answered within its patience of 5 s, and the driven scan reads
+/// every film once. Before the fix every one-page scan shed gave the next its turn, so none was answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_principals_new_scans_are_never_held_by_its_scans_that_never_ask_again() -> Result<(), TestError> {
+    use shoal::server::conf::Scans;
+    use shoal::shared::protocol::admin::WalkClass;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir).scans(Scans::default().pages_in_flight(1));
+    conf.resources.cores = Some(1);
+    let (client, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
+    let client = Arc::new(client);
+    let rows: Vec<Film> = (0..300).map(|id| film(id, 200)).collect();
+    load(&client, &rows).await?;
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    // the class's one place held by a page whose reads are held
+    let table = TableId::of("Film").0;
+    faults::hold_walk_reads(table, WalkClass::Scan, true);
+    let holder = {
+        let client = client.clone();
+        tokio::spawn(async move { client.ask_scan_page(&film_page()).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while faults::walk_reads_waiting() == 0 {
+        assert!(Instant::now() < deadline, "the held page never reached its reads");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // the principal's other scan, through the driver: shed while the place is held, it asks again under
+    // its own identity
+    let driven = scan_whole(&client);
+    // and its one-page scans, one after another, each ask a new scan's, asked again 20 ms after a shed
+    let patience = Duration::from_secs(5);
+    let one_page = async {
+        let mut waited = Vec::new();
+        for _ in 0..10 {
+            let began = Instant::now();
+            loop {
+                match client.ask_scan_page(&film_page()).await {
+                    Ok(_) => break,
+                    Err(Errors::Server {
+                        code: ErrorCode::Shedding,
+                        ..
+                    }) if began.elapsed() < patience => tokio::time::sleep(Duration::from_millis(20)).await,
+                    other => panic!("a one-page scan was answered {other:?} after {:?}", began.elapsed()),
+                }
+            }
+            waited.push(began.elapsed());
+        }
+        waited
+    };
+    // shed beside the held page for a while, then the hold let go and the held page answered
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        faults::hold_walk_reads(table, WalkClass::Scan, false);
+        holder.await.expect("the held page")
+    };
+    let (driven, waited, held) = tokio::join!(driven, one_page, release);
+    held?;
+    // every one-page scan answered within its patience, and the driven scan read every film once
+    assert_eq!(waited.len(), 10, "{waited:?}");
+    assert_eq!(ids_once(&driven?), expected);
+    drop(pool);
+    Ok(())
+}
+
 /// An answer of another kind under a scan page's id is refused at its opener, before anything is
 /// allocated for its body ([item 388](../../docs/src/appendix/resolved/scan-body-held-to-its-page.md))
 ///

@@ -362,7 +362,7 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [455](../../appendix/resolved/ordered-chunks-placed-apart.md) | An ordered page of entries' index step that places a chunk can hold its core past 100 µs | Found by item 450's timing; resolved before the exit again: each chunk placed in a step of its own after the core is offered up, its root serialized into a buffer reserved at its size |
 | [461](../../appendix/resolved/ordered-entries-handed-out-in-place.md) | An ordered page of entries' step of 256 entries can hold its core past 100 µs on its own cpu | ~~Open, Low on europa: found by item 455's attribution, a step's own work at most once a read~~ Resolved before the exit again: a step's entries copied back to back into its chunk's kept buffers and the page's place taken once a step, a step's own cpu about halved on europa |
 | [462](../../appendix/resolved/ordered-range-copy-held-to-its-answer.md) | A pool's first ordered range read can hold its core past 100 µs on its own cpu | ~~Open, Low on europa: found by item 461's attribution, a range read's own work in a run's first read, twice in 24 reads~~ Resolved before the exit again: a range's copy of each delta map held to what it can answer, a fifth of what it copied, and a page's range read and chunks kept by its shard from page to page |
-| [463](../../appendix/known-issues.md#463-a-principals-new-scan-gives-its-place-way-to-its-own-shed-scans-that-never-ask-again) | A principal's new scan gives its place way to its own shed scans that never ask again | Open, Medium: a regression of Resolved #446, found by Resolved #461's workspace run, `one_principals_waits_never_take_every_waiting_place` failing alone 6 of 20 runs at `bf6ecd17` |
+| [463](../../appendix/resolved/scan-turn-after-asking-again.md) | A principal's new scan gives its place way to its own shed scans that never ask again | ~~Open, Medium: a regression of Resolved #446, found by Resolved #461's workspace run, `one_principals_waits_never_take_every_waiting_place` failing alone 6 of 20 runs at `bf6ecd17`~~ Resolved before the exit again: a scan holds a turn only once it has asked again since it was first shed |
 
 [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone), an ordered page
 of whole rows walking each partition alone, was measured here for the first time.
@@ -408,7 +408,9 @@ M27 is delivered. These are put to the user:
   before.
 - **Item 463**, #446's turn kept for 500 ms by a scan that never asks again, so a principal asking each page under a new
   scan's identity is shed by its own shed scans: #446 was to be fixed before M27 is delivered, so this is too, unless
-  the user decides otherwise.
+  the user decides otherwise. Fixed since by a scan holding its turn only once it has asked again since it was first
+  shed, chosen with the user on 2026-11-26, the principal's share left as it was
+  ([Resolved #463](../../appendix/resolved/scan-turn-after-asking-again.md)).
 
 ## Limitations
 

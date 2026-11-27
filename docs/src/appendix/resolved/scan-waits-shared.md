@@ -59,7 +59,7 @@ Nothing.
 
 | Test | What breaks if the fix is reverted |
 | --- | --- |
-| `one_principals_waits_never_take_every_waiting_place` (`cluster_fixture.rs`) | One principal's waiting pages shed another's page for the waiting bound |
+| `one_principals_waits_never_take_every_waiting_place` (`cluster_fixture.rs`) | One principal's waiting pages shed another's page for the waiting bound. Since [Resolved #463](scan-turn-after-asking-again.md) bob asks his page again under one scan's identity, as a client does |
 
 ## Related
 

@@ -135,7 +135,7 @@ more draw in its turn; it holds no place and no draw while it waits.
 | `a_page_waits_briefly_for_its_floor_then_refuses` (`cluster_fixture.rs`) | A copy an entry behind refuses at once, one far behind waits a deadline, or a frozen one waits at all |
 | `a_failed_barrier_refuses_its_groups_tablets_for_now` (`cluster_fixture.rs`) | At `Quorum` a page reads a group with no barrier, or refuses the page's other groups with it |
 | `a_copy_is_a_voter_only_by_its_map_and_its_applied_membership` (`shoal-core`'s `shard::walk`) | A copy the membership it applied names no voter is read, as a move's destination before its publication |
-| `one_principals_waits_never_take_every_waiting_place` (`cluster_fixture.rs`) | One principal's waiting pages shed another's for the waiting bound ([Resolved #405](../appendix/resolved/scan-waits-shared.md)) |
+| `one_principals_waits_never_take_every_waiting_place` (`cluster_fixture.rs`) | One principal's waiting pages shed another's for the waiting bound ([Resolved #405](../appendix/resolved/scan-waits-shared.md)); its second principal asks again under one scan's identity since [Resolved #463](../appendix/resolved/scan-turn-after-asking-again.md) |
 | `a_quorum_pages_apply_wait_is_bounded_after_its_barrier` (`cluster_fixture.rs`) | A copy that cannot apply through its barrier holds its page to the deadline ([Resolved #406](../appendix/resolved/scan-barrier-apply-bounded.md)) |
 
 ## Related
