@@ -924,6 +924,11 @@ pub struct ArmResult {
     pub event: EventKind,
     /// Each run, in run order
     pub runs: Vec<RunResult>,
+    /// The rate its operations were offered at, a second over every worker, for an arm offered at
+    /// one ([F170](../../docs/src/features/bench-offered-rate.md)); left out of a closed loop's, so
+    /// every capture from before F170 reads as it did
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
 }
 
 /// One benchmark run, whole
@@ -982,6 +987,7 @@ impl Capture {
             overrides: arm.overrides.as_ref().map(|over| over.name.clone()),
             event: arm.event,
             runs: Vec::new(),
+            rate: arm.rate,
         });
         self.arms.last_mut().expect("an arm was just added")
     }

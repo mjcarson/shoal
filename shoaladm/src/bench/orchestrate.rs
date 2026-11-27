@@ -2146,7 +2146,8 @@ where
                 retries: spec.retries,
                 picker,
                 inserts: arm.workload.inserts(),
-                pace: None,
+                // an arm offered at a rate sends on its schedule, a closed loop's as answers come (F170)
+                pace: arm.rate,
             })
         }
     };

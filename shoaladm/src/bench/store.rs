@@ -163,7 +163,11 @@ pub fn show_lines(capture: &Capture) -> Vec<String> {
         lines.push(format!("  stopped: {error}"));
     }
     for arm in &capture.arms {
-        lines.push(format!("{}", arm.id));
+        // an arm offered at a rate says so beside its id, a closed loop's id stands alone (F170)
+        match arm.rate {
+            Some(rate) => lines.push(format!("{} offered at {rate}/s", arm.id)),
+            None => lines.push(format!("{}", arm.id)),
+        }
         for run in &arm.runs {
             let mut line = format!("  run {}: {}", run.run, run.measured.line());
             if let Some(ended) = &run.ended_early {
@@ -558,6 +562,7 @@ mod tests {
             overrides: None,
             event: EventKind::None,
             runs: vec![run(0), run(1)],
+            rate: None,
         };
         let spec = BenchSpec {
             runs: 2,

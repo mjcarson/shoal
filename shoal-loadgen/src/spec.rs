@@ -485,8 +485,8 @@ impl Paced {
     /// when it was due, so a stall is never hidden by the cap.
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        // a second of each stream's share, and never less than one
-        (self.per_sec / self.workers.max(1) as f64).ceil().max(1.0) as usize
+        // a second of each stream's share, and never less than one, as an arm offered at a rate keeps (F170)
+        offered_in_flight(self.per_sec, self.workers)
     }
 
     /// Every problem this paced stream has on its own, and with the main load's table weights
@@ -608,6 +608,14 @@ pub struct BenchSpec {
     /// [F72](../../docs/src/features/bench-paced-stream.md)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paced: Option<Paced>,
+    /// The rate each workload's table arms are offered at, operations a second over every worker, by
+    /// the workload's name ([F170](../../docs/src/features/bench-offered-rate.md)). Such an arm sends on
+    /// a schedule, as the paced stream does, so a slower answer shows as latency and never as fewer
+    /// operations, and two sides that answer at different speeds carry the same load. A workload it
+    /// names none runs closed loop, as every arm did before; left out of a spec that names none, so no
+    /// earlier spec's digest moves
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rates: BTreeMap<String, f64>,
     /// Where the driver's clients send their queries; topology for a new spec, and endpoints
     /// for one that names none, which is what every spec before
     /// [F74](../../docs/src/features/client-routing.md) measured. Left out when it is endpoints,
@@ -754,6 +762,7 @@ impl Default for BenchSpec {
             event_table: None,
             verify_acks: true,
             paced: None,
+            rates: BTreeMap::new(),
             routing: Routing::Topology,
             objects: Vec::new(),
             object_sizes: Vec::new(),
@@ -788,6 +797,20 @@ impl std::fmt::Display for ArmId {
     }
 }
 
+/// How many operations a worker of an arm offered at a rate keeps in flight
+///
+/// A second of its share, as a paced stream keeps ([`Paced::in_flight`]), so a scheduled send
+/// waits on its slot and never on the worker's depth ([F170](../../docs/src/features/bench-offered-rate.md)).
+///
+/// # Arguments
+///
+/// * `rate` - The rate offered, operations a second over every worker
+/// * `workers` - How many workers share it
+fn offered_in_flight(rate: f64, workers: usize) -> usize {
+    // a second of each worker's share, and never less than one
+    (rate / workers.max(1) as f64).ceil().max(1.0) as usize
+}
+
 /// One arm of a run, in the order it runs
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArmPlan {
@@ -813,6 +836,11 @@ pub struct ArmPlan {
     /// ([F115](../../docs/src/features/bench-scans.md)); left out of every other arm
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ScanArm>,
+    /// The rate a table arm's operations are offered at, a second over every worker, for an arm
+    /// whose workload the spec's `rates` names ([F170](../../docs/src/features/bench-offered-rate.md));
+    /// left out of a closed loop's arm
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
 }
 
 impl ArmPlan {
@@ -879,6 +907,18 @@ impl BenchSpec {
         }
         if self.scan_streams.contains(&0) {
             problems.push("every scan's streams must be at least 1".to_string());
+        }
+        // a rate is offered to a workload the spec runs, above zero, one operation at a time (F170)
+        for (name, rate) in &self.rates {
+            if !self.workloads.iter().any(|workload| &workload.name == name) {
+                problems.push(format!("--rate names {name}, which is not one of --workloads"));
+            }
+            if !(rate.is_finite() && *rate > 0.0) {
+                problems.push(format!("--rate {name}={rate} must be a rate above zero"));
+            }
+        }
+        if !self.rates.is_empty() && self.bundles.iter().any(|bundle| *bundle != 1) {
+            problems.push("--rate offers operations one at a time, so it needs --bundles 1".to_string());
         }
         if self.scan_tables.iter().any(|table| table.is_empty() || table.contains('/')) {
             problems.push("a scanned table's name must be non-empty and have no '/'".to_string());
@@ -1033,16 +1073,24 @@ impl BenchSpec {
                             Some(over) => format!("{}/b{bundle}/{}/{}", workload.name, over.name, event.as_str()),
                             None => format!("{}/b{bundle}/{}", workload.name, event.as_str()),
                         };
+                        // a workload offered at a rate keeps a second of each worker's share in flight, as
+                        // the paced stream does, so its own depth never holds a scheduled send back (F170)
+                        let rate = self.rates.get(&workload.name).copied();
+                        let in_flight = match rate {
+                            Some(rate) => self.in_flight_for(*bundle).max(offered_in_flight(rate, self.workers)),
+                            None => self.in_flight_for(*bundle),
+                        };
                         let arm = ArmPlan {
                             id: ArmId(id),
                             workload: workload.clone(),
                             bundle: *bundle,
-                            in_flight: self.in_flight_for(*bundle),
+                            in_flight,
                             overrides: over.cloned(),
                             event: *event,
                             run: 0,
                             object: None,
                             scan: None,
+                            rate,
                         };
                         if *event == EventKind::None {
                             steady.push(arm);
@@ -1101,6 +1149,7 @@ impl BenchSpec {
                                     concurrency: *conc,
                                 }),
                                 scan: None,
+                                rate: None,
                             };
                             if *event == EventKind::None {
                                 steady.push(arm);
@@ -1153,6 +1202,7 @@ impl BenchSpec {
                                 ordered: false,
                                 rows: false,
                             }),
+                            rate: None,
                         };
                         steady.push(arm);
                     }
@@ -1195,6 +1245,7 @@ impl BenchSpec {
                                 ordered: false,
                                 rows: false,
                             }),
+                            rate: None,
                         });
                     }
                 }
@@ -1241,6 +1292,7 @@ impl BenchSpec {
                                     ordered: true,
                                     rows: *rows,
                                 }),
+                                rate: None,
                             });
                         }
                     }
@@ -1506,6 +1558,52 @@ mod tests {
 
     /// A spec that names no ordered table keeps its digest and its arms, and one that names one adds an
     /// arm of entries, and with whole rows one of rows, of its own (F168)
+    /// A spec naming no rate writes none, so its digest is what it was; one naming a workload's rate
+    /// offers that workload's table arms at it with a second of each worker's share in flight, leaves
+    /// every other arm a closed loop, and refuses a rate it cannot offer
+    /// ([F170](../../docs/src/features/bench-offered-rate.md))
+    #[test]
+    fn a_spec_naming_no_rate_keeps_its_digest() {
+        // two workloads at a bundle of one, neither offered at a rate
+        let spec = BenchSpec {
+            dataset: "data".into(),
+            workloads: vec!["rw50".parse().unwrap(), "read100".parse().unwrap()],
+            bundles: vec![1],
+            ..BenchSpec::default()
+        };
+        let written = serde_yaml::to_string(&spec).expect("a spec writes");
+        assert!(!written.contains("rates"), "{written}");
+        let read: BenchSpec = serde_yaml::from_str(&written).expect("a spec reads back");
+        assert_eq!(read.digest(), spec.digest());
+        assert!(spec.arms().iter().all(|arm| arm.rate.is_none()));
+        // rw50 offered at 5,800 a second over the default eight workers: 725 each, a second of it in flight
+        let offered = BenchSpec {
+            rates: BTreeMap::from([("rw50".to_string(), 5800.0)]),
+            ..spec.clone()
+        };
+        assert_ne!(offered.digest(), spec.digest());
+        assert!(offered.problems().is_empty(), "{:?}", offered.problems());
+        let arms = offered.arms();
+        let rw50 = arms.iter().find(|arm| arm.id.0 == "rw50/b1/none").expect("the rw50 arm");
+        assert_eq!((rw50.rate, rw50.in_flight), (Some(5800.0), 725));
+        // the workload it names none of stays a closed loop at its own depth
+        let read100 = arms.iter().find(|arm| arm.id.0 == "read100/b1/none").expect("the read100 arm");
+        assert_eq!((read100.rate, read100.in_flight), (None, 4));
+        // a workload the spec does not run, a rate not above zero, and a bundle past one are refused
+        for (rates, bundles, says) in [
+            (BTreeMap::from([("insert100".to_string(), 100.0)]), vec![1], "not one of --workloads"),
+            (BTreeMap::from([("rw50".to_string(), 0.0)]), vec![1], "above zero"),
+            (BTreeMap::from([("rw50".to_string(), 100.0)]), vec![8], "--bundles 1"),
+        ] {
+            let bad = BenchSpec {
+                rates,
+                bundles,
+                ..spec.clone()
+            };
+            assert!(bad.problems().iter().any(|problem| problem.contains(says)), "{says}: {:?}", bad.problems());
+        }
+    }
+
     #[test]
     fn a_spec_naming_no_ordered_table_keeps_its_digest() {
         let spec = BenchSpec {

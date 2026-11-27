@@ -349,12 +349,13 @@ deployment cannot be held across a spawn.
   whatever the victim's state
   ([item 209](../appendix/known-issues.md#209-a-bench-event-arms-converged-mark-reads-the-wrong-nodes-lag)).
   Judge a catch-up by the members' own figures in `shoaladm stats --basic` until it is fixed.
-- **~~Closed loop only~~ The main load is a closed loop.** A worker sends more as answers come
-  back, so the load is set by the depth, not offered at a rate. Coordinated omission applies: a
+- **~~Closed loop only~~ The main load is a closed loop** unless `--rate` names its workload. A worker sends more as
+  answers come back, so the load is set by the depth, not offered at a rate. Coordinated omission applies: a
   stall delays the queries behind it rather than piling them up. Since
   [F72](bench-paced-stream.md) the driver can pace an arm, latency counted from each
-  operation's slot, and a run can drive one table that way beside the main load (`--paced`); the
-  main load itself is not paced yet ([todos](../appendix/todos.md#what-f71-and-f72-left-undone)).
+  operation's slot, and a run can drive one table that way beside the main load (`--paced`); ~~the
+  main load itself is not paced yet ([todos](../appendix/todos.md#what-f71-and-f72-left-undone))~~ since
+  [F170](bench-offered-rate.md) `--rate rw50=5800` offers a workload's main arms at a rate the same way.
 - ~~**Reads and inserts only.** No update or delete workloads, and no partition scan of a sorted
   table.~~ Since [F69](driver-operation-kinds.md) a driver runs any kind a schema supplies beside
   read and insert, but no schema supplies one yet, so a dataset run is still reads and inserts:

@@ -204,6 +204,28 @@ pub(crate) fn weights(raw: &str) -> Result<BTreeMap<String, u32>, String> {
         .collect()
 }
 
+/// Parse the rates workloads are offered at, `rw50=5800,insert100=3000` (F170)
+///
+/// # Arguments
+///
+/// * `raw` - The rates as written
+pub(crate) fn rates(raw: &str) -> Result<BTreeMap<String, f64>, String> {
+    // each workload and its rate, operations a second over every worker
+    raw.split(',')
+        .filter(|entry| !entry.trim().is_empty())
+        .map(|entry| {
+            let (workload, rate) = entry
+                .split_once('=')
+                .ok_or_else(|| format!("{entry:?} is not workload=rate"))?;
+            let rate: f64 = rate
+                .trim()
+                .parse()
+                .map_err(|error| format!("{entry:?}: {error}"))?;
+            Ok((workload.trim().to_string(), rate))
+        })
+        .collect()
+}
+
 /// Parse a key distribution by name
 ///
 /// # Arguments
@@ -451,6 +473,12 @@ pub struct BenchRunArgs {
     /// The paced stream's rate, operations a second over its streams; 20 if not given
     #[clap(long)]
     pub paced_rate: Option<f64>,
+    /// Offer a workload's table arms at a rate rather than as fast as answers come, as
+    /// workload=operations a second over every worker, comma separated, such as
+    /// rw50=5800,insert100=3000: each such arm sends on a schedule, its latency counted from each
+    /// operation's slot, and needs a bundle of one; a workload named none runs closed loop (F170)
+    #[clap(long, value_parser = rates)]
+    pub rate: Option<BTreeMap<String, f64>>,
     /// The paced stream's workload: read100, insert100, rw50, read90 or read:N,insert:M; read100
     /// if not given
     #[clap(long)]
@@ -612,6 +640,10 @@ impl BenchRunArgs {
         );
         if self.in_flight.is_some() {
             spec.in_flight = self.in_flight;
+        }
+        // the rates a flag names over a spec file's (F170)
+        if let Some(rates) = &self.rate {
+            spec.rates.clone_from(rates);
         }
         if self.victim.is_some() {
             spec.victim.clone_from(&self.victim);
@@ -1042,6 +1074,36 @@ mod tests {
         assert_eq!(spec(&["--scan-copies", "leaders"]).scan_copies, ScanCopies::Leaders);
         let words = ["shoaladm", "bench", "run", "--dataset", "d", "--scan-copies", "everyone"];
         assert!(Cli::try_parse_from(words).is_err());
+    }
+
+    /// `--rate` offers each workload it names at its rate and leaves the rest closed loop, and an entry
+    /// that is not workload=rate is refused at the line ([F170](../../docs/src/features/bench-offered-rate.md))
+    #[test]
+    fn a_rate_flag_offers_the_workloads_it_names() {
+        // a run's spec from a line of flags, two workloads at a bundle of one
+        let spec = |extra: &[&str]| {
+            let mut line = vec!["run", "--dataset", "d", "--workloads", "rw50,insert100", "--bundles", "1"];
+            line.extend_from_slice(extra);
+            match parse(&line) {
+                BenchCommand::Run(args) => args.spec().unwrap(),
+                other => panic!("not a run: {other:?}"),
+            }
+        };
+        // no flag offers nothing: every arm a closed loop
+        assert!(spec(&[]).rates.is_empty());
+        let offered = spec(&["--rate", "rw50=5800, insert100=3000"]);
+        assert_eq!(
+            offered.rates,
+            std::collections::BTreeMap::from([("insert100".to_string(), 3000.0), ("rw50".to_string(), 5800.0)])
+        );
+        let rates: Vec<(String, Option<f64>)> = offered.arms().iter().map(|arm| (arm.id.0.clone(), arm.rate)).collect();
+        assert!(rates.contains(&("rw50/b1/none".to_string(), Some(5800.0))), "{rates:?}");
+        assert!(rates.contains(&("insert100/b1/none".to_string(), Some(3000.0))), "{rates:?}");
+        // an entry that is not workload=rate, or a rate that is not a number, is refused at the line
+        for bad in ["rw50:5800", "rw50=fast"] {
+            let words = ["shoaladm", "bench", "run", "--dataset", "d", "--rate", bad];
+            assert!(Cli::try_parse_from(words).is_err(), "{bad}");
+        }
     }
 
     /// A scan reads through a client's pages unless `--scan-path walk` names the admin walk, and a

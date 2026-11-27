@@ -25,13 +25,15 @@ pub fn line(event: &BenchEvent, total: &mut usize) -> Option<String> {
         }
         BenchEvent::Phase(phase) => Some(format!("== {}", phase.label())),
         BenchEvent::ArmStarted { index, arm, warmup, duration } => Some(format!(
-            "[{}/{}] {} run {} ({warmup}s warmup, {duration}s measured, bundle {}, {} in flight)",
+            "[{}/{}] {} run {} ({warmup}s warmup, {duration}s measured, bundle {}, {} in flight{})",
             index + 1,
             total,
             arm.id,
             arm.run,
             arm.bundle,
-            arm.in_flight
+            arm.in_flight,
+            // an arm offered at a rate says so, a closed loop's says nothing more (F170)
+            arm.rate.map(|rate| format!(", offered {rate}/s")).unwrap_or_default()
         )),
         BenchEvent::Second(sample) => {
             let phase = match sample.phase {

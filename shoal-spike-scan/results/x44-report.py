@@ -10,7 +10,8 @@ For each window, host and side it prints, of the drive the host's archives are o
 - its completed requests a second (reads, writes, discards and flushes) and its flushes a second;
 - its controller's interrupts a completed request, which polled queues lower by the requests they complete;
 - the device its WAL is on, where that is the null device: its writes and flushes a second;
-- the drive's queues by type and whether its archives' device polls, as the window began;
+- the drive's queues by type, whether its archives' device polls and which cpus took the NIC's interrupts, as the
+  window began;
 and the null device's largest use in any snapshot.
 
     python3 -I shoal-spike-scan/results/x44-report.py shoal-spike-scan/results/x44
@@ -38,7 +39,7 @@ def parse_snaps(path):
             if fields[0] == "@":
                 # a snapshot begins: its time, its host and its label
                 current = {"at": float(fields[1]), "host": fields[2], "label": fields[3] if len(fields) > 3 else "",
-                           "disks": {}, "irqs": {}, "poll": {}, "queues": {}, "null_used": None}
+                           "disks": {}, "irqs": {}, "poll": {}, "queues": {}, "nic": [], "null_used": None}
                 snaps.append(current)
             elif current is None:
                 continue
@@ -51,6 +52,9 @@ def parse_snaps(path):
                 current["poll"][fields[1]] = int(fields[2])
             elif fields[0] == "queues":
                 current["queues"][fields[1]] = " ".join(fields[2:])
+            elif fields[0] == "nic" and len(fields) == 4:
+                # a NIC interrupt's effective cpu, which a boot chooses afresh
+                current["nic"].append(fields[3])
             elif fields[0] == "null_used" and len(fields) == 2:
                 current["null_used"] = int(fields[1])
     return snaps
@@ -154,6 +158,7 @@ def read_round(path, disks):
             polled = [device for device, value in state["poll"].items() if value]
             entry["queues"] = state["queues"].get(disk, "")
             entry["polled"] = ",".join(sorted(polled)) or "none"
+            entry["nic"] = ",".join(state["nic"]) or "-"
         used = [snap["null_used"] for snap in labelled.values() if snap["null_used"] is not None]
         if used:
             entry["null_peak"] = max(used)
@@ -221,8 +226,8 @@ def main(root):
     rounds.sort()
     names = ["requests/s", "flushes/s", "irq/request", "wal writes/s", "wal flushes/s"]
     print("### Every round's drives\n")
-    print("| Round | Side | Leg | Window | Host | " + " | ".join(names) + " | Queues | Polled | Null peak GiB |")
-    print("| --- " * (9 + len(names)) + "|")
+    print("| Round | Side | Leg | Window | Host | " + " | ".join(names) + " | Queues | Polled | NIC cpus | Null peak GiB |")
+    print("| --- " * (10 + len(names)) + "|")
     for number, side, legs in rounds:
         for leg, hosts in sorted(legs.items()):
             for host, entry in sorted(hosts.items()):
@@ -230,9 +235,10 @@ def main(root):
                     if figures is None:
                         continue
                     peak = entry["null_peak"]
-                    print("| %d | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                    print("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
                         number, side, leg, window_name, host, " | ".join(fmt(figures[name]) for name in names),
-                        entry.get("queues", ""), entry.get("polled", ""), fmt(peak / (1 << 30)) if peak else "-"))
+                        entry.get("queues", ""), entry.get("polled", ""), entry.get("nic", "-"),
+                        fmt(peak / (1 << 30)) if peak else "-"))
     print("\n### By side, median [range] over the side's rounds\n")
     print("| Leg | Window | Host | Side | " + " | ".join(names) + " |")
     print("| --- " * (4 + len(names)) + "|")

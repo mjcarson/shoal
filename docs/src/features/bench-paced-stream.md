@@ -171,9 +171,11 @@ units on the hosts, and `neighbours_allowed` is in every capture's provenance.
 
 ## Limitations
 
-- **The main load is still a closed loop.** Coordinated omission still applies to it. Pacing it
+- ~~**The main load is still a closed loop.** Coordinated omission still applies to it. Pacing it
   is one field away (`ArmSettings::pace`), with a flag and its compare semantics left to do in
-  the [todos](../appendix/todos.md#what-f71-and-f72-left-undone).
+  the [todos](../appendix/todos.md#what-f71-and-f72-left-undone).~~ Since [F170](bench-offered-rate.md)
+  (2026-11-27) `--rate` offers a workload's main arms at a rate through this same driver path; a
+  workload it names none is still a closed loop.
 - **One paced stream, on one table.** Two neighbours of different weights would be a list.
 - **The paced stream is not cut into an event's windows.** An event arm's before, during and
   after are the main load's; the paced stream's series shows the event second by second, but

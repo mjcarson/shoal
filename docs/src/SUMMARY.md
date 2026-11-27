@@ -234,6 +234,7 @@
   - [F167. A client's ordered scan](features/client-ordered-scan.md)
   - [F168. The bench's ordered kind](features/bench-ordered-scans.md)
   - [F169. SHQL's ordered SCAN and shoalctl](features/shql-ordered-scan.md)
+  - [F170. A table arm offered at a rate](features/bench-offered-rate.md)
 
 # Direction
 

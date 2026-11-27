@@ -1237,8 +1237,13 @@ python3 -I shoal-spike-scan/results/cell-ab-report.py <out>/cell --pair A,C
 # interrupt-driven queues stops the run (POLL_FEWER_OK=1 lets the second pass), and the trap boots everything back and removes
 # the drop-in. AB_<side>_WALDEV=null puts the Zen1 hosts' latency root (WAL, control log, maps) on a memory-backed null_blk
 # (NULL_GB, 6) with XFS under discard, made fresh a cluster, their archives left on /xfs. m23-dev-snap.sh reads every drive's
-# counters, interrupts, queues by type and io_poll at a round's start, capture and end, which x44-report.py reads by side
-BIGCELL_ONLY=1 AB_ORDER="A C B B C A A C B B C A" AB_B_POLL=4 AB_C_WALDEV=null LAB=target/lab/x44 OUT=shoal-spike-scan/results/x44 \
+# counters, interrupts, queues by type and io_poll at a round's start, capture and end, which x44-report.py reads by side.
+# RUN_KERNEL pins every boot to a kernel (7.0.0-44 for X44: a polled read through device-mapper oopsed 7.0.0-34, item 465),
+# every round's end checks each host's kernel log and keeps any oops under $OUT/kernel, and CELL_RATES offers every side's
+# cell one load (F170's `--rate`), each capture its own workloads' rates, since a closed loop's cell on side C ran twice
+# side A's load and through its feed
+BIGCELL_ONLY=1 AB_ORDER="A C B B C A A C B B C A" AB_B_POLL=4 AB_C_WALDEV=null RUN_KERNEL=7.0.0-44-generic \
+    CELL_ARMS=rw50,insert100 CELL_RATES=rw50=5800,insert100=2500 LAB=target/lab/x44-rounds OUT=shoal-spike-scan/results/x44 \
     BUILD=$PWD/target/lab/x44/wt sh shoal-spike-scan/results/m23-lab.sh start
 python3 -I shoal-spike-scan/results/x44-report.py shoal-spike-scan/results/x44
 python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/x44/m23 --pair A,B   # and A,C
@@ -1468,6 +1473,12 @@ cd examples/tmdb_dataset && SHOAL_BIN_DIR=$PWD/../../target/lab/<f>/bin SHOAL_DE
 # script runs under `sh -c`: a login shell of zsh, europa's, ties `path` to PATH
 cd examples/bench_dataset && ../../target/debug/shoaladm bench run -i <inventory> --dataset dataset \
     --workloads read100,insert100 --paced Review --paced-rate 50 --stop-unit shoal-tmdb
+# and a workload's main arms offered at a rate on the same schedule rather than as a closed loop (F170): `--rate
+# rw50=5800,insert100=2500`, each such arm a second of each worker's share in flight, its latency from each slot, a bundle
+# of one; a spec naming none digests as before, and `compare` tells the two apart by the spec's digest
+cargo test -p shoal-loadgen --lib a_spec_naming_no_rate_keeps_its_digest
+cargo test -p shoaladm --lib a_rate_flag_offers_the_workloads_it_names
+cargo test -p bench-dataset --test offered_rate
 # the driver, the dataset, the capture and compare, engine-free like shoaladm
 cargo test -p shoal-loadgen
 # a preload and a read back send a shed query again for a minute from its first send (`SHED_PATIENCE`), retries kept by

@@ -47,6 +47,16 @@ prediction is changed:
   controllers took 0.62 to 0.65 interrupts a request and europa's 0.80, against 0.92 and 0.95 on side A, not under
   half: the WAL's writes and flushes keep theirs. It stands as written, to be read on the rounds.
 
+*Noted after round 2 stopped, before the rounds again (2026-11-27).* The first rounds ran a closed loop's cell.
+- **Why it stopped.** On side C the cell ran 7,760 inserts a second against side A's 3,495. That ran through its
+  feed's million rows inside one arm, and the harness stopped the run there.
+- **What changed.** With the user, every side's cell is now offered one load on a schedule
+  ([F170](../../../docs/src/features/bench-offered-rate.md)), `rw50` at 5,800 operations a second and `insert100` at
+  2,500. Round 1 measured the first: side A held 6,900 beside the scan, which is about 85% of it.
+- **What that does to the predictions.** A cell's operations a second are now the offered rate on every side, so 7's
+  and 9's rises in inserts a second cannot happen. Their latencies stand as written, the insert p99 of 7 and 9
+  included.
+
 ## Predictions
 
 ### B against A: polled queues

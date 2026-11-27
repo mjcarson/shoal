@@ -944,7 +944,7 @@ cell_round() {
         samplers_start "$ce_dir" $(($(date +%s) + 1800)) "$SAMPLER_CPU"
     fi
     dev_snap "$ce_dir/devices.txt" capture
-    capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1" "$CELL_PRELOAD"
+    capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1 $(rates_for "$CELL_ARMS")" "$CELL_PRELOAD"
     # and hyperion restarted under the cell, timed to caught up (O149)
     if [ -n "$CELL_RESTART" ]; then
         ce_rsecs=$RESTART_SECS; ce_at=$RESTART_AT
@@ -1399,6 +1399,20 @@ kernel_clean() {
     [ -z "$kc_bad" ] || die "a kernel oopsed in $1 on$kc_bad: $OUT/kernel holds each report"
 }
 
+# the rates the cell's workloads are offered at (F170), as workload=rate comma separated, such as
+# rw50=5800,insert100=2500: X44's side C, whose WAL costs nothing, ran a closed loop's cell at twice its other sides'
+# load and through its feed, so every side's cell is offered one load. Each capture is offered only its own
+# workloads' rates, which `rates_for` picks out, since a spec refuses a rate for a workload it does not run
+CELL_RATES=${CELL_RATES:-}
+
+# the `--rate` flag of a capture that runs these workloads, comma separated, or nothing where CELL_RATES names
+# none of them
+rates_for() {
+    [ -n "$CELL_RATES" ] || return 0
+    rf_kept=$(echo "$CELL_RATES" | tr ',' '\n' | awk -F= -v want=",$1," 'index(want, "," $1 ",") { print }' | paste -sd, -)
+    [ -z "$rf_kept" ] || printf -- '--rate %s' "$rf_kept"
+}
+
 # a round's device evidence (X44): every host's m23-dev-snap.sh at a moment of the round, appended to a file
 dev_snap() {
     hosts_moved || return 0
@@ -1565,7 +1579,7 @@ big_round() {
     # kept with the samplers, so a way out that stops them stops it too
     SAMPLERS="$SAMPLERS $!"
     dev_snap "$br_dir/devices.txt" capture
-    capture "$br_prefix-big" "$br_common $TIMES $BIG $BENCH_FLAGS" "$PRELOAD"
+    capture "$br_prefix-big" "$br_common $TIMES $BIG $BENCH_FLAGS $(rates_for rw50)" "$PRELOAD"
     dev_snap "$br_dir/devices.txt" end
     kernel_clean "$br_prefix"
     samplers_stop
@@ -2194,7 +2208,7 @@ cmd_start() {
         --setenv=AB_A_POLL="$AB_A_POLL" --setenv=AB_B_POLL="$AB_B_POLL" --setenv=AB_C_POLL="$AB_C_POLL" --setenv=POLL="$POLL" \
         --setenv=AB_A_WALDEV="$AB_A_WALDEV" --setenv=AB_B_WALDEV="$AB_B_WALDEV" --setenv=AB_C_WALDEV="$AB_C_WALDEV" \
         --setenv=WALDEV="$WALDEV" --setenv=NULL_GB="$NULL_GB" --setenv=POLL_FEWER_OK="$POLL_FEWER_OK" \
-        --setenv=BIGCELL_ONLY="${BIGCELL_ONLY:-}" --setenv=RUN_KERNEL="$RUN_KERNEL" \
+        --setenv=BIGCELL_ONLY="${BIGCELL_ONLY:-}" --setenv=RUN_KERNEL="$RUN_KERNEL" --setenv=CELL_RATES="$CELL_RATES" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"
 }

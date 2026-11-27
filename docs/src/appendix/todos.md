@@ -272,10 +272,12 @@ Each of these was left out of [F66](../features/dataset-benchmarks.md) on purpos
 Each of these was left out of [F71](../features/bench-device-memory.md) or
 [F72](../features/bench-paced-stream.md) on purpose:
 
-- **A paced main load, `--rate`.** The driver paces an arm already; the main load would set
+- ~~**A paced main load, `--rate`.** The driver paces an arm already; the main load would set
   `ArmSettings::pace` from a flag. What is left is the arm's name (a paced arm and a closed one at
   the same bundle are different measurements and need different ids), and whether a paced arm's
-  rate is a fact `compare` refuses on or a metric it reads.
+  rate is a fact `compare` refuses on or a metric it reads.~~ Built as [F170](../features/bench-offered-rate.md)
+  (2026-11-27): rates by workload, the arm keeping its id, and the spec's digest, which `compare`
+  refuses on unless `spec` is waived, telling an offered arm from a closed one.
 - **More than one paced stream, or one on the wizard.** A list of `Paced` would drive several
   tables at several rates. The wizard passes the one stream through and does not edit it.
 - **The paced stream cut into an event's windows.** An event's before, during and after are the
