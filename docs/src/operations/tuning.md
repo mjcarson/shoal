@@ -194,6 +194,35 @@ mostly stopped being your job at all
   count cannot pass the slots the directory claimed (`cluster.slots`, one per core unless set at
   the first claim), so a node that may grow claims its headroom then; past it, replace the node.
 
+## If a node scans while it takes writes
+
+[X44](../future-work/scans/host-settings-priced.md) priced two host-level choices on the lab (2026-11-27). Its
+reference cell was offered one load on every side, beside whole scans of a table of three million partitions.
+
+- **Put the WAL on a device of its own, if the host has one.**
+  - *How.* Point `storage.default.filesystem.latency_sensitive.path` at it and leave `throughput_sensitive.path` on
+    the archives' device.
+  - *Why.* Every synced write flushes the device its WAL is on. When that is the device a scan reads, the scan's reads
+    wait behind the flushes.
+  - *What it bought.* With the flushes moved off the 970 EVOs a scan read, a whole scan beside the cell took 0.55
+    times as long. A scan beside only a light stream of writes read 1.42 times as fast. The cell's insert p99 fell
+    from about 20 ms to 3 to 5.
+  - *How far to trust it.* The lab's device apart was in memory, an upper bound. A real second SSD still pays its
+    own flush a sync, so expect the scan's gain in kind and a smaller one for the inserts. A drive with power-loss
+    protection, whose flush costs little, comes closest.
+  - *What moves with it.* The `latency` root holds the archive maps and the control log too, so size the device for
+    them.
+  - *What it does not buy.* The foreground's reads beside a scan wait as long, since the scan's share of its device's
+    time (`scans.device_time`) is the same, only spent faster.
+- **Don't turn on polled NVMe queues for Shoal.**
+  - *What they bought.* At `nvme.poll_queues=4` they bought a scan and the cell nothing measurable, and cost 3% more
+    node cpu a partition: glommio's executors spin while polled reads are in flight.
+  - *How they are set.* They must be set when the drive is probed, which for a root drive means the kernel's command
+    line and a reboot. A controller reset keeps the queues it was probed at.
+  - *The risk on LVM.* With the archives on an LVM volume, a polled read crashed Ubuntu's 7.0.0-34 kernel in
+    device-mapper ([item 465](../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel)).
+    7.0.0-44 ran clean through the run, but one clean run is not a clearance.
+
 ## What none of this can tell you
 
 **How two settings behave together.** Each knob is swept against a fixed reference of every other, so

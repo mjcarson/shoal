@@ -1,0 +1,43 @@
+# M23's side cluster on the lab, written by m23-lab.sh: X16's schema on tmdb_cluster.yaml's hosts
+# and cores, a node's memory 6Gi, every scan setting the product's default
+name: m23
+server: /home/mcarson/projects/claude/shoal/target/lab/x44/wt/target/deploy/release/x16-node
+ports:
+  client: 12700
+  peer: 12701
+  control: 12702
+replication_factor: 3
+control_voters: 3
+
+
+groups:
+  bd795i:
+    storage:
+      latency: /optane/shoal-m23
+    resources:
+      cores: 6
+      memory: 6Gi
+      control_core_shared: false
+
+    wal_commit_delay: 3ms
+    lead_weight: 2
+  v1000:
+    storage:
+      latency: /xfs/shoal-m23
+    resources:
+      cores: 5
+      memory: 6Gi
+      control_core_shared: false
+
+    wal_commit_delay: 2ms
+tracing: Warn
+user: shoal
+admin: admin
+nodes:
+- name: europa
+  address: 172.16.2.10
+  group: bd795i
+- name: titan
+  group: v1000
+- name: hyperion
+  group: v1000

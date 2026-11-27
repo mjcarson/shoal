@@ -50,7 +50,7 @@ filesystem.
 | ✅ X41 | A scan answer's hop between shards, priced, [reported](answer-hop-priced.md): measured, not taken | Whether W6's hand-off is built | M24 | ~~An afternoon to build, half a day on the lab~~ Done 2026-11-15, in process |
 | ✅ X42 | Scan work on executors of its own, priced, [reported](scan-executors-priced.md): measured, not taken | Q37, asked again after M25 | M25, F157's figures | Done 2026-11-18, in process |
 | X43 | Latency levels, priced ([below](#x43-latency-levels-priced)) | Q63 | Item 449 | Two days to build, a day on the lab |
-| X44 | Polled NVMe queues and the WAL apart, priced ([below](#x44-polled-nvme-queues-and-the-wal-apart-priced)) | What W42's two host-level levers buy, for [Tuning](../../operations/tuning.md) | M23 | A day to build, six hours on the lab |
+| ✅ X44 | Polled NVMe queues and the WAL apart, priced, [reported](host-settings-priced.md): polling measured, not worth taking; the WAL apart worth taking | What W42's two host-level levers buy, for [Tuning](../../operations/tuning.md) | M23 | ~~A day to build, six hours on the lab~~ Done 2026-11-27 |
 
 ## The spikes
 
@@ -328,6 +328,17 @@ latency need among a few levels in place of a scan's fixed pace. Nothing of it i
 | **Cost** | Two days to build the lab branch, a day on the lab |
 
 ### X44. Polled NVMe queues and the WAL apart, priced
+
+**Reported 2026-11-27** ([the record](host-settings-priced.md)), twelve side-rounds on the lab. The two levers came
+out differently.
+- **Polled NVMe queues: measured, not worth taking.** They bought a scan and the reference cell nothing measurable and
+  cost 3% more node cpu a partition. On Ubuntu's 7.0.0-34 a polled read through an LVM volume oopsed the kernel
+  ([item 465](../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel)).
+- **The WAL on a device of its own: worth taking where a host has one.** With the cell's flushes off the scan's
+  drive, a whole scan of `Big` beside the cell took 0.55 times as long, `Big` beside a light paced stream read 1.42
+  times as fast, and the cell's insert p99 fell to a quarter or less. The cell's reads beside the scan did not move.
+- **Built for it.** The cell was offered one load on every side, through [F170](../../features/bench-offered-rate.md),
+  built for the run.
 
 **Filed 2026-11-27**, from [W42](scan-speed.md#the-levers-in-the-order-they-land)'s two host-level levers. The scans
 plan placed them after M23 ([beside the gates](milestones.md#beside-the-gates)), to be priced on the rebuilt walk.

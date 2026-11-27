@@ -1,0 +1,61 @@
+# F93's side cluster on the lab: the tmdb schema deployed as a cluster of its own, beside the tmdb
+# cluster's hosts and apart from everything it uses - its own name, ports, roots and devices
+# (`docs/src/features/operations-and-the-real-cluster.md#on-the-lab`). Its devices are three small
+# XFS images a host that shoal-spike/results/m21-lab.sh makes, small enough that a pool fills; d2
+# is left out until runbook 17 adds it. Deploy from examples/tmdb_dataset, which builds the node
+# for each host's cpu (no `server:`), with the tmdb node stopped for the run:
+#
+#   ../../target/release/shoaladm deploy -i ../../shoal-spike/results/m21-inventory.yml
+#
+# A member called down is removed after two minutes, so runbook 19 runs in minutes, and a moved
+# copy is kept fifteen seconds.
+name: m21
+ports:
+  client: 12300
+  peer: 12301
+  control: 12302
+replication_factor: 3
+control_voters: 3
+retire_after: 15s
+auto_remove_after: 2m
+resources:
+  cores: 4
+  memory: 6Gi
+  control_core_shared: false
+  # the object executor on the control core's other thread: cpu 1 on the Zen1 hosts
+  object_cpus: [1]
+groups:
+  bd795i:
+    storage:
+      latency: /optane/shoal-m21
+    # europa's cpu 0 pairs with cpu 16
+    resources:
+      cores: 4
+      memory: 6Gi
+      control_core_shared: false
+      object_cpus: [16]
+  v1000:
+    storage:
+      latency: /xfs/shoal-m21
+devices:
+  - {path: /m21/d0/shoal-m21-pool, class: ssd}
+  - {path: /m21/d1/shoal-m21-pool, class: ssd}
+tracing: Info
+user: shoal
+admin: admin
+pools:
+  fast:
+    class: ssd
+    redundancy: {replicas: 3}
+    failure_domain: host
+    small_writes: 64KiB
+buckets:
+  Posters: {pool: fast}
+nodes:
+- name: europa
+  address: 172.16.2.10
+  group: bd795i
+- name: titan
+  group: v1000
+- name: hyperion
+  group: v1000

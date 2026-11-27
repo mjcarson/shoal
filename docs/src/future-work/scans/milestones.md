@@ -590,10 +590,15 @@ were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, 
   a feature that compiles them out of a product build is measured on the rebuilt walk first, beside
   the cheaper ways of reading a figure only where it is judged. Measured on the lab (2026-11-09) and
   not taken: a build with every candidate figure stubbed out moved nothing past its noise.
-- **Polled NVMe queues on a host, and the WAL on a device of its own** ([W42](scan-speed.md#the-levers-in-the-order-they-land)):
+- ✅ **Polled NVMe queues on a host, and the WAL on a device of its own** ([W42](scan-speed.md#the-levers-in-the-order-they-land)):
   a host's settings and a deployment's choice, the two roots already allowing the second, priced on
   the rebuilt walk, where runs cut the ring's share of a node's samples from about a quarter to under
-  a tenth.
+  a tenth. **Priced** as [X44](host-settings-priced.md) on 2026-11-27.
+  - *Polling.* It bought nothing measurable, cost 3% more node cpu a partition, and oopsed Ubuntu's 7.0.0-34 through
+    an LVM volume (item 465).
+  - *The WAL apart.* It cut a whole scan of `Big` beside the cell to 0.55 times as long and the cell's insert p99 to
+    a quarter, the scan's share leaving the cell's reads where they were.
+  - *Neither is Shoal's to set:* [Tuning](../../operations/tuning.md) says what to do with each.
 
 **With M24**, as it first defines what an answer carries, so no later wire version is needed:
 

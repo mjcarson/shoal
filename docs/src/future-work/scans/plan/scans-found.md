@@ -609,6 +609,14 @@ nodes:
       what: "Either glommio never polls a stacked device, or which kernels poll through device-mapper safely is known and an operator is told, with a reproducer outside Shoal kept for the kernel's fix."
     acceptance:
       - integration: "A reproducer outside Shoal, an `O_DIRECT` IOPOLL read load through XFS on dm-linear over a polled NVMe drive, oopses the kernels it names and runs clean on the ones it clears"
+  - id: "I466"
+    title: "Item 466: two snapshot rows' setup writes are refused NotLeader under the workspace's load"
+    docs: ["../../../appendix/known-issues.md#466-two-snapshot-rows-setup-writes-are-refused-notleader-under-the-workspaces-load"]
+    description:
+      why: "`snapshot_duplicates_and_resume_are_safe` and `snapshot_install_is_atomic_at_every_crash_point` each failed twice in four workspace runs at six threads, a setup write answered `NotLeader` before the row's first check, and passed alone each time."
+      what: "Whether a fixture setup write refused `NotLeader` before it was written is one the setup should send again is known, and the two rows' setup rides out a link reset or a moved lead under load."
+    acceptance:
+      - integration: "Both rows pass every workspace run at six threads in `/optane/shoal-target` over several runs"
 ---
 # Found on the way, any time
 

@@ -161,6 +161,13 @@ That is more than 1.18 at least, for two reasons:
 - a member's fixed share is read at its slowest device's pace, whatever the others have left;
 - beside the cell, that device is also the one factor A slows, so dealing and taking moves work off it too.
 
+**A measured at one commit** (2026-11-27). [X44](host-settings-priced.md) moved the Zen1 hosts' WAL onto a device whose
+flushes cost nothing, every side's cell offered one load. A whole scan of `Big` beside the cell then took 36.0 s against
+65.1, and 1.11 times what its rate alone implies, where it had taken 1.42.
+- **Factor A at this commit** is that ratio, 1.81, under W42's 2.5 to 3.1.
+- **Why it is smaller, a reading not measured:** dealing and taking already move pages from the device the flushes
+  slow onto europa's Optane ([X38](copies-two-ways.md)), so less of the scan meets them.
+
 The products above are W42's of 2026-10-29 and are left as they were. Once the work moves to the Optane the
 factors are no longer independent, and the others were not measured again.
 
@@ -271,9 +278,12 @@ own when it is taken up ([the milestones page](milestones.md#beside-the-gates)):
   orders archives written before the fourth lever, at ScyllaDB's price, a write amplification.
 - **Larger merge blocks**: a segment larger than 10 MiB, or several merged together, lengthens each
   block's stretch of a tablet at the cost of a merge's memory and its pause.
-- **Polled NVMe queues** on a host, so glommio's poll ring takes the reads without an interrupt each.
+- **Polled NVMe queues** on a host, so glommio's poll ring takes the reads without an interrupt each. **Priced by
+  [X44](host-settings-priced.md) (2026-11-27): nothing measurable for a scan or the cell, 3% more node cpu a
+  partition, and an oops of Ubuntu's 7.0.0-34 through an LVM volume** (item 465).
 - **The WAL on a device of its own**, the `latency_sensitive` root apart from the archives', which
-  takes factor A away at a device's cost.
+  takes factor A away at a device's cost. **Priced by X44: a whole scan of `Big` beside the cell 0.55 times as long, on
+  a device whose flushes cost nothing, an upper bound.**
 
 ### Archives written before the fourth lever
 
@@ -415,7 +425,9 @@ time.~~ Since 2026-10-31 both are planned after M23, decided with the user: M23'
 on the rebuilt walk ([the milestones page](milestones.md#beside-the-gates)). The exit settled Q62 (no
 consolidation), and a larger block is [O149](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer),
 larger WAL segments, after M23 as the user decided the same day, ~~to be measured~~ applied since
-2026-11-09: 40 MiB is the default, at which a scan of `Big` read 37.5 partitions a device read against 9.8.
+2026-11-09: 40 MiB is the default, at which a scan of `Big` read 37.5 partitions a device read against 9.8. The host's
+settings were priced by [X44](host-settings-priced.md) on 2026-11-27: polled queues bought nothing measurable, and a
+WAL apart from the archives cut a whole scan beside the cell to 0.55 times as long.
 
 ## Related
 
