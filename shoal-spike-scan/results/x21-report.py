@@ -4,13 +4,17 @@
     python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/x21 > shoal-spike-scan/results/x21/report.md
     python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/x21 \
         --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/report.md
+    python3 -I shoal-spike-scan/results/x21-report.py report ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/x21 \
+        --before ../shoal-benchmarks/shoal-spike-scan/results/m27-exit/x21 > shoal-spike-scan/results/m27-exit-again/report.md
 
 `slim` keeps of every capture what the report reads: each arm's measured inserts and reads and the nodes'
 provenance. `report` reads every host's in-process records (`<host>/writes-*.jsonl`, `timed-*.jsonl`,
 `pages-*.jsonl`) and the cluster's slim captures and figures, and prints every table of the record with the
 three rules judged as they were written before the run (`x21/predictions.md`). With `--spike`, M27's first step's
 records (F162's index on X21's harness) are set beside the spike's own, side by side on the indexed side
-(`m27-index/predictions.md`).
+(`m27-index/predictions.md`). With `--before`, M27's exit again (on its fixes, 2026-11-27) is set beside the first
+exit's records: each arm's `off` and `on`, an entry's cost at apply, and each layout's archived pages
+(`m27-exit-again/predictions.md`).
 """
 
 import json
@@ -321,6 +325,75 @@ def against_spike(results, spike, out):
         out.append("")
 
 
+def against_first(results, before, out):
+    """A run's figures beside a first run's on the same arms and layouts: M27's exit again beside its first run
+
+    # Arguments
+
+    * `results` - This run's in-process records
+    * `before` - The first run's
+    * `out` - The lines printed
+    """
+    out.append("## Beside the first run\n")
+    out.append(f"This run's figures beside the first run's (`{before}`), medians over the rounds, the range in "
+               "brackets; latencies in microseconds.\n")
+    figures = [("rate", "a second", 0), ("p99", "p99 µs", 0), ("get_p99", "get p99 µs", 0),
+               ("steps_past", "commit polls past 100 µs", 0), ("poll_max", "longest commit poll µs", 0),
+               ("job_cpu", "job cpu ns a write", 0), ("control_max", "ALU control's longest stretch µs", 0),
+               ("runs_max", "most runs", 0)]
+    for host in hosts_of(results):
+        out.append(f"### {host}, the writes legs\n")
+        out.append("| Arm | Figure | first off | first on | first on ÷ off | off | on | on ÷ off |")
+        out.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for arm in ("insert100", "insert256", "rw50", "update100"):
+            mine = lines(os.path.join(results, host, f"writes-{arm}.jsonl"))
+            theirs = lines(os.path.join(before, host, f"writes-{arm}.jsonl"))
+            if not mine or not theirs:
+                continue
+            kind = "update" if arm == "update100" else "insert"
+            # each side of each run, read the same way
+            stats = {(who, side): side_stats([r for r in records if r.get("side") == side], kind)
+                     for who, records in (("first", theirs), ("again", mine)) for side in ("off", "on")}
+            for figure, name, digits in figures:
+                cells = []
+                for who in ("first", "again"):
+                    off, on = stats[(who, "off")][figure], stats[(who, "on")][figure]
+                    ratio = f"{on[0] / off[0]:.3f}" if on and off and off[0] else "-"
+                    cells += [fmt(off, digits), fmt(on, digits), ratio]
+                if all(cell in ("-", fmt(None)) for cell in cells):
+                    continue
+                out.append(f"| {arm} | {name} | " + " | ".join(cells) + " |")
+        out.append("")
+        # an entry's cost at apply, timed, on the indexed side
+        timed = [(who, [r for r in lines(os.path.join(root, host, "timed-insert100.jsonl")) if r.get("side") == "on"])
+                 for who, root in (("first", before), ("again", results))]
+        if all(rows for _, rows in timed):
+            ns = {who: spread([r.get("apply_ns", 0) / max(r.get("apply_timed", 0), 1) for r in rows]) for who, rows in timed}
+            out.append(f"An entry's index work at apply on {host}: {fmt(ns['again'])} ns, the first run's {fmt(ns['first'])}.\n")
+        out.append(f"### {host}, the pages leg's archived pages, one in flight\n")
+        out.append("| Layout | Arm | first partitions a second | partitions a second | ratio | first device ms a partition | "
+                   "device ms a partition | first index pages a page | index pages a page |")
+        out.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for layout, place in (("day", "ssd"), ("day", "mixed"), ("day", "disk"), ("sensor", "mixed")):
+            runs = {}
+            for who, root in (("first", before), ("again", results)):
+                runs[who] = [r for r in lines(os.path.join(root, host, f"pages-{layout}-{place}.jsonl"))
+                             if r.get("leg") == "pages" and r.get("state") == "archived" and r.get("in_flight") == 1]
+            device = "disk" if place in ("mixed", "disk") else "ssd"
+            for arm in sorted({r["arm"] for r in runs["again"]} | {r["arm"] for r in runs["first"]}):
+                cells = {}
+                for who in ("first", "again"):
+                    rows = [r for r in runs[who] if r["arm"] == arm]
+                    cells[who] = (spread([r.get("rows_per_sec") for r in rows]),
+                                  spread([r.get(f"{device}_busy_ms", 0) / max(r.get("rows", 0), 1) for r in rows]) if rows else None,
+                                  spread([r.get("index_page_reads", 0) / max(r.get("pages", 0), 1) for r in rows]) if rows else None)
+                first, again = cells["first"], cells["again"]
+                ratio = f"{again[0][0] / first[0][0]:.2f}" if again[0] and first[0] and first[0][0] else "-"
+                out.append(f"| {layout}-major, {place} | {arm} | {fmt(first[0])} | {fmt(again[0])} | {ratio} | "
+                           f"{fmt(first[1], 3)} | {fmt(again[1], 3)} | {fmt(first[2], 1)} | {fmt(again[2], 1)} |")
+        out.append("")
+
+
 def timed_report(results, out):
     """An entry's cost at apply, timed, and the probe's outcomes"""
     out.append("## An entry's cost at apply\n")
@@ -471,14 +544,21 @@ def cluster_report(results, out):
     out.append("")
 
 
-def report(results, spike=None):
-    """Every table of the record, and with a spike's records the indexed side beside them"""
-    title = "# M27's first step: the record's tables\n" if spike else "# X21: the record's tables\n"
-    out = [title, f"From `{results}`, by `x21-report.py`" + (f", beside the spike's `{spike}`" if spike else "") + ".\n"]
+def report(results, spike=None, before=None):
+    """Every table of the record, and with a spike's records the indexed side beside them, or with a first run's
+    records this run beside them"""
+    if before:
+        title = "# M27's exit again: the record's tables\n"
+    else:
+        title = "# M27's first step: the record's tables\n" if spike else "# X21: the record's tables\n"
+    beside = f", beside the spike's `{spike}`" if spike else (f", beside the first run's `{before}`" if before else "")
+    out = [title, f"From `{results}`, by `x21-report.py`" + beside + ".\n"]
     writes_report(results, out, spike)
     timed_report(results, out)
     pages_report(results, out)
     cluster_report(results, out)
+    if before:
+        against_first(results, before, out)
     print("\n".join(out))
 
 
@@ -489,6 +569,8 @@ if __name__ == "__main__":
         report(sys.argv[2])
     elif len(sys.argv) == 5 and sys.argv[1] == "report" and sys.argv[3] == "--spike":
         report(sys.argv[2], sys.argv[4])
+    elif len(sys.argv) == 5 and sys.argv[1] == "report" and sys.argv[3] == "--before":
+        report(sys.argv[2], before=sys.argv[4])
     else:
         print(__doc__)
         sys.exit(2)
