@@ -1243,11 +1243,11 @@ python3 -I shoal-spike-scan/results/cell-ab-report.py <out>/cell --pair A,C
 # cell one load (F170's `--rate`), each capture its own workloads' rates, since a closed loop's cell on side C ran twice
 # side A's load and through its feed
 BIGCELL_ONLY=1 AB_ORDER="A C B B C A A C B B C A" AB_B_POLL=4 AB_C_WALDEV=null RUN_KERNEL=7.0.0-44-generic \
-    CELL_ARMS=rw50,insert100 CELL_RATES=rw50=5800,insert100=2500 LAB=target/lab/x44-rounds OUT=shoal-spike-scan/results/x44 \
+    CELL_ARMS=rw50,insert100 CELL_RATES=rw50=5800,insert100=2500 LAB=target/lab/x44-rounds OUT=../shoal-benchmarks/shoal-spike-scan/results/x44 \
     BUILD=$PWD/target/lab/x44/wt sh shoal-spike-scan/results/m23-lab.sh start
-python3 -I shoal-spike-scan/results/x44-report.py shoal-spike-scan/results/x44
-python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/x44/m23 --pair A,B   # and A,C
-python3 -I shoal-spike-scan/results/cell-ab-report.py shoal-spike-scan/results/x44/cell --pair A,C   # and A,B
+python3 -I shoal-spike-scan/results/x44-report.py ../shoal-benchmarks/shoal-spike-scan/results/x44 > shoal-spike-scan/results/x44/devices-report.md
+python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/x44/m23 --pair A,B   # and A,C
+python3 -I shoal-spike-scan/results/cell-ab-report.py ../shoal-benchmarks/shoal-spike-scan/results/x44/cell --pair A,C   # and A,B
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"
@@ -2281,6 +2281,34 @@ with no override. `shoal.yml` is the benchmark config and is committed — chang
 the baseline. The benchmarks assume the CPU governor is `performance`. `run` refuses a dirty tree
 unless given `--allow-dirty`, because a measurement of bytes that exist in no commit cannot be
 located in history afterwards.
+
+### Benchmark data lives in ../shoal-benchmarks
+
+**Every capture, sample, log, host-change record and other file a lab run writes is kept in the sibling git repository
+`../shoal-benchmarks`, at the path it would have here, and committed there**, never in this repository. So a run's
+`shoal-spike-scan/results/x44/m23/m23-r1-big.json` is `../shoal-benchmarks/shoal-spike-scan/results/x44/m23/m23-r1-big.json`.
+Decided with the user on 2026-11-27, once the results directories had reached 2.2 GB of this repository.
+
+- **What stays here** is what a person writes: the lab scripts and reports' programs, and each run's markdown
+  records (reports, predictions, READMEs). By extension that is `.md`, `.sh`, `.py`, `.bt`, `.c`, `.yml` and
+  `.yaml`. Each `*/results/.gitignore` ignores everything else, so a data file is never committed here by accident.
+- **Every lab script writes its data there by default.** Its `OUT`, or for the older scripts its `DATA`, names the
+  sibling path; set `OUT` only to move a run elsewhere again.
+  - A report a script writes into `OUT` lands beside its data.
+  - The report a record quotes is copied back here at the same path and committed with the record.
+- **Read a run's captures at the sibling path.** The command lines in this file name each run's results directory as
+  this repository spells it, so a report over captures reads `../shoal-benchmarks/<that path>`, and its markdown
+  output is written here at `<that path>`. A book page links a data file at its sibling path,
+  `../shoal-benchmarks/...` past the climb to this repository's root.
+- **Commit the data in the sibling repository in the same session as the record here**, its message naming the
+  shoal commit the record is in (`Shoal-Commit: <hash>`).
+- **`docs/perf/runs/` and `docs/perf/baselines/` stay here.** They are shoal-bench's corpus and frozen baseline,
+  which `render` reads to make the book's performance pages.
+- **This repository's history was rewritten** on 2026-11-27 to drop the data from every commit (`git filter-repo`).
+  - *What changed.* Every commit from the first that held data on, 2026-10-29's "feat(objects): object storage, buckets of objects on devices across nodes (F68 to F114)", on `ScanSupport`,
+    `ObjectStore` and the lab branches, has a new hash. `main` and the other branches are unchanged.
+  - *The map.* `../shoal-benchmarks/shoal-commit-map.txt` maps each old hash to its new one, and a cited hash in the
+    docs was rewritten through it. A hash older than the rewrite, in a capture or a record, is translated there.
 
 ### Commit first, then capture
 

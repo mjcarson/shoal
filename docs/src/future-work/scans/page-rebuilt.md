@@ -161,7 +161,7 @@ holes; X37's supplement measured that.
 Medians over the four rounds, the range beside each in brackets; **Disjoint** says whether the two
 layouts' ranges do not overlap, and **× r1** is a key-order figure over key order's `r1`. The whole
 set is [x17-report.md](../../../../shoal-spike-scan/results/x17-report.md), from the slimmed
-captures and profiles in [shoal-spike-scan/results/x17](../../../../shoal-spike-scan/results/x17).
+captures and profiles in [shoal-spike-scan/results/x17](../../../../../shoal-benchmarks/shoal-spike-scan/results/x17).
 
 ### A scan's rate
 
@@ -358,7 +358,7 @@ its partitions is resident when a scan reaches them; every page read as `g4k16` 
 in turn, the modes' order alternating by round. `scan/Keyword/none` and the cell beside a scan of
 `Keyword` ran at the product's pace, as X16 ran them; `scan/Big/none`, with almost nothing of `Big`
 resident, under the lifted pace, as the control. Every node said the page mode its capture set, 48
-of 48 ([switches.tsv](../../../../shoal-spike-scan/results/x17/switches.tsv)). Four rounds, medians and
+of 48 ([switches.tsv](../../../../../shoal-benchmarks/shoal-spike-scan/results/x17/switches.tsv)). Four rounds, medians and
 ranges:
 
 | Figure | `Keyword` captured | `Keyword` planned | Disjoint | `Big` captured | `Big` planned |

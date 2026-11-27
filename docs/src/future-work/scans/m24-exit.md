@@ -73,7 +73,7 @@ the quick pass, before any round, where that pass had already shown one wrong.
   (`m24-node` sha256 `eec74925…0245`, `m24-exit` `f96fc269…5396`).
 - **The hosts**: the tmdb node stopped on both, the maintenance timers held, the governors at
   `performance`, all put back by the run
-  ([m24-exit-host-changes.txt](../../../../shoal-spike-scan/results/m24-exit/m24-exit-host-changes.txt));
+  ([m24-exit-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike-scan/results/m24-exit/m24-exit-host-changes.txt));
   `verify` found both identical to their snapshots.
 
 The script is [m24-exit-lab.sh](../../../../shoal-spike-scan/results/m24-exit-lab.sh), its sampler
@@ -335,6 +335,6 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
 - [X20](scylladb-scan-sources.md), another store's scan carrying its rows to one client.
 - [F143](../../features/scan-rows.md), [F144](../../features/scan-pages-on-the-wire.md),
   [F145](../../features/scan-driver.md), what was measured.
-- The records: [the captures](../../../../shoal-spike-scan/results/m24-exit/captures),
-  [arms.json](../../../../shoal-spike-scan/results/m24-exit/arms.json),
+- The records: [the captures](../../../../../shoal-benchmarks/shoal-spike-scan/results/m24-exit/captures),
+  [arms.json](../../../../../shoal-benchmarks/shoal-spike-scan/results/m24-exit/arms.json),
   [report.md](../../../../shoal-spike-scan/results/m24-exit/report.md).

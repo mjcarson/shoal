@@ -19,7 +19,9 @@
 set -u
 
 DIR=shoal-spike/results
-CHANGES=$DIR/m21-host-changes.txt
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+DATA=${DATA:-../shoal-benchmarks/$DIR}
+CHANGES=$DATA/m21-host-changes.txt
 HOSTS=${HOSTS:-europa titan hyperion}
 SIZE=${SIZE:-4G}
 DEVICES=${DEVICES:-0 1 2}

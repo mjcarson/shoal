@@ -28,7 +28,8 @@ set -u
 ZEN1=${ZEN1:-target/lab/x13/znver1/release/shoal-spike}
 NATIVE=${NATIVE:-target/lab/x13/native/release/shoal-spike}
 REMOTE=${REMOTE:-/var/tmp/x13}
-OUT=${OUT:-shoal-spike/results}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike/results}
 CERTS=${CERTS:-target/lab/x13/certs}
 ROUNDS=${ROUNDS:-4}
 START=${START:-1}

@@ -21,7 +21,8 @@
 # root filesystem.
 set -u
 
-OUT=${OUT:-shoal-spike/results}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike/results}
 SNAP=${SNAP:-target/lab/x14/snap}
 REMOTE=/var/tmp/x14
 CEPHADM_URL=https://download.ceph.com/rpm-20.2.0/el9/noarch/cephadm

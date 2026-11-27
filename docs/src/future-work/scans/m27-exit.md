@@ -103,12 +103,12 @@ The predictions were written before any run
 
 | Run, 2026-11-22 (UTC) | The product | Legs | Records |
 | --- | --- | --- | --- |
-| First, 10:08 to 11:49 | `26323684`, driver `10b04e5f` | writes, mixes, timed; the pages leg failed on its mixed layout (items 443, 444) | [x21](../../../../shoal-spike-scan/results/m27-exit/x21), [report](../../../../shoal-spike-scan/results/m27-exit/report.md); the failed pages in [first-pages](../../../../shoal-spike-scan/results/m27-exit/first-pages) |
+| First, 10:08 to 11:49 | `26323684`, driver `10b04e5f` | writes, mixes, timed; the pages leg failed on its mixed layout (items 443, 444) | [x21](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/x21), [report](../../../../shoal-spike-scan/results/m27-exit/report.md); the failed pages in [first-pages](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/first-pages) |
 | Pages, 13:21 to 18:33 | `3b4d4916`, items 443 and 444 fixed, driver `2219bc48` | pages, four layouts | `x21/<host>/pages-*` |
 | Titan's A/B, 18:38 to 18:42 | `d829d743` against `3b4d4916` | the reference cell, three arms, eight rounds | [m27-ab](../../../../shoal-spike-scan/results/m27-ab/3b4d4916) |
 | The SSD layout again, 18:58 to 19:29 | `1bb9593c`, item 447 fixed, driver `bdb43c53` | pages, the SSD layout | [pages-ssd](../../../../shoal-spike-scan/results/m27-exit/pages-ssd), [report](../../../../shoal-spike-scan/results/m27-exit/pages-ssd/report.md) |
 | The side cluster's quick pass, 19:32 to 20:02 | `1bb9593c` | one round, short arms | not kept |
-| The side cluster's rounds, 20:07 to 22:52 | `1bb9593c` | four rounds | [captures](../../../../shoal-spike-scan/results/m27-exit/captures), [side-report.md](../../../../shoal-spike-scan/results/m27-exit/side-report.md) |
+| The side cluster's rounds, 20:07 to 22:52 | `1bb9593c` | four rounds | [captures](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/captures), [side-report.md](../../../../shoal-spike-scan/results/m27-exit/side-report.md) |
 
 The writes legs are the first run's: X21's sides rotated by round, eight rounds of `insert100` and `insert256`, four of
 `rw50` and `update100`, every arm a 10 s warmup and a 30 s window. The pages leg's SSD layout is the run on item 447's
@@ -213,8 +213,8 @@ On the fix it held 14 or 15 and europa's 13, and its covering page read 8.8 inde
 
 Medians over the four rounds, the range in brackets. The whole set is
 [side-report.md](../../../../shoal-spike-scan/results/m27-exit/side-report.md), from the slimmed captures in
-[captures](../../../../shoal-spike-scan/results/m27-exit/captures), with the inventory's host changes in
-[m27-exit-host-changes.txt](../../../../shoal-spike-scan/results/m27-exit/m27-exit-host-changes.txt).
+[captures](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/captures), with the inventory's host changes in
+[m27-exit-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/m27-exit-host-changes.txt).
 
 ### The cell beside an ordered read
 

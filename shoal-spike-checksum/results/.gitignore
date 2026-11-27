@@ -1,0 +1,12 @@
+# Raw benchmark data lives in the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md,
+# "Benchmark data lives in ../shoal-benchmarks"). This repository keeps the scripts and the markdown records.
+*
+!*/
+!.gitignore
+!*.md
+!*.sh
+!*.py
+!*.bt
+!*.c
+!*.yml
+!*.yaml

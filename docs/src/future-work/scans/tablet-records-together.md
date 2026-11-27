@@ -68,7 +68,7 @@ give ranges that do not overlap. Four rounds a layout, the layouts alternating w
 `x17`, a side cluster of three nodes on the tmdb cluster's hosts and cores, X16's shape and sizes,
 bootstrapped fresh for every layout of every round and destroyed after it; the tmdb node stopped,
 every host's maintenance timers held and its governor at `performance` for the whole window, all
-put back after ([x17-host-changes.txt](../../../../shoal-spike-scan/results/x17-host-changes.txt);
+put back after ([x17-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike-scan/results/x17-host-changes.txt);
 every host identical to its snapshot afterwards).
 
 | Host | Cpu | Shards | Node memory | Every root on |
@@ -96,7 +96,7 @@ drop-in on its unit, so every arm ran the same binary:
 | `SHOAL_SPIKE_RUN_GAP` | `none`, 4096, 131072 | The gap a run of a page's records may read across, planned in disk order with a span of at most 1 MiB, W5's design |
 
 Every node logs the switches it read at their first use, and in every scan alone each of the three
-said what its arm set, 234 of 234 ([switches.tsv](../../../../shoal-spike-scan/results/x17/switches.tsv)).
+said what its arm set, 234 of 234 ([switches.tsv](../../../../../shoal-benchmarks/shoal-spike-scan/results/x17/switches.tsv)).
 Every merge on every node logged its entries, its sort's time, the bytes its order held and its
 write's time, which the script read back from each node's journal. The script is
 [x17-lab.sh](../../../../shoal-spike-scan/results/x17-lab.sh) and the tables come from
@@ -137,7 +137,7 @@ read across the holes an overwrite leaves; the churn's supplement measured that.
 Medians over the rounds, the range beside each in brackets, `n` the rounds; **Disjoint** says
 whether the two layouts' ranges do not overlap. The whole set is
 [x17-report.md](../../../../shoal-spike-scan/results/x17-report.md), from the slimmed captures,
-merge logs and profiles in [shoal-spike-scan/results/x17](../../../../shoal-spike-scan/results/x17).
+merge logs and profiles in [shoal-spike-scan/results/x17](../../../../../shoal-benchmarks/shoal-spike-scan/results/x17).
 
 ### A merge's sort
 

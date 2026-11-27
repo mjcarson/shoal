@@ -41,7 +41,8 @@
 set -u
 
 REPO=$(pwd)
-OUT=${OUT:-shoal-spike/results}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike/results}
 LAB=${LAB:-target/lab/stores}
 # both absolute, so a leg run from a worktree of the commit finds the programs and keeps its
 # captures and its record of host changes in the checkout it was started from, never the worktree,

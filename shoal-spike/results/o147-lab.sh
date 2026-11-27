@@ -23,7 +23,8 @@ MEASURE=${MEASURE:-60}
 BYTES=${BYTES:-8192}
 REMOTE=/var/tmp/o147
 DIR=/xfs/o147
-OUT=${OUT:-shoal-spike-scan/results/o147/probe}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike-scan/results/o147/probe}
 UNIT=o147-probe
 # the layouts, a name and each writer's cpus: one of its own, or a set the scheduler places it in
 LAYOUTS="own:2,3,4,5,6 control:0+1,0+1,0+1,0+1,0+1 spare:1+7,1+7,1+7,1+7,1+7"

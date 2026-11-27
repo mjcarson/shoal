@@ -17,7 +17,8 @@ set -u
 
 X10=${X10:-target/lab/x10/znver1/release/x10}
 INV=${INV:-shoal-spike-rows/inventory.yml}
-OUT=${OUT:-shoal-spike-rows/results}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike-rows/results}
 LOGS=${LOGS:-target/lab/x10/logs}
 ROUNDS=${ROUNDS:-4}
 START=${START:-1}

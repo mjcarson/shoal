@@ -101,7 +101,7 @@ Three passes at a tenth of each bucket ran every capture first and settled three
 
 Medians over the four rounds, the range beside each in brackets. The whole set is
 [report.md](../../../../shoal-spike-scan/results/m26-exit/report.md), from the slimmed captures in
-[shoal-spike-scan/results/m26-exit/captures](../../../../shoal-spike-scan/results/m26-exit/captures), with the
+[shoal-spike-scan/results/m26-exit/captures](../../../../../shoal-benchmarks/shoal-spike-scan/results/m26-exit/captures), with the
 inventory and the host changes.
 
 ### The cell beside a whole listing

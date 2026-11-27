@@ -25,7 +25,8 @@ X8=${X8:-target/lab/x8/znver1/release/x8}
 NODE=${NODE:-target/lab/x8/znver1/release/x8-node}
 HOLDER=${HOLDER:-target/lab/x8/znver1/release/x8-holder}
 DIR=shoal-spike-small
-OUT=${OUT:-$DIR/results}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/$DIR/results}
 LOGS=${LOGS:-target/lab/x8/logs}
 ROUNDS=${ROUNDS:-4}
 START=${START:-1}

@@ -22,14 +22,16 @@ set -u
 HOST=${HOST:-titan}
 BIN=${BIN:-target/lab/x9/znver1/release/shoal-workload}
 DIR=shoal-spike/results
-OUT=${OUT:-$DIR/x9}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+DATA=${DATA:-../shoal-benchmarks/$DIR}
+OUT=${OUT:-$DATA/x9}
 LOGS=${LOGS:-target/lab/x9/logs}
 ROUNDS=${ROUNDS:-8}
 START=${START:-1}
 QUICK=${QUICK:-}
 LEGS=${LEGS:-null evo}
 REMOTE=/var/tmp/x9
-CHANGES=$DIR/x9-host-changes.txt
+CHANGES=$DATA/x9-host-changes.txt
 [ -n "$QUICK" ] && ROUNDS=1 && OUT=${QUICK_OUT:-target/lab/x9/quick}
 
 mkdir -p "$OUT" "$LOGS"

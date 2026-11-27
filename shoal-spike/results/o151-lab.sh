@@ -19,7 +19,8 @@ MEASURE=${MEASURE:-60}
 BYTES=${BYTES:-8192}
 REMOTE=/var/tmp/o151
 DIR=/xfs/o151
-OUT=${OUT:-shoal-spike/results/o151}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike/results/o151}
 UNIT=o151-probe
 
 die() { echo "o151-lab: $*" >&2; exit 1; }

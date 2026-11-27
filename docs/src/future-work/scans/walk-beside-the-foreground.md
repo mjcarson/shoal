@@ -70,7 +70,7 @@ rounds give ranges that do not overlap. Four rounds a side, the sides alternatin
 `x16`, a side cluster of three nodes on the tmdb cluster's hosts and cores, bootstrapped fresh for
 every side round and destroyed after it, the tmdb node stopped, every host's maintenance timers held
 and its governor at `performance` for the whole window, all put back after
-([x16-host-changes.txt](../../../../shoal-spike-scan/results/x16-host-changes.txt); every host
+([x16-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike-scan/results/x16-host-changes.txt); every host
 identical to its snapshot afterwards).
 
 | Host | Cpu | Shards | Node memory | Every root on |
@@ -157,7 +157,7 @@ the before and after is fair; what a driver that moves to another tablet when sh
 Medians over the four rounds, the range beside each in brackets; **Disjoint** says whether the two
 sides' ranges do not overlap, the lab's rule for a difference. The whole set, by member too, is
 [x16-report.md](../../../../shoal-spike-scan/results/x16-report.md), from the slimmed captures in
-[shoal-spike-scan/results/x16](../../../../shoal-spike-scan/results/x16).
+[shoal-spike-scan/results/x16](../../../../../shoal-benchmarks/shoal-spike-scan/results/x16).
 
 ### The cell alone
 

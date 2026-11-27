@@ -187,7 +187,7 @@ Three ScyllaDB nodes from the release's own image, `scylladb/scylla:2026.3.4` (i
 Docker Hub `sha256:2a3cf99b55d7...`, one image on every host by its id), on X16's hosts and cpus:
 europa in docker, which it had; titan and hyperion in podman, installed for the run and purged
 after, hyperion given the image titan pulled, since it cannot reach the internet. Every change to a
-host is in [x20-host-changes.txt](../../../../shoal-spike/results/x20-host-changes.txt), and every
+host is in [x20-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike/results/x20-host-changes.txt), and every
 host was identical to its snapshot afterwards.
 
 | Host | Shards | Cpus | Memory | Data on |
@@ -203,7 +203,7 @@ immediately", `db/config.cc:934`). More memory than X16's 4 GiB nodes, since Scy
 cache and its readers' semaphores by it and wants about a gibibyte a shard. One keyspace, three
 copies, tablets on, and two tables of X16's shapes: `cell`, 100,000 rows of a kibibyte, and `big`,
 3,000,000, loaded at `QUORUM` and flushed. `big` is 64 tablets, an sstable each, 3.1 GB on every node
-at 1,109 bytes a partition ([x20-cluster.txt](../../../../shoal-spike/results/x20-cluster.txt)).
+at 1,109 bytes a partition ([x20-cluster.txt](../../../../../shoal-benchmarks/shoal-spike/results/x20-cluster.txt)).
 Each round started after every node was restarted, so `big` was read from its sstables with an empty
 row cache, as X16's `Big` was from its archives after a restart.
 
@@ -219,7 +219,7 @@ The scan's 64 tablets were dealt over their three replicas in turn, which put th
 cluster's 16 shards, 24 requests in flight. Four rounds had it carry its keys alone, as X16's scan
 carried keys and counts, and two more every row to the client (`SELECT=rows`), all by
 [x20-lab.sh](../../../../shoal-spike/results/x20-lab.sh). The rounds are in
-[x20-runs](../../../../shoal-spike/results/x20-runs) and the tables come from
+[x20-runs](../../../../../shoal-benchmarks/shoal-spike/results/x20-runs) and the tables come from
 [x20-report.py](../../../../shoal-spike/results/x20-report.py).
 
 ### The figures

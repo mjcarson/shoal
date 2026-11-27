@@ -36,7 +36,9 @@ set -u
 BIN=${BIN:-target/lab/x15/znver1/release/shoal-spike}
 REMOTE=/var/tmp/x15
 RESULTS=shoal-spike/results
-CHANGES=$RESULTS/x15-host-changes.txt
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+DATA=${DATA:-../shoal-benchmarks/$RESULTS}
+CHANGES=$DATA/x15-host-changes.txt
 DISK=/dev/sda
 HDD=/hdd
 
@@ -247,7 +249,7 @@ case $command in
         ;;
     fetch)
         host=$1
-        mkdir -p "target/lab/x15/fetch/$host" "$RESULTS/x15"
+        mkdir -p "target/lab/x15/fetch/$host" "$DATA/x15"
         if [ "$host" = europa ]; then
             cp "$REMOTE"/out/* "target/lab/x15/fetch/$host/"
         else
@@ -257,12 +259,12 @@ case $command in
         for file in "target/lab/x15/fetch/$host"/*; do
             name=$(basename "$file")
             case $name in x15-*.log) name=$host-${name#x15-} ;; esac
-            cp "$file" "$RESULTS/x15/$name"
+            cp "$file" "$DATA/x15/$name"
         done
         echo "x15: $host fetched"
         ;;
     report)
-        "$BIN" device report "$RESULTS"/x15/*.json > "$RESULTS/x15-report.md"
+        "$BIN" device report "$DATA"/x15/*.json > "$RESULTS/x15-report.md"
         echo "x15: $RESULTS/x15-report.md"
         ;;
     finish)

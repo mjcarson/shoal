@@ -78,7 +78,7 @@ ranges that do not overlap. Four rounds a layout, the layouts alternating which 
 `x18`, X17's side cluster under another name: three nodes on the tmdb cluster's hosts and cores at
 4 GiB a node, bootstrapped fresh for every layout of every round and destroyed after it; the tmdb
 node stopped, every host's maintenance timers held and its governor at `performance` for the
-whole window, all put back after ([x18-host-changes.txt](../../../../shoal-spike-scan/results/x18-host-changes.txt);
+whole window, all put back after ([x18-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike-scan/results/x18-host-changes.txt);
 every host identical to its snapshot afterwards). The build is X17's, branch `x17-spike` at
 `fe041176`, node sha256 `36129ddcd8605f8c...`, its switches set on every node to sixteen reads in
 flight, runs across 4 KiB, one operation a record and merges in key order. The rounds ran from
@@ -119,7 +119,7 @@ tables come from [x18-report.py](../../../../shoal-spike-scan/results/x18-report
 
 Medians over the rounds, the range beside each in brackets. The whole set is
 [x18-report.md](../../../../shoal-spike-scan/results/x18-report.md), from the slimmed captures in
-[shoal-spike-scan/results/x18](../../../../shoal-spike-scan/results/x18).
+[shoal-spike-scan/results/x18](../../../../../shoal-benchmarks/shoal-spike-scan/results/x18).
 
 ### The cell beside a scan, on the SSDs
 

@@ -96,7 +96,7 @@ ranges that do not overlap.
 `m23`, X16's side cluster under another name: three nodes on the tmdb cluster's hosts and cores at
 4 GiB a node, europa six shards and titan and hyperion five, bootstrapped fresh for every round and
 destroyed after it; the tmdb node stopped, every host's maintenance timers held and its governor at
-`performance`, all put back after ([m23-host-changes.txt](../../../../shoal-spike-scan/results/m23-host-changes.txt)).
+`performance`, all put back after ([m23-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike-scan/results/m23-host-changes.txt)).
 The build is the product at `3b713082`, every scan setting its default: the share 75 ms a second,
 sixteen scan reads a device, a ceiling of 100 MiB and a trickle of 2 MiB a second a device, two scan
 pages a shard. The script is [m23-lab.sh](../../../../shoal-spike-scan/results/m23-lab.sh) and the
@@ -200,7 +200,7 @@ And three things that are not fixed, named where the tables need them:
 
 Medians over the rounds, the range beside each in brackets. The whole set is
 [m23-report.md](../../../../shoal-spike-scan/results/m23-report.md), from the slimmed captures in
-[shoal-spike-scan/results/m23](../../../../shoal-spike-scan/results/m23).
+[shoal-spike-scan/results/m23](../../../../../shoal-benchmarks/shoal-spike-scan/results/m23).
 
 ### The cell beside a whole scan
 

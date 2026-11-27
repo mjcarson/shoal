@@ -34,7 +34,8 @@ set -u
 
 REPO=$(pwd)
 LAB=${LAB:-$REPO/target/lab/m26-exit}
-OUT=${OUT:-shoal-spike-scan/results/m26-exit}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike-scan/results/m26-exit}
 BUILD=${BUILD:-$LAB/wt}
 SNAP=$LAB/snap
 CHANGES=$OUT/m26-exit-host-changes.txt

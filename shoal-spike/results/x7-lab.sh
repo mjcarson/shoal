@@ -40,7 +40,9 @@ set -u
 BIN=${BIN:-target/lab/x7/znver1/release/shoal-spike}
 REMOTE=/var/tmp/x7
 RESULTS=shoal-spike/results
-CHANGES=$RESULTS/x7-host-changes.txt
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+DATA=${DATA:-../shoal-benchmarks/$RESULTS}
+CHANGES=$DATA/x7-host-changes.txt
 DISK=/dev/sda
 PART=/dev/sda1
 MOUNT=/hdd
@@ -431,7 +433,7 @@ case $command in
         for file in "target/lab/x7/fetch/$host"/*; do
             name=$(basename "$file")
             if [ "$name" = x7-lab.log ]; then name=$host-lab.log; fi
-            cp "$file" "$RESULTS/x7-$name"
+            cp "$file" "$DATA/x7-$name"
         done
         echo "x7: $host fetched"
         ;;

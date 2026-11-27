@@ -100,10 +100,10 @@ spike's own records.
 
 | Run | Lab commit | Legs | The allocator | Records |
 | --- | --- | --- | --- | --- |
-| First, 2026-11-20 06:22 to 11:43 | `ba520b41` | writes, mixes, timed, pages | the purge at 100 ms, the periodic collection at its default | [m27-index/x21](../../../../shoal-spike-scan/results/m27-index/x21), [report](../../../../shoal-spike-scan/results/m27-index/report.md) |
-| Second, 2026-11-20 18:59 to 20:57 | `23249f89` | writes, mixes | the collection at its ceiling ([O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)) | [m27-index/again](../../../../shoal-spike-scan/results/m27-index/again/x21), [report](../../../../shoal-spike-scan/results/m27-index/again/report.md) |
-| Third, 2026-11-21 04:13 to 06:11 | `f1999416` | writes, mixes | the collection at its ceiling and the purge off ([O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)) | [m27-index/purge-off](../../../../shoal-spike-scan/results/m27-index/purge-off/x21), [report](../../../../shoal-spike-scan/results/m27-index/purge-off/report.md) |
-| O196's, 2026-11-21 21:05 to 23:04 | `66901ce2` | writes, mixes | as the third | [m27-index/o196](../../../../shoal-spike-scan/results/m27-index/o196/x21), [report](../../../../shoal-spike-scan/results/m27-index/o196/report.md) |
+| First, 2026-11-20 06:22 to 11:43 | `ba520b41` | writes, mixes, timed, pages | the purge at 100 ms, the periodic collection at its default | [m27-index/x21](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/x21), [report](../../../../shoal-spike-scan/results/m27-index/report.md) |
+| Second, 2026-11-20 18:59 to 20:57 | `23249f89` | writes, mixes | the collection at its ceiling ([O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)) | [m27-index/again](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/again/x21), [report](../../../../shoal-spike-scan/results/m27-index/again/report.md) |
+| Third, 2026-11-21 04:13 to 06:11 | `f1999416` | writes, mixes | the collection at its ceiling and the purge off ([O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)) | [m27-index/purge-off](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/purge-off/x21), [report](../../../../shoal-spike-scan/results/m27-index/purge-off/report.md) |
+| O196's, 2026-11-21 21:05 to 23:04 | `66901ce2` | writes, mixes | as the third | [m27-index/o196](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/o196/x21), [report](../../../../shoal-spike-scan/results/m27-index/o196/report.md) |
 
 Each run is X21's legs as X21 ran them: the writes leg's four sides rotated by round, eight rounds of `insert100` and
 `insert256`, four of `rw50` and `update100`, every arm a 10 s warmup and a 30 s window; the timed leg's four rounds of
@@ -335,7 +335,7 @@ The predictions that missed were of the index's cost on a host, not of its shape
 `m27-index-lab-o196` (`66901ce2`, never merged). That is the third run's lab branch with [O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)'s planned steps
 cherry-picked onto it and its phase marks kept, every side under the third run's allocator settings. Its predictions
 were written first ([predictions.md](../../../../shoal-spike-scan/results/m27-index/o196/predictions.md)), each against the third run's figures. The records are
-[m27-index/o196](../../../../shoal-spike-scan/results/m27-index/o196/x21) and [its report](../../../../shoal-spike-scan/results/m27-index/o196/report.md); both hosts were identical to their snapshots after it.
+[m27-index/o196](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/o196/x21) and [its report](../../../../shoal-spike-scan/results/m27-index/o196/report.md); both hosts were identical to their snapshots after it.
 
 ### The step clause again
 

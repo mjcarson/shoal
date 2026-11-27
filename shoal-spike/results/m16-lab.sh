@@ -20,7 +20,9 @@
 set -u
 
 DIR=shoal-spike/results
-CHANGES=$DIR/m16-host-changes.txt
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+DATA=${DATA:-../shoal-benchmarks/$DIR}
+CHANGES=$DATA/m16-host-changes.txt
 HOSTS=${HOSTS:-europa titan hyperion}
 SIZE=${SIZE:-40G}
 # the devices' directories the tmdb cluster's inventory names

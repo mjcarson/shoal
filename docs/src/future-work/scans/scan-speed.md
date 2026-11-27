@@ -129,7 +129,7 @@ third step, as it was written, would have taken it.
 
 ScyllaDB keeps a tablet's rows in its sstables sorted by token: a memtable is sorted, every flush
 writes its rows in order, and compaction keeps a tablet's sstables few. After X20's load and flush
-each node held one sstable a tablet ([x20-cluster.txt](../../../../shoal-spike/results/x20-cluster.txt)).
+each node held one sstable a tablet ([x20-cluster.txt](../../../../../shoal-benchmarks/shoal-spike/results/x20-cluster.txt)).
 A range read opens the data file as a stream (`data_consume_rows`,
 `sstables/sstable_mutation_reader.hh:122-133`) of 128 KiB buffers (`default_sstable_buffer_size`,
 `sstables/sstables_manager.hh:52`) read four ahead (`sstable::data_stream`,

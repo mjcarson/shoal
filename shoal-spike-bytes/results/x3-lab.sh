@@ -23,7 +23,8 @@ set -u
 X3=${X3:-target/lab/x3/znver1/release/x3}
 NODE=${NODE:-target/lab/x3/znver1/release/x3-node}
 DIR=shoal-spike-bytes
-OUT=${OUT:-$DIR/results}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/$DIR/results}
 LOGS=${LOGS:-target/lab/x3/logs}
 ROUNDS=${ROUNDS:-4}
 START=${START:-1}
@@ -36,7 +37,7 @@ REMOTES="titan hyperion"
 # the archive volume titan and hyperion are given for the run, beside /xfs on the 970 EVO
 LV=ubuntu-vg/x3-archives
 MOUNT=/x3-archives
-CHANGES=$DIR/results/x3-host-changes.txt
+CHANGES=$OUT/x3-host-changes.txt
 
 mkdir -p "$OUT" "$LOGS"
 

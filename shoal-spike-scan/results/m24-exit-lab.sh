@@ -73,7 +73,8 @@ set -u
 
 REPO=$(pwd)
 LAB=${LAB:-target/lab/m24-exit}
-OUT=${OUT:-shoal-spike-scan/results/m24-exit}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike-scan/results/m24-exit}
 case $LAB in /*) ;; *) LAB=$REPO/$LAB ;; esac
 case $OUT in /*) ;; *) OUT=$REPO/$OUT ;; esac
 BUILD=${BUILD:-$LAB/wt}
