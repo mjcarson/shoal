@@ -8,52 +8,78 @@ nodes:
     title: "A page answered as a partial, on the wire, and wire 20"
     status: done
     docs: ["../../../features/shard-aggregates.md#on-the-wire"]
-    description: "ScanPage and ScanAnswer carry an aggregate's terms and partials in their reserved bytes, a body of their own; a connection is granted them beside scans, a cluster's once wire 20 is activated."
+    description:
+      why: "A scan's page could ask only for rows or partitions, and a node of an older build ends a connection on any page it cannot read."
+      what: "A page names an aggregate's terms in a section of its own and its answer carries the partial in its frame, no body; a cluster grants them once wire 20 is activated."
   - id: "f156-fields"
     title: "Fields that aggregate, named by their position"
     status: done
     docs: ["../../../features/shard-aggregates.md#which-fields"]
-    description: "`#[shoal(aggregate)]` on a numeric field, a `{Row}Aggregate` enum by declaration position, and no fingerprint moved."
+    description:
+      why: "A term must name its field in a way both peers read alike, and a field that is not a number must never be one a term can name."
+      what: "A numeric field opts in with `#[shoal(aggregate)]`, named in its row's `{Row}Aggregate` by its position, which the fingerprint already pins, so marking one moves no fingerprint; any other type fails to compile."
   - id: "I429"
     title: "Item 429: a walk stopped at its own bound ends its page"
     status: done
     docs: ["../../../appendix/resolved/sub-walks-to-the-pages-bound.md"]
+    description:
+      why: "A walk that stopped at its own bound ended its page, so a filtered page read about a megabyte of its 4 MiB of work and an aggregate's would end at every walk."
+      what: "A page walks a tablet again from where its last walk stopped until one of its own bounds is met, and a later walk's refusal ends it at the last key it covered."
   - id: "I430"
     title: "Item 430: an empty answer gave its place back unwritten"
     status: done
     docs: ["../../../appendix/resolved/empty-answers-hold-their-place.md"]
+    description:
+      why: "An answer with no body gave its connection's place back before its frame was written, so a client that read nothing could have filtered or aggregate pages answered and queued without bound."
+      what: "An answer of no bytes keeps its holds in its range until its frame is written or dropped, so it counts among the eight pages a connection may owe."
   - id: "f156-page"
     title: "A shard folds a page's rows into its partial"
     status: done
     needs: ["f156-wire", "f156-fields", "I429", "I430"]
     docs: ["../../../features/shard-aggregates.md#on-the-shard"]
-    description: "The page task reads as a rows page reads and folds each live row it keeps, its count from the walk's own rows when nothing else is asked."
+    description:
+      why: "With the frames and the fields in place, nothing on a shard yet turned a page's rows into a count and its terms."
+      what: "An aggregate's page reads as a page in rows does and folds each row its filter keeps into every term, a count alone taking each partition's live rows from its walk."
   - id: "f156-client"
     title: "The client folds the pages it accepts"
     status: done
     needs: ["f156-page"]
     docs: ["../../../features/shard-aggregates.md#in-the-client"]
-    description: "`client.aggregate(..)` yields one partial an accepted page, folded where a rows scan hands its page out, so the checkpoint covers exactly what was folded."
+    description:
+      why: "A page's partial is only its part of the total, and one folded twice, from a page the scan dropped, or past what its page could hold, miscounts it."
+      what: "`client.aggregate(..)` holds each partial to its page's terms and field kinds and folds it once, where a scan of rows hands a page out, so a checkpoint covers exactly what was folded."
   - id: "f156-cluster"
     title: "Aggregates across a cluster, every row once"
     status: done
     needs: ["f156-client"]
     docs: ["../../../features/shard-aggregates.md#in-the-client"]
+    description:
+      why: "On a cluster a page may be dropped below its floor, refused, asked again or lose its copy under it, and a total must still count every tablet once."
+      what: "An aggregate rides M25's scan driver unchanged, its lanes, floors, barriers and refusals a scan's, and counts every row once across a cluster, a copy killed under a page included."
   - id: "f156-shql"
     title: "SHQL's aggregates, shoalctl and the example"
     status: done
     needs: ["f156-client"]
     docs: ["../../../features/shard-aggregates.md#shql-shoalctl-and-the-bench"]
+    description:
+      why: "A total could be asked only in Rust's typed API: SHQL and shoalctl had no aggregate, and the TMDB example could count a table only by reading its rows."
+      what: "SHQL's `SCAN COUNT(*), SUM(f) ... FROM` asks an aggregate, shoalctl draws its total as one row, and the TMDB example counts and averages its movies by one, typed and as text."
   - id: "f156-bench"
     title: "The bench counts a table through client pages"
     status: done
     needs: ["f156-shql"]
     docs: ["../../../features/shard-aggregates.md#shql-shoalctl-and-the-bench"]
+    description:
+      why: "The bench could drive a scan of a table's rows but not a count of it, so the lab had no way to set an aggregate against a rows scan."
+      what: "`shoaladm bench --scan-path count` has a scan arm or the scan event count a table through client pages, recorded as a scan of rows is, each page's rows the rows it counted."
   - id: "F156"
     title: "F156 Aggregates pushed to the shards"
     status: done
     needs: ["f156-cluster", "f156-bench"]
     docs: ["../../../features/shard-aggregates.md"]
+    description:
+      why: "A count or a sum of a table drained every row to the client, each crossing its link and decoded there to be counted."
+      what: "Each page of a scan answers a partial in its own frame, a count and up to sixteen sums, leasts and greatests, and the client folds each page it accepts once."
     acceptance:
       - unit: { text: "An aggregate page and its answer round trip, and a malformed term or partial is refused before anything is sized for it", test: "shoal-proto/src/shared/protocol/scan/frame_tests.rs::an_aggregates_frame_that_cannot_be_right_is_refused", status: met }
       - unit: { text: "A hostile node's partial is refused: a count past its page's rows, a value with no rows, a sum past its rows' largest", test: "shoal-proto/src/shared/aggregates/tests.rs::a_hostile_answer_is_refused_before_it_is_folded", status: met }
@@ -88,6 +114,10 @@ nodes:
     status: done
     needs: ["F156"]
     docs: ["../../../features/shard-aggregates.md#on-the-lab"]
+    description:
+      why: "In process a resident count beat a rows scan, but what a count of archived rows gains on the lab's cluster, and what it costs the cell beside it, was unknown."
+      what: "A count of Big ran at 1.53 times a rows scan's rate from a quarter of the pages, every row counted once, and the cell beside it kept its budget."
+      details: "Both sides were held by the 970 EVOs' share of device time, so a count of Keyword's small records gained nothing. The run filed O187: europa answered fewer of a scan's pages through client pages than X38's walk had it answer."
     acceptance:
       - feature: { text: "Every whole scan of Big beside the cell counts, or hands out, its 3,000,000 rows in every round (prediction 1)", status: met }
       - performance: { text: "The cell's inserts and reads beside a count of Big within their ranges beside a rows scan of it (prediction 5)", status: met }

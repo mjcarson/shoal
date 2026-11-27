@@ -8,271 +8,476 @@ nodes:
     title: "Item 338: a node below its resident floor evicts each check"
     status: done
     docs: ["../../../appendix/resolved/resident-floor-reserve.md"]
+    description:
+      why: "A node whose floor, what eviction cannot free, sat past its `node_memory` had every shard evict two fifths of its rows at every check, and its reads went to disk for them."
+      what: "A check past the floor is counted and warned of, each shard keeps a reserve of rows, and a node whose floor leaves its rows nothing is refused at ready."
   - id: "I340"
     title: "Item 340: an archive the map forgot is never deleted"
     status: done
     docs: ["../../../appendix/resolved/orphan-archives-swept.md"]
+    description:
+      why: "An archive file no map named, left by a crash between a pass's settle and its unlink, held its device for good, since nothing ever read the directory."
+      what: "A node's start sweeps every persistent table's archive directory before any shard opens a table, and removes a file only once no map on disk names it."
   - id: "I349"
     title: "Item 349: a driver's shed page logged at ERROR"
     status: done
     docs: ["../../../appendix/resolved/shed-pages-logged-quietly.md"]
+    description:
+      why: "A walk page its shard shed, the admission working, was logged at ERROR by `walk_page`'s `err(Debug)`: about a thousand lines a device event, burying everything else."
+      what: "A shed asked again is logged at DEBUG, and a walk says once at WARN what it gave back after its tries; every shed is still counted in the walk figures."
   - id: "I352"
     title: "Item 352: every core probed after each applied batch"
     status: done
     docs: ["../../../appendix/resolved/core-probes-off-the-loop.md"]
+    description:
+      why: "After nearly every applied batch, a shard's loop stopped to ask each of its groups' cores in turn whether it still ran, dozens of round trips a batch with no message taken."
+      what: "A shard probes its groups' cores at most once a second, on a task of its own that asks them all at once and posts the dead back to the loop."
   - id: "I355"
     title: "Item 355: a scan's tablet shed for a minute, given up"
     status: done
     docs: ["../../../appendix/resolved/scan-pages-served-in-turn.md"]
+    description:
+      why: "A scan's tablet beside the cell was given up after a minute: its pages starved at their device eleven seconds at a time, a page asking a burst behind pages taking less."
+      what: "A device serves its scans' waiting takes and reads in the order they came, the head alone asking, and a page its waiter gave up takes and reads nothing more."
   - id: "I357"
     title: "Item 357: a preload's inserts shed past every retry"
     status: done
     docs: ["../../../appendix/resolved/preload-sheds-waited-out.md"]
+    description:
+      why: "A bench's preload sent a shed insert again only eight times, though a shed write is always safe to send again, and failed; no node said what had shed it."
+      what: "A preload sends a shed query again for a minute from its first send, and every node counts the writes it sheds by cause and warns of each cause's first."
   - id: "I358"
     title: "Item 358: no control leader for 15 s under load"
     status: done
     docs: ["../../../appendix/resolved/control-answers-waited-for.md"]
+    description:
+      why: "The control group dropped every append answer later than openraft's 50 ms budget, so under load its leader committed nothing and a cluster's first initialization found no leader for 15 s."
+      what: "A control append or heartbeat waits at least a second for its answer, votes keeping openraft's budget, so a loaded follower's late answers still move the commit on."
   - id: "I359"
     title: "Item 359: the cell's own climb, not the scan's"
     status: done
     docs: ["../../../appendix/resolved/the-cells-own-climb.md"]
+    description:
+      why: "A whole scan of `Big` seemed to lift the cell's read p99 past W7's tenth in seven rounds of eight, and the control rounds made the rise look like the scan's."
+      what: "The rise is the cell's own: its read tail is a disk read's and climbs there with or without a scan, so M23's read clause is judged against the arm's twin, and holds."
   - id: "I360"
     title: "Item 360: M23's exit row names no function"
     status: done
     docs: ["../../../appendix/resolved/lab-exit-rows.md"]
+    description:
+      why: "W7's first acceptance row, a lab run gated on M23, named a test no function is, so once M23 was delivered the workspace's acceptance check failed every time."
+      what: "A row marked as a lab exit is held to the page recording its run, which must exist once its milestone is delivered; every other row is still held to a function."
   - id: "I361"
     title: "Item 361: a missing archive fails every archive pass"
     status: done
     docs: ["../../../appendix/resolved/lost-archive-skipped.md"]
+    description:
+      why: "With an archive's file gone and its map still counting records in it, every archive pass on its shard failed at its open, and no other archive's dead bytes were given back."
+      what: "A pass skips an archive whose file is missing, keeping its entries so a read still names it missing, counts and warns of it once, and copies and deletes the rest."
   - id: "I363"
     title: "Item 363: a copy that lost an archive is not repaired"
     docs: ["../../../appendix/known-issues.md#363-a-copy-that-lost-an-archive-is-not-repaired"]
+    description:
+      why: "A cluster copy whose archive file is gone answers its records `ArchiveMissing` and quarantines nothing, so nothing repairs it from the peers that hold them."
+      what: "A read or a pass that meets `ArchiveMissing` on a cluster copy quarantines it as unreadable, so its group's leader repairs it from a peer."
   - id: "I365"
     title: "Item 365: a projection still needs its partition key"
     docs: ["../../../appendix/known-issues.md#365-a-projection-must-still-carry-its-tables-partition-key-which-two-pages-say-it-need-not"]
+    description:
+      why: "A projection that names no partition key field does not compile, while F2's page and the derive reference say it does since F27; the derive or the pages are wrong."
+      what: "Either the derive drops its panic and its assertion, so a projection of a title alone compiles and answers a get, or both pages say the requirement stands and why."
   - id: "I366"
     title: "Item 366: three wire comments wrong, a head unpinned"
     docs: ["../../../appendix/known-issues.md#366-three-comments-in-the-wires-code-say-what-it-does-not-and-one-head-is-pinned-by-no-test"]
+    description:
+      why: "Three comments in the wire's code say what it does not, a golden test's paragraph sits above another test, and no test pins an object answer's head at 80 bytes."
+      what: "The comments say what the code does, the golden test has its paragraph back, and the answer's head is pinned by its length and a byte at each field's offset."
   - id: "I367"
     title: "Item 367: the partitions micro bench does not compile"
     docs: ["../../../appendix/known-issues.md#367-the-partitions-micro-bench-does-not-compile"]
+    description:
+      why: "The partitions micro bench stopped compiling when `RkyvSupport::serialize` began returning a `Result` and a loaded partition was boxed, and nothing that runs builds it."
+      what: "The micro layer's partition benches compile and run again, and CLAUDE.md lists their feature-gated check beside the other builds nothing else makes."
   - id: "I368"
     title: "Item 368: a B-tree's count unchecked by bytecheck"
     docs: ["../../../appendix/known-issues.md#368-an-archived-b-tree-whose-stored-count-is-below-its-entries-passes-bytecheck-and-overflows-rkyvs-iterator"]
+    description:
+      why: "rkyv's check of an archived B-tree never compares its stored count with its entries, so a client's crafted insert with a map field could panic a shard built with overflow checks."
+      what: "Every row's archived map is walked after validation and its entries held to its count, as a scan's partitions reader already does, until rkyv's own check does so upstream."
   - id: "I364"
     title: "Item 364: a dropped client's last connect logs an ERROR"
     status: done
     docs: ["../../../appendix/resolved/dropped-client-connects-quietly.md"]
+    description:
+      why: "A client dropped while its pool was opening a connection logged an ERROR for it, since the hand-off to its stopped proxy failed inside `connect_to`'s logged span."
+      what: "`connect_to` only opens and shakes hands; `hand_over` gives the connection to the proxy outside that span, and refuses a dropped client's connection with no log line."
   - id: "I362"
     title: "Item 362: a bundle its access check refuses ended its node"
     status: done
     docs: ["../../../appendix/resolved/unreadable-bundle-ends-its-connection.md"]
+    description:
+      why: "One well-framed bundle that did not validate ended the shard that read it, and with it every connection of its node; a peer's forward did the same."
+      what: "A client's bundle that does not validate refuses only its own connection with `InvalidRequest`, and a peer's unreadable forward is refused entry by entry; the node serves on."
   - id: "I370"
     title: "Item 370: a partition past half the scan budget shed for ever"
     status: done
     docs: ["../../../appendix/resolved/scan-partition-past-its-budget.md"]
+    description:
+      why: "A partition needing more than half the scan budget was shed on every ask, since a page holds it twice and each draw was judged alone, so its scan never finished."
+      what: "A page's draw is judged by what the page would hold, a page that covered a key ends short there, and a partition that can never fit is refused by its key."
   - id: "I371"
     title: "Item 371: a page over dead partitions never moved"
     status: done
     docs: ["../../../appendix/resolved/scan-page-over-dead-partitions.md"]
+    description:
+      why: "A scan's page over partitions with no live row counted none toward its bounds and kept their draws, so it was shed at every ask from the same cursor."
+      what: "Every key a page's merge covers moves the page, a dead partition's bytes count toward its byte bound, and its merge's draw is given back at once."
   - id: "I372"
     title: "Item 372: a table's encode steps held at a row or two"
     status: done
     docs: ["../../../appendix/resolved/encode-cost-relearned.md"]
+    description:
+      why: "One slow first encode step set its table's row cost outright, and steps of under eight rows taught nothing, so a shard's steps could stay at a row or two."
+      what: "A step of fewer than eight rows teaches its table's cost when it took every row the cost allowed, so a wrong cost falls back within about ten steps."
   - id: "I374"
     title: "Item 374: pages held a read and waited for its copy"
     status: done
     docs: ["../../../appendix/resolved/scan-draws-held-and-waited.md"]
+    description:
+      why: "Scan pages over large partitions each drew and read a record, then waited for room for its copy that the others' reads held, and were shed with their reads thrown away."
+      what: "A wave draws its partitions' merge copies with their reads in one draw, so a page that finds no room waits, or is shed, before it reads anything."
   - id: "I204"
     title: "Item 204: the stream budget a shard's, not a node's"
     status: done
     docs: ["../../../appendix/resolved/stream-budget-a-nodes.md"]
+    description:
+      why: "Every page called the stream budget one bucket a node, but each shard built its own, so a node of six executors could send six times what its operator set."
+      what: "One `StreamBudget` a node, built once and handed to every shard, takes every chunk of every snapshot stream the node sends."
   - id: "O140"
     title: "O140 A resident read's tail beside inserts"
     status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o140-a-resident-reads-p99-beside-the-cells-inserts-is-six-times-scylladbs-on-the-same-hosts"]
+    description:
+      why: "A resident read's p99 beside the cell's synced inserts was six times ScyllaDB's on the same hosts, and where its tail went was unknown."
+      what: "Measured: its p99 was item 352's core probes and its p999's longest holds O159's, both fixed; the cell's read p99 is now below ScyllaDB's, synced or not."
   - id: "O156"
     title: "O156 An integer sort key beside a padded string"
     status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o156-an-integer-sort-key-priced-beside-a-padded-string"]
+    description:
+      why: "Two sorted tables still order by numbers padded into strings, written when a sort key could only be a `String`, and what an integer key would save was unknown."
+      what: "A pair of workloads differing in the key alone shows an integer key cheaper wherever a key is touched; moving `Event`'s or TMDB's key is a baseline decision, not taken."
   - id: "O157"
     title: "O157 A node's heap on transparent huge pages"
     status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o157-a-nodes-heap-on-transparent-huge-pages"]
+    description:
+      why: "mimalloc puts a node's heap on transparent huge pages, where a 2 MiB page is resident once any byte is touched and a free returns nothing, raising every node's floor."
+      what: "Measured, not taken: without huge pages a node holds half as much at ready, but its foreground's tails lose, so the default stays and a deployment near its floor may choose it."
   - id: "O158"
     title: "O158 What openraft holds of every node's floor"
     status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o158-what-openraft-holds-of-every-nodes-floor"]
+    description:
+      why: "openraft allocated a queue of 4,096 commands a group and every histogram's scale tables whole at start, and Shoal a full retry table, a large part of every node's floor."
+      what: "Through forks of openraft and base2histogram, those queues and tables grow as they fill: a node holds a quarter as much at ready, its foreground unmoved."
   - id: "O159"
     title: "O159 A segment's checkpoint holds a shard's loop"
     status: done
     docs: ["../../../appendix/optimizations.md#o159-a-compacted-segments-checkpoint-and-its-evictable-marking-hold-a-shards-loop-for-milliseconds"]
+    description:
+      why: "A compacted segment's checkpoint write built a whole retry sidecar on a shard's loop, and its evictable marking walked every partition in one step, holding a Zen1 shard for milliseconds."
+      what: "A checkpoint write is a task of its own, a group a step, and a segment's partitions are marked 256 a step, so neither holds the loop past a quarter of a millisecond."
   - id: "O160"
     title: "O160 A shard's tick and a sealed segment"
     optional: true
     docs: ["../../../appendix/optimizations.md#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds"]
+    description:
+      why: "With O159's holds gone, a shard's tick and a sealed segment are the longest things holding a Zen1 shard's loop, up to two milliseconds, and where the tick's time goes is unknown."
+      what: "The tick is timed by its parts and a sealed segment by its own, so what holds the loop is known before anything is changed for it."
   - id: "O161"
     title: "O161 A WAL batch synced by a flush, not a FUA write"
     status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o161-a-wal-batch-is-made-durable-by-a-flush-where-a-fua-write-would-do"]
+    description:
+      why: "A WAL batch is made durable by `fdatasync`, a flush on the 970 EVO, where ScyllaDB's commit log makes its writes durable by a FUA write that issues no flush."
+      what: "Measured, not taken: on the lab's 970 EVOs a FUA write costs twice a write and a flush, so the WAL keeps its `fdatasync`."
   - id: "O163"
     title: "O163 A partition refused only once it is read"
     optional: true
     docs: ["../../../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused"]
+    description:
+      why: "A resident or overlaid partition the scan budget cannot hold is still encoded, or read and folded, before each refusal, and asks of it raise the cell's insert p99 on its shard."
+      what: "A partition's size, known from its charge or its map, is judged against the whole budget before its first read or step, so one that cannot fit is refused at once."
+      details: "Since Resolved #374 an archived partition is refused before it is read, and item 377's fix makes the rest moot; until then it is worth taking for resident and overlaid ones."
   - id: "I375"
     title: "Item 375: a page of 64 MiB delays a get past 1 ms once a page"
     docs: ["../../../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page"]
+    description:
+      why: "A scan's page of a 64 MiB partition in bounded records still delays a get on its shard past a millisecond about once a page, and nothing yet says why."
+      what: "The tail is attributed, from the shard thread's page faults and kernel time around a page, and a get beside a large partition's page keeps to W7's budget."
+      details: "F134 ended a page's copies and halved its fresh memory, and the tail stayed, so the copies were not its cause; a page's reads into fresh buffers remain suspects."
   - id: "O164"
     title: "O164 A partition past 128 records grows them"
     optional: true
     docs: ["../../../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones"]
+    description:
+      why: "A slot counts a partition's pieces in seven free bits, so past 128 records a merge cuts it into 128 larger ones, each verified and folded in one call."
+      what: "A partition of any size is cut into records within `max_record_bytes`, through a wider slot in a new page format or a record that lists its pieces."
   - id: "O165"
     title: "O165 A get validates its pieces in one call"
     optional: true
     docs: ["../../../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call"]
+    description:
+      why: "A get's load of a partition in pieces validates every piece in one call on the shard's loop, holding it for the whole partition's validation, as a scan's page did before F133."
+      what: "The pieces are validated in the loader's task, a step between each, so a get of a large partition no longer holds its shard's loop for all of them."
   - id: "O166"
     title: "O166 A snapshot cut folds a partition in pieces"
     optional: true
     docs: ["../../../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record"]
+    description:
+      why: "A snapshot and a backup's export hold one record a partition, so a cut folds a partition in pieces into one, deserializing and serializing each, and the install cuts it again."
+      what: "A snapshot carries a partition as its pieces, several records of one key in sort order, under a format version the cluster activates."
   - id: "O167"
     title: "O167 A merge rewrites every piece"
     optional: true
     docs: ["../../../appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole"]
+    description:
+      why: "A merge of a batch a fragment cannot carry, an update or a conditional write among them, reads every piece of a large partition and writes every piece again, however few rows it touched."
+      what: "A merge rewrites only the pieces its intents land in and keeps the other pieces' records, so a batch touching one piece of a large partition writes that piece alone."
   - id: "I376"
     title: "Item 376: dead archived bytes counted toward no bound"
     status: done
     docs: ["../../../appendix/resolved/dead-archived-bytes-counted.md"]
+    description:
+      why: "After F133 moved an archived partition's fold, a dead partition counted none of its bytes toward its page's bound, so a page whose budget held them read every dead record to its tablet's end."
+      what: "The merge counts a dead partition's record bytes toward its page's bound beside its arm's work, so a page over dead partitions ends at its bound again."
   - id: "O168"
     title: "O168 A fold over fragments holds every record"
     optional: true
     docs: ["../../../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made"]
+    description:
+      why: "A fold over a sorted partition with fragments holds every record of it until its last piece is made, so its page draws about twice the partition's bytes and a large one is refused."
+      what: "A fold lets each base record go once it has read past its last row, holding only the fragments to the end, so its page draws its read and one record's room ahead."
+      details: "Moot for a sorted partition a page splits, a page holding no more than its work bound."
   - id: "O169"
     title: "O169 A paced walk's reads take longer in flight"
     optional: true
     docs: ["../../../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight"]
+    description:
+      why: "Since F134 a paced walk that hands its records out has its reads longer in flight, so it waits longer for its pace; the cause is not attributed, fresh heap buffers the first suspect."
+      what: "The extra time is attributed by the shard thread's faults around a wave's reads, and if those faults are the cause a shard reuses the read buffers its dropped pages hand back."
   - id: "O172"
     title: "O172 A split partition under an overlay reads more than its page"
     optional: true
     docs: ["../../../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page"]
+    description:
+      why: "A sorted partition handed out part way still reads every archived record a page while an overlay lies over it, and every fragment over it a page, whatever its page's window."
+      what: "A page inside such a partition reads only its window's records and the fragments that overlap them, overlay or not."
   - id: "I377"
     title: "Item 377: a resident row past half the scan budget refused"
     docs: ["../../../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name"]
+    description:
+      why: "A page holds a resident or overlaid row about twice, so a row past half the scan budget is refused `ResponseTooLarge` and ends its table's scan, though its node admitted the row."
+      what: "A resident row's steps and an overlay's fold hold the row once, as an archived row is held, so any row a node admits fits a page alone."
   - id: "I378"
     title: "Item 378: a row past its node's body bound refusable"
     docs: ["../../../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan"]
+    description:
+      why: "A node floors its scan budget at its request body bound, but a row an update grew, or one written through a peer of a larger frame, can pass it and be refused."
+      what: "Every row a node holds fits its scan budget's floor, by a bound on a row's archived size checked at every write or by one frame committed for the whole cluster."
   - id: "I379"
     title: "Item 379: a bench's restart timed on a survivor"
     docs: ["../../../appendix/known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up"]
+    description:
+      why: "A bench's kill or stop event times the victim's catch-up by polling a member that stayed up, whose own lag is near zero, so `converged_ms` says only when the members saw the victim up."
+      what: "The event times its catch-up on the restarted node itself, so a capture's `converged_ms` says when the victim's groups caught up."
   - id: "I381"
     title: "Item 381: a get that named no key was never answered"
     status: done
     docs: ["../../../appendix/resolved/empty-get-refused.md"]
+    description:
+      why: "A get naming no key routed to no shard, so nothing answered it and no deadline expired it, and its client waited without end."
+      what: "A coordinator refuses a query that routes to no shard `InvalidRequest`, saying a table is read whole only by a scan, and the rest of its bundle is answered as before."
   - id: "I382"
     title: "Item 382: a scan in rows held its shard for the rows it dropped"
     status: done
     docs: ["../../../appendix/resolved/dropped-rows-stepped.md"]
+    description:
+      why: "A scan in rows told its shard's steps only of the rows its filter kept, so a filter that kept little read a whole tablet page on the shard's thread without yielding."
+      what: "Every row read counts toward its page's steps, kept or not, and a row held to a filter offers the core up, so dropped rows yield the shard as kept rows do."
   - id: "I383"
     title: "Item 383: a page given up for no progress was never answered"
     status: done
     docs: ["../../../appendix/resolved/stalled-page-answered.md"]
+    description:
+      why: "A page given up for no progress was flagged on its watch as if cancelled, so its own `Timeout` refusal was dropped and its client heard nothing until its driver's own wait ran out."
+      what: "A page's watch tells a cancel or an ended connection apart from a waiter giving up, so a page given up for no progress is answered `Timeout` once, under its id."
   - id: "I384"
     title: "Item 384: a scan's patience counted its caller's own pauses"
     status: done
     docs: ["../../../appendix/resolved/scan-patience-counts-its-own-wait.md"]
+    description:
+      why: "A scan's patience counted from its last progress, so a caller who paused between pages longer than it, as shoalctl's paging does, had the scan end at the next retriable refusal."
+      what: "Patience counts from a page's last progress or the caller's last wait for a page, whichever is later, so a caller's own pauses never end a scan."
   - id: "I385"
     title: "Item 385: a page looking for its position read past its work"
     status: done
     docs: ["../../../appendix/resolved/position-search-bounded.md"]
+    description:
+      why: "A page whose position's hint could not be trusted read its sorted partition from the first record to find where to go on, counting none of it as work and checking no deadline."
+      what: "Records passed over count as the page's work, and a page that reaches its work ends with a position marked as searching, so the next page looks on from where it got to."
   - id: "O173"
     title: "O173 A record validated up to three times on a page that cuts it"
     optional: true
     docs: ["../../../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it"]
+    description:
+      why: "A page that cuts a sorted partition validates a record up to three times, and once more in rows, each a run on the shard of up to a record that never yields."
+      what: "A record's first look keeps what it learned, a flag and its first and last sort keys, so a page validates each record it cuts once."
   - id: "O174"
     title: "O174 A loop round trip for every tablet of a page"
     optional: true
     docs: ["../../../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything"]
+    description:
+      why: "A scan's page reads each tablet as a walk page of its own, a round trip of its shard's loop, so beside a busy foreground a thinly spread table takes pages of a few rows."
+      what: "A page plans several small tablets in one capture, as an encode step takes several small partitions, so a sparse table's page takes fewer of its loop's round trips."
   - id: "O175"
     title: "O175 A body in partitions allocates twice a partition"
     optional: true
     docs: ["../../../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part"]
+    description:
+      why: "A page's body in partitions makes two small allocations a partition for its parts, and its writer finds each data frame's first part by a search from the range's first, quadratic in its parts."
+      what: "A body's chunk heads share one buffer and the writer keeps a cursor across a range's windows, so cutting a body into frames is linear in its parts."
   - id: "O176"
     title: "O176 A scan's spec copied a page and read again a tablet"
     optional: true
     docs: ["../../../appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet"]
+    description:
+      why: "A scan's spec, up to 64 KiB, is copied into every page's frame and the page's ask, and validated and deserialized at admission and again for every tablet whose rows it writes."
+      what: "A page reads its spec once into its task, however many tablets it writes rows from, and the client sends the spec as a part of a vectored frame rather than a copy."
   - id: "O177"
     title: "O177 Small copies a chunk and a row, shoalctl's rows formatted again"
     optional: true
     docs: ["../../../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page"]
+    description:
+      why: "The rows encoder clones a chunk's groups and makes its vectors afresh each chunk, a client reading partitions copies each row twice, and shoalctl formats every kept row again at each page, without bound."
+      what: "Each of these copies a row once, and shoalctl's scan view keeps its rows to a cap and formats each once, so a long scroll costs it nothing quadratic."
   - id: "O178"
     title: "O178 A client's connection probes small answers for no loss"
     optional: true
     docs: ["../../../appendix/optimizations.md#o178-a-clients-connection-probes-three-in-a-hundred-of-its-small-answers-for-a-loss-that-did-not-happen"]
+    description:
+      why: "A client's connection holds a 5 ms minimum retransmission timeout until it carries an object, so its node probes about three in a hundred of its small answers for a loss that never happened."
+      what: "A client's connection takes a minimum timeout at which its node resends no answer that was not lost, weighed against the longer wait it means for one that was."
   - id: "O179"
     title: "O179 A shard holds its cpu through its slice while its fsync waits, not taken"
     status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o179-a-shard-holds-its-cpu-through-its-eevdf-slice-while-the-io-wq-worker-running-its-fdatasync-waits"]
+    description:
+      why: "A shard's io-wq worker woken for its fdatasync waited out its shard's EEVDF slice, past a millisecond some ten times a second beside a resident scan, a suspect in item 391's insert rise."
+      what: "Measured and not taken: a 100 µs slice for the node's threads took the long waits away, but after item 392's fix the cell's inserts were no better than at the default slice."
   - id: "O180"
     title: "O180 A paced resident scan's encode steps past their bound"
     optional: true
     docs: ["../../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety"]
+    description:
+      why: "A paced resident scan's encode steps pass W7's 100 µs step bound on their own cpu about once in ninety, more often than an unpaced scan's, and why they cost more is not known."
+      what: "The steps' cost is placed, by their cache misses beside a paced and an unpaced scan, and a remedy chosen that holds them under the bound."
+      details: "The cell's reads beside the scan rise as its twin's do, so no run has measured a cost of these steps to the foreground."
   - id: "O181"
     title: "O181 A walk of one tablet in no key order reads its map ahead"
     optional: true
     docs: ["../../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss"]
+    description:
+      why: "A scan page's cursors read its map sixteen pages past its tablet, but a walk asking one tablet at a time out of key order seldom uses them, its device's share paying for them."
+      what: "A walk asking one tablet out of key order reads no more of its map than it uses, by bounding its read-ahead at the tablet or by asking a member's tablets in key order."
   - id: "O182"
     title: "O182 A client's default of one scan stream a shard"
     optional: true
     docs: ["../../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard"]
+    description:
+      why: "A client's scan asks two pages at once of each executor by default, a shard's whole scan class, though on the lab one stream a shard read as fast."
+      what: "A client's scan asks one page at a time of each executor by default, leaving half its node's scan class to other principals' scans."
+      details: "Taking it needs the cell beside a scan at one stream a shard measured, which nobody has done."
   - id: "O183"
     title: "O183 A rows page shed at a chunk cuts back further than it needs"
     optional: true
     docs: ["../../../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs"]
+    description:
+      why: "A page in rows whose chunk is shed cuts back to the last place a chunk ended a partition whole, which for partitions of many rows lags far behind what it handed out."
+      what: "A partition is marked whole at its last row as it is encoded, whatever chunk it ends in, so a shed page gives up only what it must."
   - id: "O184"
     title: "O184 A count's resident partitions counted without their copy"
     optional: true
     needs: ["F156"]
     docs: ["../../../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy"]
+    description:
+      why: "A page that counts its rows alone still copies each resident partition off the loop in encode steps, only to count the copy and drop it, which is most of a resident count's cost."
+      what: "A count-only page takes each resident partition's live rows from its resident copy at its capture, with no encode step, counting exactly what a page of rows would hand out."
   - id: "O185"
     title: "O185 A count from an archive's row counts"
     optional: true
     needs: ["F156"]
     docs: ["../../../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows"]
+    description:
+      why: "An archived count reads every record of every partition from its device at the scan class's pace, to count rows the merge that wrote them already counted."
+      what: "An archive's index keeps each record's live rows beside its key, so a count of a partition nothing overlays reads the index alone, never its rows."
   - id: "O186"
     title: "O186 An aggregate's walk past WALK_MAX_LIMIT partitions"
     optional: true
     needs: ["F156"]
     docs: ["../../../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions"]
+    description:
+      why: "A walk hands a page at most `WALK_MAX_LIMIT` partitions, a bound sized for rows handed out, so an aggregate over small partitions ends each walk early and plans its map's view again."
+      what: "An aggregate's walks take a larger limit, bounded by their work as every walk is, so a count of small partitions takes fewer walks a page."
   - id: "O187"
     title: "O187 What holds europa's share of a scan through client pages"
     optional: true
     docs: ["../../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages"]
+    description:
+      why: "A cluster scan through client pages ends when the Zen1 hosts' device shares do, and europa answers less of it than its device has room for, its takes waiting anyway; why is unknown."
+      what: "The cause is found, europa's lane running dry with too few steals or its takes waiting their turn behind each other, and a remedy chosen that lets europa answer more of a scan."
   - id: "O188"
     title: "O188 A resident partition's encode step costs its loop half a microsecond"
     optional: true
     needs: ["X42"]
     docs: ["../../../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond"]
-    description: "A resident partition's encode step made cheaper on its loop, profiled first, so a resident scan, filtered or not, costs its shards less."
+    description:
+      why: "A resident scan's encode steps cost their loops about half a microsecond a row, half its shards' whole cost, since a table of a row a partition pays a step's fixed costs every row."
+      what: "A resident partition's encode step is profiled, its lookup, serialization and message apart, and made cheaper on its loop, so a resident scan, filtered or not, costs its shards less."
+      details: "X42 settled Q37 on it: what a scan costs its shards is made cheaper on them, not moved off them."
   - id: "O189"
     title: "O189 A scan page's merge costs more a partition than its rows' work"
     optional: true
     needs: ["X42"]
     docs: ["../../../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows"]
-    description: "A scan page's merge made cheaper a partition, resident and archived, profiled first, with the reactor's share of an archived scan's cost read beside it."
+    description:
+      why: "A scan page's merge costs its shard more cpu a partition than the page's task spends validating, filtering and encoding the rows, resident and still more archived."
+      what: "A page's merge is profiled and made cheaper a partition, resident and archived, with the reactor's share of an archived scan's cost read beside it."
   - id: "I416"
     title: "Item 416: a member whose name failed to resolve once routed by endpoints"
     docs: ["../../../appendix/known-issues.md#416-a-member-whose-address-failed-to-resolve-once-is-routed-through-the-endpoints-until-its-address-changes"]
+    description:
+      why: "A client caches a failed lookup of a member's name until its address changes, so the member's queries go through the endpoints and every scan page to it is refused `Unavailable`."
+      what: "A failed build of a member's pools is tried again after a backoff and every lookup runs under a timeout, so one failed lookup no longer cuts the member off."
   - id: "I421"
     title: "Item 421: users named, none required: an unauthenticated connection holds all"
     docs: ["../../../appendix/known-issues.md#421-on-a-node-with-users-that-requires-no-authentication-an-unauthenticated-connection-holds-every-privilege"]
+    description:
+      why: "On a node that names users but requires no authentication, a connection that skips authenticating is restricted by nothing, reading, writing and scanning every table with no grant."
+      what: "An unauthenticated connection on a node with users holds only what an anonymous grant names, or such a configuration is refused by name at the start."
   - id: "I422"
     title: "Item 422: the admin walk's refusal names the admins"
     docs: ["../../../appendix/known-issues.md#422-the-admin-walks-refusal-names-the-clusters-admins-to-the-caller-it-refuses"]
+    description:
+      why: "The admin walk refuses a caller who is not one of `cluster.admins` by listing the admins, which tells an unprivileged caller which principals to aim at."
+      what: "The admin walk's refusal names what was refused without the list, as a grant refusal names only what the caller holds."
   - id: "I431"
     title: "Item 431: a client holds no scanned row or listed entry to where it came from"
     docs: ["../../../appendix/known-issues.md#431-a-client-holds-no-scanned-row-or-listed-entry-to-the-tablet-or-the-row-it-came-under"]
@@ -312,6 +517,9 @@ nodes:
   - id: "I428"
     title: "Item 428: a slim capture keeps every member's scan figures"
     docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]
+    description:
+      why: "A slim capture keeps every member's scan figures in every second's sample, even where nothing scans, so most of a slimmed object A/B is figures no report reads."
+      what: "A slim drops the members' scan figures from its nodes' series unless the arm's series are kept, so a slim capture is small enough to commit again."
   - id: "I433"
     title: "Item 433: a run's trailer whose footer offset and length overflowed was read"
     status: done

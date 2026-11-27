@@ -2,6 +2,30 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Central reef runs on europa: never tear down its shoal
+
+europa runs reef's central planner as the system unit `reef.service` (account `reef`, slice
+`reef.slice`, config `/etc/reef/config.toml`, API on 127.0.0.1:11180). Its shoal store runs in
+that process, its data in `/var/lib/reef/shoal`, and it holds the plans reef and this repo are
+worked from. It is not a benchmark, lab or test node, and nothing here made it:
+
+- **Never wipe, move or reuse `/var/lib/reef`.** Never name it, or anything under it, in a
+  `shoal.yml`, a bench conf, an inventory, `--force-wipe`, `store-host.sh`, `previous-host.sh`
+  or any script that empties the directory it is given. It holds shoal's marker, so shoal-bench's
+  wipe would take it as a store's own.
+- **Never stop, kill, disable or destroy `reef.service` to clear the machine.** It is not a
+  `shoal-*` unit, and the lab's hold (`systemctl stop shoal-tmdb ...timers`) leaves it running.
+  Keep it out of every hold, glob and cleanup. Stopping it for a quoted capture is the user's
+  call. `sudo systemctl stop reef` keeps its data, and `sudo systemctl start reef` brings it back.
+- **Its footprint is one cpu, kept small.** Its one shard and every thread are on cpu 15
+  (`exclude_cores` and `AllowedCPUs=`), behind everything else (`CPUWeight=idle` on its
+  slice). No tmdb shard nor `shoal.yml` shard is on core 15. Lab drivers pinned to 12-15 and
+  28-31 share the core.
+- **Don't take port 11180.** reef moved off its default 12180, which is a shoal-bench workload's.
+- **Its data is on `/`,** apart from every root benchmarks wipe: `/opt/shoal`,
+  `/opt/shoal-deploy`, `/optane*`, `/hdd`, `/var/tmp`, `/srv/stores`, `/dev/shm` and `target/`.
+  How reef stays out of a benchmark's way is reef's `docs/src/central/deploy/benchmarks.md`.
+
 ## Build Commands
 
 ```bash
@@ -1794,6 +1818,18 @@ cargo test -p shoal --test scans a_client_sending_no_cancels_keeps_a_pages_place
 # refusal held to its tablet's patience and none counted as progress, a tablet's group asked again after a placement
 # change, a stale refusal or a drop, an answer raising only its page's groups' floors, a lone tablet held to its group's
 # barrier, a page timed where its floors are held, and at most eight streams an executor
+# and M25's failure rows, each held to M22's oracle from the driver's page facts (`scan_history`): a copy killed under a
+# page (`HOLD_WALK_READS` holds it there), a move of the tablets' set, a copy left behind its floor, a move's learner, and
+# a resume on a fresh client
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_scan_survives_a_copy_killed_under_a_page \
+    a_scan_survives_a_move_of_its_tablets a_scan_never_reads_below_its_groups_floor a_scan_never_reads_a_learner \
+    a_scan_resumes_from_its_token_after_the_client_restarts
+# the bench scans through client pages (F154) unless `--scan-path walk` names the admin walk, a cluster's through a
+# client routed by topology, a spec naming no path read back as the walk; `--scan-copies leaders` beside followers and
+# voters; every page recorded under the member that answered it and whether it led
+cargo test -p shoal-loadgen --lib a_spec_naming_no_scan_path_reads_as_the_walk
+cargo test -p shoaladm --lib -- a_scan_reads_through_client_pages_unless_named a_scan_reads_the_copies_its_flag_names
+cargo test -p bench-dataset --test scans --test stats
 # and M25's failure rows, each held to M22's oracle from the driver's page facts (`scan_history`): a copy killed under a
 # page (`HOLD_WALK_READS` holds it there), a move of the tablets' set, a copy left behind its floor, a move's learner, and
 # a resume on a fresh client; and the exit's scan through a rebalance onto a spare

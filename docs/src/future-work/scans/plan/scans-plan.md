@@ -9,83 +9,134 @@ nodes:
     status: done
     needs: ["scans-contract", "F115", "X16"]
     docs: ["../milestones.md#m22-the-harness-and-the-facts"]
+    description:
+      why: "No capture could hold the foreground's tail beside a scan, and nothing checked a scan's history against the contract, so no later gate's exit could be judged."
+      what: "The fixture's scan oracle holds a scan to P20 to P22 group by group, its `SCAN` verb drives pages at each group's floor, and the scans' acceptance tables join the book's check."
   - id: "M23"
     title: "M23 The walk rebuilt for load"
     status: done
     needs: ["m23-clauses"]
     helps: ["F131", "I241"]
     docs: ["../milestones.md#m23-the-walk-rebuilt-for-load"]
+    description:
+      why: "A scan on F87's walk read archived partitions one at a time, a few percent of what its devices give, and held a resident table's loop for milliseconds beside the foreground."
+      what: "Delivered as F123 to F130: a page planned on the loop, its archives read in runs paced in device time, its encodes and folds in steps, and the object store's drivers on it."
   - id: "Q35"
     title: "Q35 What a scan's answer carries"
     status: done
     docs: ["../contract.md#q35-what-a-scans-answer-carries-2026-11-06"]
+    description:
+      why: "M24 could not build an answer until it was decided whether a scan carries rows encoded on the shard or the walk's partitions for a client to decode."
+      what: "Rows encoded on the shard by default; an unfiltered, unprojected scan may ask for partitions under `PARTITION_LAYOUT`; a page's rows are handed on only once its whole answer validates."
   - id: "Q36"
     title: "Q36 The cursor and the frames"
     status: done
     docs: ["../contract.md#q36-the-cursor-and-the-frames-2026-11-06"]
+    description:
+      why: "M24's frames could not be laid out until it was decided what a cursor holds, how floors are kept, and the bytes of a page's request, its answer and the resume token."
+      what: "A page's progress is one key, a cursor a key with a sort-key position reserved, floors kept a group as answers name them, fixed frame heads, and a resume token checked, never signed."
   - id: "F132"
     title: "F132 Whole partitions in answers"
     status: done
     docs: ["../../../features/whole-partitions-in-answers.md"]
+    description:
+      why: "A client could not read a scan's partitions: their types were the engine's alone, which no client links, and no version covered their layout."
+      what: "One archived definition in `shoal-proto` that the engine's partitions archive as, versioned by `PARTITION_LAYOUT`, with a chunk head, the shard's writer and the client's reader, for M24 to carry."
   - id: "X19"
     title: "X19 The edges"
     status: done
     needs: ["X17", "X17b"]
     docs: ["../the-edges.md"]
+    description:
+      why: "M24 and M26 could not set their bounds, nor M24 decide to split a large sorted partition across pages, until a scan's cost at its edges was measured."
+      what: "Decided with the user: a large sorted partition is split across pages from bounded records, no row is refused for size, and a listing's fields are kept apart before M26."
   - id: "F133"
     title: "F133 Large sorted partitions as bounded records"
     status: done
     needs: ["X19"]
     docs: ["../../../features/bounded-records.md"]
+    description:
+      why: "A sorted partition was one archived record however large, so a page verified and folded it in one call on its shard's thread, and a split would re-read it every page."
+      what: "A merge writes a sorted partition past 1 MiB as a base and pieces of at most 1 MiB; a page folds a record a step, and a get reads the pieces in place."
   - id: "I373"
     title: "Item 373: a page holds its shard through a whole record's verify"
     status: done
     needs: ["F133"]
     docs: ["../../../appendix/resolved/whole-record-holds.md"]
+    description:
+      why: "A page verified and folded a large sorted partition's whole record in one call on its shard's thread, holding it milliseconds where W7 allows a scan 100 µs, and no figure counted it."
+      what: "A page works on one bounded record at a time, each verified apart and folded in a step, so no call it makes on its shard's thread holds more than one."
   - id: "O162"
     title: "O162 A walked record handed out from its read buffer"
     status: done
     needs: ["X19"]
     docs: ["../../../appendix/optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it"]
+    description:
+      why: "A page copied each walked archived partition while its read's buffer still held it, drawing twice its bytes from the scan budget and refusing one past half the budget."
+      what: "Applied as F134: every walk reads into heap buffers its page carries across threads, and a record whose every row is live is handed out where its read put it."
   - id: "F135"
     title: "F135 A scan budget of at least the largest row"
     status: done
     needs: ["X19"]
     docs: ["../../../features/scan-budget-floor.md"]
+    description:
+      why: "Nothing held the scan budget to the largest row a node admits, and a draw had no turn, so a large row could be refused for size or wait behind pages taking less."
+      what: "A node's scan budget is never less than its request body bound and a row's slack of 64 KiB, and the budget serves its waiting draws in the order they came."
   - id: "M24"
     title: "M24 Scans on one node"
     status: done
     needs: ["m24steps"]
     docs: ["../milestones.md#m24-scans-on-one-node"]
+    description:
+      why: "A client could not scan a table: a tablet's rows reached a client only through the admin walk, as JSON for the lab."
+      what: "A client scans a standalone node, typed or by SHQL's `SCAN`, under the `scan` grant: resumable from a token, a large sorted partition split across pages, answers paced to a link's share."
   - id: "X38"
     title: "X38 Which copies a scan reads, two ways"
     status: done
     needs: ["M24"]
     docs: ["../copies-two-ways.md"]
+    description:
+      why: "Q38 left which of a tablet's voter copies a scan prefers to measurement, by the user's decision: followers then leaders, or every voter alike."
+      what: "Followers then leaders: both read as fast and cost the cell the same, so the rule gave followers the tie. Both are fast because they deal tablets out and take from other lanes."
   - id: "Q38"
     title: "Q38 Which copies a scan reads, and its levels"
     status: done
     needs: ["X38"]
     docs: ["../contract.md#q38-which-copies-a-scan-reads-and-its-levels-2026-11-14"]
+    description:
+      why: "M25 could not be built until it was decided which of a tablet's copies a scan may read, and how a scan at `One` and at `Quorum` is served across its groups."
+      what: "Voter copies alone, held at both ends; a level resolved once at a scan's start; a floor waited for at most 250 ms; one barrier a group at `Quorum`; followers then leaders, by X38."
   - id: "Q39"
     title: "Q39 all includes scan, decided with the user"
     status: done
     docs: ["../contract.md#questions-to-answer"]
+    description:
+      why: "M24 read `scan` from a standalone node's file and had to say whether a grant of `all` reaches a scan: one answer widens old grants, the other makes `all` mean less than everything."
+      what: "`all` includes `scan`, so it means read, write and scan; a cluster's grants committed before keep what they named, and `read` still never implies `scan`."
   - id: "M25"
     title: "M25 Scans across a cluster"
     status: done
     needs: ["m25steps"]
     docs: ["../milestones.md#m25-scans-across-a-cluster"]
+    description:
+      why: "A client could scan one node only; across a cluster a scan has to choose copies, keep a floor a group and ride out kills, moves and restarts without handing a row out twice."
+      what: "A client routing by topology scans a cluster past wire 18: each page reads a voter's copy at or past its group's floor, and a scan resumes from its token."
   - id: "M26"
     title: "M26 Listing a bucket's objects"
     status: done
     needs: ["m26steps"]
     docs: ["../milestones.md#m26-listing-a-buckets-objects"]
+    description:
+      why: "A bucket's paths are scattered over 4096 tablets by their hashes and nothing enumerates them, so no client can list a bucket's objects."
+      what: "Once delivered, `client.bucket::<M>().list()` lists every live object of a bucket, unordered, with its stat fields and none of its bytes, under the bucket's `scan` grant, in `shoalctl` and the bench too."
   - id: "X21"
     title: "X21 Declared order, priced"
     status: done
     needs: ["x21steps"]
     docs: ["../declared-order-priced.md", "../spikes.md#x21-declared-order-priced"]
+    description:
+      why: "M27 waits on Q40: an index in each tablet is preferred for a declared order, but its cost to a write, to an ordered page and under skewed placement values is unmeasured."
+      what: "Once run, Q40 rests on measured prices: an order index's cost to an insert's and a get's p99, ordered pages a second, and how skewed placement values fall over tablets."
   - id: "Q40"
     title: "Q40 How a declared order is kept"
     status: done
@@ -254,14 +305,23 @@ nodes:
     status: in-progress
     needs: ["m27steps"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
+    description:
+      why: "A scan's order across tablets is unspecified, so nothing reads a range of keys, keys in order, or every partition under a prefix of a key of several fields."
+      what: "Once delivered, a schema declares an order with `place`, `order`, `cover` and a `spread`, each tablet keeps an order index at apply and compaction, and ordered scans hand its partitions out in order."
   - id: "X22"
     title: "X22 The ordered listing, two ways"
     needs: ["M27"]
     docs: ["../spikes.md#x22-the-ordered-listing-two-ways"]
+    description:
+      why: "M28 waits on Q41: an ordered `ObjectMeta` on W8's index for new buckets, or Q32's pending-then-complete index beside today's layout, and neither's cost to a put or its behaviour under faults is known."
+      what: "Once run, both ways are built as spikes on the lab, their put, delete and listing figures taken and their orphans after crashes counted, and Q41 says which M28 builds."
   - id: "M28"
     title: "M28 The ordered listing"
     needs: ["M26", "X22"]
     docs: ["../milestones.md#m28-the-ordered-listing"]
+    description:
+      why: "The first listing is unordered, so a bucket cannot be listed as S3 lists one: in path order, with a prefix, a delimiter and a continuation."
+      what: "Once delivered, a bucket lists in the byte order of its paths, with a prefix, a delimiter's common prefixes and a continuation, on the layout X22 chose."
 ---
 # The scans plan
 

@@ -9,36 +9,58 @@ nodes:
     title: "A chain names a fields record, on disk and in the map"
     status: done
     docs: ["../../../features/listing-fields-apart.md#what-it-does"]
+    description:
+      why: "An archive's map named a partition's base and the records over it, with nowhere to name a second, smaller copy of a row beside them."
+      what: "A chain's `fields` names a fields record beside a base of one record, logged as a boxed `MapIntent::Fields` and marked by an index slot's top bit, which no older page sets."
+      details: "`records`, `is_single` and `bytes` keep their fold meaning and never name it; `held_records` and `held_bytes`, which the replay, the counters, the gather and the sweep take, do."
   - id: "f155-hook"
     title: "A row that keeps bytes apart, and wire 19"
     status: done
     needs: ["f155-chains"]
     docs: ["../../../features/listing-fields-apart.md#what-it-does"]
+    description:
+      why: "No row could say which of its bytes a listing leaves out, and a build before F155 cannot read a fields record's intent, so writing one needed a version to gate it."
+      what: "A row names the field whose bytes it keeps apart (`fields_apart`), a bucket's `ObjectMeta` its entries, each inline object still marked inline without its bytes; wire 19 gates it."
   - id: "f155-gate"
     title: "The gate, decided before a shard makes its tables"
     status: done
     needs: ["f155-hook"]
     docs: ["../../../features/listing-fields-apart.md#what-it-does"]
+    description:
+      why: "A build before F155 ends its intent log at a fields record's frame, so no node may write one before wire 19 is activated, a merge at its start included."
+      what: "Each shard settles its `FieldsGate` before making its tables, so a start's merge is gated like every later one: a cluster node writes fields records only once wire 19 is activated."
   - id: "f155-writes"
     title: "Merges, passes and installs write fields records"
     status: done
     needs: ["f155-gate"]
     docs: ["../../../features/listing-fields-apart.md#what-it-does"]
+    description:
+      why: "A fields record no merge wrote would never exist, and archives written before F155, or installed from a snapshot of whole partitions, would never gain one."
+      what: "A merge writes a row's fields record where it is at most half the whole, after its job's whole records in key order; passes and installs make them, rehomes carry them."
   - id: "f155-walk"
     title: "A walk of fields alone, falling back to the base"
     status: done
     needs: ["f155-writes"]
     docs: ["../../../features/listing-fields-apart.md#what-it-does"]
+    description:
+      why: "Every walk read a row's whole record, so nothing could read a fields record once a merge had written it."
+      what: "A walk of fields alone reads a row's fields record where it has one and its whole record otherwise, a lost or corrupt one read whole and counted; its rows reach no commit."
   - id: "f155-reclaimer"
     title: "The reclaimer walks fields alone"
     status: done
     needs: ["f155-walk"]
     docs: ["../../../features/listing-fields-apart.md#what-it-does"]
+    description:
+      why: "The reclaimer walked a bucket's `ObjectMeta` rows whole, reading every inline object's bytes when it needed only their entries."
+      what: "The reclaimer walks fields alone and reads none of an object's bytes, and each commit it makes still reads its row strongly first."
   - id: "F155"
     title: "F155 A listing's fields kept apart from inline bytes"
     status: done
     needs: ["f155-reclaimer"]
     docs: ["../../../features/listing-fields-apart.md"]
+    description:
+      why: "A listing reads a bucket's `ObjectMeta` rows, so at the default 16 KiB inline threshold it read every small object's bytes, 58 times the bytes of the fields it wanted."
+      what: "A merge writes beside each row of inline objects a fields record without their bytes, which only a walk of fields alone reads; every other reader reads the whole record."
     acceptance:
       - integration: { text: "A merge writes a fields record beside each row of inline objects past twice its fields, after its job's whole records in key order, and none beside smaller ones", test: "shoal/tests/fields_records.rs::a_merge_keeps_a_listings_fields_apart", status: met }
       - integration: { text: "A pass gives an old record its fields record and a cut reads as it did", test: "shoal/tests/fields_records.rs::a_pass_gives_old_records_fields_records_and_a_cut_reads_as_it_did", status: met }
@@ -59,6 +81,9 @@ nodes:
     status: done
     needs: ["F155"]
     docs: ["../../../features/listing-fields-apart.md#performance"]
+    description:
+      why: "In process a fields walk read far fewer device bytes, but a listing's rate at the product's pace on the lab, and what fields records cost a put, were unknown."
+      what: "On X19's side cluster a listing of fields alone was faster at every inline size, more the larger the objects, and inline puts and gets stayed within their ranges either side."
     acceptance:
       - feature: { text: "Every entry of every bucket is listed whole and of fields alone in every round, every page of a fields walk saying so (prediction 1)", status: met }
       - performance: { text: "A put of 1 KiB and of 16 KiB inline objects, one and sixteen in flight, within its ranges either side of F155 (prediction 8)", status: met }

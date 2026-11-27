@@ -1435,8 +1435,10 @@ groups of their own here, as M25's diagram drew them, where this diagram once dr
 its label and `:::done` after it, as the object storage part's boxes were turned
 ([its page](../../object-storage/whats-left-todo.md#keeping-it-current))~~ by setting `status: done` on its
 node under `plan/`. A piece of work that is added,
-split or dropped is added, split or dropped ~~here too~~ as a node there, with `needs` for what it requires
-and a `docs` link to the page that says what it is, and an optional one ~~says *(optional)* in its
+split or dropped is added, split or dropped ~~here too~~ as a node there, with `needs` for what it requires,
+a `docs` link to the page that says what it is, and since 2026-11-18 a `description` of its own whose `why` says
+what is wrong or missing without it and whose `what` says what is true once it is done, which every node carries
+and a finished one keeps true to what was built; an optional one ~~says *(optional)* in its
 title~~ is `optional: true`, with `helps` for what it feeds. **Every defect and optimization found on the way
 is drawn here in the same change that files it**, a node in the group where it belongs, and a gate built in
 steps is drawn down to them, as M23 is. ~~**Every box is on [the whole plan](#the-whole-plan) as well**, and
