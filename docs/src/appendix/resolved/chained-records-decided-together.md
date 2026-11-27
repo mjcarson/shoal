@@ -12,7 +12,7 @@ by [F96](../../features/chunk-file-classes.md#on-the-lab)'s disk leg, and filed 
 ## Symptom
 
 `shoaladm bench` on the lab's disk leg, three copies of 1 MiB objects with `small_writes: 64KiB`,
-writing 4 KiB in place (`patch100`), on the build before F96 (`33e9f5c1`), 2026-10-21:
+writing 4 KiB in place (`patch100`), on the build before F96 (`034ab8f3`), 2026-10-21:
 
 - at one in flight, about 33 writes a second, and nothing wrong;
 - at sixteen in flight, about twenty seconds in, every write stopped answering ("idle"). Fifteen
@@ -82,7 +82,7 @@ What followed came from that one fact:
 
 `a_holder_behind_its_folds_keeps_the_records_its_chain_needs` holds node two's disk arm six
 seconds an apply (`SLOW_ARM 6000`), with `decide_after` at two seconds. It makes three small writes
-through node zero, each folded and cleared before the next. Against `a3d0469e` it failed:
+through node zero, each folded and cleared before the next. Against `32e1b465` it failed:
 
 ```text
 node two's chunk stayed at Some((0, 0)), where node zero's is at Some((5, 1807236853986292075))

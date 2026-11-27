@@ -60,7 +60,7 @@ written before the fix. On one slice it stages a chunk of four 4 KiB units whole
 Then it stages 900 records, each a unit over the label before, reads at the last label, and applies
 the last.
 
-On the tree before the fix, at F110's commit and the same at `ceb2f640`, the commit before F109:
+On the tree before the fix, at F110's commit and the same at `5fbcdffe`, the commit before F109:
 
 ```text
 test server::objects::store::slice::tests::a_long_chain_of_records_applies_in_order ...

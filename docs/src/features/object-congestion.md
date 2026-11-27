@@ -136,7 +136,7 @@ writes anything else into its command line.
 ## Performance
 
 Lab 3b measured it on 2026-10-25, on lab 3a's arms: the SSD leg at 2+1, puts and gets of 64 KiB and
-1 MiB at one and sixteen in flight, F112 beside the build before it (F111, `3a12aeee`), with the
+1 MiB at one and sixteen in flight, F112 beside the build before it (F111, `5e979e99`), with the
 sampler beside each capture (`stores-sample.sh`). F112 was to work if the puts' p99 at one in flight
 fell toward side e's (30 to 31 ms at 64 KiB, 49 to 51 at 1 MiB) and their rates rose, while no get
 and no arm at sixteen in flight got worse. **The puts did, and the gets got worse**, so F112 failed

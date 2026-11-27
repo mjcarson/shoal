@@ -43,7 +43,7 @@ written**, so its answer comes and its reader gives its place back as it deliver
 again. The front takes clones of what it needs of its client (its pool, its slots, its queue of channel pairs, its dead
 connections and its canceller) and borrows nothing, so it runs on any of tokio's threads.
 
-**The fix's first form ran the search alone as a task** (9697d055), and the after M24 exit's workspace run failed on it:
+**The fix's first form ran the search alone as a task** (8a1f49c1), and the after M24 exit's workspace run failed on it:
 `a_paused_scan_holds_no_places_its_answers_left`, [Resolved #386](scan-pages-held-to-the-bound.md)'s row, which pauses
 a scan with its connection full and asks a second scan's page beside it.
 

@@ -84,7 +84,7 @@ active on all three hosts and every governor was back.
 
 ### The build and its switches
 
-One spike build, branch `x17-spike` at `fe041176` from `b74c96bf` (spike code, never merged), node
+One spike build, branch `x17-spike` at `f451c112` from `03c39185` (spike code, never merged), node
 sha256 `36129ddcd8605f8c...`. Its switches are read once at a node's start from an `Environment=`
 drop-in on its unit, so every arm ran the same binary:
 

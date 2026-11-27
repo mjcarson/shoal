@@ -10,7 +10,7 @@ fixed in one change.
 ## Symptom
 
 `shoaladm bench`'s `device_fail` arm on a copy of the lab's three nodes, `rw50` at 1 MiB, two in
-flight, at `13b649d`: every placement group switched within five and a half minutes of the failure,
+flight, at `e1d29a4`: every placement group switched within five and a half minutes of the failure,
 and then the pool's stale positions climbed while the rebuilds ran:
 
 ```text
@@ -36,7 +36,7 @@ read as a holder that does not have the row's label.
 ## Evidence
 
 **Reproduced** by an addition to `an_operator_fails_a_device_and_its_groups_move_off_it`, written
-first and run against `13b649d`'s placement: once the moves settle, eight puts through each node,
+first and run against `e1d29a4`'s placement: once the moves settle, eight puts through each node,
 and stale + rebuilt, which a rebuild leaves as it was, read before and after.
 
 ```text

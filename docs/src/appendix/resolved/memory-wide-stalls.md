@@ -37,7 +37,7 @@ brought them (*Evidence* below).
 ## Evidence
 
 **Established by measuring it**, on europa, 2026-11-22. The runs are M27's lab branch with a diagnostic of item 434's
-own: `m27-index-lab-i434`, `836bde00` and `e82b3b98`, never merged.
+own: `m27-index-lab-i434`, `91c1400a` and `9750b90b`, never merged.
 
 That branch's diagnostic adds two things. A second control on every shard, the **memory control**: 160 dependent
 loads through one 64 MiB ring of the process every millisecond, about 20 µs, past either CCD's 32 MiB of cache. And

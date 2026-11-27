@@ -192,7 +192,7 @@ without cancels, and prints what the members wrote and were spared.
   `cancel_owed`, which reads its waiter where it lies. A write takes its connection's lock with
   `try_lock` first, and the queued cancels' mutex only when a flag says one is queued. The first
   lab pass found reads at a bundle of one lower on F75's side in every round, and this is what was
-  taken off their path (`6610a97`; Performance).
+  taken off their path (`c694c2b`; Performance).
 - **Cancel on an early end, not only on a drop.** A stream that ended on the client's deadline or
   an error leaves the server work nobody will read, which on one shard no deadline check reaches.
 
@@ -280,7 +280,7 @@ captures**; a difference counts only when the two sides' run intervals are disjo
 ### What a cancel saves
 
 `tmdb-dataset-loader abandon` against the `tmdb` cluster itself (`tmdb_cluster.yaml`, bootstrapped
-afresh from `6610a97`): europa, titan and hyperion at a factor of three, the driver on europa
+afresh from `c694c2b`): europa, titan and hyperion at a factor of three, the driver on europa
 (Ryzen 9 7945HX, 16 cores and 32 threads; titan and hyperion Zen1 V1756B, 4 cores and 8 threads),
 one gigabit between them, the `performance` governor on every host for the runs and put back
 after. Six workers spread over the three members, each asking for bundles of sixteen gets, reading
@@ -310,8 +310,8 @@ shard; on a cluster it takes a backlog for a cancel to find a query still waitin
 ### What it costs a node that never cancels
 
 **On one node** (titan, Zen1 V1756B, 4 cores and 8 threads, kernel 7.0.0-34, `performance`
-governor set for the run and put back to `schedutil`), `shoal-workload` at `28095f8` against
-`6610a97`, both built for `znver1`, by the procedure in
+governor set for the run and put back to `schedutil`), `shoal-workload` at `7206595` against
+`c694c2b`, both built for `znver1`, by the procedure in
 [Benchmarking](../performance/benchmarking.md#before-and-after-on-the-lab): two shards on cpus 2
 and 4, the client on cpus 6 and 7, locked memory unlimited, `/opt/shoal` on titan's root (ext4 on a
 970 EVO) wiped before every run, four rounds, the first side alternating.
@@ -333,7 +333,7 @@ measured, not claimed.
 the same hosts and links as above, factor three, 200,000 TMDB rows preloaded and the cluster
 destroyed after every run, the `performance` governor set and put back by the bench, ten seconds of
 warm-up and twenty measured, through the endpoints, each side built and deployed from its own tree.
-The first pass, `28095f8` against F75 as first committed (`1a106bd`), four rounds:
+The first pass, `7206595` against F75 as first committed (`4f2c53c`), four rounds:
 
 | Arm | Before, ops/s median [range] | After | |
 | --- | ---: | ---: | --- |
@@ -344,9 +344,9 @@ The first pass, `28095f8` against F75 as first committed (`1a106bd`), four round
 
 Every arm was within noise, but `read100` at a bundle of one came out lower on F75's side in all
 four rounds, the side order alternating, with the driver's cpu a query unchanged and its p50 up by
-about 40 µs. Nothing in a cancel has to run for a query whose answers all arrive, so `6610a97` took
+about 40 µs. Nothing in a cancel has to run for a query whose answers all arrive, so `c694c2b` took
 all of it off that path (Design choices) and added a test that a client reading every answer sends
-none. The second pass, `28095f8` against `6610a97`, six runs before and four after (two after
+none. The second pass, `7206595` against `c694c2b`, six runs before and four after (two after
 runs were refused by the bench for a dirty tree and made up in two more rounds):
 
 | Arm | Before, ops/s median [range] | After | |

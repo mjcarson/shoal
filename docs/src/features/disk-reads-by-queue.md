@@ -109,7 +109,7 @@ A pool on SSDs keeps the order it had: this node's copy first, then the others.
 
 Measured on the lab's disk leg with three copies on 2026-10-21 (`f97-hdd-rep3`, under
 `shoal-spike/results/stores-ab/`).
-- **The sides** were F96's commit (`af3a190b`) and this one (`943bd22b`), each node built at its
+- **The sides** were F96's commit (`66616d0e`) and this one (`3b749681`), each node built at its
   commit.
 - **`stores-lab.sh ab`** took four captures of the comparison's gets, in the order before, after,
   after, before, each on the leg's devices made fresh.

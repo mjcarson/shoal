@@ -131,7 +131,7 @@ each capture logs every host's value before and after it, which the bench's own 
 ## Performance
 
 **On the SSD leg at 2+1** (lab 3c, 2026-10-25, `w3-ssd-ec21-f113`), lab 3a's arms ran with F113
-(257592b3) beside F111 (3a12aeee), in the order F111, F113, F113, F111:
+(c0cb6f9a) beside F111 (5e979e99), in the order F111, F113, F113, F111:
 - puts and gets of 64 KiB and 1 MiB, at one and sixteen in flight, two runs each;
 - every bench connection's state and every host's TCP counters sampled each two seconds beside them;
 - europa on kernel 7.0.0-38 since its reboot that afternoon, titan and hyperion on 7.0.0-34, for both

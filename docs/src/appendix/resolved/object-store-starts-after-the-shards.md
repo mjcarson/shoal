@@ -36,7 +36,7 @@ retryable, so the client's 30 seconds of retries were never spent.
 ## Evidence
 
 **Reproduced** by `a_put_before_the_object_executors_start_is_asked_again`, written first and run
-on europa against `eb61fa6`. The test starts a node with a device and an object executor,
+on europa against `ffe2559`. The test starts a node with a device and an object executor,
 connects before calling `ready`, and puts 100,000 bytes once:
 
 ```text

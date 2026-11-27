@@ -2,7 +2,7 @@
 
 ## Symptom
 
-In item 350's confirmation run (2026-11-01, four of M23's exit's rounds on `72c14316`), the scan of
+In item 350's confirmation run (2026-11-01, four of M23's exit's rounds on `0eacf924`), the scan of
 `Keyword` beside the cell failed in round two's capture
 (`target/lab/m23-i350-fixed/captures/m23-r2-keyword`):
 
@@ -89,7 +89,7 @@ abandoned 1, pages 1, refused 0, reads 0
 ```
 
 **On the lab**, the user chose to fix the starvation first and confirm after (2026-11-03): four rounds of
-the cell beside a full scan of `Keyword` (`KEYWORD_ONLY=1 m23-lab.sh start` at `b3a4d7ef`, 02:55 to 03:48
+the cell beside a full scan of `Keyword` (`KEYWORD_ONLY=1 m23-lab.sh start` at `29db1304`, 02:55 to 03:48
 UTC), each on the `m23` side cluster of europa, titan and hyperion bootstrapped fresh, preloaded,
 restarted and destroyed after, the rounds' own spec and the cell warmed 100 s, read against the corpus
 above by `m23-i355-report.py` (the record in `shoal-spike-scan/results/m23-i355/`). Every host was

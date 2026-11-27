@@ -20,7 +20,7 @@ the page covered an entry to `Deadline`, the end it gives a copy refused under i
 ## Evidence
 
 **Reproduced before the fix** by `an_ordered_page_shed_inside_a_step_ends_at_its_last_whole_row`, written for O197
-and run on `12f7eaaf`, the tree before it. Sixty days of a sensor, each row some 8 KiB, the first page's second
+and run on `92da10e2`, the tree before it. Sixty days of a sensor, each row some 8 KiB, the first page's second
 chunk shed by `faults::shed_row_chunk`:
 
 ```text

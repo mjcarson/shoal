@@ -222,7 +222,7 @@ rounds and judges the triggers, and its output is `shoal-spike-small/results/x8-
   on the Zen1 hosts. No other shoal unit ran on any host; `shoal-tmdb` was stopped on every host
   before the spike began, and its data directories were already gone.
 - **One `znver1` build** of all three programs, rustc 1.100.0-nightly (2026-09-04), kernel
-  7.0.0-34 on all three hosts, the glommio fork at `f4643f7`. The tree was `8f64972` with the spike
+  7.0.0-34 on all three hosts, the glommio fork at `f4643f7`. The tree was `2bfa6ff` with the spike
   uncommitted, as `x8-facts.txt` says.
 - **No host was changed.** Every directory the spike made was removed with its cluster or its
   holders; the holder's program and leaves lived under `/var/tmp/x8-holder` and went with it.

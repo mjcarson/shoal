@@ -20,7 +20,7 @@ and `cargo test --workspace` passed throughout, because neither compiles the lin
 
 ## Cause
 
-[F75](../../features/client-cancel.md) (`1a106bd`) added the coordinator's attempt to every
+[F75](../../features/client-cancel.md) (`4f2c53c`) added the coordinator's attempt to every
 answer a shard releases, so that a cancel can be bounded by it. A table's `flushed` vector went
 from five-field tuples to six: `(client, query, attempt, span, stamps, response)`. Every site that
 builds or destructures one was updated, and the default build checks all of them, because
@@ -43,7 +43,7 @@ feature's runbook line, so the break surfaced one change later.
 
 ## Evidence
 
-**Reproduced.** On europa, against the tree at `1492439`, the runbook line fails with exactly the
+**Reproduced.** On europa, against the tree at `6058595`, the runbook line fails with exactly the
 two errors the item named:
 
 ```text

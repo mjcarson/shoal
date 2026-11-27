@@ -35,7 +35,7 @@ larger or colder partition makes costlier.
 
 **Reproduced**, on the lab and in process.
 
-The run that named it: the exit's own rounds, four of them, on F130's build (263a17fc), whose figures
+The run that named it: the exit's own rounds, four of them, on F130's build (67d8602b), whose figures
 count a page's captures apart from its encode steps, each with its own cpu and what a long step held
 ([F130](../../features/loop-steps-by-kind.md)). `shoal-spike-scan/results/m23-i350/`, read by
 `m23-report.py`:
@@ -69,7 +69,7 @@ The same run printed the page's figures: 7 encode steps, all 7 past 100 µs on t
 of it took 100 steps of 4 rows each, none past 100 µs on its own cpu, the longest 60 to 65 µs in a
 debug build.
 
-**Confirmed on the lab** (2026-11-01): the same four rounds on the fix's build (`72c14316`), every
+**Confirmed on the lab** (2026-11-01): the same four rounds on the fix's build (`0eacf924`), every
 host identical to its snapshot after (`shoal-spike-scan/results/m23-i350-fixed/`):
 
 | Arm (four rounds) | Member | Encode steps past 100 µs on own cpu, before | After | Rows of every step, after | Rows of one past 100 µs, after |

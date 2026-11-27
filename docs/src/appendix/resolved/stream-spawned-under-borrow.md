@@ -11,7 +11,7 @@ panicked. Found by [F88](../../features/recovery-and-moves.md)'s first lab run, 
 ## Symptom
 
 `shoaladm bench`'s `device_fail` arm on a copy of the lab's three nodes, `rw50` at 1 MiB, eight in
-flight, at `b5a29b2`: titan's `/xfs` device was failed at 34.7 s and the arm ran on to its 900 s
+flight, at `f108d6a`: titan's `/xfs` device was failed at 34.7 s and the arm ran on to its 900 s
 event timeout without the moves settling. titan's node went on running, and its log said:
 
 ```text
@@ -46,7 +46,7 @@ device's retirement reached their coordinators.
 ## Evidence
 
 **Reproduced** by `a_first_piece_to_a_failed_slice_is_refused_and_panics_nothing`, written first
-and run on europa against `b5a29b2`: a slice whose device has failed, given the first pieces of two
+and run on europa against `f108d6a`: a slice whose device has failed, given the first pieces of two
 streams through `Streams::take`.
 
 ```text

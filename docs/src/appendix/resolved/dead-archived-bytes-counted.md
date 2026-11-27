@@ -28,7 +28,7 @@ design (2026-11-07): the same lines of the merge. Then reproduced.
 
 **Established by reproducing it.** `a_page_over_dead_partitions_ends_at_its_bound_whatever_its_budget`
 (`shoal/tests/scan_edges.rs`) is item 371's tablet of 600 dead partitions of eight kibibyte rows,
-under a scan budget of 64 MiB. On the tree before the fix (`915a10ad`):
+under a scan budget of 64 MiB. On the tree before the fix (`bb09726f`):
 
 ```text
 test a_page_over_dead_partitions_ends_at_its_bound_whatever_its_budget ... FAILED

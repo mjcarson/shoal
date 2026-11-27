@@ -222,7 +222,7 @@ Device bytes a byte fell from 65.5, 17.1 and 5.0 to 1.35 to 1.39, 1.09 to 1.10 a
 
 ### On the lab
 
-The store comparison's arms were run before this commit (`33e9f5c1`) and at it (`af3a190b`), with
+The store comparison's arms were run before this commit (`034ab8f3`) and at it (`66616d0e`), with
 each side's node built at its commit and checked against its captures' `program_sha256`.
 `stores-lab.sh ab` took four captures of Shoal alone, in the order before, after, after, before.
 Each capture ran on the leg's devices made fresh, with the tmdb node stopped and every governor at
@@ -541,7 +541,7 @@ only size of these that the comparison ran on this leg:
 With the loop leg F96's legs are all in, and its two rows of the comparison's table are struck
 ([the optimizations](../object-storage/store-optimizations.md#in-order)).
 
-**Measured again in the comparison** (2026-10-25 and 26), at `257592b3` with every change since
+**Measured again in the comparison** (2026-10-25 and 26), at `c0cb6f9a` with every change since
 beside F96 ([Shoal measured again](../object-storage/store-comparison.md#shoal-measured-again)),
 these guides became its verdicts. Every 64 KiB put wrote 3.3 to 5.6 device bytes a byte. The 64 KiB
 puts are behind every store but RustFS on SSDs, by at least 22% to 3.0 times, and behind Ceph and

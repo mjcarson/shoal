@@ -322,8 +322,8 @@ sides' run intervals are disjoint.
 ### On one node, nobody authenticated
 
 **On titan** (Ryzen Embedded V1756B, Zen1, 4 cores and 8 threads, kernel 7.0.0-34, `performance`
-governor set for the runs and put back to `schedutil`), `shoal-workload` at `4f3246d` against
-`3d21dca`, both built for `znver1`, by the procedure in
+governor set for the runs and put back to `schedutil`), `shoal-workload` at `b2e0039` against
+`0c24792`, both built for `znver1`, by the procedure in
 [Benchmarking](../performance/benchmarking.md#before-and-after-on-the-lab): two shards on cpus 2
 and 4, the client on cpus 6 and 7, locked memory unlimited, `/opt/shoal` on titan's root wiped
 before every run, four rounds, the first side alternating. No workload authenticates, so this is
@@ -351,7 +351,7 @@ both ranges. It is the noisiest arm of the four on this host, as F75's runs of i
 between them, factor three, 200,000 TMDB rows preloaded and the cluster destroyed after every run,
 the `performance` governor set and put back by the bench, ten seconds of warm-up and twenty
 measured, through the endpoints. Three sides, each built and deployed from its own tree: the
-commit before F77 (`3d21dca`) as the admin; F77 (`4f3246d`) as the admin, whose bundles pay the
+commit before F77 (`0c24792`) as the admin; F77 (`b2e0039`) as the admin, whose bundles pay the
 two lookups and skip the check; and F77 as `bencher`, granted `read, write` on `*`, so every query
 of every bundle is checked. Four rounds, the side going first rotating. The nodes' journals show
 the third side's driver authenticated as `bencher` and nothing refused.
@@ -391,7 +391,7 @@ runs, as each was retried, and none `Unauthorized`.
 | `shoaladm` `deploy::inventory::tests::users_and_grants_are_read_and_their_names_held_to_plain` | an inventory's users and grants, and a user name that would be a path |
 | `shoal-bench` `deploy_render::a_rendered_node_claims_starts_and_initializes` | a rendered user or grant missing from the file the engine starts from |
 
-**On the lab** the `tmdb` cluster was bootstrapped afresh on `4f3246d` from `tmdb_cluster.yaml`,
+**On the lab** the `tmdb` cluster was bootstrapped afresh on `b2e0039` from `tmdb_cluster.yaml`,
 which since names `reader`, granted `read` on `*`. The seeded grant read back the same as the admin
 and as `reader`; the admin loaded 10,000 movies; `reader`'s load was refused on its first bundle
 (`reader may not write MovieByKeyword: it holds read on it`) while its `verify` read every movie,

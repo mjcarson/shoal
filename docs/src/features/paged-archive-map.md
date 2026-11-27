@@ -256,7 +256,7 @@ defaults. A fresh cluster was grown to one, five and ten copies of the TMDB data
 grew it (`load --copies --first-copy`), each step read once the compactors had drained; every
 node was restarted; `verify --copies 10` read the rows back; and twenty minutes of the mixed drive
 ran (`drive --duration 1200`, gets 70%, keyword reads 15%, updates 10%, inserts 5%). The commit
-before F76 (`ad03c43`), built for the same hosts, then ran the same sequence on a fresh cluster the
+before F76 (`d94dbac`), built for the same hosts, then ran the same sequence on a fresh cluster the
 same evening. One run a side, so the drive's figures are a comparison and not an A/B
 (`target/lab/f76/`):
 
@@ -289,8 +289,8 @@ The before figure is the hash map's capacity estimate; the after figure is what 
 
 `shoaladm bench` on a copy of `tmdb_cluster.yaml`'s hosts (`f76-bench`), 200,000 TMDB rows preloaded
 and the cluster destroyed after every run, ten seconds of warm-up and twenty measured, through the
-endpoints, `performance` governor, each side built and deployed from its own tree: `ad03c43` against
-`8439cb6`, four rounds, the first side alternating (`target/lab/f76/ab.sh`):
+endpoints, `performance` governor, each side built and deployed from its own tree: `d94dbac` against
+`9547c6e`, four rounds, the first side alternating (`target/lab/f76/ab.sh`):
 
 | Arm | Before, ops/s median [range] | After | |
 | --- | ---: | ---: | --- |

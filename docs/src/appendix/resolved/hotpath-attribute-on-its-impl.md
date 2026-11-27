@@ -22,7 +22,7 @@ error[E0425]: cannot find value `ORDER_REBUILD_TABLETS` in this scope
 
 ## Cause
 
-[F165](../../features/order-index-carried.md) (f28f1f32) added `ORDER_REBUILD_TABLETS`, the tablets an order
+[F165](../../features/order-index-carried.md) (c5d7787e) added `ORDER_REBUILD_TABLETS`, the tablets an order
 index makes again at once, in `fs.rs` **between `#[cfg_attr(feature = "hotpath", hotpath::measure_all)]` and the
 `impl` block it measures**. An outer attribute applies to the next item, so with the feature on it was applied to the
 constant. `measure_all` refuses anything but a module or an impl block, and the constant was then missing from the
@@ -31,7 +31,7 @@ build.
 ## Evidence
 
 **Reproduced by the runbook's own check** (2026-11-23), run while item 448 was fixed: both errors above, at HEAD's
-`fs.rs`, under `-Z crate-attr='recursion_limit="112"'` and without it. `git log -L` names f28f1f32 as the change that
+`fs.rs`, under `-Z crate-attr='recursion_limit="112"'` and without it. `git log -L` names c5d7787e as the change that
 put the constant there.
 
 ## The fix

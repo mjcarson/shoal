@@ -274,7 +274,7 @@ arm's clock, which now print a few more lines. The Shoal arm's measurement is th
 through the same client call.
 
 **Before and after, on europa's loopback** (2026-10-19). Shoal's object arms through the driver as it
-was at `e440bb07`, the commit before this feature, and through the endpoint trait at `32bb0ad9`, the
+was at `c9620746`, the commit before this feature, and through the endpoint trait at `f1301e70`, the
 commit every comparison capture ran. No engine, client or schema source differs between the two, so
 both ran one node binary (`7fa2b71d7213`) on the store comparison's loop inventory, three copies,
 each side's loader built for `znver1` from a clean worktree at its commit. Four rounds of one run an

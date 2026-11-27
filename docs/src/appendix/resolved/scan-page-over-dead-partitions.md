@@ -39,7 +39,7 @@ handed out:
 with a scan budget of 2 MiB, starts it again so they are archived, deletes every row, and starts it
 twice more so the tombstones are archived over them and nothing of them is resident. A driver's walk
 then reads 1,200 records, a base and a fragment each, and hands out nothing. On the tree before the fix
-(`f631775c`, 2026-11-07), the scan of the tablet:
+(`e3d45d69`, 2026-11-07), the scan of the tablet:
 
 ```text
 test a_page_over_dead_partitions_moves_its_cursor_within_its_draw ... FAILED

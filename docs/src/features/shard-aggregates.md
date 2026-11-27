@@ -260,7 +260,7 @@ scan class's pace through the device binds both**, about 27 MB a second at the d
 
 ### The reference cell on titan
 
-The engine's query path before F156 (e1e5f847) and after it (e8db6c68), M24's procedure
+The engine's query path before F156 (11c2344e) and after it (e27e8cdc), M24's procedure
 (`m24-ab-host.sh`): each side a znver1 `shoal-workload` built in a worktree of its own, eight rounds, the sides
 alternating first by round, the performance governor and the tmdb node stopped (2026-11-17,
 [the runs](../../../shoal-spike-scan/results/f156-ab/e8db6c68/report.md)). Every figure of every arm is within
@@ -280,7 +280,7 @@ Its read and write p99s are within too, the largest change the cluster arm's wri
 Big's capture on M23's harness and its side cluster `m23`: europa on the Optane at `lead_weight: 2`, titan and
 hyperion on their 970 EVOs, every row read from its archives after a restart. Side A scans `Big` through client pages
 (`--scan-path pages`, M25's default). Side B counts it the same way (`--scan-path count`, `SCAN COUNT(*)`). Both run
-from one worktree at e8db6c68, over eight side-rounds ABBA twice, every scan setting at its default (2026-11-17).
+from one worktree at e27e8cdc, over eight side-rounds ABBA twice, every scan setting at its default (2026-11-17).
 The predictions were written before the run
 ([predictions](../../../shoal-spike-scan/results/f156-lab/predictions.md); [the report](../../../shoal-spike-scan/results/f156-lab/big/report.md)
 and [each device's pace](../../../shoal-spike-scan/results/f156-lab/big/pace.md)). Medians and ranges of four rounds

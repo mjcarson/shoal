@@ -31,7 +31,7 @@ reached the bench, and a cluster's capture named its first member for all of the
 
 ## Evidence
 
-**Reproduced before the fix** by two tests on the tree at `0f97f3c9`, each against a cluster of one node in
+**Reproduced before the fix** by two tests on the tree at `c5388771`, each against a cluster of one node in
 process.
 
 `a_clusters_ordered_scan_is_recorded_by_its_tablets_pages` (new) gives the driver two members. The first is a node

@@ -44,7 +44,7 @@ the wrong order.
 **Reproduced.** Found by reading the code while planning [X13](../../object-storage/spikes.md#x13-the-benchmarks-shape),
 which reuses X11's server; the agent planning X13 found it independently in the same reading.
 `a_small_first_setup_round_trips` asks for small frames first at every window X11 ran. Against the
-tree at `85ff2c2`:
+tree at `21bed64`:
 
 ```text
 test stream::wire::tests::a_small_first_setup_round_trips ... FAILED

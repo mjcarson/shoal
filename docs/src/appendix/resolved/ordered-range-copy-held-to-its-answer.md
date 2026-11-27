@@ -31,7 +31,7 @@ the one allocation a warmed range read still made.
 
 ## Evidence
 
-**Reproduced first**, on the tree at `e234cef6` with only the tests and a test's accessor of the copy's length
+**Reproduced first**, on the tree at `77ff88c0` with only the tests and a test's accessor of the copy's length
 (`RangeRead::copied_len`) and of a thread's allocation count (`alloc_count::made`) added:
 
 ```text
@@ -56,13 +56,13 @@ assertion `left == right` failed: a warmed range of 256 over a map and a run all
 **Measured** (2026-11-26) by item 450's timing, `what_an_index_step_costs` (release, europa, `taskset -c 12-15`, the
 governor at powersave, the index on the Optane, locked memory unlimited, the host's tmdb node up), each run three reads
 of a sensor's 50,000 days in pages of 4,096 resident in the index's delta and three after a restart. The tree before
-(`e234cef6`, a worktree beside the repository) and after ran in the order before, after, after, before, four times:
+(`77ff88c0`, a worktree beside the repository) and after ran in the order before, after, after, before, four times:
 eight runs a side, 7 s each, the load average 2.0 to 8.3. A run's first read of each kind is set apart from its later
 ones:
 
 | Reads, eight a side for a run's first, sixteen for its later | Tree | Index steps a read | Mean step on its own cpu, µs, median [lo, hi] | Past 100 µs on their own cpu | Longest by the wall, µs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Resident, a run's first | before (`e234cef6`) | 331 to 334 | 18.6 [17.9, 26.3] | **1** | 59.5 to 169.3 |
+| Resident, a run's first | before (`77ff88c0`) | 331 to 334 | 18.6 [17.9, 26.3] | **1** | 59.5 to 169.3 |
 | Resident, a run's first | after | 331 | 11.4 [11.2, 11.9] | 0 | 29.1 to 111.6 |
 | Resident, later | before | 331 to 333 | 17.4 [16.2, 18.2] | 0 | 59.5 to 169.3 |
 | Resident, later | after | 331 | 10.9 [9.3, 11.6] | 0 | 29.1 to 116.5 |

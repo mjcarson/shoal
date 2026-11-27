@@ -31,7 +31,7 @@ Two tests through the dispatches show it:
 
 ## Cause
 
-`executor::gate` (F89, `c7005464`) did three things:
+`executor::gate` (F89, `bd239b02`) did three things:
 - it matched `Background(inner)` and `Scrub(inner)`;
 - it waited for the slice's gate, the background or the scrub one;
 - it returned `*inner`, the request unwrapped.
@@ -56,7 +56,7 @@ F102's slice test passed because it reached `serve` by the one way in that kept 
 ## Evidence
 
 **Reproduced** by two tests in `shoal-core/src/server/objects/lane/tests.rs`, written before the
-fix and run against `0d8ea4a2`:
+fix and run against `4d7a246c`:
 
 ```text
 ---- server::objects::lane::tests::a_background_read_leaves_the_cache_as_it_was stdout ----

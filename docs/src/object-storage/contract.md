@@ -1154,7 +1154,7 @@ the work; the rest are on F92's page with their reasons.
 
 #### Q31: a schema change, a backup, a restore and force_recover (2026-10-17)
 
-Recorded 2026-10-17, on the tree at `211410d`, by design and not by a spike: it closes
+Recorded 2026-10-17, on the tree at `9930622`, by design and not by a spike: it closes
 [Q31](#questions-to-answer) before [M21](milestones.md#m21-operations-and-the-real-cluster), and
 builds nothing. Four decisions were the user's, taken before the work: that Q31 is decided now and
 built at M21; the rolling addition; a backup of a bucket's objects, its shape fixed now and built at
@@ -1180,7 +1180,7 @@ code does today, read at the lines named and reproduced on the lab where the tab
 
 <a id="q31-on-the-lab"></a>**On the lab.** The tmdb cluster (europa, titan, hyperion, at factor 3;
 `Posters` bound to `fast`, three copies by host), its data given up for the run. The node at
-`211410d` (sha256 `27856547…`; no code moved since `a561d0d`), built for `znver1`, and the loader
+`9930622` (sha256 `27856547…`; no code moved since `08ef01d`), built for `znver1`, and the loader
 beside it with `reclaim read` added by this change, which reads every poster back and counts what
 each was answered. The
 predictions were written before the first command, from the lines above.

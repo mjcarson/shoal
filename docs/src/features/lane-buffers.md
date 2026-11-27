@@ -116,7 +116,7 @@ This is wave three's third copy to go
 ## Performance
 
 Lab 3b measured it on 2026-10-25 on europa's loopback, every node on europa's Optane and every host at
-kernel 7.0.0-34. Its sides were cumulative, from the build before F109 (`ceb2f640`) to F112, in the
+kernel 7.0.0-34. Its sides were cumulative, from the build before F109 (`5fbcdffe`) to F112, in the
 order before, F109, F110, F111, F112, F112, F111, F110, F109, before, four runs a capture: gets and
 puts of 64 KiB and 1 MiB at one and sixteen in flight, at 2+1 (`w3-loop-ec21`) and with three copies
 (`w3-loop-rep3`). Every task's cpu was sampled each second (`pidstat`, read by `stores-ab-cpu.py`),

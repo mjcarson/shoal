@@ -400,7 +400,7 @@ Each found by an acceptance test before anything was committed:
 ### On the lab
 
 M16's evidence was taken with `shoaladm bench` from europa (a Ryzen 9 7945HX) on 2026-10-15, at
-`1220ff0`, whose engine is `baf6335`'s: the commit after it changed only the bench. The captures
+`3bb30b7`, whose engine is `422c58a`'s: the commit after it changed only the bench. The captures
 are under the bench worktree's `target/shoaladm-bench/` and are not committed. Every node ran the
 one node program `target/deploy` builds for the Zen1 hosts (znver1), the tmdb cluster's, and every
 host ran the `performance` governor for its runs.
@@ -520,7 +520,7 @@ None was lost: every group moved.
 
 **Rebuilt** counts the positions marked missed and made current again while the arm ran. Every run
 but one ended with no position or one stale; the first addition ended at 43. A run of the failure
-at `baf6335`, the same engine, ran on past ten minutes, and its stale count climbed until the
+at `422c58a`, the same engine, ran on past ten minutes, and its stale count climbed until the
 device that took titan's groups filled:
 [item 247](../appendix/known-issues.md#247-a-failed-devices-pool-gathered-stale-positions-after-its-moves-settled).
 
@@ -572,7 +572,7 @@ the failure on, titan's `/xfs2` carried everything titan's two devices had share
 
 - **The moves** took 400 seconds for 2,731 groups: europa's in one minute, titan's and hyperion's at
   2.3 and 1.7 a second, whose slow proposals took 2.2 to 3.3 s at the median and up to 6.6 s. Seven
-  were given up, and a member was called silent three times in the run. At `402c1bc`, before
+  were given up, and a member was called silent three times in the run. At `4d9161f`, before
   [Resolved #243](../appendix/resolved/move-slots-on-the-map.md), the same arm had switched 675
   groups and given up 48 in six minutes, and never settled.
 - **The foreground** missed the objective: the get's p99 was 680 ms through the moves against 99 ms
@@ -598,20 +598,20 @@ up and loaded the control group with slots
 panicked a control thread once moves took its log to its first purge
 ([Resolved #245](../appendix/resolved/control-log-rewrite-borrow.md)); and a shard placing by its
 pool's pin a group it never read, after the group had moved
-([Resolved #246](../appendix/resolved/moved-group-taken-at-base.md)). Until `1220ff0` a device
-event was done only once no position was stale, which one run at `baf6335` never reached
+([Resolved #246](../appendix/resolved/moved-group-taken-at-base.md)). Until `3bb30b7` a device
+event was done only once no position was stale, which one run at `422c58a` never reached
 ([item 247](../appendix/known-issues.md#247-a-failed-devices-pool-gathered-stale-positions-after-its-moves-settled)).
 They filed [item 244](../appendix/known-issues.md#244-a-load-that-saturates-a-1-gbe-link-delays-the-control-lanes-reports-and-members-fall-silent)
 and [O112](../appendix/optimizations.md#o112-a-put-under-load-marks-its-slow-holder-missed-and-hands-recovery-a-rebuild),
 and these figures item 247 and [O113](../appendix/optimizations.md#o113-recovery-rebuilds-the-stripes-of-objects-already-replaced),
 and measured [O111](../appendix/optimizations.md#o111-a-placement-groups-move-costs-two-control-commits-beside-its-own-three).
-A load of the TMDB dataset into the tmdb cluster, bootstrapped fresh on `b5a29b2` for the formats
+A load of the TMDB dataset into the tmdb cluster, bootstrapped fresh on `f108d6a` for the formats
 F88 changed, stalled after every row was acknowledged once, and finished at once when run again:
 [item 225](../appendix/known-issues.md#225-a-load-that-had-every-row-acknowledged-never-finished)'s
 fourth sighting.
 
-**The tmdb cluster** runs this build. It was bootstrapped fresh on `b5a29b2` with each host's
-second device, loaded, and upgraded to `1220ff0`'s node program one node at a time, in 26 seconds,
+**The tmdb cluster** runs this build. It was bootstrapped fresh on `f108d6a` with each host's
+second device, loaded, and upgraded to `3bb30b7`'s node program one node at a time, in 26 seconds,
 once these figures were taken. Every movie, release row and keyword partition then read back at
 `Quorum` matched the csv, none missing or different (1,187,691 movies, 1,188,009 release rows and
 58,418 keyword partitions, `verify`); `stripes` put nine posters past the inline threshold through

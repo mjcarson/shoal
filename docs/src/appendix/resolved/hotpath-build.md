@@ -45,7 +45,7 @@ method of an impl in `async { guard; body }.await`, one more. So a chain of inst
 costs sixteen frames a call, and twenty under `hotpath`.
 
 **F76 hung about fifty frames under the archive map's commit.** Before the paged archive map
-([F76](../../features/paged-archive-map.md), `8439cb6`), committing a map wrote nothing deep.
+([F76](../../features/paged-archive-map.md), `9547c6e`), committing a map wrote nothing deep.
 Since F76, `ArchiveMap::commit` calls `PagedIndex::commit`, which stages the delta through
 `RunWriter::finish` into glommio's `remove` and `sync`, its blocking pool and flume's send. Every
 chain that commits a map carried all of it:
@@ -86,7 +86,7 @@ rather than ending it.
 
 ## Evidence
 
-**Reproduced** on europa at `043cbb4` with `cargo check -p shoal-core --features hotpath`, which
+**Reproduced** on europa at `b3bcf80` with `cargo check -p shoal-core --features hotpath`, which
 gave the two errors above. The stack is rustc's own: the check rerun as
 `cargo rustc -p shoal-core --lib --features hotpath --profile=check -- -Z treat-err-as-bug=1` under
 `RUST_BACKTRACE=full`, which turns the overflow into a panic that prints every query. The bench
@@ -98,8 +98,8 @@ a target directory of its own, one after the other:
 
 | Commit | `cargo check -p shoal-core --features hotpath` | Deepest chain |
 | --- | --- | --- |
-| `ad03c43`, F76's parent | compiles | 105 to 112 frames |
-| `8439cb6`, F76 | the two errors above | at least 137 frames |
+| `d94dbac`, F76's parent | compiles | 105 to 112 frames |
+| `9547c6e`, F76 | the two errors above | at least 137 frames |
 
 **Measured, before and after.** A crate's depth was found by compiling it under a lowered limit,
 `cargo rustc ... --profile=check -- -Z crate-attr='recursion_limit="N"'`. A pass at N means its
@@ -141,7 +141,7 @@ latency to compare with another build ([F3](../../features/performance-harness.m
 
 **On the lab, the shipped build.** The boxes are in every build, so the cluster in
 `tmdb_cluster.yaml` (europa, titan and hyperion, a factor of three) was upgraded to the fix. It ran
-F80's build of `33d1cbb` and held the whole dataset as F80 left it: 2,434,118 partitions and about
+F80's build of `37abceb` and held the whole dataset as F80 left it: 2,434,118 partitions and about
 965 MiB archived on each member, maps committed many times over at 16,384 entries a delta.
 - **`verify --read quorum`, before.** All 1,187,691 movies, 1,188,009 release rows by their
   composite key and 58,418 keyword partitions were found, none missing or different.
@@ -162,8 +162,8 @@ No before-and-after timing was taken. Nothing on a query's path changed: a commi
 rehome's fold each make one allocation more, at a rate of one a map delta, one a rehome step, and
 one a table folded.
 
-[Resolved #227](stage-profile-build.md) recorded the line compiling at `ce7ddaa`, its own commit.
-What that run built is not recorded, and F76 is older than `ce7ddaa`, so whatever it compiled was
+[Resolved #227](stage-profile-build.md) recorded the line compiling at `3a51175`, its own commit.
+What that run built is not recorded, and F76 is older than `3a51175`, so whatever it compiled was
 not `shoal-core` with `hotpath`.
 
 ## The fix

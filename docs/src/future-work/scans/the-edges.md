@@ -100,13 +100,13 @@ The tmdb node, every host's maintenance timers and its governor were held for ea
 out, each change recorded in `shoal-spike-scan/results/x19-host-changes.txt`, and `verify` found every host
 identical to its snapshot after.
 
-**The build** is branch `x19-spike` at `7c87ffd7`, spike code never merged, on ScanSupport at `fc156277`
+**The build** is branch `x19-spike` at `f2064a27`, spike code never merged, on ScanSupport at `a8ad869a`
 with items 370 to 372 and 374 fixed; every table on this page is from it, its driver and its node built there.
 Two earlier sets are kept as evidence, each build on a branch of its own:
-- **before item 374's fix**, `results/x19/before374/`: E1 and E4 at `105cce6f`, E2 at `882eee56` and the
-  listing's driver at `20eb615c` with its node at `882eee56` (branches `x19-spike-before372` and
+- **before item 374's fix**, `results/x19/before374/`: E1 and E4 at `ca14a7eb`, E2 at `65ba2a9f` and the
+  listing's driver at `810dc564` with its node at `65ba2a9f` (branches `x19-spike-before372` and
   `x19-spike-before374`);
-- **before item 372's fix**, `results/x19/before372/`: E2's four first rounds, at `105cce6f`, item 372's
+- **before item 372's fix**, `results/x19/before372/`: E2's four first rounds, at `ca14a7eb`, item 372's
   evidence.
 
 A check round is kept too, `results/x19/check374/`: one round of E2 at a 256 MiB budget on the fix's build, run

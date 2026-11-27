@@ -36,7 +36,7 @@ rows, its answer and its work all far from their bounds.
 **Found by reading the source** while F156 was planned (2026-11-17), **and reproduced before the fix.**
 `a_filtered_page_reads_its_tablet_to_its_work` in `shoal/tests/scan_rows.rs` writes 1,500 films of about
 3 KiB, all in one tablet, and scans them with a filter that keeps a fortieth. On the tree before the fix
-(7c8a0e6b and the test), each page of the tablet read 1,044,480 bytes and ended `Deadline`:
+(34039903 and the test), each page of the tablet read 1,044,480 bytes and ended `Deadline`:
 
 ```text
 thread 'a_filtered_page_reads_its_tablet_to_its_work' panicked at shoal/tests/scan_rows.rs:498:5:

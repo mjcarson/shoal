@@ -54,7 +54,7 @@ group's `snapshot_partitions`, and `evict_tablets`, which takes each tablet's ma
 shrink runs over each tablet after every eviction: a tablet holding nothing gives its map back,
 and one holding under a quarter of its room past 64 buckets is shrunk to twice what it holds.
 
-This landed as a change of its own (`347d17b`) ahead of the walk, measured before and after on
+This landed as a change of its own (`ba8589d`) ahead of the walk, measured before and after on
 hyperion ([Performance](#performance)).
 
 ### A page is captured on the loop and read off it
@@ -307,7 +307,7 @@ placement group that holds it.
 
 ### Resident partitions by tablet, before and after
 
-`shoal-workload` at `da2475b` and at `347d17b`, on hyperion (Ryzen Embedded V1756B, `performance`
+`shoal-workload` at `8115434` and at `ba8589d`, on hyperion (Ryzen Embedded V1756B, `performance`
 governor, kernel 7.0.0-34), two shards on cpus 2 and 4, the client on cpus 6 and 7, `/opt/shoal`
 wiped before every run, locked memory unlimited, four rounds with the first side alternating,
 and the three arms that leaned repeated at eight rounds. Medians and ranges over rounds:

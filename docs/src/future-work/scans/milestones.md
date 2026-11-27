@@ -184,7 +184,7 @@ run a scan's tablet beside the cell given up after a minute, its pages starved a
 fixed before the rounds again ([Resolved #355](../../appendix/resolved/scan-pages-served-in-turn.md)).
 
 **The exit's rounds again, run on the lab 2026-11-03** ([their record](m23-exit.md#the-rounds-again)):
-eight rounds at `b3a4d7ef`, with four controls among them, the cell alone where a `Keyword` capture
+eight rounds at `29db1304`, with four controls among them, the cell alone where a `Keyword` capture
 scans. Held: the insert clause, read as W7 defines it over the whole arm, 1.04 times beside `Big` and
 1.00 beside `Keyword`, the control's inserts rising as far; no eviction pass; no feed's wrap. Missed:
 the read clause beside `Big`, 1.14 times. The cell alone fell over the same seconds, so the rise ~~is~~

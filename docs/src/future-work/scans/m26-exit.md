@@ -65,7 +65,7 @@ The predictions were written before any round, and amended once after the quick 
   client's listing of the cluster through its pages, routed by topology, at `Quorum`, two pages a shard of every member
   (F154's defaults). The cell is the reference cell's mixture over the rounds' cell of 1,100,000 rows, its first 100,000
   preloaded.
-- **The build**: the product at `1179787f`, one znver1 build in a clean worktree (`m26-node` sha256
+- **The build**: the product at `c06b1eae`, one znver1 build in a clean worktree (`m26-node` sha256
   `e22152c9…62bc3`, `m26` `a8fa9eb5…af06a`).
 - **The hosts**: the tmdb node stopped on each, the maintenance timers held, the governors at `performance`, all put back
   by the run. Every host was identical to its snapshot after the rounds.
@@ -90,10 +90,10 @@ Four rounds, each on a cluster bootstrapped fresh and destroyed after:
 Three passes at a tenth of each bucket ran every capture first and settled three things before any round:
 
 - the cell's capture beside a listing ran the bench's default object mixes too, since the dataset describes the bucket,
-  and their puts would have changed it under its listing. Fixed in the bench at `cdb5a220`
+  and their puts would have changed it under its listing. Fixed in the bench at `c94fb56c`
   ([F161](../../features/bench-listings.md)): a run whose `scan` event lists a bucket takes no default object mix;
 - a listing's preload put with eight in flight whatever the spec named, 358 objects a second. It takes the spec's largest
-  `--concurrency` since `1179787f`, and the load asks 64: 726 a second;
+  `--concurrency` since `c06b1eae`, and the load asks 64: 726 a second;
 - `Striped` held 65,536 objects, a quarter as dense over the 4,096 tablets as `Inline`, and a whole listing of a tenth of
   it beside the cell took a quarter of a second. It holds 262,144 since, and the predictions were amended to say so.
 
@@ -158,8 +158,8 @@ Where those bytes went, from each member's own scan figures over its arm, the me
 
 ### The reference cell before and after
 
-On titan (Zen1, the `performance` governor), a znver1 `shoal-workload` at `a9a054ec`, the commit before M26, against one
-at `8bb6430e`, eight rounds each of M25's four arms (`m24-ab-host.sh`). Every figure of every arm was within:
+On titan (Zen1, the `performance` governor), a znver1 `shoal-workload` at `494ad3e7`, the commit before M26, against one
+at `42b697e5`, eight rounds each of M25's four arms (`m24-ab-host.sh`). Every figure of every arm was within:
 
 | Arm | Operations a second, after / before | Read p99, after / before |
 | --- | --- | --- |
@@ -197,8 +197,8 @@ stretches, and its map holds a run for each.
 
 ## What was found on the way
 
-- **The bench's default object mixes beside a listing by its event**, fixed at `cdb5a220` by the quick pass, and a
-  listing's preload's concurrency at `1179787f` ([F161](../../features/bench-listings.md)).
+- **The bench's default object mixes beside a listing by its event**, fixed at `c94fb56c` by the quick pass, and a
+  listing's preload's concurrency at `c06b1eae` ([F161](../../features/bench-listings.md)).
 - **O191**, a listing of inline objects reading its fields records a few at a time, filed optional
   ([optimizations](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
 - **The cell's inserts answered `NotLeader` one to six times an arm** after a restart, as in M25's rounds: a write to a

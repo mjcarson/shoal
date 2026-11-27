@@ -4,7 +4,7 @@
 
 [M23's exit](../../future-work/scans/m23-exit.md) judges the cell beside a whole scan of `Big` by W7's
 budget: the cell's read p99 *during* the scan within `max(1.10 × before, before + 0.1 ms)` of its p99
-*before* it, in the same arm. On the exit's rounds again (2026-11-03, eight rounds at `b3a4d7ef`) it went
+*before* it, in the same arm. On the exit's rounds again (2026-11-03, eight rounds at `29db1304`) it went
 from 5.11 ms to 5.81, 1.14 times [1.10, 1.17], past the budget in seven rounds of eight. The first exit
 had read 1.07. Beside a scan of `Keyword` the clause held, 0.96.
 
@@ -13,17 +13,17 @@ marks. They read 0.94 a second at a time, disjoint from the scan arms' 1.14, so 
 scan's.
 
 Every run of the exit's rounds since the first said when the ratio moved. On drives in their loaded
-state, about 1,400 of the cell's inserts a second, it rose between `9a0dc4c8` and `345e17dd`:
+state, about 1,400 of the cell's inserts a second, it rose between `d2996b59` and `fd756814`:
 
 | Run | Build | Rounds | Read p99 ms before | During | During over before |
 | --- | --- | --- | --- | --- | --- |
-| The warm check | `917e4939` | 1 | 5.69 | 6.06 | 1.07 |
-| Item 350's attribution | `263a17fc` | 4 | 5.72 | 6.12 | 1.04 [0.97, 1.14] |
-| Item 350's confirmation | `72c14316` | 4 | 5.78 | 5.93 | 1.03 [0.95, 1.12] |
-| Item 353's attribution | `9a0dc4c8` | 6 | 5.63 | 5.82 | 1.04 [0.95, 1.08] |
-| Item 353's allocations | `345e17dd` | 2 | 5.09 | 5.78 | 1.14 [1.12, 1.15] |
-| Item 353's confirmation | `345e17dd` | 6 | 5.23 | 5.78 | 1.10 [1.05, 1.17] |
-| The rounds again | `b3a4d7ef` | 8 | 5.11 | 5.81 | 1.14 [1.10, 1.17] |
+| The warm check | `0c1cc96c` | 1 | 5.69 | 6.06 | 1.07 |
+| Item 350's attribution | `67d8602b` | 4 | 5.72 | 6.12 | 1.04 [0.97, 1.14] |
+| Item 350's confirmation | `0eacf924` | 4 | 5.78 | 5.93 | 1.03 [0.95, 1.12] |
+| Item 353's attribution | `d2996b59` | 6 | 5.63 | 5.82 | 1.04 [0.95, 1.08] |
+| Item 353's allocations | `fd756814` | 2 | 5.09 | 5.78 | 1.14 [1.12, 1.15] |
+| Item 353's confirmation | `fd756814` | 6 | 5.23 | 5.78 | 1.10 [1.05, 1.17] |
+| The rounds again | `29db1304` | 8 | 5.11 | 5.81 | 1.14 [1.10, 1.17] |
 
 The cell's p99 beside the scan stayed at 5.8 to 6.1 ms. Before the scan it fell about half a
 millisecond.
@@ -40,7 +40,7 @@ gets reach their disk, not by how long each waits there.
 How often they do moves over a capture. The scan arm is a `Big` capture's fourth arm, three arms and
 about ten minutes past its cluster's restart. Over the seconds a whole scan covers there, the cell's p99
 rises about as far with a scan reading almost nothing as with a whole scan
-([the twin](#evidence)). Since `345e17dd` the cell has read faster before that point, and no faster
+([the twin](#evidence)). Since `fd756814` the cell has read faster before that point, and no faster
 after it, so the rise crossed W7's tenth. The scan's reads load the drives, as their counters show, and
 the cell's reads do not notice them.
 
@@ -51,7 +51,7 @@ it climbed further than the scan arm did.
 
 ## Evidence
 
-**Established by reproducing it on the lab**, three runs at `b3a4d7ef`, the cell warmed 100 s, the nodes
+**Established by reproducing it on the lab**, three runs at `29db1304`, the cell warmed 100 s, the nodes
 at 6 GiB, every host identical to its snapshot after each run. Each run read every member's own figures
 each second, and sampled every host's disk and node threads each second. Each run's predictions were
 written first ([predictions.md](../../../../shoal-spike-scan/results/m23-i359/predictions.md)). Two of
@@ -146,8 +146,8 @@ adds nothing the twin can show, so the clause holds.
 - **Why the cell's gets begin reaching their disk partway into a capture.** No segment was compacting
   then, and the nodes had memory to spare. It is the cell's, or the bench's choice of keys, not a
   scan's.
-- **Why the cell reads faster before that point since `345e17dd`.** `0de7f3b5`'s purge delay of 100 ms
-  and `345e17dd`'s single allocations of a capture both came between the runs, and no run on loaded
+- **Why the cell reads faster before that point since `fd756814`.** `0347303a`'s purge delay of 100 ms
+  and `fd756814`'s single allocations of a capture both came between the runs, and no run on loaded
   drives tells them apart.
 - **Two scan reads a device collapse a scan's rate ninefold**: [O155](../optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold),
   optional, after M23.

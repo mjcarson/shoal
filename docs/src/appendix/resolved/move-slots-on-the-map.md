@@ -9,7 +9,7 @@ filed and fixed in one change.
 
 ## Symptom
 
-`shoaladm bench`'s `device_fail` arm on a copy of the lab's three nodes, at `402c1bc`, polled with
+`shoaladm bench`'s `device_fail` arm on a copy of the lab's three nodes, at `4d9161f`, polled with
 `pools` every five seconds beside it:
 
 ```text
@@ -45,7 +45,7 @@ Four things, the first a defect and the rest costs that turned into one.
 ## Evidence
 
 **Reproduced** in the fixture by an assertion added to `an_operator_fails_a_device_and_its_groups_move_off_it`
-that no move gives itself up, run against `402c1bc`'s `moves.rs`:
+that no move gives itself up, run against `4d9161f`'s `moves.rs`:
 
 ```text
 test an_operator_fails_a_device_and_its_groups_move_off_it ... FAILED

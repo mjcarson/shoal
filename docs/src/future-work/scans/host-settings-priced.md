@@ -121,7 +121,7 @@ interrupt-driven queues than it had, which is O171's cost.
   `verify` finds is in `nic-irqs.txt`. Each boot chose cpus 5 and 6, both shards' cpus, on every side.
 
 **The run.**
-- *Its build and window.* One build, `fb4db4d6` (F170), built for znver1. The run began at 04:13 UTC with every host booted
+- *Its build and window.* One build, `de6b7d1d` (F170), built for znver1. The run began at 04:13 UTC with every host booted
   into its state, and its twelve side-rounds ended at 09:26.
 - *How the hosts were held.* The nodes had 6 GiB each, buffered WALs and every scan setting at its default, under the
   `performance` governor with the tmdb nodes and the maintenance timers stopped.

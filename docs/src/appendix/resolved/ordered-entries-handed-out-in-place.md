@@ -28,7 +28,7 @@ their 1,426 vectors.
 ## Evidence
 
 **Reproduced first**, by `a_warmed_steps_hand_out_asks_the_allocator_for_nothing` (`shoal-core/src/server/shard/scan.rs`,
-new), on the tree at `bf6ecd17` with only the hand-out moved out of `read_ordered` into a function of its own
+new), on the tree at `b37d9285` with only the hand-out moved out of `read_ordered` into a function of its own
 (`hand_out`), unchanged, and a test constructor for `RangeRead`. It hands a range of 256 entries of a sensor's shape out
 eight steps over, every chunk that fills serialized, then counts what four more steps' hand-outs allocate on the test
 binary's counting allocator ([item 353](capture-allocations.md)):
@@ -54,7 +54,7 @@ to 5.1:
 
 | Read, 12 a side | Tree | Index steps a read | Mean step by the wall, µs | Mean step on its own cpu, µs | Past 100 µs on their own cpu (all 12) | Longest by the wall, µs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Resident | before (`bf6ecd17`) | 331 to 333 | 31.9 to 34.2 | 31.4 to 33.6 | 0 | 79.8 to 97.2 |
+| Resident | before (`b37d9285`) | 331 to 333 | 31.9 to 34.2 | 31.4 to 33.6 | 0 | 79.8 to 97.2 |
 | Resident | after | 331 to 332 | 16.4 to 20.0 | 15.9 to 18.4 | 0 | 84.8 to 138.8 |
 | After a restart | before | 331 to 772 | 12.5 to 31.3 | 11.8 to 28.5 | 0 | 116.8 to 181.8 |
 | After a restart | after | 331 to 754 | 7.8 to 22.7 | 6.8 to 18.5 | 0 | 105.8 to 336.4 |

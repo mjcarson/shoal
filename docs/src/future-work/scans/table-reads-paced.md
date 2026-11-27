@@ -80,7 +80,7 @@ ranges that do not overlap. Four rounds a layout, the layouts alternating which 
 node stopped, every host's maintenance timers held and its governor at `performance` for the
 whole window, all put back after ([x18-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike-scan/results/x18-host-changes.txt);
 every host identical to its snapshot afterwards). The build is X17's, branch `x17-spike` at
-`fe041176`, node sha256 `36129ddcd8605f8c...`, its switches set on every node to sixteen reads in
+`f451c112`, node sha256 `36129ddcd8605f8c...`, its switches set on every node to sixteen reads in
 flight, runs across 4 KiB, one operation a record and merges in key order. The rounds ran from
 13:57 to 18:17 UTC and the supplement from 18:21 to 19:30; afterwards the tmdb cluster's
 units were active on all three hosts and every governor was back.

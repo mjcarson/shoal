@@ -100,7 +100,7 @@ Two smaller faults made the aftermath worse:
   Item 305's stalled capture (2026-10-23, 21:13 to 21:23) is hours from any upgrade. Every host
   upgrades between 06:05 and 06:45.
 - **Reproduced:**
-  - **The setup.** `fresh`, taken from the script at a786f490, against a 512 MiB XFS on a loop over a
+  - **The setup.** `fresh`, taken from the script at 526fdc72, against a 512 MiB XFS on a loop over a
     file, mounted and held by a process whose directory is in it, as a node holds its storage
     directory. `shoal-spike/results/stores-lab-guards.sh` runs it against any copy of the script.
   - **The run's output:**
@@ -117,7 +117,7 @@ Two smaller faults made the aftermath worse:
 
     The 64 MiB file under the holder read back as zeros: the first sum is that of 64 MiB of zeros.
     The filesystem had no superblock left.
-  - **The guards.** `stores-lab-guards.sh` against a786f490's script failed seven of its eight checks.
+  - **The guards.** `stores-lab-guards.sh` against 526fdc72's script failed seven of its eight checks.
     The eighth, an idle device made fresh, passes on both scripts.
 
 ## The fix

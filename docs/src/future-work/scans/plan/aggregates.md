@@ -127,7 +127,7 @@ nodes:
         at-least: 61456
     performance:
       labels: [Rows through client pages, Count through client pages]
-      note: "Big's capture on M23's harness and side cluster `m23`, every row from its archives after a restart, one worktree at e8db6c68, eight side-rounds ABBA twice: medians and ranges of four rounds a side (2026-11-17). Both sides were held by the 970 EVOs' share of device time; the predictions and how each was held or missed are on the feature page."
+      note: "Big's capture on M23's harness and side cluster `m23`, every row from its archives after a restart, one worktree at e27e8cdc, eight side-rounds ABBA twice: medians and ranges of four rounds a side (2026-11-17). Both sides were held by the 970 EVOs' share of device time; the predictions and how each was held or missed are on the feature page."
       metrics:
         - name: Big alone, partitions a second
           key: big-alone-partitions

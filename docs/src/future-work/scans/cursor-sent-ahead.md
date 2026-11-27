@@ -9,7 +9,7 @@ measured before it is kept.
 **The verdict: measured, not taken.** With the ahead, one stream a shard reads a scan as fast as two without it, alone,
 resident or archived, but the cell beside it reads 1.06 times slower at the p99, second by second, the ranges
 disjoint. At today's two streams a shard the ahead buys nothing. Its client half
-([147c6f68](#how-it-is-run)) is reverted, and what one stream a shard is worth without it is filed apart as
+([ab7b334f](#how-it-is-run)) is reverted, and what one stream a shard is worth without it is filed apart as
 [O182](../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard).
 
 ## The question
@@ -37,11 +37,11 @@ share of 75 ms a second.
 
 **The pre-check first.** The ahead keeps at most two pages of a stream in flight, so a stream with it asks no more of
 its node at once than two streams without it, and what it buys is bounded by what a second stream a shard buys. So
-the method was amended before any run to price that first (`STREAMS_ONLY=1`, 219a1c56): a scan alone at one and two
+the method was amended before any run to price that first (`STREAMS_ONLY=1`, 58bbc868): a scan alone at one and two
 streams a shard, resident straight after a fresh load and archived after a restart, six rounds, the order alternating.
 Had one stream read as fast as two on both, the ahead would not have been built.
 
-**Then the A/B** (`AHEAD_ONLY=1`, a build of 147c6f68): the client's driver with the ahead behind
+**Then the A/B** (`AHEAD_ONLY=1`, a build of ab7b334f): the client's driver with the ahead behind
 `ScanBuilder::ahead`, off and on in one build. A settled stream whose page's head holds to its page, refused nothing
 and stopped at a bound of its own asks its next page from where the head says it stops, at most one ahead; the reader
 hands the head on as its opener arrives (`ClientMsg::ScanHead`), the body still assembled and the page's place on its

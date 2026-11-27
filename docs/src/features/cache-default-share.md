@@ -103,7 +103,7 @@ Measured on the lab on 2026-10-23 (`w2-loop-rep3-tight` and `w2-ssd-rep3-default
 `shoal-spike/results/stores-ab/`).
 
 How it was run:
-- **One build**, the commit of item 301's fix (`6bfea9e7`), which carries F107. The sides differ in
+- **One build**, the commit of item 301's fix (`74e6e04d`), which carries F107. The sides differ in
   the inventory alone:
   - *default*, naming no `object_cache`: an eighth of each node's memory;
   - *none*, naming `0` (`AB_none_CACHE=0MiB`).

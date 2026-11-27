@@ -28,7 +28,7 @@ streams asking again on their own did not.
 **Established by reproducing it**, twice:
 
 - **On the lab**, as the symptom says: `x19 list` of the 16 MiB bucket on titan, paced, eight streams, each of
-  X19's four rounds at e3c7d639 and 512f2ece, the listing cut at 120 s. Europa's Optane listed the same bucket
+  X19's four rounds at df2e351e and 7f2b87cb, the listing cut at 120 s. Europa's Optane listed the same bucket
   in 34.6 s, reading 113 MB an object of 16.8 MB.
 - **In process**, by `a_page_holds_no_read_while_it_waits_for_its_copy` (`shoal/tests/scan_edges.rs`). It holds
   the first of two pages' reads once its wave is drawn (`faults::hold_page_reads`), asks the second, and counts
@@ -51,7 +51,7 @@ kept the pages in step, so it was not kept.
 holds the whole of its partitions' need or nothing past its admission: one that finds no room waits, and is
 shed, before it reads anything.
 
-**On the lab after the fix** (2026-11-07): X19's whole listing leg again on the fix, at `fc156277`, on a side
+**On the lab after the fix** (2026-11-07): X19's whole listing leg again on the fix, at `a8ad869a`, on a side
 cluster bootstrapped and filled for it, four rounds, the bucket of 32 inline objects of 16 MiB listed through
 one member by eight streams. Medians of the four rounds, the range in brackets:
 

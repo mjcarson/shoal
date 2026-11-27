@@ -131,7 +131,7 @@ takes it for one side as `AB_<side>_LEASE=true`.
 
 Measured on the lab's SSD leg with three copies on 2026-10-21 (`f100-ssd-rep3`, under
 `shoal-spike/results/stores-ab/`).
-- **The sides** ran one build, F101's commit (`21466829`), with `lease_reads` off (round) and on
+- **The sides** ran one build, F101's commit (`16d63291`), with `lease_reads` off (round) and on
   (lease).
 - **The captures** ran in the order round, lease, lease, round, each on devices made fresh, with
   F95's arms: small reads at five depths.

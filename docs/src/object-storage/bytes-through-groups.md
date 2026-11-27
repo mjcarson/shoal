@@ -199,7 +199,7 @@ ones. After every leg at a size it takes the cluster down, trims every device, a
   `e2scrub_all` timer held; both were put back afterwards, `powersave` on europa and `schedutil`
   on the Zen1 hosts. No other shoal unit ran on any host.
 - **One `znver1` build** of both programs, rustc 1.100.0-nightly (2026-09-04), kernel 7.0.0-34 on
-  all three hosts, the glommio fork at `f4643f7`. The tree was `7345cfa` with the spike
+  all three hosts, the glommio fork at `f4643f7`. The tree was `5bf78c3` with the spike
   uncommitted, as `x3-facts.txt` says.
 - europa is also the development host, and nothing else heavy ran on it during the rounds.
 

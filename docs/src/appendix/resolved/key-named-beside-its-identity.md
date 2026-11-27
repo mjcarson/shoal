@@ -25,7 +25,7 @@ that could tell the two keys apart. An insert was refused only because it carrie
 
 ## Evidence
 
-**Reproduced before the fix** (51027118), with the frozen colliding pair (`COLLIDING`, two days of sensor 7) on a
+**Reproduced before the fix** (650fa1eb), with the frozen colliding pair (`COLLIDING`, two days of sensor 7) on a
 standalone node. The row reports every query of the refused key before it judges, resident, after the first key was
 evicted and archived, and after a restart:
 

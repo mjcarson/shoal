@@ -29,10 +29,10 @@ and no run said so (277). Filed and fixed in one change.
 
 ## Evidence
 
-- **276: established by reading the source**, the match at `orchestrate.rs:764-767` at `e440bb07`.
+- **276: established by reading the source**, the match at `orchestrate.rs:764-767` at `c9620746`.
   Not reproduced on a node: the mapping is one line between the spec and the driver's constructor,
   and no test reached it.
-- **277: reproduced** against the tree before the fix (`e440bb07`), by a test written for it and
+- **277: reproduced** against the tree before the fix (`c9620746`), by a test written for it and
   kept out of the tree (`target/lab/stores/repro`). It put to a node of `bench_dataset`'s images,
   whose description holds 400 objects, half of them preloaded, at eight in flight for four
   seconds:

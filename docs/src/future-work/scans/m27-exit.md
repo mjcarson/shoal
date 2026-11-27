@@ -91,7 +91,7 @@ The predictions were written before any run
   cell beside `Series`, a stream's values by sequence, `#[shoal(partition, place)] stream`, `#[shoal(partition, order)]
   seq` and `#[shoal(cover)] value`, `spread = 4`, so each stream's partitions lie over four tablets. The driver is the
   bench's, `m27 bench run` on europa, its ordered reads a client's through its pages
-  ([F168](../../features/bench-ordered-scans.md)). One znver1 build at `1bb9593c` in a clean worktree (`m27-node`
+  ([F168](../../features/bench-ordered-scans.md)). One znver1 build at `eb629510` in a clean worktree (`m27-node`
   sha256 `e2fb0b81…1ce137b`, `m27` `e0d93fc3…20f79cef`). The script is
   [m27-exit-lab.sh](../../../../shoal-spike-scan/results/m27-exit-lab.sh) and the tables come from
   [m27-exit-report.py](../../../../shoal-spike-scan/results/m27-exit-report.py).
@@ -103,16 +103,16 @@ The predictions were written before any run
 
 | Run, 2026-11-22 (UTC) | The product | Legs | Records |
 | --- | --- | --- | --- |
-| First, 10:08 to 11:49 | `26323684`, driver `10b04e5f` | writes, mixes, timed; the pages leg failed on its mixed layout (items 443, 444) | [x21](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/x21), [report](../../../../shoal-spike-scan/results/m27-exit/report.md); the failed pages in [first-pages](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/first-pages) |
-| Pages, 13:21 to 18:33 | `3b4d4916`, items 443 and 444 fixed, driver `2219bc48` | pages, four layouts | `x21/<host>/pages-*` |
-| Titan's A/B, 18:38 to 18:42 | `d829d743` against `3b4d4916` | the reference cell, three arms, eight rounds | [m27-ab](../../../../shoal-spike-scan/results/m27-ab/3b4d4916) |
-| The SSD layout again, 18:58 to 19:29 | `1bb9593c`, item 447 fixed, driver `bdb43c53` | pages, the SSD layout | [pages-ssd](../../../../shoal-spike-scan/results/m27-exit/pages-ssd), [report](../../../../shoal-spike-scan/results/m27-exit/pages-ssd/report.md) |
-| The side cluster's quick pass, 19:32 to 20:02 | `1bb9593c` | one round, short arms | not kept |
-| The side cluster's rounds, 20:07 to 22:52 | `1bb9593c` | four rounds | [captures](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/captures), [side-report.md](../../../../shoal-spike-scan/results/m27-exit/side-report.md) |
+| First, 10:08 to 11:49 | `8e9bcfde`, driver `10b04e5f` | writes, mixes, timed; the pages leg failed on its mixed layout (items 443, 444) | [x21](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/x21), [report](../../../../shoal-spike-scan/results/m27-exit/report.md); the failed pages in [first-pages](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/first-pages) |
+| Pages, 13:21 to 18:33 | `ac512536`, items 443 and 444 fixed, driver `2219bc48` | pages, four layouts | `x21/<host>/pages-*` |
+| Titan's A/B, 18:38 to 18:42 | `a26fb208` against `ac512536` | the reference cell, three arms, eight rounds | [m27-ab](../../../../shoal-spike-scan/results/m27-ab/3b4d4916) |
+| The SSD layout again, 18:58 to 19:29 | `eb629510`, item 447 fixed, driver `bdb43c53` | pages, the SSD layout | [pages-ssd](../../../../shoal-spike-scan/results/m27-exit/pages-ssd), [report](../../../../shoal-spike-scan/results/m27-exit/pages-ssd/report.md) |
+| The side cluster's quick pass, 19:32 to 20:02 | `eb629510` | one round, short arms | not kept |
+| The side cluster's rounds, 20:07 to 22:52 | `eb629510` | four rounds | [captures](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-exit/captures), [side-report.md](../../../../shoal-spike-scan/results/m27-exit/side-report.md) |
 
 The writes legs are the first run's: X21's sides rotated by round, eight rounds of `insert100` and `insert256`, four of
 `rw50` and `update100`, every arm a 10 s warmup and a 30 s window. The pages leg's SSD layout is the run on item 447's
-fix, which changes only how an index's runs merge; its other three layouts are the run at `3b4d4916`.
+fix, which changes only how an index's runs merge; its other three layouts are the run at `ac512536`.
 
 **The side cluster's rounds**, each on a cluster bootstrapped fresh and destroyed after:
 
@@ -205,7 +205,7 @@ read 57,666 to 61,357 entries a second, the SSD busy 44% to 46% of the arm ([ite
 Every archived page here ran after the driver's check, which reads 50 sensors' whole rows a partition at a time and so
 teaches the device its cost. Europa's Optane reads an index page fast enough that the share leaves it 54,370.
 
-Titan's SSD layout held 51 to 60 runs at the run at `3b4d4916`, where europa's held 15 to 20: a commit landing under a
+Titan's SSD layout held 51 to 60 runs at the run at `ac512536`, where europa's held 15 to 20: a commit landing under a
 merge stranded runs no merge took again ([Resolved #447](../../appendix/resolved/order-index-merges-strand-no-run.md)).
 On the fix it held 14 or 15 and europa's 13, and its covering page read 8.8 index pages where it had read 45.
 
@@ -296,7 +296,7 @@ member that answered it, and a client's page is given no time).
 ## The reference cell before and after
 
 Titan, the Zen1 host (Ryzen Embedded V1756B), under the `performance` governor: `shoal-workload` built for znver1 at the
-commit before M27 took the index up (`d829d743`) and at the exit's (`3b4d4916`), each arm eight rounds, the first side
+commit before M27 took the index up (`a26fb208`) and at the exit's (`ac512536`), each arm eight rounds, the first side
 alternating, as M24's and M26's were ([m24-ab-host.sh](../../../../shoal-spike-scan/results/m24-ab-host.sh)). Item 447's
 fix after it changes only a declared table's merges, which no arm here has.
 
@@ -350,11 +350,11 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 
 | Item | What | Where it stands |
 | --- | --- | --- |
-| [443](../../appendix/resolved/ordered-index-paced-by-its-own-device.md) | An ordered page's index reads were paced by its archives' device | Resolved at `3b4d4916` |
-| [444](../../appendix/resolved/ordered-page-ends-short-when-paced.md) | An ordered page of whole rows never ended short for its device | Resolved at `3b4d4916` |
+| [443](../../appendix/resolved/ordered-index-paced-by-its-own-device.md) | An ordered page's index reads were paced by its archives' device | Resolved at `ac512536` |
+| [444](../../appendix/resolved/ordered-page-ends-short-when-paced.md) | An ordered page of whole rows never ended short for its device | Resolved at `ac512536` |
 | [445](../../appendix/resolved/scan-map-reads-paced-by-their-device.md) | A scan's reads of its table's map are paced by its archives' device | ~~Open, Low~~ Resolved before the exit again: a page's map reads take their map's own device's pace |
 | [446](../../appendix/resolved/scans-served-in-turn.md) | One principal's scans past a shard's places can starve | ~~Open, Medium, reproduced and its test ignored~~ Resolved before the exit again: a scan gives a free place way to another of its principal's that waited longer |
-| [447](../../appendix/resolved/order-index-merges-strand-no-run.md) | A commit landing under an order index's merge stranded runs | Resolved at `1bb9593c` |
+| [447](../../appendix/resolved/order-index-merges-strand-no-run.md) | A commit landing under an order index's merge stranded runs | Resolved at `eb629510` |
 | [448](../../appendix/resolved/order-index-merges-a-level-at-once.md) | An order index merges one stretch at a time, so commits pile up past a manifest's 256 runs | ~~Open, High, modelled~~ Resolved before the exit again: one merge a level at once, and a commit at a full manifest waits |
 | [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) | A device's cost a byte is taught by a lone small record's read, the index's reads teach nothing, and it holds every later scan | ~~Open, Medium~~ Resolved before the exit again: a read charged and taught the pages it reads, at least 4 KiB each, and the index's reads holding places |
 | [450](../../appendix/resolved/ordered-index-steps-counted.md) | An ordered page of entries is counted in no scan class's pages or steps | ~~Open, Low~~ Resolved before the exit again: a page of entries one of its class's pages, and each hold of its core by a step of its index a step of a kind of its own; its timing found [item 455](../../appendix/resolved/ordered-chunks-placed-apart.md) |
@@ -362,7 +362,7 @@ the share pays for: 1,315 a second against 20,000. Its entries half held after a
 | [455](../../appendix/resolved/ordered-chunks-placed-apart.md) | An ordered page of entries' index step that places a chunk can hold its core past 100 µs | Found by item 450's timing; resolved before the exit again: each chunk placed in a step of its own after the core is offered up, its root serialized into a buffer reserved at its size |
 | [461](../../appendix/resolved/ordered-entries-handed-out-in-place.md) | An ordered page of entries' step of 256 entries can hold its core past 100 µs on its own cpu | ~~Open, Low on europa: found by item 455's attribution, a step's own work at most once a read~~ Resolved before the exit again: a step's entries copied back to back into its chunk's kept buffers and the page's place taken once a step, a step's own cpu about halved on europa |
 | [462](../../appendix/resolved/ordered-range-copy-held-to-its-answer.md) | A pool's first ordered range read can hold its core past 100 µs on its own cpu | ~~Open, Low on europa: found by item 461's attribution, a range read's own work in a run's first read, twice in 24 reads~~ Resolved before the exit again: a range's copy of each delta map held to what it can answer, a fifth of what it copied, and a page's range read and chunks kept by its shard from page to page |
-| [463](../../appendix/resolved/scan-turn-after-asking-again.md) | A principal's new scan gives its place way to its own shed scans that never ask again | ~~Open, Medium: a regression of Resolved #446, found by Resolved #461's workspace run, `one_principals_waits_never_take_every_waiting_place` failing alone 6 of 20 runs at `bf6ecd17`~~ Resolved before the exit again: a scan holds a turn only once it has asked again since it was first shed |
+| [463](../../appendix/resolved/scan-turn-after-asking-again.md) | A principal's new scan gives its place way to its own shed scans that never ask again | ~~Open, Medium: a regression of Resolved #446, found by Resolved #461's workspace run, `one_principals_waits_never_take_every_waiting_place` failing alone 6 of 20 runs at `b37d9285`~~ Resolved before the exit again: a scan holds a turn only once it has asked again since it was first shed |
 
 [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone), an ordered page
 of whole rows walking each partition alone, was measured here for the first time.
@@ -417,7 +417,7 @@ M27 is delivered. These are put to the user:
 - **One cluster, one declared table, one row size**: `Series`' rows are about 150 bytes, the worst case for a cost
   learned a record at a time, and its 64 streams of 65,536 sequences a read of whole rows could not finish beside the
   cell.
-- **The writes legs ran on `26323684`**, before items 443, 444 and 447 were fixed. None of the three touches a write's
+- **The writes legs ran on `8e9bcfde`**, before items 443, 444 and 447 were fixed. None of the three touches a write's
   apply or a commit, and 447 only which runs a merge takes: the writes legs' indexes held at most 1 to 8 runs over an
   arm's 40 s, where titan's pages leg's index, loaded far longer, held 51 to 60.
 - **The writes report's delta peak is negative** (`-32.1` and `-85.9` MiB on europa's `on`): a lab figure's bug, its

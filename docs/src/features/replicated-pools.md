@@ -466,8 +466,8 @@ for its runs, which the provenance records as `governor_ran`.
   15 seconds measured after three of warmup, four runs, half of 64 seeded objects preloaded. The
   pool's threshold is its default 16 KiB, so every object from 64 KiB up is stripes. Every
   acknowledged put was read back, and none was lost or misread.
-- **Which commit.** The put and get legs and the paced capture ran at `4566a64`, the patch leg at
-  `6046094`, and the streaming put at `6046094`. `6046094` changed only writes in place
+- **Which commit.** The put and get legs and the paced capture ran at `a0aacf8`, the patch leg at
+  `74d1b5f`, and the streaming put at `74d1b5f`. `74d1b5f` changed only writes in place
   ([Resolved #239, #240](../appendix/resolved/record-bases.md)), which those legs do not make.
   Four defects the lab found were fixed before these figures were taken; they are listed below.
 
@@ -558,7 +558,7 @@ since europa drives and holds a copy. Over loopback a 1 MiB get is 2.1 GB/s.
 
 #### A streaming put
 
-One put of 1 GiB at a time, two runs of 45 seconds after 15 of warmup, at `6046094`
+One put of 1 GiB at a time, two runs of 45 seconds after 15 of warmup, at `74d1b5f`
 (`f86-stream-three-6046094`, `f86-stream-loop-6046094`):
 
 | Leg | A put took, s | A put's rate, MiB/s | Device bytes a byte, all hosts (a host) | What was busy |
@@ -653,7 +653,7 @@ The bench also gained the pool devices in its counters.
 
 #### The tmdb cluster at the commit
 
-The tmdb cluster was destroyed and bootstrapped afresh at `eb61fa6` (`tmdb-dataset-loader
+The tmdb cluster was destroyed and bootstrapped afresh at `ffe2559` (`tmdb-dataset-loader
 destroy`, then `bootstrap -i tmdb_cluster.yaml`), its inventory now setting `small_writes: 64KiB`
 on `fast`. The bootstrap activated wire 9 itself. `tmdb-dataset-loader stripes`, the check F86
 adds to the loader, put three posters past the threshold through each member: 20,000 bytes, 1 MiB,
@@ -663,7 +663,7 @@ and 9 MiB and eleven bytes. It read all nine back whole through every member at 
 1,188,548 movies, 186 queries retried after `NotLeader` in the first seconds of the leads, and its
 read-back found all 10,073 movies it sampled; a second load over them wrote the same.
 
-Once the lab's four fixes were in, the cluster was upgraded to `6046094` one node at a time
+Once the lab's four fixes were in, the cluster was upgraded to `74d1b5f` one node at a time
 (`tmdb-dataset-loader upgrade`), each node back and caught up before the next, wire 9 kept. Then:
 
 - `stripes` passed again, every poster read back whole through every member at both levels;

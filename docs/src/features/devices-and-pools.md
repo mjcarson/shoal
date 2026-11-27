@@ -696,7 +696,7 @@ of every device's domains keeps an era a device, 135 bytes each at lab-2.
 
 ### On the lab
 
-Taken after `ebdc8c9` on `tmdb_cluster.yaml`'s hosts: europa (Ryzen 9 7945HX, its tables and its
+Taken after `33afe3e` on `tmdb_cluster.yaml`'s hosts: europa (Ryzen 9 7945HX, its tables and its
 device on an Optane with XFS) and titan and hyperion (Ryzen Embedded V1756B, their tables on the
 970 EVO's root volume and their devices on the XFS volume beside it). Nodes and the Zen1 harnesses
 were built for znver1, europa's harness natively.
@@ -768,7 +768,7 @@ whole 1 MiB chunks staged and applied on that executor by `object-load`. The exe
 its blocking pool and the load's driver on cpu 0, the shards on cpus 2 and 4 and the client on 6
 and 7, as the first round's thread listing showed. Two legs: the device XFS on a memory-backed
 null_blk of its own (**judged**, by S15's 1.25×), and a directory on the XFS volume of the 970 EVO
-the tables are on (**labelled**, since the two share a disk). The binary was built at `ebdc8c9`; the
+the tables are on (**labelled**, since the two share a disk). The binary was built at `33afe3e`; the
 run's facts say "uncommitted" for the inventory and documentation edits beside it, none compiled.
 The report is `shoal-spike/results/object-load-report.md`, from `object-load/raw/`.
 

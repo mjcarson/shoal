@@ -130,7 +130,7 @@ semantics need, in a buffer that is already there.
 
 On the lab the benchmark is O154's own: the long `Big` captures a 10,000 by the part that held them,
 beside the cell's inserts a second, on M23's side cluster, six side-rounds a side in the order A B B A
-(2026-11-08, `b0fe6516` against `382f2c19`, the Zen1 hosts at `performance`,
+(2026-11-08, `535837d8` against `270a1000`, the Zen1 hosts at `performance`,
 `shoal-spike-scan/results/o154/`). Summed over each side's rounds of `Big` scanned alone:
 
 | Zen1 hosts | Before | After |

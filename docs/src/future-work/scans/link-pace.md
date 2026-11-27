@@ -74,7 +74,7 @@ whose output lands beside the predictions in
 
 ## The sweep
 
-**Run 2026-11-13, 02:59 to 06:03 UTC**, four rounds and 40 arms at `d24c0777`:
+**Run 2026-11-13, 02:59 to 06:03 UTC**, four rounds and 40 arms at `5b5feacb`:
 
 - every scan handed out every row once (32 of 32);
 - no cell operation failed;
@@ -384,7 +384,7 @@ get through, and the higher the cell's inserts.
 
 ### The map in memory: the cause shown
 
-**Run 2026-11-13, 23:35, to 2026-11-14, 00:43 UTC**, three rounds of a spike build (branch `i392-spike`, `05d92122`,
+**Run 2026-11-13, 23:35, to 2026-11-14, 00:43 UTC**, three rounds of a spike build (branch `i392-spike`, `81e0d451`,
 never merged) whose runs read every page into memory at open when the node's environment names
 `SHOAL_SPIKE_RUNS_IN_MEMORY=1`, and whose cursors read from there: a scan does all its work and reads none of its map
 from the device. Each arm traced; the switch decided with the user to be built only as a test of the cause, before item
@@ -423,7 +423,7 @@ part holds W7's budget with it is the next rounds', on the lab.~~
 
 ### The fix on the lab
 
-**Run 2026-11-14, 01:31 to 02:24 UTC**, three rounds of the stage-profile node built at the fix (`fad49b35`): the 25% scan
+**Run 2026-11-14, 01:31 to 02:24 UTC**, three rounds of the stage-profile node built at the fix (`947b09ea`): the 25% scan
 and the cell alone, each traced, and the untraced control
 ([the predictions](../../../../shoal-spike-scan/results/item-391/predictions.md)).
 
@@ -483,7 +483,7 @@ cured, as M24's exit again.~~
 **Run 2026-11-14, 04:36 to 08:38 UTC**: eight rounds and 64 arms (`CONFIRM=1`).
 
 - **What ran:** M24's exit's resident half again, at the default share, a quarter of titan's gigabit.
-- **The node:** item 392's fix (`fad49b35`), built as the product is, with no profiling feature.
+- **The node:** item 392's fix (`947b09ea`), built as the product is, with no profiling feature.
 - **Every round**, its arms' order alternating by round:
   - the cell beside a resident scan in rows, and in partitions;
   - the control;
@@ -539,7 +539,7 @@ twin, and the archived arms within. Item 391 is resolved
 
 ## The slice again, after item 392
 
-**Run 2026-11-14, 08:50 to 10:21 UTC**: four rounds and 16 arms (`PACE_ONLY=1`), on the confirmation's build (`f01ab412`).
+**Run 2026-11-14, 08:50 to 10:21 UTC**: four rounds and 16 arms (`PACE_ONLY=1`), on the confirmation's build (`30060d29`).
 The user decided that [O179](../../appendix/optimizations.md#o179-a-shard-holds-its-cpu-through-its-eevdf-slice-while-the-io-wq-worker-running-its-fdatasync-waits)'s
 slice is measured again once item 392 is fixed, since the first test ran with the scan still reading its map from the
 device. Each arm was a node made fresh and loaded, every arm but the control traced as the slice test's were:

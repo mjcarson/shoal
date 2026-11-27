@@ -104,10 +104,10 @@ under `shoal-spike/results/stores-ab/`), on two legs:
 
 How it was run:
 - **Three builds**, each side a clean worktree at its commit with its node built in it:
-  - *before*, F104's commit (`628c3681`), the build [F103's run](plaintext-peer-lanes.md#performance)
+  - *before*, F104's commit (`2b00f825`), the build [F103's run](plaintext-peer-lanes.md#performance)
     measured;
-  - *F105*, this feature's commit (`958742ba`);
-  - *F106*, the commit of [F106](lane-copies.md)'s stage half (`f80e0da4`), which carries both.
+  - *F105*, this feature's commit (`a2ea8bda`);
+  - *F106*, the commit of [F106](lane-copies.md)'s stage half (`b9972fa4`), which carries both.
 - **The arms** are the comparison's gets and puts at 64 KiB and 1 MiB, one in flight and sixteen.
 - **The order of the captures** was before, F105, F106, F106, F105, before, each on devices made
   fresh.

@@ -313,7 +313,7 @@ the holds they remove, what rows encoded on the shard cost against walked partit
 
 ### What was run
 
-The spike branch at `93bccc7c` adds a switch, `SHOAL_SPIKE_PAGE=plan`: a scan's page plans its
+The spike branch at `8a8a2247` adds a switch, `SHOAL_SPIKE_PAGE=plan`: a scan's page plans its
 resident partitions on the loop, noting each key, whether it is an overlay and the size the table
 counts for it, and copies nothing; the page's task then asks the loop for each planned partition as
 the merge reaches it, and the loop encodes it in a step of its second inbox over a fresh lookup of

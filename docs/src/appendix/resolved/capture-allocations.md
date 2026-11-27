@@ -51,7 +51,7 @@ hyperion's NIC interrupt moved off the shards' cpus (`shoal-spike-scan/results/m
 steps were the steps' own work; `Big`'s long captures looked at 10 to 14 keys against every capture's 9,
 at 160 to 200 µs of their own cpu, none faulted. The extra was in the part of a capture past its keys.
 
-**Its captures timed by their parts** (`47848b23`, six rounds, `results/m23-i353f/`, predictions written
+**Its captures timed by their parts** (`9696e6b3`, six rounds, `results/m23-i353f/`, predictions written
 first): by the part that took the most of each long capture, each part timed by the wall
 (`CaptureClock`), each long capture judged on its own cpu:
 
@@ -66,8 +66,8 @@ would set a long view apart was right.
 
 **The purge, tested** (two rounds, every node at `MIMALLOC_PURGE_DELAY=-1`, each node's environment read
 from `/proc`, `results/m23-i353f-purge/`), then **the decided delay of 100 ms** with the view taken
-apart (`0de7f3b5`, two rounds, `results/m23-i353f-view/` and `-view2/`), then **a capture allocating
-once** (`345e17dd`, two rounds, `results/m23-i353f-alloc/`), and **its confirmation** (`345e17dd`, six
+apart (`0347303a`, two rounds, `results/m23-i353f-view/` and `-view2/`), then **a capture allocating
+once** (`fd756814`, two rounds, `results/m23-i353f-alloc/`), and **its confirmation** (`fd756814`, six
 rounds, `results/m23-i353f-fixed/`), a 10,000 of the Zen1 hosts' `Big` captures:
 
 | Build | Rounds | Captures | Past 100 µs | Held by the plan | Held by the view | `Keyword`'s, Zen1 | europa's `Big` |
@@ -172,7 +172,7 @@ out, and every round records each node's environment (`env.txt`).
   35,992 summed over six rounds a side, not disjoint round by round.
 - **The cell reads faster without a scan since this fix's builds** ~~, and a scan of `Big` then costs
   it past W7's ten per cent~~. On the loaded drives, the cell's read p99 before a scan of `Big` fell
-  from 5.63–5.78 ms to 5.09–5.23 between `9a0dc4c8` and `345e17dd`. Those builds set this page's
+  from 5.63–5.78 ms to 5.09–5.23 between `d2996b59` and `fd756814`. Those builds set this page's
   purge delay and a capture's single allocations. Its p99 beside the scan stayed at 5.8, so the
   exit's rounds again read 1.14 times
   ([item 359](the-cells-own-climb.md)). That rise is the cell's own climb at that place in a capture,

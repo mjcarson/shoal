@@ -135,7 +135,7 @@ Three instances of every store on europa's Optane:
 
 ## Shoal measured again
 
-Shoal was measured a second time on 2026-10-25 and 26, alone and at `257592b3`, after the
+Shoal was measured a second time on 2026-10-25 and 26, alone and at `c0cb6f9a`, after the
 optimizations this comparison pointed to were built
 ([Optimizations the comparison points to](store-optimizations.md)). The other stores were not run
 again, and every verdict on this page sets Shoal's new captures beside theirs of 2026-10-18 and 19:
@@ -314,7 +314,7 @@ before anything.
 
 | Store | Version | Built | Processes | Endpoints |
 | --- | --- | --- | --- | --- |
-| Shoal | `32bb0ad9` for its first run, `257592b3` for its second | the tmdb node for `znver1`, its sha256 in each capture | a node a host: five shards and two object executors on titan and hyperion, six and two on europa, as `tmdb_cluster.yaml` | none: a client routes to each group's leader |
+| Shoal | `f1301e70` for its first run, `c0cb6f9a` for its second | the tmdb node for `znver1`, its sha256 in each capture | a node a host: five shards and two object executors on titan and hyperion, six and two on europa, as `tmdb_cluster.yaml` | none: a client routes to each group's leader |
 | Ceph | v20.2.0 | the release's image, `quay.io/ceph/ceph@sha256:1228c3d0…`, by cephadm | a mon and a mgr on europa; an OSD and an RGW on every host; the bucket's index and data pools made with 32 placement groups each, the autoscaler off for them; every RGW's frontend `beast port=8080 tcp_nodelay=1` | the three RGWs, port 8080 |
 | MinIO | RELEASE.2025-10-15T17-29-55Z | built from the archived repository's last tag (`9e49d5e`) with Go 1.24.8, since none of its binaries were published | a server a host, one drive each: one erasure set of three, its default parity EC:1 | the three servers |
 | RustFS | 1.0.3 | the release's `rustfs-linux-x86_64-gnu` zip, sha256 `0cb0924d…` | as MinIO, its default parity EC:1 | the three servers |

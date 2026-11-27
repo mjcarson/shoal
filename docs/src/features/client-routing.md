@@ -330,7 +330,7 @@ A difference counts only when the two sides' run intervals are disjoint. Hops a 
 members' own counters (`forwarded`, `proposals_hopped`, `barriers_hopped`), summed over the
 members, a ten second rate averaged from 15 seconds into the arm. **This is an A/B, not a capture.**
 
-**Routing, at `1ae254b`** (F74 with [Resolved #223](../appendix/resolved/leader-hints-lapse.md)),
+**Routing, at `084f615`** (F74 with [Resolved #223](../appendix/resolved/leader-hints-lapse.md)),
 reads at the table's default level, `One`:
 
 | Arm | Endpoints, ops/s median [range] | Topology | | p99, endpoints → topology | Hops/s, endpoints → topology |
@@ -353,16 +353,16 @@ within noise, as they should be: what routing costs a read is the planning, and 
 A read arm's hop figures are left out: they are the preload's proposal rate decaying through the
 ten second window, not reads, and no read was forwarded or asked a barrier on either side.
 
-The same pass at `77f37df`, F74 as first committed, agreed: writes 1.17× to 1.51×, every arm
+The same pass at `f7f6edd`, F74 as first committed, agreed: writes 1.17× to 1.51×, every arm
 disjoint, and reads within noise over eight rounds, the last four repeated because one routed
 round of the first four read 12 to 20% below its others, and wrote below them at a bundle of 64;
 across eight it sat inside both sides' spread.
 
-**Strong reads**, `read100` at `--read-level quorum`, four rounds at each commit. At `77f37df` a
+**Strong reads**, `read100` at `--read-level quorum`, four rounds at each commit. At `f7f6edd` a
 routed client still asked a barrier of another node for 38% of its reads at a bundle of one and 56
 to 57% at sixteen and sixty-four, against 60% through the endpoints: the leader hints its preload
 had learned were followed after the balancer had handed the leads back
-([Resolved #223](../appendix/resolved/leader-hints-lapse.md)). With hints lapsing, at `1ae254b`:
+([Resolved #223](../appendix/resolved/leader-hints-lapse.md)). With hints lapsing, at `084f615`:
 
 | Bundle | Endpoints, reads/s median [range] | Topology | | Barrier hops a read at the arm's last sample, endpoints → topology |
 | --- | ---: | ---: | --- | --- |
@@ -378,7 +378,7 @@ times its others at sixteen and sixty-four, and why is not established. Three ru
 bundle of 64, on both sides, met `QuorumUnavailable` with all three members up
 ([item 224](../appendix/known-issues.md#224-a-strong-read-on-a-healthy-cluster-under-load-is-refused-because-the-leaders-heartbeat-round-found-no-quorum)).
 
-**What the counters cost a node**, the commit before F74 (`62ff509`) against `77f37df`, both
+**What the counters cost a node**, the commit before F74 (`c62599f`) against `f7f6edd`, both
 through the endpoints, so the difference is the server's hop counters and leader hint and the
 client's planning of one run. Four rounds, `insert100` and `rw50` at bundles of 1 and 16, 10
 seconds of warm-up:

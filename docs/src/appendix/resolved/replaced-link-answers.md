@@ -29,7 +29,7 @@ for the node, by then the new one. The ids of the two links overlapped from the 
 ## Evidence
 
 **Reproduced** by `a_late_answer_from_a_replaced_link_completes_nothing`, written first and run on
-europa against `d84ea4c` before any of F84's changes to the network:
+europa against `994b581` before any of F84's changes to the network:
 
 - an RPC for group one is in flight on a link to an address nothing answers on;
 - the member's address changes, so the next RPC, for group two, goes on a new link;

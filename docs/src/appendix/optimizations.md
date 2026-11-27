@@ -4153,7 +4153,7 @@ Filed from F74, which deliberately never splits a query.
 | | |
 | --- | --- |
 | **Rank** | **low**: under one write in a hundred hopped on the lab, against three in five unrouted |
-| **Impact** | Measured by F74's lab A/B at `1ae254b`: routed writes hopped about 150 proposals a second at bundles of 16 and 440 at 64, where at `77f37df`, before hints lapsed, they hopped about 50. A lead the balancer cannot hand back under writes stays away; its hint lapses every five seconds ([Resolved #223](resolved/leader-hints-lapse.md)), and every bundle planned before the next hop's answer returns goes to the preferred leader and hops. No throughput difference between the two commits was established |
+| **Impact** | Measured by F74's lab A/B at `084f615`: routed writes hopped about 150 proposals a second at bundles of 16 and 440 at 64, where at `f7f6edd`, before hints lapsed, they hopped about 50. A lead the balancer cannot hand back under writes stays away; its hint lapses every five seconds ([Resolved #223](resolved/leader-hints-lapse.md)), and every bundle planned before the next hop's answer returns goes to the preferred leader and hops. No throughput difference between the two commits was established |
 | **Difficulty** | S: follow a write's hint without the lapse, and keep the lapse for strong reads, which nothing else corrects; and follow a hint only to a member that holds the tablet, so a hint naming a former holder cannot send writes to be forwarded for good |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
@@ -4344,7 +4344,7 @@ and write so a destination serves no request it did not already serve.
 | | |
 | --- | --- |
 | **Rank** | **watch** until a pool of more placement groups than the lab's moves |
-| **Impact** | ~~Measured in the fixture only~~ On the lab, these commits are what a failed device's moves wait for: under `rw50` at two in flight, about 2,700 placement groups moved in 3.4 to 4.8 minutes, while each move's own work, its begin to its switch, took 30 to 120 ms at the median and under a second at the most ([F88](../features/recovery-and-moves.md#on-the-lab), `1220ff0`). The control leader's node, europa, finished its share in one to two and a half minutes; titan and hyperion moved 1.8 to 2.7 groups a second each to the end, and their admissions and frees that took over 250 ms, thousands a run, took 0.76 to 3.5 s at the median and up to 6.2 s, against 0.27 s for the leader's own. With nothing written beside the moves, 256 MiB objects read one at a time, the same members' took 0.36 to 0.47 s, they moved 9 to 11 groups a second, and the device's groups settled in 90 s. Why a member's proposal through the leader slows so under a write load is not established; the followers' control logs share their device with the tables' WAL. In the fixture: a failed device's two thousand placement groups, most of them empty, moved in about a minute alone, sixteen at a time onto the device that took them, and in more than three beside the suite's other clusters at six threads, which `move_serves_reads_and_writes_throughout` found at its first deadline ([F88](../features/recovery-and-moves.md#performance)). Each move is admitted and freed by a commit of the control group, `AdmitMove` and `MoveDone`, beside its tablet group's begin and switch; ~~every one moves the topology version, so each map is pushed again to every shard of the cluster~~ since [Resolved #243](resolved/move-slots-on-the-map.md) neither moves the topology version, and an admission is asked for only where the applied slots leave room, so a refusal is no longer a commit. A device of a pool with many groups a tablet moves tens of thousands |
+| **Impact** | ~~Measured in the fixture only~~ On the lab, these commits are what a failed device's moves wait for: under `rw50` at two in flight, about 2,700 placement groups moved in 3.4 to 4.8 minutes, while each move's own work, its begin to its switch, took 30 to 120 ms at the median and under a second at the most ([F88](../features/recovery-and-moves.md#on-the-lab), `3bb30b7`). The control leader's node, europa, finished its share in one to two and a half minutes; titan and hyperion moved 1.8 to 2.7 groups a second each to the end, and their admissions and frees that took over 250 ms, thousands a run, took 0.76 to 3.5 s at the median and up to 6.2 s, against 0.27 s for the leader's own. With nothing written beside the moves, 256 MiB objects read one at a time, the same members' took 0.36 to 0.47 s, they moved 9 to 11 groups a second, and the device's groups settled in 90 s. Why a member's proposal through the leader slows so under a write load is not established; the followers' control logs share their device with the tables' WAL. In the fixture: a failed device's two thousand placement groups, most of them empty, moved in about a minute alone, sixteen at a time onto the device that took them, and in more than three beside the suite's other clusters at six threads, which `move_serves_reads_and_writes_throughout` found at its first deadline ([F88](../features/recovery-and-moves.md#performance)). Each move is admitted and freed by a commit of the control group, `AdmitMove` and `MoveDone`, beside its tablet group's begin and switch; ~~every one moves the topology version, so each map is pushed again to every shard of the cluster~~ since [Resolved #243](resolved/move-slots-on-the-map.md) neither moves the topology version, and an admission is asked for only where the applied slots leave room, so a refusal is no longer a commit. A device of a pool with many groups a tablet moves tens of thousands |
 | **Difficulty** | S to M. Admit a batch of a group leader's moves in one command, and free them in one as they finish |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
@@ -4359,7 +4359,7 @@ Filed from [F88](../features/recovery-and-moves.md).
 | | |
 | --- | --- |
 | **Rank** | **watch** until a pool's stale positions are read beside its foreground on a busier lab |
-| **Impact** | Measured on the lab, not apart: under `rw50` at 1 MiB, two in flight, ~~a pool held 500 to 1,250 stale positions in the steady arm with no device failed and nothing moving~~ a pool held 915 stale positions when a failed device's moves settled and 1,254 two and a half minutes later, while 46 were rebuilt (`pools`, 2026-10-15, at `baf6335`; that sentence misread the run, whose device had failed). The same engine's other runs of the arm ended at 0, 1, 1 and 238 and falling, and its steady arms held none at any poll ([item 247](known-issues.md#247-a-failed-devices-pool-gathered-stale-positions-after-its-moves-settled)). A put that has `k + f` holders waits `straggler_wait`, 200 ms, for the others and marks a slower one missed ([F86](../features/replicated-pools.md#a-put-past-the-threshold)), so every stripe a slow holder was late for is a whole chunk a rebuild later copies through the same busy slices, in their idle time ([F88](../features/recovery-and-moves.md#budgets)). On 1 GbE a 1 MiB piece behind two others is about 20 ms, and a slice behind the moves of a failed device far more |
+| **Impact** | Measured on the lab, not apart: under `rw50` at 1 MiB, two in flight, ~~a pool held 500 to 1,250 stale positions in the steady arm with no device failed and nothing moving~~ a pool held 915 stale positions when a failed device's moves settled and 1,254 two and a half minutes later, while 46 were rebuilt (`pools`, 2026-10-15, at `422c58a`; that sentence misread the run, whose device had failed). The same engine's other runs of the arm ended at 0, 1, 1 and 238 and falling, and its steady arms held none at any poll ([item 247](known-issues.md#247-a-failed-devices-pool-gathered-stale-positions-after-its-moves-settled)). A put that has `k + f` holders waits `straggler_wait`, 200 ms, for the others and marks a slower one missed ([F86](../features/replicated-pools.md#a-put-past-the-threshold)), so every stripe a slow holder was late for is a whole chunk a rebuild later copies through the same busy slices, in their idle time ([F88](../features/recovery-and-moves.md#budgets)). On 1 GbE a 1 MiB piece behind two others is about 20 ms, and a slice behind the moves of a failed device far more |
 | **Difficulty** | S to M. A straggler wait scaled by the piece's bytes over the link's rate, or a holder that answered its stage given until its write is durable before it is marked |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
@@ -4375,7 +4375,7 @@ explain.
 | | |
 | --- | --- |
 | **Rank** | ~~**watch** until M20, whose grace says when a replaced object's stripes need no copies~~ **acted on in part** by [F92](../features/reclamation-and-device-lifecycle.md#a-retired-object): a reclaimed object's rows are tombstoned and deleted past its grace, which takes its stripes out of the record; inside the grace they are still rebuilt, and dropping them sooner is left |
-| **Impact** | Inferred from the lab, not counted: in each of `shoaladm bench`'s three `kill` runs, `rw50` at 1 MiB over 64 objects, the pool rebuilt 533 to 583 positions in the half minute after titan returned, the puts it missed while it was down ([F88](../features/recovery-and-moves.md#on-the-lab), `1220ff0`). A put replaces its object whole, and the replaced object's stripes and rows stay until M20 reclaims them, so their missed positions stay in the record; at most 64 of those rebuilds were of an object not replaced since. Under a load of overwrites, what a returning node copies grows with the writes it missed, not with the live data |
+| **Impact** | Inferred from the lab, not counted: in each of `shoaladm bench`'s three `kill` runs, `rw50` at 1 MiB over 64 objects, the pool rebuilt 533 to 583 positions in the half minute after titan returned, the puts it missed while it was down ([F88](../features/recovery-and-moves.md#on-the-lab), `3bb30b7`). A put replaces its object whole, and the replaced object's stripes and rows stay until M20 reclaims them, so their missed positions stay in the record; at most 64 of those rebuilds were of an object not replaced since. Under a load of overwrites, what a returning node copies grows with the writes it missed, not with the live data |
 | **Difficulty** | S, with M20. A rebuild of a stripe whose owner is retired and past its grace is dropped from the record instead of copied |
 | **Depends on** | M20's grace and retirement |
 | **Blocks** | nothing |
@@ -4653,7 +4653,7 @@ Filed from [F103](../features/plaintext-peer-lanes.md)'s run on the lab. A put a
 crosses several lanes in series, staging its chunks on their holders and replicating its commit,
 and between puts each lane is idle. The tail appears only across hosts, and only at one in flight.
 
-**Diagnosed in lab 3a (2026-10-24).** Item 304's build as kept (7154dbf2) ran on the SSD leg at 2+1,
+**Diagnosed in lab 3a (2026-10-24).** Item 304's build as kept (65cf7eb2) ran on the SSD leg at 2+1,
 its puts and gets at 64 KiB and 1 MiB, one and sixteen in flight.
 - Each side set every host's TCP for its captures and put it back after them (`AB_<side>_SYSCTL`).
 - Every bench connection's kernel state and every host's TCP counters were sampled each second beside
@@ -4872,7 +4872,7 @@ bootstrapped fresh at 6 GiB a node, the cell's first 100,000 rows preloaded, `rw
 bundle of one, each warmed 100 s past item 351's change of flush and measured 120 s, every member's own
 figures read each second).
 
-- **Which reads.** X16's 7.66 ms was its build's, at 4 GiB a node beside its other tables; by `4933602a`,
+- **Which reads.** X16's 7.66 ms was its build's, at 4 GiB a node beside its other tables; by `e82b68b8`,
   with items 338, 350, 353 and the rest in, the cell alone read at a p99 of 2.42 ms beside its inserts.
   Each member's own get p99 was 0.14 ms on europa and 0.45 to 0.49 ms on the Zen1 hosts, so the client's
   figure was not one member's.
@@ -5032,8 +5032,8 @@ several partitions holds its loop up to 64 KiB of them, as one large partition's
 rule needed one change, that a step its rows allowance ended teaches however few rows it took. In
 process, 200 one-row partitions take 7 steps where they took 200.
 
-**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`382f2c19`) against after
-(`d80b434b`), four rounds a side in the order A B B A A B B A, each a round's preload and its `Keyword`
+**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`270a1000`) against after
+(`ac47a329`), four rounds a side in the order A B B A A B B A, each a round's preload and its `Keyword`
 capture, the cell beside a full scan of `Keyword` written into by X16's paced stream, on a cluster
 bootstrapped fresh, the hosts at the `performance` governor (`KEYWORD_ONLY=1 AB_SIDES=1` in `m23-lab.sh`,
 `ab-report.py keyword`, `shoal-spike-scan/results/o145/`). Medians and ranges of the four, every member's
@@ -5122,7 +5122,7 @@ O147 figure would win, and `control` if they were not disjoint. If neither passe
 the cause of the loss be named, filed and brought to the user before any fix.
 
 **Measured** (2026-11-09 and 10) on the lab, the scans plan's rule for an A/B. All sides ran on one build,
-`35b4eb4d`, built for znver1. Each shard's io-wq workers and blocking thread were placed so:
+`0e2f7884`, built for znver1. Each shard's io-wq workers and blocking thread were placed so:
 
 | Side | Setting | Zen1 hosts, m23 | europa, m23 | Zen1 hosts, mixed | europa, mixed |
 | --- | --- | --- | --- | --- | --- |
@@ -5260,7 +5260,7 @@ three things held:
 If 40 MiB lost, the cause would be named and filed and the user asked before any fix.
 
 **Measured** (2026-11-09) on the lab, the scans plan's rule for an A/B. The sides were 10 MiB (A) against
-40 MiB (B), named in each side's inventory, on one build: `f2f10ae0`, whose engine is `64e75e32`'s, built
+40 MiB (B), named in each side's inventory, on one build: `95b91f4f`, whose engine is `0f061065`'s, built
 for znver1. Each leg ran four side-rounds a side in the order A B B A A B B A, each on a cluster bootstrapped
 fresh. The nodes had 6 GiB each, buffered WALs, and every host at the `performance` governor with its tmdb
 node stopped, put back after; every host matched its snapshot afterwards. The legs were
@@ -5368,8 +5368,8 @@ fault keeps (`CORRUPT <table> <key> kept`), and
 `a_plain_insert_over_a_corrupt_record_merges_without_reading_it` holds the new half
 ([Resolved #166](resolved/segment-compaction-corrupt-loop.md)).
 
-**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`34dd54e1`) against after
-(`b0fe6516`), four rounds a side in the order A B B A A B B A, each on a cluster bootstrapped fresh, the
+**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`d6610b09`) against after
+(`535837d8`), four rounds a side in the order A B B A A B B A, each on a cluster bootstrapped fresh, the
 Zen1 hosts at the `performance` governor (`REWRITE_ONLY=1` in `m23-lab.sh`, `ab-report.py rewrite`,
 `shoal-spike-scan/results/o150/`). A round preloads the first 100,000 rows of the rounds' cell, restarts
 so every row starts from its archives, then runs rw50 on the cell, whose feed inserts the same 100,000
@@ -5428,7 +5428,7 @@ same commits, the same commits a second as each writer's own (the ranges overlap
 direct's own (9.8 to 12.1 ms against 12.4 to 14.6). The cell and the mixed bench decide whether either becomes the
 default, which stays buffered unless both win.
 
-**The cell alone** (2026-11-09). F138's build (`3f87e3ff`) on both sides, side A's WALs buffered and side B's
+**The cell alone** (2026-11-09). F138's build (`1f38a298`) on both sides, side A's WALs buffered and side B's
 shared, eight side-rounds in the order A B B A A B B A. Each was a cluster bootstrapped fresh, the cell's first
 100,000 rows preloaded, then rw50 and insert100, each warmed 100 s past the drive's change of flush and measured
 120 s, every member's figures read each second (`CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_A_WAL=buffered
@@ -5457,7 +5457,7 @@ keeps every row it inserts and shared inserted twice as many. The NVMe's flushes
 from a copy of the lab script without its sampler beside it, so no round's sampler started. The bytes written are
 each capture's device counters. On the cell, shared wins on writes, and the mixed bench decides with it.
 
-**The mixed bench** (2026-11-09). F138's build (`3f87e3ff`) on both sides, eight side-rounds in the order A B B A A B B A. Each was a
+**The mixed bench** (2026-11-09). F138's build (`1f38a298`) on both sides, eight side-rounds in the order A B B A A B B A. Each was a
 TMDB side cluster on `tmdb_cluster.yaml`'s hosts, cores and commit delays, bootstrapped fresh in its side's
 mode, then the whole csv loaded (1,188,548 movies, about 55 s) and 120 s of the loader's `drive` at its
 default mix (gets 70, keywords 15, updates 10, inserts 5; eight workers, 128 queries each in flight), every
@@ -5530,8 +5530,8 @@ host, on seven in eight of the short steps that do not teach: since
 [F137](../features/encode-steps-together.md) most encode steps of small partitions teach, so it falls
 mostly on captures.
 
-**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`d80b434b`) against after
-(`44f7821a`), four rounds a side in the order A B B A A B B A, each a round's preload and its `Keyword`
+**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`ac47a329`) against after
+(`e7978d43`), four rounds a side in the order A B B A A B B A, each a round's preload and its `Keyword`
 capture, the cell beside a full scan of `Keyword` written into by X16's paced stream, on a cluster
 bootstrapped fresh, the hosts at the `performance` governor (`KEYWORD_ONLY=1 AB_SIDES=1` in `m23-lab.sh`,
 `ab-report.py keyword`, `shoal-spike-scan/results/o152/`). Medians and ranges of the four, every member's
@@ -5587,8 +5587,8 @@ by its owned keys, 21.3 ns on europa and 49.4 on titan, and finds them by name s
 `served_on` took a system call, a lock and an insert every object store request for two tests, 3.8 and
 18.6 ns, and is kept since only while `faults::track_served_on` asks for it, 0.2 and 0.4.
 
-**Measured** (2026-11-09) on the lab, the scans plan's rule for the box: A5's build (`728b53de`) against a
-spike of it with every candidate figure stubbed out (branch `o153-stubbed`, `79825501`, never merged). The
+**Measured** (2026-11-09) on the lab, the scans plan's rule for the box: A5's build (`10225859`) against a
+spike of it with every candidate figure stubbed out (branch `o153-stubbed`, `bd60ab6a`, never merged). The
 spike compiles to nothing a step's kernel counters (`getrusage` at a step's start and at a long one's stop),
 a capture's part clock, the query meter's arrival, answer and bytes, F99's round timings, item 291's apply
 waits and F41's strong read waits. A step's own cpu reads stay in both sides, since an encode step's cost a
@@ -5634,8 +5634,8 @@ its thread kept or are made with its first wave. In process, a capture and a sca
 and 4 allocations, 405 with 200 chained delta entries, make none warmed. A shared snapshot of the whole
 delta was not built: every compactor commit would have paid for it on the loop's thread.
 
-**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`b0fe6516`) against after
-(`382f2c19`), six rounds a side in the order A B B A A B B A A B B A, each a round's preload and its `Big`
+**Measured** (2026-11-08) on the lab, the scans plan's rule for the box: before (`535837d8`) against after
+(`270a1000`), six rounds a side in the order A B B A A B B A A B B A, each a round's preload and its `Big`
 capture on a cluster bootstrapped fresh, the hosts at the `performance` governor (`BIG_ONLY=1 AB_SIDES=1` in
 `m23-lab.sh`, `ab-report.py big`, `shoal-spike-scan/results/o154/`). Medians and ranges of the six:
 
@@ -5704,8 +5704,8 @@ back for longer, where F128 sized it so such a page hands out what it has soon).
 `a_scans_reads_on_a_device_are_raised_to_their_floor`; [F128](../features/device-time-pace.md)'s page carries the
 table and the limitation.
 
-**Measured with the floor** (2026-11-09) on the lab, the scans plan's rule for the box: A6's build (`aafc050f`)
-against A8's (`80587667`), which differ in the floor alone, every node's file naming `scans.device_reads: 2`. At
+**Measured with the floor** (2026-11-09) on the lab, the scans plan's rule for the box: A6's build (`d99f12ec`)
+against A8's (`9aaa9181`), which differ in the floor alone, every node's file naming `scans.device_reads: 2`. At
 four and more the two builds read alike, so two is the only setting the floor changes. Two rounds a side in the
 order A B B A, as the plan set this A/B, each a round's preload and its `Big` capture on a cluster bootstrapped
 fresh, every scan event cut at 420 s, the hosts at the `performance` governor (`BIG_ONLY=1 AB_SIDES=1
@@ -5771,7 +5771,7 @@ key, saves a fifth of its time; a range or a page, which seeks once and copies 6
 and loading a partition from its archive, which validates and builds every row and its key, saves a
 ninth, a sixth at the p99. The first run of the evicted arms (`runs-first/`) read 64 partitions 8,000
 times, so its warmup loaded every one and it timed resident reads: its evicted figures were the
-resident ones (fixed by `aac6ceb1`). Nothing here moves `Event`'s key or TMDB's: `Event` is the frozen
+resident ones (fixed by `1923f16a`). Nothing here moves `Event`'s key or TMDB's: `Event` is the frozen
 baseline's schema and TMDB's `MovieByKeyword.order` the lab cluster's lineage, so either move is a
 baseline decision for its owner to take, and this is the figure it would be taken on.
 
@@ -5788,7 +5788,7 @@ baseline decision for its owner to take, and this is the figure it would be take
 | **Benchmark** | A before and after on the lab, four rounds or more at the cell's mixture (`shoaladm bench run`, rw50 and read100), the units' environment the only difference, each member's resident set and rows kept in the capture beside the ops and the get p99, and the nodes at a `node_memory` their floor binds as well as at 4 GiB |
 
 **Measured** (2026-11-06) on the `m23` side cluster, the cell alone (`CELL_ONLY`,
-`shoal-spike-scan/results/found-o157/`): O158's build (`1b7e21cb`) both sides, side B's nodes started
+`shoal-spike-scan/results/found-o157/`): O158's build (`84ff8f79`) both sides, side B's nodes started
 with `MIMALLOC_ALLOW_LARGE_OS_PAGES=0` through a drop-in on their unit, read back from each node's
 environment; eight side-rounds in `A B B A A B B A` at 6 GiB a node, each a cluster bootstrapped fresh,
 the cell's first 100,000 rows preloaded, `rw50` and `read100` at a bundle of one, warmed 100 s and measured
@@ -5857,7 +5857,7 @@ workspace's `[patch.crates-io]`, never pushed.
 The same loopback run as #338's (three tmdb nodes on europa, 100,000 movies loaded and walked,
 `shoal-spike/results/o158/`), the build before against the build with it, jemalloc profiling every 128 MiB:
 
-| | Before (`c0b0aad6`) | After |
+| | Before (`67fb117d`) | After |
 | --- | --- | --- |
 | One node's live heap, loaded (sampled) | 0.85 GiB | 0.63 GiB |
 | `Engine::new`'s queues | 120.2 MiB | gone from the top 40 |
@@ -5872,8 +5872,8 @@ The same loopback run as #338's (three tmdb nodes on europa, 100,000 movies load
 (2026-11-05), the cell alone on the `m23` side cluster (`CELL_ONLY`, `shoal-spike-scan/results/found-o158/`):
 eight side-rounds in `A B B A A B B A`, each a cluster bootstrapped fresh at 6 GiB a node, the cell's
 first 100,000 rows preloaded, then `rw50` and `read100` at a bundle of one, each warmed 100 s past item
-351's change of flush and measured 120 s. Side A is the build before (`c0b0aad6`), side B this one
-(`1b7e21cb`). Every figure is the median of its four side-rounds, the range beside it; a difference is
+351's change of flush and measured 120 s. Side A is the build before (`67fb117d`), side B this one
+(`84ff8f79`). Every figure is the median of its four side-rounds, the range beside it; a difference is
 a result only where the ranges are disjoint.
 
 | | Before | After | After / before | Disjoint |
@@ -5897,7 +5897,7 @@ node's, nearly all of it in huge pages. Nothing the foreground does moved; every
 
 | | |
 | --- | --- |
-| **Rank** | ~~**to build** (2026-11-05), the user deciding on O140's attribution to fix both holds and A/B them on the lab~~ **applied** (2026-11-06, `bdd2958c`): both holds a step of a quarter of a millisecond at most on a Zen1 shard, where they were 16 and 4 ms, measured on the lab. Found by [O140](#o140-a-resident-reads-p99-beside-the-cells-inserts-is-six-times-scylladbs-on-the-same-hosts)'s attribution (2026-11-05) |
+| **Rank** | ~~**to build** (2026-11-05), the user deciding on O140's attribution to fix both holds and A/B them on the lab~~ **applied** (2026-11-06, `ab1558db`): both holds a step of a quarter of a millisecond at most on a Zen1 shard, where they were 16 and 4 ms, measured on the lab. Found by [O140](#o140-a-resident-reads-p99-beside-the-cells-inserts-is-six-times-scylladbs-on-the-same-hosts)'s attribution (2026-11-05) |
 | **Impact** | Profiled, on the lab, by `shoal-core`'s `loop-profile` build: two side-rounds of the cell alone on the `m23` side cluster (`shoal-spike-scan/results/found-o140/`). A shard's loop is idle 97 to 99% of the cell's `rw50`, and the two longest things that hold it are rare: a compacted segment (`ServerMsg::SegmentCompacted`), 15.7 to 16.1 ms at the mean and 32 ms at the p99 on the Zen1 hosts and 6.7 to 7.3 ms on europa, about 21 to 24 times a node in 120 s; and the evictable marking of its partitions (`ServerMsg::MarkEvictable`), 3.9 to 4.3 ms at the mean and 16 ms at the p99 on the Zen1 hosts. A read on that shard waits behind them, and the cell's read p999 beside its inserts is 3.3 to 4.4 ms against 0.57 to 0.61 ms with no inserts, its max 29 to 71 ms |
 | **Difficulty** | M. A segment's compaction moves the checkpoint of every group of its table, and `write_checkpoint` (`shoal-core/src/server/shard/groups.rs`) then builds the whole retry sidecar on the loop: every persistent group's remembered identities through its checkpoint, up to 4,096 a group (`remembered_through`), each walked through the retry table's `LruCache` (a heap node an identity), walked a second time for the group's floor (`retry_floor`), and the file and the sidecar cloned once more each to keep them; about 2.4 MB a shard on the lab's nodes. `mark_evictable` walks every partition the segment held in one step |
 | **Depends on** | nothing |
@@ -5905,7 +5905,7 @@ node's, nearly all of it in huge pages. Nothing the foreground does moved; every
 | **Tradeoff** | The sidecar is what a group's restart seeds its retry table from, and its crash safety is [Resolved #115](resolved/retry-sidecar-crash-window.md)'s: a group's entries must stay those through the checkpoint the file names beside them. A marking taken in steps leaves a partition unevictable for a few more messages |
 | **Benchmark** | The cell alone side against side on the lab (`CELL_ONLY`), both sides `loop-profile` builds with sub-marks inside the two handlers: each message kind's hold by member, and the read p99 and p999 beside the inserts |
 
-**Split first** (2026-11-06): side A of its A/B (`48173e91`) times the parts of both holds in a
+**Split first** (2026-11-06): side A of its A/B (`20ff80bc`) times the parts of both holds in a
 `loop-profile` build, one side-round of the cell alone (`shoal-spike-scan/results/found-o159a/`). On
 titan a compacted segment's 15.8 ms were 8.9 ms of capture (73,700 identities of 54 groups, every one in
 one of the 18 groups the segment moved, so reusing the groups whose checkpoint had not moved would have
@@ -5914,7 +5914,7 @@ checkpoints, and about 6 ms the sidecar's encoding, which ran inside the message
 `spawn_local` polls the task it spawns before it returns. A marking walked 8,800 partitions at the
 median, about 440 ns each.
 
-**Built** (2026-11-06, `bdd2958c`), the user deciding on the attribution to fix both holds:
+**Built** (2026-11-06, `ab1558db`), the user deciding on the attribution to fix both holds:
 
 - **A checkpoint write is its task's, a group a step.** The task yields first, so nothing is taken inside
   the message; then it reads each persistent group's checkpoint and entries in one borrow and yields
@@ -5928,8 +5928,8 @@ median, about 440 ns each.
   generation when its step runs.
 
 **On the lab** (2026-11-06, `shoal-spike-scan/results/found-o159/`): the cell alone on the `m23` side
-cluster, eight side-rounds in `A B B A A B B A`, both sides `loop-profile` builds, side A `48173e91`
-(its holds timed by their parts) and side B `bdd2958c`. The median of four side-rounds a side, the
+cluster, eight side-rounds in `A B B A A B B A`, both sides `loop-profile` builds, side A `20ff80bc`
+(its holds timed by their parts) and side B `ab1558db`. The median of four side-rounds a side, the
 range beside it.
 
 | | Side A | Side B | Disjoint |
@@ -6515,7 +6515,7 @@ that order, and every cut lands on a prefix of the step.
 
 **Measured in process** (2026-11-23) on europa, a standalone node on cpus 12 to 15 under `taskset`, every scan setting
 its default, by `what_an_ordered_page_of_whole_rows_costs` (`ordered_pages.rs`, ignored), each side's release build of
-the test at `12f7eaaf` and at this change. Four runs a side in ABBA order, two rounds, each run reading the sensor whole
+the test at `92da10e2` and at this change. Four runs a side in ABBA order, two rounds, each run reading the sensor whole
 through `client.ordered_rows` several times resident and then again after a restart that evicts every row. Medians and
 ranges are of every read, and every run's median was disjoint between the two sides:
 

@@ -139,7 +139,7 @@ it blocks, the evidence that settles it, and the direction preferred until then.
 
 #### Before M22: the contract agreed (2026-10-29)
 
-Recorded 2026-10-29, on the tree of the object store's squash (`4889279e`), before any scan code. The
+Recorded 2026-10-29, on the tree of the object store's squash (`9a5102fe`), before any scan code. The
 user was shown P20–P26 as [the contract](#the-contract) has them and agreed them as written: no
 property was changed, added or dropped. This settles the first of M22's three inputs
 ([the milestones](milestones.md#before-m22-the-contract-agreed)); the bench's scan kind and X16's

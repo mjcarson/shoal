@@ -31,7 +31,7 @@ Both counters were fed by walks alone.
 
 **Reproduced before the fix** by `an_ordered_page_of_entries_is_counted_with_its_index_steps`
 (`shoal/tests/ordered_steps.rs`, new), in a first form that asserted only the figures that existed, on the tree at
-`090c3192`. A standalone node holds two sensors' 200 days, sensor 2 less every seventh from day 3, and sensor 2 is read
+`bb80a240`. A standalone node holds two sensors' 200 days, sensor 2 less every seventh from day 3, and sensor 2 is read
 in ordered pages of 17 entries:
 
 ```text

@@ -48,7 +48,7 @@ before the page held anything.
 
 **Established by reproducing it.** `shoal/tests/scan_edges.rs` runs a standalone node in process with a
 scan budget of 2 MiB and every loop evicting what it has compacted, so partitions written before a start
-are read from their archives after it. On the tree before the fix (`f631775c`, 2026-11-07):
+are read from their archives after it. On the tree before the fix (`e3d45d69`, 2026-11-07):
 
 ```text
 test a_partition_no_scan_budget_holds_is_refused_by_name ... FAILED

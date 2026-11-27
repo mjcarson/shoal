@@ -72,7 +72,7 @@ in, and X6's record already said so.
 ## Evidence
 
 **Established by reproducing it on the lab** (`FALL_ONLY=1 sh shoal-spike-scan/results/m23-lab.sh
-start`, 2026-11-01, at `917e4939`, the exit's own build). The cell ran truly alone on a fresh
+start`, 2026-11-01, at `0c1cc96c`, the exit's own build). The cell ran truly alone on a fresh
 cluster, with no paced stream and no scan, in two arms of 200 s with 180 s of rest between them.
 Every host was sampled each second (`m23-fall-sample.sh`: each whole NVMe's counters, the host's cpu,
 every node thread's ticks), beside every member's own figures read each second (`x16 stats --json
@@ -156,7 +156,7 @@ with the reading in one state beside it.
 whose `falls` reads any captures for an arm whose windows straddle the fall, and says when a fall
 came in an arm's warmup.
 
-**Checked on the lab**, with one round of the exit's own under the warmup, at `917e4939`
+**Checked on the lab**, with one round of the exit's own under the warmup, at `0c1cc96c`
 ([shoal-spike-scan/results/m23-warm](../../../../shoal-spike-scan/results/m23-warm)). The cell's
 inserts fell inside the warmup, 78 s into the arm beside `Big` and 67 s into the arm beside
 `Keyword`. Neither measured window held a fall, and both held 1,260 to 1,350 inserts a second. W7's

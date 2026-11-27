@@ -39,7 +39,7 @@ also refused a holder that was merely behind, and on 1 GbE every holder of a lar
 ## Evidence
 
 **Reproduced** by `a_full_lane_holds_its_sender_until_the_holder_takes_its_bytes`, written first
-and run on europa against `0728387` with its last assertion, on a counter the fix adds, left out.
+and run on europa against `879d393` with its last assertion, on a counter the fix adds, left out.
 Two stores over loopback, the sender's lane bounded at two chunks and a little more, eight whole
 chunks sent back to back from the sender's executor as a put's pipeline sends them:
 

@@ -231,7 +231,7 @@ its neighbours go whole.
 
 Every answer now goes through the `Outbox`, so F73 is on every query's path, and it was compared
 before and after on the lab ([the procedure](../performance/benchmarking.md#before-and-after-on-the-lab)).
-The committed change (`09084c8`) was compared against `a12c91e`, the commit before it, both built
+The committed change (`e73ec33`) was compared against `b19e57e`, the commit before it, both built
 for `znver1` and run by `shoal-workload` on hyperion. The conditions:
 
 - hyperion: Zen1 V1756B, 4 cores and 8 threads, kernel 7.0.0-34, `performance` governor;

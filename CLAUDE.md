@@ -191,7 +191,7 @@ SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12-15 cargo test --release -p shoal --t
 # and F155 on the lab (2026-11-17): X19's listing again on F155's code with X19's driver carried over (branch
 # listing-fields-lab in target/lab/listing-fields/wt, never merged), every tablet of L1k, L16k and L64k walked a page a
 # tablet, whole and of fields alone, on titan and europa at the pace, four rounds in about half an hour; and a put's cost,
-# Shoal alone before (81e268cb) and after (af4efe55) on the SSD leg, about an hour and three quarters. F155's page has both
+# Shoal alone before (fb530c89) and after (344533aa) on the SSD leg, about an hour and three quarters. F155's page has both
 sh shoal-spike-scan/results/listing-fields-lab.sh snapshot && sh shoal-spike-scan/results/listing-fields-lab.sh build && sh shoal-spike-scan/results/listing-fields-lab.sh check
 QUICK=1 sh shoal-spike-scan/results/listing-fields-lab.sh start   # one round, a tenth of each bucket: every leg runs
 sh shoal-spike-scan/results/listing-fields-lab.sh start           # then status, fetch, verify
@@ -1053,7 +1053,7 @@ sh shoal-spike-scan/results/x17-lab.sh snapshot && sh shoal-spike-scan/results/x
 QUICK=1 sh shoal-spike-scan/results/x17-lab.sh start   # one round, a tenth of Big: every arm runs
 sh shoal-spike-scan/results/x17-lab.sh start           # then status, stop, fetch, verify
 CHURN_ONLY=1 ROUND_FROM=5 ROUNDS=2 sh shoal-spike-scan/results/x17-lab.sh start   # the churn's supplement
-# X17's second half (spike build 93bccc7c): SHOAL_SPIKE_PAGE=plan plans a scan page's resident partitions
+# X17's second half (spike build 8a8a2247): SHOAL_SPIKE_PAGE=plan plans a scan page's resident partitions
 # and encodes each in a step of the loop's second inbox; PLAN_ONLY=1 runs capture against plan on Keyword
 # (written into by X16's paced stream) and Big, and `encode` runs x17-encode (built --features encode) on one
 # core of europa and of titan, rows encoded on the shard against walked partitions (Q35)
@@ -1094,7 +1094,7 @@ python3 -I shoal-spike-scan/results/x19-report.py shoal-spike-scan/results/x19 >
 # node, every scan setting its default: eight rounds of the cell beside a full scan of Big after a restart and of Keyword
 # (MovieByKeyword's stand-in, written into by X16's paced stream), Big and Keyword scanned alone beside that stream; the
 # churn at 10 and 40 MiB segments, Big loaded once and scanned truly alone, an hour of X17's churn, and scanned again,
-# each scan beside a sample of the idle cluster's cpu; the drivers before (wt-before, e2f80164) and after, the
+# each scan beside a sample of the idle cluster's cpu; the drivers before (wt-before, bbdbd1ed) and after, the
 # bench's copy of tmdb_cluster.yaml, ABBA; and a control, the cell alone after a round's Big capture.
 # `SCANS="device_reads: 16"` moves one scan setting for a trial pass. The worktree is target/lab/m23/wt-m23, rebuilt
 # at a commit by `build`; target/lab/m23/m23-chain.sh runs the first three in turn. About six hours and half an hour
@@ -1786,8 +1786,8 @@ cargo test --release -p shoal --test key_steps -- --ignored --nocapture the_help
 cargo test -p shoal --test scan_depth
 cargo test -p shoal-core --lib tables::saved
 cargo test --release -p shoal --test scan_depth -- --ignored --nocapture
-# X39, the next cursor sent ahead, measured, not taken (75e1eeb8): its pre-check, a scan alone at one and two streams a
-# shard on M24's exit harness, and its A/B (AHEAD_ONLY=1), which runs only on a build of 147c6f68, its client half reverted
+# X39, the next cursor sent ahead, measured, not taken (d18d8ca9): its pre-check, a scan alone at one and two streams a
+# shard on M24's exit harness, and its A/B (AHEAD_ONLY=1), which runs only on a build of ab7b334f, its client half reverted
 STREAMS_ONLY=1 ROUNDS=6 LAB=target/lab/x39 OUT=shoal-spike-scan/results/x39 sh shoal-spike-scan/results/m24-exit-lab.sh start
 python3 -I shoal-spike-scan/results/x39-report.py shoal-spike-scan/results/x39/precheck
 python3 -I shoal-spike-scan/results/x39-report.py ab shoal-spike-scan/results/x39/ab
@@ -2129,7 +2129,7 @@ cargo test -p shoal-core --lib -- a_ranges_copy_of_its_delta_is_held_to_what_it_
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off
 # and on; a side cluster `m27` of the reference cell beside an ordered read of every stream of SeriesLab's `Series`, its
 # entries and its whole rows, and the ordered kind alone (`m27-node`, `m27`); and titan's A/B of the reference cell before
-# M27 (d829d743) and at its exit. The predictions are shoal-spike-scan/results/m27-exit/predictions.md, the record
+# M27 (a26fb208) and at its exit. The predictions are shoal-spike-scan/results/m27-exit/predictions.md, the record
 # docs/src/future-work/scans/m27-exit.md
 LAB=$PWD/target/lab/m27-exit SPIKE=$PWD/target/lab/m27-exit/wt OUT=shoal-spike-scan/results/m27-exit HDIR=/var/tmp/m27-exit \
     SIDES="placed off on" TIMED_SIDES=on sh shoal-spike-scan/results/x21-lab.sh start-host europa   # and titan at once

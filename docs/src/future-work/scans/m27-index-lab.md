@@ -76,7 +76,7 @@ Rule 2, X21's pages rule, is read again on the pages leg, and the step's predict
 
 ### The build and the hosts
 
-- **The index** is F162 on ScanSupport at `f6a09a3e`, wired to no table.
+- **The index** is F162 on ScanSupport at `c66538c6`, wired to no table.
 - **The lab branch** is `m27-index-lab` in `target/lab/m27-index/wt`, never merged: X21's spike's four commits
   cherry-picked onto F162, the spike's own index deleted and its hooks pointed at F162's. A compaction job commits
   `Through::Generation(g)` once, after `write_partition` or in its empty branch and before it marks its partitions
@@ -85,7 +85,7 @@ Rule 2, X21's pages rule, is read again on the pages leg, and the step's predict
   install, drain, reap, the merge's plan, steps, finish and install) are marked, so a long poll names the phase that held
   it. Since the first run the branch also carries a **control task**: on every shard, in the compactor's queue, a fixed
   stretch of arithmetic every millisecond that allocates nothing and does no I/O, its stretches timed the same way.
-  It is 16,000 multiplies in the first diagnostics and 23,000 since `23249f89`, about 20 µs on europa, the index's step.
+  It is 16,000 multiplies in the first diagnostics and 23,000 since `f3d200d3`, about 20 µs on europa, the index's step.
 - **The hosts**: europa (Ryzen 9 7945HX, Zen 4, four shards, its Optane at `/optane/x21` and its disk, the client on
   cpus 12–15, 6 GiB) and titan (Ryzen Embedded V1756B, Zen1, two shards, its 970 EVO at `/xfs/x21` and its disk, the
   client on cpus 6–7, 4 GiB), each in a unit of its own with locked memory unlimited, the tmdb node, the maintenance
@@ -100,10 +100,10 @@ spike's own records.
 
 | Run | Lab commit | Legs | The allocator | Records |
 | --- | --- | --- | --- | --- |
-| First, 2026-11-20 06:22 to 11:43 | `ba520b41` | writes, mixes, timed, pages | the purge at 100 ms, the periodic collection at its default | [m27-index/x21](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/x21), [report](../../../../shoal-spike-scan/results/m27-index/report.md) |
-| Second, 2026-11-20 18:59 to 20:57 | `23249f89` | writes, mixes | the collection at its ceiling ([O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)) | [m27-index/again](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/again/x21), [report](../../../../shoal-spike-scan/results/m27-index/again/report.md) |
-| Third, 2026-11-21 04:13 to 06:11 | `f1999416` | writes, mixes | the collection at its ceiling and the purge off ([O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)) | [m27-index/purge-off](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/purge-off/x21), [report](../../../../shoal-spike-scan/results/m27-index/purge-off/report.md) |
-| O196's, 2026-11-21 21:05 to 23:04 | `66901ce2` | writes, mixes | as the third | [m27-index/o196](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/o196/x21), [report](../../../../shoal-spike-scan/results/m27-index/o196/report.md) |
+| First, 2026-11-20 06:22 to 11:43 | `305193b9` | writes, mixes, timed, pages | the purge at 100 ms, the periodic collection at its default | [m27-index/x21](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/x21), [report](../../../../shoal-spike-scan/results/m27-index/report.md) |
+| Second, 2026-11-20 18:59 to 20:57 | `f3d200d3` | writes, mixes | the collection at its ceiling ([O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)) | [m27-index/again](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/again/x21), [report](../../../../shoal-spike-scan/results/m27-index/again/report.md) |
+| Third, 2026-11-21 04:13 to 06:11 | `be1959d4` | writes, mixes | the collection at its ceiling and the purge off ([O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)) | [m27-index/purge-off](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/purge-off/x21), [report](../../../../shoal-spike-scan/results/m27-index/purge-off/report.md) |
+| O196's, 2026-11-21 21:05 to 23:04 | `15afe71a` | writes, mixes | as the third | [m27-index/o196](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/o196/x21), [report](../../../../shoal-spike-scan/results/m27-index/o196/report.md) |
 
 Each run is X21's legs as X21 ran them: the writes leg's four sides rotated by round, eight rounds of `insert100` and
 `insert256`, four of `rw50` and `update100`, every arm a 10 s warmup and a 30 s window; the timed leg's four rounds of
@@ -332,7 +332,7 @@ The predictions that missed were of the index's cost on a host, not of its shape
 ## O196 on the lab
 
 **Run 2026-11-21 21:05 to 23:04**, the writes and mixes legs a fourth time on europa and titan at once, on
-`m27-index-lab-o196` (`66901ce2`, never merged). That is the third run's lab branch with [O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)'s planned steps
+`m27-index-lab-o196` (`15afe71a`, never merged). That is the third run's lab branch with [O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)'s planned steps
 cherry-picked onto it and its phase marks kept, every side under the third run's allocator settings. Its predictions
 were written first ([predictions.md](../../../../shoal-spike-scan/results/m27-index/o196/predictions.md)), each against the third run's figures. The records are
 [m27-index/o196](../../../../../shoal-benchmarks/shoal-spike-scan/results/m27-index/o196/x21) and [its report](../../../../shoal-spike-scan/results/m27-index/o196/report.md); both hosts were identical to their snapshots after it.
@@ -406,7 +406,7 @@ commits, of about 35,000 entries each, took fewer more polls than that was not m
 
 ## Item 434 traced
 
-**Run 2026-11-22 02:36 to 03:19**, on europa alone, on `m27-index-lab-i434` (`836bde00` and `e82b3b98`, never merged):
+**Run 2026-11-22 02:36 to 03:19**, on europa alone, on `m27-index-lab-i434` (`91c1400a` and `9750b90b`, never merged):
 O196's run's lab branch with a second control on every shard and every long poll's window kept. The memory control is
 160 dependent loads through one 64 MiB ring every millisecond, about 20 µs. The window is the poll's longest gap between
 two reads of its step's clock, with its monotonic times. Two legs ran X21's `insert256` arm, both with the allocator's

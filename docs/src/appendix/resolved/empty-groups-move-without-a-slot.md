@@ -52,7 +52,7 @@ The run's whole output is in `target/lab/i250/repro-before-full.txt`.
 
 **The model took it first**: `stripe_search -- empty` runs the move protocol in a world whose group
 holds nothing until a late put, and the safe policy broke nothing at 2,000 seeds a configuration
-([X1](../../object-storage/stripe-model.md#an-empty-placement-group-item-250), `b5a8ae8e`).
+([X1](../../object-storage/stripe-model.md#an-empty-placement-group-item-250), `e8cb7acf`).
 
 ## The fix
 

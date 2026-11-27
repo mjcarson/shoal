@@ -99,7 +99,7 @@ An inventory names it in its `object_timings` block, which every node's file car
 
 Measured on the lab's disk leg with three copies on 2026-10-21 (`f101-hdd-rep3`, under
 `shoal-spike/results/stores-ab/`).
-- **The sides** ran one build, this commit (`21466829`), with no margin (local) and with
+- **The sides** ran one build, this commit (`16d63291`), with no margin (local) and with
   `disk_read_margin: 4` (m4).
 - **The captures** ran in the order local, m4, m4, local, each on the leg's devices made fresh,
   with F97's arms.
@@ -166,7 +166,7 @@ margin of four the default on 2026-10-21, with these figures.
 above were taken while a local read entered its disk's queue only when its executor took it, so a
 burst saw shallower local queues than it had made, and the margin moved fewer reads than it says
 ([Resolved #314](../appendix/resolved/local-reads-counted-at-choice.md)). This run repeats the
-second's design on `bde2927b`, which counts every read from its choice:
+second's design on `ca06b540`, which counts every read from its choice:
 - **The sides** are the same build, `disk_read_margin: null` (local) and the default of four (m4).
 - **The cache of read units is off on both** (`object_cache: 0`), as no cache was kept when the
   runs above were taken; since [F107](cache-default-share.md) a node keeps one unless told not to,

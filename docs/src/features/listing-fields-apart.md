@@ -178,7 +178,7 @@ the process's own `read_bytes`. `what_a_listing_reads_an_entry` in `fields_recor
 
 **On the lab, the listing** (2026-11-17, `listing-fields-lab.sh`, the predictions written first in
 `shoal-spike-scan/results/listing-fields/predictions.md`): X19's side cluster again, named `lf`, on one build, branch
-`listing-fields-lab` (19dd1a2e, F155's code with X19's listing driver, never merged), the node built for znver1. Three
+`listing-fields-lab` (1670a406, F155's code with X19's listing driver, never merged), the node built for znver1. Three
 buckets of inline objects were filled, sealed into their archives and the cluster restarted: L1k (262,144 of 1 KiB,
 sixty-four a tablet, X19's own), L16k (262,144 of 16 KiB, sixty-four a tablet where X19's held four) and L64k (16,384
 of 64 KiB, four a tablet where X19's held one). Each round walked every tablet of each bucket's object table on titan
@@ -232,7 +232,7 @@ its Optane both ways, met.
 
 **On the lab, a put's cost** (2026-11-17, `stores-lab.sh ab-start ssd rep3`, tag `f155-ssd-rep3`, predictions 8 and 9
 written first in the same file): Shoal alone on the store comparison's SSD leg, three nodes and a pool of three copies,
-the commit before any fields record is written (81e268cb, the gate alone) against F155's last code commit (af4efe55),
+the commit before any fields record is written (fb530c89, the gate alone) against F155's last code commit (344533aa),
 each a clean worktree built for znver1, captured `before after after before` on devices made fresh, both sides'
 inline threshold 16 KiB so that every object was held in its row. Each capture put and got objects of 1 KiB and
 16 KiB at one and sixteen in flight, 1,024 preloaded, four runs of 30 s after 5 s of warmup, caches dropped between.

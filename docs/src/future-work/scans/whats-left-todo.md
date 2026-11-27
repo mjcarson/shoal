@@ -190,7 +190,7 @@ the rounds again warm every cell arm 100 s before it measures, decided with the 
 run again, a control beside them, and the insert and step clauses read on those rounds. The other two clauses are read on the evidence there is: W12's cost above the idle node,
 and W12's rate as the share's.
 
-The rounds again ran on 2026-11-03 at `b3a4d7ef`, with every fix above
+The rounds again ran on 2026-11-03 at `29db1304`, with every fix above
 ([their record](m23-exit.md#the-rounds-again)). There were eight rounds and four control rounds, one
 after every two, decided with the user the same day. A control round is the cell alone in a
 `Keyword` capture's place, for longer than any whole scan, read a second at a time beside the scan
@@ -201,7 +201,7 @@ user, before M23 closes:
   The control's inserts rose as far.
 - **The read clause beside `Big` missed**, 1.14 times [1.10, 1.17], where the first exit read 1.07.
   The cell alone over the same seconds fell, so the rise ~~is~~ looked like the scan's. The scan did not get dearer:
-  the cell reads about half a millisecond faster without it since `345e17dd`, and its p99 beside the
+  the cell reads about half a millisecond faster without it since `fd756814`, and its p99 beside the
   scan stayed at 5.8 ms
   ([item 359](../../appendix/resolved/the-cells-own-climb.md)).
 - **The step clause missed**, on the remainders the user has placed after M23: europa's `Keyword`
@@ -344,7 +344,7 @@ host, and the lab exit.
 check and feature build of the runbook passed. The workspace run (ws22) ran 3,200 tests: 3,198
 passed, and two of `shoaladm`'s unit tests failed on an expectation F140 had made stale, `read,
 write` being every privilege, corrected; nothing failed under load. The gate's changes, some 12,400
-lines of Rust over `5a1c162f`, were then read by two readers given the diff and not each other's
+lines of Rust over `f604062c`, were then read by two readers given the diff and not each other's
 conclusions, one for what a client, a node and a token can do to each other, one for stability and
 cost, and every finding was checked against the source before anything was done with it. Neither
 found a memory safety defect, a way round the `scan` privilege or a panic a frame can reach: every
@@ -549,7 +549,7 @@ page never written, and a page's whole front is a task of its own since; finishi
 drawn among M25's steps since 2026-11-15 and fixed as their first. The run again found F148's row asserting a share shed its premise did not need, which it changed, and F148's page
 corrected its claim that a lone tenant's default scan holds a class against another: two asking as many pages take
 turns without the share. Each run passed 3,283 of 3,284 ([Tests That Fail Under Load](../../appendix/flaky-tests.md#runs),
-ws25 and ws26). The reference cell before and after on titan, `160742fc` against `b07a2b9d`, eight rounds of it, its
+ws25 and ws26). The reference cell before and after on titan, `7f9f159f` against `168a1d75`, eight rounds of it, its
 read-only twin and the ephemeral get, was within on every figure, the cell's operations 0.999 times
 (`shoal-spike-scan/results/after24-ab/b07a2b9d/`). What came after it changes the client's scan pages, which none of
 those arms asks, a test, and moves two of the client's bookkeeping steps into functions of their own, unchanged.
@@ -686,8 +686,8 @@ Three older defects the readers met are filed under *Found on the way, any time*
 The exit's scan through a rebalance onto a spare, held to the oracle, is in beside the failure rows. With it the
 review's tests take the count to 3,343.
 
-**The reference cell before and after on titan is done** (2026-11-15), and with it the box. It compared `4c099d3e`, the
-commit before M25, against `4c4c34a5`, the review's, over eight rounds each of four arms:
+**The reference cell before and after on titan is done** (2026-11-15), and with it the box. It compared `331ffa4e`, the
+commit before M25, against `c56a4257`, the review's, over eight rounds each of four arms:
 
 - the cell;
 - its read-only twin;
@@ -697,7 +697,7 @@ commit before M25, against `4c4c34a5`, the review's, over eight rounds each of f
 
 Every figure was within on every arm. The cell's operations were 1.006 times, the cluster arm's 0.997, its read p99
 1.02 (`shoal-spike-scan/results/m25-ab/4c4c34a5/`). The cluster arm's control thread needs cpu 0, so it ran under
-`CPUS=0,1,6,7`, which `m24-ab-host.sh` takes since. A run the same day at `c5d6dcc7`, before the review, read the same
+`CPUS=0,1,6,7`, which `m24-ab-host.sh` takes since. A run the same day at `04fb919b`, before the review, read the same
 on the three standalone arms.
 
 **The exit's rounds on the lab are done** (2026-11-16), and with them its box ([the record](m25-exit.md)):
@@ -894,8 +894,8 @@ a recently read row shared whole, measured in process, both under *Found on the 
 workspace passed whole but for two fixture rows under its load, each passing again alone: item 369's second, whose
 row now names what it missed, and a cluster's initialization finding no control leader, filed as
 [item 432](../../appendix/known-issues.md#432-a-fixture-clusters-initialization-under-load-finds-no-control-leader-for-fifteen-seconds-both-voters-reachable).
-On titan (Zen1, the performance governor) a znver1 `shoal-workload` at `a9a054ec`, the commit before M26, ran
-against one at `8bb6430e`, over eight rounds each of the same four arms as M25's. Every figure was within on every
+On titan (Zen1, the performance governor) a znver1 `shoal-workload` at `494ad3e7`, the commit before M26, ran
+against one at `42b697e5`, over eight rounds each of the same four arms as M25's. Every figure was within on every
 arm: the cell's operations were 0.993 times and its read p99 1.003, the read-only twin's operations 0.986, the
 ephemeral get's 0.969, and the cluster arm's operations 1.004 and its read p99 0.991
 (`shoal-spike-scan/results/m26-ab/8bb6430e/`).
@@ -1238,7 +1238,7 @@ later than its 50 ms heartbeat interval, Resolved #190's defect, which only the 
 floor for ([Resolved #358](../../appendix/resolved/control-answers-waited-for.md)).
 [Item 359](../../appendix/resolved/the-cells-own-climb.md)
 was found by the exit's rounds again (2026-11-03): a whole scan of `Big` lifts the cell's read p99 1.14
-times. The scan did not get dearer; the cell reads faster without it since `345e17dd`. Item 359 is drawn
+times. The scan did not get dearer; the cell reads faster without it since `fd756814`. Item 359 is drawn
 here until the user decides whether it is M23's. It was attributed in part on 2026-11-04, by a run of
 the Big capture alone and a replay of the scan's reads by fio:
 - **It is not the drive's queue.** fio put a scan's reads on the Zen1 970 EVOs and left the cell's

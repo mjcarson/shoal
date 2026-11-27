@@ -90,7 +90,7 @@ nodes:
       - performance: { text: "A get of the same within its ranges either side (prediction 9)", status: met }
     performance:
       labels: [Whole, Fields alone]
-      note: "X19's side cluster again on F155's code with X19's listing driver (branch `listing-fields-lab`, 19dd1a2e, never merged), a scan's page a tablet, eight in flight, at the product's pace; L1k and L16k hold 262,144 objects, sixty-four a tablet, and L64k 16,384, four a tablet. Medians of four rounds, whole and fields alone alternating by round; the ranges and the put's A/B are on the feature page (2026-11-17). Device bytes are the member's whole NVMe's."
+      note: "X19's side cluster again on F155's code with X19's listing driver (branch `listing-fields-lab`, 1670a406, never merged), a scan's page a tablet, eight in flight, at the product's pace; L1k and L16k hold 262,144 objects, sixty-four a tablet, and L64k 16,384, four a tablet. Medians of four rounds, whole and fields alone alternating by round; the ranges and the put's A/B are on the feature page (2026-11-17). Device bytes are the member's whole NVMe's."
       metrics:
         - name: titan, entries listed a second, by inline size
           key: listing-rate-titan

@@ -116,7 +116,7 @@ the acknowledgement, whenever the stream's frames stopped.
 ## Performance
 
 Two questions, each measured on the lab after the window that built this (2026-10-27). These are
-A/Bs, not captures. F114 is `bde2927b`, beside the build before it, `b436b0f6`.
+A/Bs, not captures. F114 is `ca06b540`, beside the build before it, `e23964c4`.
 
 ### What it saves
 

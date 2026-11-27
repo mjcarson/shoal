@@ -44,7 +44,7 @@ in minutes.
 ## Evidence
 
 **Reproduced** by `a_purge_leaves_the_log_readable_while_it_rewrites`, written first and run on
-europa against `895ca2b`: fifty entries appended, a reader reading the half the purge keeps on a
+europa against `4adf106`: fifty entries appended, a reader reading the half the purge keeps on a
 task of its own, and a purge of the other half.
 
 ```text

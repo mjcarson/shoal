@@ -97,7 +97,7 @@ ranges that do not overlap.
 4 GiB a node, europa six shards and titan and hyperion five, bootstrapped fresh for every round and
 destroyed after it; the tmdb node stopped, every host's maintenance timers held and its governor at
 `performance`, all put back after ([m23-host-changes.txt](../../../../../shoal-benchmarks/shoal-spike-scan/results/m23-host-changes.txt)).
-The build is the product at `3b713082`, every scan setting its default: the share 75 ms a second,
+The build is the product at `a9c90028`, every scan setting its default: the share 75 ms a second,
 sixteen scan reads a device, a ceiling of 100 MiB and a trickle of 2 MiB a second a device, two scan
 pages a shard. The script is [m23-lab.sh](../../../../shoal-spike-scan/results/m23-lab.sh) and the
 tables come from [m23-report.py](../../../../shoal-spike-scan/results/m23-report.py).
@@ -120,7 +120,7 @@ restart, the idle cluster sampled again, and `Big` scanned alone again.
 ### The drivers
 
 The bench's copy of `tmdb_cluster.yaml`, two pool devices a host, from a worktree at each side's
-commit, `e2f80164` before M23's first step and `3b713082` after: `rw50` of 1 MiB objects at two in
+commit, `bbdbd1ed` before M23's first step and `a9c90028` after: `rw50` of 1 MiB objects at two in
 flight beside no event, a device failed, a deep scrub and a device drained, each on a cluster of
 its own, the sides alternating by round.
 
@@ -426,7 +426,7 @@ beside it, and the step clause is read on the rounds again with both in view.
 
 ## The cell for the rounds again
 
-**Built 2026-11-01** (`917e4939`), for the first decision above. The rounds run again on a cell
+**Built 2026-11-01** (`0c1cc96c`), for the first decision above. The rounds run again on a cell
 whose feed never wraps inside an arm, so W7's insert clause can be read over the whole arm. A round
 on the lab shows that it never wraps. The same round shows that the wrap was not what changed the
 cell's inserts inside an arm: they fall about 75 s in, wrap or not
@@ -497,7 +497,7 @@ a new row costs: the `Big` capture's scan arm overwrote its `none` arm's rows at
 
 ### Checked on the lab
 
-A quick pass and then one full round of the exit's, both on 2026-11-01 at `917e4939`, each in a lab
+A quick pass and then one full round of the exit's, both on 2026-11-01 at `0c1cc96c`, each in a lab
 directory of its own, every scan setting its default. The round is
 [shoal-spike-scan/results/m23-cell](../../../../shoal-spike-scan/results/m23-cell): its slimmed
 captures, its host changes and its report. Every host was identical to its snapshot after each run.
@@ -556,7 +556,7 @@ taken, each with its reading in one state beside it. Split at the fall, a scan o
 cell raised its insert p99 a second about a tenth (1.10 to 1.16 times over the rounds of X16 and X17).
 The rest of their 1.30 to 1.63 was the drives'.
 
-The warmup's check is one round of the exit's own at `917e4939`, its cell's arms warmed 100 s, on
+The warmup's check is one round of the exit's own at `0c1cc96c`, its cell's arms warmed 100 s, on
 2026-11-01, every host identical to its snapshot after
 ([shoal-spike-scan/results/m23-warm](../../../../shoal-spike-scan/results/m23-warm), its report beside
 its slimmed captures):
@@ -583,7 +583,7 @@ read Big alone as before. The rounds again, with their control, are what M23's c
 
 ## Item 350's steps named and fixed
 
-**Named 2026-11-01** on F130's build (`263a17fc`), for the second decision above: four of this exit's
+**Named 2026-11-01** on F130's build (`67d8602b`), for the second decision above: four of this exit's
 rounds as they stand, the cell warmed 100 s, on a lab directory of their own, every host identical to
 its snapshot after (`shoal-spike-scan/results/m23-i350/`, `report.md` beside the captures). F130
 counts a page's captures apart from its encode steps, each with its own cpu and what a long step held.
@@ -597,7 +597,7 @@ So item 350's steps were encode steps, on their own cpu, with three to five time
 arm's steps, at about twice the cpu a row. The rows bound let them, a cost learned from steps that cost
 under half as much a row, and since 2026-11-01 a piece's copy ends once it has held its loop 25 µs
 ([Resolved #350](../../appendix/resolved/encode-copy-deadline.md)). ~~The same four rounds on the fixed
-build confirm it before its box turns green.~~ The same four rounds on the fixed build (`72c14316`)
+build confirm it before its box turns green.~~ The same four rounds on the fixed build (`0eacf924`)
 confirmed it, decided closed with the user the same day: `Keyword`'s encode steps past 100 µs on their
 own cpu fell to 35 to 52 a round alone on europa and 10 to 26 on the Zen1 hosts, and 0 to 7 beside the
 cell, and a long step holds 1.3 to 1.5 times its arm's rows on europa and 2 to 3.5 on the Zen1 hosts,
@@ -631,7 +631,7 @@ was given up in the sixteen captures of it before. Filed as item 355.
 ## The rounds again
 
 **Run 2026-11-03**, for the first two decisions above. The exit's eight rounds ran again at
-`b3a4d7ef`, with every fix since the first exit: item 350's, item 351's warmup, item 353's, item
+`29db1304`, with every fix since the first exit: item 350's, item 351's warmup, item 353's, item
 355's and item 357's. They ran on [the cell for the rounds again](#the-cell-for-the-rounds-again), at
 6 GiB a node, every cell arm warmed 100 s and every scan setting its default.
 
@@ -665,7 +665,7 @@ slimmed captures, `report.md` from `m23-report.py`, each node's environment, and
   - Beside `Keyword` the clause holds, 0.96.
   - Filed as [item 359](../../appendix/resolved/the-cells-own-climb.md).
     The scan's cost did not grow: the cell got about half a millisecond faster without a scan, between
-    `9a0dc4c8` and `345e17dd`, and the scan's floor did not move with it.
+    `d2996b59` and `fd756814`, and the scan's floor did not move with it.
   - Attributed in part on 2026-11-04 ([item 359](../../appendix/resolved/the-cells-own-climb.md)). It is not the drive's queue: fio replayed
     the scan's reads on the Zen1 970 EVOs and the cell read as fast as a control. The cell's slow reads
     are the Zen1 members' gets that reach their disk. In an arm with nothing beside it, the cell's read
@@ -734,7 +734,7 @@ It does not say by how much a cell three arms in would fall.
 ### The loop's steps
 
 Every scan step past 100 µs on its own cpu, the eight rounds summed by capture, arm and kind, beside
-item 353's confirmation (six rounds at `345e17dd`) on the same arms:
+item 353's confirmation (six rounds at `fd756814`) on the same arms:
 
 | Capture and arm | Kind | Past 100 µs, the rounds again | A 10,000, the rounds again | A 10,000, the confirmation |
 | --- | --- | --- | --- | --- |
@@ -764,8 +764,8 @@ Beside the cell, no member passed more than six a round of either kind.
   reads faster without it.~~ **The cell's reads are about 0.7 ms slower at p99 over the seconds a scan
   of `Big` covers, with a scan or with one reading almost nothing** (the twin, 2026-11-04,
   [Resolved #359](../../appendix/resolved/the-cells-own-climb.md)). Beside the scan the cell's read p99 has stayed at 5.78 to 6.12 ms in every
-  run on loaded drives. Without the scan it was 5.63 to 5.78 ms up to `9a0dc4c8` and 5.09 to 5.23
-  since `345e17dd`. So ~~what the scan adds~~ the rise rose from 0.15–0.40 ms to 0.55–0.70 because the
+  run on loaded drives. Without the scan it was 5.63 to 5.78 ms up to `d2996b59` and 5.09 to 5.23
+  since `fd756814`. So ~~what the scan adds~~ the rise rose from 0.15–0.40 ms to 0.55–0.70 because the
   cell's own tail fell, not because the scan did more: it read 13,000 to 13,800 partitions a second in
   every one of those runs.
 - **The steps left past 100 µs are the ones already named**, at the confirmation runs' rates, and few
@@ -799,7 +799,7 @@ On the rounds again and item 359's three runs:
    the seconds a scan of `Big` covers, in the capture's fourth arm, with a scan or with one paced to
    almost nothing. What is left of it is the cell's own, on that page's Still open: why its gets begin
    reaching their disk partway into a capture, and why it reads faster before that point since
-   `345e17dd`.
+   `fd756814`.
 2. **The read clause beside `Big` is held, judged against the twin of its arm.** A scan of `Big` adds
    nothing the twin can show: 1.14 [1.05, 1.15] against the twin's 1.11 [1.06, 1.21]. Beside `Keyword`
    it holds as W7 defines it, 0.96.

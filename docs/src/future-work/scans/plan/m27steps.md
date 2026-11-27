@@ -94,7 +94,7 @@ nodes:
       - unit: { text: "A walk of named keys hands its partitions out in their order, its records in runs, and its capture asks the allocator for nothing", test: "shoal-core/src/server/tables/walk/reads.rs::a_named_walk_hands_out_its_partitions_in_its_order", status: met }
       - perf: { text: "In process, whole rows after a restart read past the before side's fastest read on europa's Optane", metric: ordered-rows-archived, at-least: 3460 }
     performance:
-      labels: ["12f7eaaf", "O197"]
+      labels: ["92da10e2", "O197"]
       note: "In process on europa, a standalone node on cpus 12 to 15, every scan setting its default, `what_an_ordered_page_of_whole_rows_costs` (ignored) in each side's release build; four runs a side ABBA over two rounds, every read's median and range, every run's median disjoint. The Optane legs read one sensor's 20,000 rows of about 100 bytes; the disk leg one sensor of 64 written day-major, 1,000 days of about 4 KiB rows (256 MB)."
       metrics:
         - name: Optane, resident whole rows a second
@@ -375,7 +375,7 @@ nodes:
       - unit: { text: "A warmed chunk's entries allocate nothing as they are gathered, and its serialization only its root", test: "shoal-core/src/server/tables/walk/ordered.rs::a_warmed_chunk_allocates_only_its_root", status: met }
       - unit: { text: "A chunk's root archived from its buffers is an owned chunk's bytes, reserved exactly and never grown, fresh or reused", test: "shoal-core/src/server/tables/walk/ordered.rs::a_chunks_root_is_never_grown", status: met }
     performance:
-      note: "europa, release, `taskset -c 12-15`, powersave, the index on the Optane: item 450's timing `what_an_index_step_costs`, the tree before (`bf6ecd17`) and after in the order before, after, after, before, twice, each run three reads of 50,000 entries resident and three after a restart. The step means are [median, lo, hi] of the 12 reads a side; the hand-out, placement and past-100 figures are from a throwaway print of every hold in the same order again, 24 reads a side. The two holds still past 100 µs after are a run's first range read, item 462."
+      note: "europa, release, `taskset -c 12-15`, powersave, the index on the Optane: item 450's timing `what_an_index_step_costs`, the tree before (`b37d9285`) and after in the order before, after, after, before, twice, each run three reads of 50,000 entries resident and three after a restart. The step means are [median, lo, hi] of the 12 reads a side; the hand-out, placement and past-100 figures are from a throwaway print of every hold in the same order again, 24 reads a side. The two holds still past 100 µs after are a run's first range read, item 462."
       metrics:
         - name: "A resident index step on its own cpu, mean"
           key: "index-step-cpu-us"
@@ -425,7 +425,7 @@ nodes:
       - unit: { text: "A range read into warmed buffers over a map and a run asks the allocator for nothing", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_warmed_range_read_allocates_nothing", status: met }
       - unit: { text: "A shard's next ordered page takes its last page's buffers emptied, fills them asking the allocator for nothing, keeps the larger of two, and lets go of a pair past the bound", test: "shoal-core/src/server/tables/walk/ordered.rs::a_shards_next_ordered_page_takes_the_last_ones_buffers", status: met }
     performance:
-      note: "europa, release, `taskset -c 12-15`, powersave, the index on the Optane: item 450's timing `what_an_index_step_costs`, the tree before (`e234cef6`) and after in the order before, after, after, before, four times, each run three reads of 50,000 entries resident and three after a restart. The step means are [median, lo, hi] of the 24 reads of each kind a side; the range read, longest-hold and past-100 figures are from a throwaway print of every hold in the same order again, 48 reads a side."
+      note: "europa, release, `taskset -c 12-15`, powersave, the index on the Optane: item 450's timing `what_an_index_step_costs`, the tree before (`77ff88c0`) and after in the order before, after, after, before, four times, each run three reads of 50,000 entries resident and three after a restart. The step means are [median, lo, hi] of the 24 reads of each kind a side; the range read, longest-hold and past-100 figures are from a throwaway print of every hold in the same order again, 48 reads a side."
       metrics:
         - name: "A resident index step on its own cpu, mean"
           key: "index-step-cpu-us"

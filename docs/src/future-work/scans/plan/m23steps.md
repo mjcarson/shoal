@@ -66,7 +66,7 @@ nodes:
     docs: ["../whats-left-todo.md#finishing-m23", "../milestones.md#m23-the-walk-rebuilt-for-load"]
     description:
       why: "M23's seven steps had each passed their own tests, but whether the workspace passed whole with all of them in, and what its counts became, was not known before the exit."
-      what: "The workspace ran whole at `3b713082` on 2026-10-31: 2,938 tests passed, none failed and twenty were ignored, the figure the test coverage page records."
+      what: "The workspace ran whole at `a9c90028` on 2026-10-31: 2,938 tests passed, none failed and twenty were ignored, the figure the test coverage page records."
   - id: "m23-quick"
     title: "The exit's quick passes"
     status: done

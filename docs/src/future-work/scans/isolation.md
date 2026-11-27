@@ -122,7 +122,7 @@ cell whose feed does not wrap and a control beside them ([the decisions](m23-exi
 Those rounds ran on 2026-11-03 ([their record](m23-exit.md#the-rounds-again)). Over the whole arm the
 insert p99 held, 1.04 times beside `Big` and 1.00 beside `Keyword`, and the cell alone rose as far. The
 read p99 beside `Big` rose 1.14 times, past the budget: ~~the scan's cost is what it was, but the cell
-reads faster without it since `345e17dd`~~ not the scan's cost. A twin of the arm with its scan paced to
+reads faster without it since `fd756814`~~ not the scan's cost. A twin of the arm with its scan paced to
 a seventy-fifth of the share rose as far, 1.11 times, and fio replaying a scan's reads on the Zen1 drives
 cost the cell nothing ([Resolved #359](../../appendix/resolved/the-cells-own-climb.md)). So the read clause is judged against that twin and held,
 and M23 closed on 2026-11-04 ([the decisions](m23-exit.md#decided-with-the-user-2026-11-04)). [X20](scylladb-scan-sources.md) measured a scan's own work at that rate on another store:

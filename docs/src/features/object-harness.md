@@ -234,11 +234,11 @@ the bound included. Nothing on a node's path changed.
 seed 7 - with `--routing endpoints`, which is what a spec from before
 [F74](client-routing.md) reads back as. It ran on a side cluster of the bench's own built from
 F69's copy of `tmdb_cluster.yaml`, on europa, titan and hyperion beside the running tmdb cluster,
-from a clean worktree at `064a2d1`, the commit M11 is built on. M11 changes no crate the bench
+from a clean worktree at `a8206c2`, the commit M11 is built on. M11 changes no crate the bench
 builds, so that is M11's driver and node. `shoaladm bench compare` then compared it with F69's
 capture from before the driver's change, taken at `1b16939`:
 
-| Fact | F69's before (`1b16939`) | M11's (`064a2d1`) |
+| Fact | F69's before (`1b16939`) | M11's (`a8206c2`) |
 | --- | --- | --- |
 | Spec digest | `17ffbd62…` | `17ffbd62…` |
 | Schema | `Catalog`, fingerprint `9254393988939342253` | the same |

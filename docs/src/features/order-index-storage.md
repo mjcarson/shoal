@@ -294,7 +294,7 @@ unlimited as the lab's are, its node running.
 X21's spike's apply cost 920 ns an entry on europa and 2,835 on titan, timed with two clock reads. Its commits'
 longest polls were 0.5 to 1.5 ms.
 
-These are the B+ tree's figures. The `BTreeMap` delta F162 was first committed with (b3b5c23c) measured a put at
+These are the B+ tree's figures. The `BTreeMap` delta F162 was first committed with (4e292163) measured a put at
 149 to 164 ns and 415 to 425 ns, and a commit's longest poll at 27 to 41 and 43 to 62 µs. Its drain's long polls
 showed only at 256 in flight on X21's harness.
 

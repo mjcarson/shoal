@@ -206,7 +206,7 @@ through `object-load` instead.
 Everything ran on **titan**, a Ryzen Embedded V1756B (Zen1, four cores and eight threads, 14 GiB),
 kernel 7.0.0-34, under the `performance` governor for the rounds and `schedutil` before and after.
 Its tmdb node was already stopped and was left so. One `znver1` build with the feature ran every
-side, on the tree at `6b78b9f` with the spike uncommitted, as `x9-facts.txt` says. Every cell ran
+side, on the tree at `2e6d585` with the spike uncommitted, as `x9-facts.txt` says. Every cell ran
 with its locked memory unlimited, as a deployed node's unit has it (`LimitMEMLOCK=infinity`).
 
 **The cores.** Titan's two threads of a core are adjacent cpus: 0 and 1 are core 0, 2 and 3 core

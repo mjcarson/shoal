@@ -32,7 +32,7 @@ Two smaller costs rode with it:
 ## Evidence
 
 **Reproduced first** by `a_chunks_placement_is_a_step_of_its_own` (`shoal/tests/ordered_steps.rs`, new), on the tree
-at `894665ca` with only its fault hook added. It holds each range's read and each chunk's placement 20 ms on the
+at `69128bed` with only its fault hook added. It holds each range's read and each chunk's placement 20 ms on the
 thread's own cpu (`faults::stretch_steps(StepKind::Index, ..)` and the new `faults::stretch_chunk_places`) and reads
 sensor 2's 171 entries in pages of 17, so every page places its last chunk:
 
@@ -56,7 +56,7 @@ in pages of 4,096 resident in the index's delta and three after a restart, from 
 
 | Read, 12 a side | Tree | Index steps a read | Mean step by the wall, µs | Past 100 µs on their own cpu, a read (all 12) | Longest by the wall, µs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Resident | before (`894665ca`) | 196 to 219 | 50.3 to 58.8 | 0 to 11 (41) | 142 to 199 |
+| Resident | before (`69128bed`) | 196 to 219 | 50.3 to 58.8 | 0 to 11 (41) | 142 to 199 |
 | Resident | after | 331 to 335 | 32.4 to 34.9 | 0 to 1 (2) | 86 to 116 |
 | After a restart | before | 196 to 586 | 15.0 to 49.9 | 0 to 5 (9) | 125 to 238 |
 | After a restart | after | 331 to 774 | 13.0 to 33.7 | 0 to 1 (2) | 155 to 237 |

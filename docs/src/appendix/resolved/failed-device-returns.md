@@ -34,7 +34,7 @@ had ended.
 **Established by reading the code and by its own test.** F88's
 `a_failed_device_retires_once_and_returns_only_once_its_failure_clears` asserted the return: once the
 failure cleared, `observe` began an era again and the generation moved to 3. That test passed at
-`3303a91`. Its replacement, `a_failed_device_retires_once_and_stays_retired`, run against `observe`
+`225c350`. Its replacement, `a_failed_device_retires_once_and_stays_retired`, run against `observe`
 with the old guard put back (the device skipped only while drained or removed):
 
 ```text

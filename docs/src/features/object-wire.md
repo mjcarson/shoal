@@ -529,7 +529,7 @@ log, so candidate A writes an object's bytes once to each replica's WAL and agai
 
 M13's exit evidence: candidate A of [S7](../object-storage/write-path.md#the-candidates), objects
 as rows, through the product's own client and driver (D7). `shoaladm bench` ran on the lab on
-2026-10-11. It drove the node program built at `33d1cbb` for znver1 (F80, with
+2026-10-11. It drove the node program built at `37abceb` for znver1 (F80, with
 [item 230](../appendix/resolved/object-connection-held.md)'s fix) from `tmdb-dataset-loader bench`
 on europa. Europa is a Ryzen 9 7945HX, and it routed by topology.
 
@@ -649,7 +649,7 @@ on the same hosts.
 
 ### The tmdb cluster with its bucket bound (D8)
 
-The tmdb cluster was destroyed and bootstrapped afresh at `33d1cbb` (`tmdb-dataset-loader
+The tmdb cluster was destroyed and bootstrapped afresh at `37abceb` (`tmdb-dataset-loader
 destroy`, then `bootstrap -i tmdb_cluster.yaml`). Its inventory binds Posters to a pool `fast`
 of three copies across hosts. The bootstrap activated wire 7 itself, "wire 7 is activated; no node
 rolls back below it". The first load wrote nearly all of the dataset, then printed `0 rows/s` for

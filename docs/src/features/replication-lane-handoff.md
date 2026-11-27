@@ -265,7 +265,7 @@ hosts). This is a check of correctness, not a measurement.
 
 ### Before and after
 
-Two A/Bs of F84 (`8f27be7`) against its parent, F83 (`d84ea4c`). Each was built in a worktree of
+Two A/Bs of F84 (`6387fc2`) against its parent, F83 (`994b581`). Each was built in a worktree of
 its own and run four rounds a side, with the side that went first alternating. **These are A/Bs,
 not captures**, and a difference counts only where the two sides' intervals are disjoint.
 

@@ -319,7 +319,7 @@ rebuilt within three seconds.
 ### On the lab
 
 M17's evidence was taken with `shoaladm bench` from europa (a Ryzen 9 7945HX) on 2026-10-15, at
-`c700546`, from a worktree at the commit. Every node ran the one node program `target/deploy` builds
+`bd239b0`, from a worktree at the commit. Every node ran the one node program `target/deploy` builds
 for the Zen1 hosts (znver1), and every host ran the `performance` governor for its runs.
 
 - **The cluster.** The bench's own copy of `tmdb_cluster.yaml`, F88's: three nodes, three copies a

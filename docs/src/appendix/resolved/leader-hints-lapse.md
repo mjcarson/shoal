@@ -33,7 +33,7 @@ hint stale.
 **Reproduced** on the lab and by a fixture test written before the fix, run against the unfixed
 tree.
 
-The lab: F74's `Quorum` pass at commit `77f37df`, `read100` at bundles of 1, 16 and 64 through the
+The lab: F74's `Quorum` pass at commit `f7f6edd`, `read100` at bundles of 1, 16 and 64 through the
 bench's three clients, one on each member (europa, titan, hyperion; performance governor), four
 rounds a side. Barrier hops a second over the members at each arm's last sample (a ten second rate)
 against the arm's reads a second, medians of four, the share the median of each round's:

@@ -131,7 +131,7 @@ part, and under kTLS a record for each.
 Measured on the lab on 2026-10-23, in two runs:
 - **The object store's**, F105's before and after, the same captures F105's page reads, run as
   [it says](store-reads-in-place.md#performance). This page has F106's step: F105's commit
-  (`958742ba`) to that of F106's stage half (`f80e0da4`), which carries the fork's vectored write,
+  (`a2ea8bda`) to that of F106's stage half (`b9972fa4`), which carries the fork's vectored write,
   the read half and the stage half.
 - **The table path's**, the grid's reference cell before and after the fork's vectored write, which
   every answer to a client goes through.

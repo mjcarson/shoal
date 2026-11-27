@@ -80,7 +80,7 @@ and never its fields, so it knows neither the names nor the types a composite ke
 ## Evidence
 
 **Reproduced.** `shoal/tests/sort_key_types.rs` was written first, a table of each shape, and
-compiled against the unfixed tree (`40bcbd4b`). It failed with ten errors, one for each shape and
+compiled against the unfixed tree (`c2290c02`). It failed with ten errors, one for each shape and
 nothing else:
 
 ```text

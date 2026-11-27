@@ -66,7 +66,7 @@ cut at the scan's own marks.
 
 ## What was run
 
-- **The build**: `df39dddd`, one worktree (`target/lab/x38/wt`), the node built for `znver1` into its
+- **The build**: `255d343d`, one worktree (`target/lab/x38/wt`), the node built for `znver1` into its
   `target/deploy` (`x16-node`, sha256 `221e4475…`), the driver the same commit's.
 - **The cluster**: `m23`, 6 GiB a node (`NODE_MEMORY`). europa: the Optane at `/optane/shoal-m23`, six shards,
   `lead_weight: 2`. titan and hyperion: their 970 EVOs at `/xfs/shoal-m23`, five shards each. Every scan setting

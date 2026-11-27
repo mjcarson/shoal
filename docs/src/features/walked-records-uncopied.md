@@ -207,7 +207,7 @@ their entries.
 
 **On the lab** (2026-11-08), [X19](../future-work/scans/the-edges.md)'s E2 and E4 ran in process on europa
 (Ryzen 9 7945HX, the governor at `performance` for each run, four shards in the driver's process, the Optane).
-The sides were the tree before F134 (`915a10ad`) and F134 (`237873d1`). Each carried X19's spike commits by
+The sides were the tree before F134 (`bb09726f`) and F134 (`6ea6f770`). Each carried X19's spike commits by
 hand, on a branch never merged. Each run was one round of both legs, in the order before, after, after,
 before, before, after, after, before. A figure is the median of the four rounds, with its range in brackets,
 and a result is a pair of disjoint ranges. Every host matched its snapshot afterwards. The records are under

@@ -41,7 +41,7 @@ and each one staged over them, stayed staged.
 
 **Reproduced** on a standalone node by `small_writes_from_eight_writers_on_one_stripe`, written
 first: eight writers each make forty 4 KiB writes in place in a 128 KiB range of their own of one
-stripe and read their range back after each. Against `4566a64` it failed in its first rounds:
+stripe and read their range back after each. Against `a0aacf8` it failed in its first rounds:
 
 ```text
 writer 0 round 1: Object { ..., outcome: NotReady, msg: "no current holder of stripe 0 of contended.bin
@@ -64,7 +64,7 @@ apply pos 1 (2, 7) -> Err(CannotMake { expects: Some(Label { sequence: 0, tag: 0
 With the record keeping every label it may be laid over, every write and read succeeded, and the
 test then found dozens of records left staged on both slices, the ones applies had passed over. Dropping those is the
 second half of the fix. `a_record_applies_over_any_label_it_may_be_laid_over` is the same sequence
-on one slice, deterministic; run against `4566a64` it fails at the apply:
+on one slice, deterministic; run against `a0aacf8` it fails at the apply:
 
 ```text
 applied over the label the fold made: CannotMake { expects: Some(Label { sequence: 1, tag: 31 }), have: Some(Label { sequence: 2, tag: 62 }) }

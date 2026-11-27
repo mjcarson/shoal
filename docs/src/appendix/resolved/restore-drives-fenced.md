@@ -12,7 +12,7 @@ fixed under wire 17 with the user's word on the design (2026-10-29).
 
 ## Symptom
 
-`a_restore_rides_out_an_unreachable_member`, in workspace run two at `1e7c38a4`:
+`a_restore_rides_out_an_unreachable_member`, in workspace run two at `9ac5120d`:
 
 ```text
 group 1519707103153692445 came to {"Failed":{"reason":"1800a61c-…/0 holds 7 rows of the group's tablets; a restore is into an empty table, and this one is not"}}, where a member was only out of reach for a while

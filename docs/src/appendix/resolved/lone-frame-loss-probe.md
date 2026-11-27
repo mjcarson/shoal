@@ -117,7 +117,7 @@ The lab's own tmdb cluster read the same: its peer connections on europa at `rto
 The floor bounds only the probe, and a timeout on a fast path. Each connection's timeout still
 follows its own round trip above it, so a slow path is not sent again early.
 
-**First built on every connection** (e99379f1), a client's included (`networking.rto_min`), and
+**First built on every connection** (67da9e45), a client's included (`networking.rto_min`), and
 measured on the lab that way (2026-10-23). F107's build ran beside it in the order before, after,
 after, before.
 - **The rows' load on the SSDs** (`w2-ssd-rep3-fix`), with no cache, the median of eight runs a
@@ -146,7 +146,7 @@ after, before.
   about it ([item 305](../known-issues.md#305-a-captures-1-mib-puts-across-hosts-stalled-whole-and-its-check-could-not-read-10-objects)).
 
 The user chose to scope the floor to the lanes of rounds (2026-10-23), so a client's answers and the
-lanes of bytes keep the kernel's window after an idle. **Scoped so** (b90ae1fe), on the lab beside
+lanes of bytes keep the kernel's window after an idle. **Scoped so** (027e1f27), on the lab beside
 F107's build, in the order before, after, after, before:
 - **The rounds' tail went.** Barriers over 33 ms were 3 of 121,160, where 677 of 134,536 were.
 - **The table reads' tail did not.** Their p99.9 was 111 ms [111–112], beside 112 [111–112]
@@ -159,7 +159,7 @@ So the table reads' tail is a client's answers: a read led across the full link 
 in one segment, and a dropped one waits the kernel's probe. The user chose to have a client's
 connection hold the floor until it carries an object (2026-10-23).
 
-**As kept** (7154dbf2), on the lab beside F107's build, in the order before, after, after, before
+**As kept** (65cf7eb2), on the lab beside F107's build, in the order before, after, after, before
 (2026-10-24):
 
 | | Before | After |

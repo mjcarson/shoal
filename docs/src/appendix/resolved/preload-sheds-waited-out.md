@@ -2,7 +2,7 @@
 
 ## Symptom
 
-In item 353's fix's view run (2026-11-02, M23's exit's rounds on `0de7f3b5`,
+In item 353's fix's view run (2026-11-02, M23's exit's rounds on `0347303a`,
 [Resolved #353](capture-allocations.md)), round two's preload of 4,004,716 rows into a cluster
 bootstrapped fresh sent every row and failed 21 inserts, and the run stopped:
 
@@ -107,7 +107,7 @@ the leader counted {"assembly":0,"forgotten_identity":0,"forward_queue":0,"gate"
 ```
 
 **On the lab**, the user chose a run of the rounds' own preload alone before this item's box turned
-green: `LOAD_ONLY=1 m23-lab.sh start` at `bbe04455` (2026-11-02, 19:44 to 19:59 UTC), four preloads of
+green: `LOAD_ONLY=1 m23-lab.sh start` at `cd6beda0` (2026-11-02, 19:44 to 19:59 UTC), four preloads of
 4,004,716 rows, each on the `m23` side cluster of europa, titan and hyperion bootstrapped fresh and
 destroyed after, every node's unit at a purge delay of 100 ms, reading every member's write sheds by
 cause and the preload's retries by code (`m23-preload-report.py`, the record in

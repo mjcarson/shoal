@@ -62,7 +62,7 @@ replay, which deserializes.
 
 ## Evidence
 
-**Reproduced.** A test was written first and run against the unfixed tree (`1e1c051`). It added a
+**Reproduced.** A test was written first and run against the unfixed tree (`f4a9617`). It added a
 table keyed by a `u128` to the golden key test's schema, archived one row of each key shape with
 `rkyv::to_bytes`, and compared `get_partition_key_from_archived_insert` with `get_partition_key`:
 

@@ -90,8 +90,8 @@ did before the window.
 
 | Side | Commit | What it is | Node's sha256 |
 | --- | --- | --- | --- |
-| before | `53286313` (branch `x16-before`): F115, with the spike's crate cherry-picked | The walk as it stands: a scan's page is a walk page like any other, captured on the loop as it is admitted, read in the medium queue beside every get's partition read, counted against the two pages a shard every walk shares, charged to no budget and paced by nothing | `e142a750253abb05...` |
-| after | `1aded160`: F119, with the spike's crate | W1's four rows: the scan's own count, its capture from the loop's second inbox, its reads in the scan queue in 64 KiB steps, its buffers drawn from the scan budget, its archived reads paced by their device at the provisional defaults (100 MiB a second, 2 MiB while a foreground read is in flight) | `6f41801fe54ff945...` |
+| before | `2864668c` (branch `x16-before`): F115, with the spike's crate cherry-picked | The walk as it stands: a scan's page is a walk page like any other, captured on the loop as it is admitted, read in the medium queue beside every get's partition read, counted against the two pages a shard every walk shares, charged to no budget and paced by nothing | `e142a750253abb05...` |
+| after | `cf1e4bb8`: F119, with the spike's crate | W1's four rows: the scan's own count, its capture from the loop's second inbox, its reads in the scan queue in 64 KiB steps, its buffers drawn from the scan budget, its archived reads paced by their device at the provisional defaults (100 MiB a second, 2 MiB while a foreground read is in flight) | `6f41801fe54ff945...` |
 
 Each side's node, its admin program and the bench in it are built at its commit in a worktree of
 its own, one after the other (`target/lab/x16/build.sh`), and each side drives its own build with

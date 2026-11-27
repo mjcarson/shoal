@@ -12,7 +12,7 @@ third run to fail this way.
 
 ## Symptom
 
-`a_restore_refuses_a_backup_without_its_record`, in workspace run three at `98824393`, failed before
+`a_restore_refuses_a_backup_without_its_record`, in workspace run three at `72b297d5`, failed before
 it backed anything up:
 
 ```text

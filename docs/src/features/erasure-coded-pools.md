@@ -329,7 +329,7 @@ others, a move of every placement group of a failed device by decode included. T
 
 ### On the lab
 
-Taken at `8032b68` from a clean worktree (`target/lab/f90/bench.sh`), on side clusters copied from
+Taken at `663ca68` from a clean worktree (`target/lab/f90/bench.sh`), on side clusters copied from
 `tmdb_cluster.yaml` that differ only in their pool, `--stop-unit shoal-tmdb`: europa (Ryzen 9
 7945HX, Zen4), titan and hyperion (Ryzen Embedded V1756B, Zen1), the performance governor, 1 GbE.
 Each host has two devices: europa's Optane and an XFS image on it through a loop device, titan's and
@@ -424,9 +424,9 @@ member, wrote them in place and read them whole through every member at `One` an
 - *Puts after the failure* were refused now and then, and after a second device's failure nine runs
   of ten: a placement group that never held a stripe still places on the failed device, and at 2+1
   one refused stage refuses the put ([item 250](../appendix/resolved/empty-groups-move-without-a-slot.md)).
-  Why was found only once a failed stream said so at WARN (`0c3c40e`).
+  Why was found only once a failed stream said so at WARN (`c915c5d`).
 
-**The tmdb cluster** runs this change (`0c3c40e`): `upgrade --activate` moved it from wire 11 to 12
+**The tmdb cluster** runs this change (`c915c5d`): `upgrade --activate` moved it from wire 11 to 12
 in place in 24 seconds, one node at a time, the leader last, its pool replicated as before and named
 `3 replicas` by `pools`. Every movie, release row and keyword partition then read back at `Quorum`
 matching the csv (1,187,691 movies, 1,188,009 release rows and 58,418 keyword partitions), `walk`

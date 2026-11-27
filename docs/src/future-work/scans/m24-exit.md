@@ -69,7 +69,7 @@ the quick pass, before any round, where that pass had already shown one wrong.
   `client.scan(..)` on the same client.
 - **The table scanned**: a million rows of a kibibyte with a tag of a hundred values, so a filter
   keeps one row in a hundred and a projection carries an id and a tag.
-- **The build**: the product at `53c6a904`, one znver1 build for both programs
+- **The build**: the product at `616a22bc`, one znver1 build for both programs
   (`m24-node` sha256 `eec74925…0245`, `m24-exit` `f96fc269…5396`).
 - **The hosts**: the tmdb node stopped on both, the maintenance timers held, the governors at
   `performance`, all put back by the run

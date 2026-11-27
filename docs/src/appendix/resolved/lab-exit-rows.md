@@ -3,7 +3,7 @@
 ## Symptom
 
 `cargo test --workspace` failed one test, every time, from the moment M23 was marked delivered
-(`40bcbd4b`, 2026-11-04):
+(`c2290c02`, 2026-11-04):
 
 ```text
 thread 'scan_acceptance_tables_name_real_tests_and_valid_gates' panicked at shoal-bench/tests/acceptance_tables.rs:353:9:
@@ -34,7 +34,7 @@ row to say which it is.
 
 **Established by running it**: the workspace run of [Resolved #42, #207](sort-keys-of-any-type.md)
 met it, and the two files it reads, `isolation.md` and `milestones.md`, were HEAD's byte for byte, so
-it failed at `40bcbd4b` alone. On this change's tree before the fix,
+it failed at `c2290c02` alone. On this change's tree before the fix,
 `cargo test -p shoal-bench --test acceptance_tables` ran four tests, three passing and the scans
 table's failing as above; on the fix it runs five, every one passing, the new
 `a_lab_exit_row_is_held_to_its_record` among them.

@@ -193,8 +193,8 @@ four cores) under `performance`, by
 (`shoal-spike-scan/results/m24-ab/`, its predictions written first):
 
 - **Two builds of `shoal-workload`**, each for znver1 in a worktree of its own, against the same forks:
-  - before, `5a1c162f`, the last commit before M24's first;
-  - after, `01950968`, every step of M24 (F140 to F146) and its exit review's four fixes.
+  - before, `f604062c`, the last commit before M24's first;
+  - after, `8f64a801`, every step of M24 (F140 to F146) and its exit review's four fixes.
 - **O156's scratch configuration**: two shards on cpus 2 and 4, the client on 6 and 7, read from a
   run's threads in the first round.
 - **The host held still**: titan's tmdb node stopped, locked memory unlimited (no run's log warns of

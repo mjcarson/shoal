@@ -38,7 +38,7 @@ start a task.
 `shoal-spike-scan/results/found-i352/`): eight side-rounds in `A B B A A B B A`, each a cluster
 bootstrapped fresh at 6 GiB a node, the cell's first 100,000 rows preloaded, then `rw50` and `read100` at
 a bundle of one, each warmed 100 s past item 351's change of flush and measured 120 s. Side A is the
-build before (`4933602a`), side B the fix (`c0b0aad6`); every figure is the median of four side-rounds,
+build before (`e82b68b8`), side B the fix (`67fb117d`); every figure is the median of four side-rounds,
 its range beside it.
 
 | | Before | After | After / before | Disjoint |

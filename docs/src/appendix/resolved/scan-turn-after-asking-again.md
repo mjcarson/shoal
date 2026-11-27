@@ -39,7 +39,7 @@ first ask was shed, every later one reached the class about 270 ms after the one
 **Established by running it** (2026-11-26):
 
 - It failed in [Resolved #461](ordered-entries-handed-out-in-place.md)'s workspace run.
-- Alone at three threads, it failed in 6 of 20 runs of a build at `bf6ecd17`, and in 11 of 20 of the same build with
+- Alone at three threads, it failed in 6 of 20 runs of a build at `b37d9285`, and in 11 of 20 of the same build with
   #461's change. #461 takes no path of a table's scan page.
 
 **Reproduced first** by two tests written before the fix and run against the unfixed tree on 2026-11-26.

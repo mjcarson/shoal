@@ -212,7 +212,7 @@ pass (`Reclaimer::sweep`):
    `Group`, read again while sealed, and removed under the seal with its directory, counted
    `released`; one placed there again is unsealed and left.
 
-The lab's drain taken at `5383d7a` emptied the second and third of its three drained devices and
+The lab's drain taken at `1edbcdb` emptied the second and third of its three drained devices and
 left the first holding chunks past the event's 900 s, which this closes
 ([Resolved #253](../appendix/resolved/put-left-on-moved-holder.md)).
 
@@ -425,7 +425,7 @@ On europa, at three test threads: `retired_object_is_reclaimed` and
 
 ### On the lab
 
-Taken at `e4808f2` on the lab's three hosts: europa (Ryzen 9 7945HX, Zen4) and titan and hyperion
+Taken at `d3270b9` on the lab's three hosts: europa (Ryzen 9 7945HX, Zen4) and titan and hyperion
 (Ryzen Embedded V1756B, Zen1), every host at the performance governor, 1 GbE. The tmdb cluster was
 bootstrapped fresh at the commit from `tmdb_cluster.yaml` with `object_timings: {reclaim_grace: 30s,
 reclaim_poll: 10s}` (`target/lab/m20/tmdb-m20.yml`), its `fast` pool three copies by host over two
@@ -474,7 +474,7 @@ posters of 4 MiB, two in flight, three operations in four a put, every device re
 bench's own copy of the cluster, `rw50` at 1 MiB, two in flight, 90 s measured after 5 s of warmup,
 three runs of no event against three of `device_drain`, which drains the victim's first placing SSD
 (titan's `/xfs`) 35 s in and is done once the moves settle and every slice of it reports nothing
-held. Every node ran `a561d0d`'s program (sha256 `27856547…`, all three hosts):
+held. Every node ran `08ef01d`'s program (sha256 `27856547…`, all three hosts):
 
 | Run | Done after the request | get p99 before → during | put p99 before → during | Errors | Acknowledged writes lost |
 | --- | ---: | --- | --- | ---: | ---: |
@@ -488,13 +488,13 @@ held. Every node ran `a561d0d`'s program (sha256 `27856547…`, all three hosts)
 - **Every drain emptied its device**, five to six minutes after its request: about 2,740 placement
   groups moved and released a drain. A probe of run 0 saw its moves settle 5 min 20 s after the
   request and the device hold nothing seconds later. Three earlier takings did not ([Resolved #253](../appendix/resolved/put-left-on-moved-holder.md)):
-  `e4808f2`'s left 306 chunks of puts through stale placements, `76078e1`'s six late pieces, and
-  `5383d7a`'s first drain never emptied, which a probe of a fourth taking traced to a put refused
-  under its group's moved state. That fourth capture is labelled `db1ae04` and ran `5383d7a`'s
+  `d3270b9`'s left 306 chunks of puts through stale placements, `e10d49b`'s six late pieces, and
+  `1edbcdb`'s first drain never emptied, which a probe of a fourth taking traced to a put refused
+  under its group's moved state. That fourth capture is labelled `5c2b935` and ran `1edbcdb`'s
   program (item 254), so it is not quoted.
 - `ack 64 lost 0` is the bench's ledger: every write it was acknowledged for read back afterwards.
 
-**The device verbs** (`device-life.sh`, on the tmdb cluster at `a561d0d`, 256 posters of 4 MiB in
+**The device verbs** (`device-life.sh`, on the tmdb cluster at `08ef01d`, 256 posters of 4 MiB in
 `fast`, idle otherwise):
 - `remove-device` of titan's second SSD before a drain is refused by name, naming `drain-device`;
 - `drain-device` is applied, and `remove-device` at once is refused: "device … still holds chunks, as

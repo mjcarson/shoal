@@ -305,12 +305,12 @@ follow-up change.
 
 M12's exit. X10's `rate` and `rows` legs ran for four rounds on X10's own cluster
 (`shoal-spike-rows/inventory.yml`: the lab's three hosts at tmdb's shape, with titan's and hyperion's
-roots on `/xfs`), on 2026-10-11 from 06:15 to 08:33. The node was built at `afadb32` with
+roots on `/xfs`), on 2026-10-11 from 06:15 to 08:33. The node was built at `9b7c434` with
 `--features generated`, and the driver wrote `SpikeObjectMeta` and `SpikeStripeMeta` itself. The
 hosts ran the `performance` governor with the tmdb units stopped
 (`LEGS="rate rows" OUT=shoal-spike-rows/results/m12 sh shoal-spike-rows/results/x10-lab.sh`).
 
-X10's record was taken at `66af1ca` on 2026-10-04. Since then the tree has gained, among other
+X10's record was taken at `f9aed90` on 2026-10-04. Since then the tree has gained, among other
 things, [F76](paged-archive-map.md)'s paged archive map. Every figure below is `median
 [lowest–highest]` across the four rounds. The records and the report are in
 `shoal-spike-rows/results/m12/`.
@@ -383,7 +383,7 @@ took it, so X10's own record renders exactly as committed.
 
 ### The tmdb cluster with its bucket
 
-The tmdb cluster was destroyed and bootstrapped afresh at `afadb32`, built under `target/deploy`
+The tmdb cluster was destroyed and bootstrapped afresh at `9b7c434`, built under `target/deploy`
 for znver1 (`tmdb-dataset-loader destroy`, then `bootstrap -i tmdb_cluster.yaml`), and the dataset
 was loaded again:
 - 3,382,336 rows in 44.7 s, 75,610 rows a second, with 41 queries retried after `NotLeader`;

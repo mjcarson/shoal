@@ -46,7 +46,7 @@ its queue never built a tail.
 **Reproduced**, three ways:
 
 1. **The lab capture.** The figures above are from `f80-one`, `shoaladm bench`'s capture of the
-   build at `9d7975e` on titan (Ryzen Embedded V1756B, `performance` governor). Every put arm at
+   build at `93c8141` on titan (Ryzen Embedded V1756B, `performance` governor). Every put arm at
    4 KiB and 64 KiB had a p99 of 0.3 to 0.8 s over four runs.
 2. **A probe.** Timings printed by the client around each step of `once`, on the same arm, put
    every slow operation's time in the wait for a connection. Only connections 11 and 12, the two

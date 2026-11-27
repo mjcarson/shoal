@@ -61,7 +61,7 @@ led by its primary at equal weights, its copies the next nodes round. Eight seed
 three nodes of six shards (18 groups), 12 of 6 (72) and 50 of 24 (1,200). Thirty-five seconds on europa's 32 threads,
 the same bytes on seven threads (`shoal-spike/results/x21-spread.md`).
 
-**The spike build** is branch `x21-spike` (never merged, its last commit 368d6e99), its worktree
+**The spike build** is branch `x21-spike` (never merged, its last commit 89520b9d), its worktree
 `target/lab/x21/wt-spike`:
 
 - the derive's `place` and `cover`: a placing partition field's hash names the tablet and the whole key's hash the low
@@ -353,9 +353,9 @@ cluster's table placed by its whole key, beside `Ordered` in every side-round.
   waits. It is what [O16](../../appendix/optimizations.md#o16-compaction-shares-the-shards-executor) argued, measured,
   and the tail past every write's p99 here.
 - **The spike's own**, fixed on its branch before the measured rounds: its switches' seeding read the mode through
-  the call that seeds it, inside its own `Once`, so every shard of a deployed node waited forever (a8b29f0b); its first
-  commit staged the whole delta in a vector it dropped at once and its merges read a page a read (368d6e99); and a
-  removal from the delta's cold tree took about a microsecond, so 128 a step held a shard past 100 µs (aad3d3d8).
+  the call that seeds it, inside its own `Once`, so every shard of a deployed node waited forever (029c13ef); its first
+  commit staged the whole delta in a vector it dropped at once and its merges read a page a read (89520b9d); and a
+  removal from the delta's cold tree took about a microsecond, so 128 a step held a shard past 100 µs (2f0b6f40).
 
 ## Limitations
 

@@ -179,7 +179,7 @@ The legs were:
 - europa's loopback, with three copies and at 2+1.
 
 How it was run:
-- **The sides** ran one build, F102's commit (`4dd51f8f`), its node the same binary in every capture:
+- **The sides** ran one build, F102's commit (`a5c04c55`), its node the same binary in every capture:
   - *off*, with no cache;
   - *2 GiB*, a cache of 2 GiB a node. That holds every working set of the comparison's gets, 1,024
     objects of each size.
@@ -388,7 +388,7 @@ How it was run:
 - **The load.** The comparison's 1 MiB gets at sixteen in flight, which fill a cache. Beside them
   the TMDB `Movie` table's reads ran paced, 500 a second on four workers. The table was preloaded
   whole, 1,188,548 rows, beside the comparison's 1,024 posters of 1 MiB.
-- **The sides**, one build (F104's commit, `628c3681`):
+- **The sides**, one build (F104's commit, `2b00f825`):
   - *off*, no cache;
   - *an eighth*, a cache of an eighth of node memory.
 

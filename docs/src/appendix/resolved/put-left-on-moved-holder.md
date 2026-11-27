@@ -17,7 +17,7 @@ caught on the device.
 
 ## Symptom
 
-On the lab, `shoaladm bench`'s `device_drain` arm (`rw50` at 1 MiB, two in flight, at `e4808f2`)
+On the lab, `shoaladm bench`'s `device_drain` arm (`rw50` at 1 MiB, two in flight, at `d3270b9`)
 drained titan's first SSD a third of the way in. Its 2,738 placement groups moved and every slice they
 left was released, `moves 0 behind 0`, and the pool had rebuilt 328 positions; but the event never
 finished, since the drained device still reported 306 chunks, 1.2 GiB. Every one belonged to an
@@ -58,7 +58,7 @@ which lists a group only on the slices it places on.
 ## Evidence
 
 **Reproduced** by `a_put_through_a_stale_placement_leaves_nothing_on_a_drained_device`, written for
-this and run against `e4808f2`: node zero puts 512 objects of 20,000 bytes, caching as many groups;
+this and run against `d3270b9`: node zero puts 512 objects of 20,000 bytes, caching as many groups;
 node two's first device is drained and emptied by its releases; node zero puts 256 more.
 
 ```text
@@ -67,11 +67,11 @@ thread 'a_put_through_a_stale_placement_leaves_nothing_on_a_drained_device' pani
 test result: FAILED. 0 passed; 1 failed
 ```
 
-Taken again at `76078e1`, the first half of the fix, the same arm's moves settled within eight
+Taken again at `e10d49b`, the first half of the fix, the same arm's moves settled within eight
 minutes and left 6 chunks on the drained device, all written after their groups' switch: stragglers.
 `a_late_write_of_what_was_removed_is_refused` holds the slice's half.
 
-Taken a third time at `5383d7a`, with both halves, the first of three drains settled (2,744 groups
+Taken a third time at `1edbcdb`, with both halves, the first of three drains settled (2,744 groups
 switched, 2,774 slices released, nothing behind) and its device still never emptied in the event's
 900 s; the second and third emptied, 356 s and 346 s after their requests, the second with 147
 rebuilds beside its moves. Something still landed late
@@ -82,7 +82,7 @@ not depend on which it was. **Reproduced** by
 `a_chunk_left_where_its_group_does_not_place_is_swept`, written for this: node
 two's drained device is emptied by its releases, a chunk of a group now on the other device is put on
 it as a late piece lands, and node two started again so its report counts it. Run with the sweep
-switched off, which is `5383d7a`'s behaviour, the chunk was never removed and the device never could
+switched off, which is `1edbcdb`'s behaviour, the chunk was never removed and the device never could
 be:
 
 ```text
@@ -91,7 +91,7 @@ the late chunk swept from the drained device never came
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 228 filtered out; finished in 251.96s
 ```
 
-The drain taken a fourth time ran `5383d7a`'s node again, not the sweep's: the lab's inventories
+The drain taken a fourth time ran `1edbcdb`'s node again, not the sweep's: the lab's inventories
 name a prebuilt program, which was not rebuilt, and the capture recorded the worktree's commit
 beside it (item 254). Its first drain never emptied, as before. A probe of its second listed the
 drained device once the moves settled: one chunk, of group 1477/0, written at 21:24:08. That group

@@ -339,7 +339,7 @@ flowchart LR
 - **Item 305 was not reproduced on its own build**: six captures of it in lab 3b, its work in flight
   readable and the sampler beside it, held nothing and lost nothing, and nor did the 35 captures of
   labs 3b and 3c after them.
-- **The comparison measured Shoal again** at `257592b3` (2026-10-25 and 26), twelve captures on the
+- **The comparison measured Shoal again** at `c0cb6f9a` (2026-10-25 and 26), twelve captures on the
   three legs ([Shoal measured again](store-comparison.md#shoal-measured-again)). Every capture read
   its objects back whole. Of its 1,056 runs, two failed: one get each on the SSD and disk legs, both
   in 2+1's 1 MiB gets at one in flight

@@ -113,7 +113,7 @@ Measured on the lab on 2026-10-23 (`f103-loop-ec21` and `f103-ssd-ec21`, under
 - the SSD leg, a node on each of europa, titan and hyperion, over 1 GbE.
 
 How it was run:
-- **One build**, F104's commit (`628c3681`), which carries F103. Its node was the same binary in
+- **One build**, F104's commit (`2b00f825`), which carries F103. Its node was the same binary in
   every capture. The sides differ in the inventory's key alone:
   - *TLS*, the key unnamed;
   - *plaintext*, `plaintext_lanes: true` (`AB_plain_PLAIN=true`).

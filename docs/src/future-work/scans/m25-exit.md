@@ -82,8 +82,8 @@ The predictions were written before any round
   a shard of every member (F154's defaults); a capture's spec says `scan_path: pages`. The cell is the reference cell's
   mixture over the rounds' cell of 1,100,000 rows, its first 100,000 preloaded, with `Keyword` written into at 200 rows a
   second beside it.
-- **The build**: the product at `15b631eb`, one znver1 build in a clean worktree (`x16-node` sha256
-  `83b215ac…e932`, `x16` `5baf7cc8…222f`). The rounds again ran at item 423's fix, `9432f485`
+- **The build**: the product at `6a64123d`, one znver1 build in a clean worktree (`x16-node` sha256
+  `83b215ac…e932`, `x16` `5baf7cc8…222f`). The rounds again ran at item 423's fix, `85e5948e`
   ([below](#the-rounds-again-on-item-423s-fix)).
 - **The hosts**: the tmdb node stopped on each, the maintenance timers held, the governors at `performance`, all put back
   by the run. Every host was identical to its snapshot after the rounds and after each leg of the copies.
@@ -108,7 +108,7 @@ one build on both sides.
 
 ## The tables
 
-Medians over the rounds, the range beside each in brackets, and M23's rounds again (the admin walk at `b3a4d7ef`, on
+Medians over the rounds, the range beside each in brackets, and M23's rounds again (the admin walk at `29db1304`, on
 the same cluster, cell and hosts) beside them. The whole set is
 [report.md](../../../../shoal-spike-scan/results/m25-exit/rounds/report.md), from the slimmed captures in
 [shoal-spike-scan/results/m25-exit/rounds](../../../../shoal-spike-scan/results/m25-exit/rounds), with each node's
@@ -456,7 +456,7 @@ weigh evenly deals each member a third either way, and a leader's shard also tak
 ## The rounds again on item 423's fix
 
 **Run 2026-11-16, 08:45 to 12:48 UTC.** These are the same eight rounds with a control after every two, at
-`CONTROL_SECS=200`, as decided with the user. They ran from the exit's worktree, moved to the fix's commit `9432f485` and
+`CONTROL_SECS=200`, as decided with the user. They ran from the exit's worktree, moved to the fix's commit `85e5948e` and
 built again (`x16-node` sha256 `61df2b23…99dc`, `x16` `0b21da85…96e2`), into a LAB and an OUT of their own. The copies
 were kept. Every host was identical to its snapshot after the run. Predictions 15 to 21 were written before it
 ([predictions.md](../../../../shoal-spike-scan/results/m25-exit/predictions.md#the-rounds-again-on-item-423s-fix)). The
