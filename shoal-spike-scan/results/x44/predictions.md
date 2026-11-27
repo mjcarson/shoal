@@ -38,6 +38,15 @@ The sides:
 | The cell alone, `insert100` insert p99 | 31.9 ms [31.3, 32.1] |
 | The cell alone, `rw50` read p99 | 0.73 ms [0.68, 0.76] |
 
+*Noted after the quick passes, before any full round (2026-11-27).* Three things changed how the run is done; no
+prediction is changed:
+- **The kernel.** The rounds run on 7.0.0-44 on titan and hyperion, every side. On 7.0.0-34 a polled read through
+  `/xfs`'s device-mapper volume oopsed hyperion's kernel (item 465), and the user chose the newer kernel.
+- **europa's Optane under B** keeps 27 interrupt-driven queues beside its 4 polled, of 31.
+- **Prediction 1 on a short pass.** In the third pass's polled Big capture, a tenth of `Big` and short arms, the Zen1
+  controllers took 0.62 to 0.65 interrupts a request and europa's 0.80, against 0.92 and 0.95 on side A, not under
+  half: the WAL's writes and flushes keep theirs. It stands as written, to be read on the rounds.
+
 ## Predictions
 
 ### B against A: polled queues
