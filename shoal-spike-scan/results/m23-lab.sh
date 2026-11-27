@@ -309,9 +309,15 @@ POLL_HOSTS="titan hyperion"
 POLL_GRUB=/etc/default/grub.d/99-shoal-m23-poll.cfg
 NULL_GB=${NULL_GB:-6}
 NULL_MOUNT=/var/tmp/shoal-m23-wal
-# a drive left with fewer interrupt-driven queues than it had, its poll queues taken out of them, stops the run
-# unless named: a node's syncs through fewer queues cost a quarter of its inserts (O171)
+# a drive with a volatile write cache left with fewer interrupt-driven queues than it had, its poll queues taken out
+# of them, stops the run unless named: a node's syncs through fewer of a 970 EVO's queues cost a quarter of its
+# inserts (O171). A drive that writes through flushes nothing, lost nothing there, and may give them (europa's
+# Optane, which caps at 31 queues for 32 cpus, keeps 27 beside 4 polled)
 POLL_FEWER_OK=${POLL_FEWER_OK:-}
+# the kernel every boot of the run takes on a Zen1 host, the one it runs at the run's start unless named. Since
+# 2026-11-27 X44 names 7.0.0-44, which the hosts had installed and not booted: on 7.0.0-34 a polled read through
+# the /xfs volume oopsed hyperion's kernel in device-mapper's polled completion (x44/kernel/README.md)
+RUN_KERNEL=${RUN_KERNEL:-}
 # a round's device evidence at its start and end (m23-dev-snap.sh): every NVMe's counters and interrupts, its
 # queues by type, every device's io_poll
 DEV_SNAP=$(dirname "$0")/m23-dev-snap.sh
@@ -414,7 +420,7 @@ snapshot_host() {
         echo poll_queues \$(cat /sys/module/nvme/parameters/poll_queues); \
         for d in /sys/block/nvme*n*; do echo \$(basename \$d) \$(cat \$d/device/model) mq \$(ls \$d/mq | wc -l) io_poll \$(cat \$d/queue/io_poll); done; \
         for d in /sys/block/dm-*; do [ -e \$d ] && echo \$(basename \$d) \$(cat \$d/dm/name) io_poll \$(cat \$d/queue/io_poll); done; \
-        echo null_blk \$(lsmod | grep -c '^null_blk '); findmnt -n $NULL_MOUNT; findmnt -n -o SOURCE,TARGET /optane /optane2 2>/dev/null; true" > "$sn_dir/devices.txt"
+        echo null_blk \$(lsmod | grep -c '^null_blk '); findmnt -n $NULL_MOUNT; findmnt -n -o SOURCE,TARGET /optane; findmnt -n -o SOURCE,TARGET /optane2; true" > "$sn_dir/devices.txt"
     on "$sn_host" "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; systemctl is-active shoal-tmdb; \
         systemctl is-active e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
         cat /proc/sys/net/ipv4/tcp_slow_start_after_idle" > "$sn_dir/state.txt"
@@ -678,7 +684,7 @@ capture() {
     # every node's threads at the start and the end, so a shard's time off its cpu is read over the capture (O147)
     node_threads "$LAB/captures/$cp_label-threads.txt" start
     m23_cmd bench run -i "$LAB/inventories/m23.yml" --dataset "$cp_dataset" $cp_preload $cp_flags \
-        --basic --label "$cp_label" --out "$cp_out" ${OVERWRITE:+--overwrite} || die "the capture $cp_label failed"
+        --basic --label "$cp_label" --out "$cp_out" ${OVERWRITE:+--overwrite} || { kernel_clean "$cp_label"; die "the capture $cp_label failed"; }
     node_threads "$LAB/captures/$cp_label-threads.txt" end
     # the cell's workload is its own only while every insert is a row its arm has not written; X16's
     # own cell, which the first exit's rounds ran, wraps by design
@@ -952,6 +958,7 @@ cell_round() {
     fi
     kill_tree "$ce_stats"
     dev_snap "$ce_dir/devices.txt" end
+    kernel_clean "$ce_prefix"
     if [ -n "$AB_A_WAL$AB_B_WAL" ] || hosts_moved; then
         samplers_stop
         gzip -f "$ce_dir"/samples-*.log
@@ -1162,7 +1169,9 @@ reboot_host() {
 # for a root's drive is at boot), checked and held again
 poll_boot() {
     pb_host=$1; pb_n=$2
-    [ -s "$LAB/kernel-$pb_host" ] || on "$pb_host" "uname -r" > "$LAB/kernel-$pb_host"
+    if [ ! -s "$LAB/kernel-$pb_host" ]; then
+        if [ -n "$RUN_KERNEL" ]; then echo "$RUN_KERNEL"; else on "$pb_host" "uname -r"; fi > "$LAB/kernel-$pb_host"
+    fi
     pb_kver=$(cat "$LAB/kernel-$pb_host")
     # the run's boot entry, that kernel under GRUB's advanced submenu: a host with a newer kernel installed
     # would boot that one by its own default
@@ -1207,7 +1216,9 @@ poll_boot() {
         [ "$pb_poll_q" = "$pb_n" ] || die "$pb_host's drive took ${pb_poll_q:-no} poll queues of $pb_n: $pb_split"
         [ "$pb_drive_poll" = 1 ] || die "$pb_host's $pb_disk reads io_poll $pb_drive_poll with $pb_n poll queues"
         [ "$pb_dm_poll" = 1 ] || die "$pb_host's $pb_dm, its /xfs volume, reads io_poll $pb_dm_poll with $pb_n poll queues on its drive: no read of its tables would poll"
-        if [ -s "$LAB/queues-$pb_host" ] && [ "$pb_default_q" -lt "$(cat "$LAB/queues-$pb_host")" ] && [ -z "$POLL_FEWER_OK" ]; then
+        pb_cache=$(on "$pb_host" "cat /sys/block/$pb_disk/queue/write_cache")
+        if [ -s "$LAB/queues-$pb_host" ] && [ "$pb_default_q" -lt "$(cat "$LAB/queues-$pb_host")" ] && [ -z "$POLL_FEWER_OK" ] \
+            && [ "$pb_cache" != "write through" ]; then
             die "$pb_host's drive keeps $pb_default_q interrupt-driven queues with $pb_n polled, where it kept $(cat "$LAB/queues-$pb_host"): POLL_FEWER_OK=1 runs it so"
         fi
     fi
@@ -1256,7 +1267,7 @@ optane_bind() {
     ob_disk=$(root_drive europa /optane)
     ob_split=$(sudo -n journalctl -k --since "$ob_since" --no-pager | grep -oE 'nvme[0-9]+: [0-9]+/[0-9]+/[0-9]+ default/read/poll queues' | tail -n 1)
     ob_poll=$(cat "/sys/block/$ob_disk/queue/io_poll")
-    changed "europa: the Optane is $ob_disk: ${ob_split:-no queue line in its kernel log}; io_poll $ob_poll"
+    changed "europa: the Optane is $ob_disk: ${ob_split:-no queue line in its kernel log}; io_poll $ob_poll; cache $(cat "/sys/block/$ob_disk/queue/write_cache")"
     ob_default_q=$(echo "$ob_split" | sed -n 's/.*: \([0-9]*\)\/[0-9]*\/[0-9]* .*/\1/p')
     ob_poll_q=$(echo "$ob_split" | sed -n 's/.*: [0-9]*\/[0-9]*\/\([0-9]*\) .*/\1/p')
     [ -n "$ob_default_q" ] || die "europa's kernel log says nothing of its Optane's queues"
@@ -1266,7 +1277,9 @@ optane_bind() {
     else
         [ "$ob_poll_q" = "$ob_n" ] || die "europa's Optane took ${ob_poll_q:-no} poll queues of $ob_n: $ob_split"
         [ "$ob_poll" = 1 ] || die "europa's $ob_disk reads io_poll $ob_poll with $ob_n poll queues"
-        if [ -s "$LAB/queues-europa" ] && [ "$ob_default_q" -lt "$(cat "$LAB/queues-europa")" ] && [ -z "$POLL_FEWER_OK" ]; then
+        ob_cache=$(cat "/sys/block/$ob_disk/queue/write_cache")
+        if [ -s "$LAB/queues-europa" ] && [ "$ob_default_q" -lt "$(cat "$LAB/queues-europa")" ] && [ -z "$POLL_FEWER_OK" ] \
+            && [ "$ob_cache" != "write through" ]; then
             die "europa's Optane keeps $ob_default_q interrupt-driven queues with $ob_n polled, where it kept $(cat "$LAB/queues-europa"): POLL_FEWER_OK=1 runs it so"
         fi
     fi
@@ -1344,10 +1357,12 @@ waldev_setup() {
         [ ! -e "$LAB/waldev-$wd_host" ] || die "$LAB/waldev-$wd_host holds a null device never removed: remove it by hand first"
         [ "$(on "$wd_host" "lsmod | grep -c '^null_blk '")" = 0 ] || die "$wd_host has null_blk loaded already"
         echo made > "$LAB/waldev-$wd_host"
-        on "$wd_host" "sudo -n modprobe null_blk nr_devices=1 gb=$NULL_GB queue_mode=2 bs=4096 memory_backed=1 discard=1 \
+        on "$wd_host" "sudo -n modprobe null_blk nr_devices=1 gb=$NULL_GB queue_mode=2 bs=4096 memory_backed=1 discard=1 poll_queues=0 \
             && sudo -n mkfs.xfs -q -f /dev/nullb0 && sudo -n mkdir -p $NULL_MOUNT && sudo -n mount -o discard /dev/nullb0 $NULL_MOUNT" \
             || die "$wd_host's null device could not be made"
-        changed "$wd_host: null_blk loaded (gb=$NULL_GB queue_mode=2 bs=4096 memory_backed=1 discard=1), XFS on /dev/nullb0 at $NULL_MOUNT, discard"
+        # a null_blk keeps a poll queue unless told not to, which would put the archive maps' reads on the poll ring
+        [ "$(on "$wd_host" "cat /sys/block/nullb0/queue/io_poll")" = 0 ] || die "$wd_host's null device polls"
+        changed "$wd_host: null_blk loaded (gb=$NULL_GB queue_mode=2 bs=4096 memory_backed=1 discard=1 poll_queues=0), XFS on /dev/nullb0 at $NULL_MOUNT, discard"
     done
 }
 
@@ -1363,6 +1378,25 @@ waldev_clean() {
             echo "m23-lab: $wc_host's null device was not taken away: unmount $NULL_MOUNT and rmmod null_blk by hand" >&2
         fi
     done
+}
+
+# every host's kernel clean of an oops since it booted, checked at a round's end in a run that moves its hosts
+# (X44): a report is kept whole under $OUT/kernel with the host's kernel and the round before the run stops, so
+# the trap's reboot loses nothing of it
+kernel_clean() {
+    hosts_moved || return 0
+    kc_bad=""
+    for kc_host in $HOSTS; do
+        kc_lines=$(on "$kc_host" "sudo -n journalctl -k -b --no-pager | grep -cE 'BUG:|Oops|general protection fault|kernel BUG'")
+        if [ "${kc_lines:-0}" != 0 ]; then
+            mkdir -p "$OUT/kernel"
+            kc_kernel=$(on "$kc_host" "uname -r")
+            on "$kc_host" "sudo -n journalctl -k -b --no-pager -o short-iso-precise" > "$OUT/kernel/$kc_host-$kc_kernel-$1.log"
+            changed "$kc_host: its kernel ($kc_kernel) logged an oops in $1, kept at $OUT/kernel/$kc_host-$kc_kernel-$1.log"
+            kc_bad="$kc_bad $kc_host"
+        fi
+    done
+    [ -z "$kc_bad" ] || die "a kernel oopsed in $1 on$kc_bad: $OUT/kernel holds each report"
 }
 
 # a round's device evidence (X44): every host's m23-dev-snap.sh at a moment of the round, appended to a file
@@ -1533,6 +1567,7 @@ big_round() {
     dev_snap "$br_dir/devices.txt" capture
     capture "$br_prefix-big" "$br_common $TIMES $BIG $BENCH_FLAGS" "$PRELOAD"
     dev_snap "$br_dir/devices.txt" end
+    kernel_clean "$br_prefix"
     samplers_stop
     gzip -f "$br_dir"/samples-*.log "$br_dir/stats.json"
     teardown
@@ -2159,7 +2194,7 @@ cmd_start() {
         --setenv=AB_A_POLL="$AB_A_POLL" --setenv=AB_B_POLL="$AB_B_POLL" --setenv=AB_C_POLL="$AB_C_POLL" --setenv=POLL="$POLL" \
         --setenv=AB_A_WALDEV="$AB_A_WALDEV" --setenv=AB_B_WALDEV="$AB_B_WALDEV" --setenv=AB_C_WALDEV="$AB_C_WALDEV" \
         --setenv=WALDEV="$WALDEV" --setenv=NULL_GB="$NULL_GB" --setenv=POLL_FEWER_OK="$POLL_FEWER_OK" \
-        --setenv=BIGCELL_ONLY="${BIGCELL_ONLY:-}" \
+        --setenv=BIGCELL_ONLY="${BIGCELL_ONLY:-}" --setenv=RUN_KERNEL="$RUN_KERNEL" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"
 }

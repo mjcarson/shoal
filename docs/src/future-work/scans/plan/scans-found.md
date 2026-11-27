@@ -601,6 +601,14 @@ nodes:
       what: "Why a forced purge leaves the oldest segments held on the faster device is known from a failing run's child logs, and the bound F43 promises holds there, or the row judges what it is meant to."
     acceptance:
       - integration: "`retention_and_recovery_memory_are_bounded` passes alone on the Optane's XFS as on btrfs, its leader's sealed WAL under three times its budget"
+  - id: "I465"
+    title: "Item 465: a polled read through device-mapper oopsed Ubuntu's 7.0.0-34 kernel"
+    docs: ["../../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel"]
+    description:
+      why: "Glommio polls every DMA read of a file whose device reads `io_poll` 1, an LVM volume's included; on Ubuntu's 7.0.0-34 a polled read's completion through device-mapper dereferenced NULL in `dm_io_acct`, killed a shard thread in the kernel and hung its node."
+      what: "Either glommio never polls a stacked device, or which kernels poll through device-mapper safely is known and an operator is told, with a reproducer outside Shoal kept for the kernel's fix."
+    acceptance:
+      - integration: "A reproducer outside Shoal, an `O_DIRECT` IOPOLL read load through XFS on dm-linear over a polled NVMe drive, oopses the kernels it names and runs clean on the ones it clears"
 ---
 # Found on the way, any time
 

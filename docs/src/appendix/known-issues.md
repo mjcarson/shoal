@@ -874,6 +874,50 @@ client's bundle is longer, so no row a client writes is larger. Two rows are lar
 on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
 which every node floors by. Until then a row's size is the operator's to keep under the frame.
 
+### 465. A polled read through device-mapper oopsed Ubuntu's 7.0.0-34 kernel
+
+`glommio/src/io/dma_file.rs` (`DmaFile::open_at`, the pollable judgement), `glommio/src/sys/uring.rs`
+(`ring_for_source`); the kernel's `drivers/md/dm.c` (`dm_poll_bio`, `__dm_io_complete`, `dm_io_acct`)
+
+**Medium: a host's kernel, not Shoal's code, but a node's own reads that set it off, behind a host setting an operator
+may be advised to make.** Glommio sends every DMA read and write of a file to its executor's IOPOLL ring when the
+queue of the file's device reads `io_poll` 1 ([X44](../future-work/scans/host-settings-priced.md)). An LVM volume's
+device-mapper queue reads 1 once its NVMe drive has poll queues, so every archive, map and order index on such a
+volume is polled. On hyperion, booted at `nvme.poll_queues=4` on Ubuntu's 7.0.0-34 with `/xfs` on an LVM volume, a
+second into X44's first polled reads after a restart:
+
+```text
+BUG: kernel NULL pointer dereference, address: 0000000000000028
+CPU: 5 UID: 101 PID: 4881 Comm: unnamed-8 Not tainted 7.0.0-34-generic #34-Ubuntu PREEMPT(lazy)
+RIP: 0010:update_io_ticks+0x28/0xe0
+ dm_io_acct+0x70/0x160
+ __dm_io_complete+0x1b3/0x330
+ dm_poll_bio+0xe6/0x110
+ bio_poll+0x113/0x170
+ iocb_bio_iopoll+0x32/0x50
+ io_uring_classic_poll+0x25/0x50
+ io_do_iopoll+0x213/0x440
+ io_iopoll_check+0xf6/0x1d0
+ __do_sys_io_uring_enter+0x149/0x410
+```
+
+- **What it did to the node.** The shard thread died in the kernel. The node left that shard's reads unanswered, and
+  the bench timed out 94 of 3,000 sampled reads over nine minutes.
+- **Where it did not strike.** titan, the same machine, kernel and setup at the same moment, logged nothing, and
+  neither did europa's Optane, polled with no device-mapper above it.
+- **Established by running it** (2026-11-27), once: X44's second quick pass.
+- **Not reproduced on 7.0.0-44.** One polled side-round ran clean there, X44's third quick pass, but one clean pass
+  of a fault that struck one host of two is no proof it is gone.
+- **What is kept for a fix.** The report, the boot it ended, the node's log and the host's storage are in
+  `shoal-spike-scan/results/x44/kernel/`. The README there names a lead: both the drive and the volume cap a request
+  at 128 KiB, and the walk reads runs of up to a mebibyte, so polled bios were split.
+
+**Fix direction:** two halves, neither taken.
+- **Shoal's.** The glommio fork could refuse to poll a stacked device, since `BlockDevice::is_md` already reads its
+  `slaves/` and nothing calls it. Or an operator's page could say which kernels poll through device-mapper safely.
+- **The kernel's.** A reproducer outside Shoal first, an `O_DIRECT` io_uring IOPOLL read load of reads past 128 KiB
+  on XFS on dm-linear over a polled NVMe drive, then a read of `dm_poll_bio`'s completion of a split dm_io.
+
 ### 464. A cut follower's leader holds almost every sealed WAL segment past its budget with the fixture on the Optane
 
 `shoal/tests/cluster_fixture.rs`, `retention_and_recovery_memory_are_bounded`; `shoal-core/src/server/wal/` (the

@@ -39,8 +39,10 @@ the queue count it was probed at. So:
 - europa's Optane, which is not its root's drive, is unbound from the driver and bound again, `/optane` and `/optane2`
   unmounted around it.
 
-Both Zen1 hosts had a newer kernel installed and not booted, so every boot of the run is pinned to the kernel they ran
-(7.0.0-34), and they are left on it. Every host is booted, or its Optane bound, once for the run before the first
+Both Zen1 hosts had a newer kernel installed and not booted, so every boot of the run is pinned to one kernel.
+~~That was the kernel they ran (7.0.0-34), and they were to be left on it.~~ Since the second quick pass it is
+7.0.0-44, the newer one, decided with the user (2026-11-27). On 7.0.0-34 a polled read oopsed hyperion's kernel, as
+the next point says. The hosts are left on 7.0.0-44, their own next-boot default anyway. Every host is booted, or its Optane bound, once for the run before the first
 round, so no side runs on a host that has been up for weeks while another runs on one booted that morning. A
 polled side's two rounds run together, so each Zen1 host boots five times.
 
@@ -56,8 +58,36 @@ Optane, which writes through and flushes nothing.
 - each controller's interrupts;
 - each drive's hardware queues by type, and each device's `io_poll`.
 
-Every boot's queue split is in the run's host changes. A boot that polls nothing it should, or that leaves a drive
-fewer interrupt-driven queues than it had (O171's cost), stops the run.
+Every boot's queue split is in the run's host changes. A boot that polls nothing it should stops the run. So does a
+drive with a volatile write cache left fewer interrupt-driven queues than it had, which is O171's cost.
+
+**What the quick passes found** (2026-11-27), before the rounds:
+- **The 970 EVOs grant poll queues on top of their eight.** Booted at `nvme.poll_queues=4`, each came up `8/0/4
+  default/read/poll queues`. Each `/xfs` volume, a device-mapper device, read `io_poll` 1 at boot with no table
+  reloaded.
+- **europa's Optane gives queues up for them.** It caps at 31 queues for 32 cpus, so it came up `27/0/4` where it had
+  `31/0/0`. The first pass stopped there on the rule above, which then judged every drive alike. The Optane writes
+  through and flushes nothing, and lost nothing to fewer queues in O171, so the rule now stops only a drive that caches
+  writes: the 970 EVOs report `write back`, the Optane `write through`.
+- **A null_blk polls unless told not to.** It keeps a poll queue by default, so side C's archive maps would have been
+  read on the poll ring. Its module is loaded with `poll_queues=0`, which the harness checks.
+- **Side C's WAL flushes do leave the 970 EVOs.** In the quick pass they took under one flush a second against about
+  400 on side A. The null device, which caches nothing, was sent no flushes at all.
+- **A polled read through device-mapper oopsed 7.0.0-34.** In the second quick pass, a second into side B's first
+  reads after a restart, hyperion's kernel hit a NULL pointer dereference in `update_io_ticks`. The call came from
+  `dm_io_acct`, from `__dm_io_complete`, from `dm_poll_bio`, from io_uring's IOPOLL. The shard thread polling its
+  ring died in the kernel. The node then left 94 of 3,000 sampled reads unanswered over nine minutes, and the capture
+  failed. titan, the same machine and kernel at the same moment, and europa's Optane, which has no device-mapper
+  above it, logged nothing. The report and the setup are kept for a fix (`shoal-spike-scan/results/x44/kernel/`), and
+  Shoal's side is [item 465](../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel).
+  On 7.0.0-44 the same side-round, a Big round and a cell round, ran clean in the third quick pass. Every round's
+  end now checks each host's kernel log, and a report stops the run.
+- **Polling takes effect where it can.** In the third pass's polled Big capture, each Zen1 controller took 0.62 to
+  0.65 interrupts a completed request, against 0.92 on side A, and europa's 0.80 against 0.95. The WAL's writes and
+  flushes still raise theirs. Every device-mapper volume on a Zen1 host reads `io_poll` 1 once its drive has poll
+  queues, `/` among them.
+- **The reboots renumber the Zen1 hosts' NIC interrupts.** Their cpu lists and effective cpus are unchanged, so
+  `verify`'s only difference is in `nic-irqs.txt`.
 
 ## The figures
 
@@ -83,6 +113,9 @@ To be written from the run.
 
 - **A controller reset does not add poll queues on these hosts' kernel** (7.0). `poll_queues` is writable, but a
   reset keeps the queue count the drive was probed at, so an operator must set it at boot or bind the drive again.
+- **[Item 465](../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel)**:
+  on Ubuntu's 7.0.0-34 a polled read through a device-mapper volume oopsed the kernel, and glommio polls any file
+  whose device reads `io_poll` 1, an LVM volume's included.
 
 ## Related
 
