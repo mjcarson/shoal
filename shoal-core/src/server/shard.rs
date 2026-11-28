@@ -8110,6 +8110,21 @@ where
                     {
                         self.quarantine_for_checksum(table, partition_id).await;
                     }
+                    // a record whose archive is gone is lost to this copy, which found that out
+                    // itself, as a stall does: quarantined as unreadable, so its group's leader
+                    // repairs it from a peer with no operator
+                    // ([Resolved #363](../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+                    if error
+                        .as_ref()
+                        .is_some_and(|error| error.code == ErrorCode::ArchiveMissing.as_u16())
+                    {
+                        self.quarantine_partition(
+                            table,
+                            partition_id,
+                            crate::server::control::repair::QuarantineReason::Unreadable,
+                        )
+                        .await;
+                    }
                     self.tables
                         .fail_partition(
                             table,
@@ -8325,6 +8340,19 @@ where
                         crate::server::control::repair::QuarantineReason::Checksum
                     };
                     self.quarantine_partition(table, partition, reason).await;
+                }
+                // a compaction met records whose archive is gone: each partition's copy is
+                // quarantined as unreadable, which its leader repairs without an operator
+                // ([Resolved #363](../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+                ServerMsg::LostRecords { table, partitions } => {
+                    for partition in partitions {
+                        self.quarantine_partition(
+                            table,
+                            partition,
+                            crate::server::control::repair::QuarantineReason::Unreadable,
+                        )
+                        .await;
+                    }
                 }
                 ServerMsg::Quarantine {
                     group,

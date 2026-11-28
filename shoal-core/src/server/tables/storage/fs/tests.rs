@@ -974,6 +974,159 @@ fn an_archive_missing_under_a_standing_entry_is_refused() {
     });
 }
 
+/// One archive holding a checksummed record of each of two partitions, written through a map
+///
+/// Returns each record's entry, in the order the keys were given.
+///
+/// # Arguments
+///
+/// * `map` - The map the records are written through
+/// * `keys` - The two partitions
+async fn two_records(map: &ArchiveMap, keys: [u64; 2]) -> [super::map::ArchiveEntry; 2] {
+    use super::map::write_record;
+    use futures::AsyncWriteExt;
+    // the active archive, made with its header, and a record of each partition in it
+    let mut writer = map.get_active_writer().await.unwrap();
+    let archive = *map.active.borrow();
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let mut entries = Vec::with_capacity(2);
+    for key in keys {
+        let offset = write_record(&mut writer, &payload).await.unwrap();
+        entries.push(super::map::ArchiveEntry {
+            key,
+            archive,
+            offset,
+            size: payload.len(),
+        });
+    }
+    writer.sync().await.unwrap();
+    writer.close().await.unwrap();
+    // the map names both, as a merge's repoint would
+    for entry in &entries {
+        map.set_partition(entry.key, *entry, None);
+    }
+    [entries[0], entries[1]]
+}
+
+/// A table's hasher for the lost archive row: every record and overlay a partition of one row
+///
+/// # Arguments
+///
+/// * `key` - The partition key
+/// * `archived` - The archived record, if the cut read one
+/// * `overlay` - The resident overlay, if the cut took one
+fn one_row_a_record(
+    key: u64,
+    archived: Option<&[u8]>,
+    overlay: Option<&[u8]>,
+) -> Result<Option<crate::server::replication::PartitionDigest>, ServerError> {
+    // whatever was read is one row
+    Ok(crate::server::replication::digest::hash_partition(
+        key,
+        archived.or(overlay).into_iter(),
+    ))
+}
+
+/// A canonical cut of a copy that lost an archive is taken, and its digest counts every record the
+/// lost archive held as a failure, a resident partition's too (item 363)
+///
+/// A scrub's cut opened a handle for every archive its partitions read from the archives were in,
+/// and failed whole on one whose file was gone, three tries over: the copy's report was an error,
+/// which a repair's judge leaves out as unreported, so a repair of the copy ended `Clean` and
+/// installed nothing. And a partition resident at the cut was never looked for in its archive, so a
+/// lost archive whose partitions were all resident digested `Verified` from memory.
+#[test]
+fn a_cut_of_a_lost_archive_counts_its_records_as_failures() {
+    use crate::server::replication::{DigestIntegrity, PendingDigest};
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Arc;
+    LocalExecutor::default().run(async {
+        let temp_dir = test_dir();
+        let (conf, map) = archive_map(&temp_dir).await;
+        // one partition read from its archive at the cut, and one resident at it
+        let [archived, resident] = two_records(&map, [7, 8]).await;
+        let lost = archived.archive;
+        // the archive lost as a start that found its file gone leaves it: out of the map's set and
+        // cache, the active archive moved on, while the index still names both records
+        *map.active.borrow_mut() = Uuid::new_v4();
+        map.remove_archive(&lost).await;
+        std::fs::remove_file(conf.get_archive_path("TestRecord").join(lost.to_string())).unwrap();
+        // the cut a scrub takes of both partitions' tablets, the resident one hashed from memory
+        let map = Arc::new(map);
+        let mut tablets: Vec<u16> = [archived.key, resident.key]
+            .iter()
+            .map(|key| crate::server::ring::Ring::tablet_of(*key) as u16)
+            .collect();
+        tablets.dedup();
+        let in_memory: HashSet<u64> = HashSet::from([resident.key]);
+        let cut = super::cut_archived(&map, &tablets, &in_memory)
+            .await
+            .expect("a cut of a copy that lost an archive failed whole");
+        // the resident partition's digest as the loop took it, then the archived half read
+        let mut hashed = BTreeMap::new();
+        hashed.insert(
+            resident.key,
+            crate::server::replication::digest::hash_partition(resident.key, [b"row".as_slice()])
+                .expect("a live row"),
+        );
+        let pending = PendingDigest {
+            resident: hashed,
+            overlays: BTreeMap::new(),
+            archived: cut,
+            hasher: one_row_a_record,
+            order: None,
+        };
+        let report = pending
+            .finish(0xfeed, &tablets, 1)
+            .await
+            .expect("the cut's read failed whole");
+        // both records the lost archive held are failures, so the copy is repaired from its peers
+        assert_eq!(
+            report.integrity,
+            DigestIntegrity::Invalid {
+                checksum_failures: 2
+            },
+            "{report:?}"
+        );
+        map.close_all().await.unwrap();
+    });
+}
+
+/// A cut whose last try meets an archive the map's counters no longer name fails, as a race with a
+/// pass does, and never takes it for a loss (item 363)
+///
+/// A pass repoints an archive's records before it removes the archive, so a cut whose view of the
+/// index was taken before the repoint names an archive whose file is gone and whose bytes have left
+/// the counters. That is a race, cut again, and on the last try still a failure: taken for a loss, it
+/// would report a whole copy `Invalid` and have it installed onto for nothing.
+#[test]
+fn a_cut_never_takes_an_archive_a_pass_removed_for_a_loss() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    LocalExecutor::default().run(async {
+        let temp_dir = test_dir();
+        let (conf, map) = archive_map(&temp_dir).await;
+        let [archived, _] = two_records(&map, [7, 8]).await;
+        let removed = archived.archive;
+        // the file gone and its bytes off the counters, as after a pass's repoint and removal, while
+        // the index still names it, as a view taken before the repoint does
+        *map.active.borrow_mut() = Uuid::new_v4();
+        map.remove_archive(&removed).await;
+        std::fs::remove_file(conf.get_archive_path("TestRecord").join(removed.to_string())).unwrap();
+        map.uncount(&removed);
+        // every try of the cut, its last among them, fails on it by name
+        let map = Arc::new(map);
+        let tablets = vec![crate::server::ring::Ring::tablet_of(archived.key) as u16];
+        let outcome = super::cut_archived(&map, &tablets, &HashSet::new()).await;
+        assert!(
+            matches!(&outcome, Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, .. })) if *archive == removed),
+            "a removed archive was taken for a loss: {:?}",
+            outcome.as_ref().map(|cut| cut.lost().keys().copied().collect::<Vec<_>>())
+        );
+        map.close_all().await.unwrap();
+    });
+}
+
 /// A record written by this build round-trips, and a flipped byte in it is refused by name
 ///
 /// This is the M8 integrity row: every record of a format 2 archive carries a checksum over

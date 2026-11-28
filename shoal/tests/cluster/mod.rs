@@ -163,6 +163,8 @@ pub struct ClusterBuilder {
     retained_entries: Option<u64>,
     /// How large a WAL segment grows before it rotates, if shrunk
     segment_bytes: Option<u64>,
+    /// How long an archive pass waits after the last one began, if changed
+    archive_pass_interval_ms: Option<u64>,
     /// The bound on sealed WAL bytes a slow member may pin, if lowered
     retained_bytes: Option<u64>,
     /// How often every group a node leads is scrubbed on its own, if set
@@ -901,6 +903,18 @@ impl ClusterBuilder {
         self
     }
 
+    /// Change how long an archive pass waits after the last one began
+    /// ([Resolved #363](../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `interval` - The interval
+    #[must_use]
+    pub fn archive_pass_interval(mut self, interval: Duration) -> Self {
+        self.archive_pass_interval_ms = Some(interval.as_millis() as u64);
+        self
+    }
+
     /// Lower the bound on sealed WAL bytes a slow member may pin
     ///
     /// # Arguments
@@ -1441,6 +1455,7 @@ impl Cluster {
             checkpoint_entries: None,
             retained_entries: None,
             segment_bytes: None,
+            archive_pass_interval_ms: None,
             retained_bytes: None,
             scrub_interval_ms: None,
             repair_unreadable: None,
@@ -2671,6 +2686,7 @@ fn build_membership_cluster(
             checkpoint_entries: builder.checkpoint_entries,
             retained_entries: builder.retained_entries,
             segment_bytes: builder.segment_bytes,
+            archive_pass_interval_ms: builder.archive_pass_interval_ms,
             retained_bytes: builder.retained_bytes,
             snapshot_chunk_bytes: builder.snapshot_chunk_bytes,
             bulk_queue_bytes: builder.bulk_queue_bytes,

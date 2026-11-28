@@ -282,6 +282,10 @@ pub enum ArchiveFault {
     Forget,
     /// Rewrite the partition as one with no live row, under a valid checksum
     Erase,
+    /// Lose the whole archive the partition's record is in, as a start that found its file gone
+    /// leaves it: out of the map's set and cache and unlinked, while the map still names every
+    /// record in it ([Resolved #363](../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+    Lose,
 }
 
 /// A compaction job

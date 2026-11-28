@@ -76,7 +76,9 @@ fix with the lost archive among those it knew.
   is. Its message names a checksum and its reason, `Checksum`, waits for an operator, while a read that
   meets `ArchiveMissing` quarantines nothing: the pass would be the only thing that did, a background
   job deciding a copy's fate the foreground never noticed. A lost archive's repair is a question of its
-  own, filed as [item 363](../known-issues.md#363-a-copy-that-lost-an-archive-is-not-repaired).
+  own, ~~filed as item 363~~ answered by [Resolved #363](lost-archive-repaired.md): not through
+  `report_corrupt`, but as `Unreadable`, which its leader repairs with no operator, from a read as much
+  as from the pass, a merge or a cut, and with a scrub's digest that counts the lost records.
 - **Fix replay alone.** `sort_by_load` weighs the archives the live-bytes counters name as well as those
   the map knows, so a lost archive with live records is chosen whatever `all_archives` says; the pass's
   skip is what stops the failure.
@@ -90,11 +92,14 @@ fix with the lost archive among those it knew.
 - **`all_archives` names only archives whose file was there when it was named**; a file lost later is
   named until a pass meets it, and every consumer of `all_archives` tolerates `NotFound` (the pass, the
   rehome's removals, the unlinks).
-- **A lost archive is warned of once a compactor run**, not at every pass.
+- **A lost archive is warned of once a compactor run**, not at every pass, and since
+  [Resolved #363](lost-archive-repaired.md) its tablets are reported to the shard once a run too.
 
 ## Still open
 
-- **A cluster copy that lost an archive is not repaired**: [item 363](../known-issues.md#363-a-copy-that-lost-an-archive-is-not-repaired).
+- ~~**A cluster copy that lost an archive is not repaired**: item 363.~~ **Done** -
+  [Resolved #363](lost-archive-repaired.md): a read, a pass, a merge and a cut that meet a lost archive
+  on a cluster copy quarantine it `Unreadable`, and its group's leader repairs it from a peer.
 - **A standalone node has no copy to repair from**, and keeps naming the loss.
 
 ## Tests

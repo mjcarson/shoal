@@ -257,6 +257,10 @@ pub struct StagedCluster {
     /// How large a WAL segment grows before it rotates, if the test shrank it
     #[serde(default)]
     pub segment_bytes: Option<u64>,
+    /// How long an archive pass waits after the last one began, in milliseconds, if the test
+    /// changed it ([Resolved #363](../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+    #[serde(default)]
+    pub archive_pass_interval_ms: Option<u64>,
     /// The bound on sealed WAL bytes a slow member may pin, if the test lowered it
     #[serde(default)]
     pub retained_bytes: Option<u64>,

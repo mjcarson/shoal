@@ -220,6 +220,13 @@ cargo test -p shoal-core --lib sweep::
 # replay names an archive only once its file is there
 cargo test -p shoal --test missing_archive_pass
 cargo test -p shoal-core --lib an_archive_missing_from_disk_is_not_known_after_replay
+# and a cluster copy that lost an archive is quarantined `Unreadable` by the read, pass, merge or cut that meets it and
+# repaired from its peers with no operator, a leader handing its lead on first, and a scrub's cut holds a lost archive on its
+# last try and counts its records, resident ones too, as failures (Resolved #363); `LOSE <table> <key-hex> [kept]` loses
+# the archive a partition's record is in, and `.archive_pass_interval(d)` sets how far apart a node's passes are
+cargo test -p shoal-core --lib -- a_cut_of_a_lost_archive_counts_its_records_as_failures \
+    a_cut_never_takes_an_archive_a_pass_removed_for_a_loss
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 lost_an_archive
 # sort keys of any type (Resolved #42, #207): every key shape a sorted table may order by - integers, a uuid, an
 # option, a tuple of fields, a schema's own type - resident, archived and over a restart, a partition walked in
 # pieces by an integer key, and SHQL naming a composite key by a point on every field; `SortKey`'s archived order

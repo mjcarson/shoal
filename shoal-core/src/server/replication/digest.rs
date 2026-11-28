@@ -131,7 +131,9 @@ pub enum DigestIntegrity {
     Verified,
     /// Some records did not: the copy is corrupt, and its digest describes what could be read
     Invalid {
-        /// How many records failed
+        /// How many records could not be read verified: those that failed their checksum, and
+        /// since [Resolved #363](../../../../docs/src/appendix/resolved/lost-archive-repaired.md)
+        /// those whose archive is lost, a resident partition's among them
         checksum_failures: u64,
     },
 }
@@ -191,8 +193,22 @@ pub struct ArchivedCut {
     entries: Vec<ChainEntry>,
     /// An open handle per distinct archive
     handles: HashMap<Uuid, OpenArchive>,
+    /// Every archive the map names whose file was gone on the cut's last try, which no handle could
+    /// be opened for: a record of one is lost to this copy, a resident partition's too
+    /// ([Resolved #363](../../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+    lost: HashMap<Uuid, LostArchive>,
     /// The map the records belong to, which verifies and counts the reads
     map: Option<Arc<ArchiveMap>>,
+}
+
+/// An archive a cut found lost: where its file was looked for, and how many of the partitions the
+/// cut hashed from memory have a record in it
+#[derive(Debug, Clone)]
+pub struct LostArchive {
+    /// Where its file was looked for
+    pub path: std::path::PathBuf,
+    /// How many resident partitions at the cut have a record in it, each lost once it is evicted
+    pub resident: u64,
 }
 
 impl ArchivedCut {
@@ -202,6 +218,7 @@ impl ArchivedCut {
         ArchivedCut {
             entries: Vec::new(),
             handles: HashMap::new(),
+            lost: HashMap::new(),
             map: None,
         }
     }
@@ -213,17 +230,26 @@ impl ArchivedCut {
     /// * `map` - The archive map
     /// * `entries` - The records, in key order
     /// * `handles` - An open handle per distinct archive the records are in
+    /// * `lost` - Every archive the records or the resident partitions name whose file is gone
     #[must_use]
     pub fn new(
         map: Arc<ArchiveMap>,
         entries: Vec<ChainEntry>,
         handles: HashMap<Uuid, OpenArchive>,
+        lost: HashMap<Uuid, LostArchive>,
     ) -> Self {
         ArchivedCut {
             entries,
             handles,
+            lost,
             map: Some(map),
         }
+    }
+
+    /// Every archive the cut found lost
+    #[must_use]
+    pub fn lost(&self) -> &HashMap<Uuid, LostArchive> {
+        &self.lost
     }
 
     /// How many records the cut still has to read
@@ -256,13 +282,20 @@ impl ArchivedCut {
         self,
         encoder: crate::server::tables::storage::fs::map::OrderEncodeFn,
     ) -> Result<(Vec<(Vec<u8>, u64, Vec<u8>)>, u64), ServerError> {
-        let ArchivedCut { entries, handles, map } = self;
+        let ArchivedCut {
+            entries,
+            handles,
+            lost,
+            map,
+        } = self;
         let mut expected = Vec::with_capacity(entries.len());
         let mut skipped = 0u64;
         let mut failed = None;
         if let Some(map) = map.as_ref() {
             for chain in &entries {
-                match read_cut_chain(map, &handles, chain).await {
+                // a record of a lost archive fails it, as it always did: no entry is made from a row
+                // nobody can read (item 363)
+                match read_cut_chain(map, &handles, &lost, chain).await {
                     Ok(read) => {
                         // a live row makes its entry, and one past its bound none, as its write would have been refused
                         let (mut encoding, mut cover) = (Vec::new(), Vec::new());
@@ -301,19 +334,26 @@ impl ArchivedCut {
 ///
 /// * `map` - The map the records belong to
 /// * `handles` - The cut's handle per archive
+/// * `lost` - The archives the cut found lost
 /// * `chain` - The partition's base, pieces and fragments
 async fn read_cut_chain(
     map: &ArchiveMap,
     handles: &HashMap<Uuid, OpenArchive>,
+    lost: &HashMap<Uuid, LostArchive>,
     chain: &ChainEntry,
 ) -> Result<PartitionBytes, ServerError> {
-    // one record through the handle of its archive
+    // one record through the handle of its archive, or missing by name where its archive is lost
+    // ([Resolved #363](../../../../docs/src/appendix/resolved/lost-archive-repaired.md))
     let handle_of = |entry: &ArchiveEntry| {
-        handles.get(&entry.archive).ok_or_else(|| {
-            ServerError::GlommioGeneric(format!(
+        handles.get(&entry.archive).ok_or_else(|| match lost.get(&entry.archive) {
+            Some(gone) => ServerError::Shoal(ShoalError::ArchiveMissing {
+                archive: entry.archive,
+                path: gone.path.clone(),
+            }),
+            None => ServerError::GlommioGeneric(format!(
                 "the cut holds no handle for archive {}",
                 entry.archive
-            ))
+            )),
         })
     };
     let base = map.read_record_from(handle_of(&chain.base)?, &chain.base).await?;
@@ -451,7 +491,10 @@ impl PendingDigest {
     /// Read, verify and hash every archived record, and fold the report
     ///
     /// Runs off the loop. A record that fails its checksum is counted and skipped, so the
-    /// digest describes what could be read and the report says the copy is invalid; a record
+    /// digest describes what could be read and the report says the copy is invalid; so is a record
+    /// whose archive the cut found lost, and every resident partition with a record in one, which
+    /// is lost to the copy once it is evicted
+    /// ([Resolved #363](../../../../docs/src/appendix/resolved/lost-archive-repaired.md)). A record
     /// that cannot be read for any other reason fails the whole cut, since a report over a
     /// copy nobody could read would be evidence of nothing. A resident overlay is hashed over
     /// its archived record, and alone where its archive held none or its record was skipped
@@ -486,7 +529,7 @@ impl PendingDigest {
             let Some(map) = archived.map.as_ref() else {
                 break;
             };
-            match read_cut_chain(map, &archived.handles, chain).await {
+            match read_cut_chain(map, &archived.handles, &archived.lost, chain).await {
                 Ok(read) => {
                     bytes += read.len() as u64;
                     // a declared table's archived partition makes its entry, which its index is held to
@@ -512,7 +555,21 @@ impl PendingDigest {
                     checksum_failures += 1;
                     event!(Level::ERROR, msg = "a scrub found a corrupt record", archive = %archive, partition = format!("{partition_id:016x}"));
                 }
+                // a record lost with its archive is as unreadable as a corrupt one, and the copy is
+                // repaired from a peer the same way (item 363)
+                Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, .. })) => {
+                    checksum_failures += 1;
+                    event!(Level::ERROR, msg = "a scrub found a record whose archive is lost", archive = %archive, partition = format!("{:016x}", chain.base.key));
+                }
                 Err(error) => return Err(error),
+            }
+        }
+        // and every resident partition with a record in a lost archive, which this copy holds only
+        // until it is evicted (item 363)
+        for (archive, gone) in &archived.lost {
+            if gone.resident > 0 {
+                checksum_failures += gone.resident;
+                event!(Level::ERROR, msg = "a scrub found resident partitions whose archive is lost", archive = %archive, resident = gone.resident);
             }
         }
         // an overlay whose archive held no record of it, or whose record failed its checksum, is

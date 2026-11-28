@@ -1923,6 +1923,24 @@ impl ArchiveMap {
         self.archive_bytes.borrow().clone()
     }
 
+    /// Whether the counters have live records in an archive now
+    ///
+    /// An archive a pass removed had its records repointed first, so its bytes left the counters
+    /// before its file went; one whose file was lost under them is still counted
+    /// ([Resolved #363](../../../../../../docs/src/appendix/resolved/lost-archive-repaired.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `archive` - The archive
+    #[must_use]
+    pub fn counts_live(&self, archive: &Uuid) -> bool {
+        // live bytes left in it, by the counters every repoint keeps
+        self.archive_bytes
+            .borrow()
+            .get(archive)
+            .is_some_and(|bytes| *bytes > 0)
+    }
+
     /// Forget an archive's live bytes in the counters alone, so a test can hold a check that reads
     /// the index to what the index says when the counters are wrong
     ///

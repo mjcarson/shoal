@@ -49,7 +49,7 @@ use super::{
 };
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
-use crate::server::replication::ArchivedCut;
+use crate::server::replication::{ArchivedCut, LostArchive};
 use crate::server::stage_profile::StageDurability;
 #[cfg(feature = "stage-profile")]
 use crate::server::stage_profile::StageStamps;
@@ -135,6 +135,122 @@ pub struct FileSystem<D: ShoalDatabase> {
     /// and is never rotated, synced or compacted again until the server is restarted
     /// ([Resolved #122](../../../../docs/src/appendix/resolved/intent-log-failure.md)).
     failed: bool,
+}
+
+/// How many times a canonical cut's archived half is taken again after an archive it named was
+/// removed under it, before its last try
+const CUT_RETRIES: usize = 3;
+
+/// Where every archived partition of some tablets lives, with a handle per archive
+///
+/// The index is scanned as it stood when the cut was asked for, which is the boundary, since
+/// the shard's loop waits for the cut and the scan's view is taken before it awaits anything.
+/// Reading the index's pages lets an archive pass run, and one that removes an archive the
+/// scan named makes its handle fail to open; the cut is then taken again, which is the same
+/// state: no write is applied while the loop waits, and a pass moves records without changing
+/// them ([F76](../../../../docs/src/features/paged-archive-map.md)). An archive still gone on the
+/// last try is no race but a loss: the cut is taken with it held as lost, so a scrub's digest
+/// counts its records as failures rather than the copy reporting nothing
+/// ([Resolved #363](../../../../docs/src/appendix/resolved/lost-archive-repaired.md)).
+///
+/// # Arguments
+///
+/// * `map` - The table's archive map
+/// * `tablets` - The tablets
+/// * `resident` - The keys the table already hashed from memory
+pub(crate) async fn cut_archived(
+    map: &Arc<ArchiveMap>,
+    tablets: &[u16],
+    resident: &HashSet<u64>,
+) -> Result<ArchivedCut, ServerError> {
+    // a few tries, each a whole cut
+    let mut tries = 0;
+    loop {
+        match cut_archived_once(map, tablets, resident, tries == CUT_RETRIES).await {
+            Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, .. }))
+                if tries < CUT_RETRIES =>
+            {
+                tries += 1;
+                event!(Level::WARN, msg = "an archive a cut named was removed while it read the index; cutting again", %archive, tries);
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// One try at a canonical cut's archived half: the tablets scanned, then a handle an archive
+///
+/// # Arguments
+///
+/// * `map` - The table's archive map
+/// * `tablets` - The tablets
+/// * `resident` - The keys the table already hashed from memory
+/// * `last` - Whether this is the cut's last try, on which an archive whose file is gone is held
+///   as lost rather than failing the try
+async fn cut_archived_once(
+    map: &Arc<ArchiveMap>,
+    tablets: &[u16],
+    resident: &HashSet<u64>,
+    last: bool,
+) -> Result<ArchivedCut, ServerError> {
+    // every live partition of the tablets that is not resident, in key order, as the index
+    // stood before the scan awaited anything; a resident one's archives are counted, since one
+    // lost is a partition this copy holds only until it is evicted (item 363)
+    let mut scan = map.scan_tablets(tablets);
+    let mut entries: Vec<ChainEntry> = Vec::new();
+    let mut resident_in: HashMap<Uuid, u64> = HashMap::new();
+    while let Some((key, chain)) = scan.next().await? {
+        if resident.contains(&key) {
+            // each archive once a partition, however many of its records are there
+            let mut archives: Vec<Uuid> = chain.records().map(|entry| entry.archive).collect();
+            archives.sort_unstable();
+            archives.dedup();
+            for archive in archives {
+                *resident_in.entry(archive).or_default() += 1;
+            }
+        } else {
+            entries.push(chain);
+        }
+    }
+    // a shared handle per distinct archive, which outlives the archive's unlink, and whose
+    // format verifies its reads whatever the map does with the archive meanwhile (item 341):
+    // every record's archive, a piece's as much as its base's (F133), and every resident
+    // partition's, so a lost one is found though no record of it is read
+    let mut archives: Vec<Uuid> = entries
+        .iter()
+        .flat_map(|chain| chain.records().map(|entry| entry.archive))
+        .chain(resident_in.keys().copied())
+        .collect();
+    archives.sort_unstable();
+    archives.dedup();
+    let mut handles: HashMap<Uuid, OpenArchive> = HashMap::new();
+    let mut lost: HashMap<Uuid, LostArchive> = HashMap::new();
+    for archive in archives {
+        match map.get_archive(&archive).await {
+            Ok(handle) => {
+                handles.insert(archive, handle);
+            }
+            // gone on the last try while the map still counts live records in it is a loss, held so
+            // the digest counts what it held; one the counters no longer name was removed by a pass
+            // that moved its records, a race the cut still fails on as it did
+            Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path }))
+                if last && map.counts_live(&archive) =>
+            {
+                event!(Level::ERROR, msg = "a cut found an archive the map names lost; its records are counted as failures", %archive, path = %path.display());
+                let resident = resident_in.get(&archive).copied().unwrap_or(0);
+                lost.insert(archive, LostArchive { path, resident });
+            }
+            // and anything else, a missing archive before the last try among it: the race with a
+            // pass that removed it, so the handles taken so far are let go and the cut taken again
+            Err(error) => {
+                for (_, handle) in handles {
+                    let _ = handle.release().await;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(ArchivedCut::new(map.clone(), entries, handles, lost))
 }
 
 /// The tablets an order index made again from its archives reads at once, so what it holds is bounded by
@@ -283,41 +399,6 @@ impl<D: ShoalDatabase> FileSystem<D> {
         // close our reader
         reader.close().await?;
         Ok(reads)
-    }
-
-    /// One try at a canonical cut's archived half: the tablets scanned, then a handle an archive
-    ///
-    /// # Arguments
-    ///
-    /// * `tablets` - The tablets
-    /// * `resident` - The keys the table already hashed from memory
-    async fn archived_cut_once(
-        &self,
-        tablets: &[u16],
-        resident: &HashSet<u64>,
-    ) -> Result<ArchivedCut, ServerError> {
-        // every live partition of the tablets that is not resident, in key order, as the index
-        // stood before the scan awaited anything
-        let mut scan = self.map.scan_tablets(tablets);
-        let mut entries: Vec<ChainEntry> = Vec::new();
-        while let Some((key, chain)) = scan.next().await? {
-            if !resident.contains(&key) {
-                entries.push(chain);
-            }
-        }
-        // a shared handle per distinct archive, which outlives the archive's unlink, and whose
-        // format verifies its reads whatever the map does with the archive meanwhile (item 341)
-        let mut handles: HashMap<Uuid, OpenArchive> = HashMap::new();
-        for chain in &entries {
-            // every record's archive, a piece's as much as its base's (F133)
-            for entry in chain.records() {
-                if !handles.contains_key(&entry.archive) {
-                    let handle = self.map.get_archive(&entry.archive).await?;
-                    handles.insert(entry.archive, handle);
-                }
-            }
-        }
-        Ok(ArchivedCut::new(self.map.clone(), entries, handles))
     }
 
     /// Make an order index's entries again from its archives where it may not mirror them: the tablets a
@@ -1218,32 +1299,20 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         Ok(keys)
     }
 
-    /// Where every archived partition of some tablets lives, with a handle per archive
+    /// Where every archived partition of some tablets lives, with a handle per archive, as
+    /// [`cut_archived`] takes it of this table's map
     ///
-    /// The index is scanned as it stood when the cut was asked for, which is the boundary, since
-    /// the shard's loop waits for the cut and the scan's view is taken before it awaits anything.
-    /// Reading the index's pages lets an archive pass run, and one that removes an archive the
-    /// scan named makes its handle fail to open; the cut is then taken again, which is the same
-    /// state: no write is applied while the loop waits, and a pass moves records without changing
-    /// them ([F76](../../../../docs/src/features/paged-archive-map.md)).
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets
+    /// * `resident` - The keys the table already hashed from memory
     async fn archived_cut(
         &self,
         tablets: &[u16],
         resident: &HashSet<u64>,
     ) -> Result<ArchivedCut, ServerError> {
-        // a few tries, each a whole cut
-        let mut tries = 0;
-        loop {
-            match self.archived_cut_once(tablets, resident).await {
-                Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, .. }))
-                    if tries < 3 =>
-                {
-                    tries += 1;
-                    event!(Level::WARN, msg = "an archive a cut named was removed while it read the index; cutting again", %archive, tries);
-                }
-                outcome => return outcome,
-            }
-        }
+        // the cut of this table's map, taken again a few times if a pass removed an archive under it
+        cut_archived(&self.map, tablets, resident).await
     }
     /// The map's index over a key range as it stands now, and the map to read it through
     ///

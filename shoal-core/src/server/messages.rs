@@ -1035,6 +1035,17 @@ where
         /// for its checksum ([Resolved #166](../../../docs/src/appendix/resolved/segment-compaction-corrupt-loop.md)).
         unreadable: bool,
     },
+    /// A compaction met records whose archive's file is gone, and left them where they were
+    ///
+    /// Each partition's copy is quarantined as unreadable, which its group's leader repairs from a
+    /// peer without an operator. One partition a tablet is enough, since the quarantine is the
+    /// group's ([Resolved #363](../../../docs/src/appendix/resolved/lost-archive-repaired.md)).
+    LostRecords {
+        /// The table
+        table: D::TableNames,
+        /// A partition of each tablet whose records the lost archive held
+        partitions: Vec<u64>,
+    },
     /// Quarantine a copy this shard holds, or lift it, and answer once the marker is durable
     /// ([F44](../../../docs/src/features/repair.md))
     Quarantine {
@@ -1255,6 +1266,7 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::InstallSnapshot { .. } => "message:InstallSnapshot",
             ServerMsg::SnapshotInstalled { .. } => "message:SnapshotInstalled",
             ServerMsg::CoresProbed { .. } => "message:CoresProbed",
+            ServerMsg::LostRecords { .. } => "message:LostRecords",
             ServerMsg::CheckpointWritten { .. } => "message:CheckpointWritten",
             ServerMsg::Walk { .. } => "message:Walk",
             ServerMsg::Scan { .. } => "message:Scan",
@@ -1449,6 +1461,7 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::CorruptRecord { .. } => {
                 return Err("A corrupt record is the compacting shard's")
             }
+            ServerMsg::LostRecords { .. } => return Err("A lost record is the compacting shard's"),
             ServerMsg::RepairDone { .. } => return Err("A repair driver is one shard's"),
             ServerMsg::BackupDone { .. } => return Err("A backup driver is one shard's"),
             ServerMsg::RestoreDone { .. } => return Err("A restore driver is one shard's"),

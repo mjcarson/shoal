@@ -21,7 +21,8 @@ pub mod types;
 
 pub use admission::{ProposalGate, ProposalPermit};
 pub use digest::{
-    ArchivedCut, DigestAnswer, DigestIntegrity, DigestReport, PartitionDigest, PendingDigest,
+    ArchivedCut, DigestAnswer, DigestIntegrity, DigestReport, LostArchive, PartitionDigest,
+    PendingDigest,
 };
 pub use install::{crash_point, Assembler, CrashPoint, Partial};
 pub use lease::Lease;

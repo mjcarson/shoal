@@ -1535,6 +1535,11 @@ async fn cluster_server_child() {
             if let Some(root) = &staged.throughput_root {
                 conf.storage.default.filesystem.throughput_sensitive.path = root.into();
             }
+            // and its archive passes nearer together or further apart, if the test said (item 363)
+            if let Some(ms) = staged.archive_pass_interval_ms {
+                let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+                *throughput = throughput.clone().archive_pass_interval(Duration::from_millis(ms));
+            }
             block = block
                 .bootstrap(staged.bootstrap)
                 .seeds(staged.seeds.clone())
@@ -3643,12 +3648,14 @@ where
             }
             None => Err("SCRUB needs a group id in hex".to_string()),
         },
-        // fault one partition's archived copy on this node: CORRUPT, FORGET or ERASE <table>
-        // <key-hex> [kept], its resident copy evicted unless `kept` is named
-        "CORRUPT" | "FORGET" | "ERASE" => {
+        // fault one partition's archived copy on this node: CORRUPT, FORGET, ERASE or LOSE <table>
+        // <key-hex> [kept], its resident copy evicted unless `kept` is named; LOSE loses the whole
+        // archive the record is in, every other record in it with it (item 363)
+        "CORRUPT" | "FORGET" | "ERASE" | "LOSE" => {
             let fault = match verb {
                 "CORRUPT" => shoal::storage::ArchiveFault::Corrupt,
                 "FORGET" => shoal::storage::ArchiveFault::Forget,
+                "LOSE" => shoal::storage::ArchiveFault::Lose,
                 _ => shoal::storage::ArchiveFault::Erase,
             };
             match (
@@ -24167,6 +24174,206 @@ async fn a_stalled_copy_survives_a_restart_and_an_operator_repairs_it() -> Resul
         wait_note_routed(&addr_f, *key, "round-39", Duration::from_secs(20)).await?;
     }
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
+}
+
+/// A three node cluster at a factor of three with item 160's settings, its archive passes the given
+/// interval apart
+///
+/// # Arguments
+///
+/// * `pass_interval` - How long an archive pass waits after the last one began
+async fn lost_archive_cluster(pass_interval: Duration) -> Result<Cluster, FixtureError> {
+    Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .checkpoint_entries(8)
+        .retained_entries(64)
+        .write_timeout(Duration::from_secs(3))
+        .repair_timeout(Duration::from_secs(30))
+        .query_deadline(Duration::from_secs(3))
+        .archive_pass_interval(pass_interval)
+        .start()
+        .await
+}
+
+/// The first key from a range a group serves
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `group` - The group, as `group_of` names it
+/// * `keys` - The range
+fn first_key_of(
+    cluster: &mut Cluster,
+    group: &str,
+    keys: std::ops::Range<u64>,
+) -> Result<u64, FixtureError> {
+    let end = keys.end;
+    keys_in_group(cluster, "Note", group, keys.start, 1)?
+        .into_iter()
+        .find(|key| *key < end)
+        .ok_or_else(|| FixtureError::NotReady(format!("group {group} serves no key below {end}")))
+}
+
+/// A follower that lost an archive file is quarantined by the read that meets it, and its group's
+/// leader repairs it from its peers (item 363)
+///
+/// The archive a follower's record of a key is in is lost, every other record in it with it, and the
+/// key's tablet evicted, as a node that came back without the file holds it. Before item 363 the read
+/// was answered `ArchiveMissing` by name and nothing else happened: the copy went on serving its
+/// other tablets and refusing that one's records, quarantined by nothing, while its peers held them.
+/// Now the read that meets the lost archive quarantines the copy as unreadable before it is answered,
+/// so it is refused `Quarantined`, and the group's leader repairs the copy from a snapshot with
+/// nobody asking, as a stall's is
+/// ([Resolved #160](../../docs/src/appendix/resolved/unreadable-partition-stalls-one-copy.md)): the
+/// follower answers the key again and the digests agree. No archive pass runs after the first, so
+/// the read alone finds the lost archive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_that_lost_an_archive_is_repaired_from_its_peers() -> Result<(), FixtureError> {
+    let mut cluster = lost_archive_cluster(Duration::from_secs(3600)).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let client = pinned(&addr0).await.map_err(ok)?;
+    let hashed = |key: u64| {
+        <Note as shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&key)
+    };
+    seed_checkpointed_notes(&mut cluster, &client, 33_000..33_060).await?;
+    // a group, a follower of it, and a key of it whose archive the follower loses
+    let (group, leader) = wait_group_leader(&mut cluster, "Note", 33_030)?;
+    let follower = (0..3).find(|node| *node != leader).expect("a follower");
+    let lost = first_key_of(&mut cluster, &group, 33_000..33_060)?;
+    let answer = cluster
+        .node_mut(follower)
+        .command(&format!("LOSE Note {:016x}", hashed(lost)))?;
+    assert_eq!(answer["ok"]["fault"], "lose", "{answer}");
+    // the first read of the key through the follower meets the lost archive and quarantines the
+    // copy as unreadable before the read is answered, so the read is refused `Quarantined`, which a
+    // client takes to another replica: before item 363 it was refused `ArchiveMissing` and nothing
+    // more happened
+    let addr_f = cluster.node(follower).endpoints.client.to_string();
+    let first = read_note(&addr_f, lost).await;
+    assert!(
+        matches!(
+            &first,
+            Err(shoal::client::Errors::Server {
+                code: shoal::shared::protocol::error::ErrorCode::Quarantined,
+                msg,
+                ..
+            }) if msg.contains("unreadable")
+        ),
+        "the first read of a key whose archive is lost did not quarantine its copy: {first:?}"
+    );
+    // and the copy is committed quarantined as unreadable, the node still serving
+    let quarantined =
+        wait_member_quarantined(&mut cluster, follower, true, Duration::from_secs(20));
+    assert_eq!(cluster.node(follower).failure(), None, "the follower stopped");
+    let member = quarantined?;
+    assert!(
+        member["quarantined"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|copy| copy["reason"] == "Unreadable"),
+        "{member}"
+    );
+    // the leader repairs it with nobody asking: an install onto it, and the quarantine lifted
+    wait_member_quarantined(&mut cluster, follower, false, Duration::from_secs(180))?;
+    let view = groups_of(&mut cluster, follower)?;
+    assert_eq!(view["quarantined"], 0, "{view}");
+    assert!(
+        view["snapshots"]["installed"].as_u64().unwrap_or(0) >= 1,
+        "nothing was installed onto the follower: {}",
+        view["snapshots"]
+    );
+    // the repaired copy answers the key, and holds what its peers hold
+    wait_note_routed(&addr_f, lost, &format!("note-{lost}"), Duration::from_secs(20)).await?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
+}
+
+/// A leader that lost an archive file is quarantined by an archive pass, hands its lead on, and is
+/// repaired from its peers (item 363)
+///
+/// The archive a group's leader holds a key's record in is lost with every partition still
+/// resident, so no read meets it: only an archive pass does, run behind the merge of a few later
+/// writes. Before item 363 the pass counted the archive missing, warned once and went on, and the
+/// copy was quarantined by nothing. Now the pass quarantines, as unreadable, every copy the lost
+/// archive held records of; a scrub's cut of each counts the lost archive's records, resident ones
+/// too, as failures, so the group this node leads hands its lead to a verified member, which installs
+/// onto it, and the groups it follows are installed onto by their leaders. Started again with nothing
+/// resident, the old leader reads every note from its archives and its digest agrees.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired() -> Result<(), FixtureError>
+{
+    let mut cluster = lost_archive_cluster(Duration::from_secs(1)).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let client = pinned(&addr0).await.map_err(ok)?;
+    let hashed = |key: u64| {
+        <Note as shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&key)
+    };
+    seed_checkpointed_notes(&mut cluster, &client, 34_000..34_060).await?;
+    // a group and its leader, which loses the archive one of the group's records is in, every
+    // partition left resident
+    let (group, leader) = wait_group_leader(&mut cluster, "Note", 34_030)?;
+    let lost = first_key_of(&mut cluster, &group, 34_000..34_060)?;
+    let answer = cluster
+        .node_mut(leader)
+        .command(&format!("LOSE Note {:016x} kept", hashed(lost)))?;
+    assert_eq!(answer["ok"]["fault"], "lose", "{answer}");
+    // a few writes at a time, the leader's segment sealed and handed to its compactor, until an
+    // archive pass behind their merge meets the lost archive and the copies are quarantined
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut round = 0u64;
+    let member = loop {
+        for key in 34_100 + round * 8..34_108 + round * 8 {
+            write_note_eventually(&addr0, key, &format!("later-{key}"), Duration::from_secs(30))
+                .await?;
+        }
+        cluster.node_mut(leader).command("ROTATE")?;
+        cluster.node_mut(leader).command("COMPACT")?;
+        round += 1;
+        if let Ok(member) =
+            wait_member_quarantined(&mut cluster, leader, true, Duration::from_secs(2))
+        {
+            break member;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no archive pass quarantined the leader that lost an archive within 60 s"
+        );
+    };
+    assert_eq!(cluster.node(leader).failure(), None, "the leader stopped");
+    assert!(
+        member["quarantined"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|copy| copy["reason"] == "Unreadable"),
+        "{member}"
+    );
+    // repaired with nobody asking: the lead handed on, installs onto it, every quarantine lifted
+    wait_member_quarantined(&mut cluster, leader, false, Duration::from_secs(180))?;
+    let view = groups_of(&mut cluster, leader)?;
+    assert_eq!(view["quarantined"], 0, "{view}");
+    assert!(
+        view["snapshots"]["installed"].as_u64().unwrap_or(0) >= 1,
+        "nothing was installed onto the old leader: {}",
+        view["snapshots"]
+    );
+    // started again with nothing resident, it reads every note from its archives
+    cluster.restart(leader, NodeKind::Server)?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(60))?;
+    let addr_l = cluster.node(leader).endpoints.client.to_string();
+    wait_note_routed(&addr_l, lost, &format!("note-{lost}"), Duration::from_secs(30)).await?;
     for id in 0..3 {
         assert_eq!(cluster.node(id).failure(), None, "node {id} died");
     }

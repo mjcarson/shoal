@@ -1154,8 +1154,10 @@ the way, any time* to be done, as they stood on 2026-11-05: items 349, 352, 358,
 check's) and 204 (the stream budget's), and O140, O156, O157 and O158. Each is green, fixed with its
 reproduction or measured on the lab and decided by what the measurement said, the user deciding O140's
 second half, which became O159 and is green too. Items 363 and 364 and O159 to O161 were found on the way
-and are drawn here by rule 10: 364 is fixed, O159 applied, O161 measured and not taken, and item 363 and
-O160 wait as their own work, neither blocking a gate.
+and are drawn here by rule 10: 364 is fixed, O159 applied, O161 measured and not taken, ~~and item 363 and
+O160 wait as their own work, neither blocking a gate~~ 363 fixed since 2026-11-28
+([Resolved #363](../../appendix/resolved/lost-archive-repaired.md)), and O160 waits as its own work,
+blocking no gate.
 
 **After M23, optional, worked through** (2026-11-08 and 09). The user asked for every open box of *After
 M23, optional* to be worked: O145, O150, O151, O152, O153, O154 and O155, O144 being moot already. Each was
@@ -1304,9 +1306,14 @@ was found by reading that fix's archive pass: an archive whose file is gone whil
 it fails every pass of its shard at its open. It waits on no gate. It is fixed (2026-11-05): a pass skips a
 lost archive, counted and warned of once, and goes on, and its box is green
 ([Resolved #361](../../appendix/resolved/lost-archive-skipped.md)).
-[Item 363](../../appendix/known-issues.md#363-a-copy-that-lost-an-archive-is-not-repaired) was found by
-that fix: a cluster copy that lost an archive keeps refusing its records and is never repaired from its
-peers. It waits on no gate.
+Item 363 was found by that fix: a cluster copy that lost an archive keeps refusing its records and is
+never repaired from its peers. It waits on no gate. It is fixed (2026-11-28): a read, a pass, a merge or a
+cut that meets the lost file quarantines the copy `Unreadable`, and a scrub's digest counts the lost
+records, resident ones too, so its group's leader repairs it with no operator, and its box is green
+([Resolved #363](../../appendix/resolved/lost-archive-repaired.md)).
+[Item 469](../../appendix/known-issues.md#469-several-groups-quarantined-at-once-on-one-leader-are-repaired-thirty-seconds-apart)
+was found by its leader's row: a shard that leads several groups quarantined at once repairs them 30 s
+apart, every proposal after the first refused at a stale version. It waits on no gate.
 [Item 370](../../appendix/resolved/scan-partition-past-its-budget.md) and
 [item 371](../../appendix/resolved/scan-page-over-dead-partitions.md) were found by reading the walk while
 [X19](spikes.md#x19-the-edges) was planned (2026-11-07): a partition past half the scan budget, which a

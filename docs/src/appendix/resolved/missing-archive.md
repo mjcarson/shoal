@@ -207,7 +207,10 @@ shard.
   it aborts. It is **not filed as a defect**, because the read that this fix was about races the
   compactor and this one does not: the compactor is the only thing that deletes an archive, it runs
   on the shard that owns the map, and its jobs are sequential. Whether that reasoning has a hole in
-  it is a claim about a running server, and this page does not make it.
+  it is a claim about a running server, and this page does not make it. Since
+  [Resolved #363](lost-archive-repaired.md) a segment merge that meets it on a cluster copy still
+  aborts, but names every partition it lost and has the copy quarantined `Unreadable`, so the job
+  waits for a repair's install rather than failing for good.
 - A shard that dies takes its error with it. `ShoalPool::exit` logs the join result at `ERROR` and
   returns `Ok(())` regardless, and nothing reports a shard's death before then — which is why the
   reproduction below could only see this defect as a timeout. This fix removes one way to kill a

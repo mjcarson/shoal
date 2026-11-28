@@ -105,8 +105,10 @@ scrub_bytes, scrub_partitions, archives_missing }` (the last since [Resolved #36
 ### Quarantine: local first, committed second
 
 A copy is quarantined **locally first**: by a record that failed its checksum on a read - the
-shard maps the table and partition to the group holding it - or by a driver's verdict after a
-scrub, sent over the lane as `ReplicateKind::Quarantine = 7` and applied on the loop.
+shard maps the table and partition to the group holding it - by a read, a pass, a merge or a cut
+that met an archive whose file is gone, since [Resolved #363](../appendix/resolved/lost-archive-repaired.md),
+or by a driver's verdict after a scrub, sent over the lane as `ReplicateKind::Quarantine = 7` and
+applied on the loop.
 `MachineState::quarantined: Option<Quarantine { reason: Checksum | Divergent | Operator | Unreadable, at, op }>`
 is persisted as `wal/Shard-N/quarantine/<group>` with `write_atomic` and scanned at open beside
 the install markers, so a restart finds the copy still quarantined. While it is set a read of
@@ -146,6 +148,29 @@ copy **stalls**:
   leader like any target, restarted with no handle to stop if its start stalled.
 - `cluster.repair.unreadable: false` leaves the copy stalled and quarantined for an operator's
   `Repair`.
+
+### A copy that lost an archive: unreadable, and repaired unasked
+
+*Added by [Resolved #363](../appendix/resolved/lost-archive-repaired.md).* An archive's file can go
+while its map still names records in it: a device that lost the file, an operator who removed it.
+Those records are lost to the copy, and its peers hold them. Every path that meets the loss on a
+cluster copy quarantines it `Unreadable`, which the group's leader repairs as it repairs a stall,
+handing its lead on first if its own copy is the short one:
+
+- A read, through `PartitionLoadFailed` with `ArchiveMissing`. The read is answered `Quarantined`,
+  since the quarantine is set before the queries parked on the partition are released.
+- The compactor, through `ServerMsg::LostRecords`: an archive pass that finds a chosen archive's
+  file gone gathers its live records with the chosen archives' and reports a partition of every
+  tablet they are in; a segment merge reports every partition its reads lost, and waits for the
+  install; a snapshot or backup cut reports its run's keys. Each tablet once a compactor run, and
+  again once an install covering it lands.
+
+A scrub sees the loss too. A cut's last try holds an archive whose file is gone, and which the map's
+counters still hold live records in, as lost (`ArchivedCut::lost`), opening the archives of resident
+partitions as well as archived ones, and
+`PendingDigest::finish` counts every record of it, a resident partition's among them, in
+`checksum_failures`, so the copy reports `Invalid` and the judge makes it a target. A copy short of
+records never digests `Verified` from memory.
 
 ### The `Repair` operation and its record
 
@@ -334,7 +359,8 @@ and a named source, and never an automatic choice on an unresolved split. The on
 since [#160](../appendix/resolved/unreadable-partition-stalls-one-copy.md), is a copy that
 stalled on an unreadable partition. It said so of itself and has stopped applying, so what is
 installed replaces nothing anyone still serves from, and the source is a trusted majority as
-for any repair.
+for any repair. Since [#363](../appendix/resolved/lost-archive-repaired.md) a copy that lost an
+archive is the same exception: it found the loss itself, and its scrub reports it `Invalid`.
 
 ## Alternatives rejected
 
@@ -445,7 +471,12 @@ it installs, which one field on the begin carries.
   next eviction drops.
 - **A scheduled pass runs in verify mode.** The destructive half is an operator's, except for
   a copy that stalled and quarantined itself `Unreadable`, whose leader asks for a repair in
-  `repair` mode ([#160](../appendix/resolved/unreadable-partition-stalls-one-copy.md)).
+  `repair` mode ([#160](../appendix/resolved/unreadable-partition-stalls-one-copy.md)), or one that
+  lost an archive and was quarantined `Unreadable` for it
+  ([#363](../appendix/resolved/lost-archive-repaired.md)).
+- **A scrub never reports `Verified` for a copy whose cut names a lost archive**, resident or not,
+  and the cut takes a missing archive for a loss only on its last try, and only while the counters
+  still hold live records in it ([#363](../appendix/resolved/lost-archive-repaired.md)).
 - **A stalled copy applies nothing until it is restarted from a snapshot**, and a slot with no
   handle is restarted only once its failed start has posted (`start_failed`).
 - **The fixture's `DIGEST` is not the scrub's function.** C11 requires an independent fold.
@@ -485,6 +516,10 @@ records the cost a scrub pays that an incremental digest kept in the map would n
 | `the_judge_needs_a_majority_or_an_operator` | `shoal-core/src/server/shard/repair.rs` | The judge trusts less than a majority, ignores a source, resolves a split, does not quarantine an invalid copy, or does not make a stalled one a target |
 | `an_unreadable_partition_stalls_one_copy_and_repairs_it` | `shoal/tests/cluster_fixture.rs` | An unreadable partition stops the node, a write through the stalled copy waits on it, or its leader does not repair it ([#160](../appendix/resolved/unreadable-partition-stalls-one-copy.md)) |
 | `a_stalled_copy_survives_a_restart_and_an_operator_repairs_it` | `shoal/tests/cluster_fixture.rs` | A start whose replay meets the record stops the node, or a copy with no handle cannot be repaired |
+| `a_follower_that_lost_an_archive_is_repaired_from_its_peers` | `shoal/tests/cluster_fixture.rs` | A read that meets a lost archive stops quarantining its copy, or the copy's scrub stops reporting it `Invalid` ([#363](../appendix/resolved/lost-archive-repaired.md)) |
+| `a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired` | `shoal/tests/cluster_fixture.rs` | An archive pass stops reporting a lost archive's tablets, or a leader whose resident copy lost an archive digests `Verified` and is never installed onto |
+| `a_cut_of_a_lost_archive_counts_its_records_as_failures` | `shoal-core/src/server/tables/storage/fs/tests.rs` | A cut fails whole on a lost archive again, or its digest stops counting the lost archive's records, a resident partition's among them |
+| `a_cut_never_takes_an_archive_a_pass_removed_for_a_loss` | `shoal-core/src/server/tables/storage/fs/tests.rs` | A cut's last try takes an archive a pass removed, which the counters no longer name, for a loss |
 | `the_repair_block_parses_with_its_defaults`, `validation_refuses_what_is_not_built` | `shoal-core/src/server/conf/cluster.rs` | The block's defaults or bounds change |
 | `background_capture_records_scrub_interference` | `shoal-bench/src/workloads/harness/background.rs` | The record loses its marks, windows or series, or an F43 record stops loading |
 | `the_background_arm_shares_the_replication_placement` | `shoal-bench/src/workloads/cluster_background.rs` | The arm drifts off the durable placement, asks for a fault, or leaves registry order |

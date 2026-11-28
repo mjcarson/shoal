@@ -546,6 +546,43 @@ enum Moved {
     Folded(crate::server::tables::PartitionBytes),
 }
 
+/// A merge's read of the partitions it folds over that failed, which writes nothing and can be tried
+/// again
+#[derive(Debug)]
+struct MergeReadFailure {
+    /// What the read failed with
+    error: ServerError,
+    /// Every partition whose record could not be read for its archive's loss, which
+    /// `ArchiveMissing` does not name: their copies are repaired from a peer before the merge can
+    /// go on ([Resolved #363](../../../../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+    lost: Vec<u64>,
+}
+
+impl From<ServerError> for MergeReadFailure {
+    /// A failure that lost no record of a partition
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - What the read failed with
+    fn from(error: ServerError) -> Self {
+        MergeReadFailure {
+            error,
+            lost: Vec::new(),
+        }
+    }
+}
+
+impl From<Error> for MergeReadFailure {
+    /// A record read whole that did not validate as the table's partition
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - What its validation failed with
+    fn from(error: Error) -> Self {
+        MergeReadFailure::from(ServerError::from(error))
+    }
+}
+
 /// What the loop does after a job
 enum AfterJob {
     /// Take the next job
@@ -574,6 +611,13 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     /// never cleared by a job's reset: a pass skips them and goes on
     /// ([Resolved #361](../../../../../../docs/src/appendix/resolved/lost-archive-skipped.md))
     missing_archives: HashSet<Uuid>,
+    /// The tablets whose records a lost archive held that the shard was told of, so its copy is
+    /// quarantined as unreadable once a compactor run, and again only once an install covering
+    /// the tablet has landed ([Resolved #363](../../../../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+    reported_lost: HashSet<u16>,
+    /// The lost archives whose live records an archive pass gathered and reported, each once a
+    /// compactor run (item 363)
+    lost_gathered: HashSet<Uuid>,
     /// The boundary of the last snapshot installed for each group since this compactor started
     installed: HashMap<GroupId, u64>,
     /// The boundary of the snapshot the install in progress is reading
@@ -773,6 +817,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             map_writer,
             reported_corrupt: HashSet::new(),
             missing_archives: HashSet::new(),
+            reported_lost: HashSet::new(),
+            lost_gathered: HashSet::new(),
             installed: HashMap::new(),
             installing_boundary: None,
             changes: HashMap::with_capacity(capacity),
@@ -872,7 +918,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         skip_all,
         err(Debug)
     )]
-    async fn load_partitions_for_intents(&mut self) -> Result<(), ServerError>
+    async fn load_partitions_for_intents(&mut self) -> Result<(), MergeReadFailure>
     where
         <T as Archive>::Archived: rkyv::Deserialize<T, Strategy<Pool, rkyv::rancor::Error>>,
         for<'a> <T as Archive>::Archived: rkyv::bytecheck::CheckBytes<
@@ -925,19 +971,36 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 let map = map.clone();
                 async move {
                     // the base, then each piece and fragment after it, in the order a fold takes
-                    // them (F133)
-                    let base = map.read_record(&chain.base).await?;
+                    // them (F133), a failure carrying the partition it was of
+                    let key = chain.base.key;
+                    let base = map.read_record(&chain.base).await.map_err(|error| (key, error))?;
                     let mut fragments = Vec::with_capacity(chain.pieces.len() + chain.fragments.len());
                     for record in chain.pieces.iter().chain(chain.fragments.iter()) {
-                        fragments.push(map.read_record(record).await?);
+                        fragments.push(map.read_record(record).await.map_err(|error| (key, error))?);
                     }
-                    Ok::<_, ServerError>((chain.base.key, base, fragments))
+                    Ok::<_, (u64, ServerError)>((key, base, fragments))
                 }
             })
             .buffer_unordered(MERGE_READS_IN_FLIGHT);
+        // the partitions lost with an archive, every read drained so one try reports them all, and the
+        // first such failure, which fails the merge once the rest are read (item 363)
+        let mut lost = Vec::new();
+        let mut missing = None;
         while let Some(read) = reads.next().await {
             // every record verified against its checksum as it is read
-            let (partition, base, fragments) = read?;
+            let (partition, base, fragments) = match read {
+                Ok(read) => read,
+                Err((key, error @ ServerError::Shoal(ShoalError::ArchiveMissing { .. }))) => {
+                    lost.push(key);
+                    missing.get_or_insert(error);
+                    continue;
+                }
+                Err((_, error)) => return Err(error.into()),
+            };
+            // a merge that lost a record fails whole, so what it read is not kept
+            if missing.is_some() {
+                continue;
+            }
             // a declared table's entry the partition held, read from its base, whose key fields are its own
             if let Some(encoder) = self.map.order_encoder().filter(|_| keeps_order) {
                 self.merged_order.keep_old(encoder, &base, partition);
@@ -960,6 +1023,10 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             self.loaded.insert(partition, deserialized);
         }
         self.phases.load += started.elapsed();
+        // a record lost with its archive fails the merge, naming every partition it lost
+        if let Some(error) = missing {
+            return Err(MergeReadFailure { error, lost });
+        }
         Ok(())
     }
 
@@ -1384,7 +1451,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // load any existing partitions from disk, still writing nothing
             self.load_partitions_for_intents()
                 .await
-                .map_err(JobFailure::Retry)?;
+                .map_err(|failure| JobFailure::Retry(failure.error))?;
             // the active archive is created here if nothing has been written to it yet, so an
             // archive that cannot be created fails the job before it wrote anything
             active_writer(&mut self.writer, &self.map)
@@ -1557,12 +1624,22 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // failed its checksum cannot be merged onto until its copy is repaired, which it is
             // asked for once, and the job waits for the repair's install
             // ([Resolved #166](../../../../../../docs/src/appendix/resolved/segment-compaction-corrupt-loop.md))
-            if let Err(error) = self.load_partitions_for_intents().await {
-                if let ServerError::Shoal(ShoalError::CorruptArchive { partition_id, .. }) = &error
-                {
-                    self.report_corrupt(*partition_id, true).await;
+            if let Err(failure) = self.load_partitions_for_intents().await {
+                match &failure.error {
+                    ServerError::Shoal(ShoalError::CorruptArchive { partition_id, .. }) => {
+                        self.report_corrupt(*partition_id, true).await;
+                    }
+                    // a partition whose record is lost with its archive cannot be merged onto
+                    // either: its copy is quarantined as unreadable and repaired from a peer, and
+                    // the job waits for the install as a corrupt record's does
+                    // ([Resolved #363](../../../../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+                    ServerError::Shoal(ShoalError::ArchiveMissing { archive, path }) => {
+                        self.note_missing(*archive, path);
+                        self.report_lost(failure.lost.iter().copied()).await;
+                    }
+                    _ => {}
                 }
-                return Err(JobFailure::Retry(error));
+                return Err(JobFailure::Retry(failure.error));
             }
             // the active archive is created here if nothing has been written to it yet, so an
             // archive that cannot be created fails the job before it wrote anything
@@ -1754,13 +1831,19 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 let map = map.clone();
                 async move {
                     // the run's archive, released whether or not the read worked, the
-                    // read's own failure the one reported
-                    let archive = map.get_archive(&run[0].archive).await?;
+                    // read's own failure the one reported; an archive that is gone fails with the
+                    // run's keys, which `ArchiveMissing` does not name (item 363)
+                    let archive = match map.get_archive(&run[0].archive).await {
+                        Ok(archive) => archive,
+                        Err(error) => {
+                            return Err((run.iter().map(|entry| entry.key).collect(), error))
+                        }
+                    };
                     let read = map.read_run_from(&archive, run).await;
                     let released = archive.release().await;
-                    let read = read?;
-                    released?;
-                    Ok(read)
+                    let read = read.map_err(|error| (Vec::new(), error))?;
+                    released.map_err(|error| (Vec::new(), error))?;
+                    Ok::<_, (Vec<u64>, ServerError)>(read)
                 }
             })
             .buffered(CUT_READS_IN_FLIGHT);
@@ -1769,14 +1852,22 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // cut, since a copy's corruption is never a source, and quarantines the copy as a
             // read that met it would. A backup's cut on the lab found four such records nothing
             // had read, and nothing said so
-            // ([Resolved #165](../../../../../../docs/src/appendix/resolved/corrupt-record-compaction-loop.md))
+            // ([Resolved #165](../../../../../../docs/src/appendix/resolved/corrupt-record-compaction-loop.md)).
+            // A run whose archive is gone fails it too, and its copy, short of those records, is
+            // quarantined as unreadable and hands its lead on to be repaired
+            // ([Resolved #363](../../../../../../docs/src/appendix/resolved/lost-archive-repaired.md))
             let records = match read {
                 Ok(records) => records,
-                Err(error) => {
-                    if let ServerError::Shoal(ShoalError::CorruptArchive { partition_id, .. }) =
-                        &error
-                    {
-                        self.report_corrupt(*partition_id, false).await;
+                Err((keys, error)) => {
+                    match &error {
+                        ServerError::Shoal(ShoalError::CorruptArchive { partition_id, .. }) => {
+                            self.report_corrupt(*partition_id, false).await;
+                        }
+                        ServerError::Shoal(ShoalError::ArchiveMissing { archive, path }) => {
+                            self.note_missing(*archive, path);
+                            self.report_lost(keys).await;
+                        }
+                        _ => {}
                     }
                     return Err(error);
                 }
@@ -1791,10 +1882,16 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             let read = match self.map.read_chain(chain).await {
                 Ok(read) => read,
                 Err(error) => {
-                    if let ServerError::Shoal(ShoalError::CorruptArchive { partition_id, .. }) =
-                        &error
-                    {
-                        self.report_corrupt(*partition_id, false).await;
+                    match &error {
+                        ServerError::Shoal(ShoalError::CorruptArchive { partition_id, .. }) => {
+                            self.report_corrupt(*partition_id, false).await;
+                        }
+                        // a chain with a record in a lost archive, as a run's (item 363)
+                        ServerError::Shoal(ShoalError::ArchiveMissing { archive, path }) => {
+                            self.note_missing(*archive, path);
+                            self.report_lost([chain.base.key]).await;
+                        }
+                        _ => {}
                     }
                     return Err(error);
                 }
@@ -1883,6 +1980,13 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             }
             (Ok(_), None) => {}
             (Err(_), _) => self.reset_job(),
+        }
+        // an install that landed replaced every record its tablets had, so one of them found lost
+        // again is lost again, and reported (item 363)
+        if outcome.is_ok() {
+            for tablet in &tablets {
+                self.reported_lost.remove(tablet);
+            }
         }
         // the loop hears the trailer, or why the archives were not touched
         self.shard_local_tx
@@ -2125,7 +2229,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
     /// the map is consistent ([F44](../../../../../docs/src/features/repair.md)). A corruption
     /// is written through a buffered handle and synced; Linux flushes the range before the next
     /// direct read, so the loader meets the flipped byte. A forget logs the removal the way a
-    /// prune would; an erase writes a record with no live row under a valid checksum.
+    /// prune would; an erase writes a record with no live row under a valid checksum; a lose takes
+    /// the record's whole archive out of the map's set and unlinks it, every record in it still
+    /// named ([Resolved #363](../../../../../../docs/src/appendix/resolved/lost-archive-repaired.md)).
     ///
     /// # Arguments
     ///
@@ -2219,6 +2325,27 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     serde_json::json!({ "fault": "erase", "archive": active_id.to_string(), "offset": offset }),
                 )
             }
+            ArchiveFault::Lose => {
+                // the archive the record is in, every other record in it lost with it
+                let lost = entry.archive;
+                let path = self.archive_path.join(lost.to_string());
+                // an active archive gone takes no more records, as a pass that finds it gone does
+                if lost == *self.map.active.borrow() {
+                    *self.map.active.borrow_mut() = Uuid::new_v4();
+                    if let Some(mut old_writer) = self.writer.take() {
+                        old_writer.close().await?;
+                    }
+                }
+                // out of the map's set and its cache, as a start that found the file gone leaves it,
+                // while the map's index and counters still name every record in it
+                self.map.remove_archive(&lost).await;
+                // and the file gone
+                glommio::io::remove(&path).await?;
+                event!(Level::WARN, msg = "lost an archive, as the fixture asked", table = %self.table_name, partition = format!("{key:016x}"), archive = %lost, path = %path.display());
+                Ok(
+                    serde_json::json!({ "fault": "lose", "archive": lost.to_string(), "path": path.display().to_string() }),
+                )
+            }
         }
     }
 
@@ -2249,6 +2376,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // cover the pass's budget; an archive nothing lives in is deleted as it is met
         let mut chosen: Vec<(Uuid, usize, PathBuf, DmaFile)> = Vec::new();
         let mut planned = 0u64;
+        // the archives found lost whose live records no pass has gathered yet, gathered with the
+        // chosen archives' and reported, so every copy they held records of is repaired (item 363)
+        let mut lost: Vec<Uuid> = Vec::new();
         'plan: for (used, archive_ids) in &sorted.sorted {
             for old_id in archive_ids {
                 // a pass whose archives already cover its budget looks no further, and is queued
@@ -2280,6 +2410,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     // chose the same archive first (item 361)
                     Err(error) if is_not_found(&error) => {
                         self.note_missing(*old_id, &path);
+                        if !self.lost_gathered.contains(old_id) {
+                            lost.push(*old_id);
+                        }
                         // an active archive gone under its writer takes no more records
                         if *old_id == *self.map.active.borrow() {
                             *self.map.active.borrow_mut() = Uuid::new_v4();
@@ -2339,8 +2472,24 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // every chosen archive's live records, gathered in one pass over the index; the index is
         // not changed until this pass ends
         // ([O68](../../../../../../docs/src/appendix/optimizations.md#o68-every-archive-compaction-copies-the-shards-whole-partition-index))
-        let wanted: HashSet<Uuid> = chosen.iter().map(|(id, ..)| *id).collect();
+        let mut wanted: HashSet<Uuid> = chosen.iter().map(|(id, ..)| *id).collect();
+        wanted.extend(lost.iter().copied());
         let mut gathered = self.map.gather(&wanted).await?;
+        // every partition a lost archive holds a live record of is lost to this copy: its tablets
+        // reported, so each copy is quarantined as unreadable and repaired from a peer, though no
+        // read has met them yet and every one may still be resident
+        // ([Resolved #363](../../../../../../docs/src/appendix/resolved/lost-archive-repaired.md))
+        for id in lost {
+            let contents = gathered.remove(&id).unwrap_or_default();
+            let keys: Vec<u64> = contents
+                .chains
+                .iter()
+                .map(|chain| chain.base.key)
+                .chain(contents.records.iter().map(|entry| entry.key))
+                .collect();
+            self.lost_gathered.insert(id);
+            self.report_lost(keys).await;
+        }
         // whether this pass makes a fields record beside each whole record it moves, as a merge
         // would: a moved partition's is made again from its base, and an old one gains one (F155)
         let keeps_fields = T::KEEPS_FIELDS_APART && self.map.writes_fields();
@@ -2386,10 +2535,12 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                         self.report_corrupt(key, false).await;
                         continue;
                     }
-                    // a chain with a record in a lost archive stays where it is, named (item 361)
+                    // a chain with a record in a lost archive stays where it is, named (item 361),
+                    // and its copy is repaired from a peer (item 363)
                     Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
                         kept = true;
                         self.note_missing(archive, &path);
+                        self.report_lost([key]).await;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -2464,10 +2615,12 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                         self.report_corrupt(entry.key, false).await;
                         continue;
                     }
-                    // a chosen archive whose file went during the pass keeps what it held (item 361)
+                    // a chosen archive whose file went during the pass keeps what it held (item 361),
+                    // and its copy is repaired from a peer (item 363)
                     Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
                         kept = true;
                         self.note_missing(archive, &path);
+                        self.report_lost([entry.key]).await;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -2866,6 +3019,46 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 table: self.table_name,
                 partition,
                 unreadable,
+            })
+            .await;
+    }
+
+    /// Tell the shard some records are lost with their archive, a partition of each tablet once
+    ///
+    /// The shard quarantines each one's copy as unreadable, which its group's leader repairs from a
+    /// peer without an operator. A tablet is reported once while this compactor runs, and again only
+    /// once an install covering it has landed: a pass, a merge and a cut that meet the same lost
+    /// archive again say nothing new, and an operator who released the quarantine is not fought
+    /// ([Resolved #363](../../../../../../docs/src/appendix/resolved/lost-archive-repaired.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `partitions` - The partitions whose records could not be read for their archive's loss
+    async fn report_lost(&mut self, partitions: impl IntoIterator<Item = u64>) {
+        // one partition of each tablet not told of yet
+        let mut fresh = Vec::new();
+        for partition in partitions {
+            // truncation cannot happen: a tablet id is twelve bits
+            #[allow(clippy::cast_possible_truncation)]
+            let tablet = Ring::tablet_of(partition) as u16;
+            if self.reported_lost.insert(tablet) {
+                fresh.push(partition);
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        event!(
+            Level::ERROR,
+            msg = "records are lost with an archive whose file is gone; quarantining their copies to be repaired from a peer",
+            table = R::name(),
+            tablets = fresh.len(),
+        );
+        let _ = self
+            .shard_local_tx
+            .send(ServerMsg::LostRecords {
+                table: self.table_name,
+                partitions: fresh,
             })
             .await;
     }

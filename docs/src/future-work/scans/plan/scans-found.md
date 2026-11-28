@@ -76,10 +76,15 @@ nodes:
       what: "A pass skips an archive whose file is missing, keeping its entries so a read still names it missing, counts and warns of it once, and copies and deletes the rest."
   - id: "I363"
     title: "Item 363: a copy that lost an archive is not repaired"
-    docs: ["../../../appendix/known-issues.md#363-a-copy-that-lost-an-archive-is-not-repaired"]
+    status: done
+    docs: ["../../../appendix/resolved/lost-archive-repaired.md"]
     description:
       why: "A cluster copy whose archive file is gone answers its records `ArchiveMissing` and quarantines nothing, so nothing repairs it from the peers that hold them."
-      what: "A read or a pass that meets `ArchiveMissing` on a cluster copy quarantines it as unreadable, so its group's leader repairs it from a peer."
+      what: "A read, a pass, a merge or a cut that meets `ArchiveMissing` on a cluster copy quarantines it as unreadable, and a scrub's digest counts the lost records, resident ones too, so its group's leader repairs it from a peer."
+    acceptance:
+      - unit: { text: "A scrub's canonical cut of a copy that lost an archive is taken rather than failing whole, and its digest counts every record the lost archive held as a failure, a resident partition's too, so the copy reports `Invalid`", test: "shoal-core/src/server/tables/storage/fs/tests.rs::a_cut_of_a_lost_archive_counts_its_records_as_failures", status: met }
+      - integration: { text: "A follower whose archive file is gone is quarantined `Unreadable` by the first read of a lost record, which it refuses `Quarantined` rather than `ArchiveMissing`, and is repaired from its peers by an install with no operator; it then answers the record and its digest agrees", test: "shoal/tests/cluster_fixture.rs::a_follower_that_lost_an_archive_is_repaired_from_its_peers", status: met }
+      - integration: { text: "A leader whose archive file is gone, every partition still resident, is quarantined `Unreadable` by an archive pass alone, hands its lead on and is installed onto; started again with nothing resident it reads every row from its archives and its digest agrees", test: "shoal/tests/cluster_fixture.rs::a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired", status: met }
   - id: "I365"
     title: "Item 365: a projection still needs its partition key"
     docs: ["../../../appendix/known-issues.md#365-a-projection-must-still-carry-its-tables-partition-key-which-two-pages-say-it-need-not"]
@@ -633,6 +638,14 @@ nodes:
       what: "Which part of an index step holds a Zen1 core is known, and a step there takes no more entries than its host does in 100 µs, so no index step passes the bound on its own cpu."
     acceptance:
       - perf: "On M27's exit side cluster, no index step of an ordered read past 100 µs on its own cpu on titan or hyperion in any round"
+  - id: "I469"
+    title: "Item 469: several groups quarantined at once on one leader are repaired 30 s apart"
+    docs: ["../../../appendix/known-issues.md#469-several-groups-quarantined-at-once-on-one-leader-are-repaired-thirty-seconds-apart"]
+    description:
+      why: "A shard leading several groups whose copies are committed `Unreadable` proposes each group's repair at one map version, so every proposal after the first is refused stale and waits out the 30 s retry; one lost archive quarantines every group its shard hosts."
+      what: "Every group a shard leads with a copy quarantined `Unreadable` is repaired as soon as the repair before it is committed, not 30 s later."
+    acceptance:
+      - integration: "Two groups one node leads, quarantined `Unreadable` at once, are both repaired well inside 30 s"
 ---
 # Found on the way, any time
 
