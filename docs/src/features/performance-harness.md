@@ -260,9 +260,14 @@ costs a wrong answer, where one that fails to parse costs only a comparison** â€
 why F8's macro artifact dispatches on its version field rather than letting serde guess, and why a
 capture that shares no workload with its baseline says so instead of printing an empty table.
 
-The benches themselves are not tests and are not run by `cargo test`. `cargo check --workspace
---all-targets` compiles them; ~~`scripts/bench.sh`~~ `shoal-bench run` runs them. What
-`shoal-bench` itself is tested by is on [F7](bench-runner.md#tests).
+The benches themselves are not tests and are not run by `cargo test`. ~~`cargo check --workspace
+--all-targets` compiles them~~ `cargo check --workspace --all-targets` compiles `wire` and
+`routing`, which need no feature. `partitions` is behind `required-features = ["bench"]`, so no
+workspace run compiles it, and it went from 2026-09-25 to 2026-11-28 without compiling
+([Resolved #367](../appendix/resolved/partitions-bench-build.md)). `cargo check -p shoal --benches
+--features bench` compiles all three, and `CLAUDE.md` lists it with the other feature-gated
+builds. ~~`scripts/bench.sh`~~ `shoal-bench run` runs them. What `shoal-bench` itself is tested by
+is on [F7](bench-runner.md#tests).
 
 ## Related
 

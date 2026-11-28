@@ -68,7 +68,8 @@ X19, which ~~still comes~~ came before M24 and decided whether M24 splits a sort
 reserved position. Item 366, found on the way, is filed beside 365, and is fixed (2026-11-28): the wire's comments
 say what its code does, and both object heads are pinned by their bytes
 ([Resolved #366](../../appendix/resolved/wire-comments-and-answer-head.md)). F132's items 367 and 368 are filed beside
-them. **X19 reported on 2026-11-07** ([its record](the-edges.md)), and its box is green. The user decided from it
+them, and 367 is fixed (2026-11-28): the partitions micro bench compiles and runs again, and `CLAUDE.md` builds it
+([Resolved #367](../../appendix/resolved/partitions-bench-build.md)). **X19 reported on 2026-11-07** ([its record](the-edges.md)), and its box is green. The user decided from it
 ([the decisions](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) that no partition may fail or
 go missing from a scan: M24 splits a sorted partition too large for a page across pages, and three pieces of work
 land before it, on [the work beside the gates](#the-work-beside-the-gates). A listing's fields kept apart is
@@ -1150,7 +1151,7 @@ layouts, `PARTITION_LAYOUT` names them, the shard writes a page's partitions beh
 nothing copied, and the client's reader refuses a whole page by name unless every chunk of it holds. What
 is left of it is M24's, which carries the body: `.partitions()`, the request's body kind and its refusals,
 and `UnknownLayout`. Two items were found on the way and wait beside the rest: 367, the partitions micro
-bench, which does not compile, and 368, an archived B-tree's count that rkyv's check never compares with its
+bench, which ~~does not compile~~ compiles again since [Resolved #367](../../appendix/resolved/partitions-bench-build.md), and 368, an archived B-tree's count that rkyv's check never compares with its
 entries, which F132's reader guards and a row's own map field does not.
 
 **Found on the way, worked through** (2026-11-05 and 06). The user asked for every open box of *Found on

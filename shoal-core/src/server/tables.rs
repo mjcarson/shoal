@@ -44,6 +44,9 @@ pub mod bench_exports {
         MaybeLoaded, MaybeRow, PartitionSupport, SeekBytes, SortedPartition, UnsortedPartition,
         ValidatedArchive,
     };
+    // how a cold sorted partition is held, since F133 - a benchmark of the archived read path has
+    // to build one to hold a partition as `MaybeLoaded::Accessible` (Resolved #367)
+    pub use super::partitions::ValidatedPieces;
     // what a scan fills, since F27 - a scan benchmark has to build one to call `get`
     pub use super::persistent::RowSink;
 }

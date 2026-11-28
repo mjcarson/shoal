@@ -17,7 +17,7 @@ use std::hint::black_box;
 use std::ops::Bound;
 
 use shoal::server::tables::bench_exports::{
-    MaybeLoaded, RowSink, SeekBytes, SortedPartition, ValidatedArchive,
+    MaybeLoaded, RowSink, SeekBytes, SortedPartition, ValidatedArchive, ValidatedPieces,
 };
 use shoal::shared::queries::{SortRange, SortSelect, SortedExists, SortedGet};
 use shoal::shared::traits::RkyvSupport;
@@ -149,17 +149,25 @@ fn exists_for(select: SortSelect<String>) -> SortedExists<TitleByKeyword> {
 /// reason [`MaybeLoaded`] carries its buffer as a type parameter - see the note on
 /// [`bench_maybe_loaded`].
 ///
+/// Since [F133](../../docs/src/features/bounded-records.md) a cold sorted partition is held as
+/// the validated archives of every record it is written in, [`ValidatedPieces`], and a get reads
+/// each of them in sort order. These partitions are far below `max_record_bytes`, so each is one
+/// record held as a partition of one piece, which is how almost every partition a load reads is
+/// held, and the get below walks it through the same `pieces()` a real one does.
+///
 /// # Arguments
 ///
 /// * `size` - The number of rows the partition should hold
 fn accessible(size: usize) -> MaybeLoaded<SortedPartition<TitleByKeyword>, AlignedVec> {
     // archive the partition the way a compaction would have written it
-    let raw = <SortedPartition<TitleByKeyword> as RkyvSupport>::serialize(&filled(size));
+    let raw = <SortedPartition<TitleByKeyword> as RkyvSupport>::serialize(&filled(size)).unwrap();
     // hold it as an archive rather than as rows, which is what an evicted partition is
     //
     // validating here rather than at every read is the whole of F4, and it is why this
     // is the helper the group below shares: the cost it moved is now paid once, out here
-    MaybeLoaded::Accessible(ValidatedArchive::new(raw).unwrap())
+    let archive = ValidatedArchive::new(raw).unwrap();
+    // one record is a partition of one piece, held inline as a load holds it (F133)
+    MaybeLoaded::Accessible(ValidatedPieces::one(archive))
 }
 
 /// Measure inserting a row into partitions of different sizes
@@ -226,7 +234,7 @@ fn bench_get_all(c: &mut Criterion) {
         let partition = filled(size);
         // every row is visited and returned, so the row count is the unit of work
         group.throughput(Throughput::Elements(size as u64));
-        group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, &size| {
+        group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, _| {
             b.iter(|| {
                 let mut found: RowSink<'_, TitleByKeyword> = RowSink::default();
                 partition.get(black_box(&get), &mut found);
@@ -288,7 +296,8 @@ fn bench_archived_scan(c: &mut Criterion) {
     let mut group = c.benchmark_group("partition_sorted/archived");
     for size in SIZES {
         // archive a partition of this size, as a compaction would have written it
-        let raw = <SortedPartition<TitleByKeyword> as RkyvSupport>::serialize(&filled(size));
+        let raw =
+            <SortedPartition<TitleByKeyword> as RkyvSupport>::serialize(&filled(size)).unwrap();
         // accessing an archive and projecting one row out, which is what a keyed cold get does
         //
         // this does not stay flat as the partition grows, and it is worth being clear about
@@ -358,7 +367,8 @@ fn bench_maybe_loaded(c: &mut Criterion) {
         // hold this partition both ways so the two arms can be read against each other
         let archived = accessible(size);
         let loaded = MaybeLoaded::<SortedPartition<TitleByKeyword>, AlignedVec>::Loaded {
-            partition: filled(size),
+            // a loaded partition is boxed, so a table's map holds no wider entry for it
+            partition: Box::new(filled(size)),
             generation: 0,
         };
         // seek a key in the middle so the walk is not trivially short at either end
@@ -398,7 +408,7 @@ fn bench_maybe_loaded(c: &mut Criterion) {
         // a cold get that walks the whole archive, where the walk is the larger half
         let all = get_for(SortSelect::All);
         group.throughput(Throughput::Elements(size as u64));
-        group.bench_with_input(BenchmarkId::new("get_all", size), &size, |b, &size| {
+        group.bench_with_input(BenchmarkId::new("get_all", size), &size, |b, _| {
             b.iter(|| {
                 let mut seek = None;
                 let mut found: RowSink<'_, TitleByKeyword> = RowSink::default();
@@ -431,7 +441,8 @@ fn bench_maybe_loaded(c: &mut Criterion) {
         //
         // this id exists so that a capture shows the cost having *moved* rather than having
         // vanished. It is paid once per read from disk, against once per query before F4
-        let raw = <SortedPartition<TitleByKeyword> as RkyvSupport>::serialize(&filled(size));
+        let raw =
+            <SortedPartition<TitleByKeyword> as RkyvSupport>::serialize(&filled(size)).unwrap();
         group.throughput(Throughput::Bytes(raw.len() as u64));
         group.bench_with_input(BenchmarkId::new("validate_once", size), &size, |b, _| {
             b.iter_batched(
@@ -508,7 +519,9 @@ fn bench_partition_codec(c: &mut Criterion) {
     let mut group = c.benchmark_group("partition_sorted/codec");
     for size in SIZES {
         let partition = filled(size);
-        let archived = <SortedPartition<TitleByKeyword> as RkyvSupport>::serialize(&partition);
+        // archive it once up front, so the access arm and the throughput have bytes to read
+        let archived =
+            <SortedPartition<TitleByKeyword> as RkyvSupport>::serialize(&partition).unwrap();
         group.throughput(Throughput::Bytes(archived.len() as u64));
         // serializing is what a compaction pays per partition it rewrites
         group.bench_with_input(BenchmarkId::new("serialize", size), &size, |b, _| {

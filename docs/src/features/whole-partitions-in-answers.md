@@ -301,5 +301,5 @@ tens of nanoseconds a row past what the network costs it.
 - **What made the pieces:** [F126](encodes-in-steps.md) and [F127](folds-in-steps.md), the steps that
   make the pieces; [F87](tablet-walk.md), the walk.
 - **The precedent:** [F79](bucket-schema.md)'s `OBJECT_ROWS_LAYOUT`, for a layout's version moved by hand.
-- **Found on the way:** [item 367](../appendix/known-issues.md#367-the-partitions-micro-bench-does-not-compile)
+- **Found on the way:** [item 367](../appendix/resolved/partitions-bench-build.md), fixed on 2026-11-28,
   and [item 368](../appendix/known-issues.md#368-an-archived-b-tree-whose-stored-count-is-below-its-entries-passes-bytecheck-and-overflows-rkyvs-iterator).

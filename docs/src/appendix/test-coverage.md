@@ -27,6 +27,10 @@ cargo test -p shoal-bench --features object-load --test object_load_report
 # and the bench's S3 endpoint and its command, behind a feature no schema's admin program turns on (F94)
 cargo test -p shoal-loadgen --features s3
 cargo test -p shoaladm --features s3 --lib bench::
+# and the micro layer's partition benches, behind `required-features = ["bench"]`, which no workspace run
+# builds (Resolved #367): not tests, so they move no count, but every arm runs once under `--test`
+cargo check -p shoal --benches --features bench
+cargo bench -p shoal --features bench --bench partitions -- --test
 ```
 
 **Every failure under load is recorded on [Tests That Fail Under Load](flaky-tests.md)** since

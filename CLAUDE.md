@@ -95,6 +95,11 @@ cargo rustc -p shoal-bench --lib --features hotpath --profile=check -- -Z crate-
 # and the device store's load beside a server (F85, which removed X9's `x9` feature it replaces),
 # which a default build never compiles
 cargo check -p shoal-bench --features object-load --all-targets
+# and the micro layer's partition benches, which reach shoal-core's internals through `bench` and so are
+# behind `required-features`: no `--workspace --all-targets` run builds them, and they went two months
+# uncompiled (Resolved #367). `-- --test` runs each arm once, and `-- --list` must name the same ids
+cargo check -p shoal --benches --features bench
+cargo bench -p shoal --features bench --bench partitions -- --test
 
 # the protocol model (F36) is pure: no engine, no runtime, no shoal crate in its graph. it tests
 # while shoal-core does not compile, and `cargo tree -p shoal-model` must never mention glommio

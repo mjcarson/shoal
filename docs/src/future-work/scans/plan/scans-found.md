@@ -111,10 +111,15 @@ nodes:
       - unit: { text: "`generated_rows_archive_to_frozen_bytes` carries its own paragraph, and `a_label_is_ahead_at_another_tag_or_a_later_sequence` only its own", test: "shoal-proto/src/shared/objects.rs::tests::generated_rows_archive_to_frozen_bytes", status: met }
   - id: "I367"
     title: "Item 367: the partitions micro bench does not compile"
-    docs: ["../../../appendix/known-issues.md#367-the-partitions-micro-bench-does-not-compile"]
+    status: done
+    docs: ["../../../appendix/resolved/partitions-bench-build.md"]
     description:
-      why: "The partitions micro bench stopped compiling when `RkyvSupport::serialize` began returning a `Result` and a loaded partition was boxed, and nothing that runs builds it."
-      what: "The micro layer's partition benches compile and run again, and CLAUDE.md lists their feature-gated check beside the other builds nothing else makes."
+      why: "The partitions micro bench stopped compiling when `RkyvSupport::serialize` began returning a `Result`, a loaded partition was boxed and F133 held a cold one as its pieces, and nothing that runs builds it."
+      what: "The micro layer's partition benches compile and run again, a cold partition held as a load holds it, and CLAUDE.md lists their feature-gated check beside the other builds nothing else makes."
+    acceptance:
+      - feature: { text: "`cargo check -p shoal --benches --features bench` builds every bench, with no error and no warning from `partitions.rs`", test: "shoal/benches/partitions.rs", status: met }
+      - feature: { text: "Every arm of the partitions bench runs once under criterion's test mode (`-- --test`), and `-- --list` names the same ids the last capture holds", test: "shoal/benches/partitions.rs", status: met }
+      - feature: { text: "CLAUDE.md lists `cargo check -p shoal --benches --features bench` beside the other feature-gated builds nothing else makes", status: met }
   - id: "I368"
     title: "Item 368: a B-tree's count unchecked by bytecheck"
     docs: ["../../../appendix/known-issues.md#368-an-archived-b-tree-whose-stored-count-is-below-its-entries-passes-bytecheck-and-overflows-rkyvs-iterator"]

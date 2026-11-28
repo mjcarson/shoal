@@ -631,30 +631,6 @@ next at the version the first moved to; or read each answer and propose again at
 several groups of one table are due, propose one `Repair` of the whole table (`tablet: None`), which derives every
 group of it.
 
-### 367. The partitions micro bench does not compile
-
-`shoal/benches/partitions.rs` (`accessible`, `bench_validate`, `bench_maybe_loaded` and two more, beside every
-`RkyvSupport::serialize`)
-
-**Low, a defect of a benchmark's build: no product code runs differently, but the micro layer's partition
-benches cannot be run, and `cargo check -p shoal --benches --features bench` fails.** The bench is behind
-`required-features = ["bench"]`, so neither `cargo check --workspace --all-targets` nor a workspace test run
-builds it, and nothing said it had stopped compiling. Two things broke it:
-
-- `RkyvSupport::serialize` returns a `Result` since the wire format moved into `shoal-proto`, and the bench
-  hands its value on as the bytes it used to be: nine errors, at its four calls.
-- With those unwrapped, one more: `MaybeLoaded::Loaded` holds its partition in a `Box` since
-  [Resolved #150](resolved/inline-partition-buckets.md), and the bench builds one unboxed.
-
-**Established by building it** (2026-11-06, while [F132](../features/whole-partitions-in-answers.md) moved
-the partitions' archived layout into `shoal-proto`): the nine errors on the tree before F132's change and
-after it, then the tenth with the four calls unwrapped in a scratch edit, which was put back. F132's own
-change moved no error: the bench's two `live_rows` calls compile against the impl's new place.
-
-**Fix direction:** unwrap the four calls, box the loaded partition, and add the runbook's
-`cargo check -p shoal --benches --features bench` to CLAUDE.md beside the other feature-gated builds, so a
-target nothing else builds is built by somebody.
-
 ### 368. An archived B-tree whose stored count is below its entries passes bytecheck, and overflows rkyv's iterator
 
 `rkyv-0.8.12/src/collections/btree/map/mod.rs` (`Verify for ArchivedBTreeMap`) and
