@@ -127,14 +127,17 @@ layout = "page"         # fill the page; at most one per page, no height
 ## Tools
 
 Claude Code names reef's MCP tools `mcp__reef__<name>`. Each but next_task takes a `plan` where
-the project has several, and says what its command prints. A write that is stale or adds a
-problem is a tool error carrying the message, and writes nothing.
+the project has several, the plan's name alone (`central`, not `reef/central`), and says what
+its command prints. In a session whose pane's loop is held to one plan, a bare id is that
+plan's, so `plan` can be left out, and so it can in a checkout whose branch one plan follows. A write that is stale or adds a problem is a tool error
+carrying the message, and writes nothing.
 
 | Tool | Reads or writes | Takes | Its command |
 |------|-----------------|-------|-------------|
 | `mcp__reef__next` | reads | `plan` | `reef next` |
 | `mcp__reef__next_task` | writes | nothing: the pane's loop names the plans | `reef loop take` |
 | `mcp__reef__get` | reads | `id` | `reef node get <ID>` |
+| `mcp__reef__history` | reads | `id`; `older`, the cursor a page ends naming, for the 200 before it | `reef node log <ID>` |
 | `mcp__reef__check` | reads | `plan` | `reef check` |
 | `mcp__reef__put` | writes | `yaml` | `reef node put <FILE>` |
 | `mcp__reef__status` | writes | `id`, `status` | `reef status <ID> <STATUS>` |
@@ -145,15 +148,21 @@ problem is a tool error carrying the message, and writes nothing.
 
 ## Commands
 
-Each picks the working directory's project, else `--project`, and its only plan, else `--plan`.
+Each picks the working directory's project, else `--project`, and its only plan, else the one
+the checkout picks (the plan that follows its branch, else the plan of the node its worktree is
+on), else `--plan`.
 
 ```sh
 reef project show                    # the project the working directory belongs to
-reef plan ls                         # its plans, each at its revision
+reef plan ls                         # its plans, each at its revision, and the branch each follows
+reef plan ls --long                  # each summed up too: active or idle, done today, who works on what
+reef plan branch central --merged    # move a plan to the branch its branch was merged into
 reef next                            # ready work, the queue's first, then what the rest waits on
+reef next --all                      # the same across every plan, whichever the checkout picks
 reef node get C38                    # a node's YAML, after its `# version:` line
 reef node get C38 --md               # as a node file: frontmatter, version inside, then its body
 reef node put c38.yml                # put YAML, or a node file to write its body too
+reef node move C38 C39 --to side     # move nodes, a subtree of needs or a group, to another plan
 reef status C38 in-progress          # todo | in-progress | done | blocked
 reef accept C38                      # its criteria, numbered from 1
 reef accept C38 2 met --test tests/skill.rs::writes_twice   # met | unmet | todo
