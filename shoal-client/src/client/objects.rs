@@ -12,8 +12,8 @@
 //!   apart uses that pool. On a client that routes, it goes on one to the node leading the row of
 //!   its path's entry ([F74](../../../../docs/src/features/client-routing.md)).
 //! - **Checksums.** A put names the CRC-64/NVME of its bytes in its head, and a read's answer names
-//!   the CRC-64/NVME of its range, which is checked here as the bytes come in; a range that does
-//!   not match is an error, never a value.
+//!   the CRC-64/NVME of its range, which is checked here over the whole range once all of it is
+//!   in (`judge`); a range that does not match is an error, never a value.
 //! - **Retries.** An operation that fails in a way that may be retried is sent again under the same
 //!   identity, which a put mints its object's id from, so a retried put is the same write.
 //!

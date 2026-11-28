@@ -1160,7 +1160,7 @@ pub const fn data_frame_bytes(stream_frame: u32, client_max_frame: u32) -> usize
 mod tests {
     use super::{
         decode_attributes, encode_attributes, ObjectAnswer, ObjectOp, ObjectOpKind, ObjectOutcome,
-        OP_HEAD_LEN,
+        ANSWER_HEAD_LEN, OP_HEAD_LEN,
     };
     use crate::shared::identity::BucketId;
     use crate::shared::objects::Attributes;
@@ -1323,6 +1323,160 @@ mod tests {
             let rest = &bytes[HEADER_LEN + QUERY_ID_LEN..];
             assert_eq!(ObjectAnswer::decode(id, flags, rest).unwrap(), answer);
         }
+    }
+
+    /// Every field of an operation's head and of an answer's sits at the offset F80 fixed for it
+    ///
+    /// The heads are not archives, so nothing but this holds a field to its place: a field added,
+    /// moved or widened would still round trip through this build's own decoder, and move every
+    /// offset a peer of another build reads (Resolved #366).
+    #[test]
+    fn the_object_frames_heads_are_pinned_by_their_bytes() {
+        let bucket = BucketId::of("Posters");
+        // a put: its header, then the head byte by byte
+        let mut put = ObjectOp::put(
+            Uuid::now_v7(),
+            bucket,
+            "alien/one-sheet.png",
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+        );
+        put.attributes = Some(attributes());
+        let frame = put.encode(ROOMY).unwrap();
+        assert_eq!(frame[1], 28, "an operation is message type 28");
+        assert_eq!(MessageType::ObjectOp.as_byte(), 28);
+        let flags = Flags::from_bits(u16::from_le_bytes([frame[2], frame[3]]));
+        assert!(
+            flags.contains(Flags::STREAMED),
+            "a put of bytes opens a stream"
+        );
+        let head = &frame[HEADER_LEN..];
+        let path = b"alien/one-sheet.png";
+        let encoded = encode_attributes(&attributes()).unwrap();
+        assert_eq!(&head[0..16], put.id.as_bytes());
+        assert_eq!(&head[16..24], &bucket.0.to_le_bytes());
+        assert_eq!(head[24], 1, "the kind: a put");
+        assert_eq!(head[25], 0, "the level: none, which a put never names");
+        assert_eq!(&head[26..28], &(path.len() as u16).to_le_bytes());
+        assert_eq!(&head[28..32], &(encoded.len() as u32).to_le_bytes());
+        assert_eq!(&head[32..40], &0u64.to_le_bytes(), "a put's offset");
+        assert_eq!(&head[40..48], &0x1111_2222_3333_4444u64.to_le_bytes());
+        assert_eq!(&head[48..56], &0x5555_6666_7777_8888u64.to_le_bytes());
+        assert_eq!(OP_HEAD_LEN, 56);
+        // the path and the attributes after the head fill the frame exactly
+        assert_eq!(&head[56..56 + path.len()], path);
+        assert_eq!(&head[56 + path.len()..], &encoded[..]);
+        // a read pins the level and the offset a put leaves at zero
+        let mut read = ObjectOp::read(Uuid::now_v7(), bucket, "a", 0x0102_0304_0506_0708, 9);
+        read.level = Some(ReadLevel::One);
+        let frame = read.encode(ROOMY).unwrap();
+        let head = &frame[HEADER_LEN..];
+        assert_eq!(head[24], 2, "the kind: a read");
+        assert_eq!(head[25], 1, "the level: one");
+        assert_eq!(&head[28..32], &[0u8; 4], "no attributes");
+        assert_eq!(&head[32..40], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&head[40..48], &9u64.to_le_bytes());
+        assert_eq!(&head[56..], b"a");
+
+        // a read's answer: its header, the operation's id, then the head
+        let id = Uuid::now_v7();
+        let answered = ObjectAnswer {
+            id,
+            outcome: ObjectOutcome::Done,
+            kind: ObjectOpKind::Read,
+            object: 0x0192_6f1e_7a00_7000_8000_0000_0000_0001,
+            content_version: 0x0a0a_0a0a_0a0a_0a01,
+            size: 0x0b0b_0b0b_0b0b_0b02,
+            offset: 0x0c0c_0c0c_0c0c_0c03,
+            length: 0x0d0d_0d0d_0d0d_0d04,
+            checksum: 0x0e0e_0e0e_0e0e_0e05,
+            created_ms: 0x0f0f_0f0f_0f0f_0f06,
+            modified_ms: 0x1010_1010_1010_1007,
+            message: String::new(),
+            attributes: None,
+        };
+        let frame = answered.encode(ROOMY).unwrap();
+        assert_eq!(frame[1], 29, "an answer is message type 29");
+        assert_eq!(MessageType::ObjectAnswer.as_byte(), 29);
+        let flags = Flags::from_bits(u16::from_le_bytes([frame[2], frame[3]]));
+        assert!(
+            flags.contains(Flags::STREAMED),
+            "a read of bytes opens a stream"
+        );
+        assert_eq!(&frame[HEADER_LEN..HEADER_LEN + QUERY_ID_LEN], id.as_bytes());
+        let head = &frame[HEADER_LEN + QUERY_ID_LEN..];
+        assert_eq!(head[0], 0, "the outcome: done");
+        assert_eq!(head[1], 2, "the kind: a read");
+        assert_eq!(head[2], 0, "the tail is not attributes");
+        assert_eq!(head[3], 0, "reserved");
+        assert_eq!(&head[4..8], &0u32.to_le_bytes(), "no tail");
+        assert_eq!(
+            &head[8..24],
+            &0x0192_6f1e_7a00_7000_8000_0000_0000_0001u128.to_le_bytes()
+        );
+        assert_eq!(
+            &head[24..32],
+            &0x0a0a_0a0a_0a0a_0a01u64.to_le_bytes(),
+            "the content version"
+        );
+        assert_eq!(
+            &head[32..40],
+            &0x0b0b_0b0b_0b0b_0b02u64.to_le_bytes(),
+            "the size"
+        );
+        assert_eq!(
+            &head[40..48],
+            &0x0c0c_0c0c_0c0c_0c03u64.to_le_bytes(),
+            "the offset"
+        );
+        assert_eq!(
+            &head[48..56],
+            &0x0d0d_0d0d_0d0d_0d04u64.to_le_bytes(),
+            "the length"
+        );
+        assert_eq!(
+            &head[56..64],
+            &0x0e0e_0e0e_0e0e_0e05u64.to_le_bytes(),
+            "the checksum"
+        );
+        assert_eq!(
+            &head[64..72],
+            &0x0f0f_0f0f_0f0f_0f06u64.to_le_bytes(),
+            "created"
+        );
+        assert_eq!(
+            &head[72..80],
+            &0x1010_1010_1010_1007u64.to_le_bytes(),
+            "modified"
+        );
+        assert_eq!(head.len(), 80);
+        assert_eq!(ANSWER_HEAD_LEN, 80);
+        // a stat's answer: its tail is attributes, and says so
+        let mut stat = answered.clone();
+        stat.kind = ObjectOpKind::Stat;
+        stat.offset = 0;
+        stat.length = 0;
+        stat.attributes = Some(attributes());
+        let frame = stat.encode(ROOMY).unwrap();
+        let head = &frame[HEADER_LEN + QUERY_ID_LEN..];
+        assert_eq!(head[1], 3, "the kind: a stat");
+        assert_eq!(head[2], 1, "the tail is attributes");
+        assert_eq!(&head[4..8], &(encoded.len() as u32).to_le_bytes());
+        assert_eq!(&head[80..], &encoded[..]);
+        // and a refusal's: its tail is its message, and says so
+        let refused = ObjectAnswer::refused(
+            id,
+            ObjectOpKind::Put,
+            ObjectOutcome::TooLarge,
+            "past 16 KiB".to_string(),
+        );
+        let frame = refused.encode(ROOMY).unwrap();
+        let head = &frame[HEADER_LEN + QUERY_ID_LEN..];
+        assert_eq!(head[0], 2, "the outcome: too large");
+        assert_eq!(head[1], 1, "the kind: a put");
+        assert_eq!(head[2], 0, "the tail is a message");
+        assert_eq!(&head[4..8], &11u32.to_le_bytes());
+        assert_eq!(&head[80..], b"past 16 KiB");
     }
 
     /// What a bucket refuses by name: a path empty or too long, attributes past their bounds,

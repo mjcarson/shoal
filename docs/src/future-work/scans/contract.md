@@ -330,9 +330,10 @@ it.
 | **The resume token**: `SHSC`, a version, the target, level, body and tablet bits, the scan, the cluster, the target's id and fingerprint, a CRC-64/NVME digest of the spec, the layout, the unfinished bitmap, the cursors and floors, and a CRC-64/NVME of all of it; 600 bytes and 16 a group read and a tablet left part way. Refused by name for another cluster, fingerprint or spec, a version it does not read, or a check that fails. **Not signed** | A route table names its cluster (`routes.rs:52-53`), as a session token does so another's is refused (`shoal-proto/src/shared/protocol/read.rs:139-151`). Everything in a token is what a `ScanPage` could ask anyway, and every page is checked for its grant, its table, its fingerprint and its bounds; a forged floor refuses only its own scan's pages, a forged cursor skips only its own scan's keys. A key to sign with would be shared by every node and rotated, and would stop a token resuming against a restored cluster. W4's "under a kibibyte for any scan" is false past about 25 groups |
 | **No checksum on a chunk** | A get's answer carries none (`ShoalResponse::new`, `shoal-client/src/client.rs:4175-4201`, validates its structure): TLS or the transport covers the bytes, bytecheck their structure. An object read carries one because its bytes are what a client stored under its own checksum (`judge`, `shoal-client/src/client/objects.rs:762-789`) |
 
-**Found on the way**: [item 366](../../appendix/known-issues.md#366-three-comments-in-the-wires-code-say-what-it-does-not-and-one-head-is-pinned-by-no-test),
-three comments in the wire's code that say what it does not and an object answer's head pinned by no
-test, read while the scan frames were laid out on F80's pattern.
+**Found on the way**: item 366, three comments in the wire's code that say what it does not and an object
+answer's head pinned by no test, read while the scan frames were laid out on F80's pattern. Fixed on 2026-11-28:
+the comments say what the code does, and both object heads are pinned by their bytes as the scan frames' are
+([Resolved #366](../../appendix/resolved/wire-comments-and-answer-head.md)).
 
 **Not settled.** These remain open:
 

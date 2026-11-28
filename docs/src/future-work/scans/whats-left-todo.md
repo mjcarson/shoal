@@ -65,7 +65,9 @@ Q36 is settled the same day by design ([its record](contract.md#q36-the-cursor-a
 a page's progress one key, cursors that are keys with a sort-key position reserved, floors a group
 learned from the answers, and fixed heads for `ScanPage` and `ScanAnswer`. The user settled it before
 X19, which ~~still comes~~ came before M24 and decided whether M24 splits a sorted partition across pages in the
-reserved position. Item 366, found on the way, is filed beside 365, and F132's items 367 and 368 beside
+reserved position. Item 366, found on the way, is filed beside 365, and is fixed (2026-11-28): the wire's comments
+say what its code does, and both object heads are pinned by their bytes
+([Resolved #366](../../appendix/resolved/wire-comments-and-answer-head.md)). F132's items 367 and 368 are filed beside
 them. **X19 reported on 2026-11-07** ([its record](the-edges.md)), and its box is green. The user decided from it
 ([the decisions](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) that no partition may fail or
 go missing from a scan: M24 splits a sorted partition too large for a page across pages, and three pieces of work

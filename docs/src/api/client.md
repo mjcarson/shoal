@@ -522,7 +522,7 @@ handle, never through a query ([F80](../features/object-wire.md)):
 let posters = client.bucket::<Posters>();
 // a whole object, checksummed, under an identity a retry reuses
 let info = posters.put("alien/one-sheet.png", &bytes).await?;
-// whole, or a range into a buffer, each range's CRC-64/NVME checked as it arrives
+// whole, or a range into a buffer, each range's CRC-64/NVME checked once all of it is in
 let (info, bytes) = posters.get("alien/one-sheet.png").await?;
 let read = posters.read_at("alien/one-sheet.png", 4096, &mut buf).await?;
 // what it is, and whether a delete removed one

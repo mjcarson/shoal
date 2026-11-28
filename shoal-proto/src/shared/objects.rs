@@ -1771,11 +1771,6 @@ mod tests {
         }
     }
 
-    /// The generated rows' nested types archive to the same bytes they always have
-    ///
-    /// `OBJECT_ROWS_LAYOUT` sees each type's size and alignment, and nothing else: two fields of
-    /// one type swapped keep both. This sees the bytes. If it fails, the layout changed, and the
-    /// change is a new one: move `OBJECT_ROWS_VERSION` and these values together.
     /// A holder is ahead of its row at another label of the row's sequence or a later one, and
     /// never at the row's own label or an older one (F93)
     #[test]
@@ -1790,6 +1785,11 @@ mod tests {
         assert!(Label { sequence: 1, tag: 5 }.ahead_of(Label::PUT));
     }
 
+    /// The generated rows' nested types archive to the same bytes they always have
+    ///
+    /// `OBJECT_ROWS_LAYOUT` sees each type's size and alignment, and nothing else: two fields of
+    /// one type swapped keep both. This sees the bytes. If it fails, the layout changed, and the
+    /// change is a new one: move `OBJECT_ROWS_VERSION` and these values together.
     #[test]
     fn generated_rows_archive_to_frozen_bytes() {
         // archive a canonical entry and pending bytes, and hash what came out

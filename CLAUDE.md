@@ -3487,7 +3487,8 @@ go through `shoal`.**
 - Since [F80](docs/src/features/object-wire.md) `client.bucket::<M>()` is a bucket's handle: `put`,
   `get`, `read_at`, `stat`, `delete` and `open` (an `ObjectFile` that reads and seeks), each one
   object frame on a connection set apart for long streams, retried under the same identity, a
-  read's CRC-64/NVME checked as it arrives (`client/objects.rs`). ~~Every object is held in its
+  read's CRC-64/NVME ~~checked as it arrives~~ checked over its whole range once it is in (`client/objects.rs`,
+  `judge`; [Resolved #366](docs/src/appendix/resolved/wire-comments-and-answer-head.md)). ~~Every object is held in its
   path's `ObjectMeta` entry until M14 gives a pool a device; writing in place is M15's~~ Since
   [F86](docs/src/features/replicated-pools.md) it writes in place, appends and truncates, reads in
   ranges of at most `max_read` restarting if the object changes under it, and `ObjectFile` writes

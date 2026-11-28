@@ -99,10 +99,16 @@ nodes:
       - integration: { text: "SHQL binds a projection that marks no partition key and answers it under a limit", test: "shoal/tests/persistent_sorted_table.rs::shql_binds_a_projection_without_its_partition_key", status: met }
   - id: "I366"
     title: "Item 366: three wire comments wrong, a head unpinned"
-    docs: ["../../../appendix/known-issues.md#366-three-comments-in-the-wires-code-say-what-it-does-not-and-one-head-is-pinned-by-no-test"]
+    status: done
+    docs: ["../../../appendix/resolved/wire-comments-and-answer-head.md"]
     description:
       why: "Three comments in the wire's code say what it does not, a golden test's paragraph sits above another test, and no test pins an object answer's head at 80 bytes."
-      what: "The comments say what the code does, the golden test has its paragraph back, and the answer's head is pinned by its length and a byte at each field's offset."
+      what: "The comments say what the code does, the golden test has its paragraph back, and both object heads, the operation's 56 bytes and the answer's 80, are pinned by a byte at each field's offset."
+    acceptance:
+      - unit: { text: "An object operation's 56-byte head and an object answer's 80-byte head have every field at its offset, read from the bytes, so a field added, moved or widened fails a test", test: "shoal-proto/src/shared/protocol/object.rs::tests::the_object_frames_heads_are_pinned_by_their_bytes", status: met }
+      - feature: { text: "The client's object module says a read's checksum is checked over the whole range once it is in, as `judge` does", test: "shoal-client/src/client/objects.rs::tests::a_read_whose_bytes_do_not_match_its_checksum_is_refused", status: met }
+      - feature: { text: "`PROTOCOL_VERSION`'s history says a fingerprint folded it in only until F48, and `CLIENT_WIRE_VERSION` since", status: met }
+      - unit: { text: "`generated_rows_archive_to_frozen_bytes` carries its own paragraph, and `a_label_is_ahead_at_another_tag_or_a_later_sequence` only its own", test: "shoal-proto/src/shared/objects.rs::tests::generated_rows_archive_to_frozen_bytes", status: met }
   - id: "I367"
     title: "Item 367: the partitions micro bench does not compile"
     docs: ["../../../appendix/known-issues.md#367-the-partitions-micro-bench-does-not-compile"]

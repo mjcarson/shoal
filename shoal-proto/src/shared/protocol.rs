@@ -73,9 +73,11 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// payload of one response variant rather than to any header field, so nothing about framing
 /// moved — but a peer built before it reads `ArchivedGetRows` as `ArchivedVec`, which is a
 /// pointer into the wrong place rather than an error, so the two must never speak. The version
-/// byte is refused in [`RawHeader::validate`] before a frame is read, and this constant is also
-/// mixed into every schema fingerprint, so a mismatch is a refused connection naming both sides
-/// twice over.
+/// byte is refused in [`RawHeader::validate`] before a frame is read, and this constant was then
+/// also mixed into every schema fingerprint, so a mismatch was a refused connection naming both
+/// sides twice over. Since 5 ([F48](../../../docs/src/features/rolling-compatibility.md)) a
+/// fingerprint folds in [`CLIENT_WIRE_VERSION`] in its place, so a version the peer lanes move
+/// to without the client lane orphans no client.
 ///
 /// Went to 3 when a request frame started being able to carry a W3C trace context between its
 /// header and its payload ([F35](../../../docs/src/features/wire-trace-context.md)). Unlike the
