@@ -141,14 +141,10 @@ pub(super) fn derive(ast: &syn::DeriveInput) -> proc_macro2::TokenStream {
     if all_fields.is_empty() {
         panic!("A projection has to name at least one field of its table");
     }
-    // a projection has to be able to say which partition its row came from, since that is how
-    // the shard collecting a split gets shares puts its rows back in the order it asked for
-    if partition_fields.is_empty() {
-        panic!(
-            "A projection has to carry its tables partition key, so at least one of its fields \
-             must be marked #[shoal(partition)]"
-        );
-    }
+    // a projection need not carry its tables partition key: a gets answer says which partition
+    // each run of its rows came from (F27), so nothing asks a projected row where it belongs.
+    // a projection that leaves it out has no partition key of its own (Resolved #365)
+    let keyed = !partition_fields.is_empty();
     // get the table this projection is a subset of
     let attrs = ShoalProjectionArgs::from_attributes(&ast.attrs)
         .expect("Failed to parse shoal_projection attributes");
@@ -165,9 +161,12 @@ pub(super) fn derive(ast: &syn::DeriveInput) -> proc_macro2::TokenStream {
     // here, so the other three role lists are empty
     let schema_fingerprint =
         traits::fingerprint::row_expr(name, &all_fields, &partition_fields, &[], &[], &[], None);
-    // a projection is hashed, formatted and archived exactly the way a row is
+    // a projection is formatted and archived exactly the way a row is
     traits::rkyv::add(&mut output, name);
-    traits::partition_key::add(&mut output, name, &partition_fields, None);
+    // and hashed the way its row is only if it names its rows partition key
+    if keyed {
+        add_partition_key(&mut output, name, &table_name, &partition_fields);
+    }
     traits::table_row_format::add(&mut output, name, &all_fields);
     traits::rearchive::add(&mut output, name, &mirror_fields);
     // build the field copies that turn a resident row into this projection
@@ -232,10 +231,35 @@ pub(super) fn derive(ast: &syn::DeriveInput) -> proc_macro2::TokenStream {
                 }
             }
         }
+    });
+    output
+}
 
-        // a projection hashes its partition key the same way its row does, so the two have to
-        // agree on what that key is. this catches a projection that named the wrong fields, or
-        // named them in the wrong order and so would hash to a partition nothing came from
+/// Extend a token stream with a projection's partition key, for a projection that names one
+///
+/// A projection that marks fields `#[shoal(partition)]` claims they are its row's partition
+/// key, so it hashes them the way its row does and has to agree with its row on what that key
+/// is. The assertion emitted beside the impl catches a projection that marked the wrong fields,
+/// or part of a composite key, by the key's type. It cannot catch two fields of one type in the
+/// wrong order. A projection that marks none has no partition key and gets neither
+/// ([Resolved #365](../../docs/src/appendix/resolved/projection-without-its-partition-key.md)).
+///
+/// # Arguments
+///
+/// * `stream` - The stream to extend
+/// * `name` - The name of the projection
+/// * `table_name` - The name of the row this projects
+/// * `partition_fields` - The fields this projection marked as its partition key, in order
+fn add_partition_key(
+    stream: &mut proc_macro2::TokenStream,
+    name: &Ident,
+    table_name: &Ident,
+    partition_fields: &[(Ident, syn::Type)],
+) {
+    // hash the marked fields the way the row hashes its own
+    traits::partition_key::add(stream, name, partition_fields, None);
+    // and hold the marked key to the rows, by its type
+    stream.extend(quote! {
         const _: () = {
             fn assert_partition_key<P>()
             where
@@ -247,5 +271,4 @@ pub(super) fn derive(ast: &syn::DeriveInput) -> proc_macro2::TokenStream {
             let _ = assert_partition_key::<#name>;
         };
     });
-    output
 }

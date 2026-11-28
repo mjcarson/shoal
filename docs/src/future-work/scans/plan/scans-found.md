@@ -87,10 +87,16 @@ nodes:
       - integration: { text: "A leader whose archive file is gone, every partition still resident, is quarantined `Unreadable` by an archive pass alone, hands its lead on and is installed onto; started again with nothing resident it reads every row from its archives and its digest agrees", test: "shoal/tests/cluster_fixture.rs::a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired", status: met }
   - id: "I365"
     title: "Item 365: a projection still needs its partition key"
-    docs: ["../../../appendix/known-issues.md#365-a-projection-must-still-carry-its-tables-partition-key-which-two-pages-say-it-need-not"]
+    status: done
+    docs: ["../../../appendix/resolved/projection-without-its-partition-key.md"]
     description:
       why: "A projection that names no partition key field does not compile, while F2's page and the derive reference say it does since F27; the derive or the pages are wrong."
-      what: "Either the derive drops its panic and its assertion, so a projection of a title alone compiles and answers a get, or both pages say the requirement stands and why."
+      what: "The derive drops its panic and `ShoalProjection` its `PartitionKeySupport` bound, so a projection of a title alone compiles and answers a get; one that marks its key keeps the assertion holding it to its row's."
+    acceptance:
+      - integration: { text: "A projection that marks no partition key compiles and answers an unsorted get spread over shards with its rows in the order the get named their partitions, and under a limit keeps the first", test: "shoal/tests/persistent_unsorted_table.rs::a_projection_without_its_partition_key_answers_a_get", status: met }
+      - integration: { text: "A projection that marks no partition key reads an unsorted partition still in its archive", test: "shoal/tests/persistent_unsorted_table.rs::a_projection_without_its_partition_key_reads_an_archived_partition", status: met }
+      - integration: { text: "A projection that marks no partition key answers a sorted get over many partitions partition by partition in the order named and each in its sort order, under a limit too, and out of an archive", test: "shoal/tests/persistent_sorted_table.rs::a_projection_without_its_partition_key_keeps_its_partitions_order", status: met }
+      - integration: { text: "SHQL binds a projection that marks no partition key and answers it under a limit", test: "shoal/tests/persistent_sorted_table.rs::shql_binds_a_projection_without_its_partition_key", status: met }
   - id: "I366"
     title: "Item 366: three wire comments wrong, a head unpinned"
     docs: ["../../../appendix/known-issues.md#366-three-comments-in-the-wires-code-say-what-it-does-not-and-one-head-is-pinned-by-no-test"]

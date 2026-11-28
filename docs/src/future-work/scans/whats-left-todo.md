@@ -58,7 +58,9 @@ steps under [Finishing M24](#finishing-m24). Since 2026-11-06 Q35 is settled wit
 default, and partitions for an unfiltered, unprojected scan that asks, which the box *Whole partitions in
 answers* ~~builds with M24~~ built ahead of it the same day, and its box is green
 ([F132](../../features/whole-partitions-in-answers.md)): the body of an answer in partitions, below M24's
-frames, which M24 carries. Item 365, found on the way, is filed under *Found on the way, any time*.
+frames, which M24 carries. Item 365, found on the way, is filed under *Found on the way, any time*,
+and is fixed (2026-11-28): a projection may leave its table's partition key out, as F27 meant
+([Resolved #365](../../appendix/resolved/projection-without-its-partition-key.md)).
 Q36 is settled the same day by design ([its record](contract.md#q36-the-cursor-and-the-frames-2026-11-06)):
 a page's progress one key, cursors that are keys with a sort-key position reserved, floors a group
 learned from the answers, and fixed heads for `ScanPage` and `ScanAnswer`. The user settled it before

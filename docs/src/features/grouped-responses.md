@@ -404,7 +404,8 @@ suites — pass **unchanged**, which is what says the reorder still does what it
   entry's prior art, opened at last and found to be a stub
 - [F26](archive-routed-requests.md) — the request half, and the pattern this follows
 - [F2](projections.md) — whose partition-key limitation this lifts, and whose rejected alternative
-  turned out to be the right design
+  turned out to be the right design. The derive kept the limitation until
+  [Resolved #365](../appendix/resolved/projection-without-its-partition-key.md)
 - [O41](../appendix/optimizations.md#o41-reordering-a-gathered-get-allocates-a-vec-per-partition)
   — found by the benchmark this built, and the reason O18's win falls away at high partition counts
 - [F10](framing-and-protocol-evolution.md) — the version byte and fingerprint that make the flag

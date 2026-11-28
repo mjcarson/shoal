@@ -760,8 +760,15 @@ pub trait ShoalTableSupport:
 /// the index of the partitions its rows came from
 /// ([F27](../../../docs/src/features/grouped-responses.md)), so nothing asks a row where it came
 /// from and a projection is free to leave its table's partition key out.
+///
+/// So this trait does not require `PartitionKeySupport`, which it did until
+/// [Resolved #365](../../../docs/src/appendix/resolved/projection-without-its-partition-key.md),
+/// and the derive refused a projection that marked no partition field. A projection that marks
+/// its row's partition key still implements it, held to its row's key by type. **Nothing generic
+/// over a projection may ask it for a partition key**: a get's rows are ordered by its answer's
+/// groups, and a scan's by its page's partitions.
 pub trait ShoalProjection:
-    std::fmt::Debug + Clone + RkyvSupport + PartitionKeySupport + Rearchive + Sized + Send + 'static
+    std::fmt::Debug + Clone + RkyvSupport + Rearchive + Sized + Send + 'static
 {
     /// The table whose rows this projects
     type Row: ShoalTableSupport;

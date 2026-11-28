@@ -149,7 +149,10 @@ answer as a union — the defect being fixed.
   response could only hold whole rows; since [F2](../../features/projections.md) it is a constraint on
   what a projection is allowed to leave out, and it is why a projection has to carry its table's
   partition key. [O18](../optimizations.md#o18-the-gathered-reorder-rehashes-every-rows-partition-key)
-  would remove the requirement by carrying the grouping instead.
+  would remove the requirement by carrying the grouping instead. **It did**:
+  [F27](../../features/grouped-responses.md) carries the grouping, so the reorder hashes no row and a
+  response's groups name its partitions. A projection may leave the key out since
+  [Resolved #365](projection-without-its-partition-key.md).
 
 ## Tests
 

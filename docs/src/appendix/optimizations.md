@@ -265,7 +265,7 @@ well enough as it is.
 | **O9 → O8** | O9 replaces the full scan with an incremental total. Doing O8 first means grouping reads inside a walk that O9 would have deleted |
 | **O8 ↔ O22** | The same edit — group by archive file, issue concurrently — in the compactor and in recovery |
 | **O2 ↔ O18** | Both change `ResponseAction::Get`. Landing either alone means paying the wire-format break twice |
-| **O18 → F2** | A projection is [required to carry its table's partition key](../features/projections.md#limitations) only so that O18's rehash can work. Taking O18 lifts that |
+| ~~**O18 → F2**~~ | ~~A projection is [required to carry its table's partition key](../features/projections.md#limitations) only so that O18's rehash can work. Taking O18 lifts that~~ **Discharged**: [F27](../features/grouped-responses.md) took O18 and lifted the reason, and [Resolved #365](resolved/projection-without-its-partition-key.md) the derive's requirement, which had outlived it |
 | **O4 → item 22** | The mismatched size bases exist *because* the size is re-derived at each site. One edit closes both |
 | **O16 raises O8, O9** | Compaction shares the query executor, so their cost is not background cost |
 | **O3 → archive checksums** | Only for the *drop validation outright* form, which [F4](../features/validated-archives.md) did **not** take. ~~Still unpaid: validation, now once per read rather than once per query, is still the only thing between a corrupt archive and a bad pointer~~ **Paid** by [F44](../features/repair.md): a format 2 record is verified against its checksum before rkyv sees it. The unchecked form is now *possible*, and still not taken - a checksum catches a flipped byte, not a compactor that wrote a well formed archive of the wrong type, and a format 1 archive is unverified until it is rewritten |
@@ -782,7 +782,9 @@ graded itself **XL** on the strength of that rewrite. It was **M**.
 **What it unblocked is worth more than what it saved.** `order_by_partitions` no longer needs
 `T: PartitionKeySupport`, and that bound was the only reason a projection had to carry its table's
 partition key — a constraint [F2](../features/projections.md) recorded as a limitation and could
-not lift on its own. A projection of a title alone is now expressible.
+not lift on its own. ~~A projection of a title alone is now expressible.~~ The derive kept refusing a
+projection of a title alone until [Resolved #365](resolved/projection-without-its-partition-key.md),
+which is when it became expressible.
 
 The original entry read:
 

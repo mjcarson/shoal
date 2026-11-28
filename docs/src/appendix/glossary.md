@@ -481,8 +481,10 @@ sixteen ([F132](../features/whole-partitions-in-answers.md)).
 **Projection** — A struct naming a subset of a table's fields, which a get can ask to be answered
 with instead of whole rows. Declared with `#[derive(ShoalProjection)]` and listed on the database
 field holding its table. A projection reads only the fields it names out of an archived row, and
-answers in a response variant of its own so the client can name its type. It must carry its
-table's partition key. See [F2](../features/projections.md).
+answers in a response variant of its own so the client can name its type. ~~It must carry its
+table's partition key.~~ It may leave its table's partition key out
+([Resolved #365](resolved/projection-without-its-partition-key.md)), and one that names the key names
+all of it. See [F2](../features/projections.md).
 
 **Identity projection** — The projection of a row into itself. It is what a get that named no
 projection is answered with, which is what makes a projected get and an unprojected one the same

@@ -46,8 +46,9 @@ impl TestRecord {
 /// A projection of a test record that leaves its payload behind
 ///
 /// An unsorted partition holds one row, so a projection of one carries its partition key and
-/// nothing else. That key is what the shard collecting the shares of a split get uses to put
-/// the rows back in the order the query named their partitions in.
+/// nothing else, which lets a test tell which partitions answered. No projection has to carry
+/// it: a get's answer says which partition each row came from
+/// ([Resolved #365](../../docs/src/appendix/resolved/projection-without-its-partition-key.md)).
 #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, Eq)]
 #[rkyv(derive(Debug))]
 #[shoal_projection(table = "TestRecord")]
@@ -57,11 +58,23 @@ pub struct TestRecordKey {
     pub partition_key: String,
 }
 
+/// A projection of a test record that leaves its partition key behind, its payload alone
+///
+/// This is item 365's "title alone": it names no `#[shoal(partition)]` field, which the derive
+/// refused until [Resolved #365](../../docs/src/appendix/resolved/projection-without-its-partition-key.md).
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, Eq)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "TestRecord")]
+pub struct TestRecordData {
+    /// The payload of the row this came from
+    pub data: String,
+}
+
 /// The test database schema
 #[db]
 pub struct TestDb {
     /// The sorted test table
-    #[shoal(projections(TestRecordKey))]
+    #[shoal(projections(TestRecordKey, TestRecordData))]
     pub test_record: PersistentUnsortedTable<TestRecord, FileSystem>,
 }
 
@@ -711,8 +724,10 @@ async fn projection_returns_only_its_own_fields() -> Result<(), TestError> {
 
 /// Test that a projected get spread over several shards keeps its partition order and its limit
 ///
-/// The shard collecting the shares of a split get asks each row which partition it came from,
-/// so this is where a projection that could not name its partition would come back shuffled.
+/// The shard collecting the shares of a split get puts its rows back in order by the groups its
+/// answer carries (F27), and no longer asks a row which partition it came from, so a projection
+/// need not name its partition: `a_projection_without_its_partition_key_answers_a_get` is this
+/// test's keyless twin.
 #[tokio::test]
 async fn projection_orders_rows_across_partitions() -> Result<(), TestError> {
     // get a new temp dir for this test
@@ -756,6 +771,120 @@ async fn projection_reads_an_archived_partition() -> Result<(), TestError> {
         rows.first().unwrap().partition_key.as_str(),
         "partition_key"
     );
+    // Shutdown server
+    pool.exit()?;
+    // wait for threads to fully clean up and the port to be released
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(())
+}
+
+/// Write one row into each of `SPREAD_PARTITIONS` partitions, each with a payload of its own
+///
+/// Returns each partition key beside the payload written under it, in the order written.
+///
+/// # Arguments
+///
+/// * `client` - The client to insert our rows with
+async fn insert_spread_payloads(
+    client: &shoal::client::Shoal<TestDbClient>,
+) -> Result<Vec<(String, String)>, TestError> {
+    // name a partition and a payload of its own for each partition we spread over
+    let written = (0..SPREAD_PARTITIONS)
+        .map(|index| (format!("partition_{index}"), format!("payload_{index}")))
+        .collect::<Vec<_>>();
+    // write each payload into its partition
+    for (partition_key, data) in &written {
+        client
+            .send_one(TestRecord::new(partition_key.as_str(), data.as_str()))
+            .await?;
+    }
+    Ok(written)
+}
+
+/// Run a get over these partitions answered with payloads alone, and report them in order
+///
+/// # Arguments
+///
+/// * `client` - The client to send our get with
+/// * `partition_keys` - The partitions to read, in the order to read them
+/// * `limit` - The most rows to ask for, if this get should set a limit
+async fn get_projected_payloads(
+    client: &shoal::client::Shoal<TestDbClient>,
+    partition_keys: Vec<String>,
+    limit: Option<usize>,
+) -> Result<Vec<String>, TestError> {
+    // build a get of payloads alone over every one of these partitions, with a limit if we have one
+    let mut get = TestRecordGet::new(partition_keys).projection::<TestRecordData>();
+    if let Some(limit) = limit {
+        get = get.limit(limit);
+    }
+    // send it and collect the payloads it answered with, in the order they came
+    let mut stream = client.send(client.query().add(get)).await?;
+    let mut found = Vec::new();
+    while let Some(response) = stream.next().await? {
+        // the row type is not what this get answers in
+        assert!(response.access::<TestRecord>().is_err());
+        if let Some(rows) = response.access::<TestRecordData>()? {
+            for row in rows.iter() {
+                found.push(row.data.to_string());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A projection that names no partition key answers a get spread over shards in its order
+///
+/// The derive refused such a projection until
+/// [Resolved #365](../../docs/src/appendix/resolved/projection-without-its-partition-key.md),
+/// though nothing had asked a returned row for its partition since F27: a split get's answer
+/// carries the partitions its rows came from. Its rows come back in the order the get named
+/// their partitions in, and a limit keeps the ones named first.
+#[tokio::test]
+async fn a_projection_without_its_partition_key_answers_a_get() -> Result<(), TestError> {
+    // get a new temp dir for this test
+    let temp_dir = utils::test_dir();
+    // start a shoal server and build a client, which runs more than one shard
+    let (client, pool) = utils::start::<TestDb>(&temp_dir).await?;
+    // write a payload of its own into each of our partitions
+    let written = insert_spread_payloads(&client).await?;
+    // name the partitions backwards, so an answer in any other order shows
+    let named = written.iter().rev().cloned().collect::<Vec<_>>();
+    let keys = named.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+    let payloads = named
+        .iter()
+        .map(|(_, data)| data.clone())
+        .collect::<Vec<_>>();
+    // read every one back as its payload alone
+    let found = get_projected_payloads(&client, keys.clone(), None).await?;
+    assert_eq!(found, payloads);
+    // a limit keeps the partitions this get named first
+    let limited = get_projected_payloads(&client, keys, Some(3)).await?;
+    assert_eq!(limited, payloads[..3].to_vec());
+    // Shutdown server
+    pool.exit()?;
+    Ok(())
+}
+
+/// A projection that names no partition key reads an unsorted partition still in its archive
+///
+/// The archived scan builds a projection through `from_archived`, which reads only the fields
+/// it names out of the archived row.
+#[tokio::test]
+async fn a_projection_without_its_partition_key_reads_an_archived_partition(
+) -> Result<(), TestError> {
+    // get a new temp dir for this test
+    let temp_dir = utils::test_dir();
+    // build a test row to insert
+    let test_data = TestRecord::new("partition_key", "woot");
+    // leave this row on disk with nothing resident in memory
+    insert_then_evict_to_disk(&temp_dir, &test_data).await?;
+    // start a shoal server and build a client
+    let (client, pool) = utils::start::<TestDb>(&temp_dir).await?;
+    // read it back as its payload alone, which has to find it on disk first
+    let found = get_projected_payloads(&client, vec!["partition_key".to_owned()], None).await?;
+    // the payload came out of the archive
+    assert_eq!(found, vec!["woot".to_owned()]);
     // Shutdown server
     pool.exit()?;
     // wait for threads to fully clean up and the port to be released

@@ -1887,10 +1887,13 @@ partition is asked once rather than once per query — what is left is the first
 partition, and every get of a partition the table has never held. That last case is the one this
 would still remove, and it is the same case the persistent table also pays.
 
-**A projection that leaves out the partition key.** A projection has to carry its table's partition
+~~**A projection that leaves out the partition key.** A projection has to carry its table's partition
 key, because the shard collecting the shares of a split get asks each row which partition it came
 from. Lifting that means carrying the grouping on the wire instead, which is
-[O18](optimizations.md#o18-the-gathered-reorder-rehashes-every-rows-partition-key).
+[O18](optimizations.md#o18-the-gathered-reorder-rehashes-every-rows-partition-key).~~ **Done.**
+[F27](../features/grouped-responses.md) carried the grouping on the wire, and
+[Resolved #365](resolved/projection-without-its-partition-key.md) took the derive's requirement away,
+which had outlived the reason for it.
 
 Also still true, and the same caveat a range carries: a **cold partition is read whole either way**.
 A projection changes what is deserialized and what crosses the wire, not what is read.

@@ -38,6 +38,11 @@ pub struct MovieSummary {
 }
 ```
 
+**Marking `id` as the partition key is optional**, since
+[Resolved #365](../appendix/resolved/projection-without-its-partition-key.md). A projection may leave its
+table's partition key out, so a projection of `title` alone is one too. A projection that marks the key
+is given the row's partition key, and the derive holds it to the row's key by type.
+
 **The database lists the projections each table has**, on the field holding that table:
 
 ```rust
@@ -110,8 +115,12 @@ database's field rather than on the table.
 ~~**A projection carries its table's partition key.**~~ **No longer required**, and this is the
 constraint [F27](grouped-responses.md) lifted — a get's answer carries the index of the partitions
 its rows came from, so nothing asks a row where it belongs and `order_by_partitions` has dropped
-its `T: PartitionKeySupport` bound. The derive's requirement and its compile-time assertion are
-both gone, and *a projection of a title alone is now expressible*. The reasoning it rested on,
+its `T: PartitionKeySupport` bound. ~~The derive's requirement and its compile-time assertion are
+both gone, and *a projection of a title alone is now expressible*.~~ The derive kept the requirement,
+and `ShoalProjection` kept `PartitionKeySupport` as a supertrait, until [Resolved #365](../appendix/resolved/projection-without-its-partition-key.md). Since then a
+projection that marks no `#[shoal(partition)]` field compiles and has no partition key of its own, and
+*a projection of a title alone is expressible*. A projection that marks its key keeps the compile-time
+assertion that its key's type is its row's. The reasoning it rested on,
 kept because a reader who learned the old rule needs to find out it moved:
 
 **A projection carries its table's partition key.** The shard collecting the shares of a split get
@@ -176,9 +185,12 @@ and it belongs with O18.
   [F9](ephemeral-tables.md) made ephemeral tables aliases for the persistent ones, so a projection
   is declared on an ephemeral field exactly as it is on any other.
 - ~~**A projection has to name its table's partition key**, and to name it in the same field order.~~
-  **Lifted** by [F27](grouped-responses.md). The original text follows.
+  **Lifted** by [F27](grouped-responses.md) in what needed it, and in the derive by
+  [Resolved #365](../appendix/resolved/projection-without-its-partition-key.md). The original text follows.
 - **A projection has to name its table's partition key**, and to name it in the same field order.
   The type check catches a mismatched key *type*; it cannot catch two `u64` fields swapped.
+- **A projection that marks its partition key has to mark all of it, in its row's order**, which is
+  what is left of the rule above. The same type check holds it, with the same blind spot.
 - **There is no column list in SHQL.** `SELECT a, b FROM T` is a parse error, not a query.
 - **A projection is a separate type, so it has to be written out.** There is no `#[derive]` that
   turns a field list into one, and no way to ask for "everything but `data`".
@@ -211,6 +223,9 @@ and it belongs with O18.
 - **A projection hashes its partition key the way its row does.** `order_by_partitions` looks each
   returned row's partition key up in a rank map built from the keys the query named. A projection
   that hashes to something else sorts last, silently.
+- **Nothing generic over a projection asks it for a partition key.** Since [Resolved #365](../appendix/resolved/projection-without-its-partition-key.md)
+  `ShoalProjection` does not imply `PartitionKeySupport`, and a projection that marks no key has none.
+  A bound that adds it back makes every such projection unusable there.
 - **Every response arm has to cover the projection variants.** `merge`, `truncate`,
   `order_by_partitions`, `get_index_archived`, `is_end_of_stream`, `get_query_id`, `succeeded`,
   `kind`, `get_exists`, `response_table_name` and `format_response` are all generated over the
@@ -247,7 +262,7 @@ building one per field, which is what `rkyv::deserialize` would do at each call 
 | Test | Fails without |
 | --- | --- |
 | `a_projected_scan_returns_the_projection` (`.../tables/partitions.rs`) | The projection reaching the scan at all. The rows come back as the row type |
-| `a_projected_row_still_names_its_partition` (same) | The partition key surviving the projection, which is what multi-partition ordering runs on |
+| `a_projected_row_still_names_its_partition` (same) | The partition key surviving the projection, ~~which is what multi-partition ordering runs on~~ which multi-partition ordering ran on until [F27](grouped-responses.md) |
 | `a_projected_sort_key_selection_seeks_its_rows`, `a_projected_range_bounds_its_rows` (same) | The `Keys` and `Range` arms of the scan under a projection — one arm per generic instantiation |
 | `a_limit_bounds_a_projected_scan` (same) | The limit check inside the projected scan, and that it counts rows and not fields |
 | `a_projected_scan_skips_tombstones` (same) | The tombstone filter running before the projection |
@@ -271,6 +286,8 @@ building one per field, which is what `rkyv::deserialize` would do at each call 
 | `a_projected_get_and_a_row_get_share_a_batch` (same) | Per-query dispatch. Two gets over one partition asking for different shapes, each landing in its own variant |
 | `shql_binds_a_named_projection`, `shql_star_still_asks_for_whole_rows` (same) | The SHQL path and the typed path landing on the same query, and that a star still means what it meant |
 | `projection_returns_only_its_own_fields`, `projection_orders_rows_across_partitions`, `projection_reads_an_archived_partition` (`shoal/tests/persistent_unsorted_table.rs`) | The unsorted half of all of the above, which is a separate table implementation with its own scan and its own `pending_data` |
+| `a_projection_without_its_partition_key_answers_a_get`, `a_projection_without_its_partition_key_reads_an_archived_partition` (same) | A projection of a payload alone, which the derive refused until [Resolved #365](../appendix/resolved/projection-without-its-partition-key.md): answered in its partitions' order across shards, under a limit, and out of an archive |
+| `a_projection_without_its_partition_key_keeps_its_partitions_order`, `a_projection_without_its_partition_key_reads_an_archived_partition`, `shql_binds_a_projection_without_its_partition_key` (`shoal/tests/persistent_sorted_table.rs`) | The sorted half: a projection of a sort key alone, in its partitions' order and its sort order, archived, and through SHQL |
 
 ## Related
 
@@ -285,5 +302,8 @@ building one per field, which is what `rkyv::deserialize` would do at each call 
 - [Sort-key range predicates](sort-key-ranges.md) — the other half of "ask for less", and the same
   caveat about cold reads
 - [A multi-partition get answered in an arbitrary order](../appendix/resolved/partition-order.md) —
-  the ordering that makes a projection carry its partition key
-- [Optimizations](../appendix/optimizations.md) — O2, narrowed here, and O18, which would lift the partition key requirement
+  the ordering that ~~makes~~ made a projection carry its partition key
+- [Optimizations](../appendix/optimizations.md) — O2, narrowed here, and O18, which ~~would lift~~ lifted
+  the partition key requirement once [F27](grouped-responses.md) took it
+- [Resolved #365: a projection had to carry its table's partition key](../appendix/resolved/projection-without-its-partition-key.md) — the derive
+  and the trait that kept the requirement after F27, and what is left of it

@@ -53,9 +53,10 @@ impl TestRecord {
 
 /// A projection of a test record that leaves its payload behind
 ///
-/// The partition key is here because every projection carries its rows partition key, and the
-/// sort key is here so a test can tell which rows came back and in what order. The payload is
-/// what a projection of this table exists to skip.
+/// The partition key is here so a test can tell which partition each row came from, and the
+/// sort key so it can tell which rows came back and in what order. No projection has to carry
+/// the partition key ([Resolved #365](../../docs/src/appendix/resolved/projection-without-its-partition-key.md)):
+/// `TestRecordSorts` leaves it out. The payload is what a projection of this table exists to skip.
 #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, Eq)]
 #[rkyv(derive(Debug))]
 #[shoal_projection(table = "TestRecord")]
@@ -67,11 +68,23 @@ pub struct TestRecordKeys {
     pub sort_key: String,
 }
 
+/// A projection of a test record that leaves its partition key behind, its sort key alone
+///
+/// It names no `#[shoal(partition)]` field, which the derive refused until
+/// [Resolved #365](../../docs/src/appendix/resolved/projection-without-its-partition-key.md).
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, Eq)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "TestRecord")]
+pub struct TestRecordSorts {
+    /// The key this row was sorted by within its partition
+    pub sort_key: String,
+}
+
 /// The test database schema
 #[db]
 pub struct TestDb {
     /// The sorted test table
-    #[shoal(projections(TestRecordKeys))]
+    #[shoal(projections(TestRecordKeys, TestRecordSorts))]
     pub test_records: PersistentSortedTable<TestRecord, FileSystem>,
 }
 
@@ -2475,9 +2488,10 @@ async fn projection_survives_a_blocked_disk_read() -> Result<(), TestError> {
 
 /// Test that a projected get spanning several partitions comes back in the order it named them
 ///
-/// The shard collecting the shares of a split get asks each row which partition it came from,
-/// so this is the test that a projection carries its rows partition key and hashes it the same
-/// way the row does.
+/// The shard collecting the shares of a split get puts its rows back in order by the groups its
+/// answer carries (F27), and no longer asks a row which partition it came from. So this
+/// projection's partition key is here to tell which partition each row came from, not to order
+/// them. `a_projection_without_its_partition_key_keeps_its_partitions_order` is its keyless twin.
 #[tokio::test]
 async fn projection_orders_rows_across_partitions() -> Result<(), TestError> {
     // get a new temp dir for this test
@@ -2642,6 +2656,140 @@ async fn shql_star_still_asks_for_whole_rows() -> Result<(), TestError> {
     // the whole row came back, in the tables own variant
     let names = vec!["partition_key".to_string()];
     assert_eq!(rows, expected_row_keys(&names, &["a"]));
+    // Shutdown server
+    pool.exit()?;
+    Ok(())
+}
+
+/// Drain a stream and collect the sort key of every row it answered with as `TestRecordSorts`
+///
+/// # Arguments
+///
+/// * `stream` - The stream to drain
+async fn drain_projected_sorts(
+    stream: &mut shoal::client::ShoalResultStream<TestDbClient>,
+) -> Result<Vec<String>, TestError> {
+    // collect the sort key of every row this get answered with
+    let mut sorts = Vec::new();
+    // drain every response this get produced
+    while let Some(response) = stream.next().await? {
+        // the row type is not what this get answers in
+        assert!(response.access::<TestRecord>().is_err());
+        // pull the sort key out of each projected row this response carried
+        if let Some(found) = response.access::<TestRecordSorts>()? {
+            for row in found.iter() {
+                sorts.push(row.sort_key.to_string());
+            }
+        }
+    }
+    Ok(sorts)
+}
+
+/// A projection that names no partition key answers a split get in its partitions' order
+///
+/// The derive refused such a projection until
+/// [Resolved #365](../../docs/src/appendix/resolved/projection-without-its-partition-key.md),
+/// though nothing had asked a returned row for its partition since F27: a split get's answer
+/// carries the partitions its rows came from. Every partition's sort keys are its own, so rows
+/// back in any order but the one the get named, partition by partition, show.
+#[tokio::test]
+async fn a_projection_without_its_partition_key_keeps_its_partitions_order() -> Result<(), TestError>
+{
+    // get a new temp dir for this test
+    let temp_dir = utils::test_dir();
+    // start a shoal server and build a client, which runs more than one shard
+    let (client, pool) = utils::start::<TestDb>(&temp_dir).await?;
+    // write two rows of sort keys of its own into each of our partitions
+    let partitions = (0..SPREAD_PARTITIONS)
+        .map(|index| format!("partition_{index}"))
+        .collect::<Vec<_>>();
+    for (index, partition) in partitions.iter().enumerate() {
+        let first = format!("p{index:02}-a");
+        let second = format!("p{index:02}-b");
+        insert_rows(&client, partition, &[first.as_str(), second.as_str()]).await?;
+    }
+    // name the partitions backwards, so an answer in any other order shows
+    let named = partitions.iter().rev().cloned().collect::<Vec<_>>();
+    let expected = (0..SPREAD_PARTITIONS)
+        .rev()
+        .flat_map(|index| [format!("p{index:02}-a"), format!("p{index:02}-b")])
+        .collect::<Vec<_>>();
+    // read every partition back as its sort keys alone
+    let queries = client
+        .query()
+        .add(TestRecordGet::new(named.clone()).projection::<TestRecordSorts>());
+    let mut stream = client.send(queries).await?;
+    let sorts = drain_projected_sorts(&mut stream).await?;
+    assert_eq!(sorts, expected);
+    // a limit keeps the rows of the partitions this get named first
+    let queries = client.query().add(
+        TestRecordGet::new(named)
+            .projection::<TestRecordSorts>()
+            .limit(3),
+    );
+    let mut stream = client.send(queries).await?;
+    let limited = drain_projected_sorts(&mut stream).await?;
+    assert_eq!(limited, expected[..3].to_vec());
+    // Shutdown server
+    pool.exit()?;
+    Ok(())
+}
+
+/// A projection that names no partition key reads a sorted partition still in its archive
+///
+/// The archived scan builds a projection through `from_archived`, which reads only the fields
+/// it names out of each archived row, in the partition's sort order.
+#[tokio::test]
+async fn a_projection_without_its_partition_key_reads_an_archived_partition(
+) -> Result<(), TestError> {
+    // get a new temp dir for this test
+    let temp_dir = utils::test_dir();
+    // leave one partition of three rows on disk with nothing resident in memory
+    let on_disk: Vec<TestRecord> = ["c", "a", "b"]
+        .iter()
+        .map(|sort_key| TestRecord::new("partition_key", sort_key, "woot"))
+        .collect();
+    insert_rows_then_evict_to_disk(&temp_dir, &on_disk).await?;
+    // start a fresh server over that same storage, on the one shard the rows were written by
+    let (client, pool) =
+        utils::start_with_conf::<TestDb>(utils::build_single_shard_config(&temp_dir)).await?;
+    // read them back as their sort keys alone, which has to find them on disk first
+    let queries = client
+        .query()
+        .add(TestRecordGet::new(vec!["partition_key".to_owned()]).projection::<TestRecordSorts>());
+    let mut stream = client.send(queries).await?;
+    let sorts = drain_projected_sorts(&mut stream).await?;
+    // the sort keys came out of the archive in their order
+    assert_eq!(sorts, vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]);
+    // Shutdown server
+    pool.exit()?;
+    // wait for threads to fully clean up and the port to be released
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(())
+}
+
+/// A projection that names no partition key binds in SHQL as any projection does
+#[tokio::test]
+async fn shql_binds_a_projection_without_its_partition_key() -> Result<(), TestError> {
+    // get a new temp dir for this test
+    let temp_dir = utils::test_dir();
+    // start a shoal server and build a client
+    let (client, pool) = utils::start::<TestDb>(&temp_dir).await?;
+    // write three rows into one partition
+    insert_rows(&client, "partition_key", &["a", "b", "c"]).await?;
+    // read them back the way a human would type it
+    //
+    // `Queries` has no Debug impl, so the parse result is unwrapped by hand rather than with
+    // `expect`
+    let Ok(queries) = client.query().parse(
+        "SELECT TestRecordSorts FROM TestRecord WHERE partition_key = 'partition_key' LIMIT 2",
+    ) else {
+        panic!("a projection without its partition key should parse and bind");
+    };
+    let mut stream = client.send(queries).await?;
+    let sorts = drain_projected_sorts(&mut stream).await?;
+    // the projection answered, and the limit still applied
+    assert_eq!(sorts, vec!["a".to_owned(), "b".to_owned()]);
     // Shutdown server
     pool.exit()?;
     Ok(())

@@ -320,7 +320,8 @@ that reads them straight out of an archived row, and an `IDENTITY` that is `None
 projection and `Some` only on the row's own impl, which is what lets an unprojected get be answered
 with the rows a partition already holds ([F27](../features/grouped-responses.md)) — plus
 `RkyvSupport`, `PartitionKeySupport` and `TableRowFormat`, all from the same generators the table
-derive uses.
+derive uses. `PartitionKeySupport` is generated only for a projection that marks its partition key
+([Resolved #365](../appendix/resolved/projection-without-its-partition-key.md)).
 
 Both table derives and this one also emit a **mirror**: a `Rearchive` impl that writes an archived
 value back into its own layout, which rkyv cannot do for any type its own derive generates. That is
@@ -339,8 +340,13 @@ collecting the shares of a split get puts the rows back in the order the query n
 partitions in ([F2](../features/projections.md#invariants-to-uphold))~~ **that requirement is
 gone** ([F27](../features/grouped-responses.md)): a get's answer carries the index of the
 partitions its rows came from, so nothing asks a row where it belongs and a projection may leave
-the partition key out. A projection of a title alone now compiles. The derive also emits a
-compile-time assertion that the projection's `PartitionKey` type is the same type the row's is.
+the partition key out. ~~A projection of a title alone now compiles. The derive also emits a
+compile-time assertion that the projection's `PartitionKey` type is the same type the row's is.~~
+The derive kept refusing one until [Resolved #365](../appendix/resolved/projection-without-its-partition-key.md), and since then a projection of a title alone
+compiles. A projection that marks no field has no partition key of its own, and `ShoalProjection` does
+not require one. A projection that marks fields gets `PartitionKeySupport` and a compile-time assertion
+that its `PartitionKey` type is the same type the row's is, so the fields it marks are its row's whole
+key.
 
 Which projections a table has is declared on the database, not on the table:
 
@@ -711,9 +717,11 @@ a trait would have made the divergence a compile error.
   generated rows name `::shoal::rkyv` and size themselves through `::shoal::deepsize2`, but the
   table derive's helper structs name `::rkyv`
   ([TODOs](../appendix/todos.md#the-derives-helper-structs-name-rkyv)).
-- A projection has to name its table's partition key, and the compile-time check only catches a
+- ~~A projection has to name its table's partition key, and~~ A projection that names its table's
+  partition key has to name all of it, and the compile-time check only catches a
   mismatched key *type* — two fields of the same type in the wrong order pass it
-  ([F2](../features/projections.md#limitations)).
+  ([F2](../features/projections.md#limitations)). It need not name the key at all since
+  [Resolved #365](../appendix/resolved/projection-without-its-partition-key.md).
 - A projection is declared on the database's field rather than on the table it projects, so a table
   cannot be moved between databases without moving its projection list with it.
 - ~~Generated code `.unwrap()`s on channel sends.~~ No longer: `load_partition` and
