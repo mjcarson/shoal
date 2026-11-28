@@ -1064,8 +1064,9 @@ async fn run_cell(
 /// [X19's E2](../../docs/src/future-work/scans/the-edges.md#e2-one-sorted-partition-past-a-page))
 ///
 /// The node keeps every row resident and its four shards' default budget, 32 MiB. Three partitions of
-/// kibibyte rows, each alone in its tablet, are archived before a start: two rewritten after it, every
-/// row over its archived copy, of 8 and 15 MiB, and one of 17 MiB with a few rows written over it.
+/// kibibyte rows, each alone in its tablet, are archived by two starts, the second replaying nothing:
+/// two rewritten whole after them, every row over its archived copy, of 8 and 15 MiB, which X19 calls
+/// resident, and one of 17 MiB with a few rows written over its archive unread, which it calls overlaid.
 /// Its storage is under `SHOAL_EDGES_DIR` (an XFS, as a node's roots are), and it is run in release
 /// beside the tree before O163, its order alternating, as O163's entry says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -1098,11 +1099,16 @@ async fn what_a_refusal_past_the_budget_costs() -> Result<(), TestError> {
         .flat_map(|((_, rows), (_, group))| (0..*rows).map(move |seq| wide(*group, seq)))
         .collect();
     insert_all(&client, &rows).await?;
-    // a start compacts every intent log, so after one each is archived and none resident
+    // a start replays what its logs still held into memory, over the archive of what they had
+    // compacted, and compacts them; after a second, nothing is replayed and each is archived alone
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
     pool.exit()?;
     drop(client);
     let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
-    // the two resident ones rewritten over their archives, and a few rows over the overlaid one's
+    // the two resident ones rewritten whole over their archives, and a few rows over the overlaid
+    // one's archive, which nothing has read
     let rewritten: Vec<Wide> = sizes[..2]
         .iter()
         .zip(&tablets)

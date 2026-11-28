@@ -68,6 +68,7 @@ for side in $ORDER; do
     log="$OUT/logs/r$round-$side.log"
     echo "round $round, side $side"
     SHOAL_EDGES_DIR=$DIR taskset -c "$CPUS" "$bin" --ignored --exact "$TEST" --nocapture --test-threads 1 > "$log" 2>&1
-    grep '^O163 ' "$log" | sed 's/^O163 //' > "$OUT/runs/r$round-$side.json"
+    # the harness prints the line after the test's name, on its own line
+    grep -o 'O163 {.*}' "$log" | sed 's/^O163 //' > "$OUT/runs/r$round-$side.json"
     test -s "$OUT/runs/r$round-$side.json"
 done
