@@ -130,8 +130,12 @@ live row to that name.**
   named in, the gather ordering rows by identity.
 - **Two colliding writes in flight at once on a standalone node** keep F164's window: each is judged before the other
   lands.
-- **The cost to a declared get**, one key encoding and a comparison per row read, is measured by
-  [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered), which runs on this commit.
+- **The cost to a declared get**, one key encoding and a comparison per row read, ~~is measured by
+  [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered), which runs on this commit~~ was
+  measured by [M27's exit again](../../future-work/scans/m27-exit-again.md#the-writes-legs) (2026-11-27), on both
+  declared sides of X21's writes legs. On europa `off`'s `update100` p99 rose from 1,002 to 1,062 µs and its job cpu a
+  write from 454 to 605 ns, `rw50`'s get p99 moved from 647 to 624. On titan no declared figure moved past its ranges.
+  An undeclared table's reference cell was unchanged on titan, every figure of three arms within before and after.
 
 ## Tests
 

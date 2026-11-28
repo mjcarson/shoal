@@ -945,6 +945,66 @@ send again. The fixture's setup asks again what a cluster refuses for now since
 [Resolved #118, #292, #295, #298](resolved/fixture-setup-under-load.md); whether these two rows' writes go through that
 path is the first thing to read.
 
+### 467. A covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate
+
+`shoal-core/src/server/scans.rs` (`TablePace`, a device's cost a byte learned from its scan reads),
+`server/tables/storage/fs/order_index/mod.rs` (`OrderIndex::page`, an index page's read in its place),
+`server/tables/walk.rs` (`PageMapReads`, `map_pace_beside`)
+
+**Low: a scan read far under its share on one host's layout, which costs scans time and the foreground nothing.**
+[M27's exit again](../future-work/scans/m27-exit-again.md#the-pages-leg) (2026-11-27) ran X21's pages leg in process on
+titan. On the day-major mixed layout the maps and the order index lie on the 970 EVO and the archives on the disk.
+There, an archived covering page, one in flight, read 624 entries a second [535, 1,344]. The same pages read 9,224 on
+the SSD layout, and the first exit's on the mixed layout read 47,713.
+
+- **What a page read.** Each covering page read 6.5 to 7.2 index pages from the SSD, as on the SSD layout (6.5 to
+  6.8), and nothing from the disk. That is 39 to 92 SSD reads a second, the SSD busy 8 to 14 ms a second against the
+  scans' share of 75. So the pace held it, at a cost a byte several times the reads' own busy time, and the SSD's busy
+  time a read was itself 160 to 380 µs where the SSD layout's was about 92.
+- **When.** The archived covering pages are a round's last arm, after `each`, `keys-ordered` and `keys-placed` read the
+  rows from the disk with the maps and the index on the SSD. The same rounds' resident covering pages, before the
+  restarts, read 5,367 a second [3,836, 9,020], the SSD layout's 8,340.
+- **Where it was less or absent.** Sensor-major mixed, whose `each` reads the disk a third as often a partition (0.35
+  reads), read 4,315, between. Europa ran the same layouts in the same order and read about 64,000 on day-major mixed
+  and on the SSD layout alike.
+- **Established by the run's records**, the x21 records' SSD and disk counters by arm. Not reproduced alone, and the
+  cause is not traced: the in-process records carry no device's learned cost a byte.
+
+**Fix direction:** have X21's pages records carry each device's learned cost a byte and its scans' busy time, as a
+node's figures do, and run the mixed layout's arms one at a time. Then read where a page of whole rows takes and holds
+its places on the maps' device beside its archives' (`PageMapReads`, `RangeRead::read_through`), since a place on the
+SSD held across the disk's read would teach the SSD the disk's latency.
+
+### 468. An ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu about once in a hundred
+
+`shoal-core/src/server/shard/scan.rs` (`read_ordered`, a step's range read and its hand-out),
+`server/tables/storage/fs/order_index/mod.rs` (`RangeRead`), `server/tables/walk/ordered.rs` (`OrderedChunks`)
+
+**Low: a scan's step past the shard's 100 µs bound on the lab's slower hosts, which the cell beside it did not show.**
+[M27's exit again](../future-work/scans/m27-exit-again.md#the-side-cluster) (2026-11-28) counted an ordered page's
+index steps (`indexes`, [Resolved #450](resolved/ordered-index-steps-counted.md)) on the side cluster `m27`, four rounds.
+On titan and hyperion, 0.35% to 1.9% of each capture's index steps passed 100 µs on their own cpu:
+
+- **alone**, after a read of rows, 674 to 1,360 of 99,656 to 128,065 a member;
+- **after a restart**, 429 to 1,040 of 100,559 to 126,235;
+- **beside the cell's read of entries**, 135 to 729 of 30,110 to 43,125.
+
+Europa's were 11 at most of 53,274 to 99,709, under 0.015%. Most of the Zen1 hosts' steps past 100 µs by the wall
+passed it on their own cpu too (titan's 1,360 of 1,394 alone), so they are the core's own work, not the preemption
+[item 353](resolved/capture-allocations.md) left on these hosts. The cell's read p99 beside the read of entries held W7's clause in every round, 1.04 times its before.
+
+- **Why the Zen1 hosts.** An entry's index work at apply on titan is 2.1 times europa's (2,372 against 1,143 ns, the
+  exit's timed leg). [Resolved #461](resolved/ordered-entries-handed-out-in-place.md) and
+  [#462](resolved/ordered-range-copy-held-to-its-answer.md) were measured on europa alone, where a step of 256 entries
+  took about half what it had.
+- **Established by the run's records**, each member's step figures over each capture. Which part of a step holds the
+  core, its range read or its hand-out, is not known: the side cluster counts steps, not their parts.
+
+**Fix direction:** time a step's parts on a Zen1 host with `what_an_index_step_costs` (`ordered_steps.rs`, ignored),
+built for znver1 as F162's titan figures were. Then take fewer entries a step there, learned from what a step has cost,
+as [O196](optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it) plans the index's own work, or end a step by
+its clock.
+
 ### 464. A cut follower's leader holds almost every sealed WAL segment past its budget with the fixture on the Optane
 
 `shoal/tests/cluster_fixture.rs`, `retention_and_recovery_memory_are_bounded`; `shoal-core/src/server/wal/` (the

@@ -117,8 +117,16 @@ busy time, learned a cost, and then waited for their share.
   wave there.
 - **A learned cost outlives the scans that taught it.** [W43](../../future-work/scans/latency-levels.md) asks whether a
   scan's pace should bind at all while nothing else uses its device.
-- **Not yet measured on the lab.** `m27-exit-again` runs the side cluster's rounds on the fixes: ordered scans alone as
-  fast after a read of whole rows as after a restart, and no device past its share in a read's first minutes.
+- ~~**Not yet measured on the lab.** `m27-exit-again` runs the side cluster's rounds on the fixes: ordered scans alone as
+  fast after a read of whole rows as after a restart, and no device past its share in a read's first minutes.~~
+  **Measured on the lab** by [M27's exit again](../../future-work/scans/m27-exit-again.md#ordered-scans-alone) (2026-11-28), four rounds on the side
+  cluster. Titan's and hyperion's SSDs settled at 26 to 35 ns a byte for ordered entries alone and 6 to 10 for whole
+  rows at the median, after a read of rows and after a restart alike, where the first run's climbed to 2,235 to 7,102.
+  Entries alone read 0.956 times as fast after the read of rows as after a restart, and whole rows 1.36 times. No
+  device's scans passed 64.6 ms a second in a read's first 120 s or the 180 s after, the first run's titan 269 to 377.
+  The cell's read p99 in a read of whole rows' first 300 s was 0.842 ms, the first run's 2.96. Beside the cell the
+  Zen1 SSDs teach a read of entries about seven times what they teach alone (197 and 218 ns a byte), so a read of
+  entries there is paced to 18,283 entries a second.
 
 ## Tests
 

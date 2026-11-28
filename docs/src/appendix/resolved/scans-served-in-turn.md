@@ -112,8 +112,10 @@ level down. The user chose this over a queue on the shard on 2026-11-26.
   ([O198](../optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)).
 - **A scan is waiting only once it was shed**, as a principal is (F148's limitation). Pages that end together can pass
   to whichever scan asks first.
-- **Not measured on the lab.** M27's exit's run again (`m27-exit-again`) runs the mixed layout's sixteen scans on this
-  fix.
+- ~~**Not measured on the lab.** M27's exit's run again (`m27-exit-again`) runs the mixed layout's sixteen scans on this
+  fix.~~ **Measured on the lab** by [M27's exit again](../../future-work/scans/m27-exit-again.md#the-pages-leg)
+  (2026-11-27), whose pages leg ran sixteen ordered scans of whole rows at once on both hosts. On the day-major mixed and
+  disk layouts no page failed, 64 a layout on each host, where the first run's failed 28 to 31 of 33 to 36.
 - ~~**A scan that never asks again keeps its turn for 500 ms**, so a principal asking each page under a new scan's
   identity is shed by its own shed scans for as long as it asks within that (item 463), found by
   `one_principals_waits_never_take_every_waiting_place` failing intermittently since this fix.~~ Since

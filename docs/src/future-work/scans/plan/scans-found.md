@@ -617,6 +617,22 @@ nodes:
       what: "Whether a fixture setup write refused `NotLeader` before it was written is one the setup should send again is known, and the two rows' setup rides out a link reset or a moved lead under load."
     acceptance:
       - integration: "Both rows pass every workspace run at six threads in `/optane/shoal-target` over several runs"
+  - id: "I467"
+    title: "Item 467: a covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate"
+    docs: ["../../../appendix/known-issues.md#467-a-covering-page-on-titans-mixed-layout-reads-at-a-fifteenth-of-the-ssd-layouts-rate"]
+    description:
+      why: "On titan's day-major mixed layout, the index and maps on the 970 EVO and the archives on the disk, archived covering pages read 624 entries a second where the SSD layout's read 9,224, the SSD busy 8 to 14 ms a second against the scans' share of 75."
+      what: "Why titan's SSD is paced at a cost a byte several times its reads' busy time on a mixed layout, after arms that read the disk, is known, and a covering page there reads at its SSD's share."
+    acceptance:
+      - perf: "On X21's pages leg on titan, an archived covering page on the day-major mixed layout reads within 0.8 of the SSD layout's entries a second, one in flight"
+  - id: "I468"
+    title: "Item 468: an ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu about once in a hundred"
+    docs: ["../../../appendix/known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred"]
+    description:
+      why: "On the side cluster `m27`, 0.35% to 1.9% of an ordered read's index steps on titan and hyperion passed 100 µs on their own cpu, europa's under 0.015%; Resolved #461 and #462 were measured on europa alone."
+      what: "Which part of an index step holds a Zen1 core is known, and a step there takes no more entries than its host does in 100 µs, so no index step passes the bound on its own cpu."
+    acceptance:
+      - perf: "On M27's exit side cluster, no index step of an ordered read past 100 µs on its own cpu on titan or hyperion in any round"
 ---
 # Found on the way, any time
 

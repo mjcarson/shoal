@@ -1068,6 +1068,18 @@ and that the exit is run again on them: `m27-exit-again` needs all seven,
 and since 2026-11-23 [Resolved #441](../../appendix/resolved/key-named-beside-its-identity.md) too, whose key names add an encoding and a
 comparison to every declared get the exit measures.
 
+**The exit was run again on them on 2026-11-27 and 28** ([the record](m27-exit-again.md)): eight of its sixteen
+predictions held, six missed and two held in part.
+- *The index* holds W12's line on titan and misses three clauses on europa by a little.
+- *The cell* keeps W7's budget beside an ordered read of entries. Beside one of whole rows its read p99 is 1.19 times
+  its before.
+- *Ordered scans alone* read as fast after a read of whole rows as after a restart, and no device's scans passed their
+  share.
+- *Whole rows alone after a restart* read 3,513 a second.
+- *Found*: items 467 and 468, in [found on the way](#the-work-beside-the-gates).
+
+M27 stays in progress until the user decides on [its misses](m27-exit-again.md#before-m27-is-delivered).
+
 ```reef
 focus = "m27steps"
 direction = "LR"

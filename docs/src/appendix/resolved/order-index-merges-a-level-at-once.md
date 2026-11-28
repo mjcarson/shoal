@@ -190,5 +190,8 @@ waits for a merge** rather than being refused.
 - [Resolved #452](hotpath-attribute-on-its-impl.md), found by this fix's run of the runbook's `hotpath` lines.
 - [Item 216](../known-issues.md#216-writes-faster-than-a-nodes-merges-hold-it-past-its-memory-budget), the table's
   merges' debt the hold now shares.
-- [M27's exit](../../future-work/scans/m27-exit.md), which found it, and its run again on the fixes
-  (`m27-exit-again`).
+- [M27's exit](../../future-work/scans/m27-exit.md), which found it, and
+  [its run again on the fixes](../../future-work/scans/m27-exit-again.md#the-writes-legs) (2026-11-27). At the exit's
+  loads the writes legs' indexes held the runs the first run's did, at most 3 to 8 on europa and 0 to 5 on titan. The
+  pages leg's, loaded far longer, held at most 11 to 15 on every layout of both hosts, where the first run's held up to
+  31 before item 447's fix. Every merge's poll is timed under its own task's phase there.

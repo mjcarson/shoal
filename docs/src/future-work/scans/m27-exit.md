@@ -259,7 +259,7 @@ steps, at 114 to 249 µs, most of them past 100 µs by the wall and not by their
 them, the residual M23 found ([item 353](../../appendix/resolved/capture-allocations.md)) at 0.4 a 10,000 where
 Big's was 11.4. Europa's longest was 23 to 33 µs. Beside entries no step was counted at all: an ordered page of entries
 is in no class's figures ([item 450](../../appendix/resolved/ordered-index-steps-counted.md), since resolved: its pages are
-counted and each hold of its core by a step of its index is a scan step, which the exit again reads).
+counted and each hold of its core by a step of its index is a scan step, which [the exit again](m27-exit-again.md#the-scan-steps) reads).
 
 ### Ordered scans alone
 
@@ -379,6 +379,10 @@ record, climbing for minutes and then holding every scan after it. Item 449 is t
 is where a read of whole rows would stop paying a read a partition.
 
 ## Before M27 is delivered
+
+**Run again on the fixes** on 2026-11-27 and 28 ([M27's exit again](m27-exit-again.md)): every item below fixed and
+O197 applied, eight of its sixteen predictions held, six missed and two held in part, and it found items 467 and 468.
+Its misses are put to the user [there](m27-exit-again.md#before-m27-is-delivered).
 
 Six predictions missed and the exit left items open, and the plan asks for every miss to be taken to the user before
 M27 is delivered. These are put to the user:

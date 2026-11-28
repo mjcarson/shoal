@@ -5,7 +5,8 @@
     python3 -I shoal-spike-scan/results/x21-report.py report shoal-spike-scan/results/m27-index/x21 \
         --spike shoal-spike-scan/results/x21 > shoal-spike-scan/results/m27-index/report.md
     python3 -I shoal-spike-scan/results/x21-report.py report ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/x21 \
-        --before ../shoal-benchmarks/shoal-spike-scan/results/m27-exit/x21 > shoal-spike-scan/results/m27-exit-again/report.md
+        --before ../shoal-benchmarks/shoal-spike-scan/results/m27-exit/x21,../shoal-benchmarks/shoal-spike-scan/results/m27-exit/pages-ssd/x21 \
+        > shoal-spike-scan/results/m27-exit-again/report.md
 
 `slim` keeps of every capture what the report reads: each arm's measured inserts and reads and the nodes'
 provenance. `report` reads every host's in-process records (`<host>/writes-*.jsonl`, `timed-*.jsonl`,
@@ -14,7 +15,8 @@ three rules judged as they were written before the run (`x21/predictions.md`). W
 records (F162's index on X21's harness) are set beside the spike's own, side by side on the indexed side
 (`m27-index/predictions.md`). With `--before`, M27's exit again (on its fixes, 2026-11-27) is set beside the first
 exit's records: each arm's `off` and `on`, an entry's cost at apply, and each layout's archived pages
-(`m27-exit-again/predictions.md`).
+(`m27-exit-again/predictions.md`). Its folders are a comma's list, a later one's file read in place of an earlier's, as
+the first exit's SSD layout was run again on item 447's fix (`m27-exit/pages-ssd`).
 """
 
 import json
@@ -325,6 +327,22 @@ def against_spike(results, spike, out):
         out.append("")
 
 
+def first_lines(before, host, name):
+    """A first run's records of a host's file, from the last of its folders that holds it
+
+    # Arguments
+
+    * `before` - The first run's folders, a comma's list, a later one read in place of an earlier
+    * `host` - The host
+    * `name` - The file's name
+    """
+    for root in reversed(before.split(",")):
+        found = lines(os.path.join(root, host, name))
+        if found:
+            return found
+    return []
+
+
 def against_first(results, before, out):
     """A run's figures beside a first run's on the same arms and layouts: M27's exit again beside its first run
 
@@ -347,7 +365,7 @@ def against_first(results, before, out):
         out.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         for arm in ("insert100", "insert256", "rw50", "update100"):
             mine = lines(os.path.join(results, host, f"writes-{arm}.jsonl"))
-            theirs = lines(os.path.join(before, host, f"writes-{arm}.jsonl"))
+            theirs = first_lines(before, host, f"writes-{arm}.jsonl")
             if not mine or not theirs:
                 continue
             kind = "update" if arm == "update100" else "insert"
@@ -365,19 +383,20 @@ def against_first(results, before, out):
                 out.append(f"| {arm} | {name} | " + " | ".join(cells) + " |")
         out.append("")
         # an entry's cost at apply, timed, on the indexed side
-        timed = [(who, [r for r in lines(os.path.join(root, host, "timed-insert100.jsonl")) if r.get("side") == "on"])
-                 for who, root in (("first", before), ("again", results))]
+        timed = [("first", [r for r in first_lines(before, host, "timed-insert100.jsonl") if r.get("side") == "on"]),
+                 ("again", [r for r in lines(os.path.join(results, host, "timed-insert100.jsonl")) if r.get("side") == "on"])]
         if all(rows for _, rows in timed):
             ns = {who: spread([r.get("apply_ns", 0) / max(r.get("apply_timed", 0), 1) for r in rows]) for who, rows in timed}
             out.append(f"An entry's index work at apply on {host}: {fmt(ns['again'])} ns, the first run's {fmt(ns['first'])}.\n")
         out.append(f"### {host}, the pages leg's archived pages, one in flight\n")
         out.append("| Layout | Arm | first partitions a second | partitions a second | ratio | first device ms a partition | "
-                   "device ms a partition | first index pages a page | index pages a page |")
+                   "device ms a partition | first device reads a page | device reads a page |")
         out.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for layout, place in (("day", "ssd"), ("day", "mixed"), ("day", "disk"), ("sensor", "mixed")):
             runs = {}
-            for who, root in (("first", before), ("again", results)):
-                runs[who] = [r for r in lines(os.path.join(root, host, f"pages-{layout}-{place}.jsonl"))
+            for who, records in (("first", first_lines(before, host, f"pages-{layout}-{place}.jsonl")),
+                                 ("again", lines(os.path.join(results, host, f"pages-{layout}-{place}.jsonl")))):
+                runs[who] = [r for r in records
                              if r.get("leg") == "pages" and r.get("state") == "archived" and r.get("in_flight") == 1]
             device = "disk" if place in ("mixed", "disk") else "ssd"
             for arm in sorted({r["arm"] for r in runs["again"]} | {r["arm"] for r in runs["first"]}):
@@ -386,7 +405,9 @@ def against_first(results, before, out):
                     rows = [r for r in runs[who] if r["arm"] == arm]
                     cells[who] = (spread([r.get("rows_per_sec") for r in rows]),
                                   spread([r.get(f"{device}_busy_ms", 0) / max(r.get("rows", 0), 1) for r in rows]) if rows else None,
-                                  spread([r.get("index_page_reads", 0) / max(r.get("pages", 0), 1) for r in rows]) if rows else None)
+                                  # the device's reads a page: a covering page's are its index's, which the lab's
+                                  # own index counters miss on the product's index
+                                  spread([r.get(f"{device}_reads", 0) / max(r.get("pages", 0), 1) for r in rows]) if rows else None)
                 first, again = cells["first"], cells["again"]
                 ratio = f"{again[0][0] / first[0][0]:.2f}" if again[0] and first[0] and first[0][0] else "-"
                 out.append(f"| {layout}-major, {place} | {arm} | {fmt(first[0])} | {fmt(again[0])} | {ratio} | "

@@ -150,8 +150,11 @@ up, and runs to about 100 µs. That was filed as item 455, since fixed
 - ~~**Index steps that place a chunk pass 100 µs**, measured in process above
   (item 455).~~
   Fixed since: every chunk is placed in a step of its own ([Resolved #455](ordered-chunks-placed-apart.md)).
-- **No lab figure yet.** [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the
-  index steps on the lab for the first time, and its ordered entries' rate with the clock in it.
+- ~~**No lab figure yet.** [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the
+  index steps on the lab for the first time, and its ordered entries' rate with the clock in it.~~ **Read on the lab**
+  by [M27's exit again](../../future-work/scans/m27-exit-again.md#the-scan-steps) (2026-11-28): 95,100 index steps a capture beside the cell's read of
+  entries, 290,000 alone. On titan and hyperion 0.35% to 1.9% of them passed 100 µs on their own cpu, on europa under
+  0.015% ([item 468](../known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred)). The ordered entries' rate, 124,393 a second alone, is held by the pace, so it does not show what the clock costs.
 
 ## Tests
 

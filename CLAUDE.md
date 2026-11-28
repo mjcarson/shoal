@@ -2144,6 +2144,25 @@ python3 -I shoal-spike-scan/results/m27-exit-report.py shoal-spike-scan/results/
 # on Resolved #447's fix, into an OUT and an HDIR of its own
 LEGS=pages PAGE_LAYOUTS=0 LAB=$PWD/target/lab/m27-exit SPIKE=$PWD/target/lab/m27-exit/wt OUT=target/lab/m27-exit/pages-ssd \
     HDIR=/var/tmp/m27-exit-pages3 sh shoal-spike-scan/results/x21-lab.sh start-host europa   # and titan
+# and M27's exit again, on its fixes (2026-11-27): every leg of the first run on one commit, the lab branch
+# m27-exit-again-lab in target/lab/m27-again/wt (never merged: the first run's two lab commits, the merge hook in each
+# merge's own task since Resolved #448, every timed future keeping its own phase), the side cluster from a clean worktree
+# at the commit, and titan's A/B of the reference cell at the first exit's last commit (eb629510) against it. The reports
+# read this run beside the first's: x21-report.py's --before takes a comma's list of the first run's folders, and
+# m27-exit-report.py's --again reads each member's scan busy time, the pages by member and the steps by kind. The
+# predictions are shoal-spike-scan/results/m27-exit-again/predictions.md, the record docs/src/future-work/scans/m27-exit-again.md
+LAB=$PWD/target/lab/m27-again SPIKE=$PWD/target/lab/m27-again/wt OUT=../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again \
+    HDIR=/var/tmp/m27-again SIDES="placed off on" TIMED_SIDES=on sh shoal-spike-scan/results/x21-lab.sh start-host europa   # and titan
+LAB=$PWD/target/lab/m27-again/side BUILD=$PWD/target/lab/m27-again/side/wt DATASET=$PWD/target/lab/m27-exit/side/dataset \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again sh shoal-spike-scan/results/m27-exit-lab.sh start   # once both hosts are done
+ssh titan 'sudo systemd-run --unit=m27-again-ab --collect -p User=$(id -un) -p LimitNOFILE=524288 --setenv=DIR=/var/tmp/m27-again-ab sh -c "sh /var/tmp/m27-again-ab/host.sh > /var/tmp/m27-again-ab/host.log 2>&1"'
+python3 -I shoal-spike-scan/results/x21-report.py report ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/x21 \
+    --before ../shoal-benchmarks/shoal-spike-scan/results/m27-exit/x21,../shoal-benchmarks/shoal-spike-scan/results/m27-exit/pages-ssd/x21 \
+    > shoal-spike-scan/results/m27-exit-again/report.md
+python3 -I shoal-spike-scan/results/m27-exit-report.py ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/captures --again \
+    --before ../shoal-benchmarks/shoal-spike-scan/results/m27-exit/captures > shoal-spike-scan/results/m27-exit-again/side-report.md
+python3 -I shoal-spike-scan/results/m24-ab-report.py ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/ab/runs \
+    > shoal-spike-scan/results/m27-exit-again/ab/report.md
 # another store's S3 endpoints through the same object driver (F94): the endpoint trait, the SigV4
 # signer held to AWS's documented example and to botocore's own signer
 # (shoal-spike/results/stores-sigv4-vectors.py), the S3 endpoint against a store in memory, and

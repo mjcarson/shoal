@@ -6489,7 +6489,7 @@ them 5.28 times a second of its cpu where the index met them 1.40, and judged ag
 | | |
 | --- | --- |
 | **Rank** | ~~Not scheduled.~~ Found building [F166](../features/ordered-pages.md) (2026-11-22). ~~Taken within M27, no longer optional, as the user decided after [M27's exit](../future-work/scans/m27-exit.md#before-m27-is-delivered) (2026-11-22)~~ **Applied** (2026-11-23): a step of an ordered page's partitions is one walk of their keys, named in the index's order ([a walk of named keys](../features/tablet-walk.md#a-walk-of-named-keys)). Measured in process below; the side cluster's figure is [`m27-exit-again`](../future-work/scans/whats-left-todo.md#finishing-m27)'s to take |
-| **Impact** | ~~**Not measured.**~~ **Measured in process** (2026-11-23, below): resident whole rows 25.6 times as fast and archived 4.7 times on europa's Optane, archived 2.7 times on its disk with the read value's records scattered day-major, a walk a step where it was one a row. Before it: a page of whole rows reads its index 32 entries a step and walks each entry's partition alone (`PageTask::walk_span` over the one key): a message to its shard's loop, a planned walk and an encode step an entry, beside the read of the partition itself. On a disk the partition's seek is most of it, X21's 300 to 430 a second; resident, the walk's own work is all of it. **Measured by [M27's exit](../future-work/scans/m27-exit.md)** (2026-11-22): in process at one in flight, 2,765 partitions a second on europa's Optane and 476 on titan's 970 EVO, and 12 to 14 on a disk, each paced at its device's time a partition, 0.008 to 6.0 ms; on the side cluster, a placement value's whole rows alone after a restart at 1,315 a second against 284,585 of its entries, and 210 beside the reference cell. Every partition is a device read of its own, so a device's share binds read by read, and a lone small record's read teaches its device a cost a byte past its own ([item 449](resolved/scan-cost-taught-by-device-bytes.md), since resolved) |
+| **Impact** | ~~**Not measured.**~~ **Measured in process** (2026-11-23, below), and **on the lab** by M27's exit again (2026-11-27 and 28, below): resident whole rows 25.6 times as fast and archived 4.7 times on europa's Optane, archived 2.7 times on its disk with the read value's records scattered day-major, a walk a step where it was one a row. Before it: a page of whole rows reads its index 32 entries a step and walks each entry's partition alone (`PageTask::walk_span` over the one key): a message to its shard's loop, a planned walk and an encode step an entry, beside the read of the partition itself. On a disk the partition's seek is most of it, X21's 300 to 430 a second; resident, the walk's own work is all of it. **Measured by [M27's exit](../future-work/scans/m27-exit.md)** (2026-11-22): in process at one in flight, 2,765 partitions a second on europa's Optane and 476 on titan's 970 EVO, and 12 to 14 on a disk, each paced at its device's time a partition, 0.008 to 6.0 ms; on the side cluster, a placement value's whole rows alone after a restart at 1,315 a second against 284,585 of its entries, and 210 beside the reference cell. Every partition is a device read of its own, so a device's share binds read by read, and a lone small record's read teaches its device a cost a byte past its own ([item 449](resolved/scan-cost-taught-by-device-bytes.md), since resolved) |
 | **Difficulty** | Moderate, as built: a walk of named keys (`NamedKeys`, riding `WalkCall` and the second inbox beside a position, held to its range by `named_refusal`), a capture that looks each key up alone (`capture_named`), an archive view of exactly those keys (`PagedIndex::scan_points`, `ArchivedWalk::in_order`), and five comparisons of the walk's merge, reads ahead and encode answers moved onto one order (`walk_before`). The page covers the prefix of its step the walk covered (`cover_named`), and a shed's cut is mapped to its entry (`cut_through`) |
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
@@ -6530,6 +6530,21 @@ disk with one sensor's 1,000 small rows, adjacent and inside the drive's own cac
 second, which says nothing of a seek. On the Optane with the scattered layout a read of 1,000 rows took about 10 ms
 after, too short to time. Neither is M27's exit's case of 12 to 14 a second on a disk, whose rows of 150 bytes lay
 scattered over a long load: that is the pages leg's again at `m27-exit-again`, beside the side cluster's figure.
+
+**Measured on the lab** by [M27's exit again](../future-work/scans/m27-exit-again.md) (2026-11-27 and 28):
+
+- **In process**, X21's pages leg, archived pages of 100 partitions one in flight
+  ([its table](../future-work/scans/m27-exit-again.md#the-pages-leg)):
+  - *On the SSD layouts*: 8,403 partitions a second on europa and 1,664 on titan, 3.0 and 3.5 times the first exit's.
+    They are the same reads, 1.11 and 1.14 a partition, in flight together.
+  - *Sensor-major on the mixed layouts*, where a step's partitions lie together: 282 and 242, 3.2 and 3.4 times, a read
+    covering about three.
+  - *Day-major on a disk*: 11 to 18 a second, a seek a partition still, where the first exit read 11 to 14. Each
+    partition's record lies apart, so the walk saves no seek there.
+- **On the side cluster**, `Series`' 150-byte rows ([its tables](../future-work/scans/m27-exit-again.md#ordered-scans-alone)):
+  - *Alone after a restart*: 3,513 a second, 2.7 times the first exit's 1,315.
+  - *Alone after a read of rows*: 4,765, the first exit's 2.13.
+  - *Beside the cell*: 891, 4.2 times its 210.
 
 **Found on the way.** Its test of a chunk shed inside a step found the page ending `Deadline` on the tree before it,
 where a page in rows shed at a chunk ends `Budget`, which this change fixed

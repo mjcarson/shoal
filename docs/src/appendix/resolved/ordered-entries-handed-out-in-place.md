@@ -160,8 +160,11 @@ stays.
   process is cold, twice in 24 reads on europa~~ Resolved since by
   [Resolved #462](ordered-range-copy-held-to-its-answer.md): the range read copied 1,280 entries of each delta map to
   answer 256, and now copies what it can answer.
-- **No lab figure.** The Zen1 hosts are slower than europa;
-  [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the index steps on the lab.
+- ~~**No lab figure.** The Zen1 hosts are slower than europa;
+  [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the index steps on the lab.~~
+  **Read on the lab** by [M27's exit again](../../future-work/scans/m27-exit-again.md#the-scan-steps) (2026-11-28): a step of 256 entries holds a Zen1
+  core past 100 µs on its own cpu in 0.35% to 1.9% of an ordered read's index steps, europa's under 0.015%
+  ([item 468](../known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred)).
 - ~~**Each page's buffers start empty**: a page's `RangeRead` and `OrderedChunks` are its own, so each page's first steps
   grow them. A shard's thread could keep them from page to page, as a capture's are
   ([F136](../../features/capture-allocates-nothing.md)), which item 462 may want.~~ Since

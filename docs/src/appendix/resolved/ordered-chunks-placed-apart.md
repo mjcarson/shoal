@@ -150,8 +150,11 @@ bytes still passed 100 µs on its own cpu, much of it the faults of its fresh ro
   own work and the faults inside it (item 461).~~
   Resolved by [Resolved #461](ordered-entries-handed-out-in-place.md): a step's hand-out copies its entries back to back and asks the allocator for
   nothing, its own cpu about halved.
-- **No lab figure.** The Zen1 hosts are slower than europa;
-  [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the index steps on the lab.
+- ~~**No lab figure.** The Zen1 hosts are slower than europa;
+  [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the index steps on the lab.~~
+  **Read on the lab** by [M27's exit again](../../future-work/scans/m27-exit-again.md#the-scan-steps) (2026-11-28): on titan and hyperion 0.35% to 1.9% of
+  an ordered read's index steps passed 100 µs on their own cpu, on europa under 0.015%
+  ([item 468](../known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred)). Which part of a step holds a Zen1 core is not known.
 
 ## Tests
 

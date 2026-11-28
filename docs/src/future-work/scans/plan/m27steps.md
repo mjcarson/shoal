@@ -506,17 +506,68 @@ nodes:
       - perf: { text: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows: held beside entries; beside whole rows the read p99 rose 1.67 times", status: unmet }
   - id: "m27-exit-again"
     title: "M27's exit again, on its fixes"
+    status: done
     needs: ["m27-exit", "I441", "I445", "I446", "I448", "I449", "I450", "I451", "O197"]
-    docs: ["../m27-exit.md#before-m27-is-delivered", "../milestones.md#m27-ordered-scans-by-declared-order"]
+    docs: ["../m27-exit-again.md", "../milestones.md#m27-ordered-scans-by-declared-order"]
+    performance:
+      labels: ["The first run", "This run"]
+      note: "M27's exit again (2026-11-27 and 28) beside its first run (2026-11-22). In process, X21's legs on europa and titan, eight rounds of `insert256`, four of the pages leg's layouts, archived pages one in flight; on the side cluster `m27`, four rounds over `Series`' 64 streams of 65,536 sequences, the ordered kind alone 120 s an arm; medians and ranges ([the record](../m27-exit-again.md)). The busiest member's scans are titan's beside the read of whole rows in the first run and beside the read of entries in this one."
+      metrics:
+        - name: "Ordered whole rows alone after a restart, a second"
+          key: "m27-rows-fresh"
+          better: higher
+          before: [1315, 1094, 1613]
+          after: [3513, 2986, 4565]
+        - name: "Ordered entries alone after a read of whole rows, a second"
+          key: "m27-entries-alone"
+          better: higher
+          before: [429, 395, 634]
+          after: [124393, 123280, 148932]
+        - name: "Ordered whole rows alone after a read of whole rows, a second"
+          key: "m27-rows-alone"
+          better: higher
+          before: [2.13, 2.13, 2.13]
+          after: [4765, 3973, 6107]
+        - name: "The busiest member's scans in an ordered read's first 300 s, ms a second"
+          key: "m27-scan-busy-first"
+          better: lower
+          before: [329, 269, 377]
+          after: [62.5, 53.7, 64.6]
+        - name: "The cell's read p99 beside a read of whole rows, during ÷ before"
+          key: "m27-cell-rows-read"
+          better: lower
+          before: [1.67, 1.41, 1.70]
+          after: [1.19, 1.11, 1.26]
+        - name: "Ordered whole rows in process, europa's SSD layout, partitions a second"
+          key: "m27-pages-each-europa-ssd"
+          better: higher
+          before: [2765, 2725, 2799]
+          after: [8403, 8338, 8486]
+        - name: "Ordered whole rows in process, titan's SSD layout, partitions a second"
+          key: "m27-pages-each-titan-ssd"
+          better: higher
+          before: [476, 473, 484]
+          after: [1664, 1624, 1777]
+        - name: "europa insert256 inserts a second, on ÷ off"
+          key: "m27-europa-insert256-on-off"
+          better: higher
+          before: 0.907
+          after: 0.894
     description:
       why: "The first run missed six predictions and left six items open, which the user decided to fix before M27 is delivered; what the fixes change is measured only by running the exit again."
-      what: "The writes legs again on both hosts, titan's `rw50` among them, the pages leg on every layout and the side cluster's four rounds, on the commit that fixes items 445, 446 and 448 to 451 and applies O197, judged as the first run was, and the record's answers set beside the first run's. Item 441's fix too, since 2026-11-23: it adds a key's encoding and a comparison to every declared get the exit measures."
+      what: "Run and recorded 2026-11-27 and 28 on `f364a106`: X21's legs in process on europa and titan, the pages leg on every layout, the side cluster's four rounds and titan's A/B of the reference cell, judged as the first run was and set beside it. Eight of sixteen predictions held, six missed and two held in part, and it filed items 467 and 468; the misses are put to the user before M27 is delivered."
     acceptance:
-      - perf: "W12's declared-order line held on the index's part on europa and titan, titan's `rw50` get p99 among it, the step clause against the longer of the ALU and memory controls"
-      - perf: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows"
-      - perf: "Ordered scans alone read as fast after a read of whole rows as after a restart"
-      - perf: "No device's scans busy past their share in an ordered read's first minutes"
-      - perf: "On the side cluster, ordered scans of whole rows alone after a restart read past the first run's 1,315 a second, moved here from O197 on 2026-11-23, as the user decided"
+      - perf: { text: "W12's declared-order line held on the index's part on europa and titan, titan's `rw50` get p99 among it, the step clause against the longer of the ALU and memory controls: titan held every clause, its get p99 among them; europa missed depth 256's saturation at 0.894 of `off`, `update100`'s p99 by its ranges and `insert100`'s step by 9 µs", status: unmet, test: "shoal-spike-scan/results/m27-exit-again/report.md (Rule 1, judged)" }
+      - perf: { text: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows: beside entries in every round; beside whole rows the read p99 1.19 times its before, within in one round of four", status: unmet, test: "shoal-spike-scan/results/m27-exit-again/side-report.md (predictions 8 to 10)" }
+      - perf: { text: "Ordered scans alone read as fast after a read of whole rows as after a restart: entries 0.956 of `fresh`'s rate, whole rows 1.36", status: met, test: "shoal-spike-scan/results/m27-exit-again/side-report.md (ordered scans alone, after a restart)" }
+      - kind: performance
+        text: "No device's scans busy past their share in an ordered read's first minutes, the busiest member at most 80 ms a second (the share of 75 and a second's burst) over the read's first 120 s and the 180 s after"
+        metric: "m27-scan-busy-first"
+        at-most: 80
+      - kind: performance
+        text: "On the side cluster, ordered scans of whole rows alone after a restart read past the first run's 1,315 a second, moved here from O197 on 2026-11-23, as the user decided"
+        metric: "m27-rows-fresh"
+        at-least: 1315
 ---
 # M27's steps and its exit
 
