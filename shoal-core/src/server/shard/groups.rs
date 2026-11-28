@@ -82,6 +82,60 @@ use crate::shared::traits::{QuerySupport, TableNameSupport};
 use crate::storage::CompactionJob;
 use std::path::{Path, PathBuf};
 
+/// The names a segment sweep's parts are counted under in a shard's loop profile, by whoever asked
+/// for the sweep ([O160](../../../../docs/src/appendix/optimizations.md#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds))
+///
+/// A sweep runs between messages after nearly every applied batch, and once for each sealed
+/// segment's message: counted under one name, the many cheap sweeps after applies would drown the
+/// rare sealed one, so each caller passes the names its sweep is counted under.
+#[cfg(feature = "loop-profile")]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SweepKinds {
+    /// Listing the segments and judging each handed, purged or resolved
+    pub(super) judge: &'static str,
+    /// Finding and sorting each handed segment's frames, and the rest of a hand-off but its sends
+    pub(super) frames: &'static str,
+    /// The awaited sends to the compactors' channels
+    pub(super) send: &'static str,
+    /// Closing and removing each purged segment, awaited
+    pub(super) delete: &'static str,
+    /// Moving the checkpoints of the tables with nothing to merge in a handed segment
+    pub(super) advance: &'static str,
+    /// Judging the retention budget, which lists the segments again
+    pub(super) retention: &'static str,
+    /// How many segments the sweep handed to the compactors, a count rather than a time
+    pub(super) segments: &'static str,
+    /// How many frames those segments held, a count, counted only when one was handed
+    pub(super) handed_frames: &'static str,
+}
+
+#[cfg(feature = "loop-profile")]
+impl SweepKinds {
+    /// The sweep a sealed segment's message asks for
+    pub(super) const SEALED: Self = Self {
+        judge: "sealed:judge",
+        frames: "sealed:frames",
+        send: "sealed:send",
+        delete: "sealed:delete",
+        advance: "sealed:advance",
+        retention: "sealed:retention",
+        segments: "count:sealed-segments",
+        handed_frames: "count:sealed-frames",
+    };
+
+    /// Every other sweep: between messages after an applied batch, a repair's rotation, the fixture's
+    pub(super) const BETWEEN: Self = Self {
+        judge: "sweep:judge",
+        frames: "sweep:frames",
+        send: "sweep:send",
+        delete: "sweep:delete",
+        advance: "sweep:advance",
+        retention: "sweep:retention",
+        segments: "count:sweep-segments",
+        handed_frames: "count:sweep-frames",
+    };
+}
+
 /// How long a proposer waits before asking its own group again while its lease starts
 const LEASE_POLL: Duration = Duration::from_millis(20);
 
@@ -3161,10 +3215,22 @@ where
     ///
     /// Segments are handed in generation order and only once: a segment behind an unresolved
     /// one waits, since compacting it first would apply a later write under an earlier one.
-    pub(super) async fn sweep_segments(&mut self) -> Result<(), ServerError> {
+    ///
+    /// # Arguments
+    ///
+    /// * `kinds` - The names this sweep's parts are counted under, by whoever asked for it, in a
+    ///   `loop-profile` build alone (O160)
+    pub(super) async fn sweep_segments(
+        &mut self,
+        #[cfg(feature = "loop-profile")] kinds: SweepKinds,
+    ) -> Result<(), ServerError> {
         let Some(replication) = self.replication.as_mut() else {
             return Ok(());
         };
+        // an attribution build times each part of the sweep, every part on every sweep, so the
+        // parts sum to its hold; a part's time includes whatever the executor ran while it awaited
+        #[cfg(feature = "loop-profile")]
+        let mut part = Instant::now();
         replication.sweep_due = false;
         let segments = replication.wal.segments();
         let mut handoffs = Vec::new();
@@ -3216,6 +3282,11 @@ where
             }
             handoffs.push(segment);
         }
+        // the segments listed and judged, and what the hand-off's sends take and carry, apart
+        #[cfg(feature = "loop-profile")]
+        self.loop_profile.mark(kinds.judge, &mut part);
+        #[cfg(feature = "loop-profile")]
+        let (handed, mut sending, mut frames_handed) = (handoffs.len(), Duration::ZERO, 0usize);
         let sinks: HashMap<D::TableNames, kanal::AsyncSender<CompactionJob>> =
             self.tables.compaction_sinks().into_iter().collect();
         // the tables of a segment with frames there and nothing for a compactor to merge: a
@@ -3251,6 +3322,9 @@ where
                     .collect();
                 match sinks.get(&table) {
                     Some(sink) if !refs.is_empty() => {
+                        // the sends timed apart from the rest of the hand-off, and its frames counted
+                        #[cfg(feature = "loop-profile")]
+                        let (sent, frames) = (Instant::now(), refs.len());
                         tables.insert(table);
                         sink.send(CompactionJob::Segment {
                             path: replication.wal.segment_path(segment.generation),
@@ -3260,6 +3334,11 @@ where
                         })
                         .await?;
                         sink.send(CompactionJob::Archives).await?;
+                        #[cfg(feature = "loop-profile")]
+                        {
+                            sending += sent.elapsed();
+                            frames_handed += frames;
+                        }
                     }
                     // a table with no compactor, or no frames, is done with the segment now
                     _ => merged_now.push((segment.generation, table)),
@@ -3274,6 +3353,19 @@ where
             );
             replication.compacting.insert(segment.generation, tables);
         }
+        // the hand-off but its sends, its sends, and the segments and frames it handed
+        #[cfg(feature = "loop-profile")]
+        {
+            self.loop_profile
+                .count(kinds.frames, part.elapsed().saturating_sub(sending));
+            self.loop_profile.count(kinds.send, sending);
+            self.loop_profile.count_value(kinds.segments, handed as u64);
+            if handed > 0 {
+                self.loop_profile
+                    .count_value(kinds.handed_frames, frames_handed as u64);
+            }
+            part = Instant::now();
+        }
         for generation in deletions {
             replication.compacting.remove(&generation);
             if let Err(error) = replication.wal.delete_segment(generation).await {
@@ -3285,13 +3377,20 @@ where
                 );
             }
         }
+        // the purged segments' removals
+        #[cfg(feature = "loop-profile")]
+        self.loop_profile.mark(kinds.delete, &mut part);
         // a table with nothing to merge in a segment is done with it, whether others compact it
         // or nothing does (item 258), and its groups' checkpoints move once every segment of it
         // before this one is merged (item 260)
         for (generation, table) in merged_now {
             self.advance_in_order(generation, table);
         }
+        #[cfg(feature = "loop-profile")]
+        self.loop_profile.mark(kinds.advance, &mut part);
         self.enforce_retention();
+        #[cfg(feature = "loop-profile")]
+        self.loop_profile.mark(kinds.retention, &mut part);
         Ok(())
     }
 
@@ -4592,7 +4691,13 @@ where
                 Ok(serde_json::json!({ "generation": replication.wal.active_generation() }))
             }
             ReplicationVerb::Compact => {
-                if let Err(error) = self.sweep_segments().await {
+                if let Err(error) = self
+                    .sweep_segments(
+                        #[cfg(feature = "loop-profile")]
+                        SweepKinds::BETWEEN,
+                    )
+                    .await
+                {
                     return Some(Err(format!("{error:?}")));
                 }
                 let replication = self.replication.as_ref().expect("still here");

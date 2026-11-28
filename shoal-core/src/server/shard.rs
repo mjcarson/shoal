@@ -6982,20 +6982,39 @@ where
                 self.resolve_lost_link(node, &unsent).await?;
             }
             PeerEvent::Tick => {
+                // an attribution build times each step of the tick, every step on every tick, so
+                // the parts sum to the tick's hold less their clock reads (O160); a part's time
+                // includes whatever the executor ran while the step awaited
+                #[cfg(feature = "loop-profile")]
+                let mut part = std::time::Instant::now();
                 // gathers first, so an expired one forgets its pendings before the forward
                 // sweep could answer them a second time
                 self.sweep_gathers().await?;
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:gathers", &mut part);
                 self.sweep_deadlines().await?;
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:deadlines", &mut part);
                 // cancels past the work they can stop; one atomic load while there are none (F75)
                 self.comms.cancels().sweep(Stamp::now());
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:cancels", &mut part);
                 self.maybe_report_replication();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:report", &mut part);
                 // a node short of space leads nothing, and says so once a second at most
                 self.check_disk();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:disk", &mut part);
                 // a lead an election or a stop moved off its placement primary goes back
                 self.balance_leadership();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:leadership", &mut part);
                 // a snapshot build a member's hold deferred is built once the hold is over
                 // ([#185](../../../docs/src/appendix/resolved/snapshot-outrun-by-purge.md))
                 self.build_deferred_snapshots();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:snapshots", &mut part);
                 // a map a test's hold kept, once the hold is let go (item 336)
                 if let Some(map) = self
                     .held_map
@@ -7003,18 +7022,44 @@ where
                 {
                     self.install_map(map).await?;
                 }
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:held-map", &mut part);
                 // a repair or a move a group this shard now leads is waiting on, and a scrub
                 // that is due; a backup or a restore the same
                 self.drive_repairs();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:repairs", &mut part);
                 self.drive_moves();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:moves", &mut part);
                 self.drive_backups();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:backups", &mut part);
                 self.drive_restores();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:restores", &mut part);
                 self.schedule_scrubs();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:scrubs", &mut part);
                 // a member that stalled on an unreadable partition is repaired unasked
                 self.repair_stalled_copies();
+                #[cfg(feature = "loop-profile")]
+                self.loop_profile.mark("tick:stalled", &mut part);
                 // a retired copy whose grace is over is reclaimed
                 // ([F45](../../../docs/src/features/replica-migration.md))
                 self.sweep_retired().await?;
+                // the last part, and the groups the shard hosts beside it, so a part's cost a
+                // group can be read off
+                #[cfg(feature = "loop-profile")]
+                {
+                    self.loop_profile.mark("tick:retired", &mut part);
+                    let groups = self
+                        .replication
+                        .as_ref()
+                        .map_or(0, |replication| replication.groups.len());
+                    self.loop_profile
+                        .count_value("count:tick-groups", groups as u64);
+                }
             }
         }
         Ok(())
@@ -8257,7 +8302,12 @@ where
                 // the WAL sealed a segment, which may be resolved already
                 ServerMsg::WalSealed { generation } => {
                     event!(Level::DEBUG, msg = "the wal sealed a segment", generation);
-                    self.sweep_segments().await?;
+                    // its parts counted under its own names, never the sweeps' between messages (O160)
+                    self.sweep_segments(
+                        #[cfg(feature = "loop-profile")]
+                        groups::SweepKinds::SEALED,
+                    )
+                    .await?;
                 }
                 // a table's compactor finished a segment
                 ServerMsg::SegmentCompacted { table, generation } => {
@@ -8415,7 +8465,11 @@ where
                         replication.wal.rotate();
                         let _ = replication.wal.flush().await;
                     }
-                    self.sweep_segments().await?;
+                    self.sweep_segments(
+                        #[cfg(feature = "loop-profile")]
+                        groups::SweepKinds::BETWEEN,
+                    )
+                    .await?;
                     let _ = reply.send(());
                 }
                 ServerMsg::SnapshotBytes {
@@ -8507,7 +8561,11 @@ where
                 .as_ref()
                 .is_some_and(|replication| replication.sweep_due)
             {
-                self.sweep_segments().await?;
+                self.sweep_segments(
+                    #[cfg(feature = "loop-profile")]
+                    groups::SweepKinds::BETWEEN,
+                )
+                .await?;
                 // a WAL that could not be written takes nothing more, and what it holds past its
                 // durable watermark is unknown: the shard stops, the node with it, and a restart
                 // recovers from what is on disk rather than serving on as copies that take

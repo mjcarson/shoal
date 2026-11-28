@@ -1265,6 +1265,10 @@ python3 -I shoal-spike-scan/results/x44-report.py ../shoal-benchmarks/shoal-spik
 python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/x44/m23 --pair A,B   # and A,C
 python3 -I shoal-spike-scan/results/cell-ab-report.py ../shoal-benchmarks/shoal-spike-scan/results/x44/cell --pair A,C   # and A,B
 cargo test -p shoal-core --lib --features loop-profile loop_profile
+# and a shard's tick and a sealed segment's sweep timed by their parts in that build (O160): the tick a kind of its own
+# (`message:Tick`) and each of its steps a `tick:*` part, a sweep's parts named by whoever asked, `sealed:*` for a sealed
+# segment's message and `sweep:*` for every other
+cargo test -p shoal --features loop-profile --test cluster_fixture -- --test-threads 6 a_ticks_and_a_sealed
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"
 # has it by o156-host.sh copied there beside the znver1 shoal-workload and its scratch conf, read by o156-report.py

@@ -1237,6 +1237,9 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::ClientGone { .. } => "message:ClientGone",
             ServerMsg::Admin { .. } => "message:Admin",
             ServerMsg::Forward { .. } => "message:Forward",
+            // the loop's tick apart from its links' frames, since its parts are counted apart too
+            // ([O160](../../../docs/src/appendix/optimizations.md#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds))
+            ServerMsg::Peer(PeerEvent::Tick) => "message:Tick",
             ServerMsg::Peer { .. } => "message:Peer",
             ServerMsg::Transport { .. } => "message:Transport",
             ServerMsg::Client { .. } => "message:Client",

@@ -552,7 +552,25 @@ cargo build --release -p shoal-spike-scan --features loop-profile   # the m23 si
   [O159](../appendix/optimizations.md#o159-a-compacted-segments-checkpoint-and-its-evictable-marking-hold-a-shards-loop-for-milliseconds)
   a compacted segment's parts (`compacted:*`), each step a checkpoint write's task takes
   (`checkpoint:step`), and the sizes beside them, a `count:` kind whose figures are counts rather than
-  microseconds.
+  microseconds. Since
+  [O160](../appendix/optimizations.md#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)
+  the loop's tick is a kind of its own, `message:Tick`, apart from the link frames and the other peer
+  events still counted as `message:Peer`, and each of its fifteen steps a part of its own on every tick:
+  `tick:gathers`, `tick:deadlines`, `tick:cancels`, `tick:report`, `tick:disk`, `tick:leadership`,
+  `tick:snapshots`, `tick:held-map`, `tick:repairs`, `tick:moves`, `tick:backups`, `tick:restores`,
+  `tick:scrubs`, `tick:stalled` and `tick:retired`, which sum to the tick's hold less their clock reads,
+  with the groups the shard hosts beside them (`count:tick-groups`). A segment sweep's six parts are
+  counted under the name of whoever asked for the sweep: `sealed:*` for the one a sealed segment's
+  message runs, and `sweep:*` for every other, the one between messages after an applied batch
+  (`loop:sweep`), a repair's rotation and the fixture's `COMPACT`, so the many cheap sweeps after
+  applies never drown the rare sealed one. The parts are `judge` (the segments listed and each judged
+  handed, purged or resolved), `frames` (each handed segment's frames found and sorted, a table at a
+  time, and everything else a hand-off does but its sends), `send` (the awaited sends to the
+  compactors), `delete` (a purged segment's reader closed and its file removed, awaited), `advance`
+  (the checkpoints moved of a table with nothing to merge) and `retention` (the budget judged, the
+  segments listed again), with the segments handed (`count:sealed-segments`, `count:sweep-segments`,
+  every sweep) and their frames (`count:sealed-frames`, `count:sweep-frames`, only when one was
+  handed) beside them.
 - **Where it is read.** Each shard's figures ride its replication report and a node's `NodeStats`
   (`loop_profile`, absent without the feature), so `stats --json --watch 1` against a cluster keeps a
   second-by-second record. `shoal-spike-scan/results/loop-profile-report.py` takes the change over each

@@ -14495,6 +14495,136 @@ async fn a_shard_probes_its_cores_at_most_once_a_second_under_writes() -> Result
     Ok(())
 }
 
+/// One kind's count in a shard's loop profile, none if it was never counted
+///
+/// # Arguments
+///
+/// * `shard` - The shard's `GROUPS` report
+/// * `kind` - The kind
+#[cfg(feature = "loop-profile")]
+fn loop_count(shard: &serde_json::Value, kind: &str) -> u64 {
+    shard["loop_profile"]["kinds"][kind]["count"]
+        .as_u64()
+        .unwrap_or(0)
+}
+
+/// A tick and a sealed segment's sweep are counted by their parts, in a `loop-profile` build
+/// ([O160](../../docs/src/appendix/optimizations.md#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds))
+///
+/// A shard's loop counted every peer event as one kind, so its tick could not be told from a link's
+/// frames, and a sealed segment as one hold, so nothing said which of its parts held the loop. A
+/// cluster of one node is written to, so its groups are up, left for a few of its ticks, and
+/// rotated, so every shard's WAL seals a segment its loop judges. Every shard counted the tick as a
+/// kind of its own and each of its parts as often, since a report is taken between two messages;
+/// and each part of a sealed segment's sweep as often as the message, since only that message's
+/// sweep is counted under its name.
+#[cfg(feature = "loop-profile")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticks_and_a_sealed_segments_parts_are_counted() -> Result<(), FixtureError> {
+    // the tick's parts, each marked on every tick
+    const TICK_PARTS: [&str; 15] = [
+        "tick:gathers",
+        "tick:deadlines",
+        "tick:cancels",
+        "tick:report",
+        "tick:disk",
+        "tick:leadership",
+        "tick:snapshots",
+        "tick:held-map",
+        "tick:repairs",
+        "tick:moves",
+        "tick:backups",
+        "tick:restores",
+        "tick:scrubs",
+        "tick:stalled",
+        "tick:retired",
+    ];
+    // a sealed segment's sweep's parts, each marked on every sweep it asks for
+    const SEALED_PARTS: [&str; 6] = [
+        "sealed:judge",
+        "sealed:frames",
+        "sealed:send",
+        "sealed:delete",
+        "sealed:advance",
+        "sealed:retention",
+    ];
+    // a tick every 300 ms, a tenth of the query deadline
+    let mut cluster = Cluster::builder()
+        .cluster(1, CoreClaim::Count(2))
+        .query_deadline(Duration::from_secs(3))
+        .start()
+        .await?;
+    // a write, so the group is up and the WAL holds its frame
+    let key = 41_000u64;
+    wait_group_leader(&mut cluster, "Note", key)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    write_note_eventually(&addr, key, "first", Duration::from_secs(30)).await?;
+    // a few ticks on every shard, then every shard's WAL sealed
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = cluster.node_mut(0).command("ROTATE")?;
+    // wait until every shard's loop has judged a sealed segment
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let view = loop {
+        let view = groups_of(&mut cluster, 0)?;
+        let shards = view["shards"].as_array().cloned().unwrap_or_default();
+        if !shards.is_empty()
+            && shards
+                .iter()
+                .all(|shard| loop_count(shard, "message:WalSealed") > 0)
+        {
+            break view;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a shard never judged a sealed segment: {view}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    for shard in view["shards"].as_array().into_iter().flatten() {
+        let id = &shard["shard"];
+        // the tick is a kind of its own, and every part of it is counted on every tick
+        let ticks = loop_count(shard, "message:Tick");
+        assert!(ticks > 0, "shard {id} counted no tick: {shard}");
+        for part in TICK_PARTS {
+            assert_eq!(
+                loop_count(shard, part),
+                ticks,
+                "shard {id} counted {part} apart from its {ticks} ticks: {}",
+                shard["loop_profile"]
+            );
+        }
+        assert_eq!(
+            loop_count(shard, "count:tick-groups"),
+            ticks,
+            "shard {id} counted its groups apart from its ticks: {}",
+            shard["loop_profile"]
+        );
+        // every part of a sealed segment's sweep is counted on every sealed segment
+        let sealed = loop_count(shard, "message:WalSealed");
+        for part in SEALED_PARTS {
+            assert_eq!(
+                loop_count(shard, part),
+                sealed,
+                "shard {id} counted {part} apart from its {sealed} sealed segments: {}",
+                shard["loop_profile"]
+            );
+        }
+        assert_eq!(
+            loop_count(shard, "count:sealed-segments"),
+            sealed,
+            "shard {id} counted its handed segments apart from its sweeps: {}",
+            shard["loop_profile"]
+        );
+        // the sweeps between messages are counted under their own names, never a sealed one's
+        assert!(
+            loop_count(shard, "sweep:judge") > 0,
+            "shard {id} counted no sweep between messages: {}",
+            shard["loop_profile"]
+        );
+    }
+    Ok(())
+}
+
 /// Each shard's snapshot bytes sent so far, by the shard's place in the node's report
 ///
 /// # Arguments
