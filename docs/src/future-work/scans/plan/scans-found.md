@@ -122,10 +122,25 @@ nodes:
       - feature: { text: "CLAUDE.md lists `cargo check -p shoal --benches --features bench` beside the other feature-gated builds nothing else makes", status: met }
   - id: "I368"
     title: "Item 368: a B-tree's count unchecked by bytecheck"
-    docs: ["../../../appendix/known-issues.md#368-an-archived-b-tree-whose-stored-count-is-below-its-entries-passes-bytecheck-and-overflows-rkyvs-iterator"]
+    status: done
+    docs: ["../../../appendix/resolved/archived-map-counts.md"]
     description:
       why: "rkyv's check of an archived B-tree never compares its stored count with its entries, so a client's crafted insert with a map field could panic a shard built with overflow checks."
-      what: "Every row's archived map is walked after validation and its entries held to its count, as a scan's partitions reader already does, until rkyv's own check does so upstream."
+      what: "The workspace requires rkyv 0.8.18, whose own check holds every archived B-tree's count to its entries, so every validation refuses a mismatch and the scan reader's own count pass is gone."
+    acceptance:
+      - unit: { text: "`RkyvSupport::access` refuses an archived B-tree whose stored count is below or above the entries its nodes hold", test: "shoal-proto/src/shared/traits.rs::tests::an_archived_b_tree_whose_count_is_not_its_entries_is_refused", status: met }
+      - integration: { text: "A client's insert of a row whose `BTreeMap` field's count was changed is refused by `Queries::access`, the server's validation of a bundle", test: "shoal/tests/archived_maps.rs::an_insert_whose_maps_miscount_their_entries_is_refused", status: met }
+      - unit: { text: "The scan reader refuses a partition whose stored count was lowered at validation, with no count pass of its own, and `every_byte_of_a_body_flipped_never_panics` passes", test: "shoal-proto/src/shared/protocol/scan.rs::tests::a_partition_whose_count_is_not_its_entries_is_refused", status: met }
+      - perf: { text: "M24's reference cell on titan is unchanged by the bump (ref-cell arms), its run intervals overlapping or the difference named" }
+  - id: "I470"
+    title: "Item 470: a hash table's count unchecked by bytecheck"
+    status: done
+    docs: ["../../../appendix/resolved/archived-map-counts.md"]
+    description:
+      why: "rkyv 0.8.12's check of an archived hash table never compares its stored count with its full buckets, and its iterator walks control bytes until that count is spent, so a crafted row's map field read past them."
+      what: "The workspace requires rkyv 0.8.18, whose own check holds every archived hash table's count to its full buckets, so every validation refuses a mismatch before anything iterates it."
+    acceptance:
+      - unit: { text: "`RkyvSupport::access` refuses an archived hash map whose stored count is below or above its full buckets", test: "shoal-proto/src/shared/traits.rs::tests::an_archived_hash_map_whose_count_is_not_its_full_buckets_is_refused", status: met }
   - id: "I364"
     title: "Item 364: a dropped client's last connect logs an ERROR"
     status: done

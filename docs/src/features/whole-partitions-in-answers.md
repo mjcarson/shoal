@@ -60,7 +60,8 @@ layouts. One pass over a partition gives:
 - its live rows in order;
 - its tombstones;
 - whether its sort keys rise strictly;
-- whether its stored count is its entries.
+- ~~whether its stored count is its entries.~~ Since [Resolved #368](../appendix/resolved/archived-map-counts.md)
+  rkyv's own check holds the count to its entries, and `judge` makes no pass of its own for it.
 
 `#[derive(ShoalSortedTable)]` and `#[derive(ShoalUnsortedTable)]` emit
 `impl PartitionedRow for Row { type Partition = ... }`, so a reader is named by its row alone, in
@@ -96,10 +97,11 @@ offset, unless every check below passes. The checks run in this order:
    - A whole partition ends in its chunk, and a piece either ends its partition or has more after it.
    - Only a sorted row's partitions come in pieces.
 4. **Each root.** It is validated as exactly its own bytes, with bytecheck and its depth bounded.
+   Since rkyv 0.8.18 that check refuses a B-tree whose stored count is not its entries.
 5. **Each partition.**
    - Its key is `through`, at or below `reached`, and rises from partition to partition.
    - Its pieces come in order, and each piece's rows sort after the last piece's.
-   - It holds no tombstone, and its stored count is its entries.
+   - It holds no tombstone~~, and its stored count is its entries~~: its count is held at step 4.
    - Its chunk's rows are its live rows.
 6. **The page.** The totals are the head's, and nothing trails the last chunk.
 
@@ -164,12 +166,15 @@ encodes itself, keeps 64 KiB at M24.
   rkyv's validation, and a walk of a B-tree, recurse a frame a level. A root off the network could
   nest as deep as its bytes allow, and that would overflow a client's stack: an abort, not an error.
   A partition's tree is about twelve levels at four billion rows.
-- **Its count.** rkyv's check of a B-tree never compares its stored count with its entries, and its
+- **Its count.** ~~rkyv's check of a B-tree never compares its stored count with its entries, and its
   iterator counts down from that count, so a low count overflows it
-  ([item 368](../appendix/known-issues.md#368-an-archived-b-tree-whose-stored-count-is-below-its-entries-passes-bytecheck-and-overflows-rkyvs-iterator)).
-  So `judge` first walks the nodes with `visit`, which never reads the count, and refuses a mismatch
-  before anything iterates the partition. The test that flips every byte of a body found this on its
-  first run, as a panic inside rkyv.
+  (item 368). So `judge` first walks the nodes with `visit`, which never reads the count, and refuses a
+  mismatch before anything iterates the partition.~~ The test that flips every byte of a body found on
+  its first run that rkyv 0.8.12's check of a B-tree never compared its stored count with its entries,
+  and that its iterator, counting down from that count, overflowed on a low one: a panic inside rkyv.
+  `judge` walked the nodes with `visit` to compare them itself (`Judged::counted`). Since
+  [Resolved #368](../appendix/resolved/archived-map-counts.md) the workspace requires rkyv 0.8.18, whose
+  check counts the entries and refuses the root at validation, so the reader's walk is gone.
 
 **Order is checked, because bytecheck does not check it.** A B-tree that validates may hold its keys
 out of order, or one twice. The reader compares each sort key with the one before it, each piece's
@@ -221,7 +226,9 @@ So the body takes both, and M24's outbox writes the parts as they are.
   never judged. That is five bytes and padding a partition.
 - **`reached` is the one bound on keys the reader checks.** A key's tablet and cursor are checked against
   the request, which M24 has and the reader does not; `partition_keys()` is what it checks them by.
-- **A row's own map field is unguarded** against item 368. Only a partition's B-tree is judged.
+- ~~**A row's own map field is unguarded** against item 368. Only a partition's B-tree is judged.~~ A row's
+  map field is held to its count by the same check since [Resolved #368](../appendix/resolved/archived-map-counts.md),
+  wherever it is validated.
 - **`PARTITION_LAYOUT` sees sizes and alignments, not every byte.** A change to rkyv's B-tree that kept
   its sizes would pass the constant; the golden test's bytes are what catch it, at test time.
 
@@ -237,7 +244,9 @@ So the body takes both, and M24's outbox writes the parts as they are.
   of its page validated.** A `PartitionPage` exists only once the whole body passed.
 - **Nothing is allocated past what the body can hold.** Never size from a declared count alone.
 - **A root is validated as exactly its own bytes, its depth bounded, and never iterated before its
-  stored count is known to be its entries.**
+  stored count is known to be its entries.** ~~`judge` knows it by its own walk.~~ Validation knows it,
+  since rkyv 0.8.18 ([Resolved #368](../appendix/resolved/archived-map-counts.md)): never let the
+  workspace resolve an older rkyv, which `shoal-proto`'s `traits::tests` fail on.
 - **A body is written only as the reader would read it**: whole when the fold made one piece, every
   count fitting. **It holds its page's draw until it is dropped.**
 - **Each piece's rows come from the fold that made it**, never a recount on the shard.
@@ -281,7 +290,7 @@ tens of nanoseconds a row past what the network costs it.
 | `shoal-proto` `protocol::scan::tests::a_partition_layout_the_client_does_not_know_is_refused_by_name` | The layout checked first, and its refusal naming both layouts |
 | `shoal-proto` `protocol::scan::tests::a_chunk_that_does_not_validate_hands_out_no_row_of_its_page` | Each of the reader's checks, broken alone and refused by name |
 | `shoal-proto` `protocol::scan::tests::a_partition_nested_past_its_bound_is_refused` | The depth bound on validation |
-| `shoal-proto` `protocol::scan::tests::a_partition_whose_count_is_not_its_entries_is_refused` | `Judged::counted`: item 368's count, lowered by one |
+| `shoal-proto` `protocol::scan::tests::a_partition_whose_count_is_not_its_entries_is_refused` | ~~`Judged::counted`~~ rkyv's own check at validation, since Resolved #368: item 368's count, lowered by one |
 | `shoal-proto` `protocol::scan::tests::every_byte_of_a_body_flipped_never_panics` | A reader that never panics: every byte of three bodies changed three ways (it found item 368) |
 | `shoal-core` `tables::walk::body::tests::a_body_round_trips_through_the_clients_reader` | The writer's heads, lengths and parts, read by the client's reader into the rows written |
 | `shoal-core` `tables::walk::body::tests::a_fold_of_one_piece_is_written_as_a_whole_partition` | Kind 2 for a fold of one piece, and `MORE` then `THROUGH` for two |
@@ -302,4 +311,4 @@ tens of nanoseconds a row past what the network costs it.
   make the pieces; [F87](tablet-walk.md), the walk.
 - **The precedent:** [F79](bucket-schema.md)'s `OBJECT_ROWS_LAYOUT`, for a layout's version moved by hand.
 - **Found on the way:** [item 367](../appendix/resolved/partitions-bench-build.md), fixed on 2026-11-28,
-  and [item 368](../appendix/known-issues.md#368-an-archived-b-tree-whose-stored-count-is-below-its-entries-passes-bytecheck-and-overflows-rkyvs-iterator).
+  and [item 368](../appendix/resolved/archived-map-counts.md), fixed on 2026-11-28 by rkyv 0.8.18's own check.

@@ -598,7 +598,8 @@ impl<R: PartitionedRow> PartitionPage<R> {
             if !head.is_through() && head.through != 0 {
                 return malformed(chunk, offset, "a chunk names a key it does not end");
             }
-            // the root, validated as exactly its own bytes, its depth bounded
+            // the root, validated as exactly its own bytes, its depth bounded, its B-tree's stored
+            // count held to its entries by rkyv's own check (Resolved #368)
             let partition =
                 match validate::<R::Partition>(&body[root_start..root_end], PARTITION_MAX_DEPTH) {
                     Ok(partition) => partition,
@@ -613,13 +614,6 @@ impl<R: PartitionedRow> PartitionPage<R> {
             // what the partition holds, in one pass
             let key = partition.key();
             let judged = partition.judge();
-            if !judged.counted {
-                return malformed(
-                    chunk,
-                    offset,
-                    "a partition's stored count is not the entries it holds",
-                );
-            }
             if judged.tombstones > 0 {
                 return malformed(chunk, offset, "a partition handed out holds a tombstone");
             }
@@ -1251,9 +1245,10 @@ mod tests {
 
     /// A partition whose stored count is below the entries its nodes hold is refused, not iterated
     ///
-    /// rkyv's check never compares the two, and its iterator counts down from the stored one: a
-    /// count below the entries overflowed it, which `every_byte_of_a_body_flipped_never_panics`
-    /// found as a panic inside rkyv.
+    /// rkyv's iterator counts down from the stored count, so a count below the entries overflowed
+    /// it, which `every_byte_of_a_body_flipped_never_panics` found as a panic inside rkyv (item 368).
+    /// rkyv 0.8.12's check never compared the two, so the reader walked the nodes to compare them
+    /// itself; since 0.8.18 rkyv's check refuses the root at validation, before anything iterates it.
     #[test]
     fn a_partition_whose_count_is_not_its_entries_is_refused() {
         // two rows, their stored count found and lowered to one
@@ -1272,7 +1267,7 @@ mod tests {
         );
         root[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
         let (body, expect) = body_of(&[(ChunkHead::partition(root.len() as u32, 2, 10), root)]);
-        refused::<Sorted>(body, &expect, "stored count is not the entries it holds");
+        refused::<Sorted>(body, &expect, "B-tree map claimed to have 1 entries, but actually had 2");
     }
 
     /// No byte of a body, changed, makes its reader panic or read past it

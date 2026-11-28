@@ -833,3 +833,112 @@ pub trait ShoalProjection:
     /// * `row` - The archived row to project
     fn from_archived(row: &<Self::Row as Archive>::Archived) -> Self;
 }
+
+#[cfg(test)]
+mod tests {
+    //! What [`RkyvSupport::access`] refuses, which is the check every peer runs on what it reads
+    //! ([Resolved #368 and #470](../../../docs/src/appendix/resolved/archived-map-counts.md))
+    use super::RkyvSupport;
+    use rkyv::{Archive, Deserialize, Serialize};
+    use std::collections::{BTreeMap, HashMap};
+
+    /// How many entries each map holds
+    ///
+    /// Forty puts a B-tree past one leaf, so its inner nodes' entries are counted too, and leaves
+    /// a hash table's capacity several buckets above its count, so a count raised by one is still
+    /// below it and only a count of its full buckets can refuse it.
+    const ENTRIES: u64 = 40;
+
+    /// One map of each kind rkyv archives, as a row's map fields would hold them
+    #[derive(Archive, Serialize, Deserialize, Debug)]
+    struct Maps {
+        /// A B-tree, which archives as `ArchivedBTreeMap`
+        tree: BTreeMap<u64, u64>,
+        /// A hash map, which archives as `ArchivedHashMap` over a swiss table
+        hash: HashMap<u64, u64>,
+    }
+
+    impl RkyvSupport for Maps {}
+
+    /// The archived bytes of a `Maps` of [`ENTRIES`] entries a map
+    fn archived() -> rkyv::util::AlignedVec {
+        // the same entries in both maps
+        let tree: BTreeMap<u64, u64> = (0..ENTRIES).map(|key| (key, key * 7)).collect();
+        let hash: HashMap<u64, u64> = tree.iter().map(|(key, value)| (*key, *value)).collect();
+        RkyvSupport::serialize(&Maps { tree, hash }).expect("two maps archive")
+    }
+
+    /// Where a map's stored count lies in its archive, checked to hold the count it should
+    ///
+    /// Both maps archive as a four byte relative pointer and then their count: the B-tree's to
+    /// its root, the hash table's to its buckets.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The archive the map lies in
+    /// * `map` - The archived map, wherever it lies in `bytes`
+    fn count_at<M>(bytes: &[u8], map: &M) -> usize {
+        // the map's offset in its archive, its count four bytes past it
+        let at = std::ptr::from_ref(map) as usize - bytes.as_ptr() as usize + 4;
+        assert_eq!(
+            bytes[at..at + 4],
+            (ENTRIES as u32).to_le_bytes(),
+            "a map's count lies after its pointer"
+        );
+        at
+    }
+
+    /// Change a map's stored count and assert its archive is refused, and for what
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - A valid archive of a `Maps`
+    /// * `at` - Where the map's count lies
+    /// * `why` - What rkyv's refusal says
+    fn refused(bytes: &rkyv::util::AlignedVec, at: usize, why: &str) {
+        // a count one below its entries, and one above
+        for count in [ENTRIES - 1, ENTRIES + 1] {
+            let mut changed = bytes.clone();
+            changed[at..at + 4].copy_from_slice(&(count as u32).to_le_bytes());
+            match Maps::access(&changed) {
+                Ok(_) => panic!("a map holding {ENTRIES} entries and counting {count} validated"),
+                Err(error) => {
+                    let said = error.to_string();
+                    assert!(said.contains(why), "a count of {count} refused for {said:?}, not {why:?}");
+                }
+            }
+        }
+    }
+
+    /// A B-tree whose stored count is not the entries its nodes hold is refused at validation
+    ///
+    /// rkyv 0.8.12 checked each node and never the count, and its iterator counts down from the
+    /// count, so a count below the entries overflowed it (item 368). Since 0.8.18 its check sums
+    /// every leaf's and inner node's entries and refuses a count that is not their total.
+    #[test]
+    fn an_archived_b_tree_whose_count_is_not_its_entries_is_refused() {
+        // a valid archive, read back whole
+        let bytes = archived();
+        let maps = Maps::access(&bytes).expect("an archive of two maps validates");
+        assert_eq!(maps.tree.iter().count(), ENTRIES as usize);
+        // its B-tree's count, lowered and raised
+        let at = count_at(&bytes, &maps.tree);
+        refused(&bytes, at, "B-tree map claimed to have");
+    }
+
+    /// A hash table whose stored count is not its full buckets is refused at validation
+    ///
+    /// rkyv 0.8.12 checked the count only against the capacity, and its iterator walks control
+    /// bytes until the count is spent, so a count above the full buckets read past them (item
+    /// 470). Since 0.8.18 its check counts the full buckets and refuses a count that is not theirs.
+    #[test]
+    fn an_archived_hash_map_whose_count_is_not_its_full_buckets_is_refused() {
+        // a valid archive, read back whole
+        let bytes = archived();
+        let maps = Maps::access(&bytes).expect("an archive of two maps validates");
+        assert_eq!(maps.hash.iter().count(), ENTRIES as usize);
+        // its hash table's count, lowered and raised
+        let at = count_at(&bytes, &maps.hash);
+        refused(&bytes, at, "different number of elements");
+    }
+}

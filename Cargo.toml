@@ -43,7 +43,11 @@ members = [
 ]
 
 [workspace.dependencies]
-rkyv = { version = "0.8.10", features = ["uuid-1"] }
+# 0.8.18 at least: before it, rkyv's check of an archived B-tree never held its stored count to its
+# entries, nor a hash table's to its full buckets, and both iterators count down from that count, so a
+# peer's crafted map overflowed one and read past the other's control bytes (Resolved #368 and #470).
+# `shoal-proto`'s `an_archived_b_tree_whose_count_is_not_its_entries_is_refused` fails on an older one
+rkyv = { version = "0.8.18", features = ["uuid-1"] }
 # the one gxhash in the workspace, and it is a persistence format: `GxHasher::default()` is what
 # hashes every partition key, its zero-seeded state is stable within a major, and a row's hash
 # decides which partition and tablet it is in. `shoal/tests/partition_keys.rs` freezes eight keys

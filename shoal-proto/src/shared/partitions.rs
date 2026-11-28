@@ -23,7 +23,6 @@
 //! added here, and one reordered here moves every archive.
 
 use std::collections::BTreeMap;
-use std::ops::ControlFlow;
 
 use deepsize2::DeepSizeOf;
 use rkyv::bytecheck::CheckBytes;
@@ -180,13 +179,6 @@ pub struct Judged<'a, S> {
     /// rkyv's check of an archived B-tree is of its structure, not its order, so a partition that
     /// validates may still hold its keys out of order or twice; this is what says it does not.
     pub ordered: bool,
-    /// Whether the partition's stored count of entries is the entries its nodes hold
-    ///
-    /// rkyv's check never compares the two, and its iterator counts down from the stored count,
-    /// so a count below the entries overflows it: a panic in a debug build and a wrong size in a
-    /// release one. Nothing past this is counted, and nothing iterates a partition where it is
-    /// false.
-    pub counted: bool,
     /// Its first sort key, for a sorted partition that holds any entry
     pub first: Option<&'a S>,
     /// Its last sort key, for a sorted partition that holds any entry
@@ -230,7 +222,6 @@ impl<R: Archive> ArchivedPartition for ArchivedUnsortedPartitionLayout<R> {
             live: usize::from(live),
             tombstones: usize::from(!live),
             ordered: true,
-            counted: true,
             first: None,
             last: None,
         }
@@ -263,27 +254,20 @@ where
     }
 
     /// Every entry counted and each sort key compared with the one before it
+    ///
+    /// The partition's stored count is the entries its nodes hold, since rkyv's check holds it
+    /// there (0.8.18 at least, [Resolved #368](../../../docs/src/appendix/resolved/archived-map-counts.md)),
+    /// so the iterator, which counts down from it, yields every entry and never counts below none.
     fn judge(&self) -> Judged<'_, Self::Sort> {
         // nothing seen yet
         let mut judged = Judged {
             live: 0,
             tombstones: 0,
             ordered: true,
-            counted: true,
             first: None,
             last: None,
         };
-        // the entries its nodes hold, walked without the stored count the iterator counts down
-        let mut entries = 0usize;
-        self.rows.visit(|_, _| {
-            entries += 1;
-            ControlFlow::<()>::Continue(())
-        });
-        if entries != self.rows.len() {
-            judged.counted = false;
-            return judged;
-        }
-        // the count holds, so the iterator yields every entry and never counts below none
+        // every entry in order, one pass
         for (sort, row) in self.rows.iter() {
             // a key at or below the one before it is out of order, a repeat included
             if let Some(last) = judged.last {
@@ -428,13 +412,8 @@ mod tests {
         .expect("a canonical partition validates");
         let judged = sorted.judge();
         assert_eq!(
-            (
-                judged.live,
-                judged.tombstones,
-                judged.ordered,
-                judged.counted
-            ),
-            (2, 1, true, true)
+            (judged.live, judged.tombstones, judged.ordered),
+            (2, 1, true)
         );
         assert_eq!(judged.first.map(|sort| sort.to_native()), Some(1));
         assert_eq!(judged.last.map(|sort| sort.to_native()), Some(4));
@@ -451,13 +430,8 @@ mod tests {
         .expect("a canonical partition validates");
         let judged = unsorted.judge();
         assert_eq!(
-            (
-                judged.live,
-                judged.tombstones,
-                judged.ordered,
-                judged.counted
-            ),
-            (1, 0, true, true)
+            (judged.live, judged.tombstones, judged.ordered),
+            (1, 0, true)
         );
         assert_eq!(unsorted.live_values().count(), 1);
         assert_eq!(unsorted.key(), 0x0123_4567_89ab_cdef);

@@ -695,6 +695,7 @@
   - [365. A projection had to carry its table's partition key, which two pages said it need not](appendix/resolved/projection-without-its-partition-key.md)
   - [366. Three comments in the wire's code said what it did not, and an object answer's head was pinned by no test](appendix/resolved/wire-comments-and-answer-head.md)
   - [367. The partitions micro bench did not compile](appendix/resolved/partitions-bench-build.md)
+  - [368, 470. rkyv's check never held an archived map's stored count to the entries it holds](appendix/resolved/archived-map-counts.md)
   - [370. A partition the scan budget could not hold was shed on every ask, never refused by name](appendix/resolved/scan-partition-past-its-budget.md)
   - [371. A scan's page over partitions with no live row drew for each until it was shed, and never moved](appendix/resolved/scan-page-over-dead-partitions.md)
   - [372. A table's encode steps could be held at a row or two for its shard's life by one slow first step](appendix/resolved/encode-cost-relearned.md)

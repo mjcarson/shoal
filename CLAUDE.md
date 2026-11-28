@@ -3687,7 +3687,9 @@ let mut results = client.send(queries).await?;
 
 ## Key Dependencies
 
-- `rkyv` - Zero-copy serialization (all data types must derive rkyv traits)
+- `rkyv` - Zero-copy serialization (all data types must derive rkyv traits). **0.8.18 at least**: before it,
+  its check never held an archived B-tree's or hash table's stored count to what it holds, and both iterators
+  trust that count (Resolved #368, #470). Never lower the floor; `shoal-proto`'s `traits::tests` fail on 0.8.12
 - `glommio` - Thread-per-core async runtime with DMA filesystem support
 - `gxhash` - Fast hashing for partition keys
 - `kanal` - Lock-free channels

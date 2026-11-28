@@ -616,8 +616,15 @@ deserializes anyway, so it gains nothing from alignment today.
 | Header, both directions | Version, type, and length against the frame bound, in a pure decoder over a fixed-size array |
 | Client → Server | `Queries::access` runs `bytecheck` validation before use (`shared/queries.rs`) |
 | Server → Client | `ShoalResponse::new` runs `RkyvSupport::access`, also validated (`client.rs`) |
-| Server → Client, a scan's answer in partitions (M24's frames) | `PartitionPage::read` (`shared/protocol/scan.rs`): the layout first, every length before anything is allocated, each chunk's head, each root validated as exactly its own bytes with its depth bounded, its B-tree's stored count against its entries and its keys' order, and the page's counts, all before any row is handed out ([F132](../features/whole-partitions-in-answers.md)) |
+| Server → Client, a scan's answer in partitions (M24's frames) | `PartitionPage::read` (`shared/protocol/scan.rs`): the layout first, every length before anything is allocated, each chunk's head, each root validated as exactly its own bytes with its depth bounded (which holds its B-tree's stored count to its entries, below), its keys' order, and the page's counts, all before any row is handed out ([F132](../features/whole-partitions-in-answers.md)) |
 | Connection open | Protocol version and schema fingerprint, in the handshake |
+
+**Every archived map is held to its count by that validation**, since rkyv 0.8.18
+([Resolved #368 and #470](../appendix/resolved/archived-map-counts.md)). A B-tree's stored count is
+checked against the entries its nodes hold, and a hash table's against its full buckets, wherever
+either lies: a row's map field in a bundle or an answer, or a partition's rows. rkyv 0.8.12 checked
+neither count, and both maps' iterators count down from it. The workspace requires 0.8.18, and
+`shoal-proto`'s `traits::tests` fail on an older rkyv.
 
 There is one deliberately unchecked path: `ShoalDatabase::unarchive_queries` uses
 `rkyv::access_unchecked` (`server/database.rs`). ~~It is not called on the live request path,

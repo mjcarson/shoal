@@ -624,7 +624,7 @@ dependencies = [
  "color-eyre",
  "deepsize2",
  "mimalloc",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "shoal",
  "shoal-loadgen",
@@ -2558,12 +2558,6 @@ checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
 dependencies = [
  "ahash 0.7.8",
 ]
-
-[[package]]
-name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 
 [[package]]
 name = "hashbrown"
@@ -5092,19 +5086,19 @@ dependencies = [
 
 [[package]]
 name = "rkyv"
-version = "0.8.12"
+version = "0.8.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35a640b26f007713818e9a9b65d34da1cf58538207b052916a83d80e43f3ffa4"
+checksum = "d9776093b7ca170454ab1406954f7b7d97a57c51dc6c0642957fb2ef25c2d399"
 dependencies = [
  "bytecheck 0.8.2",
  "bytes",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
  "indexmap",
  "munge",
  "ptr_meta 0.3.1",
  "rancor",
  "rend 0.5.3",
- "rkyv_derive 0.8.12",
+ "rkyv_derive 0.8.18",
  "tinyvec",
  "uuid",
 ]
@@ -5122,13 +5116,13 @@ dependencies = [
 
 [[package]]
 name = "rkyv_derive"
-version = "0.8.12"
+version = "0.8.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd83f5f173ff41e00337d97f6572e416d022ef8a19f371817259ae960324c482"
+checksum = "1c25ef604ac7dd839d44d64648952ea23c97866f124ff671b0ed2cf3ad9bb06e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.108",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -5491,7 +5485,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "rcgen",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5526,7 +5520,7 @@ dependencies = [
  "opentelemetry_sdk",
  "plotters",
  "rcgen",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5562,7 +5556,7 @@ dependencies = [
  "kanal",
  "opentelemetry",
  "papaya",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "rustls",
  "rustls-pki-types",
  "shoal-channel",
@@ -5579,7 +5573,7 @@ name = "shoal-client-check"
 version = "0.1.0"
 dependencies = [
  "deepsize2",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "shoal",
 ]
 
@@ -5609,7 +5603,7 @@ dependencies = [
  "postcard",
  "rand 0.10.2",
  "rcgen",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -5650,7 +5644,7 @@ dependencies = [
  "hdrhistogram",
  "hmac",
  "reqwest",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5684,7 +5678,7 @@ dependencies = [
  "pbkdf2",
  "rand 0.8.5",
  "rcgen",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -5732,7 +5726,7 @@ dependencies = [
  "color-eyre",
  "deepsize2",
  "mimalloc",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "serde_yaml",
  "shoal",
@@ -5750,7 +5744,7 @@ dependencies = [
  "deepsize2",
  "hdrhistogram",
  "mimalloc",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "shoal",
  "shoal-loadgen",
@@ -5768,7 +5762,7 @@ dependencies = [
  "deepsize2",
  "hdrhistogram",
  "mimalloc",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "serde_json",
  "shoal",
@@ -5791,7 +5785,7 @@ dependencies = [
  "hdrhistogram",
  "libc",
  "mimalloc",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "rustls",
  "serde",
  "serde_yaml",
@@ -5829,7 +5823,7 @@ dependencies = [
  "libc",
  "ratatui",
  "rcgen",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "rustls-pemfile",
  "serde",
  "serde_json",
@@ -5856,7 +5850,7 @@ dependencies = [
  "kanal",
  "ratatui",
  "ratatui-hypertile",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "shoal",
  "shoaladm",
@@ -6469,7 +6463,7 @@ dependencies = [
  "hdrhistogram",
  "mimalloc",
  "rand 0.8.5",
- "rkyv 0.8.12",
+ "rkyv 0.8.18",
  "serde",
  "serde_json",
  "shoal",
