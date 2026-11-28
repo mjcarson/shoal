@@ -3150,6 +3150,10 @@ where
             overlay: partition.check_disk,
             last,
             rows: u32::try_from(taken.rows.len()).unwrap_or(u32::MAX),
+            // the piece's size and its partition's by one count, which its page projects the whole
+            // partition's bytes from (O163)
+            counted: taken.size() as u64,
+            of: partition.size() as u64,
         })
     }
 

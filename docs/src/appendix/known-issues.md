@@ -727,6 +727,11 @@ choice (2026-11-08), rather than twice, which would hold it at twice the memory.
 handed out from, and an overlay's archive let go as its fold passes it, as O168 would for fragments. A floor of twice the
 row is the alternative the user did not take.
 
+**Cheaper since [O163](optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)**
+(2026-11-28), still open: such a partition is judged after its first encode step by what that piece projects its page
+will hold, and an overlay's archive read is drawn with the fold's copies before it is read, so a refusal costs its shard
+one step's work, not the whole partition's encoding and its archive's read. It is still refused.
+
 ### 378. A row past its node's request body bound can still be refused by a scan
 
 `Conf::largest_row` (`shoal-core/src/server/conf.rs`), the floor's measure of the largest row a node admits

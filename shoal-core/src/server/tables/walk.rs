@@ -465,6 +465,12 @@ pub enum Captured {
         /// How many rows it holds, tombstones included, which its shard learns a row's cost from
         /// ([item 347](../../../../docs/src/appendix/resolved/encode-steps-by-rows.md))
         rows: u32,
+        /// Its size as its table counts a partition's, which its bytes are set beside to project
+        /// what its whole partition encodes to
+        /// ([O163](../../../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
+        counted: u64,
+        /// Its whole partition's size by the same count, as the step found it (O163)
+        of: u64,
     },
     /// A resident partition held as its archive's validated bytes, shared by an encode step rather
     /// than copied on the loop, and folded off it as an archived record is (M23); a partition in
@@ -874,6 +880,65 @@ impl PageDraws {
         // what it holds, and the more, against everything the budget may hold
         self.held.saturating_add(more) <= self.budget.limit()
     }
+
+    /// Refuse at once a partition the page will need to hold `more` bytes for beside what it holds,
+    /// when that would take the page past the whole budget, drawing nothing either way
+    /// ([O163](../../../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
+    ///
+    /// # Arguments
+    ///
+    /// * `more` - The bytes the page will hold for the partition past what it holds now
+    ///
+    /// # Errors
+    ///
+    /// A shed that never fits, its need the page's whole holding, if the budget could never give it.
+    pub(super) fn refuse_past(&self, more: u64) -> Result<(), crate::server::budget::Shed> {
+        // the same judgement as a draw past the whole budget, made before anything is encoded or read
+        if self.could_hold(more) {
+            return Ok(());
+        }
+        Err(crate::server::budget::Shed {
+            needed: self.held.saturating_add(more),
+            limit: self.budget.limit(),
+        })
+    }
+}
+
+/// What a page will hold for a planned partition its encode steps take in pieces, projected from its
+/// first piece ([O163](../../../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
+///
+/// A page holds the parts its steps took and, once they are done, the pieces its fold makes of them
+/// beside them; an overlay holds the archive its rows lie over too, as its read's buffers, and the
+/// fold's copy of it. The parts are projected from the piece: the whole partition's size as its table
+/// counts it, at the bytes its first piece encoded to for each it counted, so a count that runs over
+/// or under what its rows encode to is scaled by its own rows' ratio.
+///
+/// Returns the projection, or none for a piece its table counted as nothing, which no ratio is read
+/// from.
+///
+/// # Arguments
+///
+/// * `piece_bytes` - The bytes the first piece encoded to
+/// * `counted` - The first piece's size as its table counts a partition's
+/// * `of` - The whole partition's size by the same count
+/// * `archive_read` - What a read of the archive an overlay lies over holds, none for no overlay
+/// * `archive_bytes` - The archive's bytes, which the fold copies beside its parts
+#[must_use]
+pub fn projected_hold(piece_bytes: u64, counted: u64, of: u64, archive_read: u64, archive_bytes: u64) -> Option<u64> {
+    // a piece counted as nothing gives no ratio to scale its partition's count by
+    if counted == 0 {
+        return None;
+    }
+    // the parts, the whole partition at its first piece's bytes a counted byte, in wide arithmetic
+    let parts = u128::from(of) * u128::from(piece_bytes) / u128::from(counted);
+    let parts = u64::try_from(parts).unwrap_or(u64::MAX);
+    // held twice, as the parts and as the fold's pieces, beside an overlay's read and its copy
+    Some(
+        parts
+            .saturating_mul(2)
+            .saturating_add(archive_read)
+            .saturating_add(archive_bytes),
+    )
 }
 
 /// What a walk page's reads of its archive map's runs wait for and hold
@@ -2065,15 +2130,43 @@ impl PendingWalk {
             }
             match encoded {
                 // a piece, and the next step from its last row
-                Some(Captured::Piece { bytes, overlay, last, .. }) => {
+                Some(Captured::Piece {
+                    bytes,
+                    overlay,
+                    last,
+                    counted,
+                    of,
+                    ..
+                }) => {
                     let next = last.clone();
-                    taken = taken.saturating_add(bytes.len() as u64);
+                    let piece_bytes = bytes.len() as u64;
+                    taken = taken.saturating_add(piece_bytes);
                     parts.push(WalkPart {
                         rows: Some(bytes),
                         overlay,
                         after: after.take(),
                         last,
                     });
+                    // a partition with rows still to come is judged before its next step, so one its
+                    // page could never hold is refused before it is encoded whole (O163)
+                    if next.is_some() {
+                        if let Some(draws) = draws.as_deref() {
+                            // its fold copies every part taken so far beside them, whatever else it
+                            // holds, so a page past the budget with them never folds it
+                            if let Err(shed) = draws.refuse_past(taken) {
+                                return Ok(Err(shed));
+                            }
+                        }
+                        // and a page that takes it whole projects all of it from its first piece
+                        if first && !splitting {
+                            let judged = self
+                                .judge_projected(key, piece_bytes, counted, of, overlay, draws.as_deref())
+                                .await?;
+                            if let Err(shed) = judged {
+                                return Ok(Err(shed));
+                            }
+                        }
+                    }
                     match next {
                         // the page has what it has left of a partition handed out part way: it is
                         // cut after this piece's last row, where a cursor can say so (F142)
@@ -2143,9 +2236,17 @@ impl PendingWalk {
             if let Some(chain) = self.chain_now(key).await? {
                 // what its reads take of its device, in the whole blocks they read (item 449)
                 let bytes = chain_device_bytes(&chain, self.read_alignment());
-                // drawn as the heap buffers its reads fill, a record a read (F134)
+                // drawn as the heap buffers its reads fill, a record a read (F134), together with the
+                // room the fold's copies of the parts and the archive take beside them, so a fold the
+                // budget could never hold is refused before its archive is read (O163)
                 if let Some(draws) = draws.as_deref_mut() {
-                    if let Err(shed) = draws.cover(self.read_need(&chain)).await {
+                    let parts_bytes: u64 = parts
+                        .iter()
+                        .filter_map(|part| part.rows.as_ref())
+                        .map(|rows| rows.len() as u64)
+                        .sum();
+                    let copies = parts_bytes.saturating_add(chain_bytes(&chain));
+                    if let Err(shed) = draws.cover_ahead(self.read_need(&chain), copies).await {
                         return Ok(Err(shed));
                     }
                 }
@@ -2176,6 +2277,58 @@ impl PendingWalk {
             draws.release(held);
         }
         Ok(Ok((Encoded::Made(made), cut)))
+    }
+
+    /// Judge a planned partition its page takes whole by what its first piece projects the page
+    /// will hold of it, before its next step is asked
+    /// ([O163](../../../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
+    ///
+    /// The page holds its steps' parts and the pieces its fold makes beside them, and an overlay its
+    /// archive's read and the fold's copy of it too: about twice the partition, at the end of its
+    /// steps. Judged only there, a partition past half the budget was encoded whole, and an overlay's
+    /// archive read whole, at every ask before it was refused. Its first piece's own bytes for what
+    /// its table counted of it scale the partition's count, so a count that runs over what its rows
+    /// encode to refuses nothing its steps would have fitted.
+    ///
+    /// Returns what the budget would shed, if the page could never hold the projection.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `piece_bytes` - The bytes its first piece encoded to, which the page holds already
+    /// * `counted` - The first piece's size as its table counts a partition's
+    /// * `of` - The whole partition's size by the same count, as its first step found it
+    /// * `overlay` - Whether its rows lie over an archive the fold reads
+    /// * `draws` - A scan page's draws on its node's scan budget, none for a page that draws nothing
+    ///
+    /// # Errors
+    ///
+    /// Fails if an overlay's archive map cannot be read.
+    async fn judge_projected(
+        &self,
+        key: u64,
+        piece_bytes: u64,
+        counted: u64,
+        of: u64,
+        overlay: bool,
+        draws: Option<&PageDraws>,
+    ) -> Result<Result<(), Shed>, ServerError> {
+        // a page that draws nothing has no budget to judge it by
+        let Some(draws) = draws else {
+            return Ok(Ok(()));
+        };
+        // an overlay's archive as the map holds it now: its read's buffers and the fold's copy of it
+        let chain = if overlay { self.chain_now(key).await? } else { None };
+        let (archive_read, archive_bytes) = match &chain {
+            Some(chain) => (self.read_need(chain), chain_bytes(chain)),
+            None => (0, 0),
+        };
+        // a piece its table counted as nothing projects nothing, and is judged as its steps go
+        let Some(hold) = projected_hold(piece_bytes, counted, of, archive_read, archive_bytes) else {
+            return Ok(Ok(()));
+        };
+        // the first piece is held already, so only the rest is judged beside what the page holds
+        Ok(draws.refuse_past(hold.saturating_sub(piece_bytes)))
     }
 
     /// Capture a page from a tablet's resident partitions and its archive's view
@@ -4393,6 +4546,8 @@ mod batch_tests {
                 overlay: false,
                 last: Some(bytes(8)),
                 rows: 64,
+                counted: 100,
+                of: 400,
             })
         };
         let took = encode_batch(&batch(&keys, 64, None), &mut out, |key| table.get(&key), piece, whole)
@@ -4463,6 +4618,39 @@ mod draws_tests {
             .expect("an executor")
             .join()
             .expect("the test ran");
+    }
+
+    /// A partition's first piece projects what its page will hold of it: its parts, the whole
+    /// partition's count at the piece's own bytes a counted byte, twice, and an overlay's archive read
+    /// and its copy beside them; and a page refuses at once, drawing nothing, what it could never hold
+    /// beside what it holds
+    /// ([O163](../../../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
+    #[test]
+    fn a_first_piece_projects_its_partitions_hold() {
+        // a piece encoded to what its table counted: the partition's count, twice
+        assert_eq!(super::projected_hold(64 << 10, 64 << 10, 1 << 20, 0, 0), Some(2 << 20));
+        // a count that runs over its rows' bytes by a quarter is scaled down by the piece's own ratio,
+        // so a partition counted at 1.25 MiB and encoding to 1 MiB projects 2 MiB, not 2.5
+        assert_eq!(super::projected_hold(64 << 10, 80 << 10, 1_310_720, 0, 0), Some(2 << 20));
+        // and one that runs under is scaled up
+        assert_eq!(super::projected_hold(80 << 10, 64 << 10, 1 << 20, 0, 0), Some(2_621_440));
+        // an overlay's archive read and the fold's copy of it are held beside the parts
+        assert_eq!(super::projected_hold(64 << 10, 64 << 10, 1 << 20, 520 << 10, 512 << 10), Some((2 << 20) + (1032 << 10)));
+        // a piece its table counted as nothing gives no ratio
+        assert_eq!(super::projected_hold(64 << 10, 0, 1 << 20, 0, 0), None);
+        // nothing overflows, however large the count
+        assert_eq!(super::projected_hold(u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX), Some(u64::MAX));
+        // a page holding a piece refuses the rest of a projection past the budget, its need the whole
+        let budget = Budget::new("a test's scan budget", 2 << 20);
+        let draws = PageDraws::new(budget.clone(), 0, 64 << 10);
+        let hold = super::projected_hold(64 << 10, 64 << 10, 1536 << 10, 0, 0).expect("a ratio");
+        let shed = draws.refuse_past(hold - (64 << 10)).expect_err("a page past the budget held it");
+        assert!(shed.never_fits());
+        assert_eq!((shed.needed, shed.limit), (3 << 20, 2 << 20));
+        // and holds one within it, drawing nothing either way
+        let hold = super::projected_hold(64 << 10, 64 << 10, 768 << 10, 0, 0).expect("a ratio");
+        draws.refuse_past(hold - (64 << 10)).expect("a projection within the budget was refused");
+        assert_eq!(budget.used(), 0);
     }
 }
 

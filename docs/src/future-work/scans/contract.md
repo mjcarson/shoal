@@ -371,7 +371,8 @@ built: each is M24's or M26's to build.
 [371](../../appendix/resolved/scan-page-over-dead-partitions.md), [372](../../appendix/resolved/encode-cost-relearned.md)
 and [374](../../appendix/resolved/scan-draws-held-and-waited.md), each reproduced and fixed; item 373, filed and
 cured by the first decision; [O163](../../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused),
-filed, which the second decision makes moot for a partition past the budget.
+filed, which the second decision makes moot for a partition past the budget, and applied (2026-11-28) for the
+resident and overlaid rows the floor still refuses.
 
 **Not settled.** These remain open, each M24's or M26's:
 

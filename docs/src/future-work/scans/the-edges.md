@@ -152,7 +152,8 @@ Five defects, four of them reproduced by a test and fixed, and two optimizations
   [F134](../../features/walked-records-uncopied.md) (2026-11-07).
 - **[O163](../../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)**:
   a partition the budget cannot hold is read, or encoded up to the budget, before it is refused. Found by E2,
-  where a resident 15 MiB partition refused at every ask still raised the cell's insert p99 2.8 times.
+  where a resident 15 MiB partition refused at every ask still raised the cell's insert p99 2.8 times. Applied
+  (2026-11-28): refused after its first encode step, an overlay's before its archive is read.
 
 Two of the spike's own mistakes cost a cluster run each, and are recorded so nobody repeats them:
 

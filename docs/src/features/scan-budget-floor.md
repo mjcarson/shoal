@@ -157,6 +157,8 @@ At the defaults a node keeps about 64 MiB:
 - **A resident or overlaid row past half the budget is still refused** `ResponseTooLarge`, since its page
   holds it about twice: an encode's parts beside its fold's pieces, or an overlay's archive beside it
   ([item 377](../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)).
+  Since [O163](../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
+  it is refused after one encode step, an overlay's before its archive is read.
   So is a partition with fragments over it, past half
   ([O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)).
   At the defaults that is a row past 32 MiB.

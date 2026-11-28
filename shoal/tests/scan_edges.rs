@@ -11,7 +11,10 @@
 //! until it was shed, and was asked again from the same cursor for ever
 //! ([item 371](../../docs/src/appendix/resolved/scan-page-over-dead-partitions.md)). Since
 //! [F134](../../docs/src/features/walked-records-uncopied.md) an archived record is handed out where
-//! its read put it, so a page holds an archived partition once, and these hold it to that.
+//! its read put it, so a page holds an archived partition once, and these hold it to that. Since
+//! [O163](../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
+//! a resident partition the budget cannot hold is refused after its first encode step and an overlay's
+//! before its archive is read, and three rows here hold that and its timing.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -21,12 +24,13 @@ use shoal::server::shard::walk::{WalkAsk, WalkPage, WalkRefusal};
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::tablet_of;
 use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::traits::PartitionKeySupport;
 use shoal::storage::FileSystem;
-use shoal::tables::PersistentSortedTable;
+use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
 use shoal::server::conf::Conf;
 use shoal::ShoalPool;
-use shoal_derive::{db, ShoalSortedTable};
+use shoal_derive::{db, ShoalSortedTable, ShoalUnsortedTable};
 use std::time::{Duration, Instant};
 
 mod utils;
@@ -49,11 +53,27 @@ pub struct Wide {
     pub body: String,
 }
 
-/// A schema of one sorted table
+/// A row of the unsorted table the reference cell's mixture reads and writes beside a scan
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "EdgeDb")]
+pub struct Cell {
+    /// The partition key
+    #[shoal(partition)]
+    pub id: u64,
+    /// A kibibyte of bytes, as the reference cell's rows hold
+    pub body: String,
+}
+
+/// A schema of the sorted table walked and the cell's table beside it
 #[db]
 pub struct EdgeDb {
     /// The table walked
     pub wide: PersistentSortedTable<Wide, FileSystem>,
+    /// The table the cell's mixture reads and writes, only by the ignored timing
+    pub cell: PersistentUnsortedTable<Cell, FileSystem>,
 }
 
 /// The scan budget every test here runs its node with: a few partitions' room, so an edge is
@@ -795,6 +815,360 @@ async fn a_large_partitions_page_waits_its_turn() -> Result<(), TestError> {
     let budget = pool.scan_budget();
     assert!(budget.peak() <= budget.limit());
     assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// What every shard of a node's walk pages did since it started, summed as the control thread sums
+/// them
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn walks(pool: &ShoalPool<EdgeDb>) -> ScanFigures {
+    // each shard's figures, summed
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's walk figures")).expect("walk figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// The encode steps every shard's loop has taken for scans' pages since the node started
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn scan_encode_steps(pool: &ShoalPool<EdgeDb>) -> u64 {
+    // a scan's class's encode steps, every one counted on its loop whatever its page came to
+    walks(pool).scan.encodes.all.steps
+}
+
+/// The bytes every device's pace has given scans' reads since the node started, idle and trickled
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn paced_bytes(pool: &ShoalPool<EdgeDb>) -> u64 {
+    // a scan's read takes its bytes from its device's pace before it is issued (F119)
+    pool.scan_paces()
+        .iter()
+        .map(|pace| pace.idle_bytes().saturating_add(pace.trickled_bytes()))
+        .sum()
+}
+
+/// A resident sorted partition the node's scan budget cannot hold is refused by its key after its
+/// first encode step, at every ask, never encoded whole first
+/// ([O163](../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
+///
+/// A page holds a resident partition's steps' parts and, at their end, the pieces its fold makes beside
+/// them, about twice the partition. Judged only at the fold's draw, a partition past half the budget
+/// was encoded whole, a step of its loop's second inbox for each 64 KiB of it, before each refusal:
+/// about two dozen steps an ask here, and X19 measured 226 ms of them for 15 MiB on europa.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resident_partition_past_the_budget_is_refused_at_its_first_step() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    // a partition of about 1.5 MiB, written after the start and kept in its log, alone in its tablet
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    let rows: Vec<Wide> = (0..1_500).map(|seq| wide(groups[0], seq)).collect();
+    insert_all(&client, &rows).await?;
+    // refused by name at each ask, one encode step of it each time
+    for ask in 0..3 {
+        let before = scan_encode_steps(&pool);
+        let (refusal, sheds) = scan_tablet(&pool, tablet, Duration::from_secs(2))
+            .expect_err("a resident partition past the budget was handed out");
+        let steps = scan_encode_steps(&pool) - before;
+        assert_eq!(refusal.code, ErrorCode::ResponseTooLarge, "{refusal:?} after {sheds} sheds");
+        assert_eq!(sheds, 0, "the page was shed {sheds} times before it was refused");
+        assert!(refusal.msg.contains(&format!("{:016x}", key_of(groups[0]))), "{refusal:?}");
+        assert_eq!(steps, 1, "ask {ask} took {steps} encode steps of a partition it refused");
+    }
+    // nothing was ever drawn past the budget, and every draw came back
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// An overlay whose archive and the pieces its fold makes cannot fit the node's scan budget beside its
+/// read is refused before its archive is read
+/// ([O163](../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
+///
+/// An overlay's page holds its archive's read and, once the fold begins, the fold's copy of it and of
+/// the overlay's rows beside them. The read was drawn alone, which the budget held, and read whole,
+/// and only the fold's draw was refused: X19 measured 259 ms of it for an overlaid 17 MiB partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlay_past_the_budget_is_refused_before_its_archive_is_read() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    // a partition of about 1.2 MiB, archived before a start, alone in its tablet: its read fits the
+    // budget of 2 MiB alone, and beside the fold's copy of it does not
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = (0..1_150).map(|seq| wide(groups[0], seq)).collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[tablet]);
+    // a few rows written over it since, an overlay of its archive
+    let rows: Vec<Wide> = (1_150..1_158).map(|seq| wide(groups[0], seq)).collect();
+    insert_all(&client, &rows).await?;
+    // refused by name, its archive never paced for a read
+    let before = paced_bytes(&pool);
+    let (refusal, sheds) = scan_tablet(&pool, tablet, Duration::from_secs(2))
+        .expect_err("an overlay past the budget was handed out");
+    let paced = paced_bytes(&pool) - before;
+    assert_eq!(refusal.code, ErrorCode::ResponseTooLarge, "{refusal:?} after {sheds} sheds");
+    assert_eq!(sheds, 0, "the page was shed {sheds} times before it was refused");
+    assert!(refusal.msg.contains(&format!("{:016x}", key_of(groups[0]))), "{refusal:?}");
+    assert!(paced < 256 << 10, "the refused page's reads took {paced} bytes of its device's pace");
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A resident sorted partition the node's scan budget holds beside the pieces its fold makes is still
+/// handed out whole, its first piece's projection never refusing it
+/// ([O163](../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resident_partition_the_budget_holds_is_served_whole() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    // a partition of about 0.75 MiB, written after the start: twice it fits a budget of 2 MiB
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    let rows: Vec<Wide> = (0..750).map(|seq| wide(groups[0], seq)).collect();
+    insert_all(&client, &rows).await?;
+    // handed out whole, in more than one step, so its first piece was judged
+    let before = scan_encode_steps(&pool);
+    let scanned = scan_tablet(&pool, tablet, Duration::from_secs(5)).map_err(|(refusal, sheds)| {
+        TestError::from(std::io::Error::other(format!(
+            "a resident partition the budget holds was refused: {refusal:?} after {sheds} sheds"
+        )))
+    })?;
+    let steps = scan_encode_steps(&pool) - before;
+    assert_eq!(scanned.partitions, 1);
+    assert!(steps > 1, "the partition was encoded in {steps} step, so no first piece was judged");
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// The p99 of some latencies, in microseconds
+///
+/// # Arguments
+///
+/// * `latencies` - The latencies
+fn p99_us(latencies: &mut [Duration]) -> f64 {
+    // the 99th of every hundred, sorted
+    if latencies.is_empty() {
+        return 0.0;
+    }
+    latencies.sort_unstable();
+    let at = (latencies.len() * 99 / 100).min(latencies.len() - 1);
+    latencies[at].as_secs_f64() * 1e6
+}
+
+/// What the reference cell's mixture came to over a window
+#[derive(Debug, Default)]
+struct CellRun {
+    /// Every get's latency
+    gets: Vec<Duration>,
+    /// Every insert's latency
+    inserts: Vec<Duration>,
+}
+
+/// Run the reference cell's mixture for a while: half gets of the rows preloaded and half inserts of
+/// new ones, kibibyte rows, four in flight, every key on one executor
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `preloaded` - The keys preloaded, which gets read
+/// * `fresh` - The keys no row holds yet, which inserts take in turn
+/// * `window` - How long it runs
+async fn run_cell(
+    client: std::sync::Arc<Shoal<EdgeDbClient>>,
+    preloaded: std::sync::Arc<Vec<u64>>,
+    fresh: std::sync::Arc<std::sync::Mutex<std::vec::IntoIter<u64>>>,
+    window: Duration,
+) -> CellRun {
+    let until = Instant::now() + window;
+    let mut tasks = tokio::task::JoinSet::new();
+    for worker in 0..4u64 {
+        let (client, preloaded, fresh) = (client.clone(), preloaded.clone(), fresh.clone());
+        tasks.spawn(async move {
+            let mut run = CellRun::default();
+            // a seeded walk over the preloaded keys, a worker's own
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ worker;
+            let mut insert = worker % 2 == 0;
+            while Instant::now() < until {
+                let sent = Instant::now();
+                if insert {
+                    let Some(id) = fresh.lock().expect("the fresh keys").next() else {
+                        break;
+                    };
+                    let row = Cell { id, body: "c".repeat(1024) };
+                    let mut answers = client.send(client.query().add(row)).await.expect("an insert was sent");
+                    while answers.next().await.expect("an insert was answered").is_some() {}
+                    run.inserts.push(sent.elapsed());
+                } else {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let id = preloaded[(seed % preloaded.len() as u64) as usize];
+                    let mut answers =
+                        client.send(client.query().add(CellGet::new(vec![id]))).await.expect("a get was sent");
+                    while answers.next().await.expect("a get was answered").is_some() {}
+                    run.gets.push(sent.elapsed());
+                }
+                insert = !insert;
+            }
+            run
+        });
+    }
+    // every worker's latencies together
+    let mut all = CellRun::default();
+    while let Some(run) = tasks.join_next().await {
+        let run = run.expect("a cell worker");
+        all.gets.extend(run.gets);
+        all.inserts.extend(run.inserts);
+    }
+    all
+}
+
+/// What a scan's page of a partition past a four-shard node's scan budget costs before it is refused,
+/// and what back-to-back asks of one cost the reference cell's mixture on its shard: each refusal's
+/// time and the encode steps it took, and the cell's p99s alone and beside the asks, as one JSON line
+/// ([O163](../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused),
+/// [X19's E2](../../docs/src/future-work/scans/the-edges.md#e2-one-sorted-partition-past-a-page))
+///
+/// The node keeps every row resident and its four shards' default budget, 32 MiB. Three partitions of
+/// kibibyte rows, each alone in its tablet, are archived before a start: two rewritten after it, every
+/// row over its archived copy, of 8 and 15 MiB, and one of 17 MiB with a few rows written over it.
+/// Its storage is under `SHOAL_EDGES_DIR` (an XFS, as a node's roots are), and it is run in release
+/// beside the tree before O163, its order alternating, as O163's entry says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "a timing, run in release on a quiet host with SHOAL_EDGES_DIR set"]
+async fn what_a_refusal_past_the_budget_costs() -> Result<(), TestError> {
+    let _turn = turn();
+    let root = std::env::var_os("SHOAL_EDGES_DIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), std::path::PathBuf::from);
+    let temp_dir = tempfile::TempDir::new_in(&root)?;
+    // four shards at their default scan budget, every row kept resident
+    let mut conf = conf(&temp_dir);
+    conf.resources.cores = Some(4);
+    conf.resources.scan_memory = None;
+    conf.resources.memory = 8 << 30;
+    // three partitions, each alone in its tablet
+    let sizes: [(&str, u64); 3] = [("resident-8MiB", 8 << 10), ("resident-15MiB", 15 << 10), ("overlaid-17MiB", 17 << 10)];
+    let mut tablets: Vec<(u16, u64)> = Vec::new();
+    for from in 0.. {
+        let (tablet, groups) = groups_in_one_tablet(from, 1);
+        if tablets.iter().all(|(seen, _)| *seen != tablet) {
+            tablets.push((tablet, groups[0]));
+        }
+        if tablets.len() == sizes.len() {
+            break;
+        }
+    }
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = sizes
+        .iter()
+        .zip(&tablets)
+        .flat_map(|((_, rows), (_, group))| (0..*rows).map(move |seq| wide(*group, seq)))
+        .collect();
+    insert_all(&client, &rows).await?;
+    // a start compacts every intent log, so after one each is archived and none resident
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    // the two resident ones rewritten over their archives, and a few rows over the overlaid one's
+    let rewritten: Vec<Wide> = sizes[..2]
+        .iter()
+        .zip(&tablets)
+        .flat_map(|((_, rows), (_, group))| (0..*rows).map(move |seq| wide(*group, seq)))
+        .chain((sizes[2].1..sizes[2].1 + 16).map(|seq| wide(tablets[2].1, seq)))
+        .collect();
+    insert_all(&client, &rewritten).await?;
+    // each refused five times, each refusal timed with the encode steps it took
+    let mut refusals = serde_json::Map::new();
+    for ((name, _), (tablet, _)) in sizes.iter().zip(&tablets) {
+        let (mut millis, mut steps) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let before = scan_encode_steps(&pool);
+            let started = Instant::now();
+            let refusal = scan_page(&pool, *tablet, None).expect_err("a partition past the budget was handed out");
+            millis.push(started.elapsed().as_secs_f64() * 1e3);
+            steps.push(scan_encode_steps(&pool) - before);
+            assert_eq!(refusal.code, ErrorCode::ResponseTooLarge, "{name}: {refusal:?}");
+        }
+        refusals.insert((*name).to_string(), serde_json::json!({ "ms": millis, "steps": steps }));
+    }
+    // the cell's keys on the executor hosting the 15 MiB partition's tablet, preloaded a quarter of
+    // X19's hundred thousand rows
+    let executor = pool.hosting().owner_of_tablet(usize::from(tablets[1].0));
+    let mut keys = (0u64..).filter(|id| {
+        let key = Cell { id: *id, body: String::new() }.get_partition_key();
+        pool.hosting().owner_of_tablet(tablet_of(key)) == executor
+    });
+    let preloaded: Vec<u64> = keys.by_ref().take(25_000).collect();
+    for chunk in preloaded.chunks(500) {
+        let mut bundle = client.query();
+        for id in chunk {
+            bundle = bundle.add(Cell { id: *id, body: "c".repeat(1024) });
+        }
+        let mut answers = client.send(bundle).await?;
+        while answers.next().await?.is_some() {}
+    }
+    let preloaded = std::sync::Arc::new(preloaded);
+    let fresh = std::sync::Arc::new(std::sync::Mutex::new(keys.take(400_000).collect::<Vec<u64>>().into_iter()));
+    // the cell alone, then beside back-to-back asks of the 15 MiB partition on its shard
+    let window = Duration::from_secs(20);
+    let client = std::sync::Arc::new(client);
+    let mut alone = run_cell(client.clone(), preloaded.clone(), fresh.clone(), window).await;
+    // the cell on the runtime's other workers, and the asks on this one, back to back until it ends
+    let cell_run = tokio::spawn(run_cell(client.clone(), preloaded.clone(), fresh.clone(), window));
+    let mut asks = 0u64;
+    while !cell_run.is_finished() {
+        let _ = scan_page(&pool, tablets[1].0, None);
+        asks += 1;
+    }
+    let mut beside = cell_run.await.expect("the cell beside the asks");
+    let cell = |run: &mut CellRun| {
+        serde_json::json!({
+            "gets": run.gets.len(),
+            "inserts": run.inserts.len(),
+            "get_p99_us": p99_us(&mut run.gets),
+            "insert_p99_us": p99_us(&mut run.inserts),
+        })
+    };
+    let line = serde_json::json!({
+        "refusals": refusals,
+        "alone": cell(&mut alone),
+        "beside": cell(&mut beside),
+        "asks": asks,
+    });
+    println!("O163 {line}");
     drop(client);
     pool.exit()?;
     Ok(())

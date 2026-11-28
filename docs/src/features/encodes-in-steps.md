@@ -110,7 +110,10 @@ to be waited for, so a test can change a copy under a page whose steps it holds.
   one unit of work its size, which the fifth step's steps of 64 KiB bound.~~ Since
   [F127](folds-in-steps.md) it is folded a step at a time and handed out in pieces.
 - **A partition in pieces is held about twice while it is folded**: its parts and its archive for an
-  overlay beside the pieces folded from them, all drawn from the scan budget.
+  overlay beside the pieces folded from them, all drawn from the scan budget. Since
+  [O163](../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
+  one its page could never hold so is refused after its first step, by what that piece projects, or before
+  its archive is read, never encoded whole first.
 - **A step's bound is the table's own count**, which over-counts a row's encoded bytes by its slot, so
   a piece encodes somewhat under 64 KiB.
 - **An accessible partition is copied whole off the loop**, at its fold.

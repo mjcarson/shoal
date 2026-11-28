@@ -82,6 +82,10 @@ its warning reads word for word as before.
    covered no key is then refused `ResponseTooLarge` by its partition's key
    ([Resolved #370](../appendix/resolved/scan-partition-past-its-budget.md)). Judged a draw at a time,
    a partition past half the budget, which a page holds twice, was shed on every ask. Since
+   [O163](../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
+   a planned partition in pieces is judged so after its first encode step, by what that piece projects
+   its page will hold, and an overlay's archive read is drawn with the fold's copies, so neither is
+   encoded whole or read before it is refused. Since
    [F125](page-reads-in-runs.md) a scan's page reads its archives in waves ahead of its merge, and
    **draws a wave whole before any of its reads is issued**, every run's span and every chain's
    records, then **each partition the wave read again as its merge folds it**, since the run's buffer

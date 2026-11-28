@@ -6093,13 +6093,40 @@ of four with its range:
 
 | | |
 | --- | --- |
-| **Rank** | **any time**, optional, and **moot once M24 lands**: M24 splits a sorted partition across pages and keeps a scan budget of at least the largest row, so nothing is left to refuse for size ([X19's decisions](../future-work/scans/the-edges.md#what-it-says-for-the-design)). Found by [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2 (2026-11-07). The floor is built ([F135](../features/scan-budget-floor.md), 2026-11-08) and holds a row once, so a resident or overlaid row past half the budget is still refused and still encoded or read first ([item 377](known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)): this stays worth taking for those until item 377 is fixed |
+| **Rank** | ~~**any time**, optional, and **moot once M24 lands**: M24 splits a sorted partition across pages and keeps a scan budget of at least the largest row, so nothing is left to refuse for size ([X19's decisions](../future-work/scans/the-edges.md#what-it-says-for-the-design)).~~ Found by [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2 (2026-11-07). The floor is built ([F135](../features/scan-budget-floor.md), 2026-11-08) and holds a row once, so a resident or overlaid row past half the budget is still refused and ~~still~~ was encoded or read first ([item 377](known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)): this stays worth taking for those until item 377 is fixed. **Built** (2026-11-28), to be measured below: a planned partition in pieces is judged after its first encode step by what that piece projects its page will hold, every step after it by what its parts' copies alone would take, and an overlay's archive read is drawn with the fold's copies before it is read |
 | **Impact** | Measured, by X19 on europa in process: a resident 15 MiB sorted partition, past what a four-shard node's budget holds beside its encode steps' parts, was refused `ResponseTooLarge` after 226 ms of encode steps at every ask, and back-to-back asks of it raised the cell's insert p99 on its shard 2.8 times its p99 alone, more than any page that was served. An overlaid 17 MiB partition is read and folded for 259 ms before it is refused. Since [Resolved #370](resolved/scan-partition-past-its-budget.md) a page's draw is judged by what it would hold, but a resident partition's holding is known only as its steps encode it. ~~An archived 17 MiB partition is read whole before its merge's draw is refused, 178 ms~~: since [Resolved #374](resolved/scan-draws-held-and-waited.md) a wave draws a partition's copy with its read, so an archived one past the budget is refused before it is read |
 | **Difficulty** | S. A partition's size is known before it is read or encoded: an overlay's archived records from the map, a resident one's bytes from its charge. Judging those against the whole budget before the first read or step would refuse it at once |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
-| **Tradeoff** | A resident partition's charge is an estimate of what its encode steps hold, so a refusal by charge alone could refuse one the steps would have fitted |
+| **Tradeoff** | A resident partition's charge is an estimate of what its encode steps hold, so a refusal by charge alone could refuse one the steps would have fitted. ~~Judged by its charge~~ The charge counts each row's slot of a node, which its archived form does not hold, so it runs over the encoded bytes (the step's bound does too, [F126](../features/encodes-in-steps.md)'s Limitations): judged after its first step instead, the charge scaled by that piece's own bytes for what it counted, a partition is refused for its first step's work, and wrongly only if its later rows encode much larger for their count than its first piece's |
 | **Benchmark** | X19's E2 beside the cell: a page of a partition past the budget, its time to refusal and the cell's p99 beside it, before and after |
+
+**As built** (2026-11-28). A page holds a planned partition it encodes in pieces about twice: its steps' parts,
+and at their end the pieces its fold makes beside them; an overlay holds its archive's read and the fold's copy
+of it too. `PendingWalk::encode_in_steps` (`tables/walk.rs`) judged that only at the fold's draw, after every
+step and the archive's read. It now judges it three times, each a draw past the whole budget refused at once,
+as [Resolved #370](resolved/scan-partition-past-its-budget.md) refuses one, so a page that covered a key ends
+short and one that covered none is refused `ResponseTooLarge` by the partition's key:
+
+- **After its first step, by projection** (`judge_projected`). A step's piece says its size as its table counts a
+  partition's (`Captured::Piece::counted`) and its whole partition's by the same count as the step found it
+  (`of`), and `projected_hold` makes the parts the partition's count at the piece's bytes a counted byte, twice,
+  with an overlay's archive read and its bytes from the map beside them. `PageDraws::refuse_past` refuses the
+  rest of it past what the page holds. A page that cuts a partition (F142) holds only what it has left of it,
+  and is not judged so.
+- **At every step after, exactly.** A page whose holding and the copies its fold will make of the parts taken so
+  far pass the budget is refused before its next step: the fold draws at least that much, so nothing that fits
+  is refused, and a projection that came out low is caught here.
+- **At an overlay's archive, exactly.** Its read is drawn with the fold's copies of the parts and the archive
+  (`cover_ahead`, as [Resolved #374](resolved/scan-draws-held-and-waited.md) draws a wave's), so a fold that
+  could never fit is refused before its archive is read.
+
+`scan_edges.rs` holds each: a resident 1.5 MiB partition under a 2 MiB budget is refused after one encode step
+an ask, where the tree before took 75 (`left: 75, right: 1` on `3d6318c6`); an overlay of a few rows over a
+1.2 MiB archive is refused with its device's pace untouched, where the tree before took 1,232,896 bytes of it
+to read the archive first; and a resident 0.75 MiB partition is still handed out whole. An unsorted row is
+copied once by its step and never folded, so none of this judges it. Item 377 stays open: such a row is
+still refused, for one step's work now rather than its whole encoding.
 
 ### O164. A partition past 128 bounded records is cut into 128 larger ones
 

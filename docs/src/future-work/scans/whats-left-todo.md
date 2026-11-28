@@ -1340,7 +1340,8 @@ since X19 (2026-11-07), and has left this subgraph for its place before M24. It 
 was found by X19's huge partition: a partition the budget cannot hold is read, or encoded up to the budget,
 before it is refused. It is optional, and M24's split and floor leave nothing to refuse for size~~.~~ but a
 resident or overlaid row past half the budget, item 377, since the floor ([F135](../../features/scan-budget-floor.md))
-holds a row once.
+holds a row once. It is done for those (2026-11-28): one is refused after its first encode step, by what that
+piece projects its page will hold, and an overlay's before its archive is read; item 377 is still open.
 [Item 372](../../appendix/resolved/encode-cost-relearned.md) was found by X19's own run: one slow first encode
 step could hold a table's steps at a row or two for its shard's life, since a step of fewer than eight rows
 taught its cost nothing. It is fixed the same day, and its box is green.

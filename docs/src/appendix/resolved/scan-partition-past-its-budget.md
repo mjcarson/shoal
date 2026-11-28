@@ -133,7 +133,10 @@ says it does until M24 splits such a partition or does not.
   request body bound and a row's slack, so an archived row it admits always fits a page alone. A resident or
   overlaid row past half the budget is still refused
   ([item 377](../known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)),
-  and so is a sorted partition of many rows past the whole budget until M24 splits it.
+  and so is a sorted partition of many rows past the whole budget until M24 splits it. Since
+  [O163](../optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
+  (2026-11-28) a planned one is judged after its first encode step by what that piece projects, and an overlay's
+  archive before it is read, so neither is encoded whole or read first.
 - ~~**An archived partition is held twice by its page**: [O162](../optimizations.md#o162-a-walked-archived-partition-is-copied-while-its-runs-buffer-holds-it),
   required before M24 since X19.~~ Done (2026-11-07, [F134](../../features/walked-records-uncopied.md)):
   an archived partition is held once, where its read put it. A resident one is still held about twice, its
