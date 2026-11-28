@@ -156,8 +156,31 @@ reader's check of it in `PartitionPage::read`.
 - *Its test stays:* `a_partition_whose_count_is_not_its_entries_is_refused` now expects rkyv's own
   refusal.
 
-**What it costs a node** is measured by a before and after on titan, which this page records once it
-has run.
+**What it costs a node: nothing the runs can show.** titan's before and after of M24's reference cell put every
+figure's ranges inside each other.
+
+- *The host:* titan, an AMD Ryzen Embedded V1756B (Zen1, four cores and eight threads), at the `performance`
+  governor, its tmdb node stopped. Both were put back after.
+- *The two sides:* `shoal-workload` built for `znver1` from `4a33add4` (rkyv 0.8.12) and from `74fa103d` (rkyv 0.8.18).
+- *How each run went:* the shards on cpus 2 and 4, the client on 6 and 7, and `/opt/shoal` wiped before every run.
+- *The rounds:* `shoal-spike-scan/results/m24-ab-host.sh`, eight rounds of its three arms, the first side
+  alternating by round (2026-11-28).
+- *The data:* the runs are in `../shoal-benchmarks/shoal-spike-scan/results/i368-ab/`, and the whole report is
+  `shoal-spike-scan/results/i368-ab/report.md`.
+
+| Arm | Figure | Before, median [range] | After, median [range] | After ÷ before | Ranges |
+| --- | --- | --- | --- | --- | --- |
+| `macro/grid/unsorted/r50/1024` | operations a second | 8,120 [7,777, 8,251] | 8,208 [7,362, 8,344] | 1.011 | within |
+| `macro/grid/unsorted/r50/1024` | read p99 µs | 398 [379, 471] | 398 [367, 723] | 1.000 | within |
+| `macro/grid/unsorted/r50/1024` | write p99 µs | 15,049 [13,868, 15,656] | 14,203 [12,924, 15,248] | 0.944 | within |
+| `macro/grid/unsorted/r100/1024` | operations a second | 69,412 [63,068, 73,107] | 71,214 [65,285, 73,232] | 1.026 | within |
+| `macro/grid/unsorted/r100/1024` | read p99 µs | 842 [779, 929] | 830 [795, 926] | 0.985 | within |
+| `macro/get_ephemeral` | operations a second | 68,155 [58,453, 69,245] | 67,935 [54,944, 69,135] | 0.997 | within |
+| `macro/get_ephemeral` | get p99 µs | 379 [367, 527] | 372 [367, 489] | 0.982 | within |
+
+None of the reference cell's rows holds a map, so no run exercises the new counts. What the table shows is that
+nothing else in the six releases between the two sides moved what every query pays, its bundle's validation
+included.
 
 ## Alternatives rejected
 
@@ -210,8 +233,9 @@ a lockfile that resolved an older rkyv fails them.
   - No schema in the workspace uses the others.
 - **The releases between 0.8.12 and 0.8.18 were not read**, so which one first held the counts is not
   known here.
-- **What the bump costs a node** is still to be measured: titan's before and after, which this page
-  records once it has run.
+- **No run measures what the new counts cost a row that holds a map.** No schema in the workspace has
+  one, and the reference cell's rows hold none. The counts add one integer to each B-tree node or full
+  bucket that validation already visits.
 
 ## Tests
 

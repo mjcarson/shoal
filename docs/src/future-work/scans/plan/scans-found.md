@@ -131,7 +131,35 @@ nodes:
       - unit: { text: "`RkyvSupport::access` refuses an archived B-tree whose stored count is below or above the entries its nodes hold", test: "shoal-proto/src/shared/traits.rs::tests::an_archived_b_tree_whose_count_is_not_its_entries_is_refused", status: met }
       - integration: { text: "A client's insert of a row whose `BTreeMap` field's count was changed is refused by `Queries::access`, the server's validation of a bundle", test: "shoal/tests/archived_maps.rs::an_insert_whose_maps_miscount_their_entries_is_refused", status: met }
       - unit: { text: "The scan reader refuses a partition whose stored count was lowered at validation, with no count pass of its own, and `every_byte_of_a_body_flipped_never_panics` passes", test: "shoal-proto/src/shared/protocol/scan.rs::tests::a_partition_whose_count_is_not_its_entries_is_refused", status: met }
-      - perf: { text: "M24's reference cell on titan is unchanged by the bump (ref-cell arms), its run intervals overlapping or the difference named" }
+      - perf: { text: "M24's reference cell on titan is unchanged by the bump (ref-cell arms), its run intervals overlapping or the difference named", test: "shoal-spike-scan/results/m24-ab-host.sh", status: met }
+    performance:
+      labels: [rkyv 0.8.12, rkyv 0.8.18]
+      note: "titan (Ryzen Embedded V1756B, Zen1), performance governor, its tmdb node stopped: `shoal-workload` built for znver1 at 4a33add4 and 74fa103d, run by `m24-ab-host.sh`, eight rounds of three arms, the first side alternating by round, shards on cpus 2 and 4 and the client on 6 and 7, `/opt/shoal` wiped each run (2026-11-28). [median, lo, hi] of the eight rounds; every figure's ranges overlap. The runs are in ../shoal-benchmarks/shoal-spike-scan/results/i368-ab/."
+      metrics:
+        - name: The reference cell (half reads, 1 KiB rows), operations a second
+          key: ref-cell-r50-ops
+          unit: ops/s
+          better: higher
+          before: [8120, 7777, 8251]
+          after: [8208, 7362, 8344]
+        - name: The reference cell's write p99
+          key: ref-cell-r50-write-p99-us
+          unit: µs
+          better: lower
+          before: [15049, 13868, 15656]
+          after: [14203, 12924, 15248]
+        - name: Reads alone (1 KiB rows), operations a second
+          key: ref-cell-r100-ops
+          unit: ops/s
+          better: higher
+          before: [69412, 63068, 73107]
+          after: [71214, 65285, 73232]
+        - name: Ephemeral gets, operations a second
+          key: get-ephemeral-ops
+          unit: ops/s
+          better: higher
+          before: [68155, 58453, 69245]
+          after: [67935, 54944, 69135]
   - id: "I470"
     title: "Item 470: a hash table's count unchecked by bytecheck"
     status: done
