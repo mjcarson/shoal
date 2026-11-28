@@ -5963,13 +5963,64 @@ Nothing else moved.
 
 | | |
 | --- | --- |
-| **Rank** | **any time**, optional, **to measure**: where the tick's time goes, before anything is changed for it. Found by [O159](#o159-a-compacted-segments-checkpoint-and-its-evictable-marking-hold-a-shards-loop-for-milliseconds)'s A/B (2026-11-06) |
+| **Rank** | ~~**any time**, optional, **to measure**: where the tick's time goes, before anything is changed for it~~ **measured** (2026-11-28, `618c1f17`): nine tenths of the tick is its replication report, built whole on every tick ([O199](#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)), and nineteen twentieths of a sealed segment is the hand-off of its frames, which a sweep between messages pays as often ([O200](#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)). Nothing is changed for either here. Found by [O159](#o159-a-compacted-segments-checkpoint-and-its-evictable-marking-hold-a-shards-loop-for-milliseconds)'s A/B (2026-11-06) |
 | **Impact** | Profiled, by `loop-profile` builds of the cell alone on the `m23` side cluster (`shoal-spike-scan/results/found-o159/`). With O159's two holds gone, the longest things holding a Zen1 shard's loop beside the cell's inserts are a peer message, 0.40 ms at the mean and in the 1,024 or 2,048 µs bucket at the p99, about ten a second, nearly all of them the loop's tick (`PeerEvent::Tick`); and a sealed segment (`ServerMsg::WalSealed`), 0.43 to 0.53 ms at the mean and 2,048 µs's bucket at the p99, about every six seconds. On europa the tick is 0.20 ms and a sealed segment 4 µs. Each is under a millisecond at the mean, so what either adds to a read's tail is small beside what O159 took away |
 | **Difficulty** | Unknown until measured. The tick sweeps the gathers and the deadlines, reports, checks the disk, balances leadership, builds deferred snapshots, and drives repairs, moves, backups, restores, scrubs, stalled copies and retired ones, each over the shard's groups, ten times a second, much of it finding nothing to do |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | Work the tick does less often is noticed later: a deadline, a move or a repair waits up to the longer period |
 | **Benchmark** | The cell alone side against side (`CELL_ONLY`), `loop-profile` builds with the tick timed by its parts and the sealed segment by its own |
+
+**Timed by its parts** (2026-11-28, `618c1f17`): a `loop-profile` build counts the tick as a kind of its own,
+`message:Tick`, each of its fifteen steps a `tick:*` part, and a segment sweep's six parts under the name of whoever
+asked for it, `sealed:*` for a sealed segment's message and `sweep:*` for the sweeps between messages
+([Observability](../operations/observability.md), "Parts of a hold"). `a_ticks_and_a_sealed_segments_parts_are_counted`
+(`shoal/tests/cluster_fixture.rs`, behind the feature) holds every part to one count each time it runs.
+
+**Measured** (2026-11-28) on the lab: the cell alone on the `m23` side cluster, four side-rounds of that one build
+(`AB_ORDER="A A A A"`, `shoal-spike-scan/results/found-o160/`, its data in `../shoal-benchmarks` at the same path), the
+tmdb nodes and timers held and the Zen1 hosts at the performance governor, titan and hyperion on Ubuntu's 7.0.0-44 and
+europa on 7.0.0-38. Each member runs five shards of 72 groups on a Zen1 host and six of 60 on europa, each ticking twice
+a second. The figures are `rw50`'s 120 s measured, every shard of a member summed: each the median of the four rounds'
+means with their range. `read100`'s tick is the same within a few microseconds.
+
+| Part, mean | titan | hyperion | europa |
+| --- | --- | --- | --- |
+| The tick (`message:Tick`) | 450 [441, 454] µs | 455 [442, 474] µs | 180 [179, 184] µs |
+| its p99 | 1,024 µs's bucket | 1,024 µs's | 512 µs's |
+| `tick:report`: the replication report built, compared with the last and sent | 415 [405, 419] µs | 417 [407, 437] µs | 169 [167, 172] µs |
+| `tick:disk` | 7.2 µs | 7.5 µs | 1.8 µs |
+| `tick:leadership` | 3.9 µs | 4.2 µs | 2.2 µs |
+| `tick:stalled` | 3.7 µs | 3.8 µs | 0.9 µs |
+| `tick:retired` | 3.1 µs | 3.3 µs | 0.3 µs |
+| the other ten steps together | 9 µs | 9 µs | under 1 µs |
+| A sealed segment (`message:WalSealed`) | 1,541 [947, 2,492] µs | 1,524 [410, 1,857] µs | 4.8 [4.7, 5.2] µs |
+| `sealed:frames`: each handed segment's frames found and sorted | 1,483 [899, 2,409] µs | 1,471 [378, 1,811] µs | 0 |
+| `sealed:advance`, `sealed:judge`, `sealed:retention`, `sealed:send` | 27, 12, 4.7, 3.8 µs | 22, 12, 3.2, 3.9 µs | 0, 1.6, 0.2, 0 µs |
+| `sealed:delete` | 0 | 0 | 0 |
+| Frames a handed segment (`count:sealed-frames`, `count:sweep-frames`) | 35,265 | 35,256 | 35,215 |
+
+Three things follow.
+
+- **The tick is its report.** Building it is 92% of the tick on every host, about 5.8 µs a group on a Zen1 shard and 2.8
+  on europa's, against at most 8 µs for any other step. `maybe_report_replication` builds every group's report on every
+  tick, openraft's whole metrics cloned among it, compares the whole with the last one sent and sends a clone when anything
+  moved, which under writes is every tick ([O199](#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)). In this build the report also carries the shard's loop
+  profile, about 63 kinds a shard, built, compared and cloned with it, so part of `tick:report` is the measurement's own;
+  how much is not separated here.
+- **A sealed segment's hold is its hand-off, and the sweep between messages pays it as often.** Finding and sorting a
+  40 MiB segment's 35,000 frames is 96% of a sealed segment on the Zen1 hosts. Europa's sealed segment is 4.8 µs only
+  because none of its segments is resolved at its seal (`count:sealed-segments` 0): every one of its six hand-offs a window
+  runs in a sweep between messages, under `loop:sweep`, where O159's figures could not see it. Read from each window's
+  buckets over the four rounds, a hand-off at its seal or between messages held a Zen1 shard 1 to 4 ms (titan's 20: 6
+  under 2 ms, 14 of 2 to 4 ms; hyperion's 20: 5, 13, and 2 of 4 to 8 ms) and europa's 1 to 2 ms (all 24), about five a
+  node in 120 s ([O200](#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+- **No other peer event holds the loop.** With the tick counted apart, `message:Peer` counted no event at all in any
+  member's measured window in any round, so every peer message O159's figures counted there was the tick.
+
+Both are small beside what O159 took away: the tick is under a tenth of a percent of a shard's time and a hand-off comes
+about once in 24 s a node, so either is worth changing only for the tail of a read that lands behind it. Each is filed
+optional and unscheduled.
 
 ### O161. A WAL batch is made durable by a flush where a FUA write would do
 
@@ -6569,3 +6620,27 @@ reads its step's small records in a few runs, short of the mebibyte a cost is le
 | **Blocks** | Nothing |
 | **Tradeoff** | State a page held on every shard, each a principal's waiting places bounded as F152's waits are ([Resolved #405](resolved/scan-waits-shared.md)), and a cancel or a connection's end that has to find a queued page. Taken only once a measurement shows the idle places costing a scan's rate |
 | **Benchmark** | More scans than a shard's places, at short pages and at paced ones: `scans_past_a_shards_places_are_served_in_turn` (`shoal/tests/ordered_pages.rs`) timed, and the bench's scans at `--scan-streams` past a shard's `scans.pages_in_flight` |
+
+### O199. A shard's tick builds its whole replication report on the loop
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
+| **Impact** | Measured, by O160's parts on the lab: building the report is 92% of a tick, 415 µs at the mean on a Zen1 shard of 72 groups and 169 µs on europa's of 60, the tick in the 1,024 and 512 µs buckets at the p99, twice a second on every shard. A read that arrives behind it waits up to a millisecond. In that `loop-profile` build the report carries the shard's loop profile too, so part of the figure is the measurement's own, not separated |
+| **Difficulty** | S to M. `maybe_report_replication` (`shoal-core/src/server/shard/groups.rs`) calls `replication_report` on every tick. That builds a `GroupReport` for every group the shard hosts (openraft's whole `RaftMetrics` cloned, the table's name made a `String`, its tablets and members cloned, its tablets' usage summed) beside the shard's other figures, compares the whole with the last report sent and sends a clone when anything moved, which under writes is every tick. A report rebuilt only for the groups whose figures moved, or built at most once a second, or the metrics read in place rather than cloned, would each take most of it |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | The control thread folds these reports into the view an admin read and the planner see, kept "at most a tick behind the shard". A report sent less often makes that view staler, and a report kept in parts has to stay equal to the whole one it replaces |
+| **Benchmark** | The cell alone side against side (`CELL_ONLY`), `loop-profile` builds at O160's commit and after: `tick:report` and `message:Tick` by member, then the cell's read p99 and p999 beside its inserts in product builds, since the attribution build's report is the larger |
+
+### O200. A segment's hand-off finds and sorts every frame on the loop in one step
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
+| **Impact** | Measured, by O160's parts on the lab: handing a 40 MiB segment's 35,000 frames to the compactors held a Zen1 shard's loop 1 to 4 ms (titan's 20 hand-offs over four rounds, 14 of them past 2 ms; hyperion's 20, two past 4 ms) and europa's 1 to 2 ms (24), about five a node in 120 s of the cell. It is 96% of a sealed segment's hold (`sealed:frames`) on the Zen1 hosts. On europa no segment is resolved at its seal, so every hand-off runs in the sweep between messages (`sweep:frames`), which a message's figures never showed |
+| **Difficulty** | S to M. `sweep_segments` (`shoal-core/src/server/shard/groups.rs`) finds each table's frames with `ShardWal::frames_in` (`shoal-core/src/server/wal/mod.rs`), which walks every group's index from its checkpoint to its end, any later segment's entries among them, keeps those of the segment's generation and pushes each, then sorts the whole list by group and index. Bounding each group's walk by the segment's own last entry (`segment.last` has it), taking the groups in order so the list needs no sort, or finding the frames a step at a time from the loop's second inbox would each shorten the hold. Which of the walk and the sort is most of it is not split |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A hand-off taken in steps reaches its compactor a little later, and must still hand segments in order and each once, with the frames it would have found whole |
+| **Benchmark** | The cell alone side against side (`CELL_ONLY`), `loop-profile` builds: `sealed:frames`'s and `sweep:frames`'s top buckets by member over each window, then the cell's read p999 beside its inserts |

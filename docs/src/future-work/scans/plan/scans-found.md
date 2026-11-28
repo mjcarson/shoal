@@ -259,11 +259,16 @@ nodes:
       what: "A checkpoint write is a task of its own, a group a step, and a segment's partitions are marked 256 a step, so neither holds the loop past a quarter of a millisecond."
   - id: "O160"
     title: "O160 A shard's tick and a sealed segment"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds"]
     description:
       why: "With O159's holds gone, a shard's tick and a sealed segment are the longest things holding a Zen1 shard's loop, up to two milliseconds, and where the tick's time goes is unknown."
-      what: "The tick is timed by its parts and a sealed segment by its own, so what holds the loop is known before anything is changed for it."
+      what: "Measured by their parts: 92% of the tick is its replication report, built whole every tick, and 96% of a sealed segment is its frames' hand-off, which sweeps between messages pay too."
+      details: "Four side-rounds of the cell alone on the `m23` side cluster (2026-11-28, `618c1f17`). Its follow-ups are O199 and O200, both optional and unscheduled."
+    acceptance:
+      - integration: { text: "Every part of a shard's tick and of a sealed segment's sweep is counted once each time it runs, in a `loop-profile` build", test: "shoal/tests/cluster_fixture.rs::a_ticks_and_a_sealed_segments_parts_are_counted", status: met }
+      - feature: { text: "The tick's and a sealed segment's holds on a Zen1 shard are attributed to their parts on the lab, recorded on O160's entry", test: "shoal-spike-scan/results/found-o160/report.md", status: met }
   - id: "O161"
     title: "O161 A WAL batch synced by a flush, not a FUA write"
     status: done
@@ -628,6 +633,22 @@ nodes:
     description:
       why: "Since item 446's fix a place freed while one principal's scans outnumber a shard's places is held for the scan shed longest ago, idle until that scan asks again, up to a 250 ms shed wait at every handoff."
       what: "A page that finds its shard's scan class full waits on the shard, its first draw given back, and starts as a place frees, so no place idles between turns; taken only once the idle places are measured costing a scan's rate."
+  - id: "O199"
+    title: "O199 A shard's tick builds its whole replication report"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop"]
+    description:
+      why: "Every tick builds every group's replication report on a shard's loop, openraft's metrics cloned, compares it whole and sends a clone: 415 µs of a Zen1 shard's 450 µs tick."
+      what: "A tick builds only what moved, or reports at most once a second, so it holds a Zen1 shard's loop for a few tens of microseconds."
+      details: "Found by O160's measurement (2026-11-28). Part of the figure is the attribution build's own loop profile, which rides the report."
+  - id: "O200"
+    title: "O200 A segment's hand-off finds and sorts its frames in one step"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step"]
+    description:
+      why: "Handing a 40 MiB segment's 35,000 frames to the compactors walks every group's index and sorts the list in one step, holding a Zen1 shard's loop 1 to 4 ms, up to 8."
+      what: "A hand-off walks only its segment's entries, in order, or in steps, so no hand-off holds a shard's loop past a quarter of a millisecond."
+      details: "Found by O160's measurement (2026-11-28): 96% of a sealed segment's hold, and europa's every hand-off, which runs between messages."
   - id: "I456"
     title: "Item 456: a disk's first apply batch after cheap applies runs many bounds long"
     docs: ["../../../appendix/known-issues.md#456-a-disks-apply-batch-is-sized-by-what-its-last-applies-cost-so-the-first-batch-after-they-cost-more-runs-many-bounds-long"]
