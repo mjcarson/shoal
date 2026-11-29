@@ -493,11 +493,60 @@ nodes:
           after: [165.0, 164.0, 166.0]
   - id: "O167"
     title: "O167 A merge rewrites every piece"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole"]
     description:
       why: "A merge of a batch a fragment cannot carry, an update or a conditional write among them, reads every piece of a large partition and writes every piece again, however few rows it touched."
-      what: "A merge rewrites only the pieces its intents land in and keeps the other pieces' records, so a batch touching one piece of a large partition writes that piece alone."
+      what: "A merge rewrites only the pieces its batch and its fragments land in, found by the pieces' first keys, and keeps the rest where they lie, and an archive pass moves only the pieces in the archives it empties."
+      details: "Decided with the user (2026-11-29): the merge probes pieces by their first keys as it needs them rather than reading every piece, a fragment's rows are routed into their pieces too, the archive pass moves only the records that lie in its chosen archives, and the before and after are measured in process (`page_holds`), not on the lab. A write lands in the last piece whose first key is at or before its own (`fs/pieces.rs`, about log2 of the records read for each piece a batch lands in). A chain that would pass its map's count or a page's room, hold more than twice the records its bytes need, or keep a record larger than a whole cut writes is rewritten whole instead (`pieces_hold`). The record is `shoal-spike-scan/results/o167/README.md`."
+    acceptance:
+      - unit: { text: "The piece search routes every place to the last piece whose first key is at or before it, within its probe bound", test: "shoal-core/src/server/tables/storage/fs/pieces.rs::tests::every_place_lands_in_its_piece_within_its_reads", status: met }
+      - unit: { text: "A batch applied piece by piece leaves the rows it leaves applied whole", test: "shoal-core/src/server/tables/partitions.rs::tests::a_batch_applied_piece_by_piece_leaves_what_it_leaves_whole", status: met }
+      - integration: { text: "A one-row update to a partition in pieces rewrites that piece alone, every other record kept where it lies, and reads back by get, page and restart", test: "shoal/tests/bounded_records.rs::a_merge_rewrites_only_the_pieces_its_batch_lands_in", status: met }
+      - integration: { text: "A full chain of fragments over pieces, merged, rewrites only the pieces its fragments and batch land in", test: "shoal/tests/bounded_records.rs::a_full_chain_over_pieces_rewrites_the_pieces_its_fragments_touch", status: met }
+      - integration: { text: "An emptied piece leaves the chain, and a thinned or over-cap chain is rewritten whole", test: "shoal/tests/bounded_records.rs::a_merge_drops_emptied_pieces_and_rewrites_a_thinned_partition_whole", status: met }
+      - integration: { text: "A chain over several archives cuts, digests and rehomes as the same rows written whole", test: "shoal/tests/bounded_records.rs::a_partition_over_several_archives_cuts_and_digests_as_it_does_whole", status: met }
+      - integration: { text: "A pass moves only a chain's pieces that lie in its chosen archives, the rest kept where they lie", test: "shoal/tests/bounded_records.rs::a_pass_moves_only_the_pieces_in_its_archives", status: met }
+      - perf: { text: "A merge of a one-row update to a 64 MiB partition in 85 pieces writes at most 4 MiB of archive", metric: merge-archive-kib, at-most: 4096.0 }
+    performance:
+      labels: ["Rewritten whole", "In pieces"]
+      note: "`page_holds` with `PAGE_HOLD_PATHS=merge`, in release, in process on europa: a cluster of one's merges of one-line updates (the middle line and the last, in turn) to a 64 MiB partition in 85 records at the 1 MiB bound, one after another for 8 s, beside a resident cell's gets on the same shard on cpu 8 (`PAGE_HOLD_EXCLUDE_CORES=0..7`, the client under `taskset -c 9-14`); mimalloc at a 100 ms purge delay, the governor at powersave. One build, its arms in the order whole, pieces, pieces, whole: `faults::rewrite_pieces_whole` forces the old path. Each figure is `[median, lo, hi]` of the two arms a side. The p99 beside rose because 32 times as many merges ran in the window."
+      metrics:
+        - name: "Archive written by a merge of one line's update, KiB"
+          key: merge-archive-kib
+          unit: KiB
+          better: lower
+          before: [69022.0, 69022.0, 69022.0]
+          after: [503.0, 503.0, 503.0]
+        - name: "A merge's median time, ms"
+          key: merge-ms
+          unit: ms
+          better: lower
+          before: [179.0, 177.0, 181.0]
+          after: [4.0, 4.0, 4.0]
+        - name: "The cell's longest get beside the merges, µs"
+          key: longest-get-beside-merge-us
+          unit: µs
+          better: lower
+          before: [82139.0, 81975.0, 82303.0]
+          after: [1087.5, 1053.0, 1122.0]
+        - name: "The cell's gets past 5 ms beside the merges in 8 s"
+          key: gets-past-5ms-beside-merge
+          better: lower
+          before: [44.5, 44.0, 45.0]
+          after: [0.0, 0.0, 0.0]
+        - name: "Merges in 8 s"
+          key: merges-in-8s
+          better: higher
+          before: [45.5, 45.0, 46.0]
+          after: [1473.5, 1472.0, 1475.0]
+        - name: "The cell's p99 beside the merges, µs"
+          key: get-p99-beside-merge-us
+          unit: µs
+          better: lower
+          before: [136.5, 136.0, 137.0]
+          after: [504.5, 504.0, 505.0]
   - id: "I376"
     title: "Item 376: dead archived bytes counted toward no bound"
     status: done

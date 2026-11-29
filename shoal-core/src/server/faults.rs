@@ -2084,3 +2084,84 @@ pub fn read_learners_here(on: bool) {
 pub fn reads_learners_here() -> bool {
     READ_LEARNERS_HERE.load(Ordering::Acquire)
 }
+
+/// Whether every merge and archive pass rewrites a partition in pieces whole, as before O167
+static PIECES_REWRITTEN_WHOLE: AtomicBool = AtomicBool::new(false);
+
+/// Have every merge and every archive pass rewrite a partition in pieces whole, as they did before a merge
+/// rewrote only the pieces its batch lands in and a pass moved only the pieces in its archives, or let them
+/// keep the rest again
+/// ([O167](../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+///
+/// So one build measures both sides. Process wide, so a test that sets it runs in a binary of its own or
+/// takes a turn.
+///
+/// # Arguments
+///
+/// * `whole` - Whether partitions in pieces are rewritten whole
+pub fn rewrite_pieces_whole(whole: bool) {
+    PIECES_REWRITTEN_WHOLE.store(whole, Ordering::Release);
+}
+
+/// Whether a test has every merge and pass rewrite a partition in pieces whole
+#[must_use]
+pub fn pieces_rewritten_whole() -> bool {
+    // one load
+    PIECES_REWRITTEN_WHOLE.load(Ordering::Acquire)
+}
+
+/// Every merge job this process ran to its end
+static MERGES_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// The pieces those merges kept where they lay
+static MERGE_PIECES_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The pieces they rewrote
+static MERGE_PIECES_REWRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// The record bytes they wrote to archives, whole partitions, pieces and fragments alike
+static MERGE_BYTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// What this process's merges have done since it began: every table's, every shard's
+/// ([O167](../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergeCounts {
+    /// The merge jobs run to their end
+    pub merges: u64,
+    /// The pieces of partitions in pieces they kept where they lay
+    pub kept: u64,
+    /// The pieces of partitions in pieces they rewrote
+    pub rewritten: u64,
+    /// The record bytes they wrote to archives
+    pub bytes: u64,
+}
+
+/// Count one merge job run to its end, once its records are durable and its map repointed
+///
+/// One add a figure, at most once a job, so it costs a merge nothing it would notice.
+///
+/// # Arguments
+///
+/// * `kept` - The pieces it kept where they lay
+/// * `rewritten` - The pieces it rewrote
+/// * `bytes` - The record bytes it wrote
+pub fn count_merge(kept: u64, rewritten: u64, bytes: u64) {
+    MERGE_PIECES_KEPT.fetch_add(kept, Ordering::Relaxed);
+    MERGE_PIECES_REWRITTEN.fetch_add(rewritten, Ordering::Relaxed);
+    MERGE_BYTES_WRITTEN.fetch_add(bytes, Ordering::Relaxed);
+    // the job last, so a reader that sees it counted sees its figures
+    MERGES_DONE.fetch_add(1, Ordering::Release);
+}
+
+/// What this process's merges have done since it began, which a test reads either side of what it measures
+#[must_use]
+pub fn merge_counts() -> MergeCounts {
+    // the job first, so the figures read after it hold at least its
+    let merges = MERGES_DONE.load(Ordering::Acquire);
+    MergeCounts {
+        merges,
+        kept: MERGE_PIECES_KEPT.load(Ordering::Relaxed),
+        rewritten: MERGE_PIECES_REWRITTEN.load(Ordering::Relaxed),
+        bytes: MERGE_BYTES_WRITTEN.load(Ordering::Relaxed),
+    }
+}

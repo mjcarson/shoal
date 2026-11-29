@@ -40,6 +40,8 @@ partition ([F61](../features/fragmented-partitions.md)). The one place a tombsto
 after its base, since [F133](../features/bounded-records.md): a whole partition of the rows after the
 record before it, in sort order, at most the bound, with no tombstone. A chain is a base, its pieces
 and its fragments; a get reads the pieces in place and a scan's page folds them a record at a time.
+Since [O167](optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole) a merge
+rewrites only the pieces its writes land in, each write in the last piece whose first key is at or before its own.
 Not a walk's *piece*, the stretch of rows an encode step or a fold hands out
 ([F127](../features/folds-in-steps.md)), though a page hands each record out as one.
 

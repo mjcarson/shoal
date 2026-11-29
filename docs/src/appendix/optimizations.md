@@ -6255,13 +6255,58 @@ reader takes at any size but holds for longer. A scrub's cut still folds, since 
 
 | | |
 | --- | --- |
-| **Rank** | **any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
-| **Impact** | Argued. A merge of a batch an F61 fragment cannot carry - an update, a conditional write, a batch past a record's bound, a chain full - reads every record of the partition, folds them, applies the batch and writes every piece again, as it rewrote the one record before. A batch touching one piece of a 64 MiB partition writes 64 MiB |
-| **Difficulty** | L. The merge would find each intent's piece by its sort key and rewrite only those pieces, keeping the rest's records, which needs each piece's last key: the map holds none, and reading every piece's to find them is the cost this removes |
+| **Rank** | ~~**any time**, optional.~~ **Applied** (2026-11-29): a merge rewrites only the pieces its batch and its fragments land in, found by the pieces' first keys, and a pass moves only the pieces in the archives it empties. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
+| **Impact** | ~~Argued. A merge of a batch an F61 fragment cannot carry - an update, a conditional write, a batch past a record's bound, a chain full - reads every record of the partition, folds them, applies the batch and writes every piece again, as it rewrote the one record before. A batch touching one piece of a 64 MiB partition writes 64 MiB~~ **Measured** (`page_holds`' merge arm, in process on europa, `shoal-spike-scan/results/o167/`). A cluster of one merged one-line updates to a 64 MiB partition in 85 records at the 1 MiB bound, one after another for 8 s beside a resident get on its shard, two arms a side. Rewritten whole, each merge wrote 69,022 KiB, kept no piece and took a median 181 and 177 ms. The get's longest wait beside them was 82.3 and 82.0 ms, and 44 and 45 gets waited past 5 ms, one a merge, the shard on its cpu for 3.5 s of the 3.5 s its slow gets spanned. In pieces, each merge wrote 503 KiB, kept 84 pieces, rewrote one and took 4 ms: 137 times fewer bytes and about 45 times faster, so 1,475 and 1,472 merges ran in the 8 s against 45 and 46. No get waited past 5 ms, and the longest waited 1.05 and 1.12 ms. The get's p99 beside them rose from 136 and 137 µs to 504 and 505, since 32 times as many merges ran in the window, each one's work on the shard's loop |
+| **Difficulty** | L. ~~The merge would find each intent's piece by its sort key and rewrite only those pieces, keeping the rest's records, which needs each piece's last key: the map holds none, and reading every piece's to find them is the cost this removes~~ As this said, but for the last key. A write lands in the last piece whose first key is at or before its own, so only first keys are needed. A search reads a piece only where the places still to place span it (`fs/pieces.rs`), about log2 of the records for each piece a batch lands in, so it reads 7 of a partition's 85 records for one write |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
-| **Tradeoff** | A chain of pieces some of which were rewritten and some kept spreads a partition over more archives, which a pass then moves record by record |
-| **Benchmark** | F61's keyword load on the lab, the keyword table's archive writes, before and after, with partitions past the bound |
+| **Tradeoff** | As this said: a chain whose pieces were kept and rewritten lies over more archives, and ~~a pass then moves record by record~~ since this a pass moves only the pieces that lie in the archives it empties, as the user chose (below). A partition that deletes thin keeps its small pieces until its records pass twice what its bytes need, and is then rewritten whole |
+| **Benchmark** | ~~F61's keyword load on the lab, the keyword table's archive writes, before and after, with partitions past the bound~~ `page_holds` with `PAGE_HOLD_PATHS=merge` (ignored), in process, the user's choice. A cluster of one merges one-line updates to a 64 MiB partition in pieces, one after another, beside a resident get on its shard. One build measures both sides: `faults::rewrite_pieces_whole` forces the old path, and the arms run whole, pieces, pieces, whole |
+
+**What was done**, as the user chose (2026-11-29). The merge probes pieces as it needs them rather than reading
+every piece, routes a fragment's rows into their pieces too, and the archive pass moves only the records in its
+archives; the before and after were measured in process, not on the lab.
+
+- **Where a write lands.** Every sorted intent writes one row at its sort key (`IntentReadSupport::place_of`), and
+  a condition judges that row alone (`judge_whole`). A piece holds the rows from its first sort key up to the next
+  piece's. So a write lands in the last piece whose first key is at or before its own, or in the base before every
+  one. A batch applied piece by piece leaves what it leaves applied whole.
+- **Finding the pieces** (`fs/pieces.rs`, `search`). The places to place are the batch's sort keys and every
+  fragment's (`places`). They are split at each piece the search reads (`first_place`), and a piece is read only
+  where places span it.
+  - A batch and its fragments whose places number at least a quarter of the records have every piece read at once.
+  - A piece read with no row, or first keys that do not rise, is no partition a merge's cut wrote, and is merged whole.
+- **The merge** (`load_in_pieces`, `merge_placed`). Each piece a write or a fragment lands in is decoded. Each
+  fragment is cut at the read pieces' first keys (`split_at_places`) and its parts folded into their pieces. The
+  batch is split by piece and applied to each (`apply_alone`), and each piece is cut again at the bound, or dropped
+  once it holds nothing. This happens in the load, not the apply, since a chain that does not hold is read whole
+  instead, and a read that fails there is tried again.
+- **When it is rewritten whole instead** (`pieces_hold`):
+  - its records would pass what its map allows, or a page's room, judged with the new records laid back to back;
+  - they would be more than twice what its bytes need at the bound, or more than one where one record holds them,
+    which re-cuts a partition deletes thinned;
+  - a record it keeps is larger than a whole cut of it would write, so a cluster's records cut at 128 below wire 23
+    converge on the bound.
+
+  A declared table's partition and one that keeps fields apart are always rewritten whole, as is every partition
+  while the test fault is set.
+- **The write** (`write_slots`). The new records are written back to back and the kept ones named where they lie,
+  with an `Entry` for one record and a `Pieces` intent for more, repointed with the job as before. No format moved:
+  every reader takes a chain's records one by one in chain order, a page's runs break where a piece is not back to
+  back, and the counters subtract a chain before they add its successor.
+- **The archive pass** (`read_moving`). A chain in pieces with no fragment and records outside the archives the pass
+  empties moves only its records in them, written back to back, and keeps the rest where they lie.
+- **Figures.** A long job's report names its pieces kept and rewritten and its bytes (`JobPhases`), every merge
+  counts them process wide for a measurement (`faults::merge_counts`), and the fixture's `FieldsRecords` answers the
+  most runs a partition's records lie in (`most_runs`).
+
+**Left.**
+- A chain spread over archives keeps each of them alive until a pass moves its pieces.
+- The small pieces deletes leave stay until the partition passes twice the records its bytes need.
+- A partition holding a row past the bound, in a record of its own, is rewritten whole at every merge, since that
+  record is larger than a whole cut writes at the bound.
+- A merge deserializes and serializes the pieces it touches in one poll of the compactor, as it did a whole
+  partition.
 
 ### O168. A fold over fragments holds every record of its partition until its last piece is made
 

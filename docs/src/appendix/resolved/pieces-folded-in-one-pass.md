@@ -79,9 +79,12 @@ The merge's load and `fold_chain` deserialize every later record and hand them t
 
 ## Still open
 
-- **A merge still rewrites every piece of a large partition** it merges whole (O167), so a gibibyte partition
+- ~~**A merge still rewrites every piece of a large partition** it merges whole (O167), so a gibibyte partition
   written in batches past a fragment's bound rewrites the gibibyte at every segment. This fix bounds what each
-  rewrite costs the compactor's cpu, not how many there are.
+  rewrite costs the compactor's cpu, not how many there are.~~ Since
+  [O167](../optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole) a merge
+  rewrites only the pieces its batch and its fragments land in. One whose writes land in every piece still folds
+  them all, in the one pass this fix made.
 
 ## Tests
 

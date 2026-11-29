@@ -682,6 +682,77 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
         }
     }
 
+    /// The key a merge places a write to a partition in pieces by: a sorted partition's sort key, at which
+    /// every intent writes one row and below which every piece's rows begin
+    /// ([O167](../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)).
+    /// A kind never cut into records names `()` and places nothing.
+    type Place: Ord + Clone + std::fmt::Debug;
+
+    /// Where an intent writes in a partition cut into records, or none for a kind that is never cut
+    ///
+    /// # Arguments
+    ///
+    /// * `_intent` - The intent
+    fn place_of(_intent: &Self::Intent) -> Option<Self::Place> {
+        // a partition of one row is never cut, so nothing of it is placed
+        None
+    }
+
+    /// Validate one record of this partition and read its first place alone, or none for a record that
+    /// holds no row (O167)
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record's archived bytes, its checksum verified
+    fn first_place(record: &[u8]) -> Result<Option<Self::Place>, ServerError> {
+        // a record of a kind never cut names no place
+        let _ = record;
+        Ok(None)
+    }
+
+    /// Every place this partition holds a row or a tombstone at, in order: what a fragment writes (O167)
+    fn places(&self) -> Vec<Self::Place> {
+        // a kind never cut places nothing
+        Vec::new()
+    }
+
+    /// Cut this partition at places in ascending order into one more part than there are places: its
+    /// rows before the first, then its rows from each place up to the next (O167)
+    ///
+    /// The default is the partition alone, which a kind never cut is asked for with no places.
+    ///
+    /// # Arguments
+    ///
+    /// * `cuts` - The places to cut at, ascending and distinct
+    fn split_at_places(self, cuts: &[Self::Place]) -> Vec<Self> {
+        // a kind never cut is never asked to cut at a place
+        debug_assert!(cuts.is_empty(), "a partition of a kind never cut was cut at {} places", cuts.len());
+        vec![self]
+    }
+
+    /// Apply intents to this partition alone, as [`IntentReadSupport::apply_intents`] applies them to a
+    /// partition it holds, and hand back what is left of it, or none once it holds nothing
+    ///
+    /// What a merge applies a batch to each piece of a partition in pieces with, once the batch is split by
+    /// the pieces its places land in (O167).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key of the partition the piece is of
+    /// * `intents` - The intents that land in it, in the order they were committed
+    /// * `stats` - The counts of what this compaction has discarded
+    fn apply_alone(self, key: u64, intents: Vec<Self::Intent>, stats: &mut RecoveryStats) -> Option<Self> {
+        // the piece as the one partition a job holds, the intents applied to it as to any
+        let mut loaded = HashMap::with_capacity(1);
+        loaded.insert(key, self);
+        match Self::apply_intents(&mut loaded, key, intents, stats) {
+            // nothing of it is left
+            ShouldPrune::Yes => None,
+            // what is left of it
+            ShouldPrune::No => loaded.remove(&key),
+        }
+    }
+
     /// Get the partition key for a specific intent
     fn partition_key_and_intent(read: &ReadResult) -> Result<(u64, Self::Intent), ServerError>
     where

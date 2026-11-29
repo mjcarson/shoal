@@ -3113,6 +3113,9 @@ where
     /// The intent type to use
     type Intent = UnsortedIntents<T>;
 
+    /// A partition of one row is never cut into records, so a merge places nothing of it (O167)
+    type Place = ();
+
     /// Name the partitions an intent needs loaded before it can be replayed
     ///
     /// # Arguments

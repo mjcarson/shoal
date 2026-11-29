@@ -14,7 +14,9 @@
 //! of four such partitions in turn on a shard whose rows hold one, each get loading every piece of its
 //! partition again, O165's, and `cut`, a cluster of one's backups of four such partitions one after
 //! another, each cutting its group's snapshot, at each wire `PAGE_HOLD_CUT_WIRES` names in turn, `23`
-//! folding a partition in pieces into one record and `24` carrying its pieces, O166's), `PAGE_HOLD_KEEP` (a
+//! folding a partition in pieces into one record and `24` carrying its pieces, O166's, and `merge`, a cluster
+//! of one's merges of one-line updates to such a partition one after another, each side `PAGE_HOLD_MERGE_SIDES`
+//! names in turn, `whole` rewriting every piece and `pieces` only the one the update lands in, O167's), `PAGE_HOLD_KEEP` (a
 //! walk's pages' bytes kept until the gets end), `PAGE_HOLD_PIN` (every thread but the node's own
 //! moved off the shard's cpu), `PAGE_HOLD_SECS` (how long the gets run beside the pages, `8`) and
 //! `PAGE_HOLD_EXCLUDE_CORES` (the physical cores the shard keeps off, which places it: a `taskset`
@@ -998,10 +1000,14 @@ struct Arms {
     /// The record bounds, in KiB
     bounds: Vec<usize>,
     /// The ways the pages are asked: `walk` or `client`, or `get` for a get's loads in their place (O165),
-    /// or `cut` for a cluster's snapshot cuts (O166)
+    /// or `cut` for a cluster's snapshot cuts (O166), or `merge` for a cluster's merges of one-line updates
+    /// (O167)
     paths: Vec<String>,
     /// The wire versions a `cut` arm's cluster activates, an arm each in turn (O166)
     cut_wires: Vec<u8>,
+    /// Whether each `merge` arm in turn rewrites a partition in pieces whole, as before O167, or only the
+    /// pieces its batch lands in
+    merge_whole: Vec<bool>,
     /// Whether a walk's pages' bytes are kept until the gets end
     keep: bool,
     /// Whether every thread but the node's own is moved off the shard's cpu
@@ -1030,6 +1036,9 @@ impl Arms {
             cut_wires: std::env::var("PAGE_HOLD_CUT_WIRES")
                 .map(|list| list.split(',').filter_map(|each| each.trim().parse().ok()).collect())
                 .unwrap_or_else(|_| vec![23, 24, 24, 23]),
+            merge_whole: std::env::var("PAGE_HOLD_MERGE_SIDES")
+                .map(|list| list.split(',').map(|side| side.trim() == "whole").collect())
+                .unwrap_or_else(|_| vec![true, false, false, true]),
             keep: std::env::var("PAGE_HOLD_KEEP").is_ok(),
             pin: std::env::var("PAGE_HOLD_PIN").is_ok(),
             secs: std::env::var("PAGE_HOLD_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(8),
@@ -1577,6 +1586,154 @@ async fn cut_arm(arms: &Arms, mebibytes: usize, kibibytes: usize, wire: u8, at: 
     Ok(())
 }
 
+/// The first of the ports a `merge` arm's cluster of one takes, two an arm, past the cut arms' and under
+/// 32768 (O167)
+const MERGE_PORT_BASE: u16 = 23_851;
+
+/// One `merge` arm: a cluster of one holding a large partition in pieces, the resident cell's gets alone and
+/// then beside merges one after another, each of a batch of one line's update, the middle line's and the last
+/// line's in turn, which a fragment cannot carry, so every merge reads the partition and writes it again
+/// ([O167](../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)):
+/// rewritten whole, as before O167, every piece is read, folded, applied and written again, and in pieces only
+/// the piece the update lands in. Its row says what the merges wrote, kept and took, read from the process's
+/// counters, which nothing else in this binary moves while the arm runs
+///
+/// # Arguments
+///
+/// * `arms` - The run's settings
+/// * `mebibytes` - The partition's size
+/// * `kibibytes` - Its records' bound
+/// * `whole` - Whether its merges rewrite it whole
+/// * `at` - The arm's place in the run, which chooses its ports
+async fn merge_arm(arms: &Arms, mebibytes: usize, kibibytes: usize, whole: bool, at: usize) -> Result<(), TestError> {
+    use shoal::server::conf::Cluster as ClusterConf;
+    use shoal::server::faults::{merge_counts, rewrite_pieces_whole};
+    use shoal::server::replication::ReplicationVerb;
+    use shoal::server::AdminKind;
+    use shoal::shared::protocol::SNAPSHOT_PIECES_WIRE_VERSION;
+    let temp_dir = storage_dir()?;
+    // one shard at the bound, every batch merged, and no archive pass beside the merges
+    let mut conf = conf(&temp_dir, kibibytes << 10, None, mebibytes);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().fragment_max_chain(0).archive_pass_interval(Duration::from_secs(3600));
+    // a cluster of one, its control thread shared on the lowest cpu this process may run on
+    #[allow(clippy::cast_possible_truncation)]
+    let port = MERGE_PORT_BASE + 2 * at as u16;
+    #[allow(clippy::cast_possible_wrap)]
+    let control = affinity(std::process::id() as i32).into_iter().min().unwrap_or(0);
+    let cluster = ClusterConf::default()
+        .bootstrap(true)
+        .control_core(control)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(port)
+        .control_port(port + 1);
+    let conf = conf.cluster(cluster);
+    let (client, pool) = utils::start_with_conf::<HoldsDb>(conf).await?;
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire: SNAPSHOT_PIECES_WIRE_VERSION });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while pool.map().expect("a map").activated_wire < SNAPSHOT_PIECES_WIRE_VERSION {
+        assert!(std::time::Instant::now() < deadline, "the wire was never activated");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // writes admitted once its map places the tablets
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while let Err(error) = write_lines(&client, vec![line("cell", 0, &body("cell"))]).await {
+        assert!(std::time::Instant::now() < deadline, "writes were never admitted: {error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // the large partition and the cell, merged into the archives
+    let lines = mebibytes * (1 << 20) / 420;
+    for chunk in (0..lines).collect::<Vec<_>>().chunks(5_000) {
+        write_lines(&client, chunk.iter().map(|seq| line("big", *seq, &body("big"))).collect()).await?;
+    }
+    write_lines(&client, (0..50).map(|seq| line("cell", seq, &body("cell"))).collect()).await?;
+    let records = tokio::task::block_in_place(|| merge_all(&pool, 2));
+    // the cell resident, its shard found and sampled
+    let client = Arc::new(client);
+    client.send_one(LineGet::new(vec!["cell".to_owned()])).await?;
+    let (shard, cpu) = shard_thread().expect("the shard's thread");
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let sampler = sample(shard, cpu, stop_sampling.clone());
+    // the cell alone
+    let alone_from = now_ns();
+    let alone = time_gets(&client, "cell", 3).await?;
+    let alone_to = now_ns();
+    // then beside merges one after another, each of one line's update, the side's way
+    rewrite_pieces_whole(whole);
+    let counted = merge_counts();
+    let beside_from = now_ns();
+    let gets = tokio::spawn({
+        let (client, secs) = (client.clone(), arms.secs);
+        async move { time_gets(&client, "cell", secs).await }
+    });
+    let until = now_ns() + arms.secs * 1_000_000_000;
+    let mut took_ms: Vec<u64> = Vec::new();
+    let mut updates = 0usize;
+    while now_ns() < until {
+        // the middle line or the last, in turn, updated
+        let seq = if updates % 2 == 0 { lines / 2 } else { lines - 1 };
+        client
+            .send_one(LineUpdate {
+                partition_key: "big".to_owned(),
+                sort_key: format!("{seq:06}"),
+                body: Some(format!("updated {updates}")),
+            })
+            .await?;
+        updates += 1;
+        // merged, timed from its segment's hand off to the merge's end
+        let began = std::time::Instant::now();
+        let before = merge_counts().merges;
+        tokio::task::block_in_place(|| {
+            pool.replication_verb(ReplicationVerb::Rotate).expect("a rotate");
+            pool.replication_verb(ReplicationVerb::Compact).expect("a compaction");
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            while merge_counts().merges == before {
+                assert!(std::time::Instant::now() < deadline, "an update was never merged");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        took_ms.push(u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX));
+    }
+    let beside = gets.await.expect("the gets' task")?;
+    let beside_to = now_ns();
+    let done = merge_counts();
+    rewrite_pieces_whole(false);
+    stop_sampling.store(true, Ordering::Relaxed);
+    let samples = sampler.join().expect("the sampler");
+    // the arm's row: its merges, what each wrote, kept and rewrote, and the cell's gets beside them
+    let merges = (done.merges - counted.merges).max(1);
+    let per = |figure: u64| figure / merges;
+    took_ms.sort_unstable();
+    let median = took_ms.get(took_ms.len() / 2).copied().unwrap_or(0);
+    let side = if whole { "rewritten whole" } else { "in pieces" };
+    let label = format!("{mebibytes} MiB at {kibibytes} KiB, {records} records, merged {side}, shard on cpu {cpu}");
+    println!(
+        "
+| {label} | {merges} merges, median {median} ms | {} KiB written, {} pieces kept, {} rewritten a merge | {} µs, {} µs, {} | {} µs, {} µs | {}, {} in {} s |",
+        per(done.bytes - counted.bytes) >> 10,
+        per(done.kept - counted.kept),
+        per(done.rewritten - counted.rewritten),
+        quantile(&alone, 0.99),
+        quantile(&alone, 1.0),
+        past(&alone, 1_000),
+        quantile(&beside, 0.99),
+        quantile(&beside, 1.0),
+        past(&beside, 1_000),
+        past(&beside, 5_000),
+        arms.secs,
+    );
+    println!("
+{label}, each merge's time in ms: {took_ms:?}");
+    print_slow(&format!("{label}, alone"), &samples, cpu, &alone, &[]);
+    print_foreign(&format!("{label}, alone"), &samples, cpu, alone_from, alone_to);
+    print_slow(&format!("{label}, beside"), &samples, cpu, &beside, &[]);
+    print_foreign(&format!("{label}, beside"), &samples, cpu, beside_from, beside_to);
+    stop(pool).await?;
+    Ok(())
+}
+
 /// The longest a scan's page of one archived partition holds its shard, seen as the tail of a
 /// resident get on the same shard, every get past a millisecond set beside what the shard's thread
 /// was doing over it (item 375; F133's timing, moved here from `bounded_records`)
@@ -1603,6 +1760,13 @@ async fn what_a_large_partitions_page_holds_its_shard_for() -> Result<(), TestEr
                     // a cluster of its own an arm, each on ports of its own
                     for (at, wire) in arms.cut_wires.iter().enumerate() {
                         cut_arm(&arms, *mebibytes, *kibibytes, *wire, at).await?;
+                    }
+                    continue;
+                }
+                if path == "merge" {
+                    // a cluster of its own an arm, each a side, on ports past the cut arms' (O167)
+                    for (at, whole) in arms.merge_whole.iter().enumerate() {
+                        merge_arm(&arms, *mebibytes, *kibibytes, *whole, at).await?;
                     }
                     continue;
                 }

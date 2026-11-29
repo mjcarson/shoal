@@ -93,9 +93,9 @@ intent for more, and the job sets the chain with `set_chain` once the records ar
 
 | Writer | What it does with a large sorted partition |
 | --- | --- |
-| A merge | Cuts it into pieces; a fragment over pieces keeps them |
+| A merge | Cuts it into pieces; a fragment over pieces keeps them. ~~A batch merged rewrites every piece~~ Since [O167](../appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole) a batch merged, with any fragments over the pieces, rewrites only the pieces its writes and their rows land in, found by the pieces' first keys, and keeps the rest where they lie |
 | A snapshot install | Decodes a record past the bound and writes it in pieces. Since [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record) a partition a format 4 file carries in pieces is written as its records, each validated and held in order by `check_pieces`, never decoded; one in more records than its map names is joined and cut again |
-| The archive pass, a partition in pieces with no fragment | Copies its records as they lie, record for record |
+| The archive pass, a partition in pieces with no fragment | Copies its records as they lie, record for record; since O167 only those in the archives it empties, the rest kept where they lie |
 | The archive pass, a chain with fragments | Folds it and writes it in pieces |
 | The archive pass, a whole record past the bound | Decodes it and writes it in pieces. Only a build before F133 wrote one, so old data converges on bounded records as it moves |
 | A rehome | Copies every record in order, base, pieces and fragments |
@@ -164,10 +164,14 @@ whole first.
   the user at X19.
 - **Hold a partition in pieces `Loaded`, as a chain is.** Smaller, but a get of a partition past the
   bound would cost several times its in-place read and more memory. The user chose in place.
-- **Rewrite only the pieces a batch touches.** A merge reads and rewrites every piece of a partition
+- ~~**Rewrite only the pieces a batch touches.** A merge reads and rewrites every piece of a partition
   it merges whole, as it did the one record. Writing only what changed would cut write amplification
   for a very large partition further, but the merge would have to find each intent's piece by its sort
-  key, which the map does not hold. Filed as O167.
+  key, which the map does not hold. Filed as O167.~~ Taken by
+  [O167](../appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole),
+  with no key in the map: a write lands in the last piece whose first key is at or before its own, so a merge
+  reads a piece's first key only where its search needs it, about log2 of the records for each piece a batch
+  lands in.
 - **Widen the index page's slot for a larger piece count.** A slot holds a 28 byte entry and has one
   spare byte. A page of a new format would read old pages by version, and the limit it raises,
   128 MiB at the default bound, is past what any partition here holds. Filed as O164. ~~Rejected.~~
@@ -189,6 +193,9 @@ whole first.
   the same shard waits a piece for each queue its path wakes, a few pieces at most, not the whole partition.
 - **A get whose partition is resident in rows deserializes every piece in one call** when it merges them
   under its resident rows (`decode_read`), each piece checked by the loader already (O201).
+- **A merge keeps the pieces its batch does not touch where they lie** (O167), so a partition rewritten in
+  some pieces lies over several archives until a pass moves them, and the small pieces deletes leave stay
+  until its records pass twice what its bytes need, when it is rewritten whole.
 - **A partition in pieces with fragments over it is folded for a get**, deserialized and serialized
   once on the loader and decoded on the loop, as an F61 chain is. Its next merge ends the fragments.
 - ~~**A snapshot cut and an export fold a partition in pieces whole**, where a whole record was read as
@@ -243,6 +250,11 @@ whole first.
   poll. A loader that checked them all in one poll, or yielded only its queue, would hold the shard
   for the whole partition again: `yield_task_queue_now` keeps the queue active, so the reactor waits
   for its 100 ms preemption.
+- **A merge places every write in the last piece whose first key is at or before its own** (O167), the base
+  before every one, so a rewritten piece's rows stay between its first key and the next piece's, and **a piece it
+  keeps is never changed**: a merge that would change a piece reads it. A condition judged in its piece is judged
+  on the whole only while a condition reads its own row and no other. A chain is named in its pieces' order whatever
+  archives and offsets they lie at, and every reader takes it in that order, never sorted by offset.
 - **A fold of a chain is one pass over its partition** (`IntentReadSupport::fold_all`), and a join builds its
   tree once. A loop of `fold` over a chain's records walks the whole partition once a record, so a merge of a
   partition in hundreds of pieces walked it hundreds of times
@@ -322,6 +334,20 @@ The run's records are under `target/lab/f133/`, which is not committed.
 | `bounded_records::a_piece_that_fails_its_check_is_refused_by_name` | A piece that verifies its checksum and fails its check is answered as the pieces before it, or the partition beside it stops reading (O165) |
 | `partitions::tests::a_checked_record_becomes_an_archive_only_of_its_own_type` | A record checked as one type becomes an archive of another, or one that did not validate becomes an archive (O165) |
 | `page_holds::what_a_large_partitions_page_holds_its_shard_for` with `PAGE_HOLD_PATHS=get` (ignored) | O165's timing, a get's loads of 64 MiB partitions beside a resident get |
+| `pieces::tests::every_place_lands_in_its_piece_within_its_reads` | Over 400 seeds of 2 to 945 records, a place lands in another piece than the last whose first key is at or before it, or the search reads past log2 of the records for each piece a place lands in ([O167](../appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)) |
+| `pieces::tests::an_append_reads_the_logarithm_of_its_pieces` | One write past the end of 85 records reads other than seven pieces (O167) |
+| `pieces::tests::a_cut_fragments_parts_land_in_the_pieces_its_places_do` | A fragment cut at the read pieces' first keys has a part land in another piece than its rows do (O167) |
+| `pieces::tests::pieces_no_cut_wrote_are_refused` | A piece with no row, or first keys that fall, are placed in rather than merged whole (O167) |
+| `partitions::tests::a_batch_applied_piece_by_piece_leaves_what_it_leaves_whole` | Over 119 seeds of inserts, deletes, updates and conditions before, between and past the pieces, applied piece by piece, the pieces hold other rows than the batch applied whole, or a piece a row outside its range (O167) |
+| `partitions::tests::a_records_first_key_and_a_cut_at_keys_agree_with_its_rows` | A record's first key read from its archive, or a cut at keys, disagrees with its rows (O167) |
+| `bounded_records::a_merge_rewrites_only_the_pieces_its_batch_lands_in` | An update of one line rewrites other pieces than its own, or of the first and last lines other than the base and the last piece; with the whole path forced it keeps none (O167) |
+| `bounded_records::a_full_chain_over_pieces_rewrites_the_pieces_its_fragments_touch` | A full chain of fragments appended past the end, merged, rewrites more than the last piece (O167) |
+| `bounded_records::a_merge_drops_emptied_pieces_and_rewrites_a_thinned_partition_whole` | Deletes that empty pieces, the base among them, keep no other piece, or a partition thinned to a quarter keeps its small pieces (O167) |
+| `bounded_records::a_conditional_write_is_judged_in_its_piece` | On a cluster of one, an insert expecting no row between two others, or one refused where a row is, merged in its piece reads back otherwise than it was judged (O167) |
+| `bounded_records::a_partition_over_several_archives_cuts_and_digests_as_it_does_whole` | A partition whose merge kept and rewrote pieces cuts or digests otherwise than the same rows in one record (O167) |
+| `bounded_records::a_pass_moves_only_the_pieces_in_its_archives` | A pass of an archive moves a piece lying in another, or leaves a piece behind (O167) |
+| `bounded_records::a_rehome_moves_every_record_of_a_partition_in_pieces` | Since O167 its partitions lie over two archives as the rehome moves them |
+| `page_holds::what_a_large_partitions_page_holds_its_shard_for` with `PAGE_HOLD_PATHS=merge` (ignored) | O167's timing, merges of one-line updates to a 64 MiB partition in pieces beside a resident get, whole and in pieces |
 
 ## Related
 

@@ -1731,6 +1731,16 @@ cargo test -p shoal --test bounded_records -- a_backup_carries_a_partition_in_pi
     a_backup_below_wire_24_folds_and_its_restore_cuts_again an_export_carries_a_partition_in_pieces
 PAGE_HOLD_PATHS=cut PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o166 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc \
     MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
+# and a merge rewrites only the pieces its batch and its fragments land in, keeping the rest where they lie (O167): a write
+# lands in the last piece whose first key is at or before its own, found by a search that reads a piece only where its places
+# span it (`fs/pieces.rs`), and a chain that would not hold (`pieces_hold`) is rewritten whole; an archive pass moves only a
+# chain's pieces in the archives it empties. The fixture's `FieldsRecords` answers `most_runs`, and `faults::rewrite_pieces_whole`
+# forces the old path, which `PAGE_HOLD_PATHS=merge` measures beside the new one (PAGE_HOLD_MERGE_SIDES, whole,pieces,pieces,whole)
+cargo test -p shoal-core --lib -- pieces:: a_batch_applied_piece_by_piece a_records_first_key_and_a_cut_at_keys
+cargo test -p shoal --test bounded_records -- a_merge_rewrites_only a_full_chain_over_pieces a_merge_drops_emptied \
+    a_conditional_write_is_judged a_partition_over_several_archives a_pass_moves_only
+PAGE_HOLD_PATHS=merge PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o167 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc \
+    MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
 # a walked record handed out from its read buffer (F134, O162): every walk reads its archives into heap buffers its page
 # carries across threads (`read_run_shared`, `read_record_shared`, the fork's `read_into_at`), a record whose every row is
 # live handed out where its read put it (`RecordBytes`), and a page drawing its reads in whole blocks and copy room only
@@ -2867,6 +2877,13 @@ go through `shoal`.**
     before** (`index::page::next_offset`), so never write anything between two pieces of a partition nor change
     `ARCHIVE_RECORD_ALIGN` or `RECORD_PREFIX_LEN` without a page format of its own, and **no cluster node cuts a
     partition past 128 records before wire 23 is activated** (`ArchiveMap::base_records`). Since
+    [O167](docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)
+    a merge rewrites only the pieces its batch and its fragments land in and keeps the rest where they lie, and a pass
+    moves only a chain's pieces in the archives it empties: **a write lands in the last piece whose first key is at or
+    before its own**, so **a piece's rows stay between its first key and the next piece's and a kept piece is never
+    changed**, and **a chain is named in its pieces' order whatever archives and offsets they lie at**, which every
+    reader takes it in, never sorted by offset. A condition judged in its piece is judged on the whole only while a
+    condition reads its own row and no other. Since
     [Resolved #392](docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md) a walk page's view is
     `ArchiveMap::scan_walk`, whose cursors read the map's runs sixteen pages ahead into a scans' cache of the index's
     own (`PagedIndex::scan_cache`, `scan_cache_bytes`), apart from the point lookups' cache: **every read a scan's page

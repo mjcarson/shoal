@@ -3997,6 +3997,59 @@ where
     /// The intent type to use
     type Intent = SortedIntents<T>;
 
+    /// A write lands at its row's sort key, and each piece of a partition in pieces holds the rows from its
+    /// first sort key up to the next piece's
+    /// ([O167](../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+    type Place = T::Sort;
+
+    /// The sort key an intent writes at: every sorted intent writes one row
+    ///
+    /// # Arguments
+    ///
+    /// * `intent` - The intent
+    fn place_of(intent: &Self::Intent) -> Option<Self::Place> {
+        Some(match intent {
+            // an insert writes its row's sort key
+            SortedIntents::Insert(row) => row.get_sort(),
+            // a delete and an update name theirs
+            SortedIntents::Delete { sort_key, .. } => sort_key.clone(),
+            SortedIntents::Update(update) => update.sort_key.clone(),
+            // a conditional write judges and writes the row at its write's key alone
+            SortedIntents::Conditional(conditional) => conditional.write.sort_key(),
+        })
+    }
+
+    /// A record's first sort key, the record validated and that key alone deserialized
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record's archived bytes, its checksum verified
+    fn first_place(record: &[u8]) -> Result<Option<Self::Place>, ServerError> {
+        // validated as a partition, its keys archived as they order
+        let archived = <Self as RkyvSupport>::access(record)?;
+        match archived.rows.keys().next() {
+            // the first key read out of its archive
+            Some(first) => Ok(Some(rkyv::deserialize::<T::Sort, rkyv::rancor::Error>(first)?)),
+            // a record with no row has no first key
+            None => Ok(None),
+        }
+    }
+
+    /// Every sort key this partition holds a row or a tombstone at, ascending
+    fn places(&self) -> Vec<Self::Place> {
+        // the tree's keys in order
+        self.rows.keys().cloned().collect()
+    }
+
+    /// Cut this partition at sort keys, moving no row
+    ///
+    /// # Arguments
+    ///
+    /// * `cuts` - The keys to cut at, ascending and distinct
+    fn split_at_places(self, cuts: &[Self::Place]) -> Vec<Self> {
+        self.split_at_keys(cuts)
+    }
+
     /// Name the partitions an intent needs loaded before it can be replayed
     ///
     /// # Arguments

@@ -324,7 +324,8 @@ async fn a_partition_past_the_bound_is_written_in_bounded_records() -> Result<()
     assert!(big.records().all(|record| record.size <= BOUND), "{big:?}");
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
     assert_reads(&client, &model, "big", "with a fragment over its pieces").await?;
-    // an update rewrites the partition whole, in fresh pieces, which ends its chain
+    // an update ends its chain: its fragment's rows and the update merged into the pieces they land in,
+    // which this fragment's spread writes make every piece (O167)
     let target = model["big"].keys().nth(300).cloned().expect("a line");
     client
         .send_one(LineUpdate {
@@ -342,7 +343,7 @@ async fn a_partition_past_the_bound_is_written_in_bounded_records() -> Result<()
     assert!(big.base_records().all(|record| record.size <= BOUND), "{big:?}");
     // and it all reads back after another restart, as written
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
-    assert_reads(&client, &model, "big", "rewritten whole").await?;
+    assert_reads(&client, &model, "big", "its chain merged").await?;
     assert_reads(&client, &model, "small", "beside it").await?;
     stop(pool).await?;
     Ok(())
@@ -672,8 +673,8 @@ async fn a_partition_in_pieces_cuts_and_digests_as_it_does_whole() -> Result<(),
     Ok(())
 }
 
-/// A rehome to fewer executors copies every record of a partition in pieces, and it reads back whole
-/// from the executor it moved to (F133)
+/// A rehome to fewer executors copies every record of a partition in pieces, its pieces over two archives
+/// once a merge rewrote one of them (O167), and it reads back whole from the executor it moved to (F133)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rehome_moves_every_record_of_a_partition_in_pieces() -> Result<(), TestError> {
     let temp_dir = utils::test_dir();
@@ -691,8 +692,18 @@ async fn a_rehome_moves_every_record_of_a_partition_in_pieces() -> Result<(), Te
         write_lines(&client, &mut model, lines).await?;
     }
     stop(pool).await?;
-    // a start at four merges them in pieces, and one at two rehomes the vanished executors' records
+    // a start at four merges them in pieces
     cycle(&at_cores(4)).await?;
+    // and a line of each updated, so the next start's merge rewrites its piece alone and each partition
+    // lies over two archives (O167)
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(at_cores(4)).await?;
+    for doc in &docs {
+        let middle = model[doc].keys().nth(200).cloned().expect("a line");
+        update_line(&client, &mut model, doc, &middle, "updated").await?;
+    }
+    stop(pool).await?;
+    cycle(&at_cores(4)).await?;
+    // then one at two rehomes the vanished executors' records
     let (client, pool) = utils::start_with_conf::<PiecesDb>(at_cores(2)).await?;
     assert!(pool.rehome().is_some(), "the start at two executors ran no rehome");
     for doc in &docs {
@@ -1251,6 +1262,379 @@ async fn an_export_carries_a_partition_in_pieces() -> Result<(), TestError> {
     assert_reads(&client, &model, "huge", "restored from an export's pieces").await?;
     assert_lines(&client, &model, "small").await?;
     drop(client);
+    stop(pool).await?;
+    Ok(())
+}
+
+/// The places among a chain's base and pieces of every record it still names where an earlier chain of
+/// the same partition named it: the pieces a merge kept where they lay
+/// ([O167](../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+///
+/// # Arguments
+///
+/// * `before` - The earlier chain
+/// * `after` - The chain now
+fn kept_of(before: &ChainEntry, after: &ChainEntry) -> Vec<usize> {
+    let old: Vec<(shoal::uuid::Uuid, u64, usize)> =
+        before.base_records().map(|record| (record.archive, record.offset, record.size)).collect();
+    after
+        .base_records()
+        .enumerate()
+        .filter(|(_, record)| old.contains(&(record.archive, record.offset, record.size)))
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Update one line of a document, and hold it in the model
+///
+/// # Arguments
+///
+/// * `client` - The client to write through
+/// * `model` - What the table holds
+/// * `doc` - The document
+/// * `seq` - The line's sort key
+/// * `body` - What it holds now
+async fn update_line(client: &Client, model: &mut Model, doc: &str, seq: &str, body: &str) -> Result<(), TestError> {
+    client
+        .send_one(LineUpdate {
+            partition_key: doc.to_owned(),
+            sort_key: seq.to_owned(),
+            body: Some(body.to_owned()),
+        })
+        .await?;
+    model.get_mut(doc).expect("the document").insert(seq.to_owned(), body.to_owned());
+    Ok(())
+}
+
+/// Delete lines of a document a hundred to a bundle, and take them out of the model
+///
+/// # Arguments
+///
+/// * `client` - The client to write through
+/// * `model` - What the table holds
+/// * `doc` - The document
+/// * `seqs` - The lines' sort keys
+async fn delete_lines(client: &Client, model: &mut Model, doc: &str, seqs: &[String]) -> Result<(), TestError> {
+    for chunk in seqs.chunks(100) {
+        let mut query = client.query();
+        for seq in chunk {
+            query = query.add(LineDelete::new(doc.to_owned(), seq.clone()));
+            model.get_mut(doc).expect("the document").remove(seq);
+        }
+        let mut stream = client.send(query).await?;
+        while stream.next().await?.is_some() {}
+    }
+    Ok(())
+}
+
+/// A document of 2,000 lines written in pieces, merged by the next start
+///
+/// # Arguments
+///
+/// * `conf` - The node's settings
+/// * `model` - What the table holds
+async fn write_big(conf: &Conf, model: &mut Model) -> Result<(), TestError> {
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    let lines = (0..2000).map(|seq| line("big", seq * 2, &body("first"))).collect();
+    write_lines(&client, model, lines).await?;
+    stop(pool).await?;
+    cycle(conf).await
+}
+
+/// A merge of a batch a fragment cannot carry rewrites only the pieces its writes land in and keeps every
+/// other piece's record where it lay: an update of one line in the middle rewrites that line's piece, and
+/// updates of the first and the last lines the base and the last piece, and every line reads back by a
+/// get, an exists and a scan's page after restarts
+/// ([O167](../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_rewrites_only_the_pieces_its_batch_lands_in() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir, BOUND);
+    let mut model = Model::new();
+    write_big(&conf, &mut model).await?;
+    let before = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    let records = 1 + before.pieces.len();
+    assert!(records >= 8 && before.fragments.is_empty(), "{before:?}");
+    // one line in the middle updated, merged by the next start
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    let middle = model["big"].keys().nth(1000).cloned().expect("a line");
+    update_line(&client, &mut model, "big", &middle, "updated").await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    let after = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    assert!(after.fragments.is_empty(), "{after:?}");
+    assert_eq!(1 + after.pieces.len(), records, "the rewritten piece holds the rows it held: {after:?}");
+    let kept = kept_of(&before, &after);
+    assert_eq!(kept.len(), records - 1, "every piece but the updated line's was kept where it lay: {after:?}");
+    assert!(after.base_records().all(|record| record.size <= BOUND), "{after:?}");
+    // read back in place and by a scan's page, the kept pieces and the new one together
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    assert_reads(&client, &model, "big", "rewritten in one piece").await?;
+    let (rows, sizes) = walked_lines(&scan_page(&pool, "big"), "big");
+    assert_eq!(rows, held_lines(&model, "big"), "a scan's page of kept and rewritten pieces");
+    assert_eq!(sizes.len(), records);
+    // the first line and the last updated: the base and the last piece rewritten, the rest kept
+    let first = model["big"].keys().next().cloned().expect("a line");
+    let last = model["big"].keys().next_back().cloned().expect("a line");
+    update_line(&client, &mut model, "big", &first, "first updated").await?;
+    update_line(&client, &mut model, "big", &last, "last updated").await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    let again = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    let kept = kept_of(&after, &again);
+    assert_eq!(kept, (1..records - 1).collect::<Vec<_>>(), "the base and the last piece were rewritten alone: {again:?}");
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    assert_reads(&client, &model, "big", "its base and last piece rewritten").await?;
+    let (rows, _) = walked_lines(&scan_page(&pool, "big"), "big");
+    assert_eq!(rows, held_lines(&model, "big"));
+    stop(pool).await?;
+    Ok(())
+}
+
+/// A chain of fragments over pieces that fills merges its fragments' rows and its batch into the pieces
+/// they land in alone: lines appended past the last, three batches as fragments and a fourth merged, rewrite
+/// the last piece and keep every other where it lay (O167)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_chain_over_pieces_rewrites_the_pieces_its_fragments_touch() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir, BOUND);
+    let mut model = Model::new();
+    write_big(&conf, &mut model).await?;
+    let before = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    let records = 1 + before.pieces.len();
+    // three batches past the last line are fragments, the chain's three, and a fourth merges it
+    for round in 0..4usize {
+        let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+        let lines = (0..20).map(|at| line("big", 4000 + round * 40 + at * 2, &body("appended"))).collect();
+        write_lines(&client, &mut model, lines).await?;
+        stop(pool).await?;
+        cycle(&conf).await?;
+        let now = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+        if round < 3 {
+            assert_eq!(now.fragments.len(), round + 1, "round {round} was written as a fragment: {now:?}");
+            assert_eq!(now.pieces, before.pieces, "a fragment keeps the pieces it lies over");
+        }
+    }
+    let after = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    assert!(after.fragments.is_empty(), "the full chain was merged: {after:?}");
+    assert_eq!(kept_of(&before, &after), (0..records - 1).collect::<Vec<_>>(), "only the last piece was rewritten: {after:?}");
+    assert!(after.base_records().all(|record| record.size <= BOUND), "{after:?}");
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    assert_reads(&client, &model, "big", "its fragments merged into its last piece").await?;
+    stop(pool).await?;
+    Ok(())
+}
+
+/// A merge drops a piece its deletes emptied, the base among them, and rewrites a partition whole once
+/// its deletes thinned it into more records than its bytes need: the next piece is the base, every piece
+/// nothing touched is kept, and every line reads back (O167)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_drops_emptied_pieces_and_rewrites_a_thinned_partition_whole() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // no pass, which would move the pieces its deletes leave alone out of their sparse archive
+    let mut conf = conf(&temp_dir, BOUND);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().archive_pass_live_percent(1);
+    let mut model = Model::new();
+    write_big(&conf, &mut model).await?;
+    let before = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    let records = 1 + before.pieces.len();
+    // the first quarter of the lines and a stretch in the middle deleted, with an update, which a
+    // fragment cannot carry, so the batch is merged
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    let held: Vec<String> = model["big"].keys().cloned().collect();
+    let gone: Vec<String> = held[..500].iter().chain(held[900..1300].iter()).cloned().collect();
+    delete_lines(&client, &mut model, "big", &gone).await?;
+    update_line(&client, &mut model, "big", &held[1500], "updated").await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    let after = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    assert!(after.fragments.is_empty(), "{after:?}");
+    assert!(1 + after.pieces.len() < records, "emptied pieces left the chain: {} of {records}", 1 + after.pieces.len());
+    assert_ne!(after.base, before.base, "the base was emptied and another record is the base");
+    let kept = kept_of(&before, &after);
+    assert!(kept.len() >= records / 3, "the pieces nothing touched were kept: {kept:?} of {after:?}");
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    assert_reads(&client, &model, "big", "its emptied pieces dropped").await?;
+    // three lines in four of what is left deleted throughout: every piece thinned to a quarter, more
+    // records than its bytes need, so it is rewritten whole and cut again
+    let held: Vec<String> = model["big"].keys().cloned().collect();
+    let gone: Vec<String> = held.iter().enumerate().filter(|(at, _)| at % 4 != 0).map(|(_, seq)| seq.clone()).collect();
+    delete_lines(&client, &mut model, "big", &gone).await?;
+    update_line(&client, &mut model, "big", &held[0], "updated again").await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    let thinned = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    assert!(kept_of(&after, &thinned).is_empty(), "a thinned partition is rewritten whole: {thinned:?}");
+    let bytes: usize = thinned.base_records().map(|record| record.size).sum();
+    assert!(1 + thinned.pieces.len() <= bytes.div_ceil(BOUND) + 1, "and cut again at the bound: {thinned:?}");
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf).await?;
+    assert_reads(&client, &model, "big", "rewritten whole once thinned").await?;
+    stop(pool).await?;
+    Ok(())
+}
+
+/// The ports of the cluster of one the conditional row starts, under 32768 (O167)
+const CONDITIONAL_PORTS: (u16, u16) = (23_803, 23_804);
+
+/// The most runs of records written back to back any partition's base and pieces lie in on a node
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn most_runs(pool: &ShoalPool<PiecesDb>) -> Result<u64, TestError> {
+    use shoal::server::replication::ReplicationVerb;
+    let mut most = 0;
+    for answer in pool.replication_verb(ReplicationVerb::FieldsRecords { table: TableId::of("Line") })? {
+        let answer = answer.expect("a shard reads its map");
+        most = most.max(answer["most_runs"].as_u64().unwrap_or(0));
+    }
+    Ok(most)
+}
+
+/// Seal a cluster node's WAL segments and merge them until some partition's base and pieces lie in more
+/// than one run of records written back to back, as a merge that kept some pieces where they lay leaves
+/// them (O167)
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn merged_in_pieces(pool: &ShoalPool<PiecesDb>) -> Result<(), TestError> {
+    use shoal::server::replication::ReplicationVerb;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        pool.replication_verb(ReplicationVerb::Rotate)?;
+        pool.replication_verb(ReplicationVerb::Compact)?;
+        std::thread::sleep(Duration::from_millis(500));
+        if most_runs(pool)? > 1 {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "no merge kept a piece where it lay");
+    }
+}
+
+/// A conditional write a cluster's log carries is judged at its merge against the piece its row lands in,
+/// which holds every row from that piece's first sort key up to the next piece's: an insert expecting no
+/// row between two others is applied and one expecting none where a row is stays refused, merged into
+/// their pieces with every other piece kept where it lay (O167)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conditional_write_is_judged_in_its_piece() -> Result<(), TestError> {
+    use shoal::shared::protocol::SNAPSHOT_PIECES_WIRE_VERSION;
+    use shoal::shared::queries::{ConditionRefusal, ConditionalInsert};
+    let temp_dir = utils::test_dir();
+    let conf = cluster_conf(&temp_dir, BOUND, CONDITIONAL_PORTS);
+    let (client, pool) = cluster_of_one(conf, SNAPSHOT_PIECES_WIRE_VERSION).await?;
+    let mut model = Model::new();
+    fill(&client, &pool, &mut model).await?;
+    assert_eq!(most_runs(&pool)?, 1, "the partition was merged whole, its records back to back");
+    // a line between two others is absent, and one that is there is not
+    let absent = line("huge", 1001, "held");
+    client.send_one(absent.clone().if_absent()).await?;
+    model.get_mut("huge").expect("the document").insert(absent.seq.clone(), absent.body.clone());
+    let present = line("huge", 1600, "clobbered");
+    match client.send_one(present.if_absent()).await {
+        Err(shoal::client::Errors::Refused { reason, .. }) => assert_eq!(reason, ConditionRefusal::RowExists),
+        other => panic!("an insert over a line was not refused: {other:?}"),
+    }
+    // merged into their pieces, and every line as the model holds it
+    tokio::task::block_in_place(|| merged_in_pieces(&pool))?;
+    assert_reads(&client, &model, "huge", "its conditions merged in their pieces").await?;
+    drop(client);
+    stop(pool).await?;
+    Ok(())
+}
+
+/// A partition whose pieces a merge kept and rewrote lies in several archives, and cuts and digests as the
+/// same rows written in one record do, every piece read through the cut's own handles (O167)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_over_several_archives_cuts_and_digests_as_it_does_whole() -> Result<(), TestError> {
+    let mut seen = Vec::new();
+    for bound in [BOUND, 1 << 30] {
+        let temp_dir = utils::test_dir();
+        let conf = conf(&temp_dir, bound);
+        let mut model = Model::new();
+        write_big(&conf, &mut model).await?;
+        let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+        let middle = model["big"].keys().nth(1000).cloned().expect("a line");
+        update_line(&client, &mut model, "big", &middle, "updated").await?;
+        stop(pool).await?;
+        cycle(&conf).await?;
+        let chain = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+        let archives: std::collections::HashSet<_> = chain.base_records().map(|record| record.archive).collect();
+        assert_eq!(archives.len() > 1, bound == BOUND, "{chain:?}");
+        let (_client, pool) = utils::start_with_conf::<PiecesDb>(conf).await?;
+        seen.push(cuts_and_digest(&pool)?);
+        stop(pool).await?;
+    }
+    assert_eq!(seen[0], seen[1], "over several archives against one record");
+    Ok(())
+}
+
+/// An archive pass moves only a partition's pieces that lie in an archive it empties, keeping the pieces
+/// elsewhere where they lie: after a merge rewrote one piece into a newer archive, a pass of the older one
+/// moves every other piece and leaves the rewritten one where it was written (O167)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_moves_only_the_pieces_in_its_archives() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // every batch merged, and a pass that leaves alone any archive with a live record until it is asked
+    let at = |live_percent: u8| {
+        let mut conf = conf(&temp_dir, BOUND);
+        let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+        *throughput = throughput.clone().fragment_max_chain(0).archive_pass_live_percent(live_percent);
+        conf
+    };
+    let (held, passing) = (at(1), at(50));
+    let mut model = Model::new();
+    let fillers = |tag: &str| -> Vec<Line> {
+        (0..150)
+            .flat_map(|doc| (0..30).map(move |seq| (doc, seq)))
+            .map(|(doc, seq)| line(&format!("filler-{doc:03}"), seq, &body(tag)))
+            .collect()
+    };
+    // the document and the fillers in one archive
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(held.clone()).await?;
+    let lines = (0..2000).map(|seq| line("big", seq * 2, &body("first"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    write_lines(&client, &mut model, fillers("one")).await?;
+    stop(pool).await?;
+    cycle(&held).await?;
+    let before = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    let old = before.base.archive;
+    assert!(before.base_records().all(|record| record.archive == old), "{before:?}");
+    // one line updated and the fillers written again, so the old archive holds the document's other
+    // pieces and little else live
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(held.clone()).await?;
+    let middle = model["big"].keys().nth(1000).cloned().expect("a line");
+    update_line(&client, &mut model, "big", &middle, "updated").await?;
+    write_lines(&client, &mut model, fillers("two")).await?;
+    stop(pool).await?;
+    cycle(&held).await?;
+    let merged = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    let kept = kept_of(&before, &merged);
+    assert_eq!(kept.len(), merged.base_records().count() - 1, "one piece rewritten: {merged:?}");
+    let rewritten = *merged
+        .base_records()
+        .enumerate()
+        .find(|(at, _)| !kept.contains(at))
+        .map(|(_, record)| record)
+        .expect("a rewritten piece");
+    assert_ne!(rewritten.archive, old);
+    // a pass of the old archive moves the kept pieces and leaves the rewritten one where it lies
+    let mut moved = None;
+    for _ in 0..6 {
+        cycle(&passing).await?;
+        let now = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+        if now.base_records().all(|record| record.archive != old) {
+            moved = Some(now);
+            break;
+        }
+    }
+    let moved = moved.expect("no pass emptied the old archive");
+    assert!(moved.base_records().any(|record| *record == rewritten), "the rewritten piece moved: {moved:?}");
+    let sizes = |chain: &ChainEntry| chain.base_records().map(|record| record.size).collect::<Vec<_>>();
+    assert_eq!(sizes(&moved), sizes(&merged), "every piece moved as it lay");
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(passing).await?;
+    assert_reads(&client, &model, "big", "its pieces moved by a pass").await?;
     stop(pool).await?;
     Ok(())
 }

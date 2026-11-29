@@ -1973,6 +1973,33 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         pieces
     }
 
+    /// Cut this partition at sort keys into one more part than there are keys: its rows before the
+    /// first key, then its rows from each key up to the next, a part with no row an empty partition
+    ///
+    /// What a merge splits a fragment over a partition in pieces by, each part folded into the piece
+    /// it lands in
+    /// ([O167](../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)).
+    /// Nothing is copied: the tree is split at each key from the last.
+    ///
+    /// # Arguments
+    ///
+    /// * `cuts` - The keys to cut at, ascending and distinct
+    #[must_use]
+    pub fn split_at_keys(mut self, cuts: &[T::Sort]) -> Vec<Self> {
+        debug_assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]), "cuts are ascending and distinct");
+        // the tree split at each cut from the last, so every split moves only the rows past it
+        let mut parts = Vec::with_capacity(cuts.len() + 1);
+        for cut in cuts.iter().rev() {
+            let tail = self.rows.split_off(cut);
+            parts.push(Self::of_rows(self.key, tail, self.check_disk));
+        }
+        let rest = std::mem::take(&mut self.rows);
+        parts.push(Self::of_rows(self.key, rest, self.check_disk));
+        // in sort order, the rows before the first cut first
+        parts.reverse();
+        parts
+    }
+
     /// Cut this partition in two at its middle row, the lower half first; a partition of one row
     /// or none is itself and an empty partition
     #[must_use]
@@ -5349,6 +5376,107 @@ mod tests {
         assert_eq!(live(&low).len(), 2);
         let (low, high) = partition_of(&["a"]).halve();
         assert_eq!((live(&low).len(), live(&high).len()), (1, 0));
+    }
+
+    #[test]
+    /// A batch split by the pieces its writes land in and applied piece by piece leaves the rows it leaves
+    /// applied to the whole partition, and every piece's rows still lie between its first key and the next
+    /// piece's: inserts before every piece, between pieces and past the last, deletes that empty a piece,
+    /// updates of rows there and not, and conditions that hold and are refused
+    /// ([O167](../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+    fn a_batch_applied_piece_by_piece_leaves_what_it_leaves_whole() {
+        for seed in 1..120u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            // a partition of rows at every other key, cut into pieces of a few rows each
+            let rows = 20 + (next() % 120) as usize;
+            let of_rows = || {
+                let mut partition = SortedPartition::<TestRow>::new(0);
+                for row in 0..rows {
+                    partition.insert(written(&format!("k{:04}", row * 2), "old"));
+                }
+                partition
+            };
+            let partition = of_rows();
+            let pieces = of_rows().split_records(1 + (next() % 4096) as usize);
+            let firsts: Vec<String> = pieces
+                .iter()
+                .skip(1)
+                .map(|piece| piece.rows.keys().next().expect("a piece holds a row").clone())
+                .collect();
+            // a batch at keys before every row, between rows, on rows and past the last
+            let batch: Vec<SortedIntents<TestRow>> = (0..1 + next() % 40)
+                .map(|at| {
+                    let key = match next() % 4 {
+                        0 => format!("a{at}"),
+                        1 => format!("k{:04}", next() % (rows as u64 * 2)),
+                        2 => format!("k{:04}", (next() % rows as u64) * 2),
+                        _ => format!("z{at}"),
+                    };
+                    let write = SortedWrite::Update(update_for(&key));
+                    match next() % 6 {
+                        0 => SortedIntents::insert(written(&key, &format!("new{at}"))),
+                        1 => SortedIntents::delete(0, key),
+                        2 => SortedIntents::Update(update_for(&key)),
+                        3 => SortedIntents::Conditional(SortedConditional { condition: WriteCondition::Absent, write: SortedWrite::Insert { key: 0, row: written(&key, "absent") } }),
+                        4 => SortedIntents::Conditional(SortedConditional { condition: WriteCondition::Matches("old".to_owned()), write }),
+                        _ => SortedIntents::Conditional(SortedConditional { condition: WriteCondition::Matches("old".to_owned()), write: SortedWrite::Delete { partition_key: 0, sort_key: key } }),
+                    }
+                })
+                .collect();
+            // the oracle: the batch applied to the whole partition
+            let mut whole = HashMap::from([(0u64, partition)]);
+            let mut stats = RecoveryStats::default();
+            SortedPartition::<TestRow>::apply_intents(&mut whole, 0, clone_batch(&batch), &mut stats);
+            let expected = whole.get(&0).map(live).unwrap_or_default();
+            // the batch split by the last piece whose first key is at or before each write's
+            let mut batches: Vec<Vec<SortedIntents<TestRow>>> = pieces.iter().map(|_| Vec::new()).collect();
+            for intent in batch {
+                let place = <SortedPartition<TestRow> as IntentReadSupport<TestRow>>::place_of(&intent).expect("a place");
+                batches[firsts.partition_point(|first| *first <= place)].push(intent);
+            }
+            // each piece applied alone, an emptied one dropped
+            let mut stats = RecoveryStats::default();
+            let mut left = Vec::new();
+            for (at, (piece, batch)) in pieces.into_iter().zip(batches).enumerate() {
+                let Some(piece) = piece.apply_alone(0, batch, &mut stats) else {
+                    continue;
+                };
+                // its rows still between its first key and the next piece's
+                let low = at.checked_sub(1).map(|before| firsts[before].as_str());
+                let high = firsts.get(at).map(String::as_str);
+                assert!(
+                    piece.rows.keys().all(|key| low.is_none_or(|low| key.as_str() >= low) && high.is_none_or(|high| key.as_str() < high)),
+                    "seed {seed}: piece {at} holds a row outside its range"
+                );
+                left.push(piece);
+            }
+            let joined = SortedPartition::join(left).map(|joined| live(&joined)).unwrap_or_default();
+            assert_eq!(joined, expected, "seed {seed}: the pieces hold other rows than the whole does");
+        }
+    }
+
+    #[test]
+    /// A record's first sort key read from its archive alone, and a partition cut at sort keys, agree with
+    /// its rows: every row in exactly one part, each part's rows from its key up to the next (O167)
+    fn a_records_first_key_and_a_cut_at_keys_agree_with_its_rows() {
+        let partition = partition_of(&["b", "d", "f", "h", "j"]);
+        let bytes = RkyvSupport::serialize(&partition).expect("archived");
+        let first = <SortedPartition<TestRow> as IntentReadSupport<TestRow>>::first_place(&bytes).expect("validated");
+        assert_eq!(first.as_deref(), Some("b"));
+        let empty = RkyvSupport::serialize(&SortedPartition::<TestRow>::new(0)).expect("archived");
+        assert_eq!(<SortedPartition<TestRow> as IntentReadSupport<TestRow>>::first_place(&empty).expect("validated"), None);
+        // cut at keys present, absent, before every row and past the last
+        let cuts = ["a".to_owned(), "d".to_owned(), "e".to_owned(), "z".to_owned()];
+        let parts = partition.split_at_keys(&cuts);
+        let keys: Vec<Vec<String>> = parts.iter().map(|part| part.rows.keys().cloned().collect()).collect();
+        assert_eq!(keys, vec![vec![], vec!["b".to_owned()], vec!["d".to_owned()], vec!["f".to_owned(), "h".to_owned(), "j".to_owned()], vec![]]);
+        assert!(parts.iter().all(|part| part.size == part.recounted()));
     }
 
     #[test]

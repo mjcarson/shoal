@@ -12,10 +12,12 @@ use rkyv::validation::archive::ArchiveValidator;
 use rkyv::validation::shared::SharedValidator;
 use rkyv::validation::Validator;
 use rkyv::Archive;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hasher;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{event, instrument, Level};
@@ -362,6 +364,110 @@ async fn write_records(
             size: record.len(),
         });
     }
+    stage_written(writer, map_writer, staged, key, written).await
+}
+
+/// One record of a partition in pieces as a merge or a pass writes it: a record kept where it lies, or
+/// a new one
+/// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+#[derive(Debug)]
+enum Slot<B> {
+    /// A record of the old chain, unchanged, named where it lies
+    Kept(ArchiveEntry),
+    /// A record's archived bytes, written into the active archive
+    New(B),
+}
+
+impl<B: std::ops::Deref<Target = [u8]>> Slot<B> {
+    /// The record's payload bytes
+    fn size(&self) -> usize {
+        match self {
+            // what the map names it at
+            Slot::Kept(entry) => entry.size,
+            // what will be written
+            Slot::New(bytes) => bytes.len(),
+        }
+    }
+}
+
+/// Write the new records of a partition in pieces back to back into the active archive, name its kept
+/// ones where they lie, and stage the intent naming them all in order behind them
+///
+/// What a merge writes a partition in pieces with once it rewrote only the pieces its batch lands in,
+/// and a pass once it moved only the pieces in its archives
+/// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)).
+/// The new records lie together whatever is kept between them, and the chain names every record in its
+/// pieces' order, which every reader of it takes them in.
+///
+/// Returns the chain the records make, for the map once they are synced.
+///
+/// # Arguments
+///
+/// * `writer` - The compactor's writer, if the active archive has one
+/// * `map` - The archive map naming the active archive
+/// * `map_writer` - The map's intent log writer
+/// * `staged` - The job's staged intents
+/// * `active` - The active archive the new records are written to
+/// * `key` - The partition's key
+/// * `slots` - Its records in sort order, never empty
+#[allow(clippy::too_many_arguments)]
+async fn write_slots<B: std::ops::Deref<Target = [u8]>>(
+    writer: &mut Option<DmaStreamWriter>,
+    map: &ArchiveMap,
+    map_writer: &mut DmaStreamWriter,
+    staged: &mut Vec<u8>,
+    active: Uuid,
+    key: u64,
+    slots: &[Slot<B>],
+) -> Result<ChainEntry, ServerError> {
+    // each new record written after the one before, and each kept one named where it lies
+    let mut written = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            Slot::Kept(entry) => written.push(ArchiveEntry { key, ..*entry }),
+            Slot::New(record) => {
+                let record: &[u8] = record;
+                let offset = write_record(active_writer(writer, map).await?, record).await?;
+                written.push(ArchiveEntry {
+                    key,
+                    archive: active,
+                    offset,
+                    size: record.len(),
+                });
+            }
+        }
+    }
+    stage_written(writer, map_writer, staged, key, written).await
+}
+
+/// A partition a merge writes, in the job's key order
+enum Writing<T> {
+    /// A partition written whole, in the records it is cut into
+    Whole(T),
+    /// A fragment written over the partition's chain
+    Fragment(T),
+    /// A partition in pieces its batch was placed in, its records in order, those it kept named where they lie
+    /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+    Pieces(Vec<Slot<rkyv::util::AlignedVec>>),
+}
+
+/// Stage the intent naming a partition's records once they are written: an entry for one, a chain of
+/// pieces for more
+///
+/// # Arguments
+///
+/// * `writer` - The compactor's writer, if the active archive has one
+/// * `map_writer` - The map's intent log writer
+/// * `staged` - The job's staged intents
+/// * `key` - The partition's key
+/// * `written` - Its records in sort order, never empty
+async fn stage_written(
+    writer: &mut Option<DmaStreamWriter>,
+    map_writer: &mut DmaStreamWriter,
+    staged: &mut Vec<u8>,
+    key: u64,
+    mut written: Vec<ArchiveEntry>,
+) -> Result<ChainEntry, ServerError> {
     // the first record is the base and the rest its pieces
     if written.is_empty() {
         return Err(ServerError::GlommioGeneric(format!(
@@ -385,6 +491,61 @@ async fn write_records(
     // a long job writes what it staged early, its records first, to bound its memory
     bound_staged(writer, map_writer, staged).await?;
     Ok(chain)
+}
+
+/// Whether a partition in pieces a merge rewrote only some pieces of may be written as those slots, or
+/// is rewritten whole instead
+/// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+///
+/// It is rewritten whole, and cut again evenly, when its records would be more than its map allows, more
+/// than an index page holds, more than twice what its bytes need at the bound, or more than one where its
+/// bytes fit one record, which re-cut a partition that deletes thinned into many small records; and when a
+/// record it keeps is larger than a whole cut of it would write, which converges records cut past the bound
+/// on it.
+/// The page's room is judged with the new records laid back to back in an archive of their own, as a job
+/// writes them into its one active archive, which needs at least as many cells as the records as written.
+///
+/// # Arguments
+///
+/// * `slots` - The partition's records in sort order, never empty
+/// * `max_bytes` - The most bytes a merge writes in one record
+/// * `max_records` - The most records the map allows a partition
+fn pieces_hold<B: std::ops::Deref<Target = [u8]>>(slots: &[Slot<B>], max_bytes: usize, max_records: usize) -> bool {
+    // no more records than the map names a partition in
+    if slots.is_empty() || slots.len() > max_records {
+        return false;
+    }
+    // nor more than its bytes need at the bound, twice over, nor several that one record holds
+    let bytes: usize = slots.iter().map(Slot::size).sum();
+    let need = bytes.div_ceil(max_bytes.max(1)).max(1);
+    if slots.len() > need.saturating_mul(2) || (slots.len() > 1 && bytes <= max_bytes) {
+        return false;
+    }
+    // nor a kept record larger than a whole cut of it would write, as a cluster's below wire 23 are, cut
+    // into 128 however large (O164), so such records converge on the bound at the next merge
+    let target = max_bytes.max(bytes.div_ceil(max_records.max(1)));
+    if slots.iter().any(|slot| matches!(slot, Slot::Kept(entry) if entry.size > target)) {
+        return false;
+    }
+    // and its pieces fit a page, its new records laid one after another where `write_record` lays them
+    let mut offset = ARCHIVE_HEADER_LEN as u64 + super::map::RECORD_PREFIX_LEN;
+    let pieces: Vec<ArchiveEntry> = slots[1..]
+        .iter()
+        .map(|slot| match slot {
+            Slot::Kept(entry) => *entry,
+            Slot::New(bytes) => {
+                let entry = ArchiveEntry {
+                    key: 0,
+                    archive: Uuid::nil(),
+                    offset,
+                    size: bytes.len(),
+                };
+                offset = super::index::page::next_offset(offset, bytes.len());
+                entry
+            }
+        })
+        .collect();
+    super::index::chain_fits(&pieces, 0, false)
 }
 
 /// Where the active archive's writer stands, or zero before anything was written to it
@@ -545,8 +706,182 @@ where
 enum Moved {
     /// A partition in pieces with no fragment, its records as they lie, the base first
     Records(Vec<glommio::io::ReadResult>),
+    /// A partition in pieces with no fragment and records in archives the pass is not emptying: those in
+    /// archives it empties read, the rest kept where they lie
+    /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+    Part(Vec<Slot<glommio::io::ReadResult>>),
     /// A chain with fragments, folded into one partition
     Folded(crate::server::tables::PartitionBytes),
+}
+
+/// How many records of one partition in pieces a merge reads at once once it reads every one of them
+///
+/// A few, since the merge reads up to [`MERGE_READS_IN_FLIGHT`] partitions at once beside it.
+const PIECE_READS_IN_FLIGHT: usize = 8;
+
+/// A partition in pieces a merge read to place its batch in its pieces
+/// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+enum Placed<T, P> {
+    /// A partition its pieces cannot place a batch in, read and folded whole, its batch still to apply
+    Whole {
+        /// The partition's key
+        key: u64,
+        /// The partition, every record folded
+        partition: T,
+    },
+    /// The pieces its batch and its fragments land in
+    Pieces(PlacedPieces<T, P>),
+}
+
+/// The pieces of a partition in pieces its batch and its fragments land in, read, and where each piece the
+/// search read begins
+struct PlacedPieces<T, P> {
+    /// The partition's key
+    key: u64,
+    /// What the map held for it when the job began
+    chain: ChainEntry,
+    /// The first place of every piece the search read
+    probed: super::pieces::Probed<P>,
+    /// Every piece a write or a fragment lands in, read and verified, by its place among the records
+    touched: BTreeMap<usize, glommio::io::ReadResult>,
+    /// The fragments over the pieces, decoded, oldest first
+    fragments: Vec<T>,
+}
+
+/// Read what a merge needs of a partition in pieces to place its batch in the pieces it lands in: its
+/// fragments, the pieces the search reads to find where each place lands, and every piece one does
+/// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+///
+/// A batch and fragments whose places number at least a quarter of the partition's records have every
+/// piece read at once, which costs fewer waits than the search's reads one after another. A partition whose
+/// pieces no merge's cut wrote - a piece with no row, first places that do not rise - is read whole.
+///
+/// # Arguments
+///
+/// * `map` - The table's archive map
+/// * `chain` - What the map holds for the partition
+/// * `places` - Where its batch's intents write
+#[instrument(name = "read_placed", skip_all, err(Debug))]
+async fn read_placed<T: IntentReadSupport<R>, R: RkyvSupport>(
+    map: &Arc<ArchiveMap>,
+    chain: ChainEntry,
+    mut places: Vec<T::Place>,
+) -> Result<Placed<T, T::Place>, ServerError> {
+    // the fragments read and decoded, their places with the batch's, since their rows land in pieces too
+    let mut fragments = Vec::with_capacity(chain.fragments.len());
+    for record in &chain.fragments {
+        let fragment = T::decode(&map.read_record(record).await?)?;
+        places.extend(fragment.places());
+        fragments.push(fragment);
+    }
+    places.sort_unstable();
+    places.dedup();
+    // the base and its pieces, and every one read so far by its place among them
+    let records: Vec<ArchiveEntry> = chain.base_records().copied().collect();
+    let held: Rc<RefCell<BTreeMap<usize, glommio::io::ReadResult>>> = Rc::new(RefCell::new(BTreeMap::new()));
+    let probed = if places.len().saturating_mul(4) >= records.len() {
+        // most pieces would be read anyway: every one at once, each after the base giving its first place
+        let mut reads = futures::stream::iter(records.iter().copied().enumerate())
+            .map(|(at, entry)| {
+                let map = map.clone();
+                async move { map.read_record(&entry).await.map(|bytes| (at, bytes)) }
+            })
+            .buffered(PIECE_READS_IN_FLIGHT);
+        let mut firsts = Vec::with_capacity(records.len());
+        let mut rowless = false;
+        while let Some(read) = reads.next().await {
+            let (at, bytes) = read?;
+            if at > 0 {
+                match T::first_place(&bytes)? {
+                    Some(first) => firsts.push((at, first)),
+                    None => rowless = true,
+                }
+            }
+            held.borrow_mut().insert(at, bytes);
+        }
+        if rowless {
+            None
+        } else {
+            super::pieces::Probed::of(firsts)
+        }
+    } else {
+        // a few pieces: each read only where the places left to place span it
+        super::pieces::search(records.len(), &places, |at| {
+            let (map, entry, held) = (map.clone(), records[at], held.clone());
+            async move {
+                let bytes = map.read_record(&entry).await?;
+                let first = T::first_place(&bytes)?;
+                held.borrow_mut().insert(at, bytes);
+                Ok::<_, ServerError>(first)
+            }
+        })
+        .await?
+    };
+    let mut held = Rc::try_unwrap(held)
+        .map(RefCell::into_inner)
+        .unwrap_or_else(|shared| shared.borrow_mut().split_off(&0));
+    // pieces no cut wrote are read and folded whole, the batch applied to the whole partition
+    let Some(probed) = probed else {
+        let mut pieces = Vec::with_capacity(records.len());
+        for (at, entry) in records.iter().enumerate() {
+            let bytes = match held.remove(&at) {
+                Some(bytes) => bytes,
+                None => map.read_record(entry).await?,
+            };
+            pieces.push(T::decode(&bytes)?);
+        }
+        let mut partition = pieces.remove(0);
+        pieces.extend(fragments);
+        partition.fold_all(pieces);
+        return Ok(Placed::Whole {
+            key: chain.base.key,
+            partition,
+        });
+    };
+    // every piece a place lands in, read if the search did not, and no other kept
+    let touched: BTreeSet<usize> = places.iter().map(|place| probed.piece_of(place)).collect();
+    let mut read = BTreeMap::new();
+    for at in touched {
+        let bytes = match held.remove(&at) {
+            Some(bytes) => bytes,
+            None => map.read_record(&records[at]).await?,
+        };
+        read.insert(at, bytes);
+    }
+    Ok(Placed::Pieces(PlacedPieces {
+        key: chain.base.key,
+        chain,
+        probed,
+        touched: read,
+        fragments,
+    }))
+}
+
+/// Read the records of a partition in pieces that lie in archives a pass is emptying, each verified, and
+/// name the rest where they lie, in the chain's order
+/// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+///
+/// # Arguments
+///
+/// * `map` - The table's archive map
+/// * `chain` - The partition's chain, its base and its pieces with no fragment over them
+/// * `passing` - The archives the pass is emptying
+#[instrument(name = "read_moving", skip_all, err(Debug))]
+async fn read_moving(
+    map: &ArchiveMap,
+    chain: &ChainEntry,
+    passing: &HashSet<Uuid>,
+) -> Result<Vec<Slot<glommio::io::ReadResult>>, ServerError> {
+    let mut slots = Vec::with_capacity(1 + chain.pieces.len());
+    for record in chain.base_records() {
+        // a record in an archive the pass empties moves, and any other stays
+        if passing.contains(&record.archive) {
+            slots.push(Slot::New(map.read_record(record).await?));
+        } else {
+            slots.push(Slot::Kept(*record));
+        }
+    }
+    Ok(slots)
 }
 
 /// A merge's read of the partitions it folds over that failed, which writes nothing and can be tried
@@ -646,6 +981,13 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     /// merged over, wrote fragments over or pruned until it repoints them
     /// ([F76](../../../../../../docs/src/features/paged-archive-map.md)).
     olds: HashMap<u64, ChainEntry>,
+    /// The partitions in pieces the job in progress rewrote only some pieces of, each its records in sort
+    /// order, every one it kept named where it lies, its batch already applied to the rest
+    /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+    pieces: HashMap<u64, Vec<Slot<rkyv::util::AlignedVec>>>,
+    /// What applying the batches of those partitions to their pieces discarded, which the job's apply
+    /// reports with its own
+    piece_stats: RecoveryStats,
     /// The smallest base record a merge writes fragments over
     fragment_min_bytes: usize,
     /// How many fragments a chain holds before a merge writes the partition whole
@@ -829,6 +1171,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             fragments: HashMap::new(),
             chains: Vec::new(),
             olds: HashMap::new(),
+            pieces: HashMap::new(),
+            piece_stats: RecoveryStats::default(),
             fragment_min_bytes: conf.throughput_sensitive.fragment_min_bytes,
             fragment_max_chain: conf.throughput_sensitive.fragment_max_chain,
             max_record_bytes: conf.throughput_sensitive.record_bound(),
@@ -948,6 +1292,16 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         let mut entries: Vec<ChainEntry> = Vec::with_capacity(self.changes.len());
         // whether this table keeps an order index its merge follows, read once (Resolved #436)
         let keeps_order = self.map.order().is_some();
+        // the partitions in pieces whose batches are placed in the pieces they land in, each its old chain and
+        // its batch's places, and every other read and rewritten whole: a declared table's and one that keeps
+        // fields apart never are, whose entries and fields records describe a whole partition, and no
+        // partition is while a test has them rewritten whole
+        // ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+        let places_writes = T::CUTS_RECORDS
+            && !keeps_order
+            && !T::KEEPS_FIELDS_APART
+            && !crate::server::faults::pieces_rewritten_whole();
+        let mut placed: Vec<(ChainEntry, Vec<T::Place>)> = Vec::new();
         for (partition, intents) in &self.changes {
             // a partition the map does not name has nothing to read
             let Some(chain) = self.olds.get(partition) else {
@@ -961,9 +1315,16 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 self.phases.skipped += 1;
                 continue;
             }
+            // a partition in pieces whose every intent names where it writes is placed in its pieces
+            if places_writes && !chain.pieces.is_empty() {
+                if let Some(places) = intents.iter().map(T::place_of).collect::<Option<Vec<_>>>() {
+                    placed.push((chain.clone(), places));
+                    continue;
+                }
+            }
             entries.push(chain.clone());
         }
-        self.phases.loaded += entries.len() as u64;
+        self.phases.loaded += (entries.len() + placed.len()) as u64;
         // read a few at a time: one direct read at a random offset after another, each waiting
         // its turn on a busy shard, held a Zen1 node's merges five to twenty seconds each, and
         // its compactor hundreds of jobs behind
@@ -1028,11 +1389,173 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // add this deserialized partition to our loaded partition map
             self.loaded.insert(partition, deserialized);
         }
+        // then the partitions placed in their pieces, every one read so one try names every partition lost
+        self.load_in_pieces(placed, &mut lost, &mut missing).await?;
         self.phases.load += started.elapsed();
         // a record lost with its archive fails the merge, naming every partition it lost
         if let Some(error) = missing {
             return Err(MergeReadFailure { error, lost });
         }
+        Ok(())
+    }
+
+    /// Read and merge the partitions in pieces whose batches are placed in the pieces they land in: each
+    /// piece a write or a fragment lands in read, its fragments' rows and its batch applied to it and cut
+    /// again, every other piece kept where it lies
+    /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+    ///
+    /// Read and applied here rather than in the job's apply, since a partition whose rewritten pieces would
+    /// not hold as a chain is read whole instead, and a read that fails here is tried again, as a merge's
+    /// read is.
+    ///
+    /// # Arguments
+    ///
+    /// * `placed` - Each partition's old chain and where its batch writes
+    /// * `lost` - The partitions lost with an archive, which a loss here adds to
+    /// * `missing` - The first such loss, which fails the merge once every read is done
+    #[instrument(name = "FileSystemCompactor::load_in_pieces", skip_all, err(Debug))]
+    async fn load_in_pieces(
+        &mut self,
+        placed: Vec<(ChainEntry, Vec<T::Place>)>,
+        lost: &mut Vec<u64>,
+        missing: &mut Option<ServerError>,
+    ) -> Result<(), MergeReadFailure> {
+        // a few partitions at a time, as the merge reads its others
+        let map = self.map.clone();
+        let mut reads = futures::stream::iter(placed)
+            .map(|(chain, places)| {
+                let map = map.clone();
+                async move {
+                    let key = chain.base.key;
+                    read_placed::<T, R>(&map, chain, places)
+                        .await
+                        .map_err(|error| (key, error))
+                }
+            })
+            .buffer_unordered(MERGE_READS_IN_FLIGHT);
+        while let Some(read) = reads.next().await {
+            // a partition merged in pieces, or one its pieces cannot place a batch in, read whole
+            let merged = match read {
+                Ok(Placed::Whole { key, partition }) => {
+                    // its batch is applied with the job's, to the whole partition
+                    if missing.is_none() {
+                        self.loaded.insert(key, partition);
+                    }
+                    continue;
+                }
+                Ok(Placed::Pieces(pieces)) if missing.is_none() => {
+                    let key = pieces.key;
+                    self.merge_placed(pieces).await.map_err(|error| (key, error))
+                }
+                // a merge that lost a record fails whole, so what it read is not kept
+                Ok(Placed::Pieces(_)) => continue,
+                Err(failure) => Err(failure),
+            };
+            match merged {
+                Ok(()) => (),
+                // a record lost with its archive, named with every other the merge reads
+                Err((key, error @ ServerError::Shoal(ShoalError::ArchiveMissing { .. }))) => {
+                    lost.push(key);
+                    missing.get_or_insert(error);
+                }
+                Err((_, error)) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Merge a partition in pieces its batch was placed in: every piece a write or a fragment lands in
+    /// has its fragments' rows folded and its batch applied, and is cut again or dropped once empty, and
+    /// the rest are kept where they lie
+    /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+    ///
+    /// A piece holds the rows from its first sort key up to the next piece's, and every intent writes one
+    /// row, a condition judging that row alone, so the batch applied piece by piece leaves the rows it
+    /// leaves applied whole. A chain [`pieces_hold`] refuses is read whole instead, its pieces joined in
+    /// order, and written whole as before.
+    ///
+    /// # Arguments
+    ///
+    /// * `placed` - The pieces its batch and its fragments land in, read
+    #[instrument(name = "FileSystemCompactor::merge_placed", skip_all, err(Debug))]
+    async fn merge_placed(&mut self, placed: PlacedPieces<T, T::Place>) -> Result<(), ServerError> {
+        let PlacedPieces {
+            key,
+            chain,
+            probed,
+            touched,
+            fragments,
+        } = placed;
+        // each piece a write or a fragment lands in, decoded
+        let mut pieces: BTreeMap<usize, T> = BTreeMap::new();
+        for (at, bytes) in touched {
+            pieces.insert(at, T::decode(&bytes)?);
+        }
+        // each fragment cut where the pieces it was read past begin, each part folded into the piece it
+        // lands in, oldest first; a part landing in a piece nothing touched holds no row, by the search
+        let cuts = probed.cuts();
+        let mut later: BTreeMap<usize, Vec<T>> = BTreeMap::new();
+        for fragment in fragments {
+            for (part, rows) in fragment.split_at_places(&cuts).into_iter().enumerate() {
+                let piece = probed.part_piece(part);
+                if pieces.contains_key(&piece) {
+                    later.entry(piece).or_default().push(rows);
+                } else {
+                    debug_assert!(rows.places().is_empty(), "a fragment's rows landed in piece {piece}, which nothing touched");
+                }
+            }
+        }
+        // the batch split by the pieces its writes land in, each piece's in the order they were committed
+        let mut batches: BTreeMap<usize, Vec<T::Intent>> = BTreeMap::new();
+        for intent in self.changes.remove(&key).unwrap_or_default() {
+            let piece = T::place_of(&intent).map_or(0, |place| probed.piece_of(&place));
+            batches.entry(piece).or_default().push(intent);
+        }
+        // each piece folded, its batch applied and cut again at the bound, or nothing once it holds no row
+        let cap = self.map.base_records();
+        let mut cut: BTreeMap<usize, Vec<rkyv::util::AlignedVec>> = BTreeMap::new();
+        for (at, mut piece) in pieces {
+            if let Some(later) = later.remove(&at) {
+                piece.fold_all(later);
+            }
+            let batch = batches.remove(&at).unwrap_or_default();
+            let records = match piece.apply_alone(key, batch, &mut self.piece_stats) {
+                Some(piece) => piece.into_records(self.max_record_bytes, cap)?,
+                None => Vec::new(),
+            };
+            cut.insert(at, records);
+        }
+        debug_assert!(batches.is_empty(), "every write landed in a piece that was read");
+        // every record in its pieces' order: a piece kept where it lies, or what its rows were cut into
+        let olds: Vec<ArchiveEntry> = chain.base_records().copied().collect();
+        let mut slots: Vec<Slot<rkyv::util::AlignedVec>> = Vec::with_capacity(olds.len());
+        for (at, entry) in olds.iter().enumerate() {
+            match cut.remove(&at) {
+                Some(records) => slots.extend(records.into_iter().map(Slot::New)),
+                None => slots.push(Slot::Kept(*entry)),
+            }
+        }
+        // a partition every piece of which was emptied is pruned
+        if slots.is_empty() {
+            self.removals.push(key);
+            return Ok(());
+        }
+        // kept as these records if they hold as a chain
+        if pieces_hold(&slots, self.max_record_bytes, cap) {
+            self.pieces.insert(key, slots);
+            return Ok(());
+        }
+        // or every piece joined in order and written whole, cut again evenly
+        let mut joined = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            joined.push(match slot {
+                Slot::Kept(entry) => T::decode(&self.map.read_record(entry).await?)?,
+                Slot::New(bytes) => T::decode(bytes)?,
+            });
+        }
+        let mut partition = joined.remove(0);
+        partition.fold_all(joined);
+        self.loaded.insert(key, partition);
         Ok(())
     }
 
@@ -1102,6 +1625,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             truncated_logs: u64::from(loss != TailLoss::None),
             ..RecoveryStats::default()
         };
+        // and with what the batches applied to partitions' pieces already discarded (O167)
+        stats.merge(std::mem::take(&mut self.piece_stats));
         let started = Instant::now();
         // replay all intents over our partitions
         for (partition, intents) in self.changes.drain() {
@@ -1150,24 +1675,31 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // order, which std seeds at random, spread them through the whole block. Each is taken
         // out of the job, so a large one is cut into its records without a copy of its rows
         // ([F133](../../../../../../docs/src/features/bounded-records.md))
-        let mut order: Vec<(u64, T, bool)> = self
+        // A partition in pieces its batch was placed in is written as its records, those it kept named
+        // where they lie (O167)
+        let mut order: Vec<(u64, Writing<T>)> = self
             .loaded
             .drain()
-            .map(|(key, partition)| (key, partition, false))
+            .map(|(key, partition)| (key, Writing::Whole(partition)))
             .chain(
                 self.fragments
                     .drain()
-                    .map(|(key, fragment)| (key, fragment, true)),
+                    .map(|(key, fragment)| (key, Writing::Fragment(fragment))),
             )
+            .chain(self.pieces.drain().map(|(key, slots)| (key, Writing::Pieces(slots))))
             .collect();
-        order.sort_unstable_by_key(|(key, _, _)| *key);
+        order.sort_unstable_by_key(|(key, _)| *key);
+        // what this pass writes and keeps of partitions in pieces, counted for the job and the process
+        let (mut kept, mut rewritten, mut bytes) = (0u64, 0u64, 0u64);
         // whether this job makes fields records beside the whole records it writes, read once (F155)
         let keeps_fields = T::KEEPS_FIELDS_APART && self.map.writes_fields();
         // and the encoder of the entries it follows its table's order index by, if the index is open (Resolved #436)
         let order_encoder = self.map.order_encoder().filter(|_| self.map.order().is_some());
         // write all of our compacted partitions to disk, each a whole partition or a fragment
-        for (key, partition, fragment) in order {
-            if fragment {
+        for (key, writing) in order {
+            let partition = match writing {
+                Writing::Whole(partition) => partition,
+                Writing::Fragment(partition) => {
                 self.phases.fragments += 1;
                 // the chain as the map had it when the job began, its pieces kept and its fields record
                 // dropped, since a fields record describes a base with nothing over it (F155); the
@@ -1190,14 +1722,53 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     offset,
                     size: archived.len(),
                 });
+                bytes += archived.len() as u64;
                 // the whole chain is the intent, so a replay of it lands on the same chain
                 stage_intent(&mut self.staged, &MapIntent::of_chain(&chain))?;
                 bound_staged(&mut self.writer, &mut self.map_writer, &mut self.staged).await?;
                 self.chains.push(chain);
                 to_mark.push(key);
                 continue;
-            }
+                }
+                Writing::Pieces(slots) => {
+                    self.phases.written += 1;
+                    // the pieces it kept named where they lie and the rest written back to back, each new
+                    // record of its size, its checksum and its bytes
+                    let held = slots.iter().filter(|slot| matches!(slot, Slot::Kept(_))).count() as u64;
+                    let old = self.olds.get(&key).map_or(0, |chain| 1 + chain.pieces.len() as u64);
+                    kept += held;
+                    rewritten += old.saturating_sub(held);
+                    bytes += slots
+                        .iter()
+                        .filter(|slot| matches!(slot, Slot::New(_)))
+                        .map(|slot| slot.size() as u64)
+                        .sum::<u64>();
+                    let chain = write_slots(
+                        &mut self.writer,
+                        &self.map,
+                        &mut self.map_writer,
+                        &mut self.staged,
+                        active_id,
+                        key,
+                        &slots,
+                    )
+                    .await?;
+                    // one record left is an entry, more a chain of pieces, as a whole partition's are
+                    if chain.pieces.is_empty() {
+                        self.entries.push((key, chain.base));
+                    } else {
+                        self.phases.pieces += chain.pieces.len() as u64;
+                        self.chains.push(chain);
+                    }
+                    to_mark.push(key);
+                    continue;
+                }
+            };
             self.phases.written += 1;
+            // a partition in pieces rewritten whole rewrote every piece (O167)
+            if let Some(old) = self.olds.get(&key).filter(|chain| !chain.pieces.is_empty()) {
+                rewritten += 1 + old.pieces.len() as u64;
+            }
             // a row that keeps bytes apart has its fields record made before its whole record takes
             // the partition (F155)
             let fields = if keeps_fields {
@@ -1208,6 +1779,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // serialize this partition as the records it is written in: one, or a base and the
             // pieces a large sorted one's rows continue in, each at most a record's bound
             let records = partition.into_records(self.max_record_bytes, self.map.base_records())?;
+            bytes += records.iter().map(|record| record.len() as u64).sum::<u64>();
             // a declared table's entry the record holds, live or none (Resolved #436)
             if let (Some(encoder), Some(record)) = (order_encoder, records.first()) {
                 self.merged_order.keep_new(encoder, record, key);
@@ -1300,6 +1872,11 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         self.olds.clear();
         // flush the map's delta into a run if it is due, and begin its log again if that is
         self.settle_map().await?;
+        // what it kept, rewrote and wrote, for the job's report and the process's figures (O167)
+        self.phases.kept += kept;
+        self.phases.rewritten += rewritten;
+        self.phases.bytes += bytes;
+        crate::server::faults::count_merge(kept, rewritten, bytes);
         Ok(to_mark)
     }
 
@@ -2598,7 +3175,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // every chosen archive's live records, gathered in one pass over the index; the index is
         // not changed until this pass ends
         // ([O68](../../../../../../docs/src/appendix/optimizations.md#o68-every-archive-compaction-copies-the-shards-whole-partition-index))
-        let mut wanted: HashSet<Uuid> = chosen.iter().map(|(id, ..)| *id).collect();
+        let passing: HashSet<Uuid> = chosen.iter().map(|(id, ..)| *id).collect();
+        let mut wanted = passing.clone();
         wanted.extend(lost.iter().copied());
         let mut gathered = self.map.gather(&wanted).await?;
         // every partition a lost archive holds a live record of is lost to this copy: its tablets
@@ -2643,13 +3221,23 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // it has records in ([F61](../../../../../../docs/src/features/fragmented-partitions.md)):
             // a partition in pieces alone is copied record for record, and one with fragments ends
             // its chain, folded and written whole in the records a merge writes it in
-            // ([F133](../../../../../../docs/src/features/bounded-records.md))
+            // ([F133](../../../../../../docs/src/features/bounded-records.md)), but for one with records
+            // in archives this pass is not emptying, which moves only its records in those it is and keeps
+            // the rest where they lie, since a merge that rewrites some pieces spreads a partition over
+            // archives ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
             for chain in contents.chains {
                 let key = chain.base.key;
                 if olds.contains_key(&key) {
                     continue;
                 }
-                let read = if chain.fragments.is_empty() {
+                let partly = chain.fragments.is_empty()
+                    && !chain.pieces.is_empty()
+                    && chain.fields.is_none()
+                    && !crate::server::faults::pieces_rewritten_whole()
+                    && chain.base_records().any(|record| !passing.contains(&record.archive));
+                let read = if partly {
+                    read_moving(&self.map, &chain, &passing).await.map(Moved::Part)
+                } else if chain.fragments.is_empty() {
                     self.map.read_records(&chain).await.map(|read| Moved::Records(read.base))
                 } else {
                     self.map.read_chain(&chain).await.map(Moved::Folded)
@@ -2678,6 +3266,17 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     (&mut self.writer, &self.map, &mut self.map_writer, &mut self.staged);
                 let mut fields = None;
                 let moved = match read {
+                    Moved::Part(slots) => {
+                        // the records in archives it empties written back to back, the rest named where they lie
+                        let held = slots.iter().filter(|slot| matches!(slot, Slot::Kept(_))).count();
+                        self.phases.kept += held as u64;
+                        copied += slots
+                            .iter()
+                            .filter(|slot| matches!(slot, Slot::New(_)))
+                            .map(|slot| slot.size() as u64)
+                            .sum::<u64>();
+                        write_slots(writer, map, map_writer, staged, active_id, key, &slots).await?
+                    }
                     Moved::Records(records) => {
                         copied += records.iter().map(|record| record.len() as u64).sum::<u64>();
                         // a partition of one record has its fields record made from it again, never
@@ -3086,6 +3685,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         self.fragments.clear();
         self.chains.clear();
         self.olds.clear();
+        self.pieces.clear();
+        self.piece_stats = RecoveryStats::default();
         // and what it staged for the map, which names records the job never finished
         self.staged.clear();
     }
@@ -3445,6 +4046,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     written = phases.written,
                     fragments = phases.fragments,
                     pieces = phases.pieces,
+                    kept = phases.kept,
+                    rewritten = phases.rewritten,
+                    bytes = phases.bytes,
                     fields = phases.fields,
                     write_ms = phases.write.as_millis() as u64,
                     sync_ms = phases.sync.as_millis() as u64,
@@ -3548,6 +4152,13 @@ struct JobPhases {
     /// The fields records written beside the partitions it wrote whole
     /// ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
     fields: u64,
+    /// The pieces of partitions in pieces a merge kept where they lay, or a pass left where they lay
+    /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
+    kept: u64,
+    /// The pieces of partitions in pieces a merge rewrote, those of a partition rewritten whole among them
+    rewritten: u64,
+    /// The record bytes a merge or a pass wrote to the archives
+    bytes: u64,
     /// Serializing and writing them, with any early syncs of staged intents
     write: Duration,
     /// Syncing the archive and the map's intent log at the job's end

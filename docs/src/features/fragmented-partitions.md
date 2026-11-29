@@ -59,8 +59,11 @@ An update needs the row it changes, so a batch with one goes to the ordinary mer
 [F68](conditional-writes.md) a batch holding a conditional write goes there too, since its
 condition is judged against the row, which a fragment does not hold. So does every
 other partition. The merge reads the base and the chain, folds them, applies the batch and writes
-one whole record, which ends the chain. `fragment_max_chain: 0` writes every partition whole, as
-before.
+one whole record, which ends the chain. Since
+[O167](../appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)
+a partition whose base continues in pieces ([F133](bounded-records.md)) has only the pieces its batch and its
+fragments' rows land in read, folded and written again, and keeps the rest where they lie; its fragments end
+either way. `fragment_max_chain: 0` writes every partition whole, as before.
 
 **Every reader gets one partition.** `ArchiveMap::read_partition` and `read_chain` read the base
 and each fragment, verifying every record against its checksum. A chain is folded by the map's
@@ -142,7 +145,8 @@ would put apply logic on the read path. The keyword table is written by inserts 
 - A chained read makes one read per record: the base and up to `fragment_max_chain` fragments.
   The merge's and the pass's reads of a chain are the same.
 - A batch with one update, or one conditional write ([F68](conditional-writes.md)), rewrites its
-  partition whole, however large.
+  partition whole, however large, ~~.~~ but for a partition in pieces, which since O167 rewrites only the pieces
+  the batch lands in.
 - The half-the-base rule consolidates a small base early. A partition just over
   `fragment_min_bytes` gets one or two fragments before it is written whole again.
 - Map files and intent logs from before F61 do not load: the serialized map gained a field, and
