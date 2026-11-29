@@ -1720,6 +1720,17 @@ cargo test -p shoal --test bounded_records a_piece_that_fails_its_check_is_refus
 cargo test -p shoal-core --lib a_checked_record_becomes_an_archive_only_of_its_own_type
 PAGE_HOLD_PATHS=get PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o165 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc \
     MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
+# and a snapshot carries a partition in pieces as its records, several of one key in a row (O166): file format 4, which a
+# cluster cuts once wire 24 is activated (`SNAPSHOT_PIECES_WIRE_VERSION`) and an export always, read back a partition at a
+# time (`SnapshotReader::next_partition`); an install holds a sender's pieces to their order (`check_pieces`) and writes
+# them as they came, a backup cut past the wire restores into a cluster below it refused by name, and one cut before it
+# is folded and cut again. `PAGE_HOLD_PATHS=cut` times a resident get beside a cluster of one's backups, each cutting
+# four large partitions afresh, at each wire `PAGE_HOLD_CUT_WIRES` names (23,24,24,23)
+cargo test -p shoal-core --lib -- a_version_4_file_reads_a_partitions_pieces_together a_partitions_pieces_are_judged_by_their_order
+cargo test -p shoal --test bounded_records -- a_backup_carries_a_partition_in_pieces_and_its_restore_keeps_them \
+    a_backup_below_wire_24_folds_and_its_restore_cuts_again an_export_carries_a_partition_in_pieces
+PAGE_HOLD_PATHS=cut PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o166 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc \
+    MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
 # a walked record handed out from its read buffer (F134, O162): every walk reads its archives into heap buffers its page
 # carries across threads (`read_run_shared`, `read_record_shared`, the fork's `read_into_at`), a record whose every row is
 # live handed out where its read put it (`RecordBytes`), and a page drawing its reads in whole blocks and copy room only
@@ -3443,6 +3454,16 @@ go through `shoal`.**
   a cluster's merges, passes and installs cut a sorted partition into more than 128 records, its pieces packed in its
   index slot, only once wire 23 is activated (`PACKED_PIECES_WIRE_VERSION`), a standalone node always: a build before
   it reads a packed slot's runs as an index past its page and panics. No frame moved. Wire 23
+- Since [O166](docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)
+  a snapshot file of format 4 carries a partition in pieces as its records, its base and each piece in sort order under
+  its key, in a row, where a cut folded it into one and an install cut it again: **a cluster cuts format 4 only once wire
+  24 is activated** (`SNAPSHOT_PIECES_WIRE_VERSION`, `SNAPSHOT_V4_FROM_WIRE`), since a build before it installs each
+  later record of a key over the one before, and an export always writes it. **Every reader of a snapshot takes a
+  partition through `SnapshotReader::next_partition`**, never assuming a record is a partition; **an install holds a
+  partition's records to `IntentReadSupport::check_pieces` before it writes them as they came** (each holds a row, each
+  begins past the last row of the one before; an unsorted partition is never more than one), and refuses a key the file
+  names twice; and **a restore file is never written past its cluster's activated format**: below 24 a backup holding
+  pieces is refused by name (`in_pieces_past`). A partition with fragments over it is still folded. No frame moved. Wire 24
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

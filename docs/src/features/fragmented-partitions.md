@@ -128,7 +128,10 @@ would put apply logic on the read path. The keyword table is written by inserts 
   is its delta. The trait's default refuses, and an unsorted table fails a chained read loudly as a
   map that is not its own.
 - **Sending chains in snapshots.** The snapshot format and its install would have had to learn
-  chains, and a receiver's chain would be a sender's accident of timing. A cut folds.
+  chains, and a receiver's chain would be a sender's accident of timing. A cut folds. A partition in
+  pieces with no fragment over it goes as its records since
+  [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record);
+  one with fragments is still folded.
 
 ## Limitations
 

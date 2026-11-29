@@ -792,6 +792,29 @@ async fn drive_inner<D: ShoalDatabase>(
     Ok(RestorePhase::Done)
 }
 
+/// The first partition a restore file's records carry in pieces where its format cannot, if any
+///
+/// From snapshot format 4 a partition in pieces is several records of one key in a row
+/// ([O166](../../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)),
+/// which a file before it never carries, so a backup cut past that format restores only into a
+/// cluster that writes it.
+///
+/// # Arguments
+///
+/// * `records` - The file's records, in key order
+/// * `file_version` - The format the file will be written in
+fn in_pieces_past(records: &[(u64, Vec<u8>)], file_version: u8) -> Option<u64> {
+    // a format that carries pieces carries every one
+    if file_version >= snapshot::SNAPSHOT_VERSION_4 {
+        return None;
+    }
+    // two records of one key in a row are a partition in pieces
+    records
+        .windows(2)
+        .find(|pair| pair[0].0 == pair[1].0)
+        .map(|pair| pair[0].0)
+}
+
 /// Build one snapshot file of the group's tablets from the backup's files, at a boundary
 ///
 /// Every file named is verified against its manifest before a record of it is trusted; the
@@ -859,6 +882,7 @@ async fn build_restore_file<D: ShoalDatabase>(
             .await
             .map_err(|error| format!("closing {}: {error}", file.display()))?;
     }
+    // in key order, a stable sort, so a partition's records in pieces stay together in sort order
     records.sort_by_key(|(key, _)| *key);
     remembered.sort_by_key(|(_, remembered)| remembered.applied);
     // the file, at this group's boundary, under this cluster's provenance
@@ -868,6 +892,14 @@ async fn build_restore_file<D: ShoalDatabase>(
         .join(format!("restore-{}-{}.snap", context.group, boundary.index));
     let provenance =
         SnapshotProvenance::at(context.cluster, context.me.node, context.activated_wire);
+    // a partition the backup carries in pieces is carried so only in a file this cluster may write,
+    // since every member installs it and one before the format would keep its last piece alone (O166)
+    if let Some(key) = in_pieces_past(&records, provenance.file_version) {
+        return Err(format!(
+            "the backup carries partition {key:016x} in pieces, which this cluster writes only once wire {} is activated: activate it and restore again",
+            snapshot::SNAPSHOT_V4_FROM_WIRE
+        ));
+    }
     let header = provenance.header(
         context.table,
         context.group,

@@ -1270,8 +1270,16 @@ async fn read_records(
 )> {
     let mut reader = crate::server::replication::snapshot::SnapshotReader::open(path).await?;
     let mut records = Vec::with_capacity(usize::try_from(reader.header().records).unwrap_or(0));
-    while let Some(record) = reader.next_record().await? {
-        records.push(record);
+    while let Some((key, mut partition)) = reader.next_partition().await? {
+        // an ephemeral table's cut writes every partition whole, so pieces are a file of another
+        // table's (O166)
+        if partition.len() > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the snapshot carries partition {key:016x} of an ephemeral table in {} records", partition.len()),
+            ));
+        }
+        records.push((key, partition.pop().expect("a partition has a record")));
     }
     let trailer = reader.trailer().await?;
     reader.close().await?;

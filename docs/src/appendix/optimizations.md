@@ -6218,13 +6218,38 @@ and a whole record a build before F133 wrote is validated whole until a merge or
 
 | | |
 | --- | --- |
-| **Rank** | **any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
-| **Impact** | Argued. A snapshot file and a backup's export hold one record a partition, so a cut folds a partition in pieces as it folds an F61 chain: every piece deserialized, joined and serialized again, where a whole record before F133 was read as it lay. The install then cuts it again. Only partitions past the bound pay, on paths no client waits for, but a cut of a group with many such partitions holds its compactor's thread for the folds |
-| **Difficulty** | M. A snapshot record of a partition could be a piece, several records of one key in sort order, once the snapshot's format says so: a version the cluster activates (F48), since an older install would write the second over the first |
+| **Rank** | ~~**any time**, optional.~~ **Applied** (2026-11-29). Filed by [F133](../features/bounded-records.md) (2026-11-07) |
+| **Impact** | ~~Argued. A snapshot file and a backup's export hold one record a partition, so a cut folds a partition in pieces as it folds an F61 chain: every piece deserialized, joined and serialized again, where a whole record before F133 was read as it lay. The install then cuts it again. Only partitions past the bound pay, on paths no client waits for, but a cut of a group with many such partitions holds its compactor's thread for the folds~~ **Measured** (`page_holds`' cut arm, in process on europa, `shoal-spike-scan/results/o166/`). A cluster of one's backups of four 64 MiB partitions in 85 records each, one after another beside a resident get on its shard, two arms a side in the order 23, 24, 24, 23 (one build: the cut's format follows the activated wire). Folded at wire 23, a cut held the shard for each partition's fold in one poll of its compactor: the get's longest wait was 119 and 144 ms, and 37 and 32 gets in 8 s waited past 5 ms. Carried as pieces at 24, none waited past 5 ms, and the longest, 2.07 and 2.14 ms, was the get's own longest alone, about 2.1 ms. A backup took 433 ms against 907 and 1,008, so twice as many ran in the 8 s, and the get's p99 beside them rose from 98 and 143 µs to 164 and 166 |
+| **Difficulty** | M. ~~A snapshot record of a partition could be a piece, several records of one key in sort order, once the snapshot's format says so: a version the cluster activates (F48), since an older install would write the second over the first~~ As this said: snapshot format 4, which a cluster writes once wire 24 is activated (`SNAPSHOT_PIECES_WIRE_VERSION`), a partition in pieces its records of one key in a row |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
-| **Tradeoff** | A receiver's pieces would be the sender's cut, which no rule depends on, so only the format moves |
-| **Benchmark** | A snapshot cut of a group holding a 64 MiB partition, its time and its compactor's longest job, before and after |
+| **Tradeoff** | A receiver's pieces would be the sender's cut, which no rule depends on, so only the format moves. Measured: a backup in half the time, so twice as many in a window, and the resident get's p99 beside them 164 and 166 µs against 98 and 143; its longest wait from 119 and 144 ms to 2.1 ms. An export is format 4, which a build before O166 refuses by name, so it restores only into a build past O166, and one holding pieces only into a cluster past wire 24 |
+| **Benchmark** | A snapshot cut of a group holding a 64 MiB partition, its time and its compactor's longest job, before and after: `page_holds` with `PAGE_HOLD_PATHS=cut` (ignored), a cluster of one's backups of four 64 MiB partitions at wire 23 and at wire 24 beside a resident get on its shard, the compactor's longest poll read as that get's longest wait |
+
+**What was done.** A snapshot file of format 4 carries a partition in pieces as its records: its base and each piece,
+in sort order, under its key, in a row. Its header and trailer are version 3's, and `records` counts records. A
+cluster cuts format 4 only once wire 24 is activated, since a build before it would install each later record of a
+key over the one before and keep the last piece alone (F48's rule, `SnapshotProvenance::at`).
+
+- **The cut** (`cut_snapshot_file`) sends a chain of pieces with no fragment over it as its records, read a run at a
+  time as whole records are (`write_cut_records`). A run never reaches back to an earlier offset, so each partition's
+  records come out in its own order. A chain with fragments is folded with `read_chain` and sent whole, as before.
+- **The install** reads the file a partition at a time (`SnapshotReader::next_partition`, which from version 4 takes
+  every record of a key in a row). It validates each record as the table's partition type and holds them together
+  to `IntentReadSupport::check_pieces`: each holds a row, and each begins past the last row of the one before. An
+  unsorted partition is refused in more than one record, which keeps a declared order's entries and F155's fields
+  records, both unsorted, out of this path. The records are then written as they came, never decoded. One in more
+  records than this map names is joined and cut again. A key the file names twice is refused, in any version.
+- **A backup** is the group's cut, so it carries pieces past wire 24 too. **A restore** keeps a partition's records
+  in order through its stable sort by key, and below wire 24 refuses a backup holding pieces by name
+  (`in_pieces_past`): its file goes to every member, and none may be written past the activated format.
+- **An export**, as the user chose (2026-11-29), is written at format 4 from its start (`SNAPSHOT_V4_FROM_WIRE`), its
+  records counted by a scan of each map before the header. A build before O166 refuses a format 4 file by name, so
+  an export now restores only into a build past O166, and one holding pieces only into a cluster past wire 24 too.
+
+**Left.** A partition with fragments over it is still folded by a cut, and its install cuts it again, until a merge
+ends its fragments. A receiver whose bound is smaller than the sender's keeps the sender's larger records, which a
+reader takes at any size but holds for longer. A scrub's cut still folds, since it hashes one whole partition.
 
 ### O167. A merge rewrites every piece of a large partition it merges whole
 

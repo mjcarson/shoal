@@ -1753,85 +1753,25 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         Ok(())
     }
 
-    /// The cut itself, apart from telling the shard about it
+    /// Write a cut's records to its file, read a run at a time with several runs in flight, each in
+    /// the order the records are given
+    ///
+    /// One read per record at a random offset took minutes for a group of 146,000 partitions on a
+    /// loaded lab node (O70), and a read per record in any order took a Zen1 host 5 to 8 s a set on a
+    /// device busy flushing (O78). A partition in pieces is given as its records in sort order, which
+    /// a run keeps, since it never reaches back to an earlier offset (O166).
     ///
     /// # Arguments
     ///
-    /// * `group` - The group
-    /// * `table_fingerprint` - The table's own fingerprint
-    /// * `tablets` - The tablets the group serves
-    /// * `at_least` - The loop's checkpoint for the group
-    /// * `memberships` - Every membership the cut could be as of, oldest first
-    /// * `retries` - Every remembered request of the group
-    /// * `placement` - The placement state as of the checkpoint and every change since
-    /// * `expired_before` - The newest time-ordered identity the group has forgotten
-    /// * `provenance` - Where the cut is made and which file format it is written in
-    /// * `dir` - The directory the file goes in
-    #[allow(clippy::too_many_arguments)]
-    async fn cut_snapshot_file(
+    /// * `writer` - The file being cut
+    /// * `entries` - The records, each under the key the file names it by
+    async fn write_cut_records(
         &mut self,
-        group: GroupId,
-        table_fingerprint: u64,
-        tablets: Vec<u16>,
-        at_least: Option<WalLogId>,
-        memberships: Vec<
-            openraft::type_config::alias::StoredMembershipOf<
-                crate::server::replication::DataConfig,
-            >,
-        >,
-        retries: Vec<(
-            crate::shared::protocol::peer::RequestId,
-            crate::server::replication::Remembered,
-        )>,
-        placement: crate::shared::placement_state::PlacementHistory,
-        expired_before: u64,
-        provenance: SnapshotProvenance,
-        dir: PathBuf,
-    ) -> Result<(PathBuf, SnapshotManifest), ServerError> {
-        // the boundary: what was merged here, or the loop's checkpoint if that is further
-        let boundary = match (self.merged.get(&group).cloned(), at_least) {
-            (Some(merged), Some(point)) if point.index > merged.index => point,
-            (Some(merged), _) => merged,
-            (None, Some(point)) => point,
-            (None, None) => {
-                return Err(ServerError::GlommioGeneric(format!(
-                    "group {group} has no boundary to cut a snapshot at: nothing merged and no checkpoint"
-                )));
-            }
-        };
-        // every partition of the group's tablets the map names, scanned from the index as it
-        // stands between two jobs; a chained partition, or one in pieces, is folded and sent
-        // whole, so the file and its install know no chains, and the rest are read a run at a time
-        // ([F61](../../../../../../docs/src/features/fragmented-partitions.md),
-        // [F133](../../../../../../docs/src/features/bounded-records.md))
-        let mut entries: Vec<ArchiveEntry> = Vec::new();
-        let mut chained: Vec<ChainEntry> = Vec::new();
-        let mut scan = self.map.scan_tablets(&tablets);
-        while let Some((_, chain)) = scan.next().await? {
-            if chain.is_single() {
-                entries.push(chain.base);
-            } else {
-                chained.push(chain);
-            }
-        }
-        // in the order they sit on disk so neighbouring records are read together; two cuts of
-        // one state are one file while the archives do not move between them (O78)
-        let records = entries.len() + chained.len();
-        entries.sort_by_key(|entry| (entry.archive, entry.offset));
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(snapshot::snapshot_name(group, boundary.index));
-        let table = self.table_name.table_id();
-        // the header at the file format the cluster has activated
-        // ([F48](../../../../../docs/src/features/rolling-compatibility.md))
-        let header = provenance.header(table, group, boundary.index, records as u64, table_fingerprint);
-        let mut writer = SnapshotWriter::create(&path, header).await?;
-        event!(Level::INFO, msg = "cutting a snapshot", group = %group, boundary = boundary.index, records, chained = chained.len());
-        // the records read a run at a time, several runs in flight, and written in the order
-        // read: one read per record at a random offset took minutes for a group of 146,000
-        // partitions on a loaded lab node (O70), and a read per record in any order took a Zen1
-        // host 5 to 8 s a set on a device busy flushing (O78)
+        writer: &mut SnapshotWriter,
+        entries: &[ArchiveEntry],
+    ) -> Result<(), ServerError> {
         let map = self.map.clone();
-        let runs = cut_runs(&entries);
+        let runs = cut_runs(entries);
         let mut reads = futures::stream::iter(runs)
             .map(|run| {
                 let map = map.clone();
@@ -1882,8 +1822,96 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 writer.record(key, &read).await?;
             }
         }
+        Ok(())
+    }
+
+    /// The cut itself, apart from telling the shard about it
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - The group
+    /// * `table_fingerprint` - The table's own fingerprint
+    /// * `tablets` - The tablets the group serves
+    /// * `at_least` - The loop's checkpoint for the group
+    /// * `memberships` - Every membership the cut could be as of, oldest first
+    /// * `retries` - Every remembered request of the group
+    /// * `placement` - The placement state as of the checkpoint and every change since
+    /// * `expired_before` - The newest time-ordered identity the group has forgotten
+    /// * `provenance` - Where the cut is made and which file format it is written in
+    /// * `dir` - The directory the file goes in
+    #[allow(clippy::too_many_arguments)]
+    async fn cut_snapshot_file(
+        &mut self,
+        group: GroupId,
+        table_fingerprint: u64,
+        tablets: Vec<u16>,
+        at_least: Option<WalLogId>,
+        memberships: Vec<
+            openraft::type_config::alias::StoredMembershipOf<
+                crate::server::replication::DataConfig,
+            >,
+        >,
+        retries: Vec<(
+            crate::shared::protocol::peer::RequestId,
+            crate::server::replication::Remembered,
+        )>,
+        placement: crate::shared::placement_state::PlacementHistory,
+        expired_before: u64,
+        provenance: SnapshotProvenance,
+        dir: PathBuf,
+    ) -> Result<(PathBuf, SnapshotManifest), ServerError> {
+        // the boundary: what was merged here, or the loop's checkpoint if that is further
+        let boundary = match (self.merged.get(&group).cloned(), at_least) {
+            (Some(merged), Some(point)) if point.index > merged.index => point,
+            (Some(merged), _) => merged,
+            (None, Some(point)) => point,
+            (None, None) => {
+                return Err(ServerError::GlommioGeneric(format!(
+                    "group {group} has no boundary to cut a snapshot at: nothing merged and no checkpoint"
+                )));
+            }
+        };
+        // every partition of the group's tablets the map names, scanned from the index as it
+        // stands between two jobs; a chained partition is folded and sent whole, so the file and its
+        // install know no chains, and the rest are read a run at a time
+        // ([F61](../../../../../../docs/src/features/fragmented-partitions.md)). A partition in pieces
+        // with nothing over it goes as its records, its base and each piece in sort order, once the
+        // file format carries them (O166); before it, it is folded too
+        // ([F133](../../../../../../docs/src/features/bounded-records.md))
+        let carries_pieces = provenance.file_version >= snapshot::SNAPSHOT_VERSION_4;
+        let mut entries: Vec<ArchiveEntry> = Vec::new();
+        let mut pieced: Vec<ArchiveEntry> = Vec::new();
+        let mut chained: Vec<ChainEntry> = Vec::new();
+        let mut scan = self.map.scan_tablets(&tablets);
+        while let Some((_, chain)) = scan.next().await? {
+            if chain.is_single() {
+                entries.push(chain.base);
+            } else if carries_pieces && chain.fragments.is_empty() {
+                // each record under the partition's own key, as the file names them
+                let key = chain.base.key;
+                pieced.extend(chain.base_records().map(|entry| ArchiveEntry { key, ..*entry }));
+            } else {
+                chained.push(chain);
+            }
+        }
+        drop(scan);
+        // in the order they sit on disk so neighbouring records are read together; two cuts of
+        // one state are one file while the archives do not move between them (O78)
+        let records = entries.len() + pieced.len() + chained.len();
+        entries.sort_by_key(|entry| (entry.archive, entry.offset));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(snapshot::snapshot_name(group, boundary.index));
+        let table = self.table_name.table_id();
+        // the header at the file format the cluster has activated
+        // ([F48](../../../../../docs/src/features/rolling-compatibility.md))
+        let header = provenance.header(table, group, boundary.index, records as u64, table_fingerprint);
+        let mut writer = SnapshotWriter::create(&path, header).await?;
+        event!(Level::INFO, msg = "cutting a snapshot", group = %group, boundary = boundary.index, records, pieced = pieced.len(), chained = chained.len());
+        // the whole records a run at a time, in disk order, then each partition in pieces's records
+        // in its own order, which its records were written in and a run never reorders
+        self.write_cut_records(&mut writer, &entries).await?;
+        self.write_cut_records(&mut writer, &pieced).await?;
         // then every chained partition, folded into one
-        drop(reads);
         for chain in &chained {
             let read = match self.map.read_chain(chain).await {
                 Ok(read) => read,
@@ -2052,12 +2080,13 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         if let Some(order) = &order {
             order.mark_pending(tablets).await?;
         }
-        while let Some((key, bytes)) = reader.next_record().await? {
-            // a record has to be a whole partition of this table's row type: validated as the
-            // archive it will be read back as, at its alignment
-            let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-            aligned.extend_from_slice(&bytes);
-            <T as RkyvSupport>::access(&aligned)?;
+        while let Some((key, mut records)) = reader.next_partition().await? {
+            // a partition is named once: a file that names one twice is not a cut of one state
+            if !written.insert(key) {
+                return Err(ServerError::GlommioGeneric(format!(
+                    "the snapshot names partition {key:016x} twice"
+                )));
+            }
             // and its key has to be one of the tablets the file claims
             // truncation cannot happen: a tablet id is twelve bits
             #[allow(clippy::cast_possible_truncation)]
@@ -2067,6 +2096,29 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     "the snapshot holds partition {key:016x} of tablet {tablet}, which it does not claim to cover"
                 )));
             }
+            // a partition in pieces, which a version 4 file carries as its records (O166), is
+            // judged and written as it came, never decoded
+            if records.len() > 1 {
+                let chain = self.install_pieces(active_id, key, &records).await?;
+                // a join cut again into one record is an entry, as any whole record is
+                if chain.pieces.is_empty() {
+                    self.entries.push((key, chain.base));
+                } else {
+                    self.chains.push(chain);
+                }
+                if first {
+                    first = false;
+                    crash_point::hit(CrashPoint::MidInstall);
+                    crash_point::held().await;
+                }
+                continue;
+            }
+            let bytes = records.pop().expect("a partition has a record");
+            // a record has to be a whole partition of this table's row type: validated as the
+            // archive it will be read back as, at its alignment
+            let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+            aligned.extend_from_slice(&bytes);
+            <T as RkyvSupport>::access(&aligned)?;
             // the entry a declared table's installed record makes, if it holds a live row (F165)
             if let (Some(_), Some(encode)) = (&order, encoder) {
                 let (mut encoding, mut cover) = (Vec::new(), Vec::new());
@@ -2112,7 +2164,6 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             } else {
                 self.chains.push(chain);
             }
-            written.insert(key);
             if first {
                 first = false;
                 crash_point::hit(CrashPoint::MidInstall);
@@ -2166,6 +2217,75 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             event!(Level::INFO, msg = "made an install's order index entries again", put, removed);
         }
         Ok(trailer)
+    }
+
+    /// Install a partition a snapshot carries in pieces, its base and each piece in sort order
+    ///
+    /// Each record is validated as this table's partition type and the whole held to what a merge's
+    /// cut makes (`IntentReadSupport::check_pieces`), then written as it came, so the partition is
+    /// never deserialized; the sender's cut is kept, whatever this node's bound, since every reader
+    /// reads a record of any size
+    /// ([O166](../../../../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)).
+    /// One in more records than this map names is joined and cut again at this node's bound and count.
+    /// No partition in pieces is a declared table's or keeps fields apart, since both are unsorted
+    /// and an unsorted partition is refused in more than one record.
+    ///
+    /// # Arguments
+    ///
+    /// * `active` - The active archive
+    /// * `key` - The partition's key
+    /// * `records` - Its records as the file carries them
+    async fn install_pieces(
+        &mut self,
+        active: Uuid,
+        key: u64,
+        records: &[Vec<u8>],
+    ) -> Result<ChainEntry, ServerError>
+    where
+        for<'a> <T as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+    {
+        // every record at an archive's alignment, validated as the archive it will be read back as
+        let mut aligned = Vec::with_capacity(records.len());
+        for bytes in records {
+            let mut record = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+            record.extend_from_slice(bytes);
+            aligned.push(record);
+        }
+        let archived = aligned
+            .iter()
+            .map(|record| <T as RkyvSupport>::access(record))
+            .collect::<Result<Vec<_>, _>>()?;
+        // and held, together, to what a merge's cut makes them
+        T::check_pieces(key, &archived)?;
+        drop(archived);
+        // a partition in more records than this map names is joined and cut again, as a merge would
+        let aligned = if aligned.len() > self.map.base_records() {
+            let mut parts = aligned.iter().map(|record| T::decode(record));
+            let mut base = parts.next().expect("a partition has a record")?;
+            base.fold_all(parts.collect::<Result<Vec<_>, _>>()?);
+            base.into_records(self.max_record_bytes, self.map.base_records())?
+        } else {
+            aligned
+        };
+        // written back to back as a merge writes its records, its intent staged behind them
+        write_records(
+            &mut self.writer,
+            &self.map,
+            &mut self.map_writer,
+            &mut self.staged,
+            active,
+            key,
+            &aligned,
+        )
+        .await
     }
 
     /// Remove every archived partition of some tablets, and tell the shard

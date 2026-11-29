@@ -19,6 +19,9 @@
 //! [trailer]  : [len u32][retries postcard: Vec<(RequestId, Remembered)>]
 //! version 3's trailer goes on: [sections u8] then ([tag u8][len u32][bytes])*, tag 1 being the
 //! placement state as of the boundary in postcard, which every version 3 file carries
+//! version 4 (O166, written once the cluster has activated wire version 24): version 3's header and
+//! trailer, its records able to carry a partition in pieces as several records of one key, in a row,
+//! its base first and each piece after it in sort order; `records` counts the records
 //! ```
 //!
 //! The manifest ([`SnapshotManifest`]) travels beside the file rather than inside it: in the
@@ -76,6 +79,19 @@ pub const SNAPSHOT_VERSION_3: u8 = 3;
 
 /// The wire version from which the version 3 file is written
 pub const SNAPSHOT_V3_FROM_WIRE: u8 = 10;
+
+/// The file format whose records may carry a partition in pieces, several records of one key in a row
+///
+/// A sorted partition past a record's bound is archived as a base and the pieces its rows continue
+/// in ([F133](../../../../docs/src/features/bounded-records.md)); a file of this format carries those
+/// records as they lie, so neither the cut nor the install deserializes the partition
+/// ([O166](../../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)).
+/// A build before it would install each later record of a key over the one before it, so it is written
+/// only past its wire version's activation. Its header and trailer are version 3's.
+pub const SNAPSHOT_VERSION_4: u8 = 4;
+
+/// The wire version from which the version 4 file is written
+pub const SNAPSHOT_V4_FROM_WIRE: u8 = crate::shared::protocol::SNAPSHOT_PIECES_WIRE_VERSION;
 
 /// The trailer section that holds the placement state
 const SECTION_PLACEMENT: u8 = 1;
@@ -182,7 +198,8 @@ pub struct SnapshotManifest {
     pub membership: StoredMembershipOf<DataConfig>,
     /// The tablets the file covers: every partition of them not in the file is absent
     pub tablets: Vec<u16>,
-    /// How many records the file holds
+    /// How many records the file holds: one a partition, or from version 4 a base and each of its
+    /// pieces for a partition in pieces (O166)
     pub records: u64,
     /// How many bytes the file takes
     pub total: u64,
@@ -334,14 +351,15 @@ impl ManifestV4 {
 /// Decided on the shard loop from the map it holds: the cluster and the node are its own, and
 /// the file format is version 2 once the cluster has activated wire version 5 and version 1
 /// before, so a member that could still roll back never meets a file it cannot read
-/// ([F48](../../../../docs/src/features/rolling-compatibility.md)).
+/// ([F48](../../../../docs/src/features/rolling-compatibility.md)); version 3 from wire 10, and
+/// version 4, which carries a partition in pieces, from wire 24 (O166).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotProvenance {
     /// The cluster the cut is made in
     pub cluster: ClusterId,
     /// The node making it
     pub origin: NodeId,
-    /// The file format to write, 1, 2 or 3
+    /// The file format to write, 1 to 4
     pub file_version: u8,
 }
 
@@ -358,7 +376,9 @@ impl SnapshotProvenance {
         SnapshotProvenance {
             cluster,
             origin,
-            file_version: if activated_wire >= SNAPSHOT_V3_FROM_WIRE {
+            file_version: if activated_wire >= SNAPSHOT_V4_FROM_WIRE {
+                SNAPSHOT_VERSION_4
+            } else if activated_wire >= SNAPSHOT_V3_FROM_WIRE {
                 SNAPSHOT_VERSION_3
             } else if activated_wire >= SNAPSHOT_V2_FROM_WIRE {
                 SNAPSHOT_VERSION_2
@@ -436,7 +456,7 @@ pub struct SnapshotHeader {
     pub boundary: u64,
     /// How many records follow
     pub records: u64,
-    /// Which format the file is in: 1, 2 or 3
+    /// Which format the file is in: 1 to 4
     pub version: u8,
     /// The cluster the file was cut in; the nil id in a version 1 file
     pub cluster: ClusterId,
@@ -519,10 +539,10 @@ impl SnapshotHeader {
         }
         match raw[8] {
             SNAPSHOT_VERSION => Ok(SNAPSHOT_HEADER_LEN),
-            SNAPSHOT_VERSION_2 | SNAPSHOT_VERSION_3 => Ok(SNAPSHOT_HEADER_LEN_V2),
+            SNAPSHOT_VERSION_2 | SNAPSHOT_VERSION_3 | SNAPSHOT_VERSION_4 => Ok(SNAPSHOT_HEADER_LEN_V2),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("snapshot format {other} is not one this build reads ({SNAPSHOT_VERSION} to {SNAPSHOT_VERSION_3})"),
+                format!("snapshot format {other} is not one this build reads ({SNAPSHOT_VERSION} to {SNAPSHOT_VERSION_4})"),
             )),
         }
     }
@@ -778,8 +798,11 @@ pub struct SnapshotReader {
     pos: u64,
     /// What the header says
     header: SnapshotHeader,
-    /// How many records were handed out
+    /// How many records were read from the file
     read: u64,
+    /// A record read past a partition's last, held for the next read: from version 4 a partition's
+    /// records end only at a record of another key (O166)
+    peeked: Option<(u64, Vec<u8>)>,
 }
 
 impl SnapshotReader {
@@ -803,6 +826,7 @@ impl SnapshotReader {
             pos: 0,
             header: SnapshotHeader::v1(TableId(0), GroupId(0), 0, 0),
             read: 0,
+            peeked: None,
         };
         // the version 1 header first, which says how long the header is, then the rest
         let mut raw = reader.take(SNAPSHOT_HEADER_LEN).await?;
@@ -861,6 +885,10 @@ impl SnapshotReader {
     ///
     /// Fails if the file ends before the record is whole.
     pub async fn next_record(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        // a record a partition's read held back comes first
+        if let Some(record) = self.peeked.take() {
+            return Ok(Some(record));
+        }
         if self.read >= self.header.records {
             return Ok(None);
         }
@@ -873,6 +901,35 @@ impl SnapshotReader {
         Ok(Some((key, bytes)))
     }
 
+    /// The next partition: its key and its records, or none once every promised record was read
+    ///
+    /// A partition is one record, or in a file of version 4 or later its base and every piece after
+    /// it, the records of its key in a row, in sort order
+    /// ([O166](../../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)).
+    /// A file before version 4 never carries pieces, so each of its records is a partition of its own.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file ends before a record is whole.
+    pub async fn next_partition(&mut self) -> io::Result<Option<(u64, Vec<Vec<u8>>)>> {
+        // the partition's first record, its base
+        let Some((key, first)) = self.next_record().await? else {
+            return Ok(None);
+        };
+        let mut records = vec![first];
+        // and from version 4 every record of its key after it, up to the first of another key
+        if self.header.version >= SNAPSHOT_VERSION_4 {
+            while let Some((next, bytes)) = self.next_record().await? {
+                if next != key {
+                    self.peeked = Some((next, bytes));
+                    break;
+                }
+                records.push(bytes);
+            }
+        }
+        Ok(Some((key, records)))
+    }
+
     /// The trailer, once every record was read
     ///
     /// # Errors
@@ -880,7 +937,7 @@ impl SnapshotReader {
     /// Fails if records remain, the file ends early, the trailer does not decode, or a version 3
     /// file carries no placement state.
     pub async fn trailer(&mut self) -> io::Result<SnapshotTrailer> {
-        if self.read < self.header.records {
+        if self.peeked.is_some() || self.read < self.header.records {
             return Err(io::Error::other(
                 "the trailer was asked for before every record was read",
             ));
@@ -1228,8 +1285,8 @@ mod tests {
     use super::{
         verify, ManifestV4, SnapshotHeader, SnapshotManifest, SnapshotReader, SnapshotRpc,
         SnapshotProvenance, SnapshotTrailer, SnapshotWriter, SNAPSHOT_HEADER_LEN,
-        SNAPSHOT_HEADER_LEN_V2, SNAPSHOT_MAGIC, SNAPSHOT_V3_FROM_WIRE, SNAPSHOT_VERSION_2,
-        SNAPSHOT_VERSION_3,
+        SNAPSHOT_HEADER_LEN_V2, SNAPSHOT_MAGIC, SNAPSHOT_V3_FROM_WIRE, SNAPSHOT_V4_FROM_WIRE,
+        SNAPSHOT_VERSION_2, SNAPSHOT_VERSION_3, SNAPSHOT_VERSION_4,
     };
     use crate::server::control::runtime::GlommioRuntime;
     use crate::server::replication::{CommandResult, Remembered, ResultKind};
@@ -1275,6 +1332,71 @@ mod tests {
                 assert_eq!(read.placement, carried, "wire {wire}");
                 reader.close().await.expect("closes");
             }
+        });
+    }
+
+    /// A version 4 file reads a partition's base and the pieces after it, the records of one key in a
+    /// row, back as one partition in order, and a file before it each record as a partition of its
+    /// own; the trailer reads after them either way, and a format past 4 is refused by name (O166)
+    #[test]
+    fn a_version_4_file_reads_a_partitions_pieces_together() {
+        let mut runtime = GlommioRuntime::new(1);
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("failed to build a temp dir");
+            // a partition of one record, one of three, and one of one again
+            let records: Vec<(u64, Vec<u8>)> = vec![
+                (1, vec![1]),
+                (2, vec![2, 0]),
+                (2, vec![2, 1]),
+                (2, vec![2, 2]),
+                (3, vec![3]),
+            ];
+            // the wire before version 4's writes version 3, and its own wire version 4
+            let before = SnapshotProvenance::at(ClusterId::default(), NodeId::default(), SNAPSHOT_V4_FROM_WIRE - 1);
+            let after = SnapshotProvenance::at(ClusterId::default(), NodeId::default(), SNAPSHOT_V4_FROM_WIRE);
+            assert_eq!(before.file_version, SNAPSHOT_VERSION_3);
+            assert_eq!(after.file_version, SNAPSHOT_VERSION_4);
+            for provenance in [before, after] {
+                let path = dir.path().join(format!("g-{}.snap", provenance.file_version));
+                let header = provenance.header(TableId::of("Note"), GroupId(1), 4, records.len() as u64, 7);
+                let mut writer = SnapshotWriter::create(&path, header).await.expect("creates");
+                for (key, bytes) in &records {
+                    writer.record(*key, bytes).await.expect("writes");
+                }
+                let trailer = SnapshotTrailer::new(Vec::new(), Default::default());
+                writer.finish(&trailer).await.expect("finishes");
+                // every partition as the version groups it
+                let mut reader = SnapshotReader::open(&path).await.expect("opens");
+                let mut read = Vec::new();
+                while let Some(partition) = reader.next_partition().await.expect("reads") {
+                    read.push(partition);
+                }
+                let expected: Vec<(u64, Vec<Vec<u8>>)> = if provenance.file_version >= SNAPSHOT_VERSION_4 {
+                    vec![
+                        (1, vec![vec![1]]),
+                        (2, vec![vec![2, 0], vec![2, 1], vec![2, 2]]),
+                        (3, vec![vec![3]]),
+                    ]
+                } else {
+                    records.iter().map(|(key, bytes)| (*key, vec![bytes.clone()])).collect()
+                };
+                assert_eq!(read, expected, "format {}", provenance.file_version);
+                // and the trailer after them
+                let read = reader.trailer().await.expect("reads the trailer");
+                assert!(read.placement.is_some());
+                reader.close().await.expect("closes");
+            }
+            // a record held back past a partition is never lost to the trailer: asked for early it is refused
+            let path = dir.path().join(format!("g-{}.snap", SNAPSHOT_VERSION_4));
+            let mut reader = SnapshotReader::open(&path).await.expect("opens");
+            assert_eq!(reader.next_partition().await.expect("reads").map(|(key, _)| key), Some(1));
+            assert!(reader.trailer().await.is_err(), "a trailer was read with a record held back");
+            reader.close().await.expect("closes");
+            // a format this build does not know is refused by name
+            let mut raw = after.header(TableId::of("Note"), GroupId(1), 4, 0, 7).encode();
+            raw[8] = SNAPSHOT_VERSION_4 + 1;
+            let refused = SnapshotHeader::len_of(&raw).expect_err("a format past 4 was read");
+            assert!(refused.to_string().contains("snapshot format 5"), "{refused}");
         });
     }
 

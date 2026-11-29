@@ -611,6 +611,33 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
         Ok(vec![RkyvSupport::serialize(&self)?])
     }
 
+    /// Judge the records a snapshot carries under one key as this partition's base and its pieces
+    ///
+    /// From snapshot format 4 a partition in pieces travels as its records, in a row, its base first
+    /// ([O166](../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)),
+    /// and an install writes them as they came, so it holds them to what a merge's cut makes them and
+    /// every reader of pieces depends on. Each is validated as this type before it is judged. The
+    /// default refuses more than one: an unsorted partition is one row, never cut.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key, which a refusal names
+    /// * `records` - Its records as the file carries them, each validated
+    ///
+    /// # Errors
+    ///
+    /// Says why the records cannot be this partition's.
+    fn check_pieces(key: u64, records: &[&<Self as Archive>::Archived]) -> Result<(), ServerError> {
+        // one record is a whole partition, and a partition of this type is never more
+        if records.len() > 1 {
+            return Err(ServerError::GlommioGeneric(format!(
+                "the snapshot carries partition {key:016x} in {} records, and a partition of its table is never cut",
+                records.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether a partition of this type is ever archived with a fields record beside it: its row
     /// keeps some of its bytes apart, which a walk of fields alone never reads
     /// ([F155](../../../../docs/src/features/listing-fields-apart.md)). A bucket's `ObjectMeta`

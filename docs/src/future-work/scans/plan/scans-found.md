@@ -445,11 +445,52 @@ nodes:
           after: [203.5, 203.0, 204.0]
   - id: "O166"
     title: "O166 A snapshot cut folds a partition in pieces"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record"]
     description:
       why: "A snapshot and a backup's export hold one record a partition, so a cut folds a partition in pieces into one, deserializing and serializing each, and the install cuts it again."
-      what: "A snapshot carries a partition as its pieces, several records of one key in sort order, under a format version the cluster activates."
+      what: "A snapshot, a backup and an export carry a partition as its pieces, several records of one key in sort order, in a format 4 a cluster writes once wire 24 is activated."
+      details: "The cut sends a chain of pieces with no fragment over it as its records, read a run at a time (`write_cut_records`); the install reads a partition at a time (`SnapshotReader::next_partition`), holds a sender's pieces to `IntentReadSupport::check_pieces` and writes them as they came, joining and cutting again only past the records its map names. A restore below wire 24 refuses a backup holding pieces by name (`in_pieces_past`), and an export is written at format 4 always, as the user chose. A chain with fragments is still folded. The record is `shoal-spike-scan/results/o166/README.md`."
+    acceptance:
+      - unit: { text: "A version 4 snapshot file reads a partition's base and pieces back as one partition in order, a version 3 file each record as its own, and a format past 4 is refused by name", test: "shoal-core/src/server/replication/snapshot.rs::tests::a_version_4_file_reads_a_partitions_pieces_together", status: met }
+      - unit: { text: "A sorted partition's records are taken as its pieces only when each follows the one before it, refused swapped, overlapping or empty, and an unsorted partition is never more than one record", test: "shoal-core/src/server/tables/partitions.rs::tests::a_partitions_pieces_are_judged_by_their_order", status: met }
+      - integration: { text: "A backup cut at wire 24 carries a partition past the bound as its pieces, a restore into a cluster at a larger bound keeps the sender's records and reads every line back, and a cluster below wire 24 refuses that restore by name", test: "shoal/tests/bounded_records.rs::a_backup_carries_a_partition_in_pieces_and_its_restore_keeps_them", status: met }
+      - integration: { text: "A backup cut below wire 24 holds one record a partition, and its restore cuts the partition again at the receiver's bound", test: "shoal/tests/bounded_records.rs::a_backup_below_wire_24_folds_and_its_restore_cuts_again", status: met }
+      - integration: { text: "A standalone node's export carries a partition past the bound as its pieces, and a cluster restores every line of it", test: "shoal/tests/bounded_records.rs::an_export_carries_a_partition_in_pieces", status: met }
+      - perf: { text: "Beside a backup's cut of 64 MiB partitions at the 1 MiB bound, a resident get's longest wait is at most half of format 3's", metric: longest-get-beside-cut-us, at-most: 65652.0 }
+    performance:
+      labels: ["Wire 23, folded", "Wire 24, pieces carried"]
+      note: "`page_holds` with `PAGE_HOLD_PATHS=cut`, in release, in process on europa: a cluster of one's backups of four 64 MiB partitions in 85 records each at the 1 MiB bound, one after another for 8 s, each behind a line written and merged so its cut is new, beside a resident cell's gets on the same shard on cpu 8 (`PAGE_HOLD_EXCLUDE_CORES=0..7`, the client under `taskset -c 9-14`); mimalloc at a 100 ms purge delay, the governor at powersave. One build, its arms in the order 23, 24, 24, 23: the cut's format follows the activated wire. Each figure is `[median, lo, hi]` of the two arms a side. The p99 beside rose because twice as many backups ran in the window; the after side's longest get is the cell's own longest alone, about 2.1 ms, a wait behind the node's own io_uring worker or glommio thread on the shard's cpu."
+      metrics:
+        - name: "The cell's longest get beside the backups, µs"
+          key: longest-get-beside-cut-us
+          unit: µs
+          better: lower
+          before: [131304.5, 118769.0, 143840.0]
+          after: [2105.0, 2071.0, 2139.0]
+        - name: "The cell's gets past 5 ms beside the backups in 8 s"
+          key: gets-past-5ms-beside-cut
+          better: lower
+          before: [34.5, 32.0, 37.0]
+          after: [0.0, 0.0, 0.0]
+        - name: "The cell's gets past 1 ms beside the backups in 8 s"
+          key: gets-past-1ms-beside-cut
+          better: lower
+          before: [169.0, 81.0, 257.0]
+          after: [64.5, 59.0, 70.0]
+        - name: "A backup of four 64 MiB partitions, its median time, ms"
+          key: backup-4x64-ms
+          unit: ms
+          better: lower
+          before: [957.5, 907.0, 1008.0]
+          after: [433.0, 433.0, 433.0]
+        - name: "The cell's p99 beside the backups, µs"
+          key: get-p99-beside-cut-us
+          unit: µs
+          better: lower
+          before: [120.5, 98.0, 143.0]
+          after: [165.0, 164.0, 166.0]
   - id: "O167"
     title: "O167 A merge rewrites every piece"
     optional: true
@@ -910,6 +951,13 @@ nodes:
       why: "A get of a large sorted partition written to while cold merges its pieces under its resident rows by deserializing every piece in one call on the shard's loop."
       what: "The merge of a partition's pieces under its resident rows holds the shard's loop for one piece at a time, or none."
       details: "Found building O165, whose loader checks the pieces in steps; the merge path (`decode_read`, the `Loaded` arm of `PersistentSortedTable::load_partition`) still deserializes them whole."
+  - id: "I475"
+    title: "Item 475: a light scrub under load ends with an unexplained copy still on its holder"
+    docs: ["../../../appendix/known-issues.md#475-a-light-scrub-under-the-workspaces-load-ends-with-an-unexplained-copy-still-on-its-holder"]
+    description:
+      why: "In O166's workspace run `a_scrub_refused_for_now_judges_its_group_again` saw a light scrub end with node two's copy no row names still there, an assertion of what a node holds, though it passed alone after."
+      what: "Whether a scrub pass under load can end before it judges again a placement group its refused reads left, or before a rejoined node lists its slice, is known, and fixed if it is the engine."
+      details: "Found by O166's workspace run (2026-11-29), at six threads in `/optane/shoal-target`; its sibling `unexplained_chunk_is_found_and_reclaimed` once in X44's waiting for the same kind of copy's removal. Keep the row's child logs on its next failure."
 ---
 # Found on the way, any time
 

@@ -785,7 +785,9 @@ const CLUSTER_PORTS: (u16, u16) = (23_791, 23_792);
 ///
 /// * `pool` - The node
 /// * `kind` - The operation
-fn admin(pool: &ShoalPool<PiecesDb>, kind: shoal::server::AdminKind) {
+///
+/// Returns the operation's id, which a backup's or a restore's record is read by.
+fn admin(pool: &ShoalPool<PiecesDb>, kind: shoal::server::AdminKind) -> shoal::uuid::Uuid {
     use shoal::shared::protocol::admin::AdminOutcome;
     let op = shoal::uuid::Uuid::new_v4();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -799,7 +801,7 @@ fn admin(pool: &ShoalPool<PiecesDb>, kind: shoal::server::AdminKind) {
             })
             .expect("an admin answer");
         match response.outcome {
-            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return,
+            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return op,
             other => {
                 assert!(Instant::now() < deadline, "{kind:?} was never applied: {other:?}");
                 std::thread::sleep(Duration::from_millis(200));
@@ -905,6 +907,350 @@ async fn a_cluster_packs_pieces_only_once_its_wire_is_activated() -> Result<(), 
     assert!(most > UNPACKED_BASE_RECORDS as u64, "{most} records");
     // and it reads back whole
     assert_reads(&client, &model, "huge", "packed on a cluster node").await?;
+    stop(pool).await?;
+    Ok(())
+}
+
+/// The ports of the clusters of one the snapshot rows start, each a pair of its own under 32768, so no
+/// row's node waits on another's or on a port a closed one left in `TIME_WAIT`
+/// ([O166](../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record))
+const SNAPSHOT_PORTS: [(u16, u16); 5] = [
+    (23_793, 23_794),
+    (23_795, 23_796),
+    (23_797, 23_798),
+    (23_799, 23_800),
+    (23_801, 23_802),
+];
+
+/// A record bound four times the tests' own, which a receiver cuts a partition again at when its
+/// snapshot carries the partition whole
+const LARGER_BOUND: usize = BOUND * 4;
+
+/// One shard in a cluster of one at a record bound, every partition merged whole, so a partition past
+/// the bound is a base and its pieces with nothing written over them
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage directory
+/// * `bound` - The most bytes a merge writes in one record
+/// * `ports` - The cluster's data and control ports
+fn cluster_conf(temp_dir: &TempDir, bound: usize, ports: (u16, u16)) -> Conf {
+    use shoal::server::conf::Cluster as ClusterConf;
+    // a single shard, its throughput writer at the bound and writing no fragments
+    let mut conf = utils::build_single_shard_config(temp_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(bound).fragment_max_chain(0);
+    conf.resources.memory = 1 << 30;
+    // a cluster of one, its control thread sharing cpu 0
+    let cluster = ClusterConf::default()
+        .bootstrap(true)
+        .control_core(0)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(ports.0)
+        .control_port(ports.1);
+    conf.cluster(cluster)
+}
+
+/// Start a cluster of one, place its tablets on it and activate a wire version
+///
+/// # Arguments
+///
+/// * `conf` - Its configuration
+/// * `wire` - The wire version to activate
+async fn cluster_of_one(conf: Conf, wire: u8) -> Result<(Client, ShoalPool<PiecesDb>), TestError> {
+    use shoal::server::AdminKind;
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf).await?;
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire });
+    wait_activated(&pool, wire);
+    Ok((client, pool))
+}
+
+/// Write a document past the bound and a small one through a cluster of one, once its writes are
+/// admitted, and merge them until the large one is in pieces
+///
+/// # Arguments
+///
+/// * `client` - The client to write through
+/// * `pool` - The node
+/// * `model` - What the table holds
+///
+/// Returns the most records any partition is written in.
+async fn fill(client: &Client, pool: &ShoalPool<PiecesDb>, model: &mut Model) -> Result<u64, TestError> {
+    // writes admitted once its map places the tablets
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(error) = write_lines(client, model, vec![line("small", 0, "small")]).await {
+        assert!(Instant::now() < deadline, "writes were never admitted: {error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // about 4 MiB of lines in one document, some sixty records at the bound
+    let lines = (0..1000).map(|seq| line("huge", seq * 2, &wide_body("first"))).collect();
+    write_lines(client, model, lines).await?;
+    tokio::task::block_in_place(|| merged_past(pool, 16))
+}
+
+/// Read a cluster node's operation record by its status verb until every group of it is done
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `status` - The status verb of the operation, a backup's or a restore's
+fn wait_done(pool: &ShoalPool<PiecesDb>, status: shoal::server::AdminKind) -> serde_json::Value {
+    use shoal::shared::protocol::admin::AdminOutcome;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let version = pool.topology().expect("a topology").version;
+        let response = pool
+            .admin(shoal::server::AdminRequest {
+                op: shoal::uuid::Uuid::new_v4(),
+                expected_version: version,
+                kind: status.clone(),
+            })
+            .expect("an admin answer");
+        if let Ok(AdminOutcome::Read(record)) = &response.outcome {
+            // every group of it at its last phase
+            let done = record["groups"].as_object().is_some_and(|groups| {
+                !groups.is_empty() && groups.values().all(|group| group["phase"] == "Done")
+            });
+            // and a backup's record beside its files, which a restore reads first (item 322)
+            let recorded = !matches!(status, shoal::server::AdminKind::BackupStatus { .. })
+                || record["path"].as_str().is_some_and(|path| {
+                    let op = match &status {
+                        shoal::server::AdminKind::BackupStatus { op } => op.to_string(),
+                        _ => String::new(),
+                    };
+                    Path::new(path).join(op).join("backup.json").is_file()
+                });
+            if done && recorded {
+                return record.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "{status:?} never finished: {:?}", response.outcome);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Back a cluster of one's tables up under a directory, and answer the backup's directory and how
+/// many records its files hold together
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `under` - The directory backups go under
+fn back_up(pool: &ShoalPool<PiecesDb>, under: &Path) -> (std::path::PathBuf, u64) {
+    use shoal::server::AdminKind;
+    let op = admin(pool, AdminKind::Backup { table: None, path: under.display().to_string() });
+    let record = wait_done(pool, AdminKind::BackupStatus { op });
+    // the records of every file the backup wrote
+    let mut records = 0;
+    for (group, progress) in record["groups"].as_object().expect("groups") {
+        let written = &progress["outcome"]["Written"];
+        assert!(written.is_object(), "group {group} came to {}", progress["outcome"]);
+        records += written["records"].as_u64().expect("a count of records");
+    }
+    (under.join(op.to_string()), records)
+}
+
+/// Each group's outcome in an operation's record
+///
+/// # Arguments
+///
+/// * `record` - The record
+fn outcomes(record: &serde_json::Value) -> Vec<serde_json::Value> {
+    record["groups"]
+        .as_object()
+        .expect("groups")
+        .values()
+        .map(|progress| progress["outcome"].clone())
+        .collect()
+}
+
+/// Restore a backup into a cluster of one, and answer the restore's id and each group's outcome
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `backup` - The backup's directory
+fn restore(pool: &ShoalPool<PiecesDb>, backup: &Path) -> (shoal::uuid::Uuid, Vec<serde_json::Value>) {
+    use shoal::server::AdminKind;
+    let op = admin(pool, AdminKind::Restore { path: backup.display().to_string() });
+    let record = wait_done(pool, AdminKind::RestoreStatus { op });
+    (op, outcomes(&record))
+}
+
+/// Drive every group a finished restore failed again, a cluster restoring once, and answer each
+/// group's outcome once every one is restored
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `op` - The restore
+fn retry_restore(pool: &ShoalPool<PiecesDb>, op: shoal::uuid::Uuid) -> Vec<serde_json::Value> {
+    use shoal::server::AdminKind;
+    admin(pool, AdminKind::RetryRestore { restore: op });
+    // done again, and this time restored, since the record reads done until the retry drives it
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let outcomes = outcomes(&wait_done(pool, AdminKind::RestoreStatus { op }));
+        if outcomes.iter().all(|outcome| outcome["Restored"].is_object()) {
+            return outcomes;
+        }
+        assert!(Instant::now() < deadline, "the retried restore came to {outcomes:?}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Every line of a document a get answers, held to the model: `assert_reads` for a document of one
+/// line, which it cannot cut into ranges
+///
+/// # Arguments
+///
+/// * `client` - The client to read through
+/// * `model` - What the table holds
+/// * `doc` - The document
+async fn assert_lines(client: &Client, model: &Model, doc: &str) -> Result<(), TestError> {
+    assert_eq!(lines_of(client, LineGet::new(vec![doc.to_owned()])).await?, held_lines(model, doc), "{doc}'s lines");
+    Ok(())
+}
+
+/// The most records any partition of the table is written in on a node, read from its map
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn most_records(pool: &ShoalPool<PiecesDb>) -> Result<u64, TestError> {
+    use shoal::server::replication::ReplicationVerb;
+    let mut most = 0;
+    for answer in pool.replication_verb(ReplicationVerb::FieldsRecords { table: TableId::of("Line") })? {
+        let answer = answer.expect("a shard reads its map");
+        most = most.max(answer["most_records"].as_u64().unwrap_or(0));
+    }
+    Ok(most)
+}
+
+/// A backup cut once wire 24 is activated carries a partition in pieces as its records, and a restore
+/// writes them as they came: a receiver whose bound is four times the sender's holds the sender's
+/// records, where cutting the partition again would have made a quarter as many, and reads every line
+/// back. A receiver that has not activated the wire refuses the backup by name, since a member before
+/// it would keep the last piece alone
+/// ([O166](../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_carries_a_partition_in_pieces_and_its_restore_keeps_them() -> Result<(), TestError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::protocol::{PACKED_PIECES_WIRE_VERSION, SNAPSHOT_PIECES_WIRE_VERSION};
+    let backups = utils::test_dir();
+    // the source at the bound, past the wire, its large partition in pieces
+    let source_dir = utils::test_dir();
+    let conf = cluster_conf(&source_dir, BOUND, SNAPSHOT_PORTS[0]);
+    let (client, pool) = cluster_of_one(conf, SNAPSHOT_PIECES_WIRE_VERSION).await?;
+    let mut model = Model::new();
+    let cut = fill(&client, &pool, &mut model).await?;
+    // its backup holds every record of the pieces and the small partition's one
+    let (backup, records) = tokio::task::block_in_place(|| back_up(&pool, backups.path()));
+    assert_eq!(records, cut + 1, "the backup's records against the {cut} records of the partition in pieces");
+    drop(client);
+    stop(pool).await?;
+    // a receiver at a larger bound, before the wire, refuses the backup by name
+    let receiver_dir = utils::test_dir();
+    let conf = cluster_conf(&receiver_dir, LARGER_BOUND, SNAPSHOT_PORTS[1]);
+    let (client, pool) = cluster_of_one(conf, PACKED_PIECES_WIRE_VERSION).await?;
+    let (op, refused) = tokio::task::block_in_place(|| restore(&pool, &backup));
+    let reasons: Vec<&str> = refused.iter().filter_map(|outcome| outcome["Failed"]["reason"].as_str()).collect();
+    assert!(
+        reasons.iter().any(|reason| reason.contains("in pieces") && reason.contains("wire 24")),
+        "a receiver before the wire restored a backup in pieces: {refused:?}"
+    );
+    // and past it, the same restore driven again restores it with the sender's records kept
+    admin(&pool, AdminKind::Activate { wire: SNAPSHOT_PIECES_WIRE_VERSION });
+    wait_activated(&pool, SNAPSHOT_PIECES_WIRE_VERSION);
+    let outcomes = tokio::task::block_in_place(|| retry_restore(&pool, op));
+    let restored: u64 = outcomes.iter().filter_map(|outcome| outcome["Restored"]["records"].as_u64()).sum();
+    assert_eq!(restored, records, "the restore's records against the backup's");
+    assert_eq!(most_records(&pool)?, cut, "the receiver cut the sender's pieces again");
+    assert_reads(&client, &model, "huge", "restored from its pieces").await?;
+    assert_lines(&client, &model, "small").await?;
+    drop(client);
+    stop(pool).await?;
+    Ok(())
+}
+
+/// A backup cut before wire 24 is activated folds a partition in pieces into one record, as every
+/// build before O166 cut one, and its restore cuts it again at the receiver's own bound
+/// ([O166](../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_below_wire_24_folds_and_its_restore_cuts_again() -> Result<(), TestError> {
+    use shoal::shared::protocol::PACKED_PIECES_WIRE_VERSION;
+    let backups = utils::test_dir();
+    // the source at the bound, before the wire
+    let source_dir = utils::test_dir();
+    let conf = cluster_conf(&source_dir, BOUND, SNAPSHOT_PORTS[2]);
+    let (client, pool) = cluster_of_one(conf, PACKED_PIECES_WIRE_VERSION).await?;
+    let mut model = Model::new();
+    let cut = fill(&client, &pool, &mut model).await?;
+    // a record a partition
+    let (backup, records) = tokio::task::block_in_place(|| back_up(&pool, backups.path()));
+    assert_eq!(records, 2, "a backup before the wire carried {records} records of two partitions");
+    drop(client);
+    stop(pool).await?;
+    // a receiver at four times the bound cuts it again, into about a quarter as many records
+    let receiver_dir = utils::test_dir();
+    let conf = cluster_conf(&receiver_dir, LARGER_BOUND, SNAPSHOT_PORTS[3]);
+    let (client, pool) = cluster_of_one(conf, PACKED_PIECES_WIRE_VERSION).await?;
+    let (_, outcomes) = tokio::task::block_in_place(|| restore(&pool, &backup));
+    for outcome in &outcomes {
+        assert!(outcome["Restored"].is_object(), "a group came to {outcome}");
+    }
+    let most = most_records(&pool)?;
+    assert!(most > 1 && most < cut, "the receiver holds {most} records where the sender held {cut}");
+    assert_reads(&client, &model, "huge", "restored from one record").await?;
+    drop(client);
+    stop(pool).await?;
+    Ok(())
+}
+
+/// A standalone node's export carries a partition in pieces as its records, its base and each piece
+/// in sort order, and a cluster restores every line of it
+/// ([O166](../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record))
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_carries_a_partition_in_pieces() -> Result<(), TestError> {
+    use shoal::server::export::export_standalone;
+    use shoal::shared::protocol::SNAPSHOT_PIECES_WIRE_VERSION;
+    // a standalone node at the bound, merging every partition whole
+    let source_dir = utils::test_dir();
+    let mut conf = utils::build_single_shard_config(&source_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(BOUND).fragment_max_chain(0);
+    conf.resources.memory = 1 << 30;
+    let mut model = Model::new();
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    write_lines(&client, &mut model, vec![line("small", 0, "small")]).await?;
+    let lines = (0..1000).map(|seq| line("huge", seq * 2, &wide_body("first"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    drop(client);
+    stop(pool).await?;
+    cycle(&conf).await?;
+    // the partition in pieces with nothing over them, as the export reads it
+    let chain = chains_on_disk(source_dir.path())[&key_of("huge")].clone();
+    assert!(!chain.pieces.is_empty() && chain.fragments.is_empty(), "{chain:?}");
+    let cut = 1 + chain.pieces.len() as u64;
+    // the export carries every record
+    let target = utils::test_dir();
+    let export = target.path().join("export");
+    let report = export_standalone::<PiecesDb>(&conf, &export)?;
+    assert_eq!(report.tables, vec![("Line".to_owned(), cut + 1)], "{report:?}");
+    // and a cluster restores every line of it
+    let receiver_dir = utils::test_dir();
+    let receiver = cluster_conf(&receiver_dir, BOUND, SNAPSHOT_PORTS[4]);
+    let (client, pool) = cluster_of_one(receiver, SNAPSHOT_PIECES_WIRE_VERSION).await?;
+    let (_, outcomes) = tokio::task::block_in_place(|| restore(&pool, &export));
+    for outcome in &outcomes {
+        assert!(outcome["Restored"].is_object(), "a group came to {outcome}");
+    }
+    assert_eq!(most_records(&pool)?, cut, "the restore cut the export's pieces again");
+    assert_reads(&client, &model, "huge", "restored from an export's pieces").await?;
+    assert_lines(&client, &model, "small").await?;
+    drop(client);
     stop(pool).await?;
     Ok(())
 }

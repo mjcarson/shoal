@@ -94,7 +94,7 @@ intent for more, and the job sets the chain with `set_chain` once the records ar
 | Writer | What it does with a large sorted partition |
 | --- | --- |
 | A merge | Cuts it into pieces; a fragment over pieces keeps them |
-| A snapshot install | Decodes a record past the bound and writes it in pieces |
+| A snapshot install | Decodes a record past the bound and writes it in pieces. Since [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record) a partition a format 4 file carries in pieces is written as its records, each validated and held in order by `check_pieces`, never decoded; one in more records than its map names is joined and cut again |
 | The archive pass, a partition in pieces with no fragment | Copies its records as they lie, record for record |
 | The archive pass, a chain with fragments | Folds it and writes it in pieces |
 | The archive pass, a whole record past the bound | Decodes it and writes it in pieces. Only a build before F133 wrote one, so old data converges on bounded records as it moves |
@@ -111,7 +111,8 @@ intent for more, and the job sets the chain with `set_chain` once the records ar
 | A get's load | `read_loadable` hands the loader `PartitionRead::Pieces`. The table validates each record once and holds them as `ValidatedPieces`, read in place. A partition in pieces with fragments over it is folded and held `Loaded`, as F61 holds a chain |
 | `get` and `exists` in place | Walk the pieces in order for every row or a range, and seek a named key in the record that holds it |
 | A write to it | Deserializes every piece and joins them (`SortedPartition::join`), its tree built once ([item 474](../appendix/resolved/pieces-folded-in-one-pass.md)) |
-| A standalone start's replay, a snapshot cut, a scrub's cut, an export | Fold it into one partition, as they fold a chain, so the snapshot and backup formats are unchanged |
+| A standalone start's replay, a scrub's cut | Fold it into one partition, as they fold a chain |
+| A snapshot cut, a backup's among them, and an export | ~~Fold it into one partition, as they fold a chain, so the snapshot and backup formats are unchanged~~ Carry its base and pieces as its records in a row, read a run at a time and none folded, in snapshot format 4, which a cluster writes once wire 24 is activated and an export always ([O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)). A partition with fragments over it, and any partition before format 4, is folded into one as before |
 | A scan's or a driver's page, archived alone | Reads each record alone, verified apart and none folded (`read_records_from`). It folds one record a step with `walk_fold` and hands each out as a piece of the walked partition (`fold_apart`) |
 | The same, with fragments over it | Validates each record in a step of its own, and folds the fragments over the base and pieces through `DiskRows`, 64 KiB at a time ([F127](folds-in-steps.md)) |
 | A planned overlay over it | Folds the overlay's rows over the same `DiskRows`, each record validated in a step |
@@ -138,10 +139,15 @@ stopped compiling until it learned pieces. None could read the first record and 
 **Validate a record at a time.** Each record is validated by its own `ValidatedArchive::new`, so no new
 `unsafe` exists. The read in place is still the second half of a check that ran on those bytes.
 
-**Fold to bytes for the readers that want one partition.** A snapshot cut, a scrub's cut and an
+**Fold to bytes for the readers that want one partition.** ~~A snapshot cut, a scrub's cut and an
 export fold a partition in pieces as they fold a chain. Each needs one whole partition, and none is on
 the foreground. Teaching the snapshot format to carry pieces would need a version the cluster
-activates, and a receiver's pieces would be a sender's accident of timing, as F61 said of chains.
+activates, and a receiver's pieces would be a sender's accident of timing, as F61 said of chains.~~ A
+scrub's cut folds a partition in pieces as it folds a chain, since it hashes one whole partition. A
+snapshot cut and an export did too until [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record), which took the version the cluster activates: a
+fold of a 64 MiB partition held the shard's compactor, and so its loop, for one poll, and the install
+cut it again. A receiver's pieces are now the sender's cut, which no reader depends on, since every
+reader takes a record of any size.
 
 **Cut by counted bytes, then check the archive.** The rows' counted bytes are known without
 serializing anything. A piece whose archive still passes the bound is halved. Serializing the whole
@@ -185,8 +191,11 @@ whole first.
   under its resident rows (`decode_read`), each piece checked by the loader already (O201).
 - **A partition in pieces with fragments over it is folded for a get**, deserialized and serialized
   once on the loader and decoded on the loop, as an F61 chain is. Its next merge ends the fragments.
-- **A snapshot cut and an export fold a partition in pieces whole**, where a whole record was read as
-  it lay. Only partitions past the bound pay this, on background paths (O166).
+- ~~**A snapshot cut and an export fold a partition in pieces whole**, where a whole record was read as
+  it lay. Only partitions past the bound pay this, on background paths (O166).~~ Since [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record) a cut
+  carries a partition in pieces as its records once its cluster has activated wire 24, and an export
+  always. **A partition with fragments over it is still folded whole by a cut**, and its install cuts
+  it again, until a merge ends its fragments. A cut before wire 24 folds every partition in pieces.
 - **A captured page's overlay, a backup's alone, still folds its archive whole**, since the capture
   copies the partition whole on the loop already.
 - **A whole record a build before F133 wrote stays whole until a merge or a pass moves it.** Until

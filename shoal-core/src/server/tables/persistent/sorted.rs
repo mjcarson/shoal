@@ -3954,6 +3954,46 @@ where
         archive_in_records(self, max_bytes, max_records)
     }
 
+    /// Judge the records a snapshot carries under one key as a base and its pieces: each holds a row,
+    /// and every row of each sorts after every row of the record before it, as a merge's cut makes
+    /// them and a join or a scan in place reads them
+    /// ([O166](../../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record))
+    ///
+    /// Each record's first and last archived sort key are compared, which archive as they order, so
+    /// nothing is deserialized.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key, which a refusal names
+    /// * `records` - Its records in the order the file carries them, each validated
+    fn check_pieces(key: u64, records: &[&<Self as Archive>::Archived]) -> Result<(), ServerError> {
+        // a whole partition is one record, judged as it always was
+        if records.len() <= 1 {
+            return Ok(());
+        }
+        let mut last_before: Option<&<T::Sort as Archive>::Archived> = None;
+        for (at, record) in records.iter().enumerate() {
+            // every record of a partition in pieces holds a row, the base among them
+            let (Some(first), Some(last)) = (record.rows.keys().next(), record.rows.keys().last()) else {
+                return Err(ServerError::GlommioGeneric(format!(
+                    "the snapshot carries record {at} of partition {key:016x}'s {} with no row",
+                    records.len()
+                )));
+            };
+            // and its rows begin past the last row of the record before it
+            if let Some(before) = last_before {
+                if first <= before {
+                    return Err(ServerError::GlommioGeneric(format!(
+                        "the snapshot carries record {at} of partition {key:016x}'s {} with a row at or before the record before it",
+                        records.len()
+                    )));
+                }
+            }
+            last_before = Some(last);
+        }
+        Ok(())
+    }
+
     /// The intent type to use
     type Intent = SortedIntents<T>;
 

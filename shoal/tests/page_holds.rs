@@ -12,7 +12,9 @@
 //! record bound in KiB, `1024`), `PAGE_HOLD_PATHS` (`walk`, an admin walk's whole page at a budget
 //! that holds it, `client`, a client's scan pages at the default budget, and `get`, gets of one line
 //! of four such partitions in turn on a shard whose rows hold one, each get loading every piece of its
-//! partition again, O165's), `PAGE_HOLD_KEEP` (a
+//! partition again, O165's, and `cut`, a cluster of one's backups of four such partitions one after
+//! another, each cutting its group's snapshot, at each wire `PAGE_HOLD_CUT_WIRES` names in turn, `23`
+//! folding a partition in pieces into one record and `24` carrying its pieces, O166's), `PAGE_HOLD_KEEP` (a
 //! walk's pages' bytes kept until the gets end), `PAGE_HOLD_PIN` (every thread but the node's own
 //! moved off the shard's cpu), `PAGE_HOLD_SECS` (how long the gets run beside the pages, `8`) and
 //! `PAGE_HOLD_EXCLUDE_CORES` (the physical cores the shard keeps off, which places it: a `taskset`
@@ -995,8 +997,11 @@ struct Arms {
     sizes: Vec<usize>,
     /// The record bounds, in KiB
     bounds: Vec<usize>,
-    /// The ways the pages are asked: `walk` or `client`, or `get` for a get's loads in their place (O165)
+    /// The ways the pages are asked: `walk` or `client`, or `get` for a get's loads in their place (O165),
+    /// or `cut` for a cluster's snapshot cuts (O166)
     paths: Vec<String>,
+    /// The wire versions a `cut` arm's cluster activates, an arm each in turn (O166)
+    cut_wires: Vec<u8>,
     /// Whether a walk's pages' bytes are kept until the gets end
     keep: bool,
     /// Whether every thread but the node's own is moved off the shard's cpu
@@ -1022,6 +1027,9 @@ impl Arms {
             sizes: numbers("PAGE_HOLD_SIZES", 64),
             bounds: numbers("PAGE_HOLD_BOUNDS", 1024),
             paths,
+            cut_wires: std::env::var("PAGE_HOLD_CUT_WIRES")
+                .map(|list| list.split(',').filter_map(|each| each.trim().parse().ok()).collect())
+                .unwrap_or_else(|_| vec![23, 24, 24, 23]),
             keep: std::env::var("PAGE_HOLD_KEEP").is_ok(),
             pin: std::env::var("PAGE_HOLD_PIN").is_ok(),
             secs: std::env::var("PAGE_HOLD_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(8),
@@ -1345,6 +1353,230 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     Ok(())
 }
 
+/// The first of the ports a `cut` arm's cluster of one takes, two an arm, under 32768 so no client's
+/// ephemeral port holds one (O166)
+const CUT_PORT_BASE: u16 = 23_811;
+
+/// Ask a cluster node's control plane for an operation as the process, again under the same operation
+/// while it has no leader or its view is behind, and answer the operation's id
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `kind` - The operation
+fn admin(pool: &ShoalPool<HoldsDb>, kind: shoal::server::AdminKind) -> shoal::uuid::Uuid {
+    use shoal::shared::protocol::admin::AdminOutcome;
+    let op = shoal::uuid::Uuid::new_v4();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let version = pool.topology().expect("a topology").version;
+        let response = pool
+            .admin(shoal::server::AdminRequest { op, expected_version: version, kind: kind.clone() })
+            .expect("an admin answer");
+        match response.outcome {
+            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return op,
+            other => {
+                assert!(std::time::Instant::now() < deadline, "{kind:?} was never applied: {other:?}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Wait for a backup to be done, every group of it at its last phase and its record beside its files,
+/// reading its record every 5 ms so its time is read close to its end
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `op` - The backup
+/// * `under` - The directory it writes under
+fn backup_done(pool: &ShoalPool<HoldsDb>, op: shoal::uuid::Uuid, under: &std::path::Path) {
+    use shoal::shared::protocol::admin::AdminOutcome;
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let version = pool.topology().expect("a topology").version;
+        let response = pool
+            .admin(shoal::server::AdminRequest {
+                op: shoal::uuid::Uuid::new_v4(),
+                expected_version: version,
+                kind: shoal::server::AdminKind::BackupStatus { op },
+            })
+            .expect("an admin answer");
+        if let Ok(AdminOutcome::Read(record)) = &response.outcome {
+            let groups = record["groups"].as_object();
+            let done = groups.is_some_and(|groups| {
+                !groups.is_empty() && groups.values().all(|group| group["phase"] == "Done")
+            });
+            if done && under.join(op.to_string()).join("backup.json").is_file() {
+                // every group's file written, or the arm measured a failure
+                for (group, progress) in groups.expect("groups") {
+                    assert!(progress["outcome"]["Written"].is_object(), "group {group} came to {}", progress["outcome"]);
+                }
+                return;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "backup {op} never finished: {:?}", response.outcome);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Seal a cluster node's WAL segments and merge them, until its table names every document it was
+/// written and the most records any of them is in passes one
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `partitions` - How many documents it was written
+fn merge_all(pool: &ShoalPool<HoldsDb>, partitions: u64) -> u64 {
+    use shoal::server::replication::ReplicationVerb;
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        pool.replication_verb(ReplicationVerb::Rotate).expect("a rotate");
+        pool.replication_verb(ReplicationVerb::Compact).expect("a compaction");
+        std::thread::sleep(Duration::from_millis(500));
+        let (mut named, mut most) = (0, 0);
+        for answer in pool.replication_verb(ReplicationVerb::FieldsRecords { table: TableId::of("Line") }).expect("a count") {
+            let answer = answer.expect("a shard reads its map");
+            named += answer["partitions"].as_u64().unwrap_or(0);
+            most = most.max(answer["most_records"].as_u64().unwrap_or(0));
+        }
+        if named >= partitions && most > 1 {
+            return most;
+        }
+        assert!(std::time::Instant::now() < deadline, "the merges named {named} of {partitions} partitions, the most in {most} records");
+    }
+}
+
+/// One `cut` arm: a cluster of one at a wire version holding four large partitions in pieces, the
+/// resident cell's gets alone and then beside backups one after another, each cutting the group's
+/// snapshot afresh behind a merge of a line written before it, so no backup reuses the cut before it
+/// ([O166](../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)):
+/// before wire 24 a cut folds each partition into one record in one poll of the shard's compactor, and
+/// from it carries its pieces as they lie
+///
+/// # Arguments
+///
+/// * `arms` - The run's settings
+/// * `mebibytes` - Each partition's size
+/// * `kibibytes` - Its records' bound
+/// * `wire` - The wire version the cluster activates
+/// * `at` - The arm's place in the run, which chooses its ports
+async fn cut_arm(arms: &Arms, mebibytes: usize, kibibytes: usize, wire: u8, at: usize) -> Result<(), TestError> {
+    use shoal::server::conf::Cluster as ClusterConf;
+    use shoal::server::replication::ReplicationVerb;
+    use shoal::server::AdminKind;
+    let temp_dir = storage_dir()?;
+    let backups = storage_dir()?;
+    // one shard at the bound, its partitions merged whole so each is a base and pieces alone, and no
+    // archive pass beside the cuts
+    let mut conf = conf(&temp_dir, kibibytes << 10, None, mebibytes * LOADED_PARTITIONS);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().fragment_max_chain(0).archive_pass_interval(Duration::from_secs(3600));
+    // a cluster of one, its control thread shared on the lowest cpu this process may run on, which a
+    // `taskset` around the run names, never the shard's
+    #[allow(clippy::cast_possible_truncation)]
+    let port = CUT_PORT_BASE + 2 * at as u16;
+    #[allow(clippy::cast_possible_wrap)]
+    let control = affinity(std::process::id() as i32).into_iter().min().unwrap_or(0);
+    let cluster = ClusterConf::default()
+        .bootstrap(true)
+        .control_core(control)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(port)
+        .control_port(port + 1);
+    let conf = conf.cluster(cluster);
+    let (client, pool) = utils::start_with_conf::<HoldsDb>(conf).await?;
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while pool.map().expect("a map").activated_wire < wire {
+        assert!(std::time::Instant::now() < deadline, "wire {wire} was never activated");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // writes admitted once its map places the tablets
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while let Err(error) = write_lines(&client, vec![line("cell", 0, &body("cell"))]).await {
+        assert!(std::time::Instant::now() < deadline, "writes were never admitted: {error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // the large partitions and the cell, merged into the archives
+    let lines = mebibytes * (1 << 20) / 420;
+    for doc in (0..LOADED_PARTITIONS).map(|at| format!("big{at}")) {
+        for chunk in (0..lines).collect::<Vec<_>>().chunks(5_000) {
+            write_lines(&client, chunk.iter().map(|seq| line(&doc, *seq, &body("big"))).collect()).await?;
+        }
+    }
+    write_lines(&client, (0..50).map(|seq| line("cell", seq, &body("cell"))).collect()).await?;
+    let records = tokio::task::block_in_place(|| merge_all(&pool, LOADED_PARTITIONS as u64 + 1));
+    // the cell resident, its shard found and sampled
+    let client = Arc::new(client);
+    client.send_one(LineGet::new(vec!["cell".to_owned()])).await?;
+    let (shard, cpu) = shard_thread().expect("the shard's thread");
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let sampler = sample(shard, cpu, stop_sampling.clone());
+    // the cell alone
+    let alone_from = now_ns();
+    let alone = time_gets(&client, "cell", 3).await?;
+    let alone_to = now_ns();
+    // then beside backups one after another, each behind a line written and merged
+    let beside_from = now_ns();
+    let gets = tokio::spawn({
+        let (client, secs) = (client.clone(), arms.secs);
+        async move { time_gets(&client, "cell", secs).await }
+    });
+    let until = now_ns() + arms.secs * 1_000_000_000;
+    let mut took_ms: Vec<u64> = Vec::new();
+    let mut written = 1_000usize;
+    while now_ns() < until {
+        // a line of the cell's merged, so the group's boundary moves past the last cut
+        write_lines(&client, vec![line("cell", written, &body("cell"))]).await?;
+        written += 1;
+        tokio::task::block_in_place(|| {
+            pool.replication_verb(ReplicationVerb::Rotate).expect("a rotate");
+            pool.replication_verb(ReplicationVerb::Compact).expect("a compaction");
+        });
+        // the backup, timed from its ask to its record
+        let began = std::time::Instant::now();
+        let op = tokio::task::block_in_place(|| {
+            let op = admin(&pool, AdminKind::Backup { table: None, path: backups.path().display().to_string() });
+            backup_done(&pool, op, backups.path());
+            op
+        });
+        took_ms.push(u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX));
+        // its files gone, so a run's backups never fill the device
+        std::fs::remove_dir_all(backups.path().join(op.to_string()))?;
+    }
+    let beside = gets.await.expect("the gets' task")?;
+    let beside_to = now_ns();
+    stop_sampling.store(true, Ordering::Relaxed);
+    let samples = sampler.join().expect("the sampler");
+    // the arm's row and its slow gets attributed
+    took_ms.sort_unstable();
+    let median = took_ms.get(took_ms.len() / 2).copied().unwrap_or(0);
+    let format = if wire >= shoal::shared::protocol::SNAPSHOT_PIECES_WIRE_VERSION { "pieces carried" } else { "folded" };
+    let label = format!("{LOADED_PARTITIONS} x {mebibytes} MiB at {kibibytes} KiB, {records} records each, cut at wire {wire} ({format}), shard on cpu {cpu}");
+    println!(
+        "\n| {label} | {} backups, median {median} ms ({took_ms:?}) | {} µs, {} µs, {} | {} µs, {} µs | {}, {} in {} s |",
+        took_ms.len(),
+        quantile(&alone, 0.99),
+        quantile(&alone, 1.0),
+        past(&alone, 1_000),
+        quantile(&beside, 0.99),
+        quantile(&beside, 1.0),
+        past(&beside, 1_000),
+        past(&beside, 5_000),
+        arms.secs,
+    );
+    print_slow(&format!("{label}, alone"), &samples, cpu, &alone, &[]);
+    print_foreign(&format!("{label}, alone"), &samples, cpu, alone_from, alone_to);
+    print_slow(&format!("{label}, beside"), &samples, cpu, &beside, &[]);
+    print_foreign(&format!("{label}, beside"), &samples, cpu, beside_from, beside_to);
+    stop(pool).await?;
+    Ok(())
+}
+
 /// The longest a scan's page of one archived partition holds its shard, seen as the tail of a
 /// resident get on the same shard, every get past a millisecond set beside what the shard's thread
 /// was doing over it (item 375; F133's timing, moved here from `bounded_records`)
@@ -1367,6 +1599,13 @@ async fn what_a_large_partitions_page_holds_its_shard_for() -> Result<(), TestEr
     for mebibytes in &arms.sizes {
         for kibibytes in &arms.bounds {
             for path in &arms.paths {
+                if path == "cut" {
+                    // a cluster of its own an arm, each on ports of its own
+                    for (at, wire) in arms.cut_wires.iter().enumerate() {
+                        cut_arm(&arms, *mebibytes, *kibibytes, *wire, at).await?;
+                    }
+                    continue;
+                }
                 arm(&arms, *mebibytes, *kibibytes, path).await?;
             }
         }

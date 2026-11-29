@@ -232,8 +232,10 @@ intent log of every executor into the archives - what the node's own next start 
 and writes every persistent table's archives as **one snapshot file** with a backup manifest
 beside it, under `<target>/<table>/`, through a new step of the storage engine
 (`export_archives`: every executor's map opened as it is on disk, every live entry read back
-verified, the records written in key order under a version 2 header, exactly as a compactor
-cuts a group's snapshot). The manifest names every tablet, the standalone node as the origin,
+verified, the records written in key order under a ~~version 2~~ version 4 header, exactly as a compactor
+cuts a group's snapshot; since [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record) a partition in pieces is written as its records, its base and each
+piece in sort order, where it was folded into one, so an export restores only into a build past O166, and one
+holding pieces only into a cluster that has activated wire 24). The manifest names every tablet, the standalone node as the origin,
 and a cluster identity minted for the export, since a backup names the cluster it was cut in
 and a restore refuses one cut in the cluster restoring it. The report says what was folded and
 written and names the source as the rollback. It refuses by name a configuration with a
@@ -385,6 +387,11 @@ process.
 - **A backup is refused below the activated wire version 5.** The version 2 header is what
   identifies the file's cluster; a backup written at version 1 would be a file that verifies
   under any cluster's manifest.
+- **A restore file is written at the format its cluster has activated, never past it** ([O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)). A backup
+  cut past wire 24, or an export, may carry a partition in pieces, several records of one key in a row,
+  which a file before format 4 cannot: a restore below wire 24 refuses such a backup by name
+  (`in_pieces_past`) rather than write a file a member before format 4 would install as its last piece
+  alone. The restore's sort of its records by key is stable, which keeps a partition's pieces in order.
 - **A restore is into an empty table, once, into a cluster that is not the source.** The
   `Loading` scrub is the emptiness proof; `restored_from` and the source check are the once.
   Any change that lets a group hold rows before a restore has to say what wins. A retry does

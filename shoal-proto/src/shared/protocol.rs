@@ -227,7 +227,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// ([O164](../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)).
 /// No frame moved: no node of a cluster packs a partition's pieces until [`PACKED_PIECES_WIRE_VERSION`] is
 /// activated, so a member rolled back to a build before it never reads a packed slot.
-pub const PROTOCOL_VERSION: u8 = 23;
+///
+/// Went to 24 when a snapshot file came to carry a partition in pieces as its records, several of one key in sort
+/// order, where it held one a partition
+/// ([O166](../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)).
+/// No frame moved: no node of a cluster cuts a snapshot in that format, version 4, until
+/// [`SNAPSHOT_PIECES_WIRE_VERSION`] is activated, since a build before it would install each piece over the one before.
+pub const PROTOCOL_VERSION: u8 = 24;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -319,6 +325,13 @@ pub const ORDERED_WIRE_VERSION: u8 = 22;
 /// ([O164](../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)).
 /// A standalone node, which no build shares an archive with, packs them from its start.
 pub const PACKED_PIECES_WIRE_VERSION: u8 = 23;
+
+/// The wire version a cluster's nodes cut a snapshot carrying a partition in pieces at: below it a cut folds such a
+/// partition into one record, as a build before it reads a snapshot, since that build would install each later record
+/// of a key over the one before it and keep the last piece alone
+/// ([O166](../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)).
+/// A backup is cut by the same rule, and a standalone node's export carries pieces from its start.
+pub const SNAPSHOT_PIECES_WIRE_VERSION: u8 = 24;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

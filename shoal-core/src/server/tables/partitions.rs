@@ -5381,6 +5381,44 @@ mod tests {
     }
 
     #[test]
+    /// The records a snapshot carries under one key are taken as a sorted partition's base and pieces
+    /// only as a merge's cut makes them, each holding a row and every row past the record before's,
+    /// and an unsorted partition is never more than its one record (O166)
+    fn a_partitions_pieces_are_judged_by_their_order() {
+        use crate::server::tables::storage::fs::MAX_BASE_RECORDS;
+        /// Judge records as a sorted partition's, each validated first
+        fn judge(records: &[AlignedVec]) -> Result<(), crate::server::ServerError> {
+            let archived: Vec<_> = records
+                .iter()
+                .map(|record| SortedPartition::<TestRow>::access(record).expect("a record validates"))
+                .collect();
+            SortedPartition::<TestRow>::check_pieces(7, &archived)
+        }
+        // a merge's own cut holds, and so does a whole record
+        let mut state = 3u64;
+        let partition = made_up_partition(&mut state, 400);
+        let records = IntentReadSupport::into_records(partition, 64 << 10, MAX_BASE_RECORDS).expect("archived");
+        assert!(records.len() > 2, "{} records", records.len());
+        judge(&records).expect("a merge's cut is a partition's pieces");
+        judge(&records[..1]).expect("one record is a whole partition");
+        // two records swapped, a record repeated so its rows overlap, and an empty one are refused
+        let mut swapped = records.clone();
+        swapped.swap(0, 1);
+        assert!(judge(&swapped).is_err(), "pieces out of order were taken");
+        let mut repeated = records.clone();
+        repeated.insert(1, records[0].clone());
+        assert!(judge(&repeated).is_err(), "a repeated piece was taken");
+        let mut emptied = records.clone();
+        emptied.push(RkyvSupport::serialize(&SortedPartition::<TestRow>::new(7)).expect("archives"));
+        assert!(judge(&emptied).is_err(), "an empty piece was taken");
+        // an unsorted partition is its one record
+        let row = RkyvSupport::serialize(&UnsortedPartition::new(7, TestRow::new("z"))).expect("archives");
+        let one = UnsortedPartition::<TestRow>::access(&row).expect("validates");
+        UnsortedPartition::<TestRow>::check_pieces(7, &[one]).expect("a row is a whole partition");
+        assert!(UnsortedPartition::<TestRow>::check_pieces(7, &[one, one]).is_err(), "an unsorted partition was taken in pieces");
+    }
+
+    #[test]
     /// A merge archives a partition under the bound as the one record it always was, and one past
     /// it as records of at most the bound, a row past it alone, never more than its map allows: a
     /// slot's count a cell each before its pieces may be packed, what a page names once they may

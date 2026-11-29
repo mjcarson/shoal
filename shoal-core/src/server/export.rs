@@ -37,7 +37,7 @@ use super::database::ShoalDatabase;
 use super::errors::ShoalError;
 use super::meta::{DirectoryLock, MarkerMode, StorageMeta};
 use super::rehome::shard_name;
-use super::replication::snapshot::{SnapshotProvenance, SNAPSHOT_V2_FROM_WIRE};
+use super::replication::snapshot::{SnapshotProvenance, SNAPSHOT_V4_FROM_WIRE};
 use super::ServerError;
 use crate::shared::identity::{ClusterId, GroupId, NodeId, TableId};
 use crate::shared::traits::QuerySupport;
@@ -147,11 +147,12 @@ pub fn export_standalone<S: ShoalDatabase>(
             shard_name(executor as u16)
         })
         .collect();
-    // the files' provenance: an identity no cluster has, the source as the origin, and the
-    // file format that carries both, which every build past F48 reads
+    // the files' provenance: an identity no cluster has, the source as the origin, and format 4,
+    // which carries both and a partition in pieces as its records (O166). A build before O166
+    // refuses format 4 by name, and a cluster restores pieces only once it has activated wire 24
     let op = Uuid::new_v4();
     let export_cluster = ClusterId::mint();
-    let provenance = SnapshotProvenance::at(export_cluster, marker.node, SNAPSHOT_V2_FROM_WIRE);
+    let provenance = SnapshotProvenance::at(export_cluster, marker.node, SNAPSHOT_V4_FROM_WIRE);
     let named: Vec<(String, S::TableNames)> = tables
         .iter()
         .filter_map(|table| S::table_of_id(TableId::of(table)).map(|named| (table.clone(), named)))

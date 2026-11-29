@@ -727,7 +727,9 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
     /// back verified against its checksum, and the records are written in key order under a
     /// header at the file format the provenance names, exactly as a compactor cuts a group's
     /// snapshot ([F49](../../../../docs/src/features/backup-and-recovery.md)). No trailer
-    /// entries: a standalone node remembers no replicated requests.
+    /// entries: a standalone node remembers no replicated requests. A partition in pieces with
+    /// nothing over it is written as its records, its base and each piece in sort order, at a format
+    /// that carries them, and folded into one before it (O166).
     ///
     /// # Arguments
     ///
@@ -767,14 +769,32 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         // this table's settings, and so where its archives and maps are
         let table_conf = Self::get_settings::<R>(conf)?;
         table_conf.setup_paths(R::name()).await?;
-        // every shard's map, and how many live partitions each names, from its counters
+        // whether the file carries a partition in pieces as its records (O166)
+        let carries_pieces = provenance.file_version >= snapshot::SNAPSHOT_VERSION_4;
+        // the records a partition's chain is written as: its base and pieces where the file carries
+        // them and nothing is written over them, or the one its fold makes
+        let records_of = |chain: &ChainEntry| -> u64 {
+            if carries_pieces && chain.fragments.is_empty() {
+                1 + chain.pieces.len() as u64
+            } else {
+                1
+            }
+        };
+        // every shard's map, and how many records its live partitions are written as, from a scan
+        // of its index, since a partition in pieces is several
         let mut maps = Vec::with_capacity(shard_names.len());
         let mut count = 0u64;
+        let mut partitions = 0u64;
         for shard_name in shard_names {
             let map = ArchiveMap::new(shard_name, R::name(), &table_conf).await?;
             // a chained partition is exported whole, folded
             map.set_folder(compactor::fold_chain::<P, R>);
-            count += map.partition_count();
+            let mut scan = map.scan_all();
+            while let Some((_, chain)) = scan.next().await? {
+                count += records_of(&chain);
+                partitions += 1;
+            }
+            drop(scan);
             maps.push(map);
         }
         // the header promises the count, so it is known before a record is written
@@ -801,11 +821,20 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
             let Some((key, at)) = next else {
                 break;
             };
-            // read this partition's archived bytes, verified, its chain folded, and write them
+            // read this partition's archived bytes, verified, and write them: its records as they
+            // lie where the file carries them, or its chain folded into one
             if let Some((_, chain)) = heads[at].take() {
-                let read = maps[at].read_chain(&chain).await?;
-                writer.record(key, &read).await?;
-                written += 1;
+                if records_of(&chain) > 1 {
+                    for entry in chain.base_records() {
+                        let read = maps[at].read_record(entry).await?;
+                        writer.record(key, &read).await?;
+                        written += 1;
+                    }
+                } else {
+                    let read = maps[at].read_chain(&chain).await?;
+                    writer.record(key, &read).await?;
+                    written += 1;
+                }
             }
             heads[at] = scans[at].next().await?;
         }
@@ -813,7 +842,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         // the header's count and the records have to agree, or the file is refused on restore
         if written != count {
             return Err(ServerError::GlommioGeneric(format!(
-                "an export of {} counted {count} partitions and found {written}",
+                "an export of {} counted {count} records of {partitions} partitions and wrote {written}",
                 R::name()
             )));
         }

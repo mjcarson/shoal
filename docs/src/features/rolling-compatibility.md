@@ -30,7 +30,10 @@ that was made before the page was written.
 ~~`PROTOCOL_VERSION` is 5~~ ~~`PROTOCOL_VERSION` is 6 since [#155](../appendix/resolved/restore-retry.md)~~
 ~~`PROTOCOL_VERSION` is 7 since~~ ~~`PROTOCOL_VERSION` is 15 since~~ ~~`PROTOCOL_VERSION` is 16 since~~
 ~~`PROTOCOL_VERSION` is 17 since~~ ~~`PROTOCOL_VERSION` is 18 since~~ ~~`PROTOCOL_VERSION` is 19 since~~
-`PROTOCOL_VERSION` is 23 since
+~~`PROTOCOL_VERSION` is 23 since~~ `PROTOCOL_VERSION` is 24 since [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record), whose cluster nodes cut a snapshot, a
+backup's among them, carrying a partition in pieces as its records, file format 4, only once 24 is activated
+(`SNAPSHOT_PIECES_WIRE_VERSION`): a build before it would install each later record of a partition over the one
+before it. No frame moved at 24, so a cluster on 23 rolls onto it and can roll back until it activates. 23 came with
 [O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones), whose cluster
 nodes cut a sorted partition into more than 128 records, its pieces packed in its index slot, only once 23 is activated
 (`PACKED_PIECES_WIRE_VERSION`): a build before it reads a packed slot as an index past its page. No frame moved at 23,
@@ -291,8 +294,10 @@ into a new directory. The refusals say so now rather than naming a milestone.
   map on a shard, the applied state on the control thread, the recovered state at a node's
   own start.
 - **A file format past version 1 is written only when `activated_wire >=
-  SNAPSHOT_V2_FROM_WIRE`.** The activation is the rollback boundary for disk because of this
-  and nothing else.
+  SNAPSHOT_V2_FROM_WIRE`**, version 3 past `SNAPSHOT_V3_FROM_WIRE` and version 4 past `SNAPSHOT_V4_FROM_WIRE`
+  ([O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)). The activation is the rollback boundary for disk because of this and nothing else, so **a restore file
+  is never written past the format its cluster has activated**: a backup carrying a partition in pieces is refused
+  by name by a cluster below wire 24, since every member installs the file the restore writes.
 - **Every capability this build defines is in `REQUIRED_CAPABILITIES`** until one is made
   optional on purpose, with a gate at the place it is acted on. ~~`CAP_PRE_VOTE_V1` is the one
   made optional so far~~ Two are optional: `CAP_PRE_VOTE_V1`, gated in `GroupPeer::pre_vote` and `ControlPeer::pre_vote`

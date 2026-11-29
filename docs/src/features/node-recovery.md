@@ -39,7 +39,11 @@ map is a consistent state - exactly the effect of every frame merged so far - so
 the cut is taken: `CompactionJob::Snapshot` runs on the compactor's own task, walks the map for
 every partition of the group's tablets, reads each at its archive offset and writes it as a
 record of `wal/Shard-N/snapshots/<group>-<boundary>.snap`, then a trailer of the group's
-remembered requests at or below the boundary. The boundary is the highest position the
+remembered requests at or below the boundary. Since
+[O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)
+a partition in pieces is written as its records, its base and each piece under its key in a row, once the cluster has
+activated wire 24 (file format 4), and folded into one record before; the install reads the file a partition at a time
+and writes such a partition's records as they came. The boundary is the highest position the
 compactor has merged for the group, which it tracks from every segment job's `positions`, or
 the loop's checkpoint when that is higher - which it is only for a compactor that has merged
 nothing since the process started. No write pauses: a sealed segment is immutable.
