@@ -39,7 +39,7 @@ mod tests;
 use compactor::FileSystemCompactor;
 use index::Probe;
 pub use map::{
-    ArchiveMap, ChainEntry, ChainRead, FoldFn, OpenArchive, RecordRead, TabletUsage, MAX_BASE_RECORDS,
+    ArchiveMap, ChainEntry, ChainRead, FoldFn, OpenArchive, RecordRead, TabletUsage, MAX_BASE_RECORDS, UNPACKED_BASE_RECORDS,
 };
 use reader::IntentLogReader;
 use stream::StreamWriter;

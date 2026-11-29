@@ -5107,13 +5107,15 @@ mod tests {
 
     #[test]
     /// A merge archives a partition under the bound as the one record it always was, and one past
-    /// it as records of at most the bound, a row past it alone, never more than a page names (F133)
+    /// it as records of at most the bound, a row past it alone, never more than its map allows: a
+    /// slot's count a cell each before its pieces may be packed, what a page names once they may
+    /// (F133, O164)
     fn a_partition_is_archived_in_bounded_records() {
-        use crate::server::tables::storage::fs::MAX_BASE_RECORDS;
+        use crate::server::tables::storage::fs::{MAX_BASE_RECORDS, UNPACKED_BASE_RECORDS};
         // under the bound: one record, the bytes a whole archive is
         let small = partition_of(&["a", "b", "c"]);
         let whole = RkyvSupport::serialize(&small).unwrap();
-        let records = IntentReadSupport::into_records(small, 1 << 20).expect("archived");
+        let records = IntentReadSupport::into_records(small, 1 << 20, MAX_BASE_RECORDS).expect("archived");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].as_slice(), whole.as_slice());
         // past it: records of at most the bound that read back as the partition
@@ -5122,7 +5124,7 @@ mod tests {
             let partition = made_up_partition(&mut state, 400);
             let before = live(&partition);
             let bound = 64 << 10;
-            let records = IntentReadSupport::into_records(partition, bound).expect("archived");
+            let records = IntentReadSupport::into_records(partition, bound, MAX_BASE_RECORDS).expect("archived");
             assert!(records.len() > 1, "seed {seed}: a large partition was one record");
             assert!(records.len() <= MAX_BASE_RECORDS);
             let pieces: Vec<SortedPartition<TestRow>> = records
@@ -5145,19 +5147,35 @@ mod tests {
         wide.insert(written("a", "small"));
         wide.insert(written("b", &"y".repeat(200_000)));
         wide.insert(written("c", "small"));
-        let records = IntentReadSupport::into_records(wide, 64 << 10).expect("archived");
+        let records = IntentReadSupport::into_records(wide, 64 << 10, MAX_BASE_RECORDS).expect("archived");
         let sizes: Vec<usize> = records
             .iter()
             .map(|record| SortedPartition::<TestRow>::decode(record).unwrap().rows.len())
             .collect();
         assert!(sizes.contains(&1));
         assert_eq!(sizes.iter().sum::<usize>(), 3);
-        // a partition too large for a page's count of records at the bound fills that count
-        let mut state = 7u64;
-        let huge = made_up_partition(&mut state, 3000);
-        let records = IntentReadSupport::into_records(huge, 1).expect("archived");
-        assert!(records.len() <= MAX_BASE_RECORDS);
-        assert!(records.len() > MAX_BASE_RECORDS / 2);
+        // a partition too large for the records it may be written in at the bound fills that count,
+        // and no more: a slot's count a cell each before its pieces may be packed, and what a page
+        // names once they may
+        for most in [UNPACKED_BASE_RECORDS, MAX_BASE_RECORDS] {
+            let mut state = 7u64;
+            let huge = made_up_partition(&mut state, 3000);
+            let records = IntentReadSupport::into_records(huge, 1, most).expect("archived");
+            assert!(records.len() <= most, "{} records past {most}", records.len());
+            assert!(records.len() > most / 2, "{} records of {most}", records.len());
+        }
+        // and a partition that 128 records hold only past the bound is held within it in more
+        let large = |seed: u64| {
+            let mut state = seed;
+            made_up_partition(&mut state, 3000)
+        };
+        let bound = super::PartitionSupport::size(&large(11)).div_ceil(300);
+        let unpacked = IntentReadSupport::into_records(large(11), bound, UNPACKED_BASE_RECORDS).expect("archived");
+        assert!(unpacked.iter().any(|record| record.len() > bound), "128 records hold it past its bound");
+        let packed = IntentReadSupport::into_records(large(11), bound, MAX_BASE_RECORDS).expect("archived");
+        assert!(packed.len() > UNPACKED_BASE_RECORDS, "{} records", packed.len());
+        let past: Vec<usize> = packed.iter().map(|record| record.len()).filter(|len| *len > bound).collect();
+        assert!(past.is_empty(), "records past the bound of {bound}: {past:?}");
     }
 
     /// Hold a partition the way a large one is held after it is read back: each of its records'

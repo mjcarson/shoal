@@ -596,16 +596,18 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
     /// One record, unless the partition is a sorted one whose archive passes `max_bytes`: that is
     /// cut into a base and the pieces its rows continue in, each a partition of the rows after the
     /// record before it, of at most `max_bytes` unless it holds one row alone, and at most
-    /// [`crate::server::tables::storage::fs::MAX_BASE_RECORDS`] of them, larger once that many no
-    /// longer hold it ([F133](../../../../docs/src/features/bounded-records.md)). The default is one
-    /// record: an unsorted partition is one row, which cannot be cut.
+    /// `max_records` of them, larger once that many no longer hold it
+    /// ([F133](../../../../docs/src/features/bounded-records.md)). `max_records` is what the table's
+    /// map allows ([`crate::server::tables::storage::fs::ArchiveMap::base_records`], O164). The
+    /// default is one record: an unsorted partition is one row, which cannot be cut.
     ///
     /// # Arguments
     ///
     /// * `max_bytes` - The most bytes one record holds
-    fn into_records(self, max_bytes: usize) -> Result<Vec<AlignedVec>, ServerError> {
+    /// * `max_records` - The most records the partition is written in
+    fn into_records(self, max_bytes: usize, max_records: usize) -> Result<Vec<AlignedVec>, ServerError> {
         // a partition of one row is its one record, however large
-        let _ = max_bytes;
+        let _ = (max_bytes, max_records);
         Ok(vec![RkyvSupport::serialize(&self)?])
     }
 

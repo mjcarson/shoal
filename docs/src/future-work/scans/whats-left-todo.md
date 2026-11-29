@@ -1356,7 +1356,8 @@ partitions' copies with their reads, and its box is green.
 were found building [F133](../../features/bounded-records.md) (2026-11-07): a partition past 128 records has its
 records grown to fit an index page's count, a get's load still validates every piece in one call, a snapshot cut
 and an export fold a partition in pieces, and a merge that rewrites a large partition rewrites every piece. Each is
-optional, any time, and none is before M24.
+optional, any time, and none is before M24. O164 is applied (2026-11-29): a slot past its count packs its pieces in
+runs, so a partition is cut within the bound up to 945 records, a cluster's once wire 23 is activated.
 [Item 376](../../appendix/resolved/dead-archived-bytes-counted.md) was found by a review of O162's design
 (2026-11-07): since F133 a dead archived partition's bytes counted toward no bound of its page, so a page over
 dead partitions read past every one of them to its range's end, ended only by its budget. It is fixed in F134's

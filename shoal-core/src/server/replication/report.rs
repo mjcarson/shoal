@@ -1060,7 +1060,8 @@ pub enum ReplicationVerb {
         tablets: Vec<u16>,
     },
     /// How many partitions of a table this shard's map names, and how many have a fields record
-    /// beside them ([F155](../../../../docs/src/features/listing-fields-apart.md))
+    /// beside them ([F155](../../../../docs/src/features/listing-fields-apart.md)), and the most
+    /// records any of them is written in, its base and pieces (O164)
     FieldsRecords {
         /// The table
         table: TableId,

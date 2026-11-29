@@ -361,13 +361,15 @@ pub struct ArchiveEntry {
     pub size: usize,
 }
 
-/// What decides whether a table's merges write fields records
-/// ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
+/// What decides whether a table's merges write the formats a build before them cannot read: fields
+/// records ([F155](../../../../../../docs/src/features/listing-fields-apart.md)), and a partition in
+/// more records than a slot names a cell each, its pieces packed
+/// ([O164](../../../../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones))
 #[derive(Clone)]
 pub enum FieldsGate {
     /// A standalone node, whose archives no other build reads: always
     Standalone,
-    /// A cluster node: once the map it holds has the fields wire activated
+    /// A cluster node: once the map it holds has each format's wire activated
     Cluster(crate::server::map::MapCell),
 }
 
@@ -384,10 +386,18 @@ impl std::fmt::Debug for FieldsGate {
 
 /// The most records a partition's whole rows are written in: its base and the pieces after it
 ///
-/// An index page's slot counts a partition's pieces in the seven bits its flags byte has free, so a
-/// base continues in at most 127 pieces; a partition larger than this many bounded records has its
-/// records grown to fit ([F133](../../../../../../docs/src/features/bounded-records.md)).
-pub const MAX_BASE_RECORDS: usize = 128;
+/// An index page names a partition's pieces packed in runs past what its slot names a cell each, so
+/// a base continues in at most 944 pieces, which leaves a page's room for sixteen fragments over
+/// them; a partition larger than this many bounded records has its records grown to fit
+/// ([F133](../../../../../../docs/src/features/bounded-records.md),
+/// [O164](../../../../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)).
+/// A cluster writes this many only once [`PACKED_PIECES_WIRE_VERSION`](crate::shared::protocol::PACKED_PIECES_WIRE_VERSION)
+/// is activated ([`ArchiveMap::base_records`]).
+pub const MAX_BASE_RECORDS: usize = 945;
+
+/// The most records a partition is written in while its pieces are named a cell each: a slot counts
+/// them in the seven bits its flags byte has free, so 127 pieces after its base (F133)
+pub const UNPACKED_BASE_RECORDS: usize = 128;
 
 /// The different kinds of map intents
 #[derive(Debug, PartialEq, Eq)]
@@ -1775,6 +1785,30 @@ impl ArchiveMap {
         }
     }
 
+    /// The most records a merge, a pass or an install of this table writes a partition in now (O164)
+    ///
+    /// [`MAX_BASE_RECORDS`] where its pieces may be packed in its index's slot: on a standalone node,
+    /// and on a cluster node once [`PACKED_PIECES_WIRE_VERSION`](crate::shared::protocol::PACKED_PIECES_WIRE_VERSION)
+    /// is activated, since a build before it reads a packed slot as an index past its page. A map no
+    /// shard gated - one opened offline, by a rehome or a test - writes no more than a slot names a
+    /// cell each, [`UNPACKED_BASE_RECORDS`].
+    #[must_use]
+    pub fn base_records(&self) -> usize {
+        // packed where the gate says every build that may read this map can read them
+        let packs = match self.fields_gate.get() {
+            None => false,
+            Some(FieldsGate::Standalone) => true,
+            Some(FieldsGate::Cluster(map)) => {
+                map.get().activated_wire >= crate::shared::protocol::PACKED_PIECES_WIRE_VERSION
+            }
+        };
+        if packs {
+            MAX_BASE_RECORDS
+        } else {
+            UNPACKED_BASE_RECORDS
+        }
+    }
+
     /// The pace of the device this table's archives are on, if this node paces its scans
     #[must_use]
     pub fn pace(&self) -> Option<&Arc<TablePace>> {
@@ -2991,6 +3025,40 @@ mod tests {
         let mut writer = map.compact_map().await.expect("a commit");
         writer.close().await.expect("a close");
         map.close_all().await.expect("a close");
+    }
+
+    /// A map packs a partition's pieces only where every build that may read it can: a standalone
+    /// node's always, a cluster node's once the wire that packs them is activated, and an ungated
+    /// map's never (O164)
+    #[test]
+    fn a_map_packs_pieces_only_once_its_gate_allows() {
+        use crate::server::map::{MapCell, TabletMap};
+        use crate::shared::protocol::{ORDERED_WIRE_VERSION, PACKED_PIECES_WIRE_VERSION};
+        use super::{FieldsGate, MAX_BASE_RECORDS, UNPACKED_BASE_RECORDS};
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let conf = table_conf(&temp_dir, ArchiveMapConf::default()).await;
+            // a map no shard gated writes no more than a slot names a cell each
+            let ungated = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            assert_eq!(ungated.base_records(), UNPACKED_BASE_RECORDS);
+            ungated.set_fields_gate(FieldsGate::Standalone);
+            assert_eq!(ungated.base_records(), MAX_BASE_RECORDS, "a standalone node packs from its start");
+            ungated.close_all().await.expect("a close");
+            // a cluster node's packs once its map has the wire activated, and not before
+            let at = |wire: u8| {
+                std::sync::Arc::new(TabletMap {
+                    activated_wire: wire,
+                    ..TabletMap::default()
+                })
+            };
+            let cell = MapCell::new(at(ORDERED_WIRE_VERSION));
+            let clustered = ArchiveMap::new("Shard-1", "T", &conf).await.expect("a map");
+            clustered.set_fields_gate(FieldsGate::Cluster(cell.clone()));
+            assert_eq!(clustered.base_records(), UNPACKED_BASE_RECORDS, "below the wire, a cell a piece");
+            cell.install(at(PACKED_PIECES_WIRE_VERSION));
+            assert_eq!(clustered.base_records(), MAX_BASE_RECORDS, "at the wire, packed");
+            clustered.close_all().await.expect("a close");
+        });
     }
 
     /// A logged entry past the end of its archive is skipped, and the entry before it stands

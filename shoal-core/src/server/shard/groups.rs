@@ -4634,31 +4634,36 @@ where
             .detach();
             return None;
         }
-        // a count of a table's fields records, read from its map off the loop, on any node (F155)
+        // a count of a table's fields records, read from its map off the loop, on any node (F155),
+        // and the most records any of its partitions' rows are written in (O164)
         if let ReplicationVerb::FieldsRecords { table } = verb {
             let Some(name) = D::table_of_id(table) else {
                 return Some(Err(format!("no table has identity {table}")));
             };
             let Some(map) = self.table_map.archive_map(name) else {
-                return Some(Ok(serde_json::json!({ "partitions": 0, "fields": 0 })));
+                return Some(Ok(serde_json::json!({ "partitions": 0, "fields": 0, "most_records": 0 })));
             };
             let reply = reply.clone();
             glommio::spawn_local(async move {
-                // every partition the map names, and those with a fields record beside their base
-                let mut counts = (0u64, 0u64);
+                // every partition the map names, those with a fields record beside their base, and
+                // the most records a base and its pieces are
+                let mut counts = (0u64, 0u64, 0u64);
                 let mut scan = map.scan_all();
                 let scanned = loop {
                     match scan.next().await {
                         Ok(Some((_, chain))) => {
                             counts.0 += 1;
                             counts.1 += u64::from(chain.fields.is_some());
+                            counts.2 = counts.2.max(1 + chain.pieces.len() as u64);
                         }
                         Ok(None) => break Ok(()),
                         Err(error) => break Err(format!("{error:?}")),
                     }
                 };
                 drop(scan);
-                let answer = scanned.map(|()| serde_json::json!({ "partitions": counts.0, "fields": counts.1 }));
+                let answer = scanned.map(|()| {
+                    serde_json::json!({ "partitions": counts.0, "fields": counts.1, "most_records": counts.2 })
+                });
                 let _ = reply.send(answer);
             })
             .detach();

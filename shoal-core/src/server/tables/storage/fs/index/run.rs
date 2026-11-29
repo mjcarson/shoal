@@ -347,7 +347,7 @@ impl RunWriter {
         // a chain no page can hold is refused rather than written torn
         if !PageBuilder::fits_alone(&change) {
             return Err(ServerError::GlommioGeneric(format!(
-                "partition {key:016x} has a chain longer than an archive map page holds: at most 127 pieces and 255 records after its base; lower fragment_max_chain"
+                "partition {key:016x} has a chain longer than an archive map page holds: at most 253 cells after its base, a cell a fragment and a piece, or packed pieces' runs a head and four sizes a cell; lower fragment_max_chain"
             )));
         }
         // a full page is written before this entry starts the next

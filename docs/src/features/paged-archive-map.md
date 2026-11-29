@@ -60,7 +60,13 @@ a `PagedIndex` (`shoal-core/src/server/tables/storage/fs/index/`) in place of th
   the seven bits of its flags byte above `REMOVED` count its pieces, so a page written before it
   reads as it did and a base continues in at most 127 pieces. Since [F155](listing-fields-apart.md) the top bit of
   a slot's first-fragment index says its last later record is its partition's fields record, counted among its later
-  records; a page holds at most 253, so no page written before sets it.
+  records; a page holds at most 253, so no page written before sets it. Since
+  [O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones) the bit
+  below it says the slot's pieces are **packed**: a chain whose pieces its slot cannot name a cell each names them
+  as runs, a head cell (the first record's offset and archive, and the run's count) and the records' sizes four a
+  cell, its flags counting the runs; a run's later offsets are where `write_record` lays each record after the one
+  before. A base then continues in up to 944 pieces with room for sixteen fragments, and a page without a packed
+  chain is the bytes it always was.
 - **A page cache**, the least recently used pages point lookups read.
 - **The manifest**, `maps/Shard-N`: the runs it is made of, the next run's id, and what the map
   counts (`all_archives`, bytes, partitions and chains per tablet, live bytes per archive).

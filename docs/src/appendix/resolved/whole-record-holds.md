@@ -103,7 +103,8 @@ the fix, that a get reads a partition in pieces in place, and that the bound is 
 ## Invariants to uphold
 
 - **No record a merge, an install or an archive pass writes of a sorted partition is past
-  `max_record_bytes`**, unless it holds one row or its partition passes 128 records (O164). A writer that
+  `max_record_bytes`**, unless it holds one row or its partition passes ~~128~~ 945 records, 128 on a cluster
+  before wire 23 ([O164](../optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)). A writer that
   wrote a large partition whole would bring the hold back for that partition.
 - **A page verifies and folds a chain's records one at a time, with a yield between them.** A reader
   that joined them first (`read_chain`, `join`) would hold the loop for the whole partition again.
@@ -118,7 +119,10 @@ the fix, that a get reads a partition in pieces in place, and that the bound is 
   pass rewrites it.
 - **A get's load validates every piece in one handler call**, the foreground's twin of this hold, as it
   validated the one record before (O165).
-- **A partition past 128 records** has records past the bound (O164).
+- ~~**A partition past 128 records** has records past the bound (O164).~~ Since
+  [O164](../optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones) a partition
+  passes the bound only past 945 records, its pieces packed in its index slot, or past 128 on a cluster before
+  wire 23 is activated.
 - **A captured page's overlay**, a backup's alone, folds its archive whole.
 
 ## Tests

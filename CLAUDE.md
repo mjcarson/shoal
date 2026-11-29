@@ -1699,6 +1699,12 @@ taskset -c 12 cargo test --release -p shoal --test partition_bodies -- --ignored
 cargo test -p shoal-core --lib -- fs::index::page:: a_logged_chain_is_the_bytes a_partition_in_pieces \
     a_partition_is_cut_into_records a_partition_is_archived_in_bounded_records an_archive_only_the_log_names_is_kept
 cargo test -p shoal --test bounded_records
+# and since O164 a partition past 128 records keeps its bound: a slot whose pieces it cannot name a cell each packs them
+# in runs, each a head cell and its records' sizes, their offsets where `write_record` lays each after the one before
+# (`index::page::next_offset`), up to 945 records with sixteen fragments over them; a cluster cuts past 128 only once
+# wire 23 is activated (`ArchiveMap::base_records`). The page's rows, the gate's, the cut's, and two rows of their own
+cargo test -p shoal-core --lib -- fs::index::page:: a_map_packs_pieces_only_once_its_gate_allows a_partition_is_archived_in_bounded_records
+cargo test -p shoal --test bounded_records -- a_partition_past_128_records_keeps_its_bound a_cluster_packs_pieces_only_once_its_wire_is_activated
 PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/i375 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 \
     taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
 # a walked record handed out from its read buffer (F134, O162): every walk reads its archives into heap buffers its page
@@ -2825,6 +2831,12 @@ go through `shoal`.**
     archive holding pieces alone is deleted as empty; **`MapIntent` is append only and no larger than it was**
     (`Pieces` is boxed: a reader finds an old frame's root by the enum's size), `LoggedChain`'s bytes are
     pinned, and a slot's flags keep bit 0 for `REMOVED` and bits 1-7 for its piece count. Since
+    [O164](docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)
+    bits 1-7 count runs where bit 14 of the slot's first-fragment index says its pieces are **packed**, each run a head
+    cell and its records' sizes four a cell: **a packed run's records lie where `write_record` lays each after the one
+    before** (`index::page::next_offset`), so never write anything between two pieces of a partition nor change
+    `ARCHIVE_RECORD_ALIGN` or `RECORD_PREFIX_LEN` without a page format of its own, and **no cluster node cuts a
+    partition past 128 records before wire 23 is activated** (`ArchiveMap::base_records`). Since
     [Resolved #392](docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md) a walk page's view is
     `ArchiveMap::scan_walk`, whose cursors read the map's runs sixteen pages ahead into a scans' cache of the index's
     own (`PagedIndex::scan_cache`, `scan_cache_bytes`), apart from the point lookups' cache: **every read a scan's page
@@ -3408,6 +3420,10 @@ go through `shoal`.**
   bounding what it answers, and **a page's `RangeRead` and `OrderedChunks` are its shard thread's** (`OrderedScratch`),
   **given back with no run, page, pace or place of the page's in them**.
   Wire 22
+- Since [O164](docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)
+  a cluster's merges, passes and installs cut a sorted partition into more than 128 records, its pieces packed in its
+  index slot, only once wire 23 is activated (`PACKED_PIECES_WIRE_VERSION`), a standalone node always: a build before
+  it reads a packed slot's runs as an index past its page and panics. No frame moved. Wire 23
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

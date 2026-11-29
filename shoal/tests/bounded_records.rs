@@ -23,7 +23,7 @@ use shoal::shared::traits::{PartitionKeySupport, RkyvSupport};
 use shoal::storage::fs::conf::{
     FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf,
 };
-use shoal::storage::fs::{ArchiveMap, ChainEntry};
+use shoal::storage::fs::{ArchiveMap, ChainEntry, UNPACKED_BASE_RECORDS};
 use shoal::storage::FileSystem;
 use shoal::tables::walk::walked_sorted;
 use shoal::tables::PersistentSortedTable;
@@ -32,7 +32,7 @@ use shoal_derive::{db, ShoalSortedTable};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 mod utils;
@@ -656,6 +656,213 @@ async fn a_rehome_moves_every_record_of_a_partition_in_pieces() -> Result<(), Te
     for doc in &docs {
         assert_reads(&client, &model, doc, "after a rehome").await?;
     }
+    stop(pool).await?;
+    Ok(())
+}
+
+/// A body wide enough that a document of a few thousand lines passes 128 records at the bound
+///
+/// # Arguments
+///
+/// * `tag` - What the body says it is
+fn wide_body(tag: &str) -> String {
+    format!("{tag}:{}", "w".repeat(4000))
+}
+
+/// A document's lines held in the model, in sort order
+///
+/// # Arguments
+///
+/// * `model` - What the table holds
+/// * `doc` - The document
+fn held_lines(model: &Model, doc: &str) -> Vec<(String, String)> {
+    model[doc].iter().map(|(seq, body)| (seq.clone(), body.clone())).collect()
+}
+
+/// A partition past 128 records at its bound is written in as many records as hold it within the
+/// bound, its pieces packed in its index's slot, and every read takes it back whole: a get and an
+/// exists in place, a scan's page a record at a time, after a restart, and with a fragment over its
+/// pieces ([O164](../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_past_128_records_keeps_its_bound() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut conf = conf(&temp_dir, BOUND);
+    // room for the partition resident and for a scan's page holding all of it
+    conf.resources.memory = 1 << 30;
+    conf.resources.scan_memory = Some(64 << 20);
+    let mut model = Model::new();
+    // about 20 MiB of lines in one partition, three hundred records at the bound
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    let lines = (0..5000).map(|seq| line("huge", seq * 2, &wide_body("first"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    // more records than a slot names a cell each, none past the bound
+    let chain = chains_on_disk(temp_dir.path())[&key_of("huge")].clone();
+    assert!(1 + chain.pieces.len() > UNPACKED_BASE_RECORDS, "the partition is {} records", 1 + chain.pieces.len());
+    assert!(chain.fragments.is_empty());
+    let past: Vec<usize> = chain.base_records().map(|record| record.size).filter(|size| *size > BOUND).collect();
+    assert!(past.is_empty(), "records past the bound: {past:?}");
+    // read off disk in place, then by a scan's page a record at a time
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    assert_reads(&client, &model, "huge", "in packed pieces").await?;
+    let (rows, sizes) = walked_lines(&scan_page(&pool, "huge"), "huge");
+    assert_eq!(rows, held_lines(&model, "huge"), "a scan's page of the packed pieces");
+    assert_eq!(sizes.len(), 1 + chain.pieces.len(), "a piece handed out a record");
+    // new lines between the old and lines deleted from early and late records, a batch within the
+    // bound: a fragment over the packed pieces
+    let lines = (0..10).map(|seq| line("huge", seq * 997 + 1, &body("second"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    for seq in [4usize, 5000, 9990] {
+        let seq = format!("{seq:06}");
+        client.send_one(LineDelete::new("huge".to_owned(), seq.clone())).await?;
+        model.get_mut("huge").expect("the document").remove(&seq);
+    }
+    stop(pool).await?;
+    cycle(&conf).await?;
+    let over = chains_on_disk(temp_dir.path())[&key_of("huge")].clone();
+    assert_eq!(over.pieces, chain.pieces, "a fragment kept the packed pieces it was written over");
+    assert_eq!(over.fragments.len(), 1, "the batch was written as a fragment: {:?}", over.fragments);
+    // and it reads back whole, in place and by a scan's page, after another restart
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    assert_reads(&client, &model, "huge", "with a fragment over its packed pieces").await?;
+    let (rows, _) = walked_lines(&scan_page(&pool, "huge"), "huge");
+    assert_eq!(rows, held_lines(&model, "huge"), "a scan's page of a fragment over packed pieces");
+    stop(pool).await?;
+    Ok(())
+}
+
+/// The data and control ports of the cluster of one's block: fixed, and under 32768 so no client's
+/// ephemeral port can hold them
+const CLUSTER_PORTS: (u16, u16) = (23_791, 23_792);
+
+/// Ask a cluster node's control plane for an operation as the process, again under the same
+/// operation while it has no leader or its view is behind, as the cluster fixture's children ask
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `kind` - The operation
+fn admin(pool: &ShoalPool<PiecesDb>, kind: shoal::server::AdminKind) {
+    use shoal::shared::protocol::admin::AdminOutcome;
+    let op = shoal::uuid::Uuid::new_v4();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let version = pool.topology().expect("a topology").version;
+        let response = pool
+            .admin(shoal::server::AdminRequest {
+                op,
+                expected_version: version,
+                kind: kind.clone(),
+            })
+            .expect("an admin answer");
+        match response.outcome {
+            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return,
+            other => {
+                assert!(Instant::now() < deadline, "{kind:?} was never applied: {other:?}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Wait for a node's shards to route with a map that has a wire version activated
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `wire` - The wire version
+fn wait_activated(pool: &ShoalPool<PiecesDb>, wire: u8) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pool.map().expect("a map").activated_wire < wire {
+        assert!(Instant::now() < deadline, "wire {wire} was never activated on the node's map");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Seal the node's WAL segments and merge them, until the table's map names a partition in more
+/// records than `more_than`, and answer the most records any partition is in
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `more_than` - The records a partition has to pass
+fn merged_past(pool: &ShoalPool<PiecesDb>, more_than: u64) -> Result<u64, TestError> {
+    use shoal::server::replication::ReplicationVerb;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // every segment sealed and handed to its compactor, then a moment for the merge
+        pool.replication_verb(ReplicationVerb::Rotate)?;
+        pool.replication_verb(ReplicationVerb::Compact)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let mut most = 0;
+        for answer in pool.replication_verb(ReplicationVerb::FieldsRecords { table: TableId::of("Line") })? {
+            let answer = answer.expect("a shard reads its map");
+            most = most.max(answer["most_records"].as_u64().unwrap_or(0));
+        }
+        if most > more_than {
+            return Ok(most);
+        }
+        assert!(Instant::now() < deadline, "no partition passed {more_than} records: {most}");
+    }
+}
+
+/// A cluster node cuts a partition into no more records than a slot names a cell each until the
+/// wire that packs them is activated, since a build before it cannot read a packed slot, and into
+/// as many as hold it within the bound after
+/// ([O164](../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_packs_pieces_only_once_its_wire_is_activated() -> Result<(), TestError> {
+    use shoal::server::conf::Cluster as ClusterConf;
+    use shoal::server::AdminKind;
+    use shoal::shared::protocol::{ORDERED_WIRE_VERSION, PACKED_PIECES_WIRE_VERSION};
+    let temp_dir = utils::test_dir();
+    // a cluster of one, its control thread sharing cpu 0
+    let cluster = ClusterConf::default()
+        .bootstrap(true)
+        .control_core(0)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(CLUSTER_PORTS.0)
+        .control_port(CLUSTER_PORTS.1);
+    let mut conf = conf(&temp_dir, BOUND).cluster(cluster);
+    conf.resources.memory = 1 << 30;
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf).await?;
+    // its tablets placed on it, activated to the wire before O164's
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire: ORDERED_WIRE_VERSION });
+    wait_activated(&pool, ORDERED_WIRE_VERSION);
+    // writes admitted once its map places the tablets
+    let mut model = Model::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(error) = write_lines(&client, &mut model, vec![line("probe", 0, "probe")]).await {
+        assert!(Instant::now() < deadline, "writes were never admitted: {error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // a partition three hundred records hold at the bound is cut into the 128 a slot names
+    let lines = (0..5000).map(|seq| line("huge", seq * 2, &wide_body("first"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    let most = tokio::task::block_in_place(|| merged_past(&pool, 1))?;
+    assert!(
+        most <= UNPACKED_BASE_RECORDS as u64 && most > UNPACKED_BASE_RECORDS as u64 / 2,
+        "below wire 23 a partition is cut into at most a slot's count, and fills it: {most}"
+    );
+    // once the wire is activated, an update rewrites it whole in as many as hold it at the bound
+    admin(&pool, AdminKind::Activate { wire: PACKED_PIECES_WIRE_VERSION });
+    wait_activated(&pool, PACKED_PIECES_WIRE_VERSION);
+    let target = model["huge"].keys().nth(2500).cloned().expect("a line");
+    client
+        .send_one(LineUpdate {
+            partition_key: "huge".to_owned(),
+            sort_key: target.clone(),
+            body: Some("updated".to_owned()),
+        })
+        .await?;
+    model.get_mut("huge").expect("the document").insert(target, "updated".to_owned());
+    let most = tokio::task::block_in_place(|| merged_past(&pool, UNPACKED_BASE_RECORDS as u64))?;
+    assert!(most > UNPACKED_BASE_RECORDS as u64, "{most} records");
+    // and it reads back whole
+    assert_reads(&client, &model, "huge", "packed on a cluster node").await?;
     stop(pool).await?;
     Ok(())
 }

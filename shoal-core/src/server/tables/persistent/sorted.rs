@@ -3696,10 +3696,11 @@ where
 
 /// Archive a sorted partition past a record's bound as a base and the pieces its rows continue in
 ///
-/// Cut by its rows' counted bytes at the bound, or at what fills [`MAX_BASE_RECORDS`] records once
-/// the partition is too large for that many to hold it at the bound; a record whose archive still
+/// Cut by its rows' counted bytes at the bound, or at what fills `max_records` records once the
+/// partition is too large for that many to hold it at the bound; a record whose archive still
 /// passes the bound is halved again while it holds two rows and the records number fewer than
-/// the most an index page names ([F133](../../../../docs/src/features/bounded-records.md)).
+/// `max_records` ([F133](../../../../docs/src/features/bounded-records.md)). `max_records` is at
+/// most [`MAX_BASE_RECORDS`], the most an index page names with its pieces packed (O164).
 ///
 /// Returns every record's archived bytes in sort order.
 ///
@@ -3707,23 +3708,27 @@ where
 ///
 /// * `partition` - The partition
 /// * `max_bytes` - The most bytes one record holds
+/// * `max_records` - The most records it is written in
 fn archive_in_records<T: ShoalSortedTable>(
     partition: SortedPartition<T>,
     max_bytes: usize,
+    max_records: usize,
 ) -> Result<Vec<AlignedVec>, ServerError>
 where
     SortedPartition<T>: RkyvSupport + PartitionSupport,
 {
-    // the bound, or what spreads the partition over the most records a page names
-    let target = max_bytes.max(partition.size().div_ceil(MAX_BASE_RECORDS));
+    // never more than a page names, nor fewer than two, whoever asked
+    let max_records = max_records.clamp(2, MAX_BASE_RECORDS);
+    // the bound, or what spreads the partition over the most records it may be written in
+    let target = max_bytes.max(partition.size().div_ceil(max_records));
     let mut queue: std::collections::VecDeque<SortedPartition<T>> =
         partition.split_records(target).into();
     let mut records = Vec::with_capacity(queue.len());
     while let Some(piece) = queue.pop_front() {
         let bytes = RkyvSupport::serialize(&piece)?;
         // a piece whose archive passes the bound is halved, while it has two rows to halve and the
-        // records stay within a page's count
-        let room = records.len() + queue.len() + 2 <= MAX_BASE_RECORDS;
+        // records stay within the count it may be written in
+        let room = records.len() + queue.len() + 2 <= max_records;
         if bytes.len() > target && piece.rows.len() > 1 && room {
             let (low, high) = piece.halve();
             queue.push_front(high);
@@ -3908,7 +3913,8 @@ where
     /// # Arguments
     ///
     /// * `max_bytes` - The most bytes one record holds
-    fn into_records(self, max_bytes: usize) -> Result<Vec<AlignedVec>, ServerError> {
+    /// * `max_records` - The most records it is written in, which its map allows (O164)
+    fn into_records(self, max_bytes: usize, max_records: usize) -> Result<Vec<AlignedVec>, ServerError> {
         // a partition its count holds near the bound is archived whole first, and kept whole if its
         // archive fits; one counting far past it is cut without that serialize spent
         if self.size() <= max_bytes.saturating_mul(2) || self.rows.len() <= 1 {
@@ -3917,7 +3923,7 @@ where
                 return Ok(vec![whole]);
             }
         }
-        archive_in_records(self, max_bytes)
+        archive_in_records(self, max_bytes, max_records)
     }
 
     /// The intent type to use

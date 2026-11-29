@@ -219,7 +219,8 @@ async fn write_lines(client: &Client, lines: Vec<Line>) -> Result<(), TestError>
 /// * `temp_dir` - The server's storage directory
 /// * `bound` - The most bytes a merge writes in one record
 /// * `scan_memory` - The node's scan budget, its default where none
-fn conf(temp_dir: &tempfile::TempDir, bound: usize, scan_memory: Option<usize>) -> Conf {
+/// * `mebibytes` - The large partition's size, which the node's memory is sized past
+fn conf(temp_dir: &tempfile::TempDir, bound: usize, scan_memory: Option<usize>, mebibytes: usize) -> Conf {
     // a single shard, so every partition is in one map and one merge writes it
     let mut conf = utils::build_single_shard_config(temp_dir);
     let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
@@ -228,8 +229,9 @@ fn conf(temp_dir: &tempfile::TempDir, bound: usize, scan_memory: Option<usize>) 
         .max_record_bytes(bound)
         .fragment_max_chain(3)
         .archive_pass_interval(Duration::ZERO);
-    // room for the cell's rows and every page's bytes, so no eviction runs beside the gets
-    conf.resources.memory = 2 << 30;
+    // room for the cell's rows and every page's bytes, so no eviction runs beside the gets, and for
+    // a partition of a gibibyte resident as it is written, three times its bytes (O164)
+    conf.resources.memory = (2usize << 30).max(mebibytes.saturating_mul(3) << 20);
     conf.resources.scan_memory = scan_memory;
     // the physical cores its shard keeps off, which places it: a node of one shard takes the first
     // core left, and core 0's other thread is where europa's own node pins its object executor
@@ -1150,6 +1152,22 @@ fn print_waits(label: &str, waits: &[Wait]) {
     );
 }
 
+/// The most records any partition of the table is written in, its base and pieces, as its shard's
+/// map names them, or `None` from a build whose count of a table's records does not say (O164)
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn records_of(pool: &ShoalPool<HoldsDb>) -> Option<u64> {
+    use shoal::server::replication::ReplicationVerb;
+    let answers = pool.replication_verb(ReplicationVerb::FieldsRecords { table: TableId::of("Line") }).ok()?;
+    // the largest any shard's map names; a build before O164 answers no such figure
+    answers
+        .into_iter()
+        .filter_map(|answer| answer.ok()?.get("most_records")?.as_u64())
+        .max()
+}
+
 /// One arm: a partition of a size in records of a bound, the cell's gets alone and then beside
 /// back to back pages asked one way, the shard's thread sampled throughout
 ///
@@ -1163,7 +1181,7 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     // a walk's whole page needs a budget that holds it; a client's pages read at the default
     let scan_memory = (path == "walk").then_some(1 << 30);
     let temp_dir = storage_dir()?;
-    let conf = conf(&temp_dir, kibibytes << 10, scan_memory);
+    let conf = conf(&temp_dir, kibibytes << 10, scan_memory, mebibytes);
     // the large partition, archived by the next start, and a small one beside it
     let (client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
     let lines = mebibytes * (1 << 20) / 420;
@@ -1175,6 +1193,7 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     cycle(&conf).await?;
     // the cell resident after its first get, its shard found and sampled
     let (client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
+    let records = records_of(&pool);
     let client = Arc::new(client);
     client.send_one(LineGet::new(vec!["cell".to_owned()])).await?;
     let (shard, cpu) = shard_thread().expect("the shard's thread");
@@ -1253,6 +1272,7 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
         past(&beside, 5_000),
         arms.secs,
     );
+    println!("\n{label}, its partition: {}", records.map_or_else(|| "records not counted by this build".to_owned(), |records| format!("{records} records")));
     println!(
         "\n{label}, a page's cost to its shard: on its cpu {} µs, waiting for it {} µs, {} minor faults, {} major, {} user ticks, {} kernel ticks, {} voluntary switches, {} involuntary",
         cost.per_page(cost.on_cpu_us),

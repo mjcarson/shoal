@@ -315,6 +315,7 @@ delta or a merge of two runs, and never changed:
 page     [checksum u64][entries u16][fragments u16][reserved u32]
          [key u64][offset u64][archive u32][size u32][first fragment u16][fragments u8][flags u8]  × entries
          [offset u64][archive u32][size u32]                                                       × fragments
+packed   [offset u64][archive u32][records u32] then [size u32] × 4 a cell                       a run's cells (O164)
 run      [page 0][page 1]...[page n-1][footer, padded to a page]
 footer   rkyv RunFooter { first_keys, last_key, archives, filter, entries, removed }
 trailer  [footer offset u64][footer length u64][footer checksum u64][b"SHOALRUN"]   the file's last 32 bytes
@@ -323,7 +324,11 @@ trailer  [footer offset u64][footer length u64][footer checksum u64][b"SHOALRUN"
 `fs/index/page.rs`, `fs/index/run.rs`
 
 Every slot is the same length, so a lookup is a binary search of the page as it was read; a page
-holds about 145 entries. A page carries a checksum over everything after it, and one that does
+holds about 145 entries. A slot's later records are its pieces, its fragments and its fields record, a
+16-byte cell each, except where its pieces are packed: bit 14 of its first fragment set, its flags'
+seven bits counting runs, each run a head cell and its records' sizes four a cell, every record after a
+run's first where `write_record` lays it after the one before
+([O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)). A page carries a checksum over everything after it, and one that does
 not match is `ShoalError::MapCorruption`, logged with the run and the page. A run is synced
 before any manifest names it.
 

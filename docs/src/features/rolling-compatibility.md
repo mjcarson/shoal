@@ -29,7 +29,14 @@ that was made before the page was written.
 
 ~~`PROTOCOL_VERSION` is 5~~ ~~`PROTOCOL_VERSION` is 6 since [#155](../appendix/resolved/restore-retry.md)~~
 ~~`PROTOCOL_VERSION` is 7 since~~ ~~`PROTOCOL_VERSION` is 15 since~~ ~~`PROTOCOL_VERSION` is 16 since~~
-~~`PROTOCOL_VERSION` is 17 since~~ ~~`PROTOCOL_VERSION` is 18 since~~ `PROTOCOL_VERSION` is 19 since
+~~`PROTOCOL_VERSION` is 17 since~~ ~~`PROTOCOL_VERSION` is 18 since~~ ~~`PROTOCOL_VERSION` is 19 since~~
+`PROTOCOL_VERSION` is 23 since
+[O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones), whose cluster
+nodes cut a sorted partition into more than 128 records, its pieces packed in its index slot, only once 23 is activated
+(`PACKED_PIECES_WIRE_VERSION`): a build before it reads a packed slot as an index past its page. No frame moved at 23,
+so a cluster on 22 rolls onto it and can roll back until it activates. 20, 21 and 22 came with
+[F156](shard-aggregates.md), [F158](bucket-listing-on-the-shard.md) and [F166](ordered-pages.md), each a scan's answer
+a build before it ends a connection for, granted or answered only once activated. 19 came with
 [F155](listing-fields-apart.md), whose cluster nodes write a bucket's fields records beside its `ObjectMeta` rows
 only once 19 is activated (`FIELDS_WIRE_VERSION`). No frame moved at 19: what moved is each node's own archives,
 which a build before it cannot read, so a build of 19 speaks 18 and a cluster on 18 rolls onto it and can still roll

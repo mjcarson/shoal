@@ -54,20 +54,29 @@ took "no fragments" to mean one record.
   shipped.
 - **Index pages.** A slot's flags byte used one bit, `REMOVED`. Its other seven bits now count the
   slot's pieces, which come first among its later records. A page written before reads zero there, so
-  a base has at most 127 pieces: 128 records (`MAX_BASE_RECORDS`). `chain_fits` is the one rule for
-  whether a chain fits a page.
+  a base has at most 127 pieces a cell each: 128 records (~~`MAX_BASE_RECORDS`~~ `UNPACKED_BASE_RECORDS`).
+  `chain_fits` is the one rule for whether a chain fits a page. Since [O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones) a chain past that,
+  or past a page's room, has its pieces **packed**: bit 14 of its first-fragment index set, its flags'
+  seven bits counting runs, each run a head cell (its first record's offset, its archive, its count)
+  and its records' sizes four a cell. A run's records after its first lie where `write_record` lays
+  each after the one before (`next_offset`), which every writer of pieces does, so the page holds no
+  offset for them. A page holds a base and 944 pieces in one run with sixteen fragments over them:
+  945 records (`MAX_BASE_RECORDS`). A chain a slot names a cell each is never packed, so a page
+  without a packed chain is the bytes it always was.
 
-**A merge cuts a large partition.** `IntentReadSupport::into_records(max_bytes)` archives a partition
-as the records a merge writes:
+**A merge cuts a large partition.** `IntentReadSupport::into_records(max_bytes, max_records)` archives a
+partition as the records a merge writes, `max_records` being what its map allows (`ArchiveMap::base_records`,
+O164: 945 on a standalone node and on a cluster once wire 23 is activated, 128 on a cluster before it and on a
+map no shard gated):
 
 - **The default is one record.** An unsorted partition is one row (`CUTS_RECORDS` is false), however
   large, so no reader decodes one to find out.
 - **A sorted one is archived whole** unless its count passes twice the bound. If the archive fits, it
   is one record, as always. Otherwise `SortedPartition::split_records` cuts the tree with `split_off`
   at about the bound by the rows' counted bytes, so no row is copied. A record whose archive still
-  passes the bound is halved, while it has two rows and the records fit a page. A row past the bound
-  is a record of its own.
-- **Past 128 records**, the records grow to fill 128 (O164).
+  passes the bound is halved, while it has two rows and the records fit ~~a page~~ `max_records`. A row
+  past the bound is a record of its own.
+- **Past ~~128~~ `max_records` records**, the records grow to fill ~~128~~ that many ([O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)).
 
 `write_records` writes the records back to back. It stages an `Entry` for one record, and a `Pieces`
 intent for more, and the job sets the chain with `set_chain` once the records are synced.
@@ -155,12 +164,19 @@ whole first.
   key, which the map does not hold. Filed as O167.
 - **Widen the index page's slot for a larger piece count.** A slot holds a 28 byte entry and has one
   spare byte. A page of a new format would read old pages by version, and the limit it raises,
-  128 MiB at the default bound, is past what any partition here holds. Filed as O164.
+  128 MiB at the default bound, is past what any partition here holds. Filed as O164. ~~Rejected.~~
+  O164 took neither a wider slot nor a record listing the pieces: a wider slot still leaves a chain
+  to a page's room, about 254 records, at 7% more pages for every map, and a list record is a read
+  more for every reader of a large partition and a form of chain every reader learns. It packs the
+  pieces' sizes in the cells they took one each, as runs whose offsets `write_record` decides.
 
 ## Limitations
 
-- **A partition past 128 records is cut into 128 larger ones.** At the 1 MiB bound, that is past
-  128 MiB. Each record is then a 128th of the partition (O164).
+- ~~**A partition past 128 records is cut into 128 larger ones.** At the 1 MiB bound, that is past
+  128 MiB. Each record is then a 128th of the partition (O164).~~ **A partition past 945 records is cut
+  into 945 larger ones**, about 945 MiB of counted rows at the 1 MiB bound, each record then a 945th of
+  the partition. A cluster cuts at 128 until wire 23 is activated, since a build before
+  [O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones) reads a packed slot as an index past its page and panics.
 - **A get's load validates every piece in one handler call**, as it validated the one record before:
   no slower, and no shorter (O165).
 - **A partition in pieces with fragments over it is folded for a get**, deserialized and serialized
@@ -191,7 +207,14 @@ whole first.
 - **`MapIntent` is append only and no larger than it was.** Its archived size is where a reader finds
   an old frame's root. A new variant whose payload is larger than every old one is boxed.
   `LoggedChain`'s fields never change.
-- **A slot's flags keep bit 0 for `REMOVED` and bits 1 to 7 for the piece count.** A chain that
+- **A slot's flags keep bit 0 for `REMOVED` and bits 1 to 7 for the piece count**, or the count of
+  runs where bit 14 of its first-fragment index says its pieces are packed (O164). **A packed run's
+  records lie where `write_record` lays each after the one before** (`index::page::next_offset`):
+  the page holds no offset for them, so a writer that put anything between two pieces of a run, or
+  a change to `ARCHIVE_RECORD_ALIGN` or `RECORD_PREFIX_LEN`, would read every packed chain wrong.
+  The encoder checks each piece against the rule and starts a run where one breaks it. **No cluster
+  node cuts a partition past 128 records before wire 23 is activated** (`ArchiveMap::base_records`).
+  A chain that
   `chain_fits` refuses is never staged: `split_fragments` checks it before it writes a fragment. Since
   [F155](listing-fields-apart.md) the top bit of a slot's first-fragment index marks a fields record, which is
   never a piece: `records()` and `base_records()` never name it, and whatever counts, names or moves an archive's
@@ -249,11 +272,18 @@ The run's records are under `target/lab/f133/`, which is not committed.
 | `index::page::tests::a_page_round_trips_chains_and_removals` | Chains in pieces, with and without fragments, read back from a page as written, and a chain without pieces leaves its flags as a page before F133 did |
 | `index::page::tests::a_page_reads_back_a_bases_most_pieces` | 127 pieces and 16 fragments in one slot read back as pieces and fragments |
 | `index::page::tests::a_page_holds_what_fits` | 127 pieces fit a page and 128 do not, nor 127 with 127 fragments |
+| `index::page::tests::a_chain_past_its_slot_packs_its_pieces_in_runs` | 127 pieces back to back stay a cell each; 300 in two archives pack in two runs beside fragments and a fields record and read back whole (O164) |
+| `index::page::tests::a_run_breaks_where_a_piece_is_not_back_to_back` | A piece off where `write_record` lays it starts a run; 128 runs are past a slot's count (O164) |
+| `index::page::tests::a_page_holds_the_most_records_a_merge_writes_and_their_fragments` | 945 records and 16 fragments fill a page and read back; one more of either does not fit (O164) |
+| `index::page::tests::a_runs_offsets_follow_write_records_layout` | `next_offset` is `write_record`'s layout (O164) |
+| `map::tests::a_map_packs_pieces_only_once_its_gate_allows` | An ungated map allows 128 records, a standalone one 945, a cluster's 128 below wire 23 and 945 at it (O164) |
+| `bounded_records::a_partition_past_128_records_keeps_its_bound` | A partition of about 300 records at the bound is written within it, and reads back by a get, a scan's page, after restarts and with a fragment over its packed pieces (O164) |
+| `bounded_records::a_cluster_packs_pieces_only_once_its_wire_is_activated` | A cluster of one cuts at most 128 records at wire 22, and more once 23 is activated (O164) |
 | `map::tests::a_logged_chain_is_the_bytes_it_always_was` | A `Chain` intent is the bytes the old definition archived, the archived enum is its old size, and old bytes read back as their chain |
 | `map::tests::a_partition_in_pieces_is_replayed_counted_gathered_and_saved` | A `Pieces` intent replayed twice is one chain, a torn one keeps the chain before it, an archive holding only pieces is known and counted, and a commit and an open keep the pieces |
 | `sweep::tests::an_archive_only_the_log_names_is_kept` | An archive holding only a partition's piece is kept by the sweep |
 | `partitions::tests::a_partition_is_cut_into_records_that_join_back` | 59 seeds of rows of many sizes: every row in one record, in order, no record past its target but by its last row, and the records join back into the partition |
-| `partitions::tests::a_partition_is_archived_in_bounded_records` | A small partition is one record, its old bytes; a large one is records of at most the bound that read back whole; a row past the bound is alone; a huge one fills at most 128 |
+| `partitions::tests::a_partition_is_archived_in_bounded_records` | A small partition is one record, its old bytes; a large one is records of at most the bound that read back whole; a row past the bound is alone; a huge one fills at most ~~128~~ the records it may be written in, 128 or 945, and one 128 hold only past the bound is held within it in more (O164) |
 | `partitions::tests::a_partition_in_pieces_and_a_loaded_one_agree` | Every selection a get and an exists makes over a partition held in pieces answers as a loaded one does |
 | `partitions::tests::a_partition_held_in_pieces_widens_no_entry` | A sorted partition's entry in its table's map is the size an unsorted one's is: the pieces live behind one allocation, never inline |
 | `bounded_records::a_partition_past_the_bound_is_written_in_bounded_records` | Through a server: a partition past the bound is pieces of at most the bound; every selection reads back after restarts; a fragment over its pieces keeps them; an update rewrites it in fresh pieces |

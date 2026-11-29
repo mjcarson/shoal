@@ -1058,7 +1058,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     base_bytes >= self.fragment_min_bytes
                         && chain.fragments.len() < self.fragment_max_chain
                         && fragment_bytes.saturating_mul(2) < base_bytes
-                        && super::index::chain_fits(chain.pieces.len(), chain.fragments.len() + 1)
+                        && super::index::chain_fits(&chain.pieces, chain.fragments.len() + 1, false)
                 })
             })
             .copied()
@@ -1201,7 +1201,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             };
             // serialize this partition as the records it is written in: one, or a base and the
             // pieces a large sorted one's rows continue in, each at most a record's bound
-            let records = partition.into_records(self.max_record_bytes)?;
+            let records = partition.into_records(self.max_record_bytes, self.map.base_records())?;
             // a declared table's entry the record holds, live or none (Resolved #436)
             if let (Some(encoder), Some(record)) = (order_encoder, records.first()) {
                 self.merged_order.keep_new(encoder, record, key);
@@ -2080,7 +2080,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 None
             };
             let records = if T::CUTS_RECORDS && bytes.len() > self.max_record_bytes {
-                T::decode(&aligned)?.into_records(self.max_record_bytes)?
+                T::decode(&aligned)?.into_records(self.max_record_bytes, self.map.base_records())?
             } else {
                 vec![aligned]
             };
@@ -2562,7 +2562,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                         write_records(writer, map, map_writer, staged, active_id, key, &records).await?
                     }
                     Moved::Folded(folded) if T::CUTS_RECORDS && folded.len() > self.max_record_bytes => {
-                        let records = T::decode(&folded)?.into_records(self.max_record_bytes)?;
+                        let records = T::decode(&folded)?.into_records(self.max_record_bytes, self.map.base_records())?;
                         copied += records.iter().map(|record| record.len() as u64).sum::<u64>();
                         write_records(writer, map, map_writer, staged, active_id, key, &records).await?
                     }
@@ -2632,7 +2632,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 // records a merge writes it in as it moves, so old data converges on bounded
                 // records; the rest move as they lie
                 if T::CUTS_RECORDS && read.len() > self.max_record_bytes {
-                    let records = T::decode(&read)?.into_records(self.max_record_bytes)?;
+                    let records = T::decode(&read)?.into_records(self.max_record_bytes, self.map.base_records())?;
                     if records.len() > 1 {
                         copied += records.iter().map(|record| record.len() as u64).sum::<u64>();
                         let moved = write_records(

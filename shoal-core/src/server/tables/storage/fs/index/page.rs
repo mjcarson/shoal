@@ -19,6 +19,21 @@
 //! partition with the bytes its row keeps apart left out, counted in `fragments` like any other
 //! ([F155](../../../../../../../docs/src/features/listing-fields-apart.md)). A page holds at most 253
 //! later records, so no page written before it sets that bit, and every one reads as it always did.
+//!
+//! The bit below it says the entry's pieces are **packed**
+//! ([O164](../../../../../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)):
+//! a chain whose pieces a slot cannot name one a cell, past 127 of them or past a page's room, names
+//! them as runs, each a head cell and its records' sizes four a cell, and its flags count the runs.
+//! A run's records after its first lie where `write_record` lays each after the one before, so the
+//! page holds no offset for them; its fragments and its fields record follow the runs as they follow
+//! pieces. A chain a slot names one a cell is never packed, so a page without a packed chain is the
+//! bytes it always was, and a build before O164, which reads the bit as part of an index past its
+//! page, never meets one in a cluster until the wire that packs them is activated.
+//!
+//! ```text
+//! run head [offset u64][archive u32][records u32]
+//! sizes    [size u32] four a cell, the last cell's unused sizes zero
+//! ```
 
 use gxhash::GxHasher;
 use std::collections::HashMap;
@@ -28,7 +43,7 @@ use uuid::Uuid;
 use crate::server::errors::ShoalError;
 use crate::server::ServerError;
 
-use super::super::map::{ArchiveEntry, ChainEntry};
+use super::super::map::{ArchiveEntry, ChainEntry, ARCHIVE_RECORD_ALIGN, RECORD_PREFIX_LEN};
 
 /// The size of one page of a run, which is one direct read
 pub const PAGE_SIZE: usize = 4096;
@@ -54,28 +69,147 @@ const MAX_PIECES: usize = (u8::MAX >> PIECES_SHIFT) as usize;
 /// The bit of an entry's first fragment that says its last later record is its fields record (F155)
 const FIELDS_BIT: u16 = 1 << 15;
 
-// a page's later records, every slot of it a fragment's, never reach the bit
-const _: () = assert!((PAGE_SIZE - HEADER_LEN) / FRAGMENT_LEN < FIELDS_BIT as usize);
+/// The bit of an entry's first fragment that says its pieces are packed in runs (O164)
+const PACKED_BIT: u16 = 1 << 14;
 
-// a base and the most pieces a slot counts are the most records a merge writes a partition in
-const _: () = assert!(MAX_PIECES + 1 == super::super::map::MAX_BASE_RECORDS);
+/// The cells an empty page has for one entry's later records, each a fragment's length
+const PAGE_CELLS: usize = (PAGE_SIZE - HEADER_LEN - ENTRY_LEN) / FRAGMENT_LEN;
 
-/// Whether a chain of a base, its pieces and its fragments fits one page, which every chain has to
+/// How many records' sizes one cell of a packed run holds
+const SIZES_A_CELL: usize = FRAGMENT_LEN / 4;
+
+/// The fragments a chain of the most records a merge writes keeps room for: the default chain's
+/// (`fragment_max_chain`), so a large partition still takes fragments over it (F61)
+const PACKED_FRAGMENT_ROOM: usize = 16;
+
+/// The most pieces a merge cuts a partition into once its pieces are packed: one run's head and
+/// sizes in every cell its fragments' room leaves (O164)
+pub const MAX_PACKED_PIECES: usize = (PAGE_CELLS - 1 - PACKED_FRAGMENT_ROOM) * SIZES_A_CELL;
+
+// a page's later records, every slot of it a fragment's, never reach either bit
+const _: () = assert!((PAGE_SIZE - HEADER_LEN) / FRAGMENT_LEN < PACKED_BIT as usize);
+
+// a base and the most pieces a slot counts one a cell are the most records a merge writes a
+// partition in until its pieces are packed
+const _: () = assert!(MAX_PIECES + 1 == super::super::map::UNPACKED_BASE_RECORDS);
+
+// and a base and the most packed pieces with room for the default fragments are the most it writes
+const _: () = assert!(MAX_PACKED_PIECES + 1 == super::super::map::MAX_BASE_RECORDS);
+
+// a packed record's size is a u32, as every slot's is
+const _: () = assert!(SIZES_A_CELL * 4 == FRAGMENT_LEN);
+
+/// Where `write_record` writes the record after one, written right after it in the same archive
 ///
-/// Its count of records after its base is one byte, its pieces seven bits of another, and all of it
-/// has to fit an empty page ([F133](../../../../../../../docs/src/features/bounded-records.md)).
+/// Its prefix starts at the next record boundary past the record's payload, and its payload after
+/// its prefix ([Resolved #228](../../../../../../../docs/src/appendix/resolved/aligned-records.md)). A
+/// packed run's records after its first are found by this alone, so it is the page format's as much
+/// as the archive's: an archive that laid its records out otherwise would read its packed chains
+/// wrong, which is why the encoder checks every record against it.
 ///
 /// # Arguments
 ///
-/// * `pieces` - How many pieces its base continues in
-/// * `fragments` - How many fragments lie over them
+/// * `offset` - Where the record's payload starts
+/// * `size` - Its payload's length
 #[must_use]
-pub fn chain_fits(pieces: usize, fragments: usize) -> bool {
-    // every record after the base takes a fragment's slot of the page
-    let later = pieces.saturating_add(fragments);
-    pieces <= MAX_PIECES
-        && later <= usize::from(u8::MAX)
-        && HEADER_LEN + ENTRY_LEN + FRAGMENT_LEN.saturating_mul(later) <= PAGE_SIZE
+pub fn next_offset(offset: u64, size: usize) -> u64 {
+    // the end of its payload, up to a boundary, then the next record's prefix; an offset this
+    // overflows names no record, and its read is refused
+    offset
+        .checked_add(size as u64)
+        .and_then(|end| end.checked_next_multiple_of(ARCHIVE_RECORD_ALIGN))
+        .and_then(|boundary| boundary.checked_add(RECORD_PREFIX_LEN))
+        .unwrap_or(u64::MAX)
+}
+
+/// A chain's pieces cut into runs, each of one archive and every record after its first lying
+/// where [`next_offset`] says
+///
+/// Returns each run's first piece and its length, in order.
+///
+/// # Arguments
+///
+/// * `pieces` - The pieces, in sort order
+fn packed_runs(pieces: &[ArchiveEntry]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        // a piece right after the last of the run before it, in its archive, extends that run
+        if let Some((start, len)) = runs.last_mut() {
+            let last = &pieces[*start + *len - 1];
+            if last.archive == piece.archive && next_offset(last.offset, last.size) == piece.offset {
+                *len += 1;
+                continue;
+            }
+        }
+        // anything else starts a run of its own
+        runs.push((index, 1));
+    }
+    runs
+}
+
+/// The cells a set of runs takes: a head each, and their sizes four a cell
+///
+/// # Arguments
+///
+/// * `runs` - Each run's first piece and length
+fn run_cells(runs: &[(usize, usize)]) -> usize {
+    runs.iter().map(|(_, len)| 1 + len.div_ceil(SIZES_A_CELL)).sum()
+}
+
+/// How a chain's later records lie in a page
+#[derive(Debug, PartialEq, Eq)]
+enum Layout {
+    /// Every later record a cell, as every page before O164 laid them
+    Explicit,
+    /// Its pieces packed in these runs, each its first piece and length, then its fragments and
+    /// fields record a cell each
+    Packed(Vec<(usize, usize)>),
+}
+
+/// How a chain of these pieces, fragments and fields record lies in a page, with the cells it takes
+/// after its slot, or `None` if no page can hold it
+///
+/// Its pieces are named a cell each where a slot can count them and a page holds them; otherwise
+/// they are packed, if their runs fit ([O164](../../../../../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)).
+///
+/// # Arguments
+///
+/// * `pieces` - Its pieces
+/// * `fragments` - How many fragments lie over them
+/// * `fields` - Whether it has a fields record
+fn layout_of(pieces: &[ArchiveEntry], fragments: usize, fields: bool) -> Option<(Layout, usize)> {
+    // the records after the base other than its pieces, a cell each in either layout
+    let others = fragments.saturating_add(usize::from(fields));
+    // a cell a piece, while its flags can count them and the page and its count byte hold them
+    let explicit = pieces.len().saturating_add(others);
+    if pieces.len() <= MAX_PIECES && explicit <= usize::from(u8::MAX) && explicit <= PAGE_CELLS {
+        return Some((Layout::Explicit, explicit));
+    }
+    // otherwise packed, while its flags can count its runs and the page holds them
+    if pieces.is_empty() {
+        return None;
+    }
+    let runs = packed_runs(pieces);
+    let cells = run_cells(&runs).saturating_add(others);
+    (runs.len() <= MAX_PIECES && cells <= usize::from(u8::MAX) && cells <= PAGE_CELLS)
+        .then_some((Layout::Packed(runs), cells))
+}
+
+/// Whether a chain of a base, its pieces, its fragments and perhaps a fields record fits one page,
+/// which every chain has to
+///
+/// Its count of cells after its base is one byte and all of it has to fit an empty page, a piece a
+/// cell while its flags' seven bits count them ([F133](../../../../../../../docs/src/features/bounded-records.md))
+/// and its pieces packed in runs past that ([O164](../../../../../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)).
+///
+/// # Arguments
+///
+/// * `pieces` - The pieces its base continues in
+/// * `fragments` - How many fragments lie over them
+/// * `fields` - Whether it has a fields record
+#[must_use]
+pub fn chain_fits(pieces: &[ArchiveEntry], fragments: usize, fields: bool) -> bool {
+    layout_of(pieces, fragments, fields).is_some()
 }
 
 /// What the index holds for a partition: where its records are, or that it was removed
@@ -96,9 +230,14 @@ impl Change {
     pub fn encoded_len(&self) -> usize {
         match self {
             Change::Set(chain) => {
-                ENTRY_LEN
-                    + FRAGMENT_LEN
-                        * (chain.pieces.len() + chain.fragments.len() + usize::from(chain.fields.is_some()))
+                // the cells its layout takes, or a cell a record for a chain no page holds, which
+                // `fits_alone` refuses before anything is pushed
+                let cells = layout_of(&chain.pieces, chain.fragments.len(), chain.fields.is_some())
+                    .map_or_else(
+                        || chain.pieces.len() + chain.fragments.len() + usize::from(chain.fields.is_some()),
+                        |(_, cells)| cells,
+                    );
+                ENTRY_LEN + FRAGMENT_LEN * cells
             }
             Change::Removed => ENTRY_LEN,
         }
@@ -204,10 +343,7 @@ impl PageBuilder {
         // a removal is a slot alone, and a chain has to fit as `chain_fits` says, its fields record
         // among its later records
         match change.chain() {
-            Some(chain) => chain_fits(
-                chain.pieces.len(),
-                chain.fragments.len() + usize::from(chain.fields.is_some()),
-            ),
+            Some(chain) => chain_fits(&chain.pieces, chain.fragments.len(), chain.fields.is_some()),
             None => HEADER_LEN + change.encoded_len() <= PAGE_SIZE,
         }
     }
@@ -250,26 +386,59 @@ impl PageBuilder {
                         .copy_from_slice(&archives.number(chain.base.archive).to_le_bytes());
                     page[slot + 20..slot + 24]
                         .copy_from_slice(&saturate(chain.base.size).to_le_bytes());
-                    // where its later records start among the page's, how many it has, and how
-                    // many of them are pieces, which a page that fits it can count (F133), the top
-                    // bit of the first saying the last of them is its fields record (F155)
+                    // how its later records lie: a page that pushed it holds it, so it has a layout
+                    let (layout, cells) =
+                        layout_of(&chain.pieces, chain.fragments.len(), chain.fields.is_some())
+                            .unwrap_or((Layout::Explicit, chain.pieces.len() + chain.fragments.len()));
+                    // where its later records start among the page's, how many cells they take, and
+                    // how many of them are pieces, or how many runs its packed pieces are in (F133,
+                    // O164), the top bit of the first saying the last of them is its fields record
+                    // (F155) and the one below it that its pieces are packed
                     let first = u16::try_from(fragments).unwrap_or(u16::MAX);
-                    debug_assert!(first < FIELDS_BIT, "a page's later records never reach the fields bit");
-                    let marked = if chain.fields.is_some() { first | FIELDS_BIT } else { first };
+                    debug_assert!(first < PACKED_BIT, "a page's later records never reach the packed bit");
+                    let mut marked = if chain.fields.is_some() { first | FIELDS_BIT } else { first };
+                    let counted = match &layout {
+                        Layout::Explicit => chain.pieces.len().min(MAX_PIECES),
+                        Layout::Packed(runs) => {
+                            marked |= PACKED_BIT;
+                            runs.len().min(MAX_PIECES)
+                        }
+                    };
                     page[slot + 24..slot + 26].copy_from_slice(&marked.to_le_bytes());
-                    let later = chain.pieces.len() + chain.fragments.len() + usize::from(chain.fields.is_some());
-                    page[slot + 26] = u8::try_from(later).unwrap_or(u8::MAX);
-                    let pieces = u8::try_from(chain.pieces.len().min(MAX_PIECES)).unwrap_or(0);
-                    page[slot + 27] = pieces << PIECES_SHIFT;
-                    // and each piece in sort order, then each fragment oldest first, then its fields
-                    // record
-                    for fragment in chain.pieces.iter().chain(chain.fragments.iter()).chain(chain.fields.iter()) {
-                        page[fragment_at..fragment_at + 8]
-                            .copy_from_slice(&fragment.offset.to_le_bytes());
-                        page[fragment_at + 8..fragment_at + 12]
-                            .copy_from_slice(&archives.number(fragment.archive).to_le_bytes());
-                        page[fragment_at + 12..fragment_at + 16]
-                            .copy_from_slice(&saturate(fragment.size).to_le_bytes());
+                    page[slot + 26] = u8::try_from(cells).unwrap_or(u8::MAX);
+                    page[slot + 27] = u8::try_from(counted).unwrap_or(0) << PIECES_SHIFT;
+                    // its pieces in sort order, a cell each or packed in their runs
+                    match &layout {
+                        Layout::Explicit => {
+                            for piece in &chain.pieces {
+                                put_cell(&mut page[fragment_at..], piece.offset, archives.number(piece.archive), piece.size);
+                                fragment_at += FRAGMENT_LEN;
+                                fragments += 1;
+                            }
+                        }
+                        Layout::Packed(runs) => {
+                            for (start, len) in runs {
+                                // a run's head names its first record, its archive by the run's
+                                // number, and how many records it holds
+                                let head = &chain.pieces[*start];
+                                put_cell(&mut page[fragment_at..], head.offset, archives.number(head.archive), *len);
+                                fragment_at += FRAGMENT_LEN;
+                                fragments += 1;
+                                // then every record's size, four a cell, the last's unused ones zero
+                                for sizes in chain.pieces[*start..*start + *len].chunks(SIZES_A_CELL) {
+                                    for (at, piece) in sizes.iter().enumerate() {
+                                        page[fragment_at + at * 4..fragment_at + at * 4 + 4]
+                                            .copy_from_slice(&saturate(piece.size).to_le_bytes());
+                                    }
+                                    fragment_at += FRAGMENT_LEN;
+                                    fragments += 1;
+                                }
+                            }
+                        }
+                    }
+                    // then each fragment oldest first, then its fields record, a cell each
+                    for record in chain.fragments.iter().chain(chain.fields.iter()) {
+                        put_cell(&mut page[fragment_at..], record.offset, archives.number(record.archive), record.size);
                         fragment_at += FRAGMENT_LEN;
                         fragments += 1;
                     }
@@ -286,6 +455,23 @@ impl PageBuilder {
         self.used = HEADER_LEN;
         page
     }
+}
+
+/// Lay one record out in the cell a slice starts at: its offset, its archive's number and its size
+///
+/// A packed run's head is laid out the same way, its count of records where a record's size is.
+///
+/// # Arguments
+///
+/// * `cell` - The page from the cell on
+/// * `offset` - The record's offset
+/// * `archive` - Its archive's number in the run's table
+/// * `size` - Its size, or a run's count of records
+fn put_cell(cell: &mut [u8], offset: u64, archive: u32, size: usize) {
+    // the three fields in the order every cell holds them
+    cell[..8].copy_from_slice(&offset.to_le_bytes());
+    cell[8..12].copy_from_slice(&archive.to_le_bytes());
+    cell[12..16].copy_from_slice(&saturate(size).to_le_bytes());
 }
 
 /// A record's size as a slot holds it
@@ -428,17 +614,18 @@ impl<'a> PageView<'a> {
             archive: archive(u32::from_le_bytes(read4(&self.bytes[slot + 16..slot + 20]))),
             size: u32::from_le_bytes(read4(&self.bytes[slot + 20..slot + 24])) as usize,
         };
-        // and each record after it, from where the slot says they start: its pieces first, as
-        // many as its flags count, then its fragments, then its fields record when the first's top
-        // bit says it has one (F155)
+        // and each record after it, from where the slot says they start: its pieces first, a cell
+        // each as many as its flags count or packed in as many runs as they count (O164), then its
+        // fragments, then its fields record when the first's top bit says it has one (F155)
         let raw = u16::from_le_bytes([self.bytes[slot + 24], self.bytes[slot + 25]]);
-        let first = usize::from(raw & !FIELDS_BIT);
-        let count = usize::from(self.bytes[slot + 26]);
+        let first = usize::from(raw & !(FIELDS_BIT | PACKED_BIT));
+        let start = HEADER_LEN + self.count * ENTRY_LEN + first * FRAGMENT_LEN;
+        // its cells, never past the page's end, so no read of them passes it
+        let count = usize::from(self.bytes[slot + 26]).min(PAGE_SIZE.saturating_sub(start) / FRAGMENT_LEN);
         let has_fields = raw & FIELDS_BIT != 0 && count > 0;
         let folded = count - usize::from(has_fields);
-        let pieces = usize::from(self.bytes[slot + 27] >> PIECES_SHIFT).min(folded);
-        let start = HEADER_LEN + self.count * ENTRY_LEN + first * FRAGMENT_LEN;
-        // one later record where its slot lies
+        let counted = usize::from(self.bytes[slot + 27] >> PIECES_SHIFT);
+        // one later record where its cell lies
         let later = |at: usize| {
             let fragment = start + at * FRAGMENT_LEN;
             ArchiveEntry {
@@ -448,9 +635,45 @@ impl<'a> PageView<'a> {
                 size: u32::from_le_bytes(read4(&self.bytes[fragment + 12..fragment + 16])) as usize,
             }
         };
-        // the records a fold takes, collected without an allocation when there are none
-        let mut fragments: Vec<ArchiveEntry> = (0..folded).map(later).collect();
-        let pieces = fragments.drain(..pieces).collect();
+        // its pieces, and the cells they took
+        let (pieces, taken) = if raw & PACKED_BIT == 0 {
+            let pieces = counted.min(folded);
+            ((0..pieces).map(later).collect(), pieces)
+        } else {
+            let mut pieces = Vec::new();
+            let mut at = 0;
+            for _ in 0..counted {
+                // a run's head names its first record, its archive and how many records it holds
+                let head = later(at);
+                let records = head.size;
+                let size_cells = records.div_ceil(SIZES_A_CELL);
+                // a run its slot does not hold names nothing, and neither does any after it
+                if at + 1 + size_cells > folded {
+                    at = folded;
+                    break;
+                }
+                // every record after its first where `write_record` lays it after the one before
+                let sizes = start + (at + 1) * FRAGMENT_LEN;
+                let mut offset = head.offset;
+                pieces.reserve(records);
+                for record in 0..records {
+                    let size = u32::from_le_bytes(read4(&self.bytes[sizes + record * 4..sizes + record * 4 + 4]));
+                    let size = size as usize;
+                    pieces.push(ArchiveEntry {
+                        key,
+                        offset,
+                        archive: head.archive,
+                        size,
+                    });
+                    offset = next_offset(offset, size);
+                }
+                at += 1 + size_cells;
+            }
+            (pieces, at)
+        };
+        // then the fragments a fold takes after them, collected without an allocation when there
+        // are none, and the fields record
+        let fragments: Vec<ArchiveEntry> = (taken..folded).map(later).collect();
         let fields = has_fields.then(|| later(folded));
         Change::Set(ChainEntry {
             base,
@@ -653,8 +876,10 @@ mod tests {
         };
         assert!(!PageBuilder::fits_alone(&chain(0, 300)));
         assert!(PageBuilder::fits_alone(&entry));
-        // a base continues in at most 127 pieces, which its flags count, with room for fragments
-        // after them while the page holds the whole chain (F133)
+        // a base continues in at most 127 pieces a cell each, which its flags count, with room for
+        // fragments after them while the page holds the whole chain (F133); these pieces all lie at
+        // one offset, so none is back to back with another and packing them makes a run of each,
+        // two cells a piece, which holds no more (O164)
         assert!(PageBuilder::fits_alone(&chain(127, 16)));
         assert!(!PageBuilder::fits_alone(&chain(128, 0)));
         assert!(!PageBuilder::fits_alone(&chain(127, 127)));
@@ -801,5 +1026,226 @@ mod tests {
         let view = page.view();
         let index = view.find(7).expect("the key the page holds");
         assert_eq!(view.change(index, &archives.ids), change);
+    }
+
+    /// Records written back to back as `write_record` writes them, from a first payload offset on
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Their partition's key
+    /// * `archive` - The archive they lie in
+    /// * `offset` - The first one's payload offset
+    /// * `sizes` - Each one's payload length, in order
+    fn back_to_back(key: u64, archive: Uuid, offset: u64, sizes: &[usize]) -> Vec<ArchiveEntry> {
+        let mut at = offset;
+        sizes
+            .iter()
+            .map(|size| {
+                // each where the one before it ended, at the next boundary past its prefix
+                let entry = ArchiveEntry {
+                    key,
+                    archive,
+                    offset: at,
+                    size: *size,
+                };
+                at = super::next_offset(at, *size);
+                entry
+            })
+            .collect()
+    }
+
+    /// Write one page of these changes and read each back by its key
+    ///
+    /// # Arguments
+    ///
+    /// * `changes` - The changes, in key order
+    fn round_trip(changes: &[(u64, Change)]) -> (Vec<u8>, ArchiveTable) {
+        let mut builder = PageBuilder::default();
+        for (key, change) in changes {
+            assert!(PageBuilder::fits_alone(change), "{key} fits a page");
+            assert!(builder.fits(change), "{key} fits this page");
+            builder.push(*key, change.clone());
+        }
+        let mut archives = ArchiveTable::default();
+        let bytes = builder.encode(&mut archives);
+        let page = Page::new(&bytes).expect("a good page");
+        let view = page.view();
+        for (key, change) in changes {
+            let index = view.find(*key).expect("a key the page holds");
+            assert_eq!(&view.change(index, &archives.ids), change, "{key} reads back as it was pushed");
+        }
+        (bytes, archives)
+    }
+
+    /// `write_record`'s layout is the one a packed run's offsets are found by: its payload past its
+    /// prefix, the next record's prefix at the boundary past it (O164)
+    #[test]
+    fn a_runs_offsets_follow_write_records_layout() {
+        use crate::server::tables::storage::fs::map::{record_footprint, ARCHIVE_RECORD_ALIGN, RECORD_PREFIX_LEN};
+        // a payload on a boundary is followed by its footprint, an unaligned one at the boundary
+        // past its end, and an offset that would overflow names nothing
+        for size in [0usize, 1, 15, 16, 17, 1 << 20, (1 << 20) + 3] {
+            assert_eq!(super::next_offset(32, size), 32 + record_footprint(size), "{size}");
+        }
+        assert_eq!(super::next_offset(33, 1), 48 + RECORD_PREFIX_LEN);
+        assert_eq!(super::next_offset(u64::MAX - 4, 8), u64::MAX);
+        assert_eq!(ARCHIVE_RECORD_ALIGN, 16, "a packed page's offsets are found at this alignment");
+    }
+
+    /// A chain a slot names a cell each is written as it always was, and one past it packs its
+    /// pieces in runs that read back whole, beside fragments, a fields record and other entries
+    /// (O164)
+    #[test]
+    fn a_chain_past_its_slot_packs_its_pieces_in_runs() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let record = |key: u64, archive: Uuid, offset: u64, size: usize| ArchiveEntry {
+            key,
+            archive,
+            offset,
+            size,
+        };
+        let slot = |index: usize| 16 + index * 28;
+        // 127 pieces back to back still fit a cell each, and are never packed
+        let sizes: Vec<usize> = (0..127).map(|n| 700_000 + n * 13).collect();
+        let explicit = ChainEntry {
+            base: record(2, a, 16, 1 << 20),
+            pieces: back_to_back(2, a, super::next_offset(16, 1 << 20), &sizes),
+            fragments: vec![],
+            fields: None,
+        };
+        let (bytes, _) = round_trip(&[(2, Change::Set(explicit))]);
+        assert_eq!(u16::from_le_bytes([bytes[slot(0) + 24], bytes[slot(0) + 25]]), 0, "no packed bit");
+        assert_eq!(bytes[slot(0) + 26], 127);
+        assert_eq!(bytes[slot(0) + 27], 127 << 1, "127 pieces a cell each");
+        // 200 pieces back to back in one archive, then 100 in another, 16 fragments and a fields
+        // record: two runs, 2 heads and 50 and 25 cells of sizes, then 17 cells; beside a chain of
+        // three pieces a cell each and a removal
+        let first: Vec<usize> = (0..200).map(|n| 900_000 + n * 7).collect();
+        let second: Vec<usize> = (0..100).map(|n| 1_000_000 - n * 5).collect();
+        let mut pieces = back_to_back(3, a, super::next_offset(4096, 1 << 20), &first);
+        pieces.extend(back_to_back(3, b, 64, &second));
+        let packed = ChainEntry {
+            base: record(3, a, 4096, 1 << 20),
+            pieces,
+            fragments: (0..16).map(|n| record(3, b, 1 << 40 | n, 40 + n as usize)).collect(),
+            fields: Some(record(3, b, 1 << 41, 333)),
+        };
+        let small = ChainEntry {
+            base: record(1, b, 16, 1 << 20),
+            pieces: back_to_back(1, b, super::next_offset(16, 1 << 20), &[10, 20, 30]),
+            fragments: vec![record(1, a, 99, 5)],
+            fields: None,
+        };
+        let changes = vec![
+            (1, Change::Set(small)),
+            (3, Change::Set(packed.clone())),
+            (4, Change::Removed),
+        ];
+        let (bytes, _) = round_trip(&changes);
+        let first_of = |index: usize| u16::from_le_bytes([bytes[slot(index) + 24], bytes[slot(index) + 25]]);
+        // the small chain is a cell a record, its flags counting its pieces, as it always was
+        assert_eq!(first_of(0), 0);
+        assert_eq!(bytes[slot(0) + 26], 4);
+        assert_eq!(bytes[slot(0) + 27], 3 << 1);
+        // the large one starts after its four cells, packed, its flags counting two runs
+        assert_eq!(first_of(1), super::FIELDS_BIT | super::PACKED_BIT | 4);
+        assert_eq!(bytes[slot(1) + 26], 2 + 50 + 25 + 16 + 1, "its cells: heads, sizes, fragments, fields");
+        assert_eq!(bytes[slot(1) + 27], 2 << 1, "two runs");
+        // the page's later records are every cell both took
+        assert_eq!(u16::from_le_bytes([bytes[10], bytes[11]]), 4 + 94);
+        // a run's head is its first record, its archive's number and its count of records
+        let head = 16 + 3 * 28 + 4 * 16;
+        assert_eq!(u64::from_le_bytes(bytes[head..head + 8].try_into().unwrap()), packed.pieces[0].offset);
+        assert_eq!(u32::from_le_bytes(bytes[head + 12..head + 16].try_into().unwrap()), 200);
+        // and its sizes four a cell after it
+        assert_eq!(u32::from_le_bytes(bytes[head + 16..head + 20].try_into().unwrap()), 900_000);
+        assert_eq!(u32::from_le_bytes(bytes[head + 28..head + 32].try_into().unwrap()), 900_021);
+        // the second run's head after the first's fifty cells of sizes
+        let second_head = head + 51 * 16;
+        assert_eq!(u64::from_le_bytes(bytes[second_head..second_head + 8].try_into().unwrap()), 64);
+        assert_eq!(u32::from_le_bytes(bytes[second_head + 12..second_head + 16].try_into().unwrap()), 100);
+    }
+
+    /// A piece that is not where the one before it ended starts a run of its own, and a chain of
+    /// them reads back as it was; a page refuses a chain whose runs it cannot count (O164)
+    #[test]
+    fn a_run_breaks_where_a_piece_is_not_back_to_back() {
+        let archive = Uuid::new_v4();
+        let sizes: Vec<usize> = (0..200).map(|n| 500_000 + n).collect();
+        let mut pieces = back_to_back(9, archive, 32, &sizes);
+        // the 150th moved one boundary on, as though a record lay between: it and those after it are
+        // a second run, laid where they now lie
+        for piece in &mut pieces[150..] {
+            piece.offset += 16;
+        }
+        let chain = ChainEntry {
+            base: ArchiveEntry {
+                key: 9,
+                archive,
+                offset: 16,
+                size: 8,
+            },
+            pieces,
+            fragments: vec![],
+            fields: None,
+        };
+        assert_eq!(super::packed_runs(&chain.pieces), vec![(0, 150), (150, 50)]);
+        let (bytes, _) = round_trip(&[(9, Change::Set(chain))]);
+        assert_eq!(bytes[16 + 27], 2 << 1, "two runs");
+        assert_eq!(bytes[16 + 26], 2 + 38 + 13);
+        // pieces in another archive each are runs of one, two cells a piece: 128 runs is past what
+        // its flags count, however few cells they take
+        let scattered: Vec<ArchiveEntry> = (0..128)
+            .map(|n| ArchiveEntry {
+                key: 9,
+                archive: Uuid::from_u128(n + 1),
+                offset: 16,
+                size: 10,
+            })
+            .collect();
+        assert!(!super::chain_fits(&scattered, 0, false));
+        assert!(super::chain_fits(&scattered[..127], 0, false), "127 a cell each, as always");
+        // and with one fragment more than a page holds beside 127 cells, packing them takes more
+        assert!(!super::chain_fits(&scattered[..127], 127, false));
+    }
+
+    /// A page holds a base, the most pieces a merge cuts a partition into and the default chain of
+    /// fragments over them, and no more; the most it ever cuts reads back whole (O164)
+    #[test]
+    fn a_page_holds_the_most_records_a_merge_writes_and_their_fragments() {
+        use crate::server::tables::storage::fs::map::MAX_BASE_RECORDS;
+        let archive = Uuid::new_v4();
+        let pieces = |count: usize| back_to_back(5, archive, 4096, &vec![1 << 20; count]);
+        let most = MAX_BASE_RECORDS - 1;
+        // the most a merge writes takes sixteen fragments, and neither one more piece nor one more
+        // fragment fits
+        assert!(super::chain_fits(&pieces(most), 16, false));
+        assert!(!super::chain_fits(&pieces(most + 1), 16, false));
+        assert!(!super::chain_fits(&pieces(most), 17, false));
+        // with no fragments a page holds a run of 1,008
+        assert!(super::chain_fits(&pieces(1008), 0, false));
+        assert!(!super::chain_fits(&pieces(1009), 0, false));
+        // and the most a merge writes, with its fragments, reads back as it was
+        let chain = ChainEntry {
+            base: ArchiveEntry {
+                key: 5,
+                archive,
+                offset: 16,
+                size: 900,
+            },
+            pieces: pieces(most),
+            fragments: (0..16)
+                .map(|n| ArchiveEntry {
+                    key: 5,
+                    archive,
+                    offset: 1 << 40 | n,
+                    size: 77,
+                })
+                .collect(),
+            fields: None,
+        };
+        let change = Change::Set(chain);
+        assert!(PAGE_SIZE - 16 - change.encoded_len() < 16, "the chain leaves its page no cell");
+        round_trip(&[(5, change)]);
     }
 }

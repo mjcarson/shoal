@@ -221,7 +221,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// connection for, answered in chunks of kind 5. No peer frame moved, so the older reader is kept and a
 /// cluster upgrades in place: no node of a cluster grants a connection `CLIENT_CAP_ORDERED_SCANS` until
 /// [`ORDERED_WIRE_VERSION`] is activated, so no client sends such a page to a member that would end it.
-pub const PROTOCOL_VERSION: u8 = 22;
+///
+/// Went to 23 when an index page came to pack a large partition's pieces in runs, so a merge cuts it into
+/// up to 945 records within its bound where 128 was the most a slot named
+/// ([O164](../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)).
+/// No frame moved: no node of a cluster packs a partition's pieces until [`PACKED_PIECES_WIRE_VERSION`] is
+/// activated, so a member rolled back to a build before it never reads a packed slot.
+pub const PROTOCOL_VERSION: u8 = 23;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -306,6 +312,13 @@ pub const LISTING_WIRE_VERSION: u8 = 21;
 /// the connection that names one ([F166](../../../docs/src/features/ordered-pages.md)). A standalone node
 /// answers them from its start.
 pub const ORDERED_WIRE_VERSION: u8 = 22;
+
+/// The wire version a cluster's nodes pack a large partition's pieces in its index page at: below it a merge
+/// cuts a partition into at most 128 records, as many as a slot names a cell each, since a build before it
+/// reads a packed slot's runs as an index past its page and panics
+/// ([O164](../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)).
+/// A standalone node, which no build shares an archive with, packs them from its start.
+pub const PACKED_PIECES_WIRE_VERSION: u8 = 23;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

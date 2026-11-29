@@ -45,7 +45,9 @@ Not a walk's *piece*, the stretch of rows an encode step or a fold hands out
 
 **Bounded record** — A record of at most `max_record_bytes` (1 MiB), which every sorted partition's
 records are since [F133](../features/bounded-records.md), unless the record holds one row or the
-partition passes 128 records.
+partition passes ~~128~~ 945 records, as many as an index page names with its pieces packed
+([O164](optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones); 128 on a
+cluster before wire 23 is activated).
 
 **Floor** (a node's) — What a node holds resident that eviction cannot free: its executors and their
 rings, its groups, its indexes, the allocator's pages, and rows past their last archive. A node is

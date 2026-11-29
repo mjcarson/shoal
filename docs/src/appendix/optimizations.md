@@ -6160,13 +6160,30 @@ first run's set apart are `shoal-spike-scan/results/o163/report.md`, its data in
 
 | | |
 | --- | --- |
-| **Rank** | **any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
-| **Impact** | Argued. An index page's slot counts a partition's pieces in the seven bits its flags byte has free, so a base continues in at most 127 pieces (`MAX_BASE_RECORDS`, 128 records). Past 128 times `max_record_bytes`, 128 MiB at the default, a merge cuts the partition into 128 records of a 128th of it each. A page then verifies and folds a record of more than the bound in one call, as item 373 measured: about 0.1 ms a MiB of small rows on europa. No partition on the lab is near 128 MiB |
+| **Rank** | ~~**any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07)~~ **Applied** (2026-11-29): a slot whose pieces it cannot name a cell each packs them in runs, so a merge cuts a partition within its bound up to 945 records, a cluster's once wire 23 is activated (below) |
+| **Impact** | Argued. An index page's slot counts a partition's pieces in the seven bits its flags byte has free, so a base continues in at most 127 pieces (~~`MAX_BASE_RECORDS`~~ `UNPACKED_BASE_RECORDS`, 128 records). Past 128 times `max_record_bytes`, 128 MiB at the default, a merge cuts the partition into 128 records of a 128th of it each. A page then verifies and folds a record of more than the bound in one call, as item 373 measured: about 0.1 ms a MiB of small rows on europa. No partition on the lab is near 128 MiB |
 | **Difficulty** | M. A slot has no spare byte left. A page of a new format, a wider slot with a count of its own named by the header's reserved word, would read old pages by their format; or a chain past a page's room could name a record that lists its pieces, at a read more for every reader of it |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | A wider slot fits fewer partitions on a page, about 4% more pages for every map; a list record costs every read of a large partition one more read |
 | **Benchmark** | ~~`bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard`~~ `page_holds::what_a_large_partitions_page_holds_its_shard_for` at 256 MiB (`PAGE_HOLD_SIZES=256`), its shard placed on a core nothing else uses ([Resolved #375](resolved/page-hold-was-a-shared-cpu.md)), before and after |
+
+**What was done.** Neither the wider slot nor the list record. A page's room caps a chain at about 254 cells
+whatever a slot's counts, so a wider slot alone would have raised the limit to about 254 records at 7% more pages
+for every map; a list record is a read more for every reader of a large partition, and a form of chain every reader
+of one (the sweep, the counters, a pass, a rehome, a get, a walk) has to learn. Every writer of pieces writes them
+back to back in one archive through `write_record`, so a run of them is named by its first record's offset and
+archive and each record's size, and the rest of its offsets are where `write_record` lays each record after the one
+before (`index::page::next_offset`). A slot whose pieces it cannot name a cell each, past 127 or past a page's room,
+**packs** them: bit 14 of its first-fragment index set, the flags' seven bits counting runs, each run a head cell
+`[offset u64][archive u32][records u32]` and its sizes four a cell. The encoder checks every piece against the rule
+and starts a run where one breaks it. `ChainEntry` is unchanged in memory, so no reader of a chain changed, and a
+page without a packed chain is the bytes it always was. A page holds a base, one run of 944 pieces and the default
+sixteen fragments over them: `MAX_BASE_RECORDS` is 945, and a merge's cut takes what its map allows
+(`ArchiveMap::base_records`). A build before it reads bit 14 as part of an index past its page and panics, so a
+cluster node cuts at 128 (`UNPACKED_BASE_RECORDS`) until `PACKED_PIECES_WIRE_VERSION`, 23, is activated, as F155's
+fields records wait for 19; a standalone node packs from its start. Past 945 records the records grow, a 945th of
+the partition each.
 
 ### O165. A get's load of a partition in pieces validates every piece in one handler call
 
