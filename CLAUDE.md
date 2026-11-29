@@ -1757,6 +1757,18 @@ SHOAL_FRAGMENT_DIR=/optane/o168 taskset -c 9-14 cargo test --release -p shoal --
 # bound again. The scan_edges binary holds a process-wide fault, so its rows run one at a time
 cargo test -p shoal-core --lib -- walk::reads::tests a_record_off_a_boundary what_a_query_carries
 cargo test -p shoal --test scan_edges -- --test-threads 1
+# and what a paced walk's archive reads fault by where their buffers are freed (O169): E4's million archived kibibyte
+# partitions read four ways, an in-process walk dropping its pages on the test's thread, a client's scan keeping no row, one
+# in partitions and one in partitions on a one-shard node, every thread's faults and the device's scan busy time a MiB, and
+# `SHOAL_READ_FAULTS_TRACE` has `sudo -n bpftrace` count every fault in `handle_mm_fault`, a pin apart from a touch. Its
+# binary picks its allocator at its first allocation, mimalloc unless `SHOAL_READ_FAULTS_ALLOCATOR=system`. o169-lab.sh
+# runs it on europa in a unit, tmdb's node, the timers and the governor held and put back and reef.service never touched:
+# four rounds of mimalloc at its default purge delay against 100 ms, then a traced round of each
+SHOAL_READ_FAULTS_DIR=/optane/o169 SHOAL_READ_FAULTS_DEVICE=nvme1n1 SHOAL_READ_FAULTS_EXCLUDE_CORES=0,1,2,3,4,5,6,7,12,13,14,15 \
+    taskset -c 4-7,20-23 cargo test --release -p shoal --test read_faults -- --ignored --nocapture
+sh shoal-spike-scan/results/o169-lab.sh snapshot && sh shoal-spike-scan/results/o169-lab.sh build && sh shoal-spike-scan/results/o169-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/o169-lab.sh start   # one round of each side at a tenth, and a traced one; then start, status, verify
+python3 -I shoal-spike-scan/results/o169-report.py ../shoal-benchmarks/shoal-spike-scan/results/o169 > shoal-spike-scan/results/o169/report.md
 # a scan budget of at least the largest row a node admits (F135): the floor its request body bound and a row's slack of
 # 64 KiB (`Conf::scan_floor`), a default or a named budget under it raised, and the scan budget's waiting draws served in
 # turn, its head waiting past 250 ms up to `TURN_WAIT` (10 s) or until its page is given up (`Budget::in_turn`, item

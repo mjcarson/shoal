@@ -1,0 +1,246 @@
+#!/bin/sh
+# O169 on europa: what a paced walk's archive reads fault, by where their buffers are freed
+# (docs/src/appendix/optimizations.md, O169). Run from the repository root on europa:
+#
+#   sh shoal-spike-scan/results/o169-lab.sh snapshot    # europa's state, before anything
+#   sh shoal-spike-scan/results/o169-lab.sh build       # the measurement's binary, from the commit checked out
+#   sh shoal-spike-scan/results/o169-lab.sh check       # built, and the tree clean
+#   QUICK=1 sh shoal-spike-scan/results/o169-lab.sh start   # one round of both sides at a tenth, and a traced one
+#   sh shoal-spike-scan/results/o169-lab.sh start       # four rounds of both sides, then a traced round of each
+#   sh shoal-spike-scan/results/o169-lab.sh status | stop | verify
+#
+# Each run is one process of shoal/tests/read_faults.rs's `what_a_paced_walks_reads_fault`: E4's million
+# archived kibibyte partitions in sixteen hot tablets on the Optane, read four ways by nodes of four shards on
+# cores 8 to 11 (and one shard on core 8), the test's own threads on cpus 4-7 and 20-23. Side A runs mimalloc
+# at its default purge delay, side B at a deployed node's 100 ms (MIMALLOC_PURGE_DELAY). Rounds run A B, B A,
+# A B, B A; a traced round of each side follows, `sudo -n bpftrace` counting every fault, whose timings are
+# not used.
+#
+# The tmdb node, the maintenance timers and the governor are held for a run and put back on every way out;
+# every change is recorded in o169-host-changes.txt, which `verify` checks against the snapshot. reef.service
+# is never stopped, held or named, and no cpu of core 15 runs anything of this run. Never edit this file
+# while a run's unit runs: `start` runs a copy of it. Never touch /optane beyond /optane/o169, which a run
+# makes and removes.
+set -u
+
+REPO=$(pwd)
+LAB=${LAB:-target/lab/o169}
+# raw data goes to the sibling repository ../shoal-benchmarks at the same path (CLAUDE.md, "Benchmark data")
+OUT=${OUT:-../shoal-benchmarks/shoal-spike-scan/results/o169}
+case $LAB in /*) ;; *) LAB=$REPO/$LAB ;; esac
+case $OUT in /*) ;; *) OUT=$REPO/$OUT ;; esac
+BIN=$LAB/bin/read_faults
+SNAP=$LAB/snap
+CHANGES=$OUT/o169-host-changes.txt
+ROUNDS=${ROUNDS:-4}
+ROUND_FROM=${ROUND_FROM:-1}
+DIR=/optane/o169
+# the shards on cores 8 to 11, every other core kept off; the test's own threads apart from them and from
+# core 15, which reef's node holds
+EXCLUDE_CORES=0,1,2,3,4,5,6,7,12,13,14,15
+CLIENT_CPUS=4-7,20-23
+MIB=1024
+[ -n "${QUICK:-}" ] && { ROUNDS=1; MIB=102; }
+
+die() {
+    echo "o169-lab: $*" >&2
+    exit 1
+}
+
+# append a line to the record of what was changed on the host
+changed() {
+    echo "$(date -u +%FT%TZ) $*" >> "$CHANGES"
+}
+
+# ---------------------------------------------------------------------------------------------
+# europa's state, before and after
+
+snapshot_host() {
+    sn_dir="$SNAP/europa-$1"
+    mkdir -p "$sn_dir"
+    systemctl list-unit-files --state=enabled --no-legend --plain | awk '{print $1}' | sort > "$sn_dir/units-enabled.txt"
+    systemctl list-units --all --plain --no-legend 'shoal-*' 'reef*' | awk '{print $1, $3}' | sort > "$sn_dir/units-shoal.txt"
+    { ls -d /optane/o169* 2>/dev/null; ls /etc/sysctl.d | sort; } > "$sn_dir/paths.txt"
+    { cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; systemctl is-active shoal-tmdb reef; \
+        systemctl is-active e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; } > "$sn_dir/state.txt"
+}
+
+cmd_snapshot() {
+    snapshot_host before
+    echo "snapshot europa -> $SNAP/europa-before"
+}
+
+cmd_verify() {
+    snapshot_host after
+    if diff -r "$SNAP/europa-before" "$SNAP/europa-after" > "$SNAP/europa.diff"; then
+        echo "europa: identical to its snapshot"
+    else
+        echo "europa: differs from its snapshot:"; cat "$SNAP/europa.diff"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# europa held for a run, and put back
+
+hold() {
+    [ -s "$LAB/governor" ] || cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor > "$LAB/governor"
+    sudo systemctl stop shoal-tmdb e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer
+    while systemctl show -p ActiveState --value apt-daily.service apt-daily-upgrade.service | grep -qx -e active -e activating -e deactivating; do
+        sleep 10
+    done
+    sudo cpupower frequency-set -g performance > /dev/null
+    changed "europa: shoal-tmdb, e2scrub_all.timer, fstrim.timer, apt-daily.timer and apt-daily-upgrade.timer stopped; governor performance (was $(cat "$LAB/governor"))"
+}
+
+restore() {
+    if [ -s "$LAB/governor" ]; then
+        rs_was=$(cat "$LAB/governor")
+        sudo cpupower frequency-set -g "$rs_was" > /dev/null
+    else
+        rs_was="left as it is, since no hold recorded one"
+    fi
+    sudo systemctl start e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer shoal-tmdb
+    changed "europa: governor $rs_was; e2scrub_all.timer, fstrim.timer, apt-daily.timer, apt-daily-upgrade.timer and shoal-tmdb started"
+    rm -f "$LAB/governor"
+}
+
+# the Optane has room for a run's two tables, and the root is not near full
+roots_ok() {
+    ro_used=$(df --output=pcent /optane | tail -n 1 | tr -dc '0-9')
+    [ "${ro_used:-100}" -lt 85 ] || die "/optane is ${ro_used}% full"
+    ro_used=$(df --output=pcent / | tail -n 1 | tr -dc '0-9')
+    [ "${ro_used:-100}" -lt 96 ] || die "/ is ${ro_used}% full"
+}
+
+# ---------------------------------------------------------------------------------------------
+# the measurement's build
+
+cmd_build() {
+    # from a commit, never a tree with changes, so the binary is that commit's
+    [ -z "$(git -C "$REPO" status --porcelain --untracked-files=no)" ] || die "the tree has uncommitted changes"
+    bd_exe=$(cargo test --release -p shoal --test read_faults --no-run --message-format=json 2>/dev/null \
+        | python3 -I -c 'import json,sys
+for line in sys.stdin:
+    try: m = json.loads(line)
+    except ValueError: continue
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "read_faults" and m.get("executable"):
+        print(m["executable"])' | tail -n 1)
+    [ -x "$bd_exe" ] || die "the measurement did not build"
+    mkdir -p "$LAB/bin"
+    cp "$bd_exe" "$BIN"
+    { echo "commit $(git -C "$REPO" rev-parse HEAD)"; echo "sha256 $(sha256sum "$BIN" | cut -d' ' -f1)"; \
+        echo "built $(date -u +%FT%TZ)"; } > "$LAB/bin/build.txt"
+    cat "$LAB/bin/build.txt"
+}
+
+cmd_check() {
+    [ -x "$BIN" ] || die "build the measurement first: o169-lab.sh build"
+    grep -q "commit $(git -C "$REPO" rev-parse HEAD)" "$LAB/bin/build.txt" || die "the binary is not this commit's: build again"
+    cat "$LAB/bin/build.txt"
+}
+
+# ---------------------------------------------------------------------------------------------
+# the rounds
+
+# one process of the measurement: a side, a round, traced or not, its lines and log in a directory of its own
+run_side() {
+    rs_side=$1; rs_round=$2; rs_traced=$3
+    rs_tag=r$rs_round-$rs_side
+    [ -n "$rs_traced" ] && rs_tag=$rs_tag-traced
+    rs_dir=$OUT/runs/$rs_tag
+    [ -e "$rs_dir/lines.jsonl" ] && die "$rs_dir has lines already: move them aside first"
+    mkdir -p "$rs_dir"
+    roots_ok
+    case $rs_side in
+        A) rs_purge="" ;;
+        B) rs_purge=100 ;;
+    esac
+    echo "== $(date -u +%FT%TZ) $rs_tag (purge delay ${rs_purge:-mimalloc's default})"
+    env -u MIMALLOC_PURGE_DELAY ${rs_purge:+MIMALLOC_PURGE_DELAY=$rs_purge} \
+        SHOAL_READ_FAULTS_DIR="$DIR" SHOAL_READ_FAULTS_DEVICE="$DEVICE" SHOAL_READ_FAULTS_MIB="$MIB" \
+        SHOAL_READ_FAULTS_ROUND="$rs_round" SHOAL_READ_FAULTS_SIDE="$rs_side" SHOAL_READ_FAULTS_EXCLUDE_CORES="$EXCLUDE_CORES" \
+        SHOAL_READ_FAULTS_OUT="$rs_dir/lines.jsonl" ${rs_traced:+SHOAL_READ_FAULTS_TRACE=1} \
+        taskset -c "$CLIENT_CPUS" "$BIN" --ignored --nocapture --exact what_a_paced_walks_reads_fault > "$rs_dir/run.log" 2>&1 \
+        || die "$rs_tag failed: $rs_dir/run.log"
+    grep '^|' "$rs_dir/run.log"
+    rm -rf "${DIR:?}"/.tmp*
+}
+
+cmd_run() {
+    cmd_check
+    # the device /optane is on, whose reads each arm counts
+    DEVICE=$(lsblk -no PKNAME "$(findmnt -no SOURCE /optane)")
+    [ -n "$DEVICE" ] || die "no device found under /optane"
+    mkdir -p "$OUT/runs" "$(dirname "$CHANGES")"
+    cp "$LAB/bin/build.txt" "$OUT/build.txt"
+    sudo mkdir -p "$DIR" && sudo chown "$(id -un):$(id -gn)" "$DIR"
+    changed "europa: $DIR made"
+    hold
+    trap 'sudo rm -rf "$DIR"; changed "europa: $DIR removed"; restore' EXIT
+    trap 'exit 143' INT TERM
+    rn_round=$ROUND_FROM
+    while [ "$rn_round" -lt $((ROUND_FROM + ROUNDS)) ]; do
+        # A B in an odd round, B A in an even one
+        if [ $((rn_round % 2)) -eq 1 ]; then rn_order="A B"; else rn_order="B A"; fi
+        for rn_side in $rn_order; do
+            run_side "$rn_side" "$rn_round" ""
+        done
+        rn_round=$((rn_round + 1))
+    done
+    # a traced round of each side, apart from the timed ones
+    for rn_side in A B; do
+        run_side "$rn_side" "$rn_round" traced
+    done
+    echo "== $(date -u +%FT%TZ) every round done"
+}
+
+# ---------------------------------------------------------------------------------------------
+# a run in a unit of its own
+
+cmd_start() {
+    mkdir -p "$LAB/run"
+    cp "$0" "$LAB/run/o169-lab.sh"
+    sudo systemd-run --unit=o169-lab --collect -p User="$(id -un)" -p Group="$(id -gn)" \
+        -p KillMode=mixed -p TimeoutStopSec=600 -p RefuseManualStop=yes -p LimitNOFILE=524288 -p LimitMEMLOCK=infinity \
+        -p WorkingDirectory="$REPO" --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
+        --setenv=LAB="$LAB" --setenv=OUT="$OUT" --setenv=ROUNDS="$ROUNDS" --setenv=ROUND_FROM="$ROUND_FROM" \
+        --setenv=QUICK="${QUICK:-}" \
+        sh -c "exec sh $LAB/run/o169-lab.sh run >> $LAB/run/o169-lab.log 2>&1"
+    echo "started o169-lab; tail -f $LAB/run/o169-lab.log"
+}
+
+cmd_status() {
+    systemctl status o169-lab --no-pager 2>/dev/null | head -n 5
+    tail -n 12 "$LAB/run/o169-lab.log" 2>/dev/null
+}
+
+cmd_stop() {
+    sp_main=$(systemctl show o169-lab -p MainPID --value)
+    [ -n "$sp_main" ] && [ "$sp_main" != 0 ] || die "o169-lab is not running"
+    # the script, then what it runs, so its trap puts the host back once they exit
+    kill -TERM "$sp_main"
+    for sp_child in $(pgrep -P "$sp_main"); do
+        for sp_run in $sp_child $(pgrep -P "$sp_child"); do
+            kill -INT "$sp_run" 2>/dev/null
+        done
+    done
+    sp_tries=0
+    while [ "$(systemctl show o169-lab -p ActiveState --value)" != inactive ]; do
+        sp_tries=$((sp_tries + 1))
+        [ "$sp_tries" -gt 120 ] && die "o169-lab did not stop in ten minutes"
+        sleep 5
+    done
+    echo "o169-lab stopped"
+}
+
+case ${1:-} in
+    snapshot) cmd_snapshot ;;
+    build) cmd_build ;;
+    check) cmd_check ;;
+    start) cmd_start ;;
+    run) cmd_run ;;
+    status) cmd_status ;;
+    stop) cmd_stop ;;
+    verify) cmd_verify ;;
+    *) die "snapshot | build | check | start | status | stop | verify" ;;
+esac
