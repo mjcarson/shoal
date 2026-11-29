@@ -637,6 +637,24 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
         *self = fragment;
     }
 
+    /// Fold every record after this partition's base over it in one pass: its pieces in sort order,
+    /// then its fragments oldest first, as [`IntentReadSupport::fold`] folds each one
+    ///
+    /// A partition in many records is walked once for all of them, where a fold a record walked the
+    /// whole partition at each, so a merge's load of a partition in 945 records walked it about 470
+    /// times ([item 474](../../../../docs/src/appendix/resolved/pieces-folded-in-one-pass.md)). The default folds them one at a time, which is one pass for a type that
+    /// folds by replacing itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `later` - The records after the base, deserialized, in the order a fold takes them
+    fn fold_all(&mut self, later: Vec<Self>) {
+        // each in turn, the newest last
+        for record in later {
+            self.fold(record);
+        }
+    }
+
     /// Get the partition key for a specific intent
     fn partition_key_and_intent(read: &ReadResult) -> Result<(u64, Self::Intent), ServerError>
     where

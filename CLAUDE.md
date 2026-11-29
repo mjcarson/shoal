@@ -1705,6 +1705,9 @@ cargo test -p shoal --test bounded_records
 # wire 23 is activated (`ArchiveMap::base_records`). The page's rows, the gate's, the cut's, and two rows of their own
 cargo test -p shoal-core --lib -- fs::index::page:: a_map_packs_pieces_only_once_its_gate_allows a_partition_is_archived_in_bounded_records
 cargo test -p shoal --test bounded_records -- a_partition_past_128_records_keeps_its_bound a_cluster_packs_pieces_only_once_its_wire_is_activated
+# and a merge folds a chain's records over its base in one pass (`IntentReadSupport::fold_all`), and a join builds its
+# tree once: a fold a record walked the whole partition at each, about 470 times for 945 records (Resolved #474)
+cargo test -p shoal-core --lib -- a_merges_fold_of_its_pieces_walks_its_rows_once a_chain_folded_in_one_pass
 PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/i375 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 \
     taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
 # a walked record handed out from its read buffer (F134, O162): every walk reads its archives into heap buffers its page

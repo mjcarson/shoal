@@ -951,6 +951,13 @@ impl<R: ShoalUnsortedTable> PartitionSupport for UnsortedPartition<R> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many rows this thread's recounts of sorted partitions walked, for the tests that hold a fold
+    /// to a walk of its rows (item 474)
+    pub(crate) static RECOUNTED_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A partition that can contain multiple sorted rows
 ///
 /// Not `DeepSizeOf`, since its sort key need not be: it keeps its own size as its rows change,
@@ -1058,6 +1065,9 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     /// where the tree was rebuilt from two copies and by the tests that pin the deltas.
     #[must_use]
     pub fn recounted(&self) -> usize {
+        // every row a recount walks, counted for the tests that hold a fold to one walk (item 474)
+        #[cfg(test)]
+        RECOUNTED_ROWS.with(|rows| rows.set(rows.get() + self.rows.len() as u64));
         let heap: usize = self
             .rows
             .iter()
@@ -1567,24 +1577,44 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     ///
     /// * `fragment` - The fragment, as `IntentReadSupport::fragment` built it
     pub fn fold_fragment(&mut self, fragment: Self) {
-        // every row the fragment wrote replaces ours and every delete removes ours
-        for (sort, row) in fragment.rows {
-            match row {
-                MaybeRow::Row(row) => {
-                    self.rows.insert(sort, MaybeRow::Row(row));
-                }
-                MaybeRow::Tombstone => {
-                    self.rows.remove(&sort);
+        // one fragment is a fold of one
+        self.fold_fragments(vec![fragment]);
+    }
+
+    /// Fold several records over this partition in one pass, oldest first: each one's rows as
+    /// [`SortedPartition::fold_fragment`] folds them, then the tombstones dropped and the size
+    /// recounted once for them all
+    ///
+    /// A merge's load folds a partition's pieces, then its fragments, over its base. A fold a record
+    /// dropped the tombstones and recounted the whole partition at each, so a partition in 945
+    /// records was walked about 470 times
+    /// ([item 474](../../../../docs/src/appendix/resolved/pieces-folded-in-one-pass.md)). Folding
+    /// them together leaves what folding them in turn left: a later row replaces an earlier one at its
+    /// key, a later tombstone removes it, and no tombstone survives.
+    ///
+    /// # Arguments
+    ///
+    /// * `fragments` - The records, its pieces in sort order and then its fragments oldest first
+    pub fn fold_fragments(&mut self, fragments: Vec<Self>) {
+        // every row each wrote replaces ours and every delete removes ours, oldest first
+        for fragment in fragments {
+            for (sort, row) in fragment.rows {
+                match row {
+                    MaybeRow::Row(row) => {
+                        self.rows.insert(sort, MaybeRow::Row(row));
+                    }
+                    MaybeRow::Tombstone => {
+                        self.rows.remove(&sort);
+                    }
                 }
             }
         }
         // a base from disk holds no tombstones and a fold leaves none
         self.rows.retain(|_, row| matches!(row, MaybeRow::Row(_)));
         self.tombstones = 0;
-        // the size is the live entries', recounted as a merge from disk does
+        // the size is the live entries', recounted once as a merge from disk does
         self.recount();
     }
-
     /// Drop every tombstone in this partition and return how many were dropped
     ///
     /// A tombstone shadows a row that may still be in an archive, so this may only
@@ -1826,17 +1856,22 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         let mut pieces = pieces.into_iter();
         // the first record is the partition as far as it goes
         let mut partition = pieces.next()?;
-        let mut joined = false;
-        for mut piece in pieces {
-            // every row of a later record sorts after every row before it
-            partition.rows.append(&mut piece.rows);
+        let mut later = pieces.peekable();
+        // a partition of one record is that record
+        if later.peek().is_none() {
+            return Some(partition);
+        }
+        // every row of a later record sorts after every row before it, so the rows in record order are
+        // the partition's in sort order, and its tree is built from them once: a `BTreeMap::append` a
+        // record built the whole tree again at each (item 474)
+        let mut rows: Vec<(T::Sort, MaybeRow<T>)> = std::mem::take(&mut partition.rows).into_iter().collect();
+        for piece in later {
+            rows.extend(piece.rows);
             partition.tombstones += piece.tombstones;
-            joined = true;
         }
+        partition.rows = rows.into_iter().collect();
         // what the partition holds now is counted once from its rows
-        if joined {
-            partition.recount();
-        }
+        partition.recount();
         Some(partition)
     }
 }
@@ -3117,6 +3152,47 @@ mod tests {
                 // and archiving the fold changes none of it
                 assert_eq!(live(&round_trip(&chained)), expected);
             }
+        }
+    }
+
+    /// A chain's fragments folded over its base in one pass leave what folding them in turn leaves and
+    /// what applying every batch whole leaves: rows overwritten, deleted, and deleted and written again
+    /// across the fragments, none of their tombstones left, its size its live rows'
+    /// ([item 474](../../../../docs/src/appendix/resolved/pieces-folded-in-one-pass.md))
+    #[test]
+    fn a_chain_folded_in_one_pass_holds_what_it_does_folded_in_turn() {
+        for seed in 1..200u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            // the oracle and the base, as the fold in turn above has them
+            let mut whole: HashMap<u64, SortedPartition<TestRow>> = HashMap::new();
+            let mut stats = RecoveryStats::default();
+            let first = made_up_batch(&mut state, 0);
+            let mut base_map: HashMap<u64, SortedPartition<TestRow>> = HashMap::new();
+            SortedPartition::<TestRow>::apply_intents(&mut base_map, 0, clone_batch(&first), &mut stats);
+            SortedPartition::<TestRow>::apply_intents(&mut whole, 0, first, &mut stats);
+            let base = base_map.get(&0).expect("a base");
+            let mut in_turn = round_trip(base);
+            let mut in_one = round_trip(base);
+            // eight fragments, each archived and read back, folded in turn and kept for one pass
+            let mut later = Vec::new();
+            for batch in 1..9 {
+                let intents = made_up_batch(&mut state, batch);
+                let fragment = match SortedPartition::<TestRow>::fragment(0, clone_batch(&intents), usize::MAX) {
+                    Ok(fragment) => fragment,
+                    Err(_) => panic!("a batch of inserts and deletes was handed back"),
+                };
+                SortedPartition::<TestRow>::apply_intents(&mut whole, 0, intents, &mut stats);
+                IntentReadSupport::fold(&mut in_turn, round_trip(&fragment));
+                later.push(round_trip(&fragment));
+            }
+            IntentReadSupport::fold_all(&mut in_one, later);
+            let expected = whole.get(&0).map(live).unwrap_or_default();
+            assert_eq!(live(&in_one), expected, "seed {seed}");
+            assert_eq!(live(&in_one), live(&in_turn), "seed {seed}");
+            assert_eq!(in_one.tombstones, 0);
+            assert!(in_one.rows.values().all(|row| matches!(row, MaybeRow::Row(_))));
+            assert_eq!(in_one.size, in_turn.size, "seed {seed}");
+            assert_eq!(in_one.size, in_one.recounted(), "seed {seed}");
         }
     }
 
@@ -5060,6 +5136,28 @@ mod tests {
             partition.insert(written(&format!("k{row:06}"), &"x".repeat(size)));
         }
         partition
+    }
+
+    #[test]
+    /// A merge's load of a partition in pieces walks its rows a bounded number of times, however many
+    /// pieces it is in: folding each piece over the base recounted the whole partition, so a partition in
+    /// 945 records was walked about 470 times (item 474)
+    fn a_merges_fold_of_its_pieces_walks_its_rows_once() {
+        // 6,000 rows cut into about 300 pieces, as a merge reads a partition past 128 records (O164)
+        let mut state = 474u64;
+        let partition = made_up_partition(&mut state, 6000);
+        let rows = partition.rows.len() as u64;
+        let target = super::PartitionSupport::size(&partition).div_ceil(300);
+        let mut pieces = partition.split_records(target).into_iter();
+        let mut merged = pieces.next().expect("a base");
+        let later: Vec<_> = pieces.collect();
+        assert!(later.len() > 200, "{} pieces", later.len());
+        // folded as the merge's load folds them, every row walked counted
+        super::RECOUNTED_ROWS.with(|counted| counted.set(0));
+        IntentReadSupport::fold_all(&mut merged, later);
+        let walked = super::RECOUNTED_ROWS.with(std::cell::Cell::get);
+        assert_eq!(merged.rows.len() as u64, rows, "every row folded");
+        assert!(walked <= 2 * rows, "folding the pieces walked {walked} rows of a partition of {rows}");
     }
 
     #[test]

@@ -110,7 +110,7 @@ intent for more, and the job sets the chain with `set_chain` once the records ar
 | The sweep (`read_known`, `keep_named`) | Keeps every archive a piece lies in |
 | A get's load | `read_loadable` hands the loader `PartitionRead::Pieces`. The table validates each record once and holds them as `ValidatedPieces`, read in place. A partition in pieces with fragments over it is folded and held `Loaded`, as F61 holds a chain |
 | `get` and `exists` in place | Walk the pieces in order for every row or a range, and seek a named key in the record that holds it |
-| A write to it | Deserializes every piece and joins them (`SortedPartition::join`) |
+| A write to it | Deserializes every piece and joins them (`SortedPartition::join`), its tree built once ([item 474](../appendix/resolved/pieces-folded-in-one-pass.md)) |
 | A standalone start's replay, a snapshot cut, a scrub's cut, an export | Fold it into one partition, as they fold a chain, so the snapshot and backup formats are unchanged |
 | A scan's or a driver's page, archived alone | Reads each record alone, verified apart and none folded (`read_records_from`). It folds one record a step with `walk_fold` and hands each out as a piece of the walked partition (`fold_apart`) |
 | The same, with fragments over it | Validates each record in a step of its own, and folds the fragments over the base and pieces through `DiskRows`, 64 KiB at a time ([F127](folds-in-steps.md)) |
@@ -223,6 +223,10 @@ whole first.
   fragments the partition had.
 - **`ValidatedPieces` is never empty**, and each of its records was validated by
   `ValidatedArchive::new`.
+- **A fold of a chain is one pass over its partition** (`IntentReadSupport::fold_all`), and a join builds its
+  tree once. A loop of `fold` over a chain's records walks the whole partition once a record, so a merge of a
+  partition in hundreds of pieces walked it hundreds of times
+  ([item 474](../appendix/resolved/pieces-folded-in-one-pass.md)).
 
 ## Performance
 

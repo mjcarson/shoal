@@ -530,10 +530,13 @@ where
 {
     // the base, deserialized
     let mut partition = <T as RkyvSupport>::deserialize(<T as RkyvSupport>::access(base)?)?;
-    // each fragment folded over it, oldest first
+    // every piece and fragment folded over it in one pass, oldest last, so a partition in many
+    // records is walked once (item 474)
+    let mut later = Vec::with_capacity(fragments.len());
     for fragment in fragments {
-        partition.fold(<T as RkyvSupport>::deserialize(<T as RkyvSupport>::access(fragment)?)?);
+        later.push(<T as RkyvSupport>::deserialize(<T as RkyvSupport>::access(fragment)?)?);
     }
+    partition.fold_all(later);
     // archived again as one partition
     Ok(<T as RkyvSupport>::serialize(&partition)?)
 }
@@ -1014,11 +1017,14 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             let archived = <T as RkyvSupport>::access(&base)?;
             // deserialize this partition
             let mut deserialized = <T as RkyvSupport>::deserialize(archived)?;
-            // and fold its pieces and its chain over it, so it is written whole and the chain ends
+            // and fold its pieces and its chain over it in one pass, so it is written whole, the chain
+            // ends, and a partition in many records is walked once (item 474)
+            let mut later = Vec::with_capacity(fragments.len());
             for fragment in &fragments {
                 let archived = <T as RkyvSupport>::access(fragment)?;
-                deserialized.fold(<T as RkyvSupport>::deserialize(archived)?);
+                later.push(<T as RkyvSupport>::deserialize(archived)?);
             }
+            deserialized.fold_all(later);
             // add this deserialized partition to our loaded partition map
             self.loaded.insert(partition, deserialized);
         }

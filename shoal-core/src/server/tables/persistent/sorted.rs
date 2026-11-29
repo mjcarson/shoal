@@ -3903,6 +3903,16 @@ where
         self.fold_fragment(fragment);
     }
 
+    /// Fold every record after this partition's base over it in one pass, its rows walked once for
+    /// them all ([item 474](../../../../docs/src/appendix/resolved/pieces-folded-in-one-pass.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `later` - Its pieces in sort order, then its fragments oldest first
+    fn fold_all(&mut self, later: Vec<Self>) {
+        self.fold_fragments(later);
+    }
+
     /// A sorted partition is cut into records once it passes a record's bound
     const CUTS_RECORDS: bool = true;
 
