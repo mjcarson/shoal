@@ -279,12 +279,59 @@ nodes:
       what: "Measured, not taken: on the lab's 970 EVOs a FUA write costs twice a write and a flush, so the WAL keeps its `fdatasync`."
   - id: "O163"
     title: "O163 A partition refused only once it is read"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused"]
     description:
       why: "A resident or overlaid partition the scan budget cannot hold is still encoded, or read and folded, before each refusal, and asks of it raise the cell's insert p99 on its shard."
-      what: "A partition's size, known from its charge or its map, is judged against the whole budget before its first read or step, so one that cannot fit is refused at once."
-      details: "Since Resolved #374 an archived partition is refused before it is read, and item 377's fix makes the rest moot; until then it is worth taking for resident and overlaid ones."
+      what: "A planned partition is judged after its first encode step by what that piece projects its page will hold, and an overlay's archive before it is read, so one the budget cannot hold is refused for one step's work."
+      details: "Since Resolved #374 an archived partition is refused before it is read. Applied 2026-11-28 (`57bc024e`, its timing corrected in `d0eaf766`): the user chose the first piece's projection over the charge alone, which counts node slots and runs 5 to 25% over the encoded bytes. Item 377 stays open: such a row is still refused, now for one step's work."
+    acceptance:
+      - unit: { text: "A partition's first piece projects what its page will hold of it, by that piece's own bytes over its own count, with an overlay's archive read and its copy beside it", test: "shoal-core/src/server/tables/walk.rs::draws_tests::a_first_piece_projects_its_partitions_hold", status: met }
+      - integration: { text: "A resident sorted partition the scan budget cannot hold is refused `ResponseTooLarge` by its key after one encode step an ask, never encoded whole first", test: "shoal/tests/scan_edges.rs::a_resident_partition_past_the_budget_is_refused_at_its_first_step", status: met }
+      - integration: { text: "An overlay whose archive and the fold's copies cannot fit is refused before its archive is read", test: "shoal/tests/scan_edges.rs::an_overlay_past_the_budget_is_refused_before_its_archive_is_read", status: met }
+      - integration: { text: "A resident sorted partition the budget holds is still handed out whole", test: "shoal/tests/scan_edges.rs::a_resident_partition_the_budget_holds_is_served_whole", status: met }
+      - perf: { text: "A resident 15 MiB partition past a four-shard node's budget is refused within a millisecond, where the base took 156 ms (refusal-ms)", metric: refusal-ms, at-most: 1 }
+      - perf: { text: "The cell's insert p99 on the partition's shard beside back-to-back asks of it, against the cell alone, is under the base's lowest round, 2.64× (cell-insert-p99-ratio)", metric: cell-insert-p99-ratio, at-most: 2.64 }
+      - feature: { text: "The before and after is recorded on O163's entry, in process on europa beside the cell, four rounds a side", test: "shoal-spike-scan/results/o163/report.md", status: met }
+    performance:
+      note: "`scan_edges::what_a_refusal_past_the_budget_costs` on europa (Ryzen 9 7945HX, `performance`, cpus 12 to 15, the Optane's XFS), a standalone node of four shards and a 32 MiB scan budget. The tree before (`3d6318c6`) against O163 (`d0eaf766`), four rounds a side in the order A B B A A B B A, release builds; a run's refusal time is the median of its five asks, and each figure the sides' median with the range of the runs. The cell is half gets and half inserts of kibibyte rows, four in flight on the partition's executor, 20 s alone and 20 s beside back-to-back asks. Record: `shoal-spike-scan/results/o163/report.md`."
+      metrics:
+        - name: Resident 15 MiB partition, refused after
+          key: refusal-ms
+          unit: ms
+          better: lower
+          before: [156, 156, 156]
+          after: [0.075, 0.0723, 0.0767]
+        - name: Resident 8 MiB partition, refused after
+          key: refusal-8mib-ms
+          unit: ms
+          better: lower
+          before: [82.6, 82.5, 82.6]
+          after: [0.0783, 0.0765, 0.0836]
+        - name: Overlaid 17 MiB partition, refused after
+          key: refusal-overlaid-ms
+          unit: ms
+          better: lower
+          before: [177, 177, 177]
+          after: [0.0536, 0.0523, 0.0541]
+        - name: Resident 15 MiB partition, encode steps an ask
+          key: refusal-steps
+          better: lower
+          before: [262, 261, 262]
+          after: [1, 1, 1]
+        - name: Cell's insert p99 beside the asks, against alone
+          key: cell-insert-p99-ratio
+          unit: "×"
+          better: lower
+          before: [2.70, 2.64, 2.94]
+          after: [1.30, 1.25, 1.34]
+        - name: Cell's get p99 beside the asks, against alone
+          key: cell-get-p99-ratio
+          unit: "×"
+          better: lower
+          before: [1.47, 1.41, 1.73]
+          after: [1.28, 1.21, 1.35]
   - id: "I375"
     title: "Item 375: a page of 64 MiB delays a get past 1 ms once a page"
     docs: ["../../../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page"]

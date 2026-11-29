@@ -6093,7 +6093,7 @@ of four with its range:
 
 | | |
 | --- | --- |
-| **Rank** | ~~**any time**, optional, and **moot once M24 lands**: M24 splits a sorted partition across pages and keeps a scan budget of at least the largest row, so nothing is left to refuse for size ([X19's decisions](../future-work/scans/the-edges.md#what-it-says-for-the-design)).~~ Found by [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2 (2026-11-07). The floor is built ([F135](../features/scan-budget-floor.md), 2026-11-08) and holds a row once, so a resident or overlaid row past half the budget is still refused and ~~still~~ was encoded or read first ([item 377](known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)): this stays worth taking for those until item 377 is fixed. **Built** (2026-11-28), to be measured below: a planned partition in pieces is judged after its first encode step by what that piece projects its page will hold, every step after it by what its parts' copies alone would take, and an overlay's archive read is drawn with the fold's copies before it is read |
+| **Rank** | ~~**any time**, optional, and **moot once M24 lands**: M24 splits a sorted partition across pages and keeps a scan budget of at least the largest row, so nothing is left to refuse for size ([X19's decisions](../future-work/scans/the-edges.md#what-it-says-for-the-design)).~~ Found by [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2 (2026-11-07). The floor is built ([F135](../features/scan-budget-floor.md), 2026-11-08) and holds a row once, so a resident or overlaid row past half the budget is still refused and ~~still~~ was encoded or read first ([item 377](known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)): this stays worth taking for those until item 377 is fixed. ~~**Built** (2026-11-28), to be measured below~~ **Applied** (2026-11-28, measured in process on europa below): a planned partition in pieces is judged after its first encode step by what that piece projects its page will hold, every step after it by what its parts' copies alone would take, and an overlay's archive read is drawn with the fold's copies before it is read. Each refusal X19's E2 met takes one step, 0.05 to 0.08 ms where it took 83 to 177 ms, and the cell's insert p99 beside back-to-back asks of one is 1.30 times its p99 alone where it was 2.70 |
 | **Impact** | Measured, by X19 on europa in process: a resident 15 MiB sorted partition, past what a four-shard node's budget holds beside its encode steps' parts, was refused `ResponseTooLarge` after 226 ms of encode steps at every ask, and back-to-back asks of it raised the cell's insert p99 on its shard 2.8 times its p99 alone, more than any page that was served. An overlaid 17 MiB partition is read and folded for 259 ms before it is refused. Since [Resolved #370](resolved/scan-partition-past-its-budget.md) a page's draw is judged by what it would hold, but a resident partition's holding is known only as its steps encode it. ~~An archived 17 MiB partition is read whole before its merge's draw is refused, 178 ms~~: since [Resolved #374](resolved/scan-draws-held-and-waited.md) a wave draws a partition's copy with its read, so an archived one past the budget is refused before it is read |
 | **Difficulty** | S. A partition's size is known before it is read or encoded: an overlay's archived records from the map, a resident one's bytes from its charge. Judging those against the whole budget before the first read or step would refuse it at once |
 | **Depends on** | nothing |
@@ -6127,6 +6127,34 @@ an ask, where the tree before took 75 (`left: 75, right: 1` on `3d6318c6`); an o
 to read the archive first; and a resident 0.75 MiB partition is still handed out whole. An unsorted row is
 copied once by its step and never folded, so none of this judges it. Item 377 stays open: such a row is
 still refused, for one step's work now rather than its whole encoding.
+
+**Measured** (2026-11-28) in process on europa, as the Benchmark row asks: `scan_edges::what_a_refusal_past_the_budget_costs`,
+X19's E2 rebuilt as a test. The node is standalone, four shards, a 32 MiB scan budget and every row resident, its
+storage on the Optane (XFS), the whole process on cpus 12 to 15 under the `performance` governor, the tmdb node
+stopped. Three partitions of kibibyte rows are archived by two starts: two rewritten whole over their archives,
+X19's resident, and one with 16 rows over its archive unread, X19's overlaid. Each is asked five times. The
+reference cell's mixture, half gets and half inserts, four in flight on the 15 MiB partition's executor, runs
+20 s alone and 20 s beside back-to-back asks of it. The tree before (`3d6318c6`, the test copied in) ran against
+O163 (`d0eaf766`), four rounds a side in the order A B B A A B B A, release builds one after the other. Each figure
+is the sides' median with the range of the runs; every difference below is disjoint:
+
+| Figure | Before | After |
+| --- | --- | --- |
+| Resident 8 MiB, refused after | 82.6 ms [82.5, 82.6], 139 encode steps | 0.078 ms [0.077, 0.084], 1 step |
+| Resident 15 MiB, refused after | 156 ms [156, 156], 262 encode steps | 0.075 ms [0.072, 0.077], 1 step |
+| Overlaid 17 MiB, refused after | 177 ms [177, 177], 1 step and its archive's read | 0.054 ms [0.052, 0.054], 1 step |
+| Cell's insert p99 beside the asks, against alone | 2.70× [2.64, 2.94] | 1.30× [1.25, 1.34] |
+| Cell's get p99 beside the asks, against alone | 1.47× [1.41, 1.73] | 1.28× [1.21, 1.35] |
+| Asks of the 15 MiB partition in 20 s | 128 | 227,000 [221,000, 231,000] |
+
+The cell alone is the same on both sides, an insert p99 of 589 µs [537, 595] before and 572 [557, 580] after,
+a get's 112 and 112. X19's spike measured the insert ratio at 2.81 times. O163's asks come about 1,800 times as
+often, each a step of its shard's loop, and still cost the cell under half what the tree before's did.
+
+A first run archived its partitions by one start. That start replayed what its logs still held into memory, over
+the archive of what they had compacted, so its overlaid partition was about 8,300 resident rows over a 9,100-row
+archive, not X19's state. The test was corrected and both sides run again. The record, both runs' data and the
+first run's set apart are `shoal-spike-scan/results/o163/report.md`, its data in `../shoal-benchmarks` at that path.
 
 ### O164. A partition past 128 bounded records is cut into 128 larger ones
 
