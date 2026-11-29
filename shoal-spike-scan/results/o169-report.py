@@ -17,6 +17,10 @@ import sys
 # the arms in the order the record reads them, and the sides
 ARMS = ["walk", "kept-none", "partitions", "partitions-1"]
 SIDES = {"A": "mimalloc's default purge delay", "B": "a purge delay of 100 ms"}
+PACES = {
+    "product": "the product's pace, its ceiling of 100 MiB a second holding the Optane",
+    "share": "the ceiling lifted, the device's share of busy time holding it, as it held E4",
+}
 MIB = float(1 << 20)
 
 
@@ -79,9 +83,13 @@ def load(root):
     return timed, traced_lines
 
 
-def values(lines, side, arm, take):
-    """A figure's values over the rounds of one arm and side"""
-    return [take(line) for line in lines if line.get("side") == side and line.get("arm") == arm]
+def values(lines, side, arm, take, pace):
+    """A figure's values over the rounds of one arm, side and pace"""
+    return [
+        take(line)
+        for line in lines
+        if line.get("side") == side and line.get("arm") == arm and line.get("pace", "product") == pace
+    ]
 
 
 def summary(vals):
@@ -116,52 +124,58 @@ def main():
     rounds = sorted({line.get("round") for line in timed})
     print(f"# O169's figures\n\nTimed rounds: {len(rounds)} ({', '.join(str(r) for r in rounds)}). "
           f"A figure is the median of the rounds with its range in brackets.\n")
-    for side, label in SIDES.items():
-        print(f"## Side {side}: {label}\n")
-        print("| Figure | " + " | ".join(ARMS) + " |")
-        print("| --- |" + " ---: |" * len(ARMS))
-        for title, take in FIGURES:
-            cells = [summary(values(timed, side, arm, take)) for arm in ARMS]
-            print(f"| {title} | " + " | ".join(cells) + " |")
-        print()
-        print("Each arm against `kept-none`, its buffers freed by the shard's merge (ratio of medians, ranges):\n")
-        print("| Figure | " + " | ".join(arm for arm in ARMS if arm != "kept-none") + " |")
-        print("| --- |" + " --- |" * (len(ARMS) - 1))
-        for title, take in FIGURES[:9]:
-            base = values(timed, side, "kept-none", take)
-            cells = []
-            for arm in ARMS:
-                if arm == "kept-none":
-                    continue
-                arm_vals = values(timed, side, arm, take)
-                cells.append(f"{ratio(arm_vals, base)}, {disjoint(arm_vals, base)}")
-            print(f"| {title} | " + " | ".join(cells) + " |")
-        print()
-    print("## Side B against side A, each arm (ratio of medians, ranges)\n")
-    print("| Figure | " + " | ".join(ARMS) + " |")
-    print("| --- |" + " --- |" * len(ARMS))
-    for title, take in FIGURES[:9]:
-        cells = []
-        for arm in ARMS:
-            a, b = values(timed, "A", arm, take), values(timed, "B", arm, take)
-            cells.append(f"{ratio(b, a)}, {disjoint(b, a)}")
-        print(f"| {title} | " + " | ".join(cells) + " |")
-    print()
-    if traced_lines:
-        print("## The traced rounds: every fault in `handle_mm_fault`, a pin (no registers) apart from a touch\n")
-        print("One round a side; its timings are the tracer's as much as the arm's, and are not compared.\n")
+    for pace, pace_label in PACES.items():
+        if not any(line.get("pace", "product") == pace for line in timed):
+            continue
+        print(f"## At {pace_label}\n")
         for side, label in SIDES.items():
             print(f"### Side {side}: {label}\n")
             print("| Figure | " + " | ".join(ARMS) + " |")
             print("| --- |" + " ---: |" * len(ARMS))
-            for title, take in TRACED:
-                cells = []
-                for arm in ARMS:
-                    vals = values(traced_lines, side, arm, take)
-                    cells.append(f"{statistics.median(vals):.4g}" if vals else "-")
+            for title, take in FIGURES:
+                cells = [summary(values(timed, side, arm, take, pace)) for arm in ARMS]
                 print(f"| {title} | " + " | ".join(cells) + " |")
             print()
-
+            print("Each arm against `kept-none`, its buffers freed by the shard's merge (ratio of medians, ranges):\n")
+            print("| Figure | " + " | ".join(arm for arm in ARMS if arm != "kept-none") + " |")
+            print("| --- |" + " --- |" * (len(ARMS) - 1))
+            for title, take in FIGURES[:9]:
+                base = values(timed, side, "kept-none", take, pace)
+                cells = []
+                for arm in ARMS:
+                    if arm == "kept-none":
+                        continue
+                    arm_vals = values(timed, side, arm, take, pace)
+                    cells.append(f"{ratio(arm_vals, base)}, {disjoint(arm_vals, base)}")
+                print(f"| {title} | " + " | ".join(cells) + " |")
+            print()
+        print("### Side B against side A, each arm (ratio of medians, ranges)\n")
+        print("| Figure | " + " | ".join(ARMS) + " |")
+        print("| --- |" + " --- |" * len(ARMS))
+        for title, take in FIGURES[:9]:
+            cells = []
+            for arm in ARMS:
+                a, b = values(timed, "A", arm, take, pace), values(timed, "B", arm, take, pace)
+                cells.append(f"{ratio(b, a)}, {disjoint(b, a)}")
+            print(f"| {title} | " + " | ".join(cells) + " |")
+        print()
+    if traced_lines:
+        print("## The traced rounds: every fault in `handle_mm_fault`, a pin (no registers) apart from a touch\n")
+        print("One round a side; its timings are the tracer's as much as the arm's, and are not compared.\n")
+        for pace, pace_label in PACES.items():
+            if not any(line.get("pace", "product") == pace for line in traced_lines):
+                continue
+            for side, label in SIDES.items():
+                print(f"### Side {side}, at {pace_label}\n")
+                print("| Figure | " + " | ".join(ARMS) + " |")
+                print("| --- |" + " ---: |" * len(ARMS))
+                for title, take in TRACED:
+                    cells = []
+                    for arm in ARMS:
+                        vals = values(traced_lines, side, arm, take, pace)
+                        cells.append(f"{statistics.median(vals):.4g}" if vals else "-")
+                    print(f"| {title} | " + " | ".join(cells) + " |")
+                print()
 
 if __name__ == "__main__":
     main()

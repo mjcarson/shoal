@@ -17,13 +17,20 @@ process four ways, each on a node started fresh so its device's cost a byte is l
 | `partitions` | On the connection's executor once the body is written: another shard's whenever the page was routed, three in four with four shards |
 | `partitions-1` | On the one shard's own thread once the body is written: held until written, freed where it was allocated |
 
+Each arm runs at two paces, every node started fresh: `product`, the product's scan settings, and `share`, the ceiling
+and the trickle lifted to 4 GiB a second so the device's share of busy time (75 ms a second) holds the scan. The second
+was added after the quick round (2026-11-29, a tenth of the table), which found every arm held by the 100 MiB a second
+ceiling at the product's pace, 1.05 to 1.06 s each, where X19's E4 was held by the device's share; at the share a read
+longer in flight is a slower scan, as it was in E4.
+
 Side A runs mimalloc at its default purge delay (10 ms), side B at a deployed node's 100 ms. Four timed rounds
-alternate the sides (A B, B A, A B, B A) and the arms' order; one traced round a side follows.
+alternate the sides (A B, B A, A B, B A) and the arms' and paces' order; one traced round a side follows.
 
 ## Predictions
 
 1. **`walk` is busier a MiB than `kept-none`, disjoint, on side A**, by 2 to 5%, as X19's E4 found its pace waits
-   2.5% longer. Its pace waits a MiB rise with it.
+   2.5% longer. At the share its walk is as much longer; at the product's pace no arm's time moves, the ceiling
+   holding them all (the quick round's finding).
 2. **`walk`'s shards take more minor faults a MiB than `kept-none`'s**, about one a 4 KiB page of the buffers it
    reads, so on the order of 200 to 256 more a MiB, since a buffer freed on another thread is not reused by the
    shard's heap and its next read takes fresh pages.

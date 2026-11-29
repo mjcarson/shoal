@@ -11,7 +11,8 @@
 #
 # Each run is one process of shoal/tests/read_faults.rs's `what_a_paced_walks_reads_fault`: E4's million
 # archived kibibyte partitions in sixteen hot tablets on the Optane, read four ways by nodes of four shards on
-# cores 8 to 11 (and one shard on core 8), the test's own threads on cpus 4-7 and 20-23. Side A runs mimalloc
+# cores 8 to 11 (and one shard on core 8), the test's own threads on cpus 4-7 and 20-23, each at the product's pace
+# and with its ceiling lifted so the device's share of busy time holds it, as it held X19's E4. Side A runs mimalloc
 # at its default purge delay, side B at a deployed node's 100 ms (MIMALLOC_PURGE_DELAY). Rounds run A B, B A,
 # A B, B A; a traced round of each side follows, `sudo -n bpftrace` counting every fault, whose timings are
 # not used.

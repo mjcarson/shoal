@@ -24,7 +24,9 @@
 //! (1024: a million kibibyte partitions in sixteen hot tablets, E4's), `SHOAL_READ_FAULTS_ROUND`'s
 //! parity orders the arms, `SHOAL_READ_FAULTS_EXCLUDE_CORES` places the shards (a `taskset` does not:
 //! an executor pins itself where its conf says), `SHOAL_READ_FAULTS_DEVICE` names the device whose
-//! reads are counted, `SHOAL_READ_FAULTS_OUT` a file each arm's JSON line is appended to, and
+//! reads are counted, `SHOAL_READ_FAULTS_PACES` the paces each arm runs at (`product`, the product's,
+//! which meets the Optane at its ceiling, and `share`, the ceiling lifted so the device's share of busy
+//! time holds a scan, as it held E4's), `SHOAL_READ_FAULTS_OUT` a file each arm's JSON line is appended to, and
 //! `SHOAL_READ_FAULTS_SIDE` a label it carries. `SHOAL_READ_FAULTS_TRACE` has `sudo -n bpftrace`
 //! count every fault this process takes in `handle_mm_fault`, by thread, a pin by `get_user_pages`
 //! (no registers) apart from a touch, with the time each took; a traced run's timings are not used.
@@ -33,7 +35,7 @@ use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use serde_json::{json, Value};
 use shoal::client::Shoal;
-use shoal::server::conf::Conf;
+use shoal::server::conf::{Conf, Scans};
 use shoal::server::shard::walk::WalkAsk;
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::{tablet_of, TABLET_COUNT};
@@ -429,17 +431,23 @@ fn walks(pool: &ShoalPool<FaultDb>) -> ScanFigures {
     figures
 }
 
-/// A node's configuration over a directory: its shards, its memory, a deployed node's archive map
-/// and its shards placed where the run names
+/// A node's configuration over a directory: its shards, its memory, its scans' pace, a deployed node's
+/// archive map and its shards placed where the run names
 ///
 /// # Arguments
 ///
 /// * `dir` - Its storage
 /// * `cores` - Its shards
 /// * `memory` - Its memory
-fn conf(dir: &tempfile::TempDir, cores: usize, memory: usize) -> Conf {
+/// * `pace` - `product`, the product's pace, which a scan of the Optane meets at its ceiling of 100 MiB a
+///   second, or `share`, the ceiling and the trickle lifted so its device's share of busy time (75 ms a
+///   second) holds it, as it held X19's E4, and a read longer in flight is a slower scan
+fn conf(dir: &tempfile::TempDir, cores: usize, memory: usize, pace: &str) -> Conf {
     // the test conf's storage under the directory, with a deployed node's map rather than a test's
     let mut conf = utils::build_config(dir);
+    if pace == "share" {
+        conf.scans = Scans::default().ceiling(4 << 30).trickle(4 << 30);
+    }
     conf.storage.default.filesystem.map = ArchiveMapConf::default();
     conf.resources.cores = Some(cores);
     conf.resources.memory = memory;
@@ -501,8 +509,9 @@ fn hot_tablets() -> Vec<u16> {
     (0..HOT).map(|at| u16::try_from(at * (TABLET_COUNT / HOT) + 7).expect("a tablet")).collect()
 }
 
-/// Write a node's rows, every hot tablet's in turn, a bundle of 500 at a time, and settle them archived:
-/// a start at a byte of memory archives and evicts every row, so each arm's node reads them from disk
+/// Write a node's rows, every hot tablet's at once, a bundle of 500 at a time each, and settle them
+/// archived: a start at a byte of memory archives and evicts every row, again until a measuring node's
+/// first page of a hot tablet reads nothing resident, so each arm's node reads them from disk
 ///
 /// # Arguments
 ///
@@ -510,34 +519,59 @@ fn hot_tablets() -> Vec<u16> {
 /// * `cores` - Its shards
 /// * `rows_a_tablet` - Each hot tablet's rows
 async fn load(dir: &tempfile::TempDir, cores: usize, rows_a_tablet: usize) -> Result<u64, TestError> {
-    // the rows, written by a node with room for them
-    let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, MEASURE_MEMORY)).await?;
+    // the ids first, each tablet's sampled after the one before's
     let mut from = 0u64;
-    let mut written = 0u64;
+    let mut tablets = Vec::new();
     for tablet in hot_tablets() {
         let ids = ids_in_tablet(usize::from(tablet), rows_a_tablet, from);
         from = ids.last().copied().unwrap_or(from) + 1;
-        for chunk in ids.chunks(500) {
-            let mut bundle = client.query();
-            for id in chunk {
-                bundle = bundle.add(Dense { id: *id, kind: 0, body: body(*id) });
-            }
-            let mut answers = client.send(bundle).await?;
-            while let Some(answer) = answers.next().await? {
-                assert!(answer.error().is_none(), "a write failed");
-            }
-        }
-        written += ids.len() as u64;
+        tablets.push(ids);
     }
+    let written: u64 = tablets.iter().map(|ids| ids.len() as u64).sum();
+    // the rows, written by a node with room for them, every tablet's bundles in turn beside the others'
+    let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, MEASURE_MEMORY, "product")).await?;
+    let writers = tablets.iter().map(|ids| {
+        let client = &client;
+        async move {
+            for chunk in ids.chunks(500) {
+                let mut bundle = client.query();
+                for id in chunk {
+                    bundle = bundle.add(Dense { id: *id, kind: 0, body: body(*id) });
+                }
+                let mut answers = client.send(bundle).await?;
+                while let Some(answer) = answers.next().await? {
+                    assert!(answer.error().is_none(), "a write failed");
+                }
+            }
+            Ok::<(), TestError>(())
+        }
+    });
+    futures::future::try_join_all(writers).await?;
     pool.exit()?;
     drop(client);
-    // archived: a start that archives and evicts what it replays, given time for its merges
-    let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, 1)).await?;
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    pool.exit()?;
-    drop(client);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    Ok(written)
+    // archived: a start that archives and evicts what it replays, given time for its merges, until a
+    // measuring node's first page of a hot tablet holds nothing resident
+    for _ in 0..5 {
+        let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, 1, "product")).await?;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        pool.exit()?;
+        drop(client);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, MEASURE_MEMORY, "product")).await?;
+        let mut ask = WalkAsk::tablet(TableId::of("Dense"), hot_tablets()[0]).as_scan();
+        ask.limit = PAGE_LIMIT;
+        ask.max_bytes = PAGE_BYTES;
+        let page = pool.ask_walk(ask)?.to_async().recv().await.expect("a page's answer");
+        let archived = matches!(&page, Ok(page) if page.resident == 0 && page.archived > 0);
+        drop(page);
+        pool.exit()?;
+        drop(client);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if archived {
+            return Ok(written);
+        }
+    }
+    panic!("the rows were still resident after five starts at a byte of memory");
 }
 
 /// What one arm's read of the table came to on the test's side
@@ -645,15 +679,16 @@ async fn scan(client: &Shoal<FaultDbClient>, partitions: bool) -> Result<Read, T
 /// # Arguments
 ///
 /// * `arm` - The arm
+/// * `pace` - The scans' pace, `product` or `share`
 /// * `dir` - The node's storage
 /// * `cores` - Its shards
 /// * `rows` - The rows the table holds
-async fn arm(arm: &str, dir: &tempfile::TempDir, cores: usize, rows: u64) -> Result<Value, TestError> {
+async fn arm(arm: &str, pace: &str, dir: &tempfile::TempDir, cores: usize, rows: u64) -> Result<Value, TestError> {
     // a fresh node, so its device's cost a byte is its own read's
-    let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, MEASURE_MEMORY)).await?;
+    let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, MEASURE_MEMORY, pace)).await?;
     let device = std::env::var("SHOAL_READ_FAULTS_DEVICE").ok();
     // its faults traced from here, if the run asks, its probes attached before the read
-    let tracer = Tracer::start(dir.path(), arm);
+    let tracer = Tracer::start(dir.path(), &format!("{arm}-{pace}"));
     let before = walks(&pool);
     let threads_before = threads();
     let read_before = device_read_bytes(device.as_deref());
@@ -684,6 +719,7 @@ async fn arm(arm: &str, dir: &tempfile::TempDir, cores: usize, rows: u64) -> Res
         .collect();
     let mut line = json!({
         "arm": arm,
+        "pace": pace,
         "cores": cores,
         "took_ms": took.as_secs_f64() * 1e3,
         "rows": read.rows,
@@ -713,7 +749,7 @@ async fn arm(arm: &str, dir: &tempfile::TempDir, cores: usize, rows: u64) -> Res
     #[allow(clippy::cast_precision_loss)]
     let per = |figure: u64| figure as f64 / mebibytes;
     println!(
-        "| {arm} | {:.2} | {:.0} | {:.0} | {:.0} | {:.1} | {} |",
+        "| {arm} | {pace} | {:.2} | {:.0} | {:.0} | {:.0} | {:.1} | {} |",
         took.as_secs_f64(),
         mebibytes,
         per(line["busy_us"].as_u64().unwrap_or(0)),
@@ -744,8 +780,16 @@ async fn what_a_paced_walks_reads_fault() -> Result<(), TestError> {
         .map(|arm| arm.trim().to_owned())
         .filter(|arm| !arm.is_empty())
         .collect();
+    // the paces each arm runs at, the product's and its device's share alone
+    let mut paces: Vec<String> = std::env::var("SHOAL_READ_FAULTS_PACES")
+        .unwrap_or_else(|_| "product,share".to_owned())
+        .split(',')
+        .map(|pace| pace.trim().to_owned())
+        .filter(|pace| !pace.is_empty())
+        .collect();
     if round % 2 == 0 {
         arms.reverse();
+        paces.reverse();
     }
     // kibibyte rows, the table's mebibytes over the hot tablets
     let rows_a_tablet = (mebibytes * 1024 / HOT).max(1);
@@ -759,15 +803,17 @@ async fn what_a_paced_walks_reads_fault() -> Result<(), TestError> {
     } else {
         None
     };
-    println!("| Arm | Seconds | MiB read | Busy, µs a MiB | Pace waits, µs a MiB | Shards' minor faults a MiB | Scan pages |");
-    println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("| Arm | Pace | Seconds | MiB read | Busy, µs a MiB | Pace waits, µs a MiB | Shards' minor faults a MiB | Scan pages |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
     let mut lines = Vec::new();
-    for name in &arms {
-        let (dir, cores) = match (name.as_str(), &single) {
-            ("partitions-1", Some(single)) => (single, 1),
-            _ => (&dir, 4),
-        };
-        lines.push(arm(name, dir, cores, rows).await?);
+    for pace in &paces {
+        for name in &arms {
+            let (dir, cores) = match (name.as_str(), &single) {
+                ("partitions-1", Some(single)) => (single, 1),
+                _ => (&dir, 4),
+            };
+            lines.push(arm(name, pace, dir, cores, rows).await?);
+        }
     }
     let allocator = if choice() == SYSTEM { "system" } else { "mimalloc" };
     let purge = std::env::var("MIMALLOC_PURGE_DELAY").unwrap_or_default();
