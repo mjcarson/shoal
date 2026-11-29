@@ -151,7 +151,8 @@ arm with a new id, which belongs to a change of its own, not to this fix.
   finds out. Keying the cache on what the bench links would need the build the cache exists to
   avoid.
 - **No micro arm reads a sorted partition in pieces.** F133 is measured by its own ignored timing,
-  `the_longest_hold_a_scan_page_makes_on_its_shard`.
+  ~~`the_longest_hold_a_scan_page_makes_on_its_shard`~~ `page_holds::what_a_large_partitions_page_holds_its_shard_for`
+  since [Resolved #375](page-hold-was-a-shared-cpu.md).
 - **`shoal/benches/wire.rs` warns of an unused import** (`Response as ShoalResponse`) in every
   build. That warning is not this item's.
 

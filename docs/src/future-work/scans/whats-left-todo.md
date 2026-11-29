@@ -1370,11 +1370,15 @@ sorted partition holds.
 was found by the same run: a paced walk that hands every row out is 2% slower on F134. Its reads spend longer in
 flight, and the device-time pace charges that time. Fresh heap pages faulted in for each read are the first
 suspect. It is optional, and is to be attributed first.
-[Item 375](../../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page)
-was found by F133's timing: a page of a 64 MiB partition in bounded records still delays a get on its shard past
-a millisecond about once a page, at most 2.7 ms, unchanged by a smaller bound. It is to be attributed first; M24's
-split ~~and O162 each cut~~ cuts the fresh memory a page holds, the first suspect. O162, built as F134, halved that
-memory, and the tail stayed as it was (2026-11-08). It waits on no gate.
+Item 375 was found by F133's timing: a page of a 64 MiB partition in bounded records still delays a get on its shard past
+a millisecond about once a page, at most 2.7 ms, unchanged by a smaller bound. ~~It is to be attributed first; M24's
+split and O162 each cut the fresh memory a page holds, the first suspect. O162, built as F134, halved that
+memory, and the tail stayed as it was (2026-11-08). It waits on no gate.~~ Attributed (2026-11-29,
+[Resolved #375](../../appendix/resolved/page-hold-was-a-shared-cpu.md)): each such get was the shard waiting for its
+cpu, cpu 16 on europa, behind another process's thread, and with the shard on a core of its own none passed 1 ms.
+It found [item 471](../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page),
+a page's merge polls past 100 µs, and [item 472](../../appendix/known-issues.md#472-a-taskset-on-an-in-process-timing-places-none-of-its-nodes-shards),
+a `taskset` that places no shard. Neither waits on a gate.
 [Item 377](../../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)
 and [item 378](../../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan)
 were found building [F135](../../features/scan-budget-floor.md) (2026-11-08). The floor holds a row once, the user's

@@ -66,7 +66,7 @@ use crate::server::scans::{OwedPage, PageWatch};
 use crate::server::faults;
 use crate::server::step_clock::{PolledCpu, StepPolls, StepTime};
 use crate::server::steps::Steps;
-use crate::shared::protocol::stats::{StepKind, WalkClassFigures, STEP_BOUNDS_US};
+use crate::shared::protocol::stats::{PollHolds, StepKind, WalkClassFigures, STEP_BOUNDS_US};
 use crate::server::tables::walk::aggregate::AggregateBody;
 use crate::server::tables::walk::rows::RowsBody;
 use crate::server::tables::walk::{NamedKeys, PartitionBody, WalkedPartition, PACED_BOUND};
@@ -739,9 +739,10 @@ pub struct Scanned {
     pub principal: ScanPrincipal,
     /// The scan it was of, whose place goes back with it too (item 446)
     pub scan: Uuid,
-    /// The page's task's own cpu across its polls, in nanoseconds
-    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
-    pub cpu_ns: u64,
+    /// The page's task's polls: their own cpu ([F157](../../../../docs/src/features/scan-cpu-by-part.md)),
+    /// and those past each bound by the wall with the longest
+    /// ([Resolved #375](../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+    pub holds: PollHolds,
     /// What an ordered page's task counted of itself: its index's steps, and whether it was a page of
     /// entries, which no walk counts; none for any other page
     /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
@@ -2599,8 +2600,9 @@ where
         let spawned = glommio::spawn_local_into(
             async move {
                 // the task's own cpu read across its polls alone, its waits for its walks never
-                // counted as its work (F157), and what an ordered page counted of itself (item 450)
-                let ((outcome, ordered), cpu_ns) = PolledCpu::new(Box::pin(task.run())).await;
+                // counted as its work (F157), its polls by the wall (item 375), and what an ordered
+                // page counted of itself (item 450)
+                let ((outcome, ordered), holds) = PolledCpu::new(Box::pin(task.run())).await;
                 let _ = loop_tx
                     .send(ServerMsg::Scanned(Box::new(Scanned {
                         reply,
@@ -2608,7 +2610,7 @@ where
                         watch,
                         principal,
                         scan,
-                        cpu_ns,
+                        holds,
                         ordered,
                     })))
                     .await;
@@ -3032,8 +3034,9 @@ where
     #[instrument(name = "Shard::handle_scanned", skip_all)]
     pub(super) fn handle_scanned(&mut self, scanned: Scanned) {
         self.walks.pages = self.walks.pages.saturating_sub(1);
-        // what its task spent on this shard's cpu, whatever the page came to (F157)
-        self.walks.count_task_cpu(scanned.cpu_ns);
+        // what its task spent on this shard's cpu, whatever the page came to (F157), and how long its
+        // polls held it (item 375)
+        self.walks.count_task(&scanned.holds);
         // an ordered page's index steps, whatever it came to, since each held this shard's core (item 450)
         if let Some(ordered) = scanned.ordered.as_deref() {
             self.walks.count_index_steps(&ordered.steps);

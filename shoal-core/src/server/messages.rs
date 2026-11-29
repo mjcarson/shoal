@@ -1200,9 +1200,10 @@ where
         outcome: Result<crate::server::tables::walk::WalkRows, crate::server::ServerError>,
         /// How long they took
         read: std::time::Duration,
-        /// The page's merge's own cpu across its polls, in nanoseconds, its readers' apart
-        /// ([F157](../../../docs/src/features/scan-cpu-by-part.md))
-        cpu_ns: u64,
+        /// The page's merge's polls: their own cpu, its readers' apart
+        /// ([F157](../../../docs/src/features/scan-cpu-by-part.md)), and those past each bound by the
+        /// wall with the longest ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+        holds: crate::shared::protocol::stats::PollHolds,
     },
     ReplicationVerb {
         /// What to do

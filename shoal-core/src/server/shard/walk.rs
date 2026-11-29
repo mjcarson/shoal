@@ -75,7 +75,7 @@ use crate::shared::protocol::admin::{
 };
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{
-    CaptureParts, ScanFigures, StepKind, StepSample, WalkClassFigures, STEP_BOUNDS_US,
+    CaptureParts, PollHolds, ScanFigures, StepKind, StepSample, WalkClassFigures, STEP_BOUNDS_US,
 };
 use crate::shared::stripes::StripeRow;
 use shoal_channel::KeptReceiver;
@@ -1052,15 +1052,18 @@ impl Walks {
     }
 
     /// Count a scan page's task's own cpu on this shard
-    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
+    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md)), and its polls that held it past
+    /// each bound by the wall ([Resolved #375](../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
     ///
     /// # Arguments
     ///
-    /// * `cpu_ns` - What the task spent across its polls, in nanoseconds
-    pub(super) fn count_task_cpu(&mut self, cpu_ns: u64) {
+    /// * `holds` - What the task's polls spent and held
+    pub(super) fn count_task(&mut self, holds: &PollHolds) {
         // only a scan's pages have a task of their own
         let figures = &mut self.figures.scan;
-        figures.task_cpu_ns = figures.task_cpu_ns.saturating_add(cpu_ns);
+        figures.task_cpu_ns = figures.task_cpu_ns.saturating_add(holds.cpu_ns);
+        // and its polls that held the shard past a bound by the wall (item 375)
+        figures.polls.tasks.held(holds);
     }
 
     /// Count an ordered page's index steps among this shard's scan steps, each hold of its core a step of
@@ -2203,14 +2206,15 @@ where
                 .await;
                 let started = Instant::now();
                 // the merge's own cpu read across its polls alone, so its waits for reads, credit
-                // and encode steps are never counted as its work (F157)
-                let (outcome, cpu_ns) = PolledCpu::new(Box::pin(pending.finish(steps, draws, pace))).await;
+                // and encode steps are never counted as its work (F157), and its polls by the wall
+                // (item 375)
+                let (outcome, holds) = PolledCpu::new(Box::pin(pending.finish(steps, draws, pace))).await;
                 let _ = loop_tx
                     .send(ServerMsg::Walked {
                         call: id,
                         outcome,
                         read: started.elapsed(),
-                        cpu_ns,
+                        holds,
                     })
                     .await;
             },
@@ -2459,23 +2463,27 @@ where
     /// * `id` - The page's number
     /// * `outcome` - What its reads came to
     /// * `read` - How long they took
-    /// * `cpu_ns` - Its merge's own cpu, in nanoseconds (F157)
+    /// * `holds` - Its merge's polls: their own cpu (F157), and those past each bound by the wall
+    ///   with the longest (item 375)
     #[instrument(name = "Shard::handle_walked", skip(self, outcome), err(Debug))]
     pub(super) async fn handle_walked(
         &mut self,
         id: u64,
         outcome: Result<WalkRows, ServerError>,
         read: Duration,
-        cpu_ns: u64,
+        holds: PollHolds,
     ) -> Result<(), ServerError> {
         // a page nobody is waiting on any more has nothing to answer
         let Some(flight) = self.walks.flight.remove(&id) else {
             return Ok(());
         };
-        // what its merge and its readers spent on this shard's cpu, whatever the page came to (F157)
-        let readers_ns = outcome.as_ref().map_or(0, |rows| rows.reader_cpu_ns);
+        // what its merge and its readers spent on this shard's cpu, whatever the page came to (F157),
+        // and every poll of either that held it past a bound by the wall (item 375)
+        let readers = outcome.as_ref().map_or_else(|_| PollHolds::default(), |rows| rows.reader_holds);
         let figures = self.walks.class_figures(flight.ask.class);
-        figures.merge_cpu_ns = figures.merge_cpu_ns.saturating_add(cpu_ns).saturating_add(readers_ns);
+        figures.merge_cpu_ns = figures.merge_cpu_ns.saturating_add(holds.cpu_ns).saturating_add(readers.cpu_ns);
+        figures.polls.merges.held(&holds);
+        figures.polls.readers.held(&readers);
         // the copy checked before what the reads came to: a page whose copy began an install or
         // was quarantined while it read is refused whatever they found, since they may have met
         // the install's files, and nothing it read is taken as a fault of the copy as it is now

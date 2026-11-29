@@ -1689,11 +1689,18 @@ taskset -c 12 cargo test --release -p shoal --test partition_bodies -- --ignored
 # large sorted partitions as bounded records (F133): a merge writes a sorted partition past `max_record_bytes` (1 MiB)
 # as a base and the pieces its rows continue in, a page folds one record a step, a get reads the pieces in place.
 # The index page's slot and the map's intents, a `Chain` intent's bytes pinned; cutting and reading in place;
-# a server's round trip, an archive pass and a scan's page; and the ignored timing of item 373 before and after
+# a server's round trip, an archive pass and a scan's page; and the ignored timing of item 373 before and after, ~~in
+# bounded_records~~ since Resolved #375 `page_holds`, a binary that picks its allocator at its first allocation
+# (SHOAL_PAGE_HOLD_ALLOCATOR=system|mimalloc), places its shard (PAGE_HOLD_EXCLUDE_CORES: a `taskset` places only the
+# test's own threads, and a one-shard node on europa lands on cpu 16, beside the tmdb node's object executor, item 472)
+# and sets every get past 1 ms beside what the shard's thread did over it: on its cpu, waiting for it or asleep, its
+# faults, and under PAGE_HOLD_TRACE the thread that held its cpu, from `sudo -n bpftrace` probes naming the shard alone.
+# PAGE_HOLD_PATHS (walk,client), PAGE_HOLD_SIZES, PAGE_HOLD_BOUNDS (KiB) and PAGE_HOLD_KEEP name its arms
 cargo test -p shoal-core --lib -- fs::index::page:: a_logged_chain_is_the_bytes a_partition_in_pieces \
     a_partition_is_cut_into_records a_partition_is_archived_in_bounded_records an_archive_only_the_log_names_is_kept
 cargo test -p shoal --test bounded_records
-cargo test --release -p shoal --test bounded_records -- --ignored --nocapture the_longest_hold
+PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/i375 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 \
+    taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
 # a walked record handed out from its read buffer (F134, O162): every walk reads its archives into heap buffers its page
 # carries across threads (`read_run_shared`, `read_record_shared`, the fork's `read_into_at`), a record whose every row is
 # live handed out where its read put it (`RecordBytes`), and a page drawing its reads in whole blocks and copy room only
@@ -1951,6 +1958,11 @@ python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/f1
 cargo test -p shoal-core --lib step_clock
 cargo test -p shoal-proto --lib a_pages_own_cpu_is_its_shards_summed
 cargo test -p shoal --test scans a_scans_pages_count_their_merges_and_tasks_own_cpu
+# and since Resolved #375 each poll's wall too, read where its cpu always was: a class's `polls` counts, by part (`merges`,
+# `readers`, `tasks`), the polls past 100 µs, 1 ms and 10 ms and the longest; `faults::stretch_page_polls` lengthens a
+# merge's or a reader's poll, process wide, so the row is in scan_encodes' serial binary
+cargo test -p shoal-proto --lib a_pages_long_polls_are_counted_by_the_wall
+cargo test -p shoal --test scan_encodes a_pages_long_polls_off_its_loop_are_counted
 SHOAL_SCAN_CPU_DIR=/optane/f157 taskset -c 12-15 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture \
     where_a_scans_cpu_lands
 # a bucket's listing (M26: F158, F159): a scan page of kind 2 naming a bucket's id, admitted by `scan` on the bucket, its

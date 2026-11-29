@@ -54,7 +54,10 @@ with the intervals overlapping, on titan, hyperion and europa. And:
 
 - no eviction pass caused by memory (`Resident`) during the scan, read from F104's counters
   ([F104](../../features/memory-in-a-capture.md));
-- no step of a scan on a shard's loop longer than 100 µs;
+- no step of a scan on a shard's loop longer than 100 µs. A page's merge, its readers and its task hold the
+  same thread from the scan queue. Since [Resolved #375](../../appendix/resolved/page-hold-was-a-shared-cpu.md)
+  their polls are counted by the wall too (`WalkClassFigures::polls`), and merges past 100 µs are
+  [item 471](../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page);
 - no change in how long a small answer waits in a connection's outbox;
 - the scan's own rate, MiB/s and partitions a second a node, reported beside it, so the price of the
   ceiling is a number too.

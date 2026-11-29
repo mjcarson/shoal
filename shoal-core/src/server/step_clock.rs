@@ -52,7 +52,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::shared::protocol::stats::{CapturePart, CaptureParts, KernelEvents, StepSample, STEP_BOUNDS_US};
+use crate::shared::protocol::stats::{CapturePart, CaptureParts, KernelEvents, PollHolds, StepSample, STEP_BOUNDS_US};
 
 /// The cpu time the calling thread has spent since it began, in nanoseconds, or none if the kernel
 /// would not say
@@ -232,17 +232,20 @@ impl StepTime {
     }
 }
 
-/// Poll a future once and say how much of its thread's own cpu the poll took, in nanoseconds
+/// Poll a future once and say how long the poll held its thread by the wall and how much of its
+/// thread's own cpu it took, in nanoseconds
 ///
 /// The cpu is read after the wall at the start and before it at the end, so its interval lies
 /// inside the wall's, and it is clamped besides; a poll whose thread's cpu could not be read counts
-/// its wall, as a [`StepClock`] does, so a poll is never taken for less than it may have held.
+/// its wall, as a [`StepClock`] does, so a poll is never taken for less than it may have held. The
+/// wall was always read at both ends; since [Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md)
+/// it is said too, so a long poll costs its count a comparison and no clock.
 ///
 /// # Arguments
 ///
 /// * `inner` - The future
 /// * `context` - The poll's context
-fn poll_timed<F: Future + Unpin>(inner: &mut F, context: &mut Context<'_>) -> (Poll<F::Output>, u64) {
+fn poll_timed<F: Future + Unpin>(inner: &mut F, context: &mut Context<'_>) -> (Poll<F::Output>, PollTime) {
     // the wall first, so the cpu's interval lies inside the wall's
     let wall = Instant::now();
     let began = thread_cpu_ns();
@@ -255,11 +258,22 @@ fn poll_timed<F: Future + Unpin>(inner: &mut F, context: &mut Context<'_>) -> (P
         (Some(began), Some(ended)) => ended.saturating_sub(began).min(wall_ns),
         _ => wall_ns,
     };
-    (polled, cpu_ns)
+    (polled, PollTime { wall_ns, cpu_ns })
 }
 
-/// A future whose own cpu is summed across its polls, and said beside its output
-/// ([F157](../../../docs/src/features/scan-cpu-by-part.md))
+/// How long one poll of a future held its thread by the wall, and its thread's own cpu in it
+/// ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PollTime {
+    /// The poll's wall, in nanoseconds
+    pub wall_ns: u64,
+    /// Its thread's own cpu, never past its wall, in nanoseconds
+    pub cpu_ns: u64,
+}
+
+/// A future whose own cpu is summed across its polls, and said beside its output with the polls that
+/// held its thread past each bound by the wall
+/// ([F157](../../../docs/src/features/scan-cpu-by-part.md), [Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
 ///
 /// Its waits are never counted: between two polls it holds no clock, so what its thread did then,
 /// another task's work or nothing, is not its own.
@@ -267,27 +281,31 @@ fn poll_timed<F: Future + Unpin>(inner: &mut F, context: &mut Context<'_>) -> (P
 pub struct PolledCpu<F> {
     /// The future
     inner: F,
-    /// Its own cpu so far, in nanoseconds
-    cpu_ns: u64,
+    /// Its polls so far: their own cpu, those past each bound and the longest
+    holds: PollHolds,
 }
 
 impl<F: Future + Unpin> PolledCpu<F> {
-    /// Time a future's own cpu
+    /// Time a future's own cpu and its polls
     ///
     /// # Arguments
     ///
     /// * `inner` - The future, boxed if it is not `Unpin`
     #[must_use]
     pub fn new(inner: F) -> Self {
-        PolledCpu { inner, cpu_ns: 0 }
+        PolledCpu {
+            inner,
+            holds: PollHolds::default(),
+        }
     }
 }
 
 impl<F: Future + Unpin> Future for PolledCpu<F> {
-    /// The future's output, and its own cpu across every poll in nanoseconds
-    type Output = (F::Output, u64);
+    /// The future's output, and what its polls held its thread for: their own cpu, those past each
+    /// bound by the wall and the longest
+    type Output = (F::Output, PollHolds);
 
-    /// Poll the future, its cpu read around the poll alone
+    /// Poll the future, its clocks read around the poll alone
     ///
     /// # Arguments
     ///
@@ -295,43 +313,43 @@ impl<F: Future + Unpin> Future for PolledCpu<F> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         // nothing in it is pinned in place: the inner future is Unpin
         let this = self.get_mut();
-        let (polled, cpu_ns) = poll_timed(&mut this.inner, context);
-        this.cpu_ns = this.cpu_ns.saturating_add(cpu_ns);
+        let (polled, time) = poll_timed(&mut this.inner, context);
+        this.holds.count(time.wall_ns, time.cpu_ns);
         match polled {
-            Poll::Ready(output) => Poll::Ready((output, this.cpu_ns)),
+            Poll::Ready(output) => Poll::Ready((output, this.holds)),
             Poll::Pending => Poll::Pending,
         }
     }
 }
 
-/// A future whose own cpu is handed to a count at every poll, so what it took is counted even if it
-/// is dropped before it ends, as a page's wave reader is when its page ends
-/// ([F157](../../../docs/src/features/scan-cpu-by-part.md))
+/// A future each of whose polls, its wall and its own cpu, is handed to a count as it ends, so what
+/// it took is counted even if it is dropped before it ends, as a page's wave reader is when its page
+/// ends ([F157](../../../docs/src/features/scan-cpu-by-part.md), [Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
 pub struct CountedCpu<F, C> {
     /// The future
     inner: F,
-    /// What each poll's own cpu is handed to, in nanoseconds
+    /// What each poll's time is handed to
     count: C,
 }
 
-impl<F: Future + Unpin, C: FnMut(u64) + Unpin> CountedCpu<F, C> {
-    /// Count a future's own cpu as it is polled
+impl<F: Future + Unpin, C: FnMut(PollTime) + Unpin> CountedCpu<F, C> {
+    /// Count a future's polls as it is polled
     ///
     /// # Arguments
     ///
     /// * `inner` - The future, boxed if it is not `Unpin`
-    /// * `count` - What each poll's own cpu is handed to
+    /// * `count` - What each poll's time is handed to
     #[must_use]
     pub fn new(inner: F, count: C) -> Self {
         CountedCpu { inner, count }
     }
 }
 
-impl<F: Future + Unpin, C: FnMut(u64) + Unpin> Future for CountedCpu<F, C> {
+impl<F: Future + Unpin, C: FnMut(PollTime) + Unpin> Future for CountedCpu<F, C> {
     /// The future's output
     type Output = F::Output;
 
-    /// Poll the future, its cpu read around the poll alone and handed to the count
+    /// Poll the future, its clocks read around the poll alone and handed to the count
     ///
     /// # Arguments
     ///
@@ -339,8 +357,8 @@ impl<F: Future + Unpin, C: FnMut(u64) + Unpin> Future for CountedCpu<F, C> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         // nothing in it is pinned in place: the inner future and the count are Unpin
         let this = self.get_mut();
-        let (polled, cpu_ns) = poll_timed(&mut this.inner, context);
-        (this.count)(cpu_ns);
+        let (polled, time) = poll_timed(&mut this.inner, context);
+        (this.count)(time);
         polled
     }
 }
@@ -616,12 +634,18 @@ mod tests {
                     spin_cpu(2_000_000);
                     7
                 }));
-                let (output, cpu_ns) = timed.await;
+                let (output, holds) = timed.await;
+                let cpu_ns = holds.cpu_ns;
                 other.await;
                 assert_eq!(output, 7);
                 // its 5 ms and the clocks' own reads, never the other task's 10 ms nor its wait
                 assert!(cpu_ns >= 5_000_000, "5 ms of its own counted {cpu_ns} ns");
                 assert!(cpu_ns < 8_000_000, "5 ms of its own beside 10 ms of another's counted {cpu_ns} ns");
+                // both of its polls past 100 µs and 1 ms by the wall, its longest its 3 ms and never its
+                // 20 ms wait, which no poll holds (item 375)
+                assert!(holds.past[0] >= 2 && holds.past[1] >= 2, "{holds:?}");
+                assert!(holds.longest_ns >= 3_000_000, "{holds:?}");
+                assert!(holds.longest_ns < 20_000_000, "a poll held the wait: {holds:?}");
                 // a counted future dropped at its wait has its first poll's cpu counted already
                 let counted = std::rc::Rc::new(std::cell::Cell::new(0u64));
                 let sink = counted.clone();
@@ -630,7 +654,7 @@ mod tests {
                         spin_cpu(2_000_000);
                         glommio::timer::sleep(Duration::from_secs(60)).await;
                     }),
-                    move |nanos| sink.set(sink.get() + nanos),
+                    move |time: super::PollTime| sink.set(sink.get() + time.cpu_ns),
                 ));
                 glommio::timer::sleep(Duration::from_millis(5)).await;
                 drop(dropped);

@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use super::manifest::MOST_RUNS;
 use super::merge::{StepCosts, Unit, CHECK_ENTRIES};
 use super::{OrderIndex, OrderRefusal, Probe, RangeRead, Through, MAX_COVER, MAX_KEY, STEP};
-use crate::server::step_clock::{thread_cpu_ns, CountedCpu};
+use crate::server::step_clock::{thread_cpu_ns, CountedCpu, PollTime};
 
 /// A temp dir on a filesystem that reads directly, which `/tmp` usually does not
 fn test_dir() -> TempDir {
@@ -1060,7 +1060,7 @@ impl Spread {
 /// * `spread` - Where each poll is counted
 async fn timed<T>(future: impl std::future::Future<Output = T>, spread: Rc<std::cell::RefCell<Spread>>) -> T {
     // each poll counted once its own cpu is read, so the count is never inside what it times
-    CountedCpu::new(Box::pin(future), move |cpu| spread.borrow_mut().add(cpu)).await
+    CountedCpu::new(Box::pin(future), move |time: PollTime| spread.borrow_mut().add(time.cpu_ns)).await
 }
 
 /// A control beside the index: a stretch of fixed arithmetic, about the index's step, its own cpu counted,

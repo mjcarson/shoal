@@ -5,6 +5,10 @@
 //! record without a yield between them ([F133](../../docs/src/features/bounded-records.md)). These
 //! drive a standalone node of one shard through its writes, restarts, archive passes and walks, and
 //! read the table's map off disk between them to see what a merge wrote.
+//!
+//! The timing of what a page of a large partition holds its shard for, which F133 measured here, is
+//! `page_holds`'s since [Resolved #375](../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md): a binary of its own, whose
+//! allocator a run chooses.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -504,146 +508,6 @@ async fn a_scan_page_folds_a_partition_in_pieces_a_record_at_a_time() -> Result<
     assert_eq!(rows, held(&model), "a fragment over the pieces");
     assert!(sizes.len() > 1 && sizes.iter().all(|size| *size <= BOUND), "{sizes:?}");
     stop(pool).await?;
-    Ok(())
-}
-
-/// What a run of gets of a resident partition measured, in microseconds
-#[derive(Debug, Default)]
-struct Latencies {
-    /// Every get's latency, sorted
-    sorted: Vec<u64>,
-}
-
-impl Latencies {
-    /// A quantile of the gets' latencies
-    ///
-    /// # Arguments
-    ///
-    /// * `quantile` - The quantile, from zero to one
-    fn at(&self, quantile: f64) -> u64 {
-        // the nearest rank, or nothing for no gets
-        if self.sorted.is_empty() {
-            return 0;
-        }
-        let rank = ((self.sorted.len() as f64 - 1.0) * quantile).round() as usize;
-        self.sorted[rank]
-    }
-
-    /// How many gets took longer than a bound, in microseconds
-    ///
-    /// # Arguments
-    ///
-    /// * `micros` - The bound
-    fn past(&self, micros: u64) -> usize {
-        // the sorted latencies past the bound
-        self.sorted.len() - self.sorted.partition_point(|latency| *latency <= micros)
-    }
-}
-
-/// Get a resident partition's lines one get after another for a while, timing each
-///
-/// # Arguments
-///
-/// * `client` - The client
-/// * `doc` - The resident document
-/// * `secs` - How long
-async fn time_gets(client: &Client, doc: &str, secs: u64) -> Result<Latencies, TestError> {
-    let until = std::time::Instant::now() + Duration::from_secs(secs);
-    let mut sorted = Vec::new();
-    while std::time::Instant::now() < until {
-        let started = std::time::Instant::now();
-        client.send_one(LineGet::new(vec![doc.to_owned()]).limit(1)).await?;
-        sorted.push(started.elapsed().as_micros() as u64);
-    }
-    sorted.sort_unstable();
-    Ok(Latencies { sorted })
-}
-
-/// The longest a scan's page of one archived partition holds its shard, seen as the tail of a
-/// resident get on the same shard, with records bounded and with the partition one whole record
-///
-/// Item 373, measured as X19's E2 cell measured it: a page verified and folded a whole archived
-/// record in one call each, which held its shard's thread for milliseconds past W7's 100 µs. With
-/// the partition in records of 1 MiB, each call holds it for one record. One shard, the gets and
-/// the pages on it alone; printed for the feature's page, judged by nothing
-/// ([F133](../../docs/src/features/bounded-records.md)). Run on its own, in release:
-///
-/// `cargo test --release -p shoal --test bounded_records -- --ignored --nocapture the_longest_hold`
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "a timing, printed and judged by nobody"]
-async fn the_longest_hold_a_scan_page_makes_on_its_shard() -> Result<(), TestError> {
-    println!(
-        "| Partition | Records | Pages | Alone: p99, max, past 1 ms in 3 s | Beside: p99, max | Beside: past 1 ms, past 5 ms in 8 s |"
-    );
-    println!("| --- | --- | --- | --- | --- | --- |");
-    // the sizes may be named, and the pages kept until the gets end, so none is freed beside them
-    let sizes: Vec<usize> = std::env::var("F133_SIZES")
-        .ok()
-        .map(|sizes| sizes.split(',').filter_map(|size| size.parse().ok()).collect())
-        .unwrap_or_else(|| vec![2, 15, 64]);
-    let keep_pages = std::env::var("F133_KEEP_PAGES").is_ok();
-    for mebibytes in sizes {
-        for bound in [256usize << 10, 1 << 20, 1 << 30] {
-            let temp_dir = utils::test_dir();
-            let mut conf = conf(&temp_dir, bound);
-            conf.resources.memory = 2 << 30;
-            conf.resources.scan_memory = Some(1 << 30);
-            // the large partition, archived by the next start, and a small one beside it
-            let mut model = Model::new();
-            let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
-            let lines = mebibytes * (1 << 20) / 420;
-            for chunk in (0..lines).collect::<Vec<_>>().chunks(5_000) {
-                let batch = chunk.iter().map(|seq| line("big", *seq, &body("big"))).collect();
-                write_lines(&client, &mut model, batch).await?;
-            }
-            let cell = (0..50).map(|seq| line("cell", seq, &body("cell"))).collect();
-            write_lines(&client, &mut model, cell).await?;
-            stop(pool).await?;
-            cycle(&conf).await?;
-            let records = chains_on_disk(temp_dir.path())[&key_of("big")].base_records().count();
-            // the cell alone, resident after its first get, then beside back to back pages
-            let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
-            lines_of(&client, LineGet::new(vec!["cell".to_owned()])).await?;
-            let alone = time_gets(&client, "cell", 3).await?;
-            let gets = tokio::spawn(async move {
-                let timed = time_gets(&client, "cell", 8).await;
-                (client, timed)
-            });
-            let until = std::time::Instant::now() + Duration::from_secs(8);
-            let mut pages = 0u64;
-            let mut kept = Vec::new();
-            while std::time::Instant::now() < until {
-                let mut page = scan_page(&pool, "big");
-                assert!(!page.partitions.is_empty(), "a page handed out nothing");
-                pages += 1;
-                // its bytes kept and its draw let go with the rest of it
-                if keep_pages {
-                    for partition in &mut page.partitions {
-                        kept.push(std::mem::take(&mut partition.bytes));
-                        kept.extend(std::mem::take(&mut partition.more));
-                    }
-                }
-            }
-            let (_client, beside) = gets.await.expect("the gets' task");
-            drop(kept);
-            let beside = beside?;
-            let shape = match bound {
-                bound if bound >= 1 << 30 => "one whole record".to_owned(),
-                bound => format!("bounded at {} KiB", bound >> 10),
-            };
-            println!(
-                "| {mebibytes} MiB, {shape} | {records} | {pages} | {} µs, {} µs, {} | {} µs, {} µs | {}, {} |",
-                alone.at(0.99),
-                alone.at(1.0),
-                alone.past(1_000),
-                beside.at(0.99),
-                beside.at(1.0),
-                beside.past(1_000),
-                beside.past(5_000),
-            );
-            stop(pool).await?;
-        }
-    }
     Ok(())
 }
 

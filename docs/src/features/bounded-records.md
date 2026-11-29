@@ -204,7 +204,9 @@ whole first.
 ## Performance
 
 Measured in process on europa (2026-11-07) by `the_longest_hold_a_scan_page_makes_on_its_shard`
-(ignored), in release, one shard, the governor at powersave as the host was. A resident partition of
+(ignored), ~~in `bounded_records.rs`~~ since [Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md)
+`page_holds::what_a_large_partitions_page_holds_its_shard_for`, a binary of its own that places its shard and
+attributes each slow get. In release, one shard, the governor at powersave as the host was. A resident partition of
 50 lines was got one get after another for 8 s beside back-to-back scan pages of one archived
 partition of kibibyte rows, with `max_record_bytes` at 1 MiB, at 256 KiB, and at a gibibyte, which
 writes every partition as one whole record, as before F133. A get waits for whatever its shard's
@@ -224,12 +226,13 @@ of gets alone made none past 1 ms. The third of three runs:
 
 - **The hold is gone.** No get waited 5 ms beside bounded records. Beside one whole record, every page
   of 64 MiB made one wait about 25 ms, its record's checksum and fold.
-- **What is left follows the partition's size, not the record's.** Beside 64 MiB in records, about one
-  get a page still passed 1 ms, and a quarter of the bound made it no shorter. It is filed as
-  [item 375](../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page),
-  not attributed: the page's fresh memory, about 128 MiB of reads and copies, is the first suspect,
-  which M24's split and O162 each cut. O162 is built as [F134](walked-records-uncopied.md), whose page
-  has this timing run again on it: ending the copy left the tail as it was.
+- ~~**What is left follows the partition's size, not the record's.**~~ **What was left was not the page's.**
+  Beside 64 MiB in records, about one get a page still passed 1 ms, and a quarter of the bound made it no
+  shorter. It was filed as item 375, the page's fresh memory its first suspect. Attributed since
+  ([Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md)), each such get was the shard
+  woken and waiting for its cpu. That was cpu 16 on europa, where a node of one shard lands whatever its
+  `taskset`, behind another process's thread. With the shard on a core nothing else uses, no get passed
+  1 ms beside these pages, through the admin walk or a client's scan.
 - **Records are about three quarters of the bound.** The cut is by the rows' counted bytes, which
   count more than these rows archive: 2 MiB came to 3 records and 64 MiB to 85, not 64. Each record
   more is a read and a 16 byte slot more.
@@ -259,7 +262,7 @@ The run's records are under `target/lab/f133/`, which is not committed.
 | `bounded_records::a_corrupt_piece_is_refused_by_name` | A piece that fails its checksum refuses its partition by name, to a scan's page and to a get, and the pieces that verified are never handed out without it |
 | `bounded_records::a_partition_in_pieces_cuts_and_digests_as_it_does_whole` | A partition in pieces with a fragment over them cuts and digests as the same rows written whole do, its pieces read through the cut's own handles |
 | `bounded_records::a_rehome_moves_every_record_of_a_partition_in_pieces` | A rehome from four executors to two copies every piece, and every partition reads back whole |
-| `bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard` (ignored) | The timing above |
+| `page_holds::what_a_large_partitions_page_holds_its_shard_for` (ignored), ~~`bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard`~~ | The timing above, moved by [Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md) |
 | `deploy::inventory` and `deploy::render` tests | The inventory's `max_record_bytes` validates and renders beside the fragment keys |
 
 ## Related

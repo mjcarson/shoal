@@ -1,0 +1,1304 @@
+//! What a scan's page of one large partition holds its shard for, seen as the tail of a resident get
+//! on the same shard, and what the shard's thread was doing over each get that took past a
+//! millisecond ([Resolved #375](../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+//!
+//! A timing, printed and judged by nobody, run on its own in release. Its binary picks its allocator
+//! at its first allocation, the system's or mimalloc, as a deployed node runs it, so the same run can
+//! be read on both:
+//!
+//! `SHOAL_PAGE_HOLD_DIR=/optane/i375 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 taskset -c 8-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture`
+//!
+//! Its arms are named by the environment: `PAGE_HOLD_SIZES` (MiB, `64`), `PAGE_HOLD_BOUNDS` (the
+//! record bound in KiB, `1024`), `PAGE_HOLD_PATHS` (`walk`, an admin walk's whole page at a budget
+//! that holds it, and `client`, a client's scan pages at the default budget), `PAGE_HOLD_KEEP` (a
+//! walk's pages' bytes kept until the gets end), `PAGE_HOLD_PIN` (every thread but the node's own
+//! moved off the shard's cpu), `PAGE_HOLD_SECS` (how long the gets run beside the pages, `8`) and
+//! `PAGE_HOLD_EXCLUDE_CORES` (the physical cores the shard keeps off, which places it: a `taskset`
+//! does not, since an executor pins itself wherever its node's conf says). `PAGE_HOLD_TRACE` has each
+//! arm run `sudo -n bpftrace` on the shard's own thread alone, which names the thread that ran on its
+//! cpu just before the shard had it back after waiting past 0.3 ms.
+
+use deepsize2::DeepSizeOf;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::server::conf::Conf;
+use shoal::server::shard::walk::WalkAsk;
+use shoal::shared::identity::TableId;
+use shoal::shared::placement::tablet_of;
+use shoal::shared::protocol::admin::WalkClass;
+use shoal::shared::protocol::stats::{PollFigures, ScanFigures, WalkClassFigures};
+use shoal::shared::traits::PartitionKeySupport;
+use shoal::storage::FileSystem;
+use shoal::tables::PersistentSortedTable;
+use shoal::ShoalPool;
+use shoal_derive::{db, ShoalSortedTable};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+mod utils;
+
+use utils::TestError;
+
+/// The allocator every allocation of this binary goes to, chosen once, at its first allocation
+struct Chosen;
+
+/// Which allocator was chosen: none yet, the system's, or mimalloc
+static CHOICE: AtomicU8 = AtomicU8::new(0);
+
+/// The choice standing for the system's allocator
+const SYSTEM: u8 = 1;
+
+/// The choice standing for mimalloc
+const MIMALLOC: u8 = 2;
+
+/// The allocator this binary's allocations go to, read from `SHOAL_PAGE_HOLD_ALLOCATOR` at the first
+/// of them and the same for every one after it
+fn choice() -> u8 {
+    // chosen already: one load
+    let chosen = CHOICE.load(Ordering::Relaxed);
+    if chosen != 0 {
+        return chosen;
+    }
+    // SAFETY: the name is a nul-terminated literal, and getenv reads the environment, allocating
+    // nothing, so it may be called from inside an allocation
+    let named = unsafe { libc::getenv(c"SHOAL_PAGE_HOLD_ALLOCATOR".as_ptr()) };
+    // SAFETY: a pointer getenv did not return null for is a nul-terminated string it holds
+    let picked = if !named.is_null() && unsafe { std::ffi::CStr::from_ptr(named) }.to_bytes() == b"mimalloc" {
+        MIMALLOC
+    } else {
+        SYSTEM
+    };
+    // the first thread to choose decides for every other, which would choose the same
+    match CHOICE.compare_exchange(0, picked, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => picked,
+        Err(chosen) => chosen,
+    }
+}
+
+// SAFETY: every call goes to one allocator, the one chosen at the first, so a block is always
+// freed or grown by the allocator that made it
+unsafe impl GlobalAlloc for Chosen {
+    /// A block from the chosen allocator
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.alloc(layout),
+                _ => System.alloc(layout),
+            }
+        }
+    }
+
+    /// A zeroed block from the chosen allocator
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.alloc_zeroed(layout),
+                _ => System.alloc_zeroed(layout),
+            }
+        }
+    }
+
+    /// A block given back to the allocator that made it
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract is passed on whole, and the block was made by this choice
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.dealloc(ptr, layout),
+                _ => System.dealloc(ptr, layout),
+            }
+        }
+    }
+
+    /// A block grown or shrunk by the allocator that made it
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole, and the block was made by this choice
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.realloc(ptr, layout, new_size),
+                _ => System.realloc(ptr, layout, new_size),
+            }
+        }
+    }
+}
+
+/// Every allocation of this binary, the node's and the client's alike
+#[global_allocator]
+static GLOBAL: Chosen = Chosen;
+
+/// A line of a document: a sorted table whose partitions grow past a record's bound
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "HoldsDb")]
+pub struct Line {
+    /// The document the line belongs to
+    #[shoal(partition)]
+    pub doc: String,
+    /// Where the line falls in its document, zero padded so it sorts as its number
+    #[shoal(sort)]
+    pub seq: String,
+    /// What the line holds
+    #[shoal(update)]
+    pub body: String,
+}
+
+/// A schema of one sorted table
+#[db]
+pub struct HoldsDb {
+    /// The documents' lines
+    pub lines: PersistentSortedTable<Line, FileSystem>,
+}
+
+/// The client this database is spoken to with
+type Client = shoal::client::Shoal<HoldsDbClient>;
+
+/// A line of a document
+///
+/// # Arguments
+///
+/// * `doc` - The document
+/// * `seq` - Where it falls
+/// * `body` - What it holds
+fn line(doc: &str, seq: usize, body: &str) -> Line {
+    Line {
+        doc: doc.to_owned(),
+        seq: format!("{seq:06}"),
+        body: body.to_owned(),
+    }
+}
+
+/// A body of a line, about 400 bytes
+///
+/// # Arguments
+///
+/// * `tag` - What the body says it is
+fn body(tag: &str) -> String {
+    format!("{tag}:{}", "b".repeat(400))
+}
+
+/// A document's partition key, as its map names it
+///
+/// # Arguments
+///
+/// * `doc` - The document
+fn key_of(doc: &str) -> u64 {
+    // any line of it names its partition
+    line(doc, 0, "").get_partition_key()
+}
+
+/// Write lines a hundred to a bundle, each bundle answered before the next
+///
+/// # Arguments
+///
+/// * `client` - The client to write through
+/// * `lines` - The lines
+async fn write_lines(client: &Client, lines: Vec<Line>) -> Result<(), TestError> {
+    for chunk in lines.chunks(100) {
+        let mut query = client.query();
+        for line in chunk {
+            query = query.add(line.clone());
+        }
+        let mut stream = client.send(query).await?;
+        while stream.next().await?.is_some() {}
+    }
+    Ok(())
+}
+
+/// One shard, a record bound, chains of three fragments, an archive pass with no wait, and storage
+/// where `SHOAL_PAGE_HOLD_DIR` names
+///
+/// # Arguments
+///
+/// * `temp_dir` - The server's storage directory
+/// * `bound` - The most bytes a merge writes in one record
+/// * `scan_memory` - The node's scan budget, its default where none
+fn conf(temp_dir: &tempfile::TempDir, bound: usize, scan_memory: Option<usize>) -> Conf {
+    // a single shard, so every partition is in one map and one merge writes it
+    let mut conf = utils::build_single_shard_config(temp_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput
+        .clone()
+        .max_record_bytes(bound)
+        .fragment_max_chain(3)
+        .archive_pass_interval(Duration::ZERO);
+    // room for the cell's rows and every page's bytes, so no eviction runs beside the gets
+    conf.resources.memory = 2 << 30;
+    conf.resources.scan_memory = scan_memory;
+    // the physical cores its shard keeps off, which places it: a node of one shard takes the first
+    // core left, and core 0's other thread is where europa's own node pins its object executor
+    conf.resources.exclude_cores = std::env::var("PAGE_HOLD_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    conf
+}
+
+/// A directory for a server's storage, under `SHOAL_PAGE_HOLD_DIR` or cargo's own
+fn storage_dir() -> Result<tempfile::TempDir, TestError> {
+    // a filesystem that reads directly, as a node's roots are, where one is named
+    match std::env::var("SHOAL_PAGE_HOLD_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            Ok(tempfile::TempDir::new_in(dir)?)
+        }
+        Err(_) => Ok(utils::test_dir()),
+    }
+}
+
+/// Start a server, give its start's merge and the passes behind it a moment, and stop it
+///
+/// # Arguments
+///
+/// * `conf` - The server's settings
+async fn cycle(conf: &Conf) -> Result<(), TestError> {
+    let (_client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop(pool).await
+}
+
+/// Stop a server and let its port go
+///
+/// # Arguments
+///
+/// * `pool` - The server
+async fn stop(pool: ShoalPool<HoldsDb>) -> Result<(), TestError> {
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(())
+}
+
+/// The monotonic clock, in nanoseconds, which bpftrace's `nsecs` reads too
+fn now_ns() -> u64 {
+    let mut spec = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the clock is one every Linux has, and the call writes the struct it is handed alone
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut spec) };
+    // a monotonic clock is never negative
+    u64::try_from(spec.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(spec.tv_nsec).unwrap_or(0)
+}
+
+/// What the kernel has counted of one thread
+#[derive(Debug, Clone, Copy, Default)]
+struct Counters {
+    /// Its time on a cpu, in nanoseconds
+    on_cpu_ns: u64,
+    /// Its time runnable and waiting for a cpu, in nanoseconds
+    queued_ns: u64,
+    /// Its minor page faults
+    minflt: u64,
+    /// Its major page faults
+    majflt: u64,
+    /// Its time in user mode, in clock ticks
+    utime: u64,
+    /// Its time in the kernel, in clock ticks
+    stime: u64,
+    /// The cpu it last ran on
+    cpu: u32,
+}
+
+/// One thread's files under `/proc`, kept open so each read of them is one `pread` a file
+struct ThreadFiles {
+    /// The thread's id
+    tid: i32,
+    /// Its name
+    name: String,
+    /// Its `stat`: faults, times by mode, and its last cpu
+    stat: File,
+    /// Its `schedstat`: its time on a cpu and waiting for one
+    schedstat: File,
+}
+
+impl ThreadFiles {
+    /// A thread's files, or none for a thread that ended
+    ///
+    /// # Arguments
+    ///
+    /// * `tid` - The thread
+    fn open(tid: i32) -> Option<Self> {
+        // each of its files, which are gone once it ends
+        let dir = format!("/proc/self/task/{tid}");
+        let name = std::fs::read_to_string(format!("{dir}/comm")).ok()?.trim().to_owned();
+        let stat = File::open(format!("{dir}/stat")).ok()?;
+        let schedstat = File::open(format!("{dir}/schedstat")).ok()?;
+        Some(ThreadFiles {
+            tid,
+            name,
+            stat,
+            schedstat,
+        })
+    }
+
+    /// The thread's counters now, or none if it ended
+    ///
+    /// # Arguments
+    ///
+    /// * `buffer` - Room to read each file into
+    fn read(&self, buffer: &mut [u8]) -> Option<Counters> {
+        // schedstat, then stat, each read again from its start
+        let read = self.schedstat.read_at(buffer, 0).ok()?;
+        let schedstat = std::str::from_utf8(&buffer[..read]).ok()?.to_owned();
+        let read = self.stat.read_at(buffer, 0).ok()?;
+        let stat = std::str::from_utf8(&buffer[..read]).ok()?;
+        Some(parse_counters(stat, &schedstat)?.1)
+    }
+}
+
+/// A thread's name and counters from its `stat` and its `schedstat`
+///
+/// # Arguments
+///
+/// * `stat` - Its `stat`: faults, times by mode, its last cpu
+/// * `schedstat` - Its `schedstat`: its time on a cpu and waiting for one
+fn parse_counters(stat: &str, schedstat: &str) -> Option<(String, Counters)> {
+    // schedstat: time on a cpu, time waiting for one, timeslices
+    let mut fields = schedstat.split_ascii_whitespace();
+    let on_cpu_ns = fields.next()?.parse().ok()?;
+    let queued_ns = fields.next()?.parse().ok()?;
+    // stat: its name between its parentheses, then its fields from the third
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    let name = stat[open + 1..close].to_owned();
+    let fields: Vec<&str> = stat[close + 1..].split_ascii_whitespace().collect();
+    let field = |number: usize| -> Option<u64> { fields.get(number - 3)?.parse().ok() };
+    let counters = Counters {
+        on_cpu_ns,
+        queued_ns,
+        minflt: field(10)?,
+        majflt: field(12)?,
+        utime: field(14)?,
+        stime: field(15)?,
+        cpu: u32::try_from(field(39)?).ok()?,
+    };
+    Some((name, counters))
+}
+
+/// Every thread of every other process now, its process, its name and its counters, read from
+/// `/proc`, which any user may read: what else may have held the shard's cpu
+fn foreign_threads() -> HashMap<i32, (i32, String, Counters)> {
+    let own = i32::try_from(std::process::id()).unwrap_or(0);
+    let mut threads = HashMap::new();
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return threads;
+    };
+    for process in processes.flatten() {
+        // a process's directory is its id; this process's own threads are swept apart
+        let Some(pid) = process.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        let Ok(tasks) = std::fs::read_dir(process.path().join("task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            // a thread that ended between the listing and its reads is skipped
+            let Some(tid) = task.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
+                continue;
+            };
+            let (Ok(stat), Ok(schedstat)) = (
+                std::fs::read_to_string(task.path().join("stat")),
+                std::fs::read_to_string(task.path().join("schedstat")),
+            ) else {
+                continue;
+            };
+            if let Some((name, counters)) = parse_counters(&stat, &schedstat) {
+                threads.insert(tid, (pid, name, counters));
+            }
+        }
+    }
+    threads
+}
+
+/// A thread's voluntary and involuntary context switches so far
+///
+/// # Arguments
+///
+/// * `tid` - The thread
+fn switches(tid: i32) -> (u64, u64) {
+    // its status's two lines, or nothing for a thread that ended
+    let Ok(status) = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")) else {
+        return (0, 0);
+    };
+    let count = |name: &str| -> u64 {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (count("voluntary_ctxt_switches:"), count("nonvoluntary_ctxt_switches:"))
+}
+
+/// The cpus a thread may run on
+///
+/// # Arguments
+///
+/// * `tid` - The thread, zero for the caller
+fn affinity(tid: i32) -> Vec<usize> {
+    // SAFETY: a zeroed cpu_set_t is the empty set, a valid value of a plain C struct
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: the size and the pointer are of a set that lives across the call, which writes it alone
+    let read = unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+    if read != 0 {
+        return Vec::new();
+    }
+    // SAFETY: each index is below the set's size, and the set was filled by the kernel
+    (0..libc::CPU_SETSIZE as usize).filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &set) }).collect()
+}
+
+/// Let a thread run only on some cpus
+///
+/// # Arguments
+///
+/// * `tid` - The thread, zero for the caller
+/// * `cpus` - The cpus
+fn set_affinity(tid: i32, cpus: &[usize]) {
+    // SAFETY: a zeroed cpu_set_t is the empty set, a valid value of a plain C struct
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for cpu in cpus {
+        // SAFETY: a cpu this process may run on is below the set's size
+        unsafe { libc::CPU_SET(*cpu, &mut set) };
+    }
+    // SAFETY: the size and the pointer are of a set that lives across the call, which reads it alone;
+    // a thread that ended is refused, which is nothing to this timing
+    unsafe { libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+}
+
+/// Every thread of this process now
+fn tids() -> Vec<i32> {
+    // each entry of the process's task directory is a thread's id
+    std::fs::read_dir("/proc/self/task")
+        .map(|tasks| {
+            tasks
+                .flatten()
+                .filter_map(|task| task.file_name().to_str().and_then(|name| name.parse().ok()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The shard's thread and the cpu it is pinned to: of the node's executors pinned to one cpu, the
+/// one that has spent the most time on it
+fn shard_thread() -> Option<(i32, usize)> {
+    let mut buffer = [0u8; 1024];
+    tids()
+        .into_iter()
+        .filter_map(|tid| {
+            let files = ThreadFiles::open(tid)?;
+            // a glommio executor of the node's, pinned to one cpu
+            let cpus = affinity(tid);
+            if !files.name.starts_with("unnamed-") || cpus.len() != 1 {
+                return None;
+            }
+            Some((files.read(&mut buffer)?.on_cpu_ns, tid, cpus[0]))
+        })
+        .max()
+        .map(|(_, tid, cpu)| (tid, cpu))
+}
+
+/// Move every thread that may run on the shard's cpu and on others off it, so the test's own client,
+/// runtime and sampler never take the shard's cpu; the node's threads pinned to it stay
+///
+/// # Arguments
+///
+/// * `cpu` - The shard's cpu
+fn pin_off(cpu: usize) {
+    for tid in tids() {
+        // a thread pinned to the shard's cpu alone is the node's, and stays
+        let cpus = affinity(tid);
+        if cpus.len() > 1 && cpus.contains(&cpu) {
+            let others: Vec<usize> = cpus.into_iter().filter(|other| *other != cpu).collect();
+            set_affinity(tid, &others);
+        }
+    }
+}
+
+/// What the sampler read: the shard's thread every tenth of a millisecond, and every thread of the
+/// process about every millisecond
+#[derive(Default)]
+struct Samples {
+    /// The shard's counters, by when they were read
+    shard: Vec<(u64, Counters)>,
+    /// Every thread's counters, by when the sweep read them
+    sweeps: Vec<(u64, Vec<(i32, Counters)>)>,
+    /// Each thread's name
+    names: HashMap<i32, String>,
+    /// The shard's thread, which no sweep counts among the others on its cpu
+    shard_tid: i32,
+    /// Every other process's threads, by when the sweep read them, about every quarter second
+    foreign: Vec<(u64, HashMap<i32, (i32, String, Counters)>)>,
+}
+
+/// Read the shard's thread every tenth of a millisecond and every thread about every millisecond,
+/// on a thread of its own off the shard's cpu, until told to stop
+///
+/// # Arguments
+///
+/// * `shard` - The shard's thread
+/// * `shard_cpu` - Its cpu, which the sampler keeps off
+/// * `stop` - Set once the sampler should stop
+fn sample(shard: i32, shard_cpu: usize, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Samples> {
+    std::thread::spawn(move || {
+        // off the shard's cpu, so it never takes the time it measures
+        let cpus: Vec<usize> = affinity(0).into_iter().filter(|cpu| *cpu != shard_cpu).collect();
+        if let Some(last) = cpus.last() {
+            set_affinity(0, &[*last]);
+        }
+        let mut samples = Samples {
+            shard_tid: shard,
+            ..Samples::default()
+        };
+        let mut buffer = [0u8; 1024];
+        let Some(shard) = ThreadFiles::open(shard) else {
+            return samples;
+        };
+        let mut threads: Vec<ThreadFiles> = Vec::new();
+        let mut round = 0u64;
+        let mut foreign_at = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            // every other process's threads, about every quarter second
+            if now_ns() >= foreign_at {
+                let at = now_ns();
+                samples.foreign.push((at, foreign_threads()));
+                foreign_at = at + 250_000_000;
+            }
+            // the shard's thread, every round
+            if let Some(counters) = shard.read(&mut buffer) {
+                samples.shard.push((now_ns(), counters));
+            }
+            // every thread, every tenth round, the list read again every thousandth for threads begun
+            if round % 1_000 == 0 {
+                threads = tids().into_iter().filter_map(ThreadFiles::open).collect();
+                for files in &threads {
+                    samples.names.insert(files.tid, files.name.clone());
+                }
+            }
+            if round % 10 == 0 {
+                let at = now_ns();
+                let sweep = threads
+                    .iter()
+                    .filter_map(|files| Some((files.tid, files.read(&mut buffer)?)))
+                    .collect();
+                samples.sweeps.push((at, sweep));
+            }
+            round += 1;
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        samples
+    })
+}
+
+/// The scheduler's view of the shard's thread: each time it waited past 0.3 ms for its cpu, once woken
+/// or once switched out runnable (a state of 0, or `TASK_REPORT_MAX`, 256, for a preemption), and the
+/// thread that ran just before it had its cpu back. Its probes name the shard's thread alone, and it
+/// ends on its own once the arm's windows have passed
+const TRACE: &str = r#"
+tracepoint:sched:sched_wakeup /args.pid == $1/ { @since = nsecs; @why = 1; }
+tracepoint:sched:sched_switch /args.prev_pid == $1 && (args.prev_state == 0 || args.prev_state >= 256)/ { @since = nsecs; @why = 2; }
+tracepoint:sched:sched_switch /args.next_pid == $1/ {
+  if (@since > 0 && nsecs - @since > 300000) {
+    printf("wait %llu %llu %d %s %d\n", @since, (nsecs - @since) / 1000, @why, args.prev_comm, args.prev_pid);
+  }
+  @since = 0;
+}
+interval:s:1 { @left = @left + 1; if (@left > $2) { exit(); } }
+END { clear(@since); clear(@why); clear(@left); }
+"#;
+
+/// The tracer of an arm's shard, and where its lines go
+struct Tracer {
+    /// The `sudo` that runs it, which ends with it
+    child: std::process::Child,
+    /// Its output
+    path: std::path::PathBuf,
+}
+
+/// One wait of the shard's thread for its cpu that the tracer saw
+#[derive(Debug, Clone)]
+struct Wait {
+    /// When it began waiting, on the monotonic clock
+    since: u64,
+    /// How long it waited, in microseconds
+    micros: u64,
+    /// Whether it was woken, rather than preempted, as it began
+    woken: bool,
+    /// The thread that ran on its cpu just before it had it back, and its id
+    holder: String,
+}
+
+/// Start tracing the shard's thread for as long as an arm's windows take, if the run asks
+///
+/// # Arguments
+///
+/// * `shard` - The shard's thread
+/// * `secs` - How long to trace, in seconds
+/// * `dir` - Where its output goes
+fn trace(shard: i32, secs: u64, dir: &std::path::Path) -> Option<Tracer> {
+    // only when the run asks, since it runs as root
+    std::env::var("PAGE_HOLD_TRACE").ok()?;
+    let path = dir.join(format!("trace-{shard}.txt"));
+    let out = File::create(&path).ok()?;
+    let child = std::process::Command::new("sudo")
+        .args(["-n", "bpftrace", "-q", "-e", TRACE, &shard.to_string(), &secs.to_string()])
+        .stdout(out)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // its probes attached before anything it should see
+    std::thread::sleep(Duration::from_secs(3));
+    Some(Tracer { child, path })
+}
+
+impl Tracer {
+    /// Wait for the tracer to end, and read what it saw
+    fn finish(mut self) -> Vec<Wait> {
+        // it ends on its own once its time has passed
+        let _ = self.child.wait();
+        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| {
+                // `wait <since> <micros> <why> <comm> <tid>`, the name perhaps holding spaces
+                let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+                if fields.len() < 6 || fields[0] != "wait" {
+                    return None;
+                }
+                let name = fields[4..fields.len() - 1].join(" ");
+                Some(Wait {
+                    since: fields[1].parse().ok()?,
+                    micros: fields[2].parse().ok()?,
+                    woken: fields[3] == "1",
+                    holder: format!("{name}:{}", fields[fields.len() - 1]),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The waits the tracer saw over a get, each as its holder and how long, and whether woken or
+/// preempted
+///
+/// # Arguments
+///
+/// * `waits` - Every wait the tracer saw
+/// * `get` - The get
+fn traced(waits: &[Wait], get: &Get) -> String {
+    // every wait that overlapped the get
+    let over: Vec<String> = waits
+        .iter()
+        .filter(|wait| wait.since < get.end && wait.since + wait.micros * 1_000 > get.start)
+        .map(|wait| format!("{} µs {} behind {}", wait.micros, if wait.woken { "woken" } else { "preempted" }, wait.holder))
+        .collect();
+    over.join(", ")
+}
+
+/// One get, by when it began and ended on the monotonic clock
+#[derive(Debug, Clone, Copy)]
+struct Get {
+    /// When it was sent
+    start: u64,
+    /// When its answer was in
+    end: u64,
+}
+
+impl Get {
+    /// How long it took, in microseconds
+    fn micros(&self) -> u64 {
+        (self.end - self.start) / 1_000
+    }
+}
+
+/// Get a resident partition's first line one get after another for a while, timing each
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `doc` - The resident document
+/// * `secs` - How long
+async fn time_gets(client: &Client, doc: &str, secs: u64) -> Result<Vec<Get>, TestError> {
+    let until = now_ns() + secs * 1_000_000_000;
+    let mut gets = Vec::new();
+    while now_ns() < until {
+        let start = now_ns();
+        client.send_one(LineGet::new(vec![doc.to_owned()]).limit(1)).await?;
+        gets.push(Get { start, end: now_ns() });
+    }
+    Ok(gets)
+}
+
+/// The gets' latencies' quantile, in microseconds
+///
+/// # Arguments
+///
+/// * `gets` - The gets
+/// * `quantile` - The quantile, from zero to one
+fn quantile(gets: &[Get], quantile: f64) -> u64 {
+    // the nearest rank of the sorted latencies, or nothing for no gets
+    let mut sorted: Vec<u64> = gets.iter().map(Get::micros).collect();
+    if sorted.is_empty() {
+        return 0;
+    }
+    sorted.sort_unstable();
+    // a rank within the list, rounded
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    let rank = ((sorted.len() as f64 - 1.0) * quantile).round() as usize;
+    sorted[rank]
+}
+
+/// How many gets took longer than a bound, in microseconds
+///
+/// # Arguments
+///
+/// * `gets` - The gets
+/// * `micros` - The bound
+fn past(gets: &[Get], micros: u64) -> usize {
+    gets.iter().filter(|get| get.micros() > micros).count()
+}
+
+/// What the shard's thread did over a get, from the samples either side of it
+#[derive(Debug, Default, Clone)]
+struct Attributed {
+    /// The get's latency, in microseconds
+    micros: u64,
+    /// When it began, on the monotonic clock
+    start: u64,
+    /// The span the samples either side of it cover, in microseconds
+    span_us: u64,
+    /// The shard's time on its cpu in that span, in microseconds
+    on_cpu_us: u64,
+    /// Its time waiting for its cpu, in microseconds
+    queued_us: u64,
+    /// Its time neither, asleep or blocked, in microseconds
+    asleep_us: u64,
+    /// Its minor page faults
+    minflt: u64,
+    /// Its major page faults
+    majflt: u64,
+    /// Every other thread of this process that ran on the shard's cpu about then, and for how long,
+    /// in microseconds
+    others: Vec<(String, u64)>,
+    /// Every thread of another process that ran on the shard's cpu across the quarter seconds about
+    /// the get, and for how long, in microseconds
+    foreign: Vec<(String, u64)>,
+    /// The span those quarter seconds cover, in milliseconds
+    foreign_span_ms: u64,
+}
+
+/// The shard's counters at or before a time, and at or after another, and when each was read
+///
+/// # Arguments
+///
+/// * `samples` - The shard's samples, in the order they were read
+/// * `from` - The earlier time
+/// * `to` - The later time
+fn around<T>(samples: &[(u64, T)], from: u64, to: u64) -> Option<(&(u64, T), &(u64, T))> {
+    // the last read at or before the start, and the first at or after the end
+    let before = samples.partition_point(|(at, _)| *at <= from).checked_sub(1)?;
+    let after = samples.partition_point(|(at, _)| *at < to);
+    Some((&samples[before], samples.get(after)?))
+}
+
+/// The threads of other processes that ran on a cpu between two sweeps, by name and process, and for
+/// how long in microseconds, the longest first: those whose last cpu was it at either sweep
+///
+/// # Arguments
+///
+/// * `first` - The earlier sweep
+/// * `last` - The later
+/// * `cpu` - The cpu
+fn on_cpu(
+    first: &HashMap<i32, (i32, String, Counters)>,
+    last: &HashMap<i32, (i32, String, Counters)>,
+    cpu: usize,
+) -> Vec<(String, u64)> {
+    let mut ran: Vec<(String, u64)> = last
+        .iter()
+        .filter_map(|(tid, (pid, name, end))| {
+            // a thread begun between the sweeps counts from nothing
+            let begin = first.get(tid).map_or(Counters::default(), |(_, _, begin)| *begin);
+            let ran = end.on_cpu_ns.saturating_sub(begin.on_cpu_ns) / 1_000;
+            let there = end.cpu as usize == cpu || (first.contains_key(tid) && begin.cpu as usize == cpu);
+            (ran > 0 && there).then(|| (format!("{name}:{pid}/{tid}"), ran))
+        })
+        .collect();
+    ran.sort_by_key(|(_, ran)| std::cmp::Reverse(*ran));
+    ran.truncate(6);
+    ran
+}
+
+/// What the shard's thread did over a get
+///
+/// # Arguments
+///
+/// * `samples` - What the sampler read
+/// * `cpu` - The shard's cpu
+/// * `get` - The get
+fn attribute(samples: &Samples, cpu: usize, get: &Get) -> Option<Attributed> {
+    // the shard alone, at a tenth of a millisecond
+    let ((before_at, before), (after_at, after)) = around(&samples.shard, get.start, get.end)?;
+    let span_us = (after_at - before_at) / 1_000;
+    let on_cpu_us = (after.on_cpu_ns - before.on_cpu_ns) / 1_000;
+    let queued_us = (after.queued_ns - before.queued_ns) / 1_000;
+    // every other thread that ran on its cpu across the sweeps either side
+    let mut others = Vec::new();
+    if let Some(((_, first), (_, last))) = around(&samples.sweeps, get.start, get.end) {
+        for (tid, end) in last {
+            let Some((_, begin)) = first.iter().find(|(other, _)| other == tid) else {
+                continue;
+            };
+            let ran = (end.on_cpu_ns - begin.on_cpu_ns) / 1_000;
+            let on_its_cpu = end.cpu as usize == cpu || begin.cpu as usize == cpu;
+            if ran > 0 && on_its_cpu && *tid != samples.shard_tid {
+                let name = samples.names.get(tid).cloned().unwrap_or_default();
+                others.push((format!("{name}:{tid}"), ran));
+            }
+        }
+    }
+    // and every other process's that ran on its cpu across the quarter seconds either side
+    let (foreign, foreign_span_ms) = match around(&samples.foreign, get.start, get.end) {
+        Some(((first_at, first), (last_at, last))) => (on_cpu(first, last, cpu), (last_at - first_at) / 1_000_000),
+        None => (Vec::new(), 0),
+    };
+    Some(Attributed {
+        foreign,
+        foreign_span_ms,
+        micros: get.micros(),
+        start: get.start,
+        span_us,
+        on_cpu_us,
+        queued_us,
+        asleep_us: span_us.saturating_sub(on_cpu_us + queued_us),
+        minflt: after.minflt - before.minflt,
+        majflt: after.majflt - before.majflt,
+        others,
+    })
+}
+
+/// What the shard's thread did across the pages, summed: its time on its cpu and waiting for it, its
+/// faults, its times by mode and its switches
+#[derive(Debug, Default, Clone, Copy)]
+struct PageCost {
+    /// Pages read
+    pages: u64,
+    /// The shard's time on its cpu, in microseconds
+    on_cpu_us: u64,
+    /// Its time waiting for its cpu, in microseconds
+    queued_us: u64,
+    /// Its minor faults
+    minflt: u64,
+    /// Its major faults
+    majflt: u64,
+    /// Its time in user mode, in clock ticks
+    utime: u64,
+    /// Its time in the kernel, in clock ticks
+    stime: u64,
+    /// Its voluntary switches
+    voluntary: u64,
+    /// Its involuntary switches
+    involuntary: u64,
+}
+
+impl PageCost {
+    /// Add what the shard did between two readings of it to the sum
+    ///
+    /// # Arguments
+    ///
+    /// * `pages` - The pages read between them
+    /// * `before` - Its counters and switches before
+    /// * `after` - Its counters and switches after
+    fn add(&mut self, pages: u64, before: (Counters, (u64, u64)), after: (Counters, (u64, u64))) {
+        // every figure the later reading less the earlier
+        self.pages += pages;
+        self.on_cpu_us += (after.0.on_cpu_ns - before.0.on_cpu_ns) / 1_000;
+        self.queued_us += (after.0.queued_ns - before.0.queued_ns) / 1_000;
+        self.minflt += after.0.minflt - before.0.minflt;
+        self.majflt += after.0.majflt - before.0.majflt;
+        self.utime += after.0.utime - before.0.utime;
+        self.stime += after.0.stime - before.0.stime;
+        self.voluntary += after.1 .0 - before.1 .0;
+        self.involuntary += after.1 .1 - before.1 .1;
+    }
+
+    /// A figure a page, to one decimal
+    ///
+    /// # Arguments
+    ///
+    /// * `figure` - The figure summed over the pages
+    fn per_page(&self, figure: u64) -> String {
+        // a page of nothing is nothing
+        #[allow(clippy::cast_precision_loss)]
+        let each = figure as f64 / self.pages.max(1) as f64;
+        format!("{each:.1}")
+    }
+}
+
+/// The shard's counters and switches now
+///
+/// # Arguments
+///
+/// * `shard` - The shard's thread's files
+fn reading(shard: &ThreadFiles) -> (Counters, (u64, u64)) {
+    let mut buffer = [0u8; 1024];
+    (shard.read(&mut buffer).unwrap_or_default(), switches(shard.tid))
+}
+
+/// Every shard's walk figures, summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn walks(pool: &ShoalPool<HoldsDb>) -> ScanFigures {
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// What a class's pages held their loop and their shard for between two readings: steps past each
+/// bound and the longest, and polls of their merges, readers and tasks past each bound and the longest
+///
+/// # Arguments
+///
+/// * `before` - The class's figures before
+/// * `after` - Its figures after
+fn holds(before: &WalkClassFigures, after: &WalkClassFigures) -> String {
+    // each count the later less the earlier, the longest since the node started
+    let less = |after: [u64; 3], before: [u64; 3]| -> Vec<u64> { after.iter().zip(before).map(|(after, before)| after - before).collect() };
+    let part = |after: &PollFigures, before: &PollFigures| format!("{:?}, longest {} µs", less(after.past, before.past), after.longest_us);
+    format!(
+        "steps past 0.1/1/10 ms {:?}, longest {} µs; polls past them: merges {}, readers {}, tasks {}",
+        less(after.steps_past, before.steps_past),
+        after.longest_step_us,
+        part(&after.polls.merges, &before.polls.merges),
+        part(&after.polls.readers, &before.polls.readers),
+        part(&after.polls.tasks, &before.polls.tasks),
+    )
+}
+
+/// The arms this run reads, from the environment
+struct Arms {
+    /// The partitions' sizes, in MiB
+    sizes: Vec<usize>,
+    /// The record bounds, in KiB
+    bounds: Vec<usize>,
+    /// The ways the pages are asked: `walk` or `client`
+    paths: Vec<String>,
+    /// Whether a walk's pages' bytes are kept until the gets end
+    keep: bool,
+    /// Whether every thread but the node's own is moved off the shard's cpu
+    pin: bool,
+    /// How long the gets run beside the pages, in seconds
+    secs: u64,
+}
+
+impl Arms {
+    /// The arms the environment names, or the defaults
+    fn from_env() -> Self {
+        // a list of numbers, or the default
+        let numbers = |name: &str, default: usize| -> Vec<usize> {
+            std::env::var(name)
+                .ok()
+                .map(|list| list.split(',').filter_map(|each| each.trim().parse().ok()).collect())
+                .unwrap_or_else(|| vec![default])
+        };
+        let paths = std::env::var("PAGE_HOLD_PATHS")
+            .map(|list| list.split(',').map(|each| each.trim().to_owned()).collect())
+            .unwrap_or_else(|_| vec!["walk".to_owned(), "client".to_owned()]);
+        Arms {
+            sizes: numbers("PAGE_HOLD_SIZES", 64),
+            bounds: numbers("PAGE_HOLD_BOUNDS", 1024),
+            paths,
+            keep: std::env::var("PAGE_HOLD_KEEP").is_ok(),
+            pin: std::env::var("PAGE_HOLD_PIN").is_ok(),
+            secs: std::env::var("PAGE_HOLD_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(8),
+        }
+    }
+}
+
+/// One page of a walk of a document's tablet, as a scan's page is asked through the admin walk
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `doc` - The document whose tablet is walked
+fn walk_page(pool: &ShoalPool<HoldsDb>, doc: &str) -> shoal::server::shard::walk::WalkPage {
+    let mut ask = WalkAsk::tablet(TableId::of("Line"), tablet_of(key_of(doc)) as u16);
+    ask.class = WalkClass::Scan;
+    ask.plan = true;
+    match pool.walk(ask) {
+        Ok(Ok(page)) => page,
+        other => panic!("a page was refused: {other:?}"),
+    }
+}
+
+/// Print what the shard did over the slowest gets past a millisecond, and how their time split
+///
+/// # Arguments
+///
+/// * `label` - The arm and window
+/// * `samples` - What the sampler read
+/// * `cpu` - The shard's cpu
+/// * `gets` - The gets
+/// * `waits` - The shard's waits for its cpu the tracer saw, none if it did not run
+fn print_slow(label: &str, samples: &Samples, cpu: usize, gets: &[Get], waits: &[Wait]) {
+    // every get past a millisecond, attributed, the slowest first
+    let mut slow: Vec<(Attributed, String)> = gets
+        .iter()
+        .filter(|get| get.micros() > 1_000)
+        .filter_map(|get| Some((attribute(samples, cpu, get)?, traced(waits, get))))
+        .collect();
+    slow.sort_by_key(|(slow, _)| std::cmp::Reverse(slow.micros));
+    if slow.is_empty() {
+        println!("\n{label}: no get past 1 ms");
+        return;
+    }
+    // their time summed: on its cpu, waiting for it, and neither
+    let (span, on, queued, asleep, minflt) = slow.iter().fold((0, 0, 0, 0, 0), |sum, (slow, _)| {
+        (sum.0 + slow.span_us, sum.1 + slow.on_cpu_us, sum.2 + slow.queued_us, sum.3 + slow.asleep_us, sum.4 + slow.minflt)
+    });
+    println!(
+        "\n{label}: {} gets past 1 ms, over {span} µs sampled: shard on its cpu {on} µs, waiting for it {queued} µs, neither {asleep} µs, {minflt} minor faults",
+        slow.len()
+    );
+    println!("\n| Get µs | Start ns | Span µs | On cpu µs | Waiting µs | Neither µs | Minor faults | Major faults | This process's others on its cpu, µs | Other processes on its cpu, µs in the ms about it | Traced waits |");
+    println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |");
+    for (slow, traced) in slow.iter().take(20) {
+        let others: Vec<String> = slow.others.iter().map(|(name, ran)| format!("{name} {ran}")).collect();
+        let foreign: Vec<String> = slow.foreign.iter().map(|(name, ran)| format!("{name} {ran}")).collect();
+        println!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} in {} | {} |",
+            slow.micros,
+            slow.start,
+            slow.span_us,
+            slow.on_cpu_us,
+            slow.queued_us,
+            slow.asleep_us,
+            slow.minflt,
+            slow.majflt,
+            others.join(", "),
+            foreign.join(", "),
+            slow.foreign_span_ms,
+            traced
+        );
+    }
+}
+
+/// Print every other process's threads that ran on the shard's cpu across a window, summed over its
+/// sweeps, the busiest first
+///
+/// # Arguments
+///
+/// * `label` - The arm and window
+/// * `samples` - What the sampler read
+/// * `cpu` - The shard's cpu
+/// * `from` - When the window began, on the monotonic clock
+/// * `to` - When it ended
+fn print_foreign(label: &str, samples: &Samples, cpu: usize, from: u64, to: u64) {
+    // each pair of sweeps inside the window, what ran on the cpu between them
+    let mut ran: HashMap<String, u64> = HashMap::new();
+    let inside: Vec<&(u64, HashMap<i32, (i32, String, Counters)>)> =
+        samples.foreign.iter().filter(|(at, _)| *at >= from && *at <= to).collect();
+    for pair in inside.windows(2) {
+        for (name, micros) in on_cpu(&pair[0].1, &pair[1].1, cpu) {
+            *ran.entry(name).or_default() += micros;
+        }
+    }
+    let mut ran: Vec<(String, u64)> = ran.into_iter().collect();
+    ran.sort_by_key(|(_, micros)| std::cmp::Reverse(*micros));
+    let busiest: Vec<String> = ran.iter().take(8).map(|(name, micros)| format!("{name} {micros} µs")).collect();
+    println!("\n{label}: other processes on cpu {cpu}: {}", busiest.join(", "));
+}
+
+/// Print every wait of the shard's thread past a millisecond the tracer saw, by the thread that held its
+/// cpu, the most first
+///
+/// # Arguments
+///
+/// * `label` - The arm
+/// * `waits` - The waits
+fn print_waits(label: &str, waits: &[Wait]) {
+    // nothing traced, nothing to say
+    if waits.is_empty() {
+        return;
+    }
+    let mut by: HashMap<String, (u64, u64)> = HashMap::new();
+    for wait in waits.iter().filter(|wait| wait.micros > 1_000) {
+        // the holder's name without its id, so a kworker's many threads read as one
+        let name = wait.holder.rsplit_once(':').map_or(wait.holder.as_str(), |(name, _)| name).to_owned();
+        let entry = by.entry(name).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.max(wait.micros);
+    }
+    let mut by: Vec<(String, (u64, u64))> = by.into_iter().collect();
+    by.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    let holders: Vec<String> = by.iter().map(|(name, (count, longest))| format!("{name} {count}, longest {longest} µs")).collect();
+    println!(
+        "\n{label}: {} waits past 0.3 ms traced, {} past 1 ms, behind: {}",
+        waits.len(),
+        waits.iter().filter(|wait| wait.micros > 1_000).count(),
+        holders.join("; ")
+    );
+}
+
+/// One arm: a partition of a size in records of a bound, the cell's gets alone and then beside
+/// back to back pages asked one way, the shard's thread sampled throughout
+///
+/// # Arguments
+///
+/// * `arms` - The run's settings
+/// * `mebibytes` - The partition's size
+/// * `kibibytes` - Its records' bound
+/// * `path` - How its pages are asked
+async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Result<(), TestError> {
+    // a walk's whole page needs a budget that holds it; a client's pages read at the default
+    let scan_memory = (path == "walk").then_some(1 << 30);
+    let temp_dir = storage_dir()?;
+    let conf = conf(&temp_dir, kibibytes << 10, scan_memory);
+    // the large partition, archived by the next start, and a small one beside it
+    let (client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
+    let lines = mebibytes * (1 << 20) / 420;
+    for chunk in (0..lines).collect::<Vec<_>>().chunks(5_000) {
+        write_lines(&client, chunk.iter().map(|seq| line("big", *seq, &body("big"))).collect()).await?;
+    }
+    write_lines(&client, (0..50).map(|seq| line("cell", seq, &body("cell"))).collect()).await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    // the cell resident after its first get, its shard found and sampled
+    let (client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    client.send_one(LineGet::new(vec!["cell".to_owned()])).await?;
+    let (shard, cpu) = shard_thread().expect("the shard's thread");
+    if arms.pin {
+        pin_off(cpu);
+    }
+    let tracer = trace(shard, 3 + arms.secs + 4, temp_dir.path());
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let sampler = sample(shard, cpu, stop_sampling.clone());
+    let files = ThreadFiles::open(shard).expect("the shard's files");
+    // the cell alone
+    let alone_from = now_ns();
+    let alone = time_gets(&client, "cell", 3).await?;
+    let alone_to = now_ns();
+    // then beside the pages, the shard's figures read either side
+    let figures_before = walks(&pool);
+    let beside_from = now_ns();
+    let gets = tokio::spawn({
+        let (client, secs) = (client.clone(), arms.secs);
+        async move { time_gets(&client, "cell", secs).await }
+    });
+    let until = now_ns() + arms.secs * 1_000_000_000;
+    let mut cost = PageCost::default();
+    let mut kept = Vec::new();
+    while now_ns() < until {
+        let before = reading(&files);
+        let pages = match path {
+            // one whole page of the partition's tablet
+            "walk" => {
+                let mut page = walk_page(&pool, "big");
+                assert!(!page.partitions.is_empty(), "a page handed out nothing");
+                // its bytes kept, and its draw let go with the rest of it
+                if arms.keep {
+                    for partition in &mut page.partitions {
+                        kept.push(std::mem::take(&mut partition.bytes));
+                        kept.extend(std::mem::take(&mut partition.more));
+                    }
+                }
+                1
+            }
+            // a client's scan of the whole table, a page at a time
+            _ => {
+                let mut scan = client.scan(LineScan::new()).start().await?;
+                let mut pages = 0;
+                while let Some(page) = scan.next_page().await {
+                    page?;
+                    pages += 1;
+                }
+                pages
+            }
+        };
+        cost.add(pages, before, reading(&files));
+    }
+    let beside = gets.await.expect("the gets' task")?;
+    let beside_to = now_ns();
+    let figures_after = walks(&pool);
+    drop(kept);
+    stop_sampling.store(true, Ordering::Relaxed);
+    let samples = sampler.join().expect("the sampler");
+    let waits = tracer.map(Tracer::finish).unwrap_or_default();
+    // the arm's row, its pages' costs, its holds, and its slow gets attributed
+    let shape = match kibibytes {
+        kibibytes if kibibytes >= 1 << 20 => "one whole record".to_owned(),
+        kibibytes => format!("bounded at {kibibytes} KiB"),
+    };
+    let label = format!("{mebibytes} MiB, {shape}, {path}, shard on cpu {cpu}");
+    println!(
+        "\n| {label} | {} | {} µs, {} µs, {} | {} µs, {} µs | {}, {} in {} s |",
+        cost.pages,
+        quantile(&alone, 0.99),
+        quantile(&alone, 1.0),
+        past(&alone, 1_000),
+        quantile(&beside, 0.99),
+        quantile(&beside, 1.0),
+        past(&beside, 1_000),
+        past(&beside, 5_000),
+        arms.secs,
+    );
+    println!(
+        "\n{label}, a page's cost to its shard: on its cpu {} µs, waiting for it {} µs, {} minor faults, {} major, {} user ticks, {} kernel ticks, {} voluntary switches, {} involuntary",
+        cost.per_page(cost.on_cpu_us),
+        cost.per_page(cost.queued_us),
+        cost.per_page(cost.minflt),
+        cost.per_page(cost.majflt),
+        cost.per_page(cost.utime),
+        cost.per_page(cost.stime),
+        cost.per_page(cost.voluntary),
+        cost.per_page(cost.involuntary),
+    );
+    println!("\n{label}, its scan pages: {}", holds(&figures_before.scan, &figures_after.scan));
+    print_slow(&format!("{label}, alone"), &samples, cpu, &alone, &waits);
+    print_foreign(&format!("{label}, alone"), &samples, cpu, alone_from, alone_to);
+    print_slow(&format!("{label}, beside"), &samples, cpu, &beside, &waits);
+    print_foreign(&format!("{label}, beside"), &samples, cpu, beside_from, beside_to);
+    print_waits(&label, &waits);
+    stop(pool).await?;
+    Ok(())
+}
+
+/// The longest a scan's page of one archived partition holds its shard, seen as the tail of a
+/// resident get on the same shard, every get past a millisecond set beside what the shard's thread
+/// was doing over it (item 375; F133's timing, moved here from `bounded_records`)
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a timing, printed and judged by nobody"]
+async fn what_a_large_partitions_page_holds_its_shard_for() -> Result<(), TestError> {
+    let arms = Arms::from_env();
+    // what the run was: its allocator and its purge delay, the pinning, the governor
+    let allocator = if choice() == MIMALLOC { "mimalloc" } else { "system" };
+    let purge = std::env::var("MIMALLOC_PURGE_DELAY").unwrap_or_else(|_| "default".to_owned());
+    let governor = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").unwrap_or_default();
+    println!(
+        "allocator {allocator} (purge delay {purge}), harness {} the shard's cpu, governor {}, pid {}",
+        if arms.pin { "off" } else { "free to share" },
+        governor.trim(),
+        std::process::id()
+    );
+    println!("\n| Partition | Pages | Alone: p99, max, past 1 ms in 3 s | Beside: p99, max | Beside: past 1 ms, past 5 ms |");
+    println!("| --- | --- | --- | --- | --- |");
+    for mebibytes in &arms.sizes {
+        for kibibytes in &arms.bounds {
+            for path in &arms.paths {
+                arm(&arms, *mebibytes, *kibibytes, path).await?;
+            }
+        }
+    }
+    Ok(())
+}

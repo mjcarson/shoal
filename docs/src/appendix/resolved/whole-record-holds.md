@@ -66,8 +66,9 @@ past 1 ms:
 Beside one whole record a 64 MiB page made a get wait about 25 ms, once a page: X19's hold, its
 checksum and its fold, with the copy's fresh memory. Beside records of at most 1 MiB no get waited 5 ms.
 About one get a page still passed 1 ms beside 64 MiB in records, and a quarter of the bound made it no
-shorter, so it is no record's: it is filed as
-[item 375](../known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page).
+shorter, so it is no record's: it ~~is~~ was filed as item 375, and was the shard waiting for its cpu
+behind another process's thread, not anything of the page's
+([Resolved #375](page-hold-was-a-shared-cpu.md)).
 The test could not be run against the tree before the fix, which had no bound to set; the gibibyte bound
 writes what that tree wrote.
 
@@ -110,8 +111,9 @@ the fix, that a get reads a partition in pieces in place, and that the bound is 
 
 ## Still open
 
-- **A page of a 64 MiB partition still delays a get past 1 ms about once a page**, by something per
-  page and not per record ([item 375](../known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page)).
+- ~~**A page of a 64 MiB partition still delays a get past 1 ms about once a page**, by something per
+  page and not per record~~: the shard waiting for its cpu, cpu 16 on europa, behind another process
+  ([Resolved #375](page-hold-was-a-shared-cpu.md)).
 - **A whole record a build before F133 wrote** is verified and folded whole until a merge or an archive
   pass rewrites it.
 - **A get's load validates every piece in one handler call**, the foreground's twin of this hold, as it
@@ -128,7 +130,7 @@ the fix, that a get reads a partition in pieces in place, and that the bound is 
 | `bounded_records::an_archive_pass_moves_pieces_and_cuts_a_whole_record` | A pass cuts a whole record written before the fix into bounded records |
 | `partitions::tests::a_partition_is_archived_in_bounded_records` | A partition past the bound is archived as records of at most the bound |
 | `bounded_records::a_corrupt_piece_is_refused_by_name` | A page that reads a record alone still refuses a corrupt one by name, and hands out none of its partition |
-| `bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard` (ignored) | The timing above |
+| ~~`bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard`~~ `page_holds::what_a_large_partitions_page_holds_its_shard_for` (ignored) | The timing above, moved by [Resolved #375](page-hold-was-a-shared-cpu.md) |
 
 ## Related
 

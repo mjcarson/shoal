@@ -8074,9 +8074,9 @@ where
                     call,
                     outcome,
                     read,
-                    cpu_ns,
+                    holds,
                 } => {
-                    self.handle_walked(call, outcome, read, cpu_ns).await?;
+                    self.handle_walked(call, outcome, read, holds).await?;
                 }
                 // a planned page's partition: a scan's encoded as a step of the second inbox, and a
                 // driver's now, in order with what is queued beside it, so recovery never waits for

@@ -59,7 +59,8 @@ use crate::server::budget::Shed;
 use crate::server::errors::ShoalError;
 use crate::server::faults;
 use crate::server::scans::{PageWatch, PagePace};
-use crate::server::step_clock::CountedCpu;
+use crate::server::step_clock::{CountedCpu, PollTime};
+use crate::shared::protocol::stats::PollHolds;
 use crate::server::tables::partitions::RecordBytes;
 use crate::server::tables::storage::fs::index::RunReads;
 use crate::server::tables::storage::fs::map::{run_ranges, ArchiveEntry};
@@ -236,9 +237,10 @@ struct ReaderFigures {
     issued: Cell<u64>,
     /// How long the readers waited for their device
     paced: Cell<Duration>,
-    /// The readers' own cpu, in nanoseconds, every poll of each wave's reader counted as it ends
-    /// ([F157](../../../../../docs/src/features/scan-cpu-by-part.md))
-    cpu_ns: Cell<u64>,
+    /// The readers' polls: their own cpu, every poll of each wave's reader counted as it ends
+    /// ([F157](../../../../../docs/src/features/scan-cpu-by-part.md)), and those that held their shard
+    /// past each bound by the wall with the longest ([Resolved #375](../../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+    holds: Cell<PollHolds>,
 }
 
 /// A page's archive reads: the partitions it looked ahead to, and the wave being read
@@ -445,12 +447,13 @@ impl PageReads {
         self.figures.as_ref().map_or(Duration::ZERO, |figures| figures.paced.get())
     }
 
-    /// The page's readers' own cpu so far, in nanoseconds
-    /// ([F157](../../../../../docs/src/features/scan-cpu-by-part.md))
+    /// The page's readers' polls so far: their own cpu
+    /// ([F157](../../../../../docs/src/features/scan-cpu-by-part.md)) and those past each bound by the
+    /// wall with the longest ([Resolved #375](../../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
     #[must_use]
-    pub(super) fn cpu_ns(&self) -> u64 {
+    pub(super) fn holds(&self) -> PollHolds {
         // a page that read no wave spent nothing reading
-        self.figures.as_ref().map_or(0, |figures| figures.cpu_ns.get())
+        self.figures.as_ref().map_or_else(PollHolds::default, |figures| figures.holds.get())
     }
 }
 
@@ -676,9 +679,12 @@ impl PendingWalk {
             answers,
             figures.clone(),
         );
-        // its own cpu counted at every poll, so a reader its page drops still says what it took (F157)
-        let reader = CountedCpu::new(Box::pin(reader), move |nanos| {
-            figures.cpu_ns.set(figures.cpu_ns.get().saturating_add(nanos));
+        // its own cpu and its wall counted at every poll, so a reader its page drops still says what
+        // it took (F157) and how long each poll held its shard (item 375)
+        let reader = CountedCpu::new(Box::pin(reader), move |time: PollTime| {
+            let mut holds = figures.holds.get();
+            holds.count(time.wall_ns, time.cpu_ns);
+            figures.holds.set(holds);
         });
         self.reads.slots = slots;
         self.reads.answers = Some(answered);
@@ -809,7 +815,9 @@ async fn read_one(
     device: Option<Arc<crate::server::scans::TablePace>>,
     watch: Option<Arc<PageWatch>>,
 ) -> Answer {
-    // a test may hold a page's reads once they are drawn and paced
+    // a test may lengthen its reader's poll at each read it issues (item 375), and hold a page's
+    // reads once they are drawn and paced
+    faults::stretch_page_poll(faults::PagePoll::Reader);
     faults::wait_page_reads(map.table_name()).await;
     // what the read takes of its device, which its place among the device's scan reads counts and teaches it
     let bytes = issue.bytes(&entries, map.read_alignment());

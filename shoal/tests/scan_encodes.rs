@@ -89,6 +89,8 @@ fn turn() -> MutexGuard<'static, ()> {
     for part in [CapturePart::Keys, CapturePart::Plan, CapturePart::View] {
         faults::stretch_capture_part(part, None);
     }
+    faults::stretch_page_polls(faults::PagePoll::Merge, None);
+    faults::stretch_page_polls(faults::PagePoll::Reader, None);
     turn
 }
 
@@ -472,6 +474,73 @@ async fn a_step_is_counted_by_its_kind_with_its_own_cpu() -> Result<(), TestErro
         assert_eq!(group_of(page), expected);
     }
     faults::fix_encode_row_cost(None);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A page's merge and its wave readers run in their shard's queues apart from its loop's steps, and
+/// every poll of either that held the shard past 100 µs by the wall is counted in its class with the
+/// longest: one held 300 µs on its own cpu, and one held 2 ms off it as a preemption holds it
+/// ([Resolved #375](../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pages_long_polls_off_its_loop_are_counted() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    // the group, archived by a start's merge and left on disk by the next, so a page reads it in a
+    // wave and merges it
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf.clone()).await?;
+    let rows: Vec<Entry> = (0..ROWS).map(|seq| entry(seq, 1)).collect();
+    write(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    pool.exit()?;
+    drop(client);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf).await?;
+    let expected: BTreeMap<String, Entry> = rows.iter().map(|row| (row.seq.clone(), row.clone())).collect();
+    // each part's polls held on its own cpu, then off it, a scan's page at a time
+    for part in [faults::PagePoll::Merge, faults::PagePoll::Reader] {
+        for (held, stretch) in [
+            (Duration::from_micros(300), faults::Stretch::Spin),
+            (Duration::from_millis(2), faults::Stretch::Sleep),
+        ] {
+            faults::stretch_page_polls(part, Some((held, stretch)));
+            let before = walks(&pool).scan;
+            let scan = page(&pool, WalkClass::Scan);
+            let after = walks(&pool).scan;
+            faults::stretch_page_polls(part, None);
+            assert_eq!((scan.archived, scan.resident), (1, 0), "{part:?}: the group read from its archive");
+            assert_eq!(group_of(&scan), expected, "{part:?}: the page's rows");
+            // the held poll past 100 µs in its own part, and past 1 ms for one held 2 ms, the longest
+            // at least it
+            let (now, then) = match part {
+                faults::PagePoll::Merge => (after.polls.merges, before.polls.merges),
+                faults::PagePoll::Reader => (after.polls.readers, before.polls.readers),
+            };
+            let past: Vec<u64> = now.past.iter().zip(then.past).map(|(now, then)| now - then).collect();
+            assert!(past[0] >= 1, "{part:?}, {stretch:?}: no poll past 100 µs counted: {past:?}");
+            if held >= Duration::from_millis(1) {
+                assert!(past[1] >= 1, "{part:?}, {stretch:?}: no poll past 1 ms counted: {past:?}");
+            }
+            let held_us = u64::try_from(held.as_micros()).expect("a short hold");
+            assert!(now.longest_us >= held_us, "{part:?}, {stretch:?}: longest {} µs", now.longest_us);
+            // and none of it a step of its loop's, which a poll in its queues is not
+            assert_eq!(after.captures.past[1], before.captures.past[1], "{part:?}: a capture counted the poll");
+        }
+    }
+    // a driver's page's merge counted in its own class, its scan class's left as it was
+    faults::stretch_page_polls(faults::PagePoll::Merge, Some((Duration::from_millis(2), faults::Stretch::Sleep)));
+    let before = walks(&pool);
+    let driver = page(&pool, WalkClass::Driver);
+    let after = walks(&pool);
+    faults::stretch_page_polls(faults::PagePoll::Merge, None);
+    assert_eq!(group_of(&driver), expected);
+    assert!(after.driver.polls.merges.past[1] > before.driver.polls.merges.past[1], "{:?}", after.driver.polls);
+    assert_eq!(after.scan.polls.merges.past, before.scan.polls.merges.past, "a driver's poll counted as a scan's");
     pool.exit()?;
     drop(client);
     Ok(())

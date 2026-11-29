@@ -1295,6 +1295,74 @@ pub fn stretch_chunk_place() {
     }
 }
 
+/// The parts of a walk page's work off its loop whose polls a test may lengthen
+/// ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagePoll {
+    /// The page's merge, once at each partition it takes
+    Merge,
+    /// A wave reader, once at each read it issues
+    Reader,
+}
+
+/// Whether a test lengthens any page's polls off its loop, so the check costs one load until it does
+static PAGE_POLLS_STRETCHED: AtomicBool = AtomicBool::new(false);
+
+/// How each part's polls are lengthened, the merge's first and a reader's second
+static PAGE_POLL_STRETCHES: Mutex<[Option<(std::time::Duration, Stretch)>; 2]> = Mutex::new([None, None]);
+
+/// Where a part's stretch is kept
+///
+/// # Arguments
+///
+/// * `part` - The part
+fn page_poll_slot(part: PagePoll) -> usize {
+    match part {
+        PagePoll::Merge => 0,
+        PagePoll::Reader => 1,
+    }
+}
+
+/// Lengthen a poll of every walk page's merge at each partition it takes, or of its readers at each
+/// read they issue, inside the poll; or stop ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+///
+/// A page's merge and its readers run in their shard's scan or medium queue, apart from its loop's
+/// steps, so a test sees their long polls counted by the wall as a step's are. Process wide, as every
+/// stretch is.
+///
+/// # Arguments
+///
+/// * `part` - Whose polls
+/// * `stretch` - How long and how, none to stop
+pub fn stretch_page_polls(part: PagePoll, stretch: Option<(std::time::Duration, Stretch)>) {
+    // the stretches first, then whether any is set, so no poll reads a flag without its stretch
+    let mut stretches = PAGE_POLL_STRETCHES.lock().unwrap_or_else(PoisonError::into_inner);
+    stretches[page_poll_slot(part)] = stretch;
+    PAGE_POLLS_STRETCHED.store(stretches.iter().any(Option::is_some), Ordering::Release);
+}
+
+/// Lengthen a poll of a part of a page's work as a test asked: nothing, at one load, unless one did
+///
+/// # Arguments
+///
+/// * `part` - Whose poll it is
+pub fn stretch_page_poll(part: PagePoll) {
+    // nothing stretched: one load
+    if !PAGE_POLLS_STRETCHED.load(Ordering::Acquire) {
+        return;
+    }
+    let stretch = PAGE_POLL_STRETCHES.lock().unwrap_or_else(PoisonError::into_inner)[page_poll_slot(part)];
+    match stretch {
+        // on the thread's own cpu until it has spent the time
+        Some((time, Stretch::Spin)) => spin_on_cpu(u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)),
+        // off its cpu, as a preemption holds it
+        Some((time, Stretch::Sleep)) => std::thread::sleep(time),
+        // on its cpu in the kernel, a page fault at a time
+        Some((_, Stretch::Touch(bytes))) => touch_fresh_pages(bytes),
+        None => (),
+    }
+}
+
 /// Whether a test lengthens any timed part of a capture, so the check costs one load until it does
 static CAPTURE_PARTS_STRETCHED: AtomicBool = AtomicBool::new(false);
 

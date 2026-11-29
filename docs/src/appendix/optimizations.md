@@ -6166,7 +6166,7 @@ first run's set apart are `shoal-spike-scan/results/o163/report.md`, its data in
 | **Depends on** | nothing |
 | **Blocks** | nothing |
 | **Tradeoff** | A wider slot fits fewer partitions on a page, about 4% more pages for every map; a list record costs every read of a large partition one more read |
-| **Benchmark** | `bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard` at 256 MiB, before and after |
+| **Benchmark** | ~~`bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard`~~ `page_holds::what_a_large_partitions_page_holds_its_shard_for` at 256 MiB (`PAGE_HOLD_SIZES=256`), its shard placed on a core nothing else uses ([Resolved #375](resolved/page-hold-was-a-shared-cpu.md)), before and after |
 
 ### O165. A get's load of a partition in pieces validates every piece in one handler call
 

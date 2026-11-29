@@ -4046,6 +4046,12 @@ a step (`StepPolls`), counted as the scan class's `indexes` kind. What is left i
 folds and a page in rows' handling of its walks' rows: `StepPolls` around each unit between two offers, its figures
 carried back with the page's outcome as an ordered page's are.
 
+**And each poll's length since [Resolved #375](resolved/page-hold-was-a-shared-cpu.md)** (2026-11-29): `poll_timed`
+says each poll's wall beside its cpu, and a class's `polls` counts, by part (`merges`, `readers`, `tasks`), the polls
+past 100 µs, 1 ms and 10 ms and the longest. What is left is the polls as steps, their own cpu and kernel events beside
+the wall as F130's steps have them, and what holds a merge's poll past 100 µs
+([item 471](known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)).
+
 ## A node's huge pages, a deployment's choice
 
 Left out of [O157](optimizations.md#o157-a-nodes-heap-on-transparent-huge-pages) (2026-11-06), whose A/B

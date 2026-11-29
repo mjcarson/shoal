@@ -31,8 +31,9 @@ loop steps:
 
 | Figure | What it sums | Where it is counted |
 | --- | --- | --- |
-| `merge_cpu_ns` | A page's merge (`PendingWalk::finish`, its folds and the reads it makes alone) and its wave readers, whose cpu its end carries (`WalkRows::reader_cpu_ns`) | The page's shard's loop, when its reads land (`ServerMsg::Walked`'s `cpu_ns`), a driver's and a scan's apart |
-| `task_cpu_ns` | A client's scan page's task: each tablet's walk asked and waited for, its rows validated, held to the filter, projected and encoded, or folded into an aggregate | The page's shard's loop, when its task ends (`Scanned::cpu_ns`), the scan class's alone |
+| `merge_cpu_ns` | A page's merge (`PendingWalk::finish`, its folds and the reads it makes alone) and its wave readers, whose cpu its end carries (`WalkRows::reader_holds`, ~~`reader_cpu_ns`~~) | The page's shard's loop, when its reads land (`ServerMsg::Walked`'s `holds`, ~~`cpu_ns`~~), a driver's and a scan's apart |
+| `task_cpu_ns` | A client's scan page's task: each tablet's walk asked and waited for, its rows validated, held to the filter, projected and encoded, or folded into an aggregate | The page's shard's loop, when its task ends (`Scanned::holds`, ~~`Scanned::cpu_ns`~~), the scan class's alone |
+| `polls` | Since [Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md): each part's polls (`merges`, `readers`, `tasks`) past 100 µs, 1 ms and 10 ms by the wall, and the longest. `PolledCpu` and `CountedCpu` hand out a `PollHolds`, each poll's wall read where its cpu always was | Where its part's cpu is |
 
 Both reach a node's figures in `NodeStats::scans`, summed over its shards, and read as zero from a build before this
 one. The measurement that read them, `where_a_scans_cpu_lands`, reads every thread's time on its cpu beside them, which
@@ -68,7 +69,10 @@ says what the counted parts leave out.
   scan's work is a step of 64 KiB or the part of one before an await, so the reads are a few parts in a thousand of
   what they time; a page whose merge awaits a read for every partition pays them a partition.
 - **Totals, not steps.** A long poll is not counted as a step past W7's 100 µs, which the step clause would judge; the
-  todo keeps that part ([the scan queue's steps timed](../appendix/todos.md#the-scan-queues-steps-timed)).
+  todo keeps that part ([the scan queue's steps timed](../appendix/todos.md#the-scan-queues-steps-timed)). ~~Nor is its
+  length.~~ Since [Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md) each part's polls past each bound
+  by the wall are counted with the longest, which found
+  [item 471](../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page).
 - **What it leaves out**: the relays' and the writers' work on a page's frames, the loop's handling of its messages,
   and the reactor's issuing and reaping of its reads. X42 read those as a shard's threads' time on their cpus less the
   counted parts: about 500 ns a resident row and 3,350 an archived one on europa.
@@ -103,6 +107,8 @@ neither a get's nor a write's path reads it.
 | `shoal-proto` `stats::tests::a_pages_own_cpu_is_its_shards_summed` | A node's merge and task cpu not summed over its shards, a driver's task counted, or a build before it read as anything but zero |
 | `shoal/tests/scans.rs` `a_scans_pages_count_their_merges_and_tasks_own_cpu` | A client's scan of every film and one whose filter keeps none counting no merge or task cpu, or counting a driver's |
 | `shoal/tests/scan_cpu.rs` `where_a_scans_cpu_lands` (ignored) | The measurement X42 was read from: each part's cpu a row beside the shards' threads', resident and archived, four ways |
+| `shoal-proto` `stats::tests::a_pages_long_polls_are_counted_by_the_wall` | A future's polls not counted past each bound by the wall, its longest lost, the parts summed together across shards, or a build before them read as anything but none ([Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md)) |
+| `shoal/tests/scan_encodes.rs` `a_pages_long_polls_off_its_loop_are_counted` | A page's merge or reader poll held past 100 µs, on its cpu or off it, not counted in its part, or a driver's counted as a scan's (Resolved #375) |
 
 ## Related
 

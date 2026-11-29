@@ -108,6 +108,9 @@ libc = "0.2"
 # way the pool reserves the client port ([F38])
 # and its children report their bound endpoints on one line of json
 serde_json = "1"
+# `page_holds` runs its timing on the allocator a deployed node runs as well as the system's, chosen
+# at its first allocation (item 375); already in the lockfile through the node programs
+mimalloc = { workspace = true }
 
 # the micro benchmarks reach crate private internals of shoal-core through its `bench`
 # feature, so they cannot be built without it

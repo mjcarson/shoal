@@ -312,8 +312,9 @@ hold shows as a slow get:
 | 64 MiB, records of at most 256 KiB | 128 | 15, 15 | 15, 10 | 3.4, 1.2 | 2.1, 2.0 |
 
 No get waited 5 ms beside bounded records on either side.
-[Item 375](../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page)'s
-tail is unchanged, though a page's fresh memory was halved, so the copies were not its cause.
+Item 375's tail is unchanged, though a page's fresh memory was halved, so the copies were not its cause.
+~~Nor was anything of the page's~~: each of those gets was the shard waiting for its cpu, cpu 16 on europa,
+behind another process's thread ([Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md)).
 
 ## Tests
 

@@ -701,6 +701,7 @@
   - [372. A table's encode steps could be held at a row or two for its shard's life by one slow first step](appendix/resolved/encode-cost-relearned.md)
   - [373. A scan's page held its shard's thread for a whole archived partition's verify and fold](appendix/resolved/whole-record-holds.md)
   - [374. Scan pages each read a large partition and waited for room for its copy, shed with their reads thrown away](appendix/resolved/scan-draws-held-and-waited.md)
+  - [375. A get beside a 64 MiB partition's pages waited for its cpu behind another process, not for the pages](appendix/resolved/page-hold-was-a-shared-cpu.md)
   - [376. A scan's page over dead archived partitions read past its bound to the end of its range](appendix/resolved/dead-archived-bytes-counted.md)
   - [380. A client that never read its scans' answers held their draws on the scan budget](appendix/resolved/unread-scan-answers-bounded.md)
   - [381. A get that named no partition key was never answered](appendix/resolved/empty-get-refused.md)

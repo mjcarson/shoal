@@ -5482,6 +5482,7 @@ dependencies = [
  "deepsize2",
  "futures",
  "libc",
+ "mimalloc",
  "opentelemetry",
  "opentelemetry_sdk",
  "rcgen",

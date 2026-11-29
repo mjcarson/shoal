@@ -334,11 +334,33 @@ nodes:
           after: [1.28, 1.21, 1.35]
   - id: "I375"
     title: "Item 375: a page of 64 MiB delays a get past 1 ms once a page"
-    docs: ["../../../appendix/known-issues.md#375-a-scans-page-of-a-64-mib-partition-still-delays-a-get-on-its-shard-past-a-millisecond-about-once-a-page"]
+    status: done
+    docs: ["../../../appendix/resolved/page-hold-was-a-shared-cpu.md"]
     description:
       why: "A scan's page of a 64 MiB partition in bounded records still delays a get on its shard past a millisecond about once a page, and nothing yet says why."
-      what: "The tail is attributed, from the shard thread's page faults and kernel time around a page, and a get beside a large partition's page keeps to W7's budget."
-      details: "F134 ended a page's copies and halved its fresh memory, and the tail stayed, so the copies were not its cause; a page's reads into fresh buffers remain suspects."
+      what: "The tail is attributed, and was not the page's. Each such get was the shard woken and waiting for its cpu, which another process's thread held. On a core nothing else uses, a get beside a large partition's pages keeps to W7's budget."
+      details: "Resolved 2026-11-29 (Resolved #375). On europa a node of one shard runs it on cpu 16 whatever its `taskset`. That is where europa's tmdb node pins its object executor, and where the scheduler put the Claude Code CLI's threads (`claude`, `JITWorker`, `mi-scavenger`), which a bpftrace of the shard's thread named as the holders of every wait past 1 ms. On cpu 8 no get passed 1 ms beside the pages, through the admin walk or a client's scan, on the system allocator or mimalloc. No engine change for the tail: the timing moved to `shoal/tests/page_holds.rs`, which places its shard and attributes each slow get, and a page's polls off its loop are counted by part (`WalkClassFigures::polls`). Found on the way: item 471 (a page's merge polls past 100 µs) and item 472 (`taskset` places no shard)."
+    acceptance:
+      - feature: { text: "Every get past 1 ms beside a 64 MiB partition's pages is attributed: the shard on its cpu, waiting for it or asleep over the get, its page faults, the thread that held its cpu, and any page step or poll past 100 µs, under the system allocator and under mimalloc at a purge delay of 100 ms", test: "shoal/tests/page_holds.rs::what_a_large_partitions_page_holds_its_shard_for", status: met }
+      - integration: { text: "A page's merge and wave-reader polls past 100 µs by the wall are counted by class, with the longest", test: "shoal/tests/scan_encodes.rs::a_pages_long_polls_off_its_loop_are_counted", status: met }
+      - perf: { text: "Beside a client's scan of a 64 MiB partition at the default scan budget, a resident get's p99 stays within max(1.10 × alone, alone + 0.1 ms), 144 µs at alone's median (page-hold-get-p99)", metric: page-hold-get-p99, at-most: 144 }
+      - perf: { text: "Beside the same scan no get passes 1 ms, as none does alone (page-hold-longest-get)", metric: page-hold-longest-get, at-most: 1000 }
+    performance:
+      labels: ["Alone", "Beside a client's scan"]
+      note: "`page_holds::what_a_large_partitions_page_holds_its_shard_for` on europa (Ryzen 9 7945HX, powersave as the host was), a standalone node of one shard in release, storage on the Optane's XFS. The shard was placed on cpu 8 (`PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7`), a core nothing else pins, and the client was under `taskset -c 9-14`. A resident partition of 50 lines was got one get after another, for 3 s alone, then for 8 s beside back-to-back client scans of the table's archived 64 MiB partition in records of 1 MiB at the default scan budget. Four runs: two on the system allocator and two on mimalloc at a purge delay of 100 ms, each figure the median of the four runs with their range. With the shard on cpu 16, where a node of one shard lands by default, the same runs had up to 8 gets past 1 ms in a window, alone and beside. Logs: `../shoal-benchmarks/shoal-spike-scan/results/i375/`."
+      metrics:
+        - name: Resident get p99, µs
+          key: page-hold-get-p99
+          unit: µs
+          better: lower
+          before: [44.5, 44, 45]
+          after: [54, 52, 57]
+        - name: Longest resident get, µs
+          key: page-hold-longest-get
+          unit: µs
+          better: lower
+          before: [202.5, 145, 456]
+          after: [698, 618, 780]
   - id: "O164"
     title: "O164 A partition past 128 records grows them"
     optional: true
@@ -774,6 +796,33 @@ nodes:
       what: "Every group a shard leads with a copy quarantined `Unreadable` is repaired as soon as the repair before it is committed, not 30 s later."
     acceptance:
       - integration: "Two groups one node leads, quarantined `Unreadable` at once, are both repaired well inside 30 s"
+  - id: "I471"
+    title: "Item 471: a page's merge polls hold their shard past 100 µs about forty times a 64 MiB page"
+    docs: ["../../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page"]
+    description:
+      why: "A page's merge, readers and task run on their shard's thread, and beside pages of a 64 MiB partition its merge's polls passed 100 µs about forty times a walk page and once a client's page, at most 221 µs, against W7's step clause."
+      what: "What holds a merge's or a task's poll past 100 µs is known, and whether a waiting get ever waits for it; if it does, no such poll passes 100 µs while its shard has a message waiting."
+      details: "Filed 2026-11-29 by Resolved #375, which built the count (`WalkClassFigures::polls`). glommio's `yield_if_needed` gives the thread up only once the scan queue's 100 µs slice ends or another queue has work, so a poll past 100 µs may cost a get nothing."
+    acceptance:
+      - perf: "Beside back-to-back pages of a 64 MiB partition, on a core of its own, no merge or task poll passes 100 µs while its shard's main queue has a message waiting, or the polls past it are attributed and none passes 100 µs"
+  - id: "I472"
+    title: "Item 472: a taskset on an in-process timing places none of its node's shards"
+    docs: ["../../../appendix/known-issues.md#472-a-taskset-on-an-in-process-timing-places-none-of-its-nodes-shards"]
+    description:
+      why: "Every executor pins itself where its node's conf says, whatever the process's mask, so a timing quoted as run under `taskset -c 12-15` ran its shards on cpus 16 and 1 to 3 on europa, beside the tmdb node and whatever the scheduler put there."
+      what: "Each in-process timing places its shards on cores nothing else pins and says where they ran, or a node takes its cpus from those its process may run on."
+      details: "Filed 2026-11-29 by Resolved #375, whose tail was this shared cpu. `page_holds` places its shard by `PAGE_HOLD_EXCLUDE_CORES`; F155's, F156's, F157's, F158's, O197's and item 450's timings do not."
+    acceptance:
+      - integration: "An in-process timing on europa reports the cpu each of its shards ran on, and none of them is a cpu the deployed tmdb node pins"
+  - id: "I473"
+    title: "Item 473: rows read back past a node's floor under the workspace's load are evicted past the row's bound"
+    docs: ["../../../appendix/known-issues.md#473-rows-read-back-past-a-nodes-floor-under-the-workspaces-load-are-evicted-past-the-rows-bound"]
+    description:
+      why: "`resident_floor::a_node_past_its_floor_holds_its_rows_to_a_reserve` failed once under the workspace's load: every row was read back, but 8,997 of 10,000 partitions were evicted over the read-back, past its bound of seven tenths, and it passed alone after."
+      what: "Whether a slow read-back only met more checks than the row allows for, or a pass evicted past three fifths of the reserve Resolved #338 holds it to, is known, and the row or the reserve is mended."
+      details: "Filed 2026-11-29 by Resolved #375's workspace run. The next failure must keep each pass's evictions with its pressure across the read-back."
+    acceptance:
+      - integration: "`a_node_past_its_floor_holds_its_rows_to_a_reserve` passes every workspace run at six threads in `/optane/shoal-target` over several runs, or what it found is attributed"
 ---
 # Found on the way, any time
 

@@ -63,6 +63,7 @@ use reads::{PageReads, ReadState};
 
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::errors::ShoalError;
+use crate::server::faults;
 use crate::server::scans::{PagePace, PageWatch, ScanRead, TablePace};
 use crate::server::step_clock::CaptureClock;
 use crate::server::steps::{Steps, STEP};
@@ -725,9 +726,11 @@ pub struct WalkRows {
     /// Whether the page ended because the next partition did not fit what it had left, or was cut
     /// at it (F142)
     pub full: bool,
-    /// Its wave readers' own cpu by the page's end, in nanoseconds, which its merge's own is counted
-    /// beside ([F157](../../../../docs/src/features/scan-cpu-by-part.md))
-    pub reader_cpu_ns: u64,
+    /// Its wave readers' polls by the page's end: their own cpu, which its merge's own is counted
+    /// beside ([F157](../../../../docs/src/features/scan-cpu-by-part.md)), and those that held the
+    /// shard past each bound by the wall with the longest
+    /// ([Resolved #375](../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+    pub reader_holds: crate::shared::protocol::stats::PollHolds,
 }
 
 /// What a scan page has drawn from its node's scan budget, drawn again as its reads pass it
@@ -2760,6 +2763,8 @@ impl PendingWalk {
             if pace.as_ref().is_some_and(PagePace::abandoned) {
                 return Err(given_up());
             }
+            // a test may lengthen the merge's poll at each partition it takes (item 375)
+            faults::stretch_page_poll(faults::PagePoll::Merge);
             // the smaller of the two heads; a key both hold is the resident one's
             let resident_key = self.resident.front().map(|(key, _)| *key);
             let archived_key = match self
@@ -3700,8 +3705,8 @@ impl PendingWalk {
         page.drawn = draws.map(|draws| draws.permits).unwrap_or_default();
         page.paced = pace.map_or_else(Default::default, PagePace::waited) + self.map_waited() + self.reads.paced();
         page.reads += self.reads.issued();
-        // and what its readers spent on their own cpu (F157)
-        page.reader_cpu_ns = self.reads.cpu_ns();
+        // and what its readers spent on their own cpu (F157), and how long their polls held it (item 375)
+        page.reader_holds = self.reads.holds();
         // and what its view read of its map (item 392)
         (page.map_reads, page.map_bytes, page.map_cached) = self.archived.map_reads();
         page
