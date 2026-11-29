@@ -31,7 +31,7 @@ const MOVES_FOLLOWED: usize = 3;
 
 use crate::server::errors::ShoalError;
 use crate::server::scans::{ForegroundRead, TablePace};
-use crate::server::tables::partitions::{PartitionRead, RecordBytes};
+use crate::server::tables::partitions::{CheckedRecord, RecordBytes};
 use crate::server::tables::PartitionBytes;
 use crate::server::ServerError;
 use crate::shared::traits::TableNameSupport;
@@ -974,6 +974,23 @@ impl TabletUsage {
 /// same function ([F133](../../../../../../docs/src/features/bounded-records.md)).
 pub type FoldFn = fn(&[u8], &[&[u8]]) -> Result<rkyv::util::AlignedVec, ServerError>;
 
+/// Check one record's bytes as the table's partition type, set by the table where that type is known,
+/// so the loader validates a get's pieces in its own task, a step between each, and the shard's loop
+/// only makes each an archive
+/// ([O165](../../../../../../docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call))
+pub type CheckFn = fn(ReadResult) -> CheckedRecord;
+
+/// A partition a get's read found, before its pieces are checked
+/// ([F133](../../../../../../docs/src/features/bounded-records.md), O165)
+#[derive(Debug)]
+pub enum Loadable {
+    /// One whole partition: its one record, or its chain folded
+    Whole(PartitionBytes),
+    /// The records of a partition in pieces with no fragment over them, in sort order, each verified
+    /// against its checksum and held as it lies, more than one, none checked yet
+    Pieces(Vec<ReadResult>),
+}
+
 /// How a declared table's archived record, a whole partition at its alignment, is made into its order
 /// index entry, set by the table where its row type is known, so a compactor that installs or drops a
 /// tablet's records makes its entries again ([F165](../../../../../../docs/src/features/order-index-carried.md))
@@ -1102,6 +1119,9 @@ pub struct ArchiveMap {
     index: PagedIndex,
     /// How this table's partitions are folded from their chains, if they can be written as fragments
     folder: Cell<Option<FoldFn>>,
+    /// How this table's records are checked as its partition type, for the loader's checks of a get's
+    /// pieces (O165)
+    checker: Cell<Option<CheckFn>>,
     /// This shard's order index of the table, when the table declares an order: kept beside the map
     /// so its compactor commits it with the archives and every reader of the map finds it
     /// ([F164](../../../../../../docs/src/features/order-index-at-apply.md))
@@ -1190,6 +1210,7 @@ impl ArchiveMap {
             active: RefCell::new(Uuid::new_v4()),
             index,
             folder: Cell::new(None),
+            checker: Cell::new(None),
             order: RefCell::new(None),
             order_encoder: Cell::new(None),
             pace: OnceCell::new(),
@@ -1693,6 +1714,21 @@ impl ArchiveMap {
         self.folder.set(Some(folder));
     }
 
+    /// Give this map the check of its table's records as its partition type (O165)
+    ///
+    /// # Arguments
+    ///
+    /// * `checker` - How a record is checked
+    pub fn set_checker(&self, checker: CheckFn) {
+        self.checker.set(Some(checker));
+    }
+
+    /// The check of this table's records as its partition type, if its table gave it one (O165)
+    #[must_use]
+    pub fn checker(&self) -> Option<CheckFn> {
+        self.checker.get()
+    }
+
     /// Give this map its table's order index on this shard (F164)
     ///
     /// # Arguments
@@ -2178,16 +2214,17 @@ impl ArchiveMap {
         Ok((Some(read), looked_again))
     }
 
-    /// A partition's records as a get holds them: in pieces, each validated and read in place, when
+    /// A partition's records as a get holds them: in pieces, each verified and read in place, when
     /// its base continues in pieces and no fragment lies over them, or else one whole partition
-    /// ([F133](../../../../../../docs/src/features/bounded-records.md))
+    /// ([F133](../../../../../../docs/src/features/bounded-records.md)); the loader checks each piece
+    /// as the table's type after, a step between each (O165)
     ///
     /// Returns nothing if the map no longer names the partition.
     ///
     /// # Arguments
     ///
     /// * `id` - The partition's key
-    pub async fn read_loadable(&self, id: u64) -> Result<Option<PartitionRead>, ServerError> {
+    pub async fn read_loadable(&self, id: u64) -> Result<Option<Loadable>, ServerError> {
         // a partition the map does not name has been pruned
         let Some(chain) = self.chain_of(id).await? else {
             return Ok(None);
@@ -2198,11 +2235,12 @@ impl ArchiveMap {
         let Some(read) = self.read_records_from(id, chain).await?.0 else {
             return Ok(None);
         };
-        // pieces with nothing over them are held as they are; anything else is one partition
+        // pieces with nothing over them are held as they are, each checked by the loader after; anything
+        // else is one partition
         if read.fragments.is_empty() && read.base.len() > 1 {
-            return Ok(Some(PartitionRead::Pieces(read.base)));
+            return Ok(Some(Loadable::Pieces(read.base)));
         }
-        Ok(Some(PartitionRead::Whole(self.join(read)?)))
+        Ok(Some(Loadable::Whole(self.join(read)?)))
     }
 
     /// One whole partition of a chain's records: its one record, or every record folded

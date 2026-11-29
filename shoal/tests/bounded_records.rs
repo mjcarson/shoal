@@ -23,7 +23,7 @@ use shoal::shared::traits::{PartitionKeySupport, RkyvSupport};
 use shoal::storage::fs::conf::{
     FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf,
 };
-use shoal::storage::fs::{ArchiveMap, ChainEntry, UNPACKED_BASE_RECORDS};
+use shoal::storage::fs::{record_checksum, ArchiveMap, ChainEntry, UNPACKED_BASE_RECORDS};
 use shoal::storage::FileSystem;
 use shoal::tables::walk::walked_sorted;
 use shoal::tables::PersistentSortedTable;
@@ -562,6 +562,48 @@ async fn a_corrupt_piece_is_refused_by_name() -> Result<(), TestError> {
         Err(other) => panic!("a get of a partition with a corrupt piece was refused as {other:?}"),
         Ok(_) => panic!("a get of a partition with a corrupt piece was answered"),
     }
+    stop(pool).await?;
+    Ok(())
+}
+
+/// A piece that verifies against its checksum and does not validate as the table's partition type,
+/// which the loader's check of it finds, is refused to a get by name, never answered with the pieces
+/// before it, and the partition beside it still reads
+/// ([O165](../../docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piece_that_fails_its_check_is_refused_by_name() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir, BOUND);
+    let mut model = Model::new();
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    let lines = (0..600).map(|seq| line("big", seq, &body("big"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    let lines = (0..20).map(|seq| line("small", seq, &body("small"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    // the root of the partition's second record pointed nowhere, and the record's checksum made again
+    // over what it now holds, so the read verifies it and only its check can refuse it
+    let chain = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
+    assert!(chain.fragments.is_empty() && chain.pieces.len() >= 2, "{chain:?}");
+    let piece = chain.pieces.first().expect("a piece");
+    let path = temp_dir.path().join("Line").join("archives").join(piece.archive.to_string());
+    let mut bytes = std::fs::read(&path)?;
+    let offset = usize::try_from(piece.offset).unwrap();
+    let end = offset + piece.size;
+    bytes[end - 8..end].fill(0xff);
+    let checksum = record_checksum(&bytes[offset..end]);
+    bytes[offset - 8..offset].copy_from_slice(&checksum.to_le_bytes());
+    std::fs::write(&path, &bytes)?;
+    // a get of it is refused by name, never answered with the pieces that checked
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    match client.send_one(LineGet::new(vec!["big".to_owned()])).await {
+        Err(shoal::client::Errors::Server { code: ErrorCode::CorruptArchive, .. }) => (),
+        Err(other) => panic!("a get of a partition with a piece that fails its check was refused as {other:?}"),
+        Ok(_) => panic!("a get of a partition with a piece that fails its check was answered"),
+    }
+    // and the small partition beside it reads as it was written
+    assert_reads(&client, &model, "small", "beside a piece that failed its check").await?;
     stop(pool).await?;
     Ok(())
 }

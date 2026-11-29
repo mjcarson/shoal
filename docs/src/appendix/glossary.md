@@ -444,9 +444,17 @@ directly. `shoal-proto`'s since [F132](../features/whole-partitions-in-answers.m
 wrote them.
 
 **ValidatedArchive** — What `MaybeLoaded::Accessible` holds: a partition's archived bytes plus the
-fact that they were validated when the read that produced them landed. Its only constructor
-validates and its accessor does not, so a query seeks an evicted partition rather than re-running
+fact that they were validated when the read that produced them landed. Its constructors validate, or
+take a `CheckedRecord` the loader validated as the same type
+([O165](optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)),
+and its accessor does not, so a query seeks an evicted partition rather than re-running
 rkyv's validator over the whole buffer first ([F4](../features/validated-archives.md)).
+
+**CheckedRecord** — A record's bytes and what validating them as a partition type found: the type, its
+length and its root, or why it did not validate. Made only by `CheckedRecord::check::<P>`, which the loader
+runs on each piece of a get's partition through the check its table gave the archive map, a sleep between
+pieces, so the loop only makes each a `ValidatedArchive` by `from_checked`, which refuses one checked as
+another type ([O165](optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)).
 
 **Opener** — A `Queries` or `Response` frame with `STREAMED` set: it carries what it always carried
 ahead of its payload, then the stream's declared length, and its payload follows in data frames

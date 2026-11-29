@@ -1295,6 +1295,47 @@ pub fn stretch_chunk_place() {
     }
 }
 
+/// How long a test has every check of a get's piece spin on its thread's cpu, zero for not at all
+static PIECE_CHECK_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// How many checks of a get's pieces a test's stretch has lengthened
+static PIECE_CHECKS_STRETCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Lengthen every check of a piece a get's load makes, on the thread's own cpu, or stop
+/// ([O165](../../../docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call))
+///
+/// A piece's check stands for its validation, whatever does it, so a test sees whether a get's load
+/// holds its shard for one piece or for all of them. Process wide, so a test that stretches them runs in
+/// a binary of its own.
+///
+/// # Arguments
+///
+/// * `stretch` - How long each check spins, none to stop
+pub fn stretch_piece_checks(stretch: Option<std::time::Duration>) {
+    // zero is none, so no check reads a stretch that was never set
+    let nanos = stretch.map_or(0, |time| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX));
+    PIECE_CHECK_NANOS.store(nanos, Ordering::Release);
+}
+
+/// Lengthen a piece's check as a test asked: nothing, at one load, unless one did, and counted when it did
+pub fn stretch_piece_check() {
+    // nothing stretched: one load
+    let nanos = PIECE_CHECK_NANOS.load(Ordering::Acquire);
+    if nanos == 0 {
+        return;
+    }
+    // on the thread's own cpu until it has spent the time, as the validation it stands for would
+    spin_on_cpu(nanos);
+    PIECE_CHECKS_STRETCHED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// How many checks of a get's pieces a test's stretch has lengthened since the process began
+#[must_use]
+pub fn piece_checks_stretched() -> u64 {
+    // one load
+    PIECE_CHECKS_STRETCHED.load(Ordering::Acquire)
+}
+
 /// The parts of a walk page's work off its loop whose polls a test may lengthen
 /// ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

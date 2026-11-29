@@ -6189,13 +6189,30 @@ the partition each.
 
 | | |
 | --- | --- |
-| **Rank** | **any time**, optional. Filed by [F133](../features/bounded-records.md) (2026-11-07) |
-| **Impact** | Argued. A get's read of an archived partition is validated where its answer lands, on the shard's loop, in one call. Since F133 a large partition arrives as its pieces, and the call validates each in turn: a hold of the whole partition's validation, as before F133, and no longer. It is the foreground's twin of [item 373](resolved/whole-record-holds.md), which F133 cured for a scan's page alone |
-| **Difficulty** | M. The pieces could be validated in the loader's task, a step between each, if a validated archive could cross from it to the table; today `ValidatedArchive::new` is its only constructor, by design (F4), and the loader holds no partition type. A table's fold function pointer, as F61 hands the map one, could build the `ValidatedPieces` there |
+| **Rank** | ~~**any time**, optional.~~ **Acted on** (2026-11-29). Filed by [F133](../features/bounded-records.md) (2026-11-07) |
+| **Impact** | ~~Argued. A get's read of an archived partition is validated where its answer lands, on the shard's loop, in one call. Since F133 a large partition arrives as its pieces, and the call validates each in turn: a hold of the whole partition's validation, as before F133, and no longer. It is the foreground's twin of [item 373](resolved/whole-record-holds.md), which F133 cured for a scan's page alone~~ **Measured** (`page_holds`' get arm, in process on europa, `shoal-spike-scan/results/o165/`). Gets of one line of 64 MiB partitions in 85 records, each loading every piece, beside a resident get on the same shard. Before, every load held the shard about 4.6 ms in one call, and one get beside waited for it: 210 and 211 gets past 1 ms for 211 loads in 8 s, the longest 4,582 and 4,617 µs. After, none passed 1 ms, the longest 302 and 294 µs. The p99 beside rose from 67 to 135 µs: a get's path waits a piece for each queue it wakes, about 55 µs a piece, where most gets waited for no load before. The loads ran 3% fewer |
+| **Difficulty** | M. ~~The pieces could be validated in the loader's task, a step between each, if a validated archive could cross from it to the table; today `ValidatedArchive::new` is its only constructor, by design (F4), and the loader holds no partition type. A table's fold function pointer, as F61 hands the map one, could build the `ValidatedPieces` there~~ As this said. The table gives its archive map a check of its partition type (`ArchiveMap::set_checker`, beside F61's `set_folder`). The loader checks each piece with it (`CheckedRecord::check::<P>`), sleeping 1 µs between two (`loader::checked`), and the table makes each an archive by `ValidatedArchive::from_checked`, which validates nothing and refuses a record checked as another type (its `TypeId`) |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
-| **Tradeoff** | A get of a large partition answers no sooner; only the loop's other work is answered sooner beside it |
-| **Benchmark** | A get of a 64 MiB partition beside the reference cell on its shard, the cell's p99 before and after |
+| **Tradeoff** | A get of a large partition answers no sooner; only the loop's other work is answered sooner beside it. Measured: its loads 3% fewer, a resident get's p99 beside them doubled at 135 µs, and its longest a fifteenth |
+| **Benchmark** | A get of a 64 MiB partition beside the reference cell on its shard, the cell's p99 before and after: `page_holds` with `PAGE_HOLD_PATHS=get` (ignored), and `piece_checks::a_gets_load_of_a_partition_in_pieces_holds_its_shard_a_piece_at_a_time`, which stretches each piece's check |
+
+**What was taken.** A piece is a record of at most `max_record_bytes`, so no poll of the loader validates more
+than one bounded record, and the loop makes each checked piece an archive at no cost. A whole partition, one
+record, is validated on the loop as it always was. A check that fails is the last piece handed on, so the table
+refuses it as it refuses any partition that does not validate: `CorruptArchive`, with no quarantine, as before.
+
+**Why a sleep and not a yield.** `yield_if_needed` gives nothing up in the loader's queue, whose goal is 100 ms.
+`yield_task_queue_now` keeps the queue active, so the executor polls its reactor only once that preemption comes,
+and a get that arrived during a piece is not read until then. Beside pieces stretched to 20 ms, one get waited
+121 ms behind it in every run. A sleep leaves the queue idle, so the reactor is polled after every piece, and the
+longest wait was 81 ms. Either way a get's path through the shard waits a piece for each queue it wakes, since
+glommio activates a woken queue just behind the queue that was running (`maybe_activate`, at the least active
+vruntime and one). That is the 40 to 80 ms of the stretched rows, and the doubled p99 of the measured ones.
+
+**Left.** A get that merges a partition's pieces under its resident rows still deserializes every piece in one
+call ([O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)),
+and a whole record a build before F133 wrote is validated whole until a merge or a pass cuts it.
 
 ### O166. A snapshot cut and an export fold a partition in pieces into one record
 
@@ -6716,3 +6733,15 @@ reads its step's small records in a few runs, short of the mebibyte a cost is le
 | **Blocks** | Nothing |
 | **Tradeoff** | A hand-off taken in steps reaches its compactor a little later, and must still hand segments in order and each once, with the frames it would have found whole |
 | **Benchmark** | The cell alone side against side (`CELL_ONLY`), `loop-profile` builds: `sealed:frames`'s and `sweep:frames`'s top buckets by member over each window, then the cell's read p999 beside its inserts |
+
+### O201. A get's merge of a partition in pieces under its resident rows deserializes every piece in one call
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, any time. Found building [O165](#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call) (2026-11-29) |
+| **Impact** | Argued, not measured. A sorted partition written to while it was not resident is held loaded with `check_disk`, and the next read of it loads its archive and merges its rows under the resident ones (`PersistentSortedTable::load_partition`, the `Loaded` arm). For a partition in pieces, `decode_read` deserializes every piece and joins their rows in one call on the shard's loop. Since O165 each piece was checked by the loader already, so nothing is validated twice, but the deserialization is the whole partition's, which costs more than its validation. That is O165's hold on a rarer path: a write to a cold large partition, then a read of it |
+| **Difficulty** | M. The pieces could be deserialized one a step, on a task of the table's or from the loop's second inbox, and the partition left loading until the last. Or the resident rows could be kept as an overlay on the pieces held in place, as a scan's page folds an overlay over its archive ([F127](../features/folds-in-steps.md)), so nothing is deserialized at the load |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A partition whose merge is taken in steps is neither resident nor loaded until it ends, and every query on it waits that long; an overlay over pieces held in place is a new way for a partition to be held, which every reader of one learns |
+| **Benchmark** | `page_holds` with a path that writes a line to each large partition while it is evicted and then gets it, beside the cell: the cell's longest get before and after |

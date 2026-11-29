@@ -177,8 +177,12 @@ whole first.
   into 945 larger ones**, about 945 MiB of counted rows at the 1 MiB bound, each record then a 945th of
   the partition. A cluster cuts at 128 until wire 23 is activated, since a build before
   [O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones) reads a packed slot as an index past its page and panics.
-- **A get's load validates every piece in one handler call**, as it validated the one record before:
-  no slower, and no shorter (O165).
+- ~~**A get's load validates every piece in one handler call**, as it validated the one record before:
+  no slower, and no shorter (O165).~~ Since [O165](../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call) the loader checks each piece
+  in its own task, a sleep between pieces, and the loop makes each an archive without validating it. A get on
+  the same shard waits a piece for each queue its path wakes, a few pieces at most, not the whole partition.
+- **A get whose partition is resident in rows deserializes every piece in one call** when it merges them
+  under its resident rows (`decode_read`), each piece checked by the loader already (O201).
 - **A partition in pieces with fragments over it is folded for a get**, deserialized and serialized
   once on the loader and decoded on the loop, as an F61 chain is. Its next merge ends the fragments.
 - **A snapshot cut and an export fold a partition in pieces whole**, where a whole record was read as
@@ -222,7 +226,14 @@ whole first.
 - **`set_partition` is only ever given a record that holds every row.** It ends whatever pieces and
   fragments the partition had.
 - **`ValidatedPieces` is never empty**, and each of its records was validated by
-  `ValidatedArchive::new`.
+  `ValidatedArchive::new`, ~~.~~ or for a get's pieces checked as its partition type by the loader
+  (`CheckedRecord::check`, through the check the table gave its map) and made an archive by
+  `ValidatedArchive::from_checked`, which refuses a record checked as another type ([O165](../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)).
+- **A get's load checks a piece at a time, and the loader sleeps between two**
+  (`loader::checked`, `PIECE_PAUSE`). A check is a piece's whole validation, up to a bounded record, in one
+  poll. A loader that checked them all in one poll, or yielded only its queue, would hold the shard
+  for the whole partition again: `yield_task_queue_now` keeps the queue active, so the reactor waits
+  for its 100 ms preemption.
 - **A fold of a chain is one pass over its partition** (`IntentReadSupport::fold_all`), and a join builds its
   tree once. A loop of `fold` over a chain's records walks the whole partition once a record, so a merge of a
   partition in hundreds of pieces walked it hundreds of times
@@ -298,6 +309,10 @@ The run's records are under `target/lab/f133/`, which is not committed.
 | `bounded_records::a_rehome_moves_every_record_of_a_partition_in_pieces` | A rehome from four executors to two copies every piece, and every partition reads back whole |
 | `page_holds::what_a_large_partitions_page_holds_its_shard_for` (ignored), ~~`bounded_records::the_longest_hold_a_scan_page_makes_on_its_shard`~~ | The timing above, moved by [Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md) |
 | `deploy::inventory` and `deploy::render` tests | The inventory's `max_record_bytes` validates and renders beside the fragment keys |
+| `piece_checks::a_gets_load_of_a_partition_in_pieces_holds_its_shard_a_piece_at_a_time` | A get's load of a partition in pieces, each piece's check stretched, holds its shard for the whole load again: a resident get beside it waits all of it ([O165](../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)) |
+| `bounded_records::a_piece_that_fails_its_check_is_refused_by_name` | A piece that verifies its checksum and fails its check is answered as the pieces before it, or the partition beside it stops reading (O165) |
+| `partitions::tests::a_checked_record_becomes_an_archive_only_of_its_own_type` | A record checked as one type becomes an archive of another, or one that did not validate becomes an archive (O165) |
+| `page_holds::what_a_large_partitions_page_holds_its_shard_for` with `PAGE_HOLD_PATHS=get` (ignored) | O165's timing, a get's loads of 64 MiB partitions beside a resident get |
 
 ## Related
 

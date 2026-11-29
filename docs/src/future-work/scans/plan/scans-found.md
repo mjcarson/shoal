@@ -363,18 +363,86 @@ nodes:
           after: [698, 618, 780]
   - id: "O164"
     title: "O164 A partition past 128 records grows them"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones"]
     description:
       why: "A slot counts a partition's pieces in seven free bits, so past 128 records a merge cuts it into 128 larger ones, each verified and folded in one call."
-      what: "A partition of any size is cut into records within `max_record_bytes`, through a wider slot in a new page format or a record that lists its pieces."
+      what: "A partition is cut into records within `max_record_bytes` up to 945 records, its pieces packed in its index slot as runs of sizes; past that its records grow to fill 945. A cluster packs them once wire 23 is activated."
+      details: "Its before and after found item 474 (node I474), a merge's fold of a chain's pieces one at a time, fixed in the same node. The record is `shoal-spike-scan/results/o164/README.md`."
+    acceptance:
+      - unit: { text: "A chain today's slot names encodes as it always did; one past it packs its pieces in runs and reads back whole, two runs, fragments and a fields record among them; a run breaks where an offset is not where `write_record` lays it", test: "shoal-core/src/server/tables/storage/fs/index/page.rs::tests::a_chain_past_its_slot_packs_its_pieces_in_runs", status: met }
+      - unit: { text: "`chain_fits` takes a chain of 945 records and 16 fragments and no more, and the cut fills at most the records it is allowed", test: "shoal-core/src/server/tables/storage/fs/index/page.rs::tests::a_page_holds_the_most_records_a_merge_writes_and_their_fragments", status: met }
+      - unit: { text: "A cluster's map allows 128 records below wire 23 and 945 at it; a standalone map always 945, an ungated one 128", test: "shoal-core/src/server/tables/storage/fs/map.rs::tests::a_map_packs_pieces_only_once_its_gate_allows", status: met }
+      - integration: { text: "A partition past 128 records at its bound is written in more than 128 records, each within the bound, and reads back whole by a get, a scan's page, after a restart and with a fragment over it", test: "shoal/tests/bounded_records.rs::a_partition_past_128_records_keeps_its_bound", status: met }
+      - integration: { text: "A cluster of one cuts a partition past 128 records only once wire 23 is activated", test: "shoal/tests/bounded_records.rs::a_cluster_packs_pieces_only_once_its_wire_is_activated", status: met }
+      - perf: { text: "Beside a 1 GiB partition's scan pages at the 1 MiB bound, a page's longest poll off its loop is at most half of before's", metric: page-longest-poll-us, at-most: 930.0 }
+    performance:
+      note: "`page_holds` in release, in process on europa, one shard on cpu 8, mimalloc at a 100 ms purge delay, the governor at powersave, the record bound 1 MiB; two rounds a side, before, after, after, before. Before is `945c947d` with the after's harness; after is O164 with item 474's fix (`e6551e46`). Each figure is `[median, lo, hi]` of the two rounds. At 1 GiB the partition was 128 records before and 945 after; at 256 MiB, 128 and 337. The gets' p99 beside the pages rose: seven times as many holds of 100 to 300 µs stand where 128 of 1.8 ms did."
+      metrics:
+        - name: "1 GiB, a page's longest merge poll, µs"
+          key: page-longest-poll-us
+          unit: µs
+          before: [1861.5, 1843.0, 1880.0]
+          after: [262.5, 245.0, 280.0]
+        - name: "1 GiB, gets past 1 ms beside the pages in 8 s"
+          key: gets-past-1ms
+          before: [194.0, 193.0, 195.0]
+          after: [0.0, 0.0, 0.0]
+        - name: "1 GiB, longest get beside the pages, µs"
+          key: longest-get-us
+          unit: µs
+          before: [3063.0, 2797.0, 3329.0]
+          after: [563.5, 537.0, 590.0]
+        - name: "1 GiB, gets' p99 beside the pages, µs"
+          key: get-p99-beside-us
+          unit: µs
+          before: [33.0, 33.0, 33.0]
+          after: [53.5, 52.0, 55.0]
+        - name: "256 MiB, a client scan page's longest merge poll, µs"
+          key: page-longest-poll-256-us
+          unit: µs
+          before: [302.5, 286.0, 319.0]
+          after: [143.5, 142.0, 145.0]
   - id: "O165"
     title: "O165 A get validates its pieces in one call"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call"]
     description:
       why: "A get's load of a partition in pieces validates every piece in one call on the shard's loop, holding it for the whole partition's validation, as a scan's page did before F133."
-      what: "The pieces are validated in the loader's task, a step between each, so a get of a large partition no longer holds its shard's loop for all of them."
+      what: "The loader checks each piece in its own task, sleeping between two so the reactor is polled, and the loop only makes each checked piece an archive, so a get of a large partition holds its shard for a piece at a time."
+      details: "The table gives its archive map a check of its partition type (`set_checker`, beside F61's `set_folder`); the loader checks each piece with it (`CheckedRecord::check::<P>`) and the table makes each an archive by `ValidatedArchive::from_checked`, which refuses a check of another type or a failed one. A sleep, not `yield_task_queue_now`, which keeps the loader's queue active so the reactor waits for its 100 ms preemption. Found on the way, O201. The record is `shoal-spike-scan/results/o165/README.md`."
+    acceptance:
+      - unit: { text: "A record checked as a partition type becomes an archive of that type alone and reads back the same; one checked as another type, or one that did not validate, is refused", test: "shoal-core/src/server/tables/partitions.rs::tests::a_checked_record_becomes_an_archive_only_of_its_own_type", status: met }
+      - integration: { text: "A get's load of a partition in pieces, each piece's check stretched, leaves its shard answering a resident get between pieces, its longest wait under half the load's stretched total", test: "shoal/tests/piece_checks.rs::a_gets_load_of_a_partition_in_pieces_holds_its_shard_a_piece_at_a_time", status: met }
+      - integration: { text: "A piece that verifies its checksum and fails its check is refused to a get by name, and the partition beside it still reads", test: "shoal/tests/bounded_records.rs::a_piece_that_fails_its_check_is_refused_by_name", status: met }
+      - perf: { text: "Beside one-line gets that each load a 64 MiB partition in pieces at the 1 MiB bound, the cell's longest get is at most half of before's", metric: longest-get-load-us, at-most: 2300.0 }
+    performance:
+      note: "`page_holds` with `PAGE_HOLD_PATHS=get`, in release, in process on europa: four 64 MiB partitions of 85 records at the 1 MiB bound got one line at a time in turn on one shard on cpu 8 whose rows hold one (`resources.memory` 96 MiB), so every get loads every piece, beside a resident cell's gets; mimalloc at a 100 ms purge delay, the governor at powersave; two rounds a side, before, after, after, before. Before is `e6551e46` with the after's harness; after is O165's commit. Each figure is `[median, lo, hi]` of the two rounds. The p99 beside rose: a get's path waits a piece for each queue it wakes, about 55 µs a piece, where most gets waited for no load before."
+      metrics:
+        - name: "64 MiB loads, the cell's longest get beside them, µs"
+          key: longest-get-load-us
+          unit: µs
+          better: lower
+          before: [4599.5, 4582.0, 4617.0]
+          after: [298.0, 294.0, 302.0]
+        - name: "64 MiB loads, the cell's gets past 1 ms beside them in 8 s"
+          key: gets-past-1ms-load
+          better: lower
+          before: [210.5, 210.0, 211.0]
+          after: [0.0, 0.0, 0.0]
+        - name: "64 MiB loads, the cell's p99 beside them, µs"
+          key: get-p99-beside-load-us
+          unit: µs
+          better: lower
+          before: [67.0, 67.0, 67.0]
+          after: [135.0, 135.0, 135.0]
+        - name: "64 MiB loads made in 8 s"
+          key: loads-in-8s
+          better: higher
+          before: [211.0, 211.0, 211.0]
+          after: [203.5, 203.0, 204.0]
   - id: "O166"
     title: "O166 A snapshot cut folds a partition in pieces"
     optional: true
@@ -823,6 +891,25 @@ nodes:
       details: "Filed 2026-11-29 by Resolved #375's workspace run. The next failure must keep each pass's evictions with its pressure across the read-back."
     acceptance:
       - integration: "`a_node_past_its_floor_holds_its_rows_to_a_reserve` passes every workspace run at six threads in `/optane/shoal-target` over several runs, or what it found is attributed"
+  - id: "I474"
+    title: "Item 474: a merge folded a partition's pieces one at a time"
+    status: done
+    docs: ["../../../appendix/resolved/pieces-folded-in-one-pass.md"]
+    description:
+      why: "A merge's load and `fold_chain` folded a partition's pieces through `fold`, each fold recounting every row, so a partition in 945 records was walked about 470 times and a 1 GiB partition's merges fell behind for good; `join` rebuilt its tree at every piece."
+      what: "Every later record of a chain is folded over its base in one pass (`IntentReadSupport::fold_all`), its tombstones dropped and its size recounted once, and `join` builds its tree once."
+      details: "Found by O164's before and after (2026-11-29) and fixed in the same node."
+    acceptance:
+      - unit: { text: "Folding about 300 pieces of a 6,000-row partition walks its rows at most twice", test: "shoal-core/src/server/tables/partitions.rs::tests::a_merges_fold_of_its_pieces_walks_its_rows_once", status: met }
+      - unit: { text: "A one-pass fold leaves what folding in turn and applying every batch whole leave, over 200 seeds", test: "shoal-core/src/server/tables/partitions.rs::tests::a_chain_folded_in_one_pass_holds_what_it_does_folded_in_turn", status: met }
+  - id: "O201"
+    title: "O201 A get's merge over resident rows deserializes every piece"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call"]
+    description:
+      why: "A get of a large sorted partition written to while cold merges its pieces under its resident rows by deserializing every piece in one call on the shard's loop."
+      what: "The merge of a partition's pieces under its resident rows holds the shard's loop for one piece at a time, or none."
+      details: "Found building O165, whose loader checks the pieces in steps; the merge path (`decode_read`, the `Loaded` arm of `PersistentSortedTable::load_partition`) still deserializes them whole."
 ---
 # Found on the way, any time
 

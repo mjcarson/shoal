@@ -44,8 +44,10 @@ pub struct ValidatedArchive<P, B = ReadResult> {
 }
 ```
 
-`server/tables/partitions.rs`. `new` is the only constructor and it validates; `archived` then reads
-without validating. `MaybeLoaded::Accessible` holds one of these instead of a bare buffer, so the
+`server/tables/partitions.rs`. ~~`new` is the only constructor and it validates~~ `new` validates, and
+since [O165](../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)
+`from_checked` takes a `CheckedRecord`, a record the loader validated as the same type in its own task, a piece
+of a get's partition at a time; `archived` then reads without validating. `MaybeLoaded::Accessible` holds one of these instead of a bare buffer, so the
 type carries the fact that validation happened rather than each reader having to redo it.
 
 **Four sites construct one**, and they are exactly the places a partition arrives from disk:
@@ -158,9 +160,13 @@ third, added carelessly, is unsoundness with no `unsafe` at the call site.
 
 This is the section to read before changing `ValidatedArchive`.
 
-1. **`new` must remain the only constructor.** Every guarantee here reduces to "this value exists,
-   therefore these bytes were validated". A second way to build one — a `From`, a struct literal
-   reachable from outside the module, a `#[cfg(test)]` shortcut — voids it. This is also where
+1. ~~**`new` must remain the only constructor.**~~ **Every constructor validates these bytes as `P`, or
+   takes a proof that they were.** Since O165 there are two: `new`, and `from_checked`, which takes a
+   `CheckedRecord` only `CheckedRecord::check::<P>` makes and refuses one whose `TypeId` or length is not
+   its own. Every guarantee here reduces to "this value exists,
+   therefore these bytes were validated". A third way to build one — a `From`, a struct literal
+   reachable from outside the module, a `#[cfg(test)]` shortcut — voids it, and so does a way to make a
+   `CheckedRecord` that did not run `P::access` or to reach its bytes by `&mut`. This is also where
    **alignment** is checked: `access_pos_unchecked` only `debug_assert!`s alignment, so in a release
    build a misaligned buffer that skipped `new` is silent undefined behaviour.
 2. **`raw` must never be exposed by reference, and never by `&mut`.** The bytes read must be the bytes

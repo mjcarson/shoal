@@ -1710,6 +1710,16 @@ cargo test -p shoal --test bounded_records -- a_partition_past_128_records_keeps
 cargo test -p shoal-core --lib -- a_merges_fold_of_its_pieces_walks_its_rows_once a_chain_folded_in_one_pass
 PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/i375 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 \
     taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
+# and a get's load of a partition in pieces checks each piece in the loader's task, a sleep between two, the loop making
+# each an archive by `ValidatedArchive::from_checked` (O165): a resident get beside a load whose checks
+# `faults::stretch_piece_checks` holds waits a few pieces, never the load, in a binary of its own since the fault is
+# process wide; a piece that verifies and fails its check is refused by name; and `PAGE_HOLD_PATHS=get` times gets of
+# one line of four partitions in turn on a shard whose rows hold one, each loading every piece again
+cargo test -p shoal --test piece_checks
+cargo test -p shoal --test bounded_records a_piece_that_fails_its_check_is_refused_by_name
+cargo test -p shoal-core --lib a_checked_record_becomes_an_archive_only_of_its_own_type
+PAGE_HOLD_PATHS=get PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o165 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc \
+    MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
 # a walked record handed out from its read buffer (F134, O162): every walk reads its archives into heap buffers its page
 # carries across threads (`read_run_shared`, `read_record_shared`, the fork's `read_into_at`), a record whose every row is
 # live handed out where its read put it (`RecordBytes`), and a page drawing its reads in whole blocks and copy room only
@@ -2834,6 +2844,12 @@ go through `shoal`.**
     archive holding pieces alone is deleted as empty; **`MapIntent` is append only and no larger than it was**
     (`Pieces` is boxed: a reader finds an old frame's root by the enum's size), `LoggedChain`'s bytes are
     pinned, and a slot's flags keep bit 0 for `REMOVED` and bits 1-7 for its piece count. Since
+    [O165](docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)
+    a get's pieces are checked in the loader's task through the check the table gives its map (`set_checker`, beside
+    `set_folder`), a sleep between two, and made archives on the loop by `ValidatedArchive::from_checked`: **every
+    `ValidatedArchive` was validated as its own type, by `new` or by the `CheckedRecord::check::<P>` it was made
+    from**, whose `TypeId` it holds to its own, and **the loader never checks two pieces in one poll**, nor yields
+    between them by its queue alone, which leaves the reactor waiting for the queue's 100 ms preemption. Since
     [O164](docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)
     bits 1-7 count runs where bit 14 of the slot's first-fragment index says its pieces are **packed**, each run a head
     cell and its records' sizes four a cell: **a packed run's records lie where `write_record` lays each after the one

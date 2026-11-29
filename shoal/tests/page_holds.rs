@@ -10,7 +10,9 @@
 //!
 //! Its arms are named by the environment: `PAGE_HOLD_SIZES` (MiB, `64`), `PAGE_HOLD_BOUNDS` (the
 //! record bound in KiB, `1024`), `PAGE_HOLD_PATHS` (`walk`, an admin walk's whole page at a budget
-//! that holds it, and `client`, a client's scan pages at the default budget), `PAGE_HOLD_KEEP` (a
+//! that holds it, `client`, a client's scan pages at the default budget, and `get`, gets of one line
+//! of four such partitions in turn on a shard whose rows hold one, each get loading every piece of its
+//! partition again, O165's), `PAGE_HOLD_KEEP` (a
 //! walk's pages' bytes kept until the gets end), `PAGE_HOLD_PIN` (every thread but the node's own
 //! moved off the shard's cpu), `PAGE_HOLD_SECS` (how long the gets run beside the pages, `8`) and
 //! `PAGE_HOLD_EXCLUDE_CORES` (the physical cores the shard keeps off, which places it: a `taskset`
@@ -993,7 +995,7 @@ struct Arms {
     sizes: Vec<usize>,
     /// The record bounds, in KiB
     bounds: Vec<usize>,
-    /// The ways the pages are asked: `walk` or `client`
+    /// The ways the pages are asked: `walk` or `client`, or `get` for a get's loads in their place (O165)
     paths: Vec<String>,
     /// Whether a walk's pages' bytes are kept until the gets end
     keep: bool,
@@ -1152,6 +1154,24 @@ fn print_waits(label: &str, waits: &[Wait]) {
     );
 }
 
+/// How many large partitions a get's arm takes in turn, each evicted by the next one's load (O165)
+const LOADED_PARTITIONS: usize = 4;
+
+/// The partitions the node's shards evicted because their rows passed their own budget
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn evicted(pool: &ShoalPool<HoldsDb>) -> u64 {
+    use shoal::server::replication::ReadVerb;
+    // every shard's count, summed
+    pool.read_verb(None, ReadVerb::Evictions)
+        .expect("the shards answered")
+        .into_iter()
+        .map(|answer| answer.expect("a shard's evictions")["budget_partitions"].as_u64().unwrap_or(0))
+        .sum()
+}
+
 /// The most records any partition of the table is written in, its base and pieces, as its shard's
 /// map names them, or `None` from a build whose count of a table's records does not say (O164)
 ///
@@ -1176,21 +1196,39 @@ fn records_of(pool: &ShoalPool<HoldsDb>) -> Option<u64> {
 /// * `arms` - The run's settings
 /// * `mebibytes` - The partition's size
 /// * `kibibytes` - Its records' bound
-/// * `path` - How its pages are asked
+/// * `path` - How its pages are asked, or `get` for gets that load a partition in their place
 async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Result<(), TestError> {
     // a walk's whole page needs a budget that holds it; a client's pages read at the default
     let scan_memory = (path == "walk").then_some(1 << 30);
     let temp_dir = storage_dir()?;
     let conf = conf(&temp_dir, kibibytes << 10, scan_memory, mebibytes);
-    // the large partition, archived by the next start, and a small one beside it
+    // a get's loads take large partitions in turn, so none is still resident when it is got again
+    // (O165); a page reads its one
+    let docs: Vec<String> = match path {
+        "get" => (0..LOADED_PARTITIONS).map(|at| format!("big{at}")).collect(),
+        _ => vec!["big".to_owned()],
+    };
+    // the large partitions, archived by the next start, and a small one beside them
     let (client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
     let lines = mebibytes * (1 << 20) / 420;
-    for chunk in (0..lines).collect::<Vec<_>>().chunks(5_000) {
-        write_lines(&client, chunk.iter().map(|seq| line("big", *seq, &body("big"))).collect()).await?;
+    for doc in &docs {
+        for chunk in (0..lines).collect::<Vec<_>>().chunks(5_000) {
+            write_lines(&client, chunk.iter().map(|seq| line(doc, *seq, &body("big"))).collect()).await?;
+        }
     }
     write_lines(&client, (0..50).map(|seq| line("cell", seq, &body("cell"))).collect()).await?;
     stop(pool).await?;
     cycle(&conf).await?;
+    // a get's loads beside the cell run on a shard whose rows hold one large partition and no more,
+    // so every load evicts the one before it and the next get of it loads it again (O165)
+    let conf = match path {
+        "get" => {
+            let mut conf = conf;
+            conf.resources.memory = (mebibytes << 20) * 3 / 2;
+            conf
+        }
+        _ => conf,
+    };
     // the cell resident after its first get, its shard found and sampled
     let (client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
     let records = records_of(&pool);
@@ -1210,6 +1248,7 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     let alone_to = now_ns();
     // then beside the pages, the shard's figures read either side
     let figures_before = walks(&pool);
+    let evicted_before = evicted(&pool);
     let beside_from = now_ns();
     let gets = tokio::spawn({
         let (client, secs) = (client.clone(), arms.secs);
@@ -1234,6 +1273,16 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
                 }
                 1
             }
+            // a get of one line of the next large partition, which loads every piece of it, since the
+            // load before it evicted it (O165)
+            "get" => {
+                let doc = &docs[usize::try_from(cost.pages).unwrap_or(0) % docs.len()];
+                let get = LineGet::new(vec![doc.clone()]).sort_keys(vec![format!("{:06}", lines / 2)]);
+                let response = client.send_one(get).await?;
+                let found = response.access::<Line>()?.map_or(0, |rows| rows.iter().count());
+                assert_eq!(found, 1, "a get of one line of {doc}");
+                1
+            }
             // a client's scan of the whole table, a page at a time
             _ => {
                 let mut scan = client.scan(LineScan::new()).start().await?;
@@ -1250,6 +1299,7 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     let beside = gets.await.expect("the gets' task")?;
     let beside_to = now_ns();
     let figures_after = walks(&pool);
+    let evicted_after = evicted(&pool);
     drop(kept);
     stop_sampling.store(true, Ordering::Relaxed);
     let samples = sampler.join().expect("the sampler");
@@ -1285,6 +1335,7 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
         cost.per_page(cost.involuntary),
     );
     println!("\n{label}, its scan pages: {}", holds(&figures_before.scan, &figures_after.scan));
+    println!("\n{label}, partitions its shard's budget evicted beside the cell: {}", evicted_after - evicted_before);
     print_slow(&format!("{label}, alone"), &samples, cpu, &alone, &waits);
     print_foreign(&format!("{label}, alone"), &samples, cpu, alone_from, alone_to);
     print_slow(&format!("{label}, beside"), &samples, cpu, &beside, &waits);

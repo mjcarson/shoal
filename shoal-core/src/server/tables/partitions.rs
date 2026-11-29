@@ -6,13 +6,14 @@ use glommio::io::ReadResult;
 use gxhash::GxHashSet;
 use rkyv::bytecheck::CheckBytes;
 use rkyv::de::Pool;
-use rkyv::rancor::Strategy;
+use rkyv::rancor::{Source, Strategy};
 use rkyv::util::AlignedVec;
 use rkyv::validation::archive::ArchiveValidator;
 use rkyv::validation::shared::SharedValidator;
 use rkyv::validation::Validator;
 use rkyv::with::Skip;
 use rkyv::{Archive, Deserialize, Serialize};
+use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::{Bound, Deref};
@@ -255,8 +256,10 @@ pub enum PartitionRead {
     /// One whole partition: its one record, or its chain folded
     Whole(PartitionBytes),
     /// The records of a partition in pieces with no fragment over them, in sort order, each
-    /// verified against its checksum and held as it lies, more than one
-    Pieces(Vec<ReadResult>),
+    /// verified against its checksum and held as it lies, more than one, and each checked as the
+    /// table's partition type in the loader's task, a step between each (O165); a check that failed
+    /// is the last, since the loader checks no further
+    Pieces(Vec<CheckedRecord>),
 }
 
 impl PartitionRead {
@@ -266,7 +269,7 @@ impl PartitionRead {
         // a whole partition is one record's bytes, folded or not
         match self {
             PartitionRead::Whole(bytes) => vec![&bytes[..]],
-            PartitionRead::Pieces(pieces) => pieces.iter().map(|piece| &piece[..]).collect(),
+            PartitionRead::Pieces(pieces) => pieces.iter().map(CheckedRecord::as_bytes).collect(),
         }
     }
 }
@@ -306,7 +309,10 @@ pub struct ValidatedArchive<P, B = ReadResult> {
 impl<P, B: StableBytes> ValidatedArchive<P, B> {
     /// Validate a buffer of archived bytes, once
     ///
-    /// This is the only constructor, which is the invariant everything else here rests on.
+    /// ~~This is the only constructor, which is the invariant everything else here rests on.~~
+    /// This is the only constructor that validates; [`Self::from_checked`] takes a record a
+    /// [`CheckedRecord::check`] of this same type validated, which is the invariant everything else
+    /// here rests on: every archive's bytes were validated as `P` (O165).
     /// It is also where a misaligned buffer is caught - the unchecked read below only
     /// `debug_assert!`s alignment, so in a release build nothing else would.
     ///
@@ -337,13 +343,16 @@ impl<P, B: StableBytes> ValidatedArchive<P, B> {
     ///
     /// # Safety
     ///
-    /// This is safe because [`Self::new`] already validated these exact bytes and nothing
-    /// can have changed them since. `rkyv::access` is `check_pos_with_context` followed by
+    /// This is safe because [`Self::new`], or the [`CheckedRecord::check`] that
+    /// [`Self::from_checked`] took, already validated these exact bytes as `P` and nothing can have
+    /// changed them since. `rkyv::access` is `check_pos_with_context` followed by
     /// `access_pos_unchecked` on the same buffer and the same position, so this is the second
     /// half of a call that already succeeded. Three things keep that true, and all three are
     /// things to preserve rather than facts to rely on blindly:
     ///
-    /// * `new` is the only constructor, so a `ValidatedArchive` that exists was validated.
+    /// * ~~`new` is the only constructor~~ `new` validates, and `from_checked` takes only a record
+    ///   checked as this same `P` (its `TypeId`) over the same length, so a `ValidatedArchive` that
+    ///   exists was validated (O165). `CheckedRecord` keeps its bytes as privately as this does.
     /// * `raw` is private and is never exposed by reference or by `&mut`, so the bytes behind
     ///   it are the bytes validation saw.
     /// * [`StableBytes`] requires every deref to yield that same pointer and length.
@@ -389,6 +398,145 @@ impl<P, B> Resident for ValidatedArchive<P, B> {
     fn len(&self) -> usize {
         // the inherent figure, recorded once
         ValidatedArchive::len(self)
+    }
+}
+
+impl<P: 'static, B: StableBytes> ValidatedArchive<P, B> {
+    /// The archive of a record a task that knew no partition type checked as this one
+    /// ([O165](../../../../docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call))
+    ///
+    /// Validates nothing: it takes the root position the check found, so a get's pieces are
+    /// validated in the loader's task a step at a time and made archives on the loop at no cost.
+    /// Refuses a record that did not validate, with why, and one checked as another type, which
+    /// only a map given another table's check could make.
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The checked record
+    pub fn from_checked(record: CheckedRecord<B>) -> Result<Self, rkyv::rancor::Error> {
+        let CheckedRecord { raw, check } = record;
+        match check {
+            // validated as this very type, over these very bytes
+            Check::Valid { kind, len, root_pos } if kind == TypeId::of::<P>() && len == raw.len() => {
+                Ok(ValidatedArchive {
+                    raw,
+                    len,
+                    root_pos,
+                    kind: PhantomData,
+                })
+            }
+            // validated, but as another type, so nothing here may read it as this one
+            Check::Valid { .. } => Err(rkyv::rancor::Error::new(CheckRefused(format!(
+                "a record checked as another type is no archive of {}",
+                std::any::type_name::<P>()
+            )))),
+            // it did not validate at all
+            Check::Invalid(refused) => Err(rkyv::rancor::Error::new(refused)),
+        }
+    }
+}
+
+/// Why a record's check refused it, kept as its message so a checked record can be cloned
+#[derive(Debug, Clone)]
+pub struct CheckRefused(String);
+
+impl std::fmt::Display for CheckRefused {
+    /// What the check said
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CheckRefused {}
+
+/// What checking a record's bytes as a type found
+#[derive(Debug, Clone)]
+enum Check {
+    /// They validated as the type named, whose root is where validation found it
+    Valid {
+        /// The type they validated as
+        kind: TypeId,
+        /// The bytes validation saw
+        len: usize,
+        /// The offset of the archive's root, computed from that length
+        root_pos: usize,
+    },
+    /// They did not validate, and this is why
+    Invalid(CheckRefused),
+}
+
+/// A record checked as a partition type by a task that holds no partition type, the loader's
+/// ([O165](../../../../docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call))
+///
+/// A get's load of a partition in pieces checks each piece in the loader's task, through the check
+/// its table gave the archive map, and gives its queue up between pieces, so the shard's loop is held
+/// for one bounded record's validation at most. The table then makes each a [`ValidatedArchive`] by
+/// [`ValidatedArchive::from_checked`], which validates nothing.
+///
+/// # Invariants
+///
+/// **[`Self::check`] is the only constructor**, and the bytes are private and never handed out by
+/// `&mut`, so a record that says it validated as a type did, over the bytes it holds.
+#[derive(Clone)]
+pub struct CheckedRecord<B = ReadResult> {
+    /// The record's bytes, as its check saw them
+    raw: B,
+    /// What checking them found
+    check: Check,
+}
+
+impl<B: StableBytes> CheckedRecord<B> {
+    /// Check a record's bytes as an archive of a type, once
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - The record's bytes
+    pub fn check<P>(raw: B) -> Self
+    where
+        P: RkyvSupport + 'static,
+        for<'a> <P as Archive>::Archived: CheckBytes<
+            Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>,
+        >,
+    {
+        // validate every byte, which is the only time these bytes are validated
+        let check = match P::access(&raw) {
+            Ok(_) => {
+                // record what validation saw, as a validated archive records it
+                let len = raw.len();
+                Check::Valid {
+                    kind: TypeId::of::<P>(),
+                    len,
+                    root_pos: rkyv::api::root_position::<<P as Archive>::Archived>(len),
+                }
+            }
+            // kept as its message, which the table reports as it reports any failed validation
+            Err(error) => Check::Invalid(CheckRefused(error.to_string())),
+        };
+        CheckedRecord { raw, check }
+    }
+
+    /// Whether these bytes validated, as any type
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        matches!(self.check, Check::Valid { .. })
+    }
+
+    /// The record's bytes, as its check saw them
+    ///
+    /// A shared slice, so nothing can change the bytes through it.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+impl<B: StableBytes> std::fmt::Debug for CheckedRecord<B> {
+    /// Its length and whether it validated, never its bytes
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedRecord")
+            .field("len", &self.raw.len())
+            .field("valid", &self.is_valid())
+            .finish()
     }
 }
 
@@ -2325,7 +2473,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{MaybeLoaded, MaybeRow, SortedPartition, UnsortedPartition, ValidatedArchive, ValidatedPieces};
+    use super::{CheckedRecord, MaybeLoaded, MaybeRow, SortedPartition, UnsortedPartition, ValidatedArchive, ValidatedPieces};
     use crate::server::tables::persistent::sorted::{replay_update, SortedIntents};
     use crate::server::tables::persistent::unsorted::UnsortedIntents;
     use crate::server::tables::persistent::RowSink;
@@ -5201,6 +5349,35 @@ mod tests {
         assert_eq!(live(&low).len(), 2);
         let (low, high) = partition_of(&["a"]).halve();
         assert_eq!((live(&low).len(), live(&high).len()), (1, 0));
+    }
+
+    #[test]
+    /// A record the loader checked as a partition type is an archive of that type alone, the same one
+    /// `new` validates; one checked as another type, or one that did not validate, is refused (O165)
+    fn a_checked_record_becomes_an_archive_only_of_its_own_type() {
+        // a partition archived as a merge writes it, checked as its own type
+        let raw = <SortedPartition<TestRow> as RkyvSupport>::serialize(&partition_of(&["a", "b", "c"])).unwrap();
+        let checked = CheckedRecord::check::<SortedPartition<TestRow>>(raw.clone());
+        assert!(checked.is_valid());
+        assert_eq!(checked.as_bytes(), raw.as_slice());
+        // made an archive of that type, it reads as one `new` validated
+        let archive = ValidatedArchive::<SortedPartition<TestRow>, _>::from_checked(checked.clone()).expect("an archive");
+        let validated = ValidatedArchive::<SortedPartition<TestRow>, _>::new(raw.clone()).unwrap();
+        assert_eq!(archive.as_bytes(), validated.as_bytes());
+        assert_eq!(archive.root_pos, validated.root_pos);
+        let read = <SortedPartition<TestRow> as RkyvSupport>::deserialize(archive.archived()).unwrap();
+        assert_eq!(live(&read), live(&partition_of(&["a", "b", "c"])));
+        // checked as one type, it is no archive of another
+        let refused = ValidatedArchive::<String, _>::from_checked(checked).expect_err("another type's archive");
+        assert!(refused.to_string().contains("another type"), "{refused}");
+        // and bytes whose root points nowhere did not validate, which the archive refuses with why
+        let mut broken = AlignedVec::new();
+        broken.extend_from_slice(&raw);
+        let at = broken.len() - 8;
+        broken[at..].fill(0xff);
+        let checked = CheckedRecord::check::<SortedPartition<TestRow>>(broken);
+        assert!(!checked.is_valid());
+        assert!(ValidatedArchive::<SortedPartition<TestRow>, _>::from_checked(checked).is_err());
     }
 
     #[test]

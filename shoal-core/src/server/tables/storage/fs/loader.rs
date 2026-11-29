@@ -15,7 +15,7 @@ use crate::server::tables::partitions::PartitionRead;
 use crate::server::{ServerError, ShoalError};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::responses::ResponseError;
-use crate::storage::fs::ArchiveMap;
+use crate::storage::fs::{ArchiveMap, Loadable};
 use crate::storage::{FilteredFullArchiveMap, LoaderMsg};
 
 /// How many times a partition read is attempted before it is given up on
@@ -27,6 +27,10 @@ const MAX_LOAD_ATTEMPTS: u8 = 3;
 
 /// How long to wait between attempts at a partition read
 const LOAD_RETRY_BACKOFF: Duration = Duration::from_millis(2);
+
+/// How long the loader sleeps between two pieces of a get's partition it checks, which is what has
+/// the executor poll its reactor between them (O165): any sleep does, so the shortest
+const PIECE_PAUSE: Duration = Duration::from_micros(1);
 
 /// What a failed partition read means for the queries waiting on it
 ///
@@ -139,7 +143,7 @@ pub(super) fn client_error<T: std::fmt::Display>(
 async fn read_with_retries(
     table_map: &Arc<ArchiveMap>,
     partition_id: u64,
-) -> Result<PartitionRead, ServerError> {
+) -> Result<Loadable, ServerError> {
     // remember the last failure so it can be reported if every attempt fails
     let mut last = None;
     // try this read until it succeeds or we run out of attempts
@@ -185,13 +189,70 @@ async fn read_with_retries(
 async fn read_partition_once(
     table_map: &Arc<ArchiveMap>,
     partition_id: u64,
-) -> Result<PartitionRead, ServerError> {
+) -> Result<Loadable, ServerError> {
     // read this partition's record, its chain folded, or its pieces as they lie, each record
     // verified against its checksum; a partition in no archive is `PartitionNotFound` (F133)
     table_map
         .read_loadable(partition_id)
         .await?
         .ok_or(ServerError::Shoal(ShoalError::PartitionNotFound { partition_id }))
+}
+
+/// Check each piece of a get's read as its table's partition type, sleeping between pieces
+/// ([O165](../../../../../../docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call))
+///
+/// A piece is a record of at most `max_record_bytes`, so no poll of this task validates more than one
+/// bounded record, and the shard's loop, which once validated every piece in one call, only makes
+/// each checked piece an archive. A whole partition is handed on as it is, and validated on the loop as
+/// it always was: one record.
+///
+/// Between two pieces the task sleeps for [`PIECE_PAUSE`], which leaves the loader's queue idle unless
+/// another read of its runs, so the executor polls its reactor and a query that arrived during a piece
+/// is read before the next. `yield_if_needed` gives nothing up here, since the loader's queue has a goal
+/// of 100 ms, and `yield_task_queue_now` keeps the queue active, so the reactor waits for that
+/// preemption: a get beside a load waited 121 ms where it waited 81 ms behind this, both behind pieces
+/// of 20 ms. A query's path through the shard still waits a piece for each queue it wakes, which
+/// glommio places behind the queue that was running.
+///
+/// Checking stops at the first piece that fails, which is kept last, so the table refuses the
+/// partition as it refuses any that does not validate.
+///
+/// # Arguments
+///
+/// * `table_map` - The archive map of the table the partition belongs to
+/// * `read` - What the read found
+#[instrument(name = "loader::checked", skip_all, err(Debug))]
+async fn checked(table_map: &ArchiveMap, read: Loadable) -> Result<PartitionRead, ServerError> {
+    // a whole partition needs no steps
+    let reads = match read {
+        Loadable::Whole(bytes) => return Ok(PartitionRead::Whole(bytes)),
+        Loadable::Pieces(reads) => reads,
+    };
+    // pieces this map has no check for were written by a table it was not opened for
+    let Some(check) = table_map.checker() else {
+        return Err(ServerError::GlommioGeneric(format!(
+            "a partition of {} is written in pieces and this map has no check for them",
+            table_map.table_name()
+        )));
+    };
+    let mut pieces = Vec::with_capacity(reads.len());
+    for (at, read) in reads.into_iter().enumerate() {
+        // the reactor polled and every other queue, the shard's loop's among them, run between two pieces
+        if at > 0 {
+            glommio::timer::sleep(PIECE_PAUSE).await;
+        }
+        // a test may hold this piece's check on the cpu, as a large validation would
+        crate::server::faults::stretch_piece_check();
+        // the piece validated once, here, as the table's partition type
+        let piece = hotpath::measure_block!("CheckedRecord::check", check(read));
+        let valid = piece.is_valid();
+        pieces.push(piece);
+        // a piece that fails is the partition's failure, and nothing after it needs checking
+        if !valid {
+            break;
+        }
+    }
+    Ok(PartitionRead::Pieces(pieces))
 }
 
 /// Read a partition from disk and tell our shard how it went
@@ -223,8 +284,17 @@ async fn read_partition<D: ShoalDatabase>(
     let foreground = table_map.foreground_read();
     // a test may hold the read in flight, keeping the device busy
     crate::server::faults::wait_partition_reads(table_map.table_name()).await;
-    // try to read this partition from disk, and build the message that says how it went
-    let msg = match read_with_retries(&table_map, partition_id).await {
+    // try to read this partition from disk
+    let read = read_with_retries(&table_map, partition_id).await;
+    // the read is done before its pieces are checked or its outcome sent: neither a check nor a full
+    // inbox is a read of the device
+    drop(foreground);
+    // each piece checked a step at a time, and the message built that says how it went (O165)
+    let read = match read {
+        Ok(read) => checked(&table_map, read).await,
+        Err(error) => Err(error),
+    };
+    let msg = match read {
         // wrap our loaded partition so we can keep track of the table this is for
         Ok(data) => ServerMsg::Partition(LoadedPartitionKinds {
             table,
@@ -266,8 +336,6 @@ async fn read_partition<D: ShoalDatabase>(
             }
         }
     };
-    // the read is done before its outcome is sent, since a full inbox is no read of the device
-    drop(foreground);
     // tell our shard how this read went, which can only fail if our shard is already gone
     if let Err(error) = shard_local_tx.send(msg).await {
         // log that the queries parked on this partition can no longer be released

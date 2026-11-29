@@ -722,7 +722,7 @@ where
                     // release the queries parked on it rather than propagate: an error out of
                     // here ends the shard, and every one of those queries is parked on a
                     // `blocked` entry that only a completed load ever drains
-                    let merged = decode_read::<R>(&loaded.data);
+                    let merged = decode_read::<R>(loaded.data);
                     let new = match merged {
                         Ok(new) => new,
                         Err(error) => {
@@ -765,9 +765,20 @@ where
                 // is on disk already and it can be evicted as soon as nothing waits on it
                 // ([F61](../../../../docs/src/features/fragmented-partitions.md)); a partition
                 // in pieces is held as its records lie, each validated apart (F133)
-                let reads = match loaded.data {
-                    PartitionRead::Whole(PartitionBytes::Record(read)) => vec![read],
-                    PartitionRead::Pieces(reads) => reads,
+                let validated = match loaded.data {
+                    // validate this one record once, here, instead of on every query that reads it
+                    PartitionRead::Whole(PartitionBytes::Record(read)) => {
+                        hotpath::measure_block!("ValidatedArchive::new", {
+                            ValidatedArchive::new(read).map(|archive| vec![archive])
+                        })
+                    }
+                    // each piece was checked in the loader's task, a step between each, so each is
+                    // made an archive here without validating it again
+                    // ([O165](../../../../docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call))
+                    PartitionRead::Pieces(pieces) => pieces
+                        .into_iter()
+                        .map(ValidatedArchive::from_checked)
+                        .collect::<Result<Vec<_>, _>>(),
                     PartitionRead::Whole(PartitionBytes::Folded(folded)) => {
                         let decoded = SortedPartition::<R>::access(&folded)
                             .and_then(|accessed| SortedPartition::<R>::deserialize(&accessed));
@@ -805,13 +816,6 @@ where
                         return Ok(self.release_loaded(partition_id, &read_span));
                     }
                 };
-                // validate each record once, here, instead of on every query that reads it
-                let validated = hotpath::measure_block!("ValidatedArchive::new", {
-                    reads
-                        .into_iter()
-                        .map(ValidatedArchive::new)
-                        .collect::<Result<Vec<_>, _>>()
-                });
                 // a corrupt archive releases the queries parked on it rather than propagating
                 //
                 // returning the error here would end the shard, and would leave every query
@@ -3764,13 +3768,17 @@ where
 }
 
 /// A partition a get's read produced, deserialized whole: its one record, its folded chain, or
-/// every piece's rows joined in sort order, each record validated first
-/// ([F133](../../../../docs/src/features/bounded-records.md))
+/// every piece's rows joined in sort order, a whole partition validated first and each piece made an
+/// archive from the loader's check of it, never validated again
+/// ([F133](../../../../docs/src/features/bounded-records.md), O165)
+///
+/// Every piece is deserialized in this one call, which a get's merge over resident rows holds its
+/// loop for: O201.
 ///
 /// # Arguments
 ///
 /// * `read` - What the read produced
-fn decode_read<R: ShoalSortedTable>(read: &PartitionRead) -> Result<SortedPartition<R>, rkyv::rancor::Error>
+fn decode_read<R: ShoalSortedTable + 'static>(read: PartitionRead) -> Result<SortedPartition<R>, rkyv::rancor::Error>
 where
     SortedPartition<R>: RkyvSupport,
     <SortedPartition<R> as Archive>::Archived:
@@ -3778,12 +3786,22 @@ where
     for<'a> <SortedPartition<R> as Archive>::Archived:
         CheckBytes<Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>>,
 {
-    // each record validated and deserialized, then their rows joined
-    let records = read.records();
-    let mut pieces = Vec::with_capacity(records.len());
-    for record in records {
-        let accessed = SortedPartition::<R>::access(record)?;
-        pieces.push(SortedPartition::<R>::deserialize(accessed)?);
+    // each record deserialized, then their rows joined
+    let mut pieces = Vec::new();
+    match read {
+        // a whole partition validated here, once
+        PartitionRead::Whole(bytes) => {
+            let accessed = SortedPartition::<R>::access(&bytes)?;
+            pieces.push(SortedPartition::<R>::deserialize(accessed)?);
+        }
+        // each piece checked by the loader already, read where it lies
+        PartitionRead::Pieces(checked) => {
+            pieces.reserve(checked.len());
+            for piece in checked {
+                let archive = ValidatedArchive::<SortedPartition<R>, _>::from_checked(piece)?;
+                pieces.push(SortedPartition::<R>::deserialize(archive.archived())?);
+            }
+        }
     }
     Ok(SortedPartition::join(pieces).unwrap_or_else(|| SortedPartition::new(0)))
 }

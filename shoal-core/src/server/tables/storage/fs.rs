@@ -39,7 +39,8 @@ mod tests;
 use compactor::FileSystemCompactor;
 use index::Probe;
 pub use map::{
-    ArchiveMap, ChainEntry, ChainRead, FoldFn, OpenArchive, RecordRead, TabletUsage, MAX_BASE_RECORDS, UNPACKED_BASE_RECORDS,
+    record_checksum, ArchiveMap, ChainEntry, ChainRead, CheckFn, FoldFn, Loadable, OpenArchive, RecordRead, TabletUsage,
+    MAX_BASE_RECORDS, UNPACKED_BASE_RECORDS,
 };
 use reader::IntentLogReader;
 use stream::StreamWriter;
@@ -56,7 +57,7 @@ use crate::server::stage_profile::StageStamps;
 use crate::server::{Conf, ServerError, ShoalError};
 use crate::shared::traits::{PartitionKeySupport, RkyvSupport, TableNameSupport};
 use crate::storage::{ArchiveMapKinds, FilteredFullArchiveMap, FullArchiveMap, LoaderMsg, Loaders};
-use crate::tables::partitions::{MaybeLoaded, PartitionBytes, PartitionSupport, ValidatedArchive};
+use crate::tables::partitions::{CheckedRecord, MaybeLoaded, PartitionBytes, PartitionSupport, ValidatedArchive};
 use crate::tables::ResidentPartitions;
 use loader::FsLoader;
 use uuid::Uuid;
@@ -600,6 +601,8 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         let map = Arc::new(ArchiveMap::new(shard_name, R::name(), &table_conf).await?);
         // a chained partition is folded with this table's partition type wherever it is read
         map.set_folder(compactor::fold_chain::<P, R>);
+        // and a get's pieces checked as it, in the loader's task, a step between each (O165)
+        map.set_checker(CheckedRecord::check::<P>);
         // wrap a clone of our archive map in the filesystem kind
         let wrapped = ArchiveMapKinds::FileSystem(map.clone());
         // add our wrapped map to our shards full map
