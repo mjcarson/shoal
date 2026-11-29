@@ -14,7 +14,10 @@
 //! its read put it, so a page holds an archived partition once, and these hold it to that. Since
 //! [O163](../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
 //! a resident partition the budget cannot hold is refused after its first encode step and an overlay's
-//! before its archive is read, and three rows here hold that and its timing.
+//! before its archive is read, and three rows here hold that and its timing. Since
+//! [O168](../../docs/src/appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
+//! a partition with a fragment over its base is held about once too, its fold giving each record of
+//! the base back once it has read past it, and a row and a measurement here hold that.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -418,8 +421,12 @@ async fn a_page_holds_no_read_while_it_waits_for_its_copy() -> Result<(), TestEr
     let _turn = turn();
     let temp_dir = utils::test_dir();
     // two partitions of about 1.42 MiB, each in a tablet of its own and a fragment over each, under a
-    // budget of 4 MiB: one page's read and the pieces its fold makes, 2.84 MiB, fit beside the other
-    // page's admission of 1 MiB, and two reads and a fold's pieces, 4.26 MiB, do not
+    // budget of 4 MiB: ~~one page's read and the pieces its fold makes, 2.84 MiB, fit beside the other
+    // page's admission of 1 MiB, and two reads and a fold's pieces, 4.26 MiB, do not~~ since O168 one
+    // page's read and the room its fold makes its pieces in, a record of 1 MiB and its fragment's and a
+    // step's slack, about 2.5 MiB, fit beside the other page's admission of 1 MiB, and both pages'
+    // reads and rooms, about 5 MiB, do not; the second page's read drawn alone, 1.43 MiB, would fit
+    // beside the first's, which is what this holds against
     let mut conf = conf(&temp_dir);
     conf.resources.scan_memory = Some(4 << 20);
     let (first_tablet, first) = groups_in_one_tablet(0, 1);
@@ -676,6 +683,190 @@ async fn an_archived_partition_past_half_the_budget_is_handed_out_from_its_reads
     let budget = pool.scan_budget();
     assert!(budget.peak() <= budget.limit());
     assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// An archived partition with a fragment over its base, past half its node's scan budget, is walked
+/// whole as a scan's page and served, its page drawing its read and one record's room where it drew
+/// its read and a copy of the whole and was refused by name
+/// ([O168](../../docs/src/appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made))
+///
+/// A fragment lies over every record of its base, so the page folds the partition into pieces of its
+/// own. The fold held every record it read until its last piece was made, and its page drew the read
+/// and a copy of the whole together, about twice the partition. It now lets each record of the base
+/// go, and gives its read's room back, once it has read past the record's last row, holding only the
+/// fragments to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_with_a_fragment_over_it_is_held_about_once() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // a partition of about 3 MiB of kibibyte rows, its base four records at the default bound of
+    // 1 MiB, under a budget of 5 MiB: its read and one record's room fit, its read and a copy do not
+    let mut conf = conf(&temp_dir);
+    conf.resources.scan_memory = Some(5 << 20);
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = (0..3_000).map(|seq| wide(groups[0], seq)).collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    // a few more rows, which the next start's merge writes as a fragment over the base
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = (3_000..3_010).map(|seq| wide(groups[0], seq)).collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[tablet]);
+    // handed out whole, every row of the base and the fragment, never refused for its size
+    let page = scan_page(&pool, tablet, None).map_err(|refusal| {
+        TestError::from(std::io::Error::other(format!(
+            "a partition with a fragment over it, within the budget once, was refused: {refusal:?}"
+        )))
+    })?;
+    assert_eq!(page.partitions.len(), 1, "the page did not hand out its partition");
+    assert_eq!(page.partitions[0].rows, 3_010);
+    // read as its base's records and its fragment, a read each, so it was folded
+    assert!(page.reads >= 5, "the partition was read in {} reads, so it holds no fragment", page.reads);
+    // its page drew its read and one record's room beside it: a record of the base, the fragment
+    // and a step's slack, and its reads' blocks, never a copy of the whole
+    let budget = pool.scan_budget();
+    let bound = page.bytes + (5 << 18);
+    assert!(budget.peak() <= bound, "the page drew {} for {} bytes, past {bound}", budget.peak(), page.bytes);
+    drop(page);
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// Write one partition of kibibyte rows alone in a tablet of its own, archived by a start, and, if
+/// asked, a few rows more over it that the next start's merge writes as a fragment over its base;
+/// then a start that reads it from its archive
+///
+/// Returns the node, its client, and the tablet.
+///
+/// # Arguments
+///
+/// * `conf` - The node's conf
+/// * `from` - Where to look for its group
+/// * `rows` - Its rows
+/// * `fragment` - Whether a fragment lies over its base
+async fn one_archived_partition(
+    conf: &Conf,
+    from: u64,
+    rows: u64,
+    fragment: bool,
+) -> Result<(Shoal<EdgeDbClient>, ShoalPool<EdgeDb>, u16), TestError> {
+    let (tablet, groups) = groups_in_one_tablet(from, 1);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let written: Vec<Wide> = (0..rows).map(|seq| wide(groups[0], seq)).collect();
+    insert_all(&client, &written).await?;
+    pool.exit()?;
+    drop(client);
+    // sixteen rows spread over its keys, rewritten, which a merge writes as a fragment over the base
+    if fragment {
+        let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+        let over: Vec<Wide> = (0..16).map(|at| wide(groups[0], at * rows / 16)).collect();
+        insert_all(&client, &over).await?;
+        pool.exit()?;
+        drop(client);
+    }
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    until_evicted(&pool, &[tablet]);
+    Ok((client, pool, tablet))
+}
+
+/// What a scan's page of an archived partition with a fragment over its base draws from its node's
+/// scan budget against the partition's bytes, beside one with no fragment, and how long the page
+/// takes, as one JSON line a case
+/// ([O168](../../docs/src/appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made),
+/// [X19's E2](../../docs/src/future-work/scans/the-edges.md#e2-one-sorted-partition-past-a-page))
+///
+/// Partitions of 4, 16 and 64 MiB of kibibyte rows, each alone in its tablet and on a node of its
+/// own, one shard and a budget of 256 MiB, each walked whole as a scan's page five times: the most
+/// its budget held (its peak, which no other page shares) and each page's time. Then X19's E2 case,
+/// a partition of 17 MiB with a fragment over its base on a node of four shards at their default
+/// budget of 32 MiB, served or refused. Its storage is under `SHOAL_FRAGMENT_DIR` (an XFS, as a
+/// node's roots are); it is run in release at the tree before O168 and on it, and a peak is a count
+/// of bytes, which repeats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "a measurement, run in release on a quiet host with SHOAL_FRAGMENT_DIR set"]
+async fn what_a_fragmented_partition_draws() -> Result<(), TestError> {
+    let _turn = turn();
+    let root = std::env::var_os("SHOAL_FRAGMENT_DIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), std::path::PathBuf::from);
+    // the cases: each size with a fragment over its base and without, on one shard
+    let cases: [(&str, u64, bool); 6] = [
+        ("fragment-4MiB", 4 << 10, true),
+        ("plain-4MiB", 4 << 10, false),
+        ("fragment-16MiB", 16 << 10, true),
+        ("plain-16MiB", 16 << 10, false),
+        ("fragment-64MiB", 64 << 10, true),
+        ("plain-64MiB", 64 << 10, false),
+    ];
+    for (name, rows, fragment) in cases {
+        let temp_dir = tempfile::TempDir::new_in(&root)?;
+        // one shard off the cores the host's other work runs on, and a budget past twice the largest
+        let mut conf = conf(&temp_dir);
+        conf.resources.cores = Some(1);
+        conf.resources.exclude_cores = (0..8).collect();
+        conf.resources.scan_memory = Some(256 << 20);
+        let (client, pool, tablet) = one_archived_partition(&conf, 0, rows, fragment).await?;
+        // five pages of it, each handed out whole, timed, with what its pace held it and the cpu its
+        // merge and its reads' readers took of the shard (F157)
+        let (mut millis, mut paced, mut merge, mut bytes, mut reads) = (Vec::new(), Vec::new(), Vec::new(), 0u64, 0u64);
+        for _ in 0..5 {
+            let cpu_before = walks(&pool).scan.merge_cpu_ns;
+            let started = Instant::now();
+            let page = scan_page(&pool, tablet, None).map_err(|refusal| {
+                TestError::from(std::io::Error::other(format!("{name} was refused: {refusal:?}")))
+            })?;
+            millis.push(started.elapsed().as_secs_f64() * 1e3);
+            paced.push(page.paced.as_secs_f64() * 1e3);
+            assert_eq!(page.partitions.len(), 1, "{name}");
+            assert_eq!(u64::from(page.partitions[0].rows), rows, "{name}");
+            bytes = page.bytes;
+            reads = page.reads;
+            drop(page);
+            merge.push((walks(&pool).scan.merge_cpu_ns - cpu_before) as f64 / 1e6);
+        }
+        let peak = pool.scan_budget().peak();
+        let line = serde_json::json!({
+            "case": name,
+            "bytes": bytes,
+            "reads": reads,
+            "peak": peak,
+            "peak_over_bytes": peak as f64 / bytes as f64,
+            "ms": millis,
+            "paced_ms": paced,
+            "merge_cpu_ms": merge,
+        });
+        println!("O168 {line}");
+        drop(client);
+        pool.exit()?;
+    }
+    // X19's E2: 17 MiB with a fragment over its base, four shards at their default budget
+    let temp_dir = tempfile::TempDir::new_in(&root)?;
+    let mut conf = conf(&temp_dir);
+    conf.resources.cores = Some(4);
+    conf.resources.exclude_cores = (0..8).collect();
+    conf.resources.scan_memory = None;
+    let (client, pool, tablet) = one_archived_partition(&conf, 0, 17 << 10, true).await?;
+    let started = Instant::now();
+    let outcome = match scan_page(&pool, tablet, None) {
+        Ok(page) => serde_json::json!({ "served": true, "bytes": page.bytes, "rows": page.partitions.first().map(|walked| walked.rows) }),
+        Err(refusal) => serde_json::json!({ "served": false, "code": format!("{:?}", refusal.code), "msg": refusal.msg }),
+    };
+    let line = serde_json::json!({
+        "case": "e2-fragment-17MiB-4-shards",
+        "budget": pool.scan_budget().limit(),
+        "peak": pool.scan_budget().peak(),
+        "ms": started.elapsed().as_secs_f64() * 1e3,
+        "outcome": outcome,
+    });
+    println!("O168 {line}");
     drop(client);
     pool.exit()?;
     Ok(())

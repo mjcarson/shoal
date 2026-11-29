@@ -145,14 +145,17 @@ their entries.
 - **A record handed out holds its run's whole buffer**: the other partitions' records of the run, the
   bytes between them, and the blocks at either end, until the page's answer is dropped. A run its
   records fill half of or more is held whole.
-- **A partition with fragments over it still costs a page about twice its bytes.** Its fold makes pieces of
+- ~~**A partition with fragments over it still costs a page about twice its bytes.** Its fold makes pieces of
   the page's own and holds every record it read until the last of them, so its wave draws the read and the
-  pieces together. In the lab run's quick round, a merge left an archived 17 MiB partition of kibibyte rows
+  pieces together.~~ In the lab run's quick round, a merge left an archived 17 MiB partition of kibibyte rows
   with a fragment, and the partition was refused on a four-shard node: it needed 35.8 MB of the node's
-  32 MiB. In each of the four rounds, one of the same size with no fragment was served drawing 17.1 MiB
-  ([O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)).
-  An overlay is folded over its archive the same way, and X19's overlaid partition drew twice its bytes on
-  both sides.
+  32 MiB. In each of the four rounds, one of the same size with no fragment was served drawing 17.1 MiB.
+  Since [O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
+  (2026-11-29) the fold lets each record of the base go once it has read past it, giving its room back, so
+  such a partition costs its page its bytes and one record's room. An overlay is folded over its archive the
+  same way, and its fold lets its archive's records go too, but its page still draws the archive's read and a
+  copy of it before the fold, so X19's overlaid partition still draws twice its bytes
+  ([item 377](../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)).
 - **A resident partition still costs a page about twice its bytes**: a partition shared as its archive
   is copied, and a loaded one's encode steps' parts sit beside the pieces its fold makes. X19's resident
   row is unchanged by this, and a resident partition past half the budget is still refused by name.

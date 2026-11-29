@@ -583,9 +583,11 @@ impl PendingWalk {
                 // a whole record goes into a run, and a chain is read alone
                 let partition_bytes = chain_bytes(&ahead.chain);
                 // what it may hold at most: its records' buffers as if each were read alone, with a
-                // run's gap, and the pieces a fold over its fragments makes, which no other record
-                // of it needs since each is handed out where its read put it (F134)
-                let folded = if ahead.chain.fragments.is_empty() { 0 } else { partition_bytes };
+                // run's gap, and the room a fold over its fragments makes its pieces in, which no
+                // other record of it needs since each is handed out where its read put it (F134): a
+                // record's room and the fragments', since the fold gives each record's read back once
+                // it has read past it, never a copy of the whole (O168)
+                let folded = super::fold_room(&ahead.chain);
                 let need = chain_need(&map, &ahead.chain)
                     .saturating_add(folded)
                     .saturating_add(RUN_GAP);
@@ -1088,7 +1090,7 @@ mod tests {
         };
         // the view a table's walk takes, its cursors reading the map ahead to the page's high end
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high));
-        PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
+        PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
     }
 
     /// A scan's page of the table's archived partitions in a range that reads fields records where
@@ -1114,7 +1116,7 @@ mod tests {
         };
         // the view a table's walk of fields alone takes
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high)).fields_only(true);
-        PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
+        PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
     }
 
     /// Write partitions' whole records and then, after all of them, a fields record beside each one
@@ -1357,7 +1359,7 @@ mod tests {
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk_points(named.sorted().clone())).in_order(named.clone());
         let resident = VecDeque::from([(40, Captured::Shadow)]);
         let end = named.last().expect("a key");
-        PendingWalk::new(bounds, end, resident, archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
+        PendingWalk::new(bounds, end, resident, archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
     }
 
     /// A walk of named keys hands its partitions out in the order it names them, whatever their keys'
@@ -1428,7 +1430,7 @@ mod tests {
                 let resident: VecDeque<(u64, Captured)> =
                     (1..=3_000u64).map(|key| (key * 10, Captured::Shadow)).collect();
                 let archived = ArchivedWalk::new(map.clone(), map.scan_walk(0, u64::MAX, u64::MAX));
-                PendingWalk::new(bounds, u64::MAX, resident, archived, fold, |_, _, _, _| Box::pin(async { Ok(None) }))
+                PendingWalk::new(bounds, u64::MAX, resident, archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
             };
             // a scan's page, with a budget and a device of its own
             let budget = Budget::new("a test's scan budget", 64 << 20);

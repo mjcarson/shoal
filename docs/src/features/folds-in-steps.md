@@ -97,6 +97,12 @@ asks, under a layout version of their own.
 
 - **No fold of a scan's page holds the scan queue longer than a step's bytes of rows**, beside one
   validation of its archive.
+- **A fold lets a record of its base go, and gives its room back, only once it has read past the record's last
+  row**, and **draws every piece it makes through its `FoldRoom` as it makes it**, the last among them
+  ([O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)).
+  `DiskRows` says the next record is needed only with its head empty, so nothing of a record outlives it; the
+  fragments, which lie over every record, are held to the fold's end. A room gives back no more than its page
+  counted for the reads, so a read that followed a moved partition never takes its page's count below what it holds.
 - **A piece holds live rows alone, in sort order, and a partition's pieces are disjoint and in order.**
 - **A resident row is newer than its archive's, a tombstone hides its key, and a whole part shadows its
   archive within its bounds.**

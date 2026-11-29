@@ -31,9 +31,10 @@ use crate::server::tables::storage::fs::{ChainRead, MAX_BASE_RECORDS};
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
 use crate::server::steps::Steps;
+use crate::server::budget::Shed;
 use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded,
-    Edge, Past, PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
+    Edge, FoldRoom, Past, PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -263,65 +264,100 @@ type ArchivedEntry<'a, R> = (
     &'a ArchivedMaybeRow<R>,
 );
 
-/// An archived partition's rows in sort order, read in place from the records it is written in:
-/// its base's and pieces' one after another, with each fragment's laid over them, the newest
-/// record holding a key winning and a tombstone left for the reader to hide its key by
+/// A record's or a fragment's rows in sort order, as a walk's fold reads them in place
+type ArchivedRows<'a, R> = std::iter::Peekable<Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a>>;
+
+/// The rows of a record or a fragment read in place, in sort order
+///
+/// # Arguments
+///
+/// * `record` - The record, validated already
+fn archived_rows<'a, R: ShoalSortedTable, B: StableBytes>(record: &'a ValidatedArchive<SortedPartition<R>, B>) -> ArchivedRows<'a, R>
+where
+    <<R as ShoalSortedTable>::Sort as Archive>::Archived: Ord,
+{
+    // its own rows, boxed so a record's and a fragment's read alike
+    let rows: Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a> = Box::new(record.archived().rows.iter());
+    rows.peekable()
+}
+
+/// What an archived partition's rows give a fold next, read one record of its base at a time (O168)
+enum DiskNext<'b, R: ShoalSortedTable> {
+    /// The next entry, merged and not yet taken
+    Entry(ArchivedEntry<'b, R>),
+    /// Nothing more: every record of the base and every fragment is read past
+    Done,
+    /// The record of the base read now is read past and another is left, which is needed before the
+    /// next entry is known
+    NeedRecord,
+}
+
+/// An archived partition's rows in sort order, read in place from the records it is written in: one
+/// record of its base or a piece at a time, with each fragment's laid over them, the newest record
+/// holding a key winning and a tombstone left for the reader to hide its key by
 /// ([F133](../../../../docs/src/features/bounded-records.md))
 ///
 /// What a fold of the records would hold, without the fold: a piece holds rows no record before it
 /// holds, so the pieces are read one after another, and a fragment's row or tombstone replaces
-/// whatever the records before it hold at its key, as `fold_fragment` replaces it.
-struct DiskRows<'a, R: ShoalSortedTable> {
-    /// The base's rows, then each piece's, in sort order
-    base: std::iter::Peekable<Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a>>,
-    /// Each fragment's rows, oldest first
-    fragments: Vec<std::iter::Peekable<Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a>>>,
+/// whatever the records before it hold at its key, as `fold_fragment` replaces it. Since
+/// [O168](../../../../docs/src/appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
+/// it is made over one record of the base at a time, and says when that record is read past and the
+/// next is needed, so its fold lets each record go once it has read past it. The fragments' rows,
+/// which lie over every record, are kept by the fold across every record.
+struct DiskRows<'b, 'f: 'b, R: ShoalSortedTable> {
+    /// The rows of the record of the base read now, none for a partition with no archive
+    base: Option<ArchivedRows<'b, R>>,
+    /// Whether a record of the base is left after this one
+    more: bool,
+    /// Each fragment's rows, oldest first, read across every record of the base
+    fragments: &'b mut Vec<ArchivedRows<'f, R>>,
     /// The next entry, merged and not yet taken
-    head: Option<ArchivedEntry<'a, R>>,
+    head: Option<ArchivedEntry<'b, R>>,
 }
 
-impl<'a, R: ShoalSortedTable> DiskRows<'a, R>
+impl<'b, 'f: 'b, R: ShoalSortedTable> DiskRows<'b, 'f, R>
 where
     <<R as ShoalSortedTable>::Sort as Archive>::Archived: Ord,
 {
-    /// The rows of a partition's records, validated already
+    /// The rows of one record of a partition's base, with its fragments' laid over them
     ///
     /// # Arguments
     ///
-    /// * `base` - The base's and each piece's validated archive, in sort order
-    /// * `fragments` - Each fragment's validated archive, oldest first
+    /// * `base` - The record of the base or the piece read now, validated already, none for a
+    ///   partition with no archive
+    /// * `more` - Whether a record of the base is left after it
+    /// * `fragments` - Each fragment's rows, oldest first, as the records before it left them
     fn new<B: StableBytes>(
-        base: &'a [ValidatedArchive<SortedPartition<R>, B>],
-        fragments: &'a [ValidatedArchive<SortedPartition<R>, B>],
+        base: Option<&'b ValidatedArchive<SortedPartition<R>, B>>,
+        more: bool,
+        fragments: &'b mut Vec<ArchivedRows<'f, R>>,
     ) -> Self {
-        // the base and its pieces read one after another, as they hold rows in sort order
-        let chained: Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a> =
-            Box::new(base.iter().flat_map(|piece| piece.archived().rows.iter()));
-        // and each fragment's own rows beside them
-        let fragments = fragments
-            .iter()
-            .map(|fragment| {
-                let rows: Box<dyn Iterator<Item = ArchivedEntry<'a, R>> + 'a> =
-                    Box::new(fragment.archived().rows.iter());
-                rows.peekable()
-            })
-            .collect();
         DiskRows {
-            base: chained.peekable(),
+            base: base.map(archived_rows),
+            more,
             fragments,
             head: None,
         }
     }
 
-    /// Merge the next entry into the head if none is waiting there
-    fn fill(&mut self) {
+    /// Merge the next entry into the head if none is waiting there, or say the next record of the
+    /// base is needed first
+    ///
+    /// Returns false once the record read now is read past and another is left: no entry is known
+    /// until that one's first row is, and the head is empty, so nothing of this record is held.
+    fn fill(&mut self) -> bool {
         // an entry waiting is the next one
         if self.head.is_some() {
-            return;
+            return true;
+        }
+        // the record's next key, or the next record's, which is needed when this one is read past
+        let base_next = self.base.as_mut().and_then(|base| base.peek().map(|(sort, _)| *sort));
+        if base_next.is_none() && self.more {
+            return false;
         }
         // the lowest key any record holds next
-        let mut lowest = self.base.peek().map(|(sort, _)| *sort);
-        for fragment in &mut self.fragments {
+        let mut lowest = base_next;
+        for fragment in self.fragments.iter_mut() {
             if let Some((sort, _)) = fragment.peek() {
                 if lowest.is_none_or(|lowest| *sort < lowest) {
                     lowest = Some(*sort);
@@ -329,46 +365,156 @@ where
             }
         }
         let Some(lowest) = lowest else {
-            return;
+            return true;
         };
         // every record holding it moves past it, and the newest one's entry is the one read
-        let mut chosen = self.base.next_if(|(sort, _)| *sort == lowest);
-        for fragment in &mut self.fragments {
+        let mut chosen = self.base.as_mut().and_then(|base| base.next_if(|(sort, _)| *sort == lowest));
+        for fragment in self.fragments.iter_mut() {
             if let Some(entry) = fragment.next_if(|(sort, _)| *sort == lowest) {
                 chosen = Some(entry);
             }
         }
         self.head = chosen;
+        true
     }
 
-    /// The next entry, without taking it
-    fn peek(&mut self) -> Option<ArchivedEntry<'a, R>> {
+    /// The next entry, without taking it, or that there is none, or that the next record of the base
+    /// is needed first
+    fn peek(&mut self) -> DiskNext<'b, R> {
         // merged once, and kept until taken
-        self.fill();
-        self.head
+        if !self.fill() {
+            return DiskNext::NeedRecord;
+        }
+        match self.head {
+            Some(entry) => DiskNext::Entry(entry),
+            None => DiskNext::Done,
+        }
     }
 
-    /// The next entry, taken
-    fn next(&mut self) -> Option<ArchivedEntry<'a, R>> {
-        // merged if it was not yet, then taken
-        self.fill();
-        self.head.take()
+    /// Take the entry the last peek saw
+    fn take(&mut self) {
+        // the head is the entry peeked
+        self.head = None;
     }
+}
 
-    /// The next entry, taken only if it is one the predicate holds for
+/// The part a fold reads now, its bounds and its own rows each validated once as the fold reaches it,
+/// kept from one record of the base to the next (O168)
+struct PartRows<'p, R: ShoalSortedTable> {
+    /// Whether its rows are new rows over the partition's archive, which lies under them
+    overlay: bool,
+    /// The archived sort key it starts after, none for the partition's first part
+    after: Option<&'p <<R as ShoalSortedTable>::Sort as Archive>::Archived>,
+    /// The archived sort key it ends at, none for the partition's last part
+    last: Option<&'p <<R as ShoalSortedTable>::Sort as Archive>::Archived>,
+    /// Its own rows, none once the partition was resident no longer
+    own: Option<ArchivedRows<'p, R>>,
+    /// Whether what lies at or before its start was passed over
+    started: bool,
+}
+
+impl<'p, R: ShoalSortedTable> PartRows<'p, R>
+where
+    <<R as ShoalSortedTable>::Sort as Archive>::Archived: Ord,
+    for<'a> <<R as ShoalSortedTable>::Sort as Archive>::Archived:
+        CheckBytes<Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>>,
+    for<'a> <R as Archive>::Archived:
+        CheckBytes<Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>>,
+    for<'a> <<R as ShoalTableSupport>::UpdateData as Archive>::Archived:
+        CheckBytes<Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>>,
+{
+    /// A part's bounds in archived sort keys and its own rows, each validated
     ///
     /// # Arguments
     ///
-    /// * `predicate` - What the entry has to be to be taken
-    fn next_if(&mut self, predicate: impl FnOnce(&ArchivedEntry<'a, R>) -> bool) -> Option<ArchivedEntry<'a, R>> {
-        // looked at, and taken only if it holds
-        let head = self.peek()?;
-        if predicate(&head) {
-            self.head.take()
-        } else {
-            None
+    /// * `part` - The part
+    ///
+    /// # Errors
+    ///
+    /// What does not validate.
+    fn new(part: &'p WalkPart) -> Result<Self, rkyv::rancor::Error> {
+        // each bound and its rows validated as the fold reaches the part
+        let after = match &part.after {
+            Some(bytes) => Some(<R::Sort as RkyvSupport>::access(bytes)?),
+            None => None,
+        };
+        let last = match &part.last {
+            Some(bytes) => Some(<R::Sort as RkyvSupport>::access(bytes)?),
+            None => None,
+        };
+        let own = match &part.rows {
+            Some(bytes) => {
+                let own = <SortedPartition<R> as RkyvSupport>::access(bytes)?;
+                let rows: Box<dyn Iterator<Item = ArchivedEntry<'p, R>> + 'p> = Box::new(own.rows.iter());
+                Some(rows.peekable())
+            }
+            None => None,
+        };
+        Ok(PartRows {
+            overlay: part.overlay,
+            after,
+            last,
+            own,
+            started: false,
+        })
+    }
+
+    /// Whether a key lies past the part's start
+    ///
+    /// # Arguments
+    ///
+    /// * `sort` - The key
+    fn past_start(&self, sort: &<<R as ShoalSortedTable>::Sort as Archive>::Archived) -> bool {
+        // past where it starts after, or anywhere for the first part
+        self.after.is_none_or(|after| sort > after)
+    }
+
+    /// Whether a key lies within the part's end
+    ///
+    /// # Arguments
+    ///
+    /// * `sort` - The key
+    fn within(&self, sort: &<<R as ShoalSortedTable>::Sort as Archive>::Archived) -> bool {
+        // at or before where it ends, or anywhere for the last part
+        self.last.is_none_or(|last| sort <= last)
+    }
+
+    /// Pass over its own rows at or before its start, an earlier part's
+    fn pass_own_start(&mut self) {
+        // its bound read before its rows are borrowed
+        let after = self.after;
+        if let Some(rows) = self.own.as_mut() {
+            while rows.next_if(|(sort, _)| after.is_some_and(|after| *sort <= after)).is_some() {}
         }
     }
+
+    /// Its next own row within its end, without taking it
+    fn own_next(&mut self) -> Option<ArchivedEntry<'p, R>> {
+        // its bound read before its rows are borrowed
+        let last = self.last;
+        self.own
+            .as_mut()
+            .and_then(|rows| rows.peek().copied())
+            .filter(|(sort, _)| last.is_none_or(|last| *sort <= last))
+    }
+
+    /// Take its next own row
+    fn take_own(&mut self) {
+        // the row own_next saw
+        if let Some(rows) = self.own.as_mut() {
+            rows.next();
+        }
+    }
+}
+
+/// Where a fold's merge stopped over one record of a partition's base (O168)
+enum Merged {
+    /// The record is read past, and the next is needed to go on
+    NeedRecord,
+    /// Every part is done
+    Done,
+    /// The budget shed a piece the merge made
+    Shed(Shed),
 }
 
 /// The pieces a fold of a walked partition has made, and the one it fills (M23)
@@ -453,18 +599,25 @@ where
         Ok(made)
     }
 
-    /// The partition's live rows, every piece, the last made, and each piece's live rows, or none
-    /// if no row lived
+    /// Make the piece left part filled, if it holds a row, and say the bytes it took, which its fold
+    /// draws for as it drew for every piece before it (O168)
     ///
     /// # Errors
     ///
-    /// Fails if the last piece cannot be serialized.
-    fn finish(mut self) -> Result<Option<(u32, Vec<AlignedVec>, Vec<u32>)>, ServerError> {
-        // a piece left part filled is made too
-        if !self.piece.rows.is_empty() {
-            self.make()?;
+    /// Fails if the piece cannot be serialized.
+    fn make_rest(&mut self) -> Result<Option<usize>, ServerError> {
+        // nothing left part filled makes no piece
+        if self.piece.rows.is_empty() {
+            return Ok(None);
         }
-        Ok((self.rows > 0).then_some((self.rows, self.pieces, self.piece_rows)))
+        self.make().map(Some)
+    }
+
+    /// The partition's live rows, every piece, and each piece's live rows, or none if no row lived;
+    /// the piece left part filled is made first with [`Self::make_rest`]
+    fn finish(self) -> Option<(u32, Vec<AlignedVec>, Vec<u32>)> {
+        // every piece made, the last among them
+        (self.rows > 0).then_some((self.rows, self.pieces, self.piece_rows))
     }
 }
 
@@ -3176,17 +3329,25 @@ where
     /// the last part's step, at least as new as every part's step, so no row a part's tombstone hid,
     /// or a sweep since removed with its tombstone, comes back (W5's third fact).
     ///
+    /// The base and its pieces are read a record at a time: each is validated as the fold reaches it
+    /// and let go once the fold has read past its last row, its room given back to the page for the
+    /// pieces made after it, so only the fragments, which lie over every record, are held to the end
+    /// ([O168](../../../../docs/src/appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)).
+    /// A record no part reaches is never validated, and its room goes back with the fold's end.
+    ///
     /// # Arguments
     ///
     /// * `key` - The partition key, for an error
     /// * `parts` - Its parts, in their order
     /// * `archived` - Its archive as the map held it after the last part's step, if read
     /// * `steps` - The page's steps, yielded at after every piece
+    /// * `room` - What the fold holds of its page's draws, each piece drawn and each record given back
     fn walk_pieces<'a>(
         key: u64,
         parts: Vec<WalkPart>,
         archived: Option<ChainRead<RecordBytes>>,
         steps: &'a mut Steps,
+        mut room: FoldRoom<'a>,
     ) -> WalkFolding<'a> {
         Box::pin(async move {
             // a record, a part or a cursor that does not validate is named by its key
@@ -3195,97 +3356,144 @@ where
                     "walked partition {key:016x}'s parts do not validate: {error}"
                 ))
             };
-            // every record of the archive validated once for every part laid over it, a step taken
-            // after each so no validation holds the loop for more than one bounded record (F133)
             let (base, fragments) = match archived {
                 Some(read) => (read.base, read.fragments),
                 None => (Vec::new(), Vec::new()),
             };
-            let mut base_held = Vec::with_capacity(base.len());
-            for record in base {
-                let len = record.len();
-                base_held.push(ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(record).map_err(named)?);
-                steps.take(len).await;
-            }
+            // every fragment validated once, a step taken after each so no validation holds the loop
+            // for more than one bounded record (F133), and held to the fold's end, since each lies
+            // over every record of the base
             let mut fragments_held = Vec::with_capacity(fragments.len());
             for record in fragments {
                 let len = record.len();
                 fragments_held.push(ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(record).map_err(named)?);
                 steps.take(len).await;
             }
-            // its rows read in order once, the fragments laid over its base and pieces
-            let mut disk_rows = DiskRows::<R>::new(&base_held, &fragments_held);
+            let mut fragment_rows: Vec<ArchivedRows<'_, R>> = fragments_held.iter().map(archived_rows).collect();
             let mut folded = FoldedPieces::<R>::new(key);
-            for part in &parts {
-                // the part's bounds in archived sort keys, and its own rows, each validated
-                let after = match &part.after {
-                    Some(bytes) => Some(<R::Sort as RkyvSupport>::access(bytes).map_err(named)?),
-                    None => None,
-                };
-                let last = match &part.last {
-                    Some(bytes) => Some(<R::Sort as RkyvSupport>::access(bytes).map_err(named)?),
-                    None => None,
-                };
-                let own = match &part.rows {
-                    Some(bytes) => Some(<SortedPartition<R> as RkyvSupport>::access(bytes).map_err(named)?),
-                    None => None,
-                };
-                let mut own_rows = own.map(|own| own.rows.iter().peekable());
-                let started = |sort: &<R::Sort as Archive>::Archived| after.is_none_or(|after| sort > after);
-                let within = |sort: &<R::Sort as Archive>::Archived| last.is_none_or(|last| sort <= last);
-                // what lies at or before the part's start was an earlier part's, or a whole copy's
-                // shadow over its archive
-                while disk_rows.next_if(|(sort, _)| !started(sort)).is_some() {}
-                if let Some(rows) = own_rows.as_mut() {
-                    while rows.next_if(|(sort, _)| !started(sort)).is_some() {}
-                }
-                loop {
-                    // the next key of the part's own rows and, under an overlay or an evicted
-                    // rest, of its archive's, within the part's bounds
-                    let own_next = own_rows
-                        .as_mut()
-                        .and_then(|rows| rows.peek().copied())
-                        .filter(|(sort, _)| within(sort));
-                    let disk_next = if part.overlay {
-                        disk_rows.peek().filter(|(sort, _)| within(sort))
-                    } else {
-                        None
-                    };
-                    let (sort, row) = match (own_next, disk_next) {
-                        (None, None) => break,
-                        // the resident row is the newer where both hold a key
-                        (Some(own), Some(disk)) if own.0 == disk.0 => {
-                            disk_rows.next();
-                            own_rows.as_mut().and_then(Iterator::next);
-                            own
-                        }
-                        (Some(own), Some(disk)) if own.0 < disk.0 => {
-                            own_rows.as_mut().and_then(Iterator::next);
-                            own
-                        }
-                        (Some(_), Some(disk)) | (None, Some(disk)) => {
-                            disk_rows.next();
-                            disk
-                        }
-                        (Some(own), None) => {
-                            own_rows.as_mut().and_then(Iterator::next);
-                            own
-                        }
-                    };
-                    // a tombstone hides its key, and a live row is handed out, a piece made and
-                    // the scan queue yielded to once a step's bytes are held
-                    if let ArchivedMaybeRow::Row(row) = row {
-                        let sort = <R::Sort as RkyvSupport>::deserialize(sort).map_err(named)?;
-                        let row = <R as RkyvSupport>::deserialize(row).map_err(named)?;
-                        if folded.push(sort, row) {
-                            let made = folded.make()?;
-                            steps.take(made).await;
-                        }
+            // where the merge is among the parts, kept from one record of the base to the next
+            let mut at_part = 0usize;
+            let mut part: Option<PartRows<'_, R>> = None;
+            // the base and its pieces in sort order, each validated as the fold reaches it
+            let mut base = base.into_iter();
+            let mut next = base.next();
+            let mut at_record = 0usize;
+            loop {
+                // the next record of the base, validated once, a step taken after it
+                let record = match next.take() {
+                    Some(bytes) => {
+                        let len = bytes.len();
+                        let record = ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(bytes).map_err(named)?;
+                        steps.take(len).await;
+                        Some(record)
                     }
+                    None => None,
+                };
+                next = base.next();
+                // its rows merged with the fragments' and the parts' own until the merge needs the next
+                // record, every part is done, or the budget sheds a piece
+                let merged = 'merge: {
+                    let mut disk = DiskRows::<R>::new(record.as_ref(), next.is_some(), &mut fragment_rows);
+                    while at_part < parts.len() {
+                        // the part's bounds and own rows, each validated once as the merge reaches it
+                        let rows = match part.as_mut() {
+                            Some(rows) => rows,
+                            None => part.insert(PartRows::new(&parts[at_part]).map_err(named)?),
+                        };
+                        // what lies at or before the part's start was an earlier part's, or a whole
+                        // copy's shadow over its archive
+                        if !rows.started {
+                            loop {
+                                match disk.peek() {
+                                    DiskNext::Entry((sort, _)) if !rows.past_start(sort) => disk.take(),
+                                    DiskNext::Entry(_) | DiskNext::Done => break,
+                                    DiskNext::NeedRecord => break 'merge Merged::NeedRecord,
+                                }
+                            }
+                            rows.pass_own_start();
+                            rows.started = true;
+                        }
+                        loop {
+                            // the next key of the part's own rows and, under an overlay or an evicted
+                            // rest, of its archive's, within the part's bounds; the archive's waits for
+                            // its next record when this one is read past
+                            let own_next = rows.own_next();
+                            let disk_next = if rows.overlay {
+                                match disk.peek() {
+                                    DiskNext::Entry(entry) => Some(entry).filter(|(sort, _)| rows.within(sort)),
+                                    DiskNext::Done => None,
+                                    DiskNext::NeedRecord => break 'merge Merged::NeedRecord,
+                                }
+                            } else {
+                                None
+                            };
+                            let (sort, row) = match (own_next, disk_next) {
+                                (None, None) => break,
+                                // the resident row is the newer where both hold a key
+                                (Some(own), Some(on_disk)) if own.0 == on_disk.0 => {
+                                    disk.take();
+                                    rows.take_own();
+                                    own
+                                }
+                                (Some(own), Some(on_disk)) if own.0 < on_disk.0 => {
+                                    rows.take_own();
+                                    own
+                                }
+                                (Some(_), Some(on_disk)) | (None, Some(on_disk)) => {
+                                    disk.take();
+                                    on_disk
+                                }
+                                (Some(own), None) => {
+                                    rows.take_own();
+                                    own
+                                }
+                            };
+                            // a tombstone hides its key, and a live row is handed out, a piece made,
+                            // drawn and the scan queue yielded to once a step's bytes are held
+                            if let ArchivedMaybeRow::Row(row) = row {
+                                let sort = <R::Sort as RkyvSupport>::deserialize(sort).map_err(named)?;
+                                let row = <R as RkyvSupport>::deserialize(row).map_err(named)?;
+                                if folded.push(sort, row) {
+                                    let made = folded.make()?;
+                                    if let Err(shed) = room.made(made as u64).await {
+                                        break 'merge Merged::Shed(shed);
+                                    }
+                                    steps.take(made).await;
+                                }
+                            }
+                        }
+                        // the next part, its bounds and rows validated as the merge reaches it
+                        at_part += 1;
+                        part = None;
+                    }
+                    Merged::Done
+                };
+                // the record let go, and its read's room given back for the pieces after it (O168)
+                if let Some(record) = record {
+                    drop(record);
+                    room.passed(at_record);
+                    at_record += 1;
+                }
+                match merged {
+                    Merged::NeedRecord => {}
+                    Merged::Done => break,
+                    Merged::Shed(shed) => return Ok(Err(shed)),
                 }
             }
-            // the last piece, and every piece made
-            folded.finish()
+            // the last piece, drawn as every piece before it was
+            if let Some(made) = folded.make_rest()? {
+                if let Err(shed) = room.made(made as u64).await {
+                    return Ok(Err(shed));
+                }
+            }
+            // the fragments, and any record of the base no part reached, let go with the fold
+            drop(part);
+            drop(fragment_rows);
+            drop(fragments_held);
+            drop(base);
+            room.ended();
+            // every piece made
+            Ok(Ok(folded.finish()))
         })
     }
 

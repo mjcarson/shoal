@@ -159,8 +159,9 @@ At the defaults a node keeps about 64 MiB:
   ([item 377](../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)).
   Since [O163](../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
   it is refused after one encode step, an overlay's before its archive is read.
-  So is a partition with fragments over it, past half
-  ([O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)).
+  ~~So is a partition with fragments over it, past half~~: since
+  [O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
+  a partition with fragments over it is held about once, its bytes and one record's room.
   At the defaults that is a row past 32 MiB.
 - **A row larger than the node's own bound can still be refused by a scan.** An update can grow a row
   past the body bound, and a row can be written through a peer whose frame is larger than this node's,

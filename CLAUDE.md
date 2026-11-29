@@ -1741,6 +1741,15 @@ cargo test -p shoal --test bounded_records -- a_merge_rewrites_only a_full_chain
     a_conditional_write_is_judged a_partition_over_several_archives a_pass_moves_only
 PAGE_HOLD_PATHS=merge PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o167 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc \
     MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
+# and a fold over a partition's fragments reads its base a record at a time, letting each record go and giving its read's
+# room back once it has read past it, the fragments alone held to its end, so its page draws its read and one record's room
+# (`fold_room`) where it drew a copy of the whole (O168): **a fold's pieces are drawn through its `FoldRoom` as each is
+# made, and a record is given back only once the fold has read past its last row**. The room's accounting, the row that
+# was refused for twice its bytes, and the ignored measurement, its storage where SHOAL_FRAGMENT_DIR names
+cargo test -p shoal-core --lib draws_tests::a_fold_room_gives_each_record_back_as_it_passes_it
+cargo test -p shoal --test scan_edges -- --test-threads 1 a_partition_with_a_fragment_over_it_is_held_about_once
+SHOAL_FRAGMENT_DIR=/optane/o168 taskset -c 9-14 cargo test --release -p shoal --test scan_edges -- --ignored --nocapture \
+    what_a_fragmented_partition_draws
 # a walked record handed out from its read buffer (F134, O162): every walk reads its archives into heap buffers its page
 # carries across threads (`read_run_shared`, `read_record_shared`, the fork's `read_into_at`), a record whose every row is
 # live handed out where its read put it (`RecordBytes`), and a page drawing its reads in whole blocks and copy room only

@@ -556,12 +556,45 @@ nodes:
       what: "The merge counts a dead partition's record bytes toward its page's bound beside its arm's work, so a page over dead partitions ends at its bound again."
   - id: "O168"
     title: "O168 A fold over fragments holds every record"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made"]
     description:
       why: "A fold over a sorted partition with fragments holds every record of it until its last piece is made, so its page draws about twice the partition's bytes and a large one is refused."
-      what: "A fold lets each base record go once it has read past its last row, holding only the fragments to the end, so its page draws its read and one record's room ahead."
-      details: "Moot for a sorted partition a page splits, a page holding no more than its work bound."
+      what: "A fold reads its base a record at a time and gives each record's room back once it has read past it, holding only the fragments to the end, so its page draws its bytes and one record's room."
+      details: "A split page held no more than its work bound but twice it, and a whole tablet's walk as a scan or a partition within its page paid twice the partition. The overlay fold under a resident partition lets its records go too, since the fold is shared, but keeps its draws and O163's projection, which stay item 377's (the user's choice, 2026-11-29)."
+    acceptance:
+      - unit: { text: "A fold's room gives each record's read back once the fold has passed it, covers each piece it makes past the room drawn ahead, and gives the rest back at its end", test: "shoal-core/src/server/tables/walk.rs::draws_tests::a_fold_room_gives_each_record_back_as_it_passes_it", status: met }
+      - integration: { text: "A partition with a fragment over its base, past half the scan budget, is walked whole as a scan's page and served, its budget's peak at most its read and one record's room", test: "shoal/tests/scan_edges.rs::a_partition_with_a_fragment_over_it_is_held_about_once", status: met }
+      - integration: { text: "A page waiting for room for its fold's pieces holds no read meanwhile (item 374's row, which holds at its 4 MiB budget for the smaller room)", test: "shoal/tests/scan_edges.rs::a_page_holds_no_read_while_it_waits_for_its_copy", status: met }
+      - integration: { text: "Every walk of a partition in pieces with a fragment over it, whole or split across pages, hands out the rows a get reads", test: "shoal/tests/bounded_records.rs::a_scan_page_folds_a_partition_in_pieces_a_record_at_a_time", status: met }
+      - perf: { text: "A page of a partition with a fragment over its base draws at most its bytes and one record's room: at most 1.27 times a 4 MiB partition's, its record of 1 MiB beside it (fold-draw-x)", metric: fold-draw-x, at-most: 1.27 }
+    performance:
+      labels: ["284159ba", "O168"]
+      note: "`scan_edges`' `what_a_fragmented_partition_draws` in release, in process on europa (2026-11-29): each partition of kibibyte rows alone on a node of one shard off cores 0 to 7, a scan budget of 256 MiB, walked whole five times; the release test binaries of 284159ba and of O168, ABBA twice. A peak is a count of bytes and repeated to the byte in every round; a time is the median of four rounds, each the median of five pages, with the rounds' range. A page's time is its pace's at the default 100 MiB/s ceiling. Records in `shoal-spike-scan/results/o168/`."
+      metrics:
+        - name: "A page's peak draw over its partition's bytes, a fragment over its base"
+          key: fold-draw-x
+          better: lower
+          x: "partition (MiB)"
+          points: [[4, 2.006, 1.245], [16, 2.001, 1.061], [64, 1.999, 1.015]]
+        - name: "The same with no fragment"
+          key: plain-draw-x
+          better: lower
+          x: "partition (MiB)"
+          points: [[4, 1.001, 1.001], [16, 1.001, 1.001], [64, 1.0, 1.001]]
+        - name: "A 64 MiB fragmented partition's page, ms"
+          key: fold-page-ms-64
+          unit: ms
+          better: lower
+          before: [666.6, 664.0, 667.9]
+          after: [668.4, 667.3, 670.8]
+        - name: "Its merge's own cpu a page, ms"
+          key: fold-merge-cpu-ms-64
+          unit: ms
+          better: lower
+          before: [41.0, 39.2, 46.5]
+          after: [21.8, 20.7, 36.0]
   - id: "O169"
     title: "O169 A paced walk's reads take longer in flight"
     optional: true

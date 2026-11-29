@@ -6086,8 +6086,9 @@ of four with its range:
 - **What it cost.** A paced walk that hands every row out is 2% slower, disjoint: its reads spend longer in
   flight. That is filed as
   [O169](#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight). A partition with fragments
-  still costs twice its bytes, filed as
-  [O168](#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made).
+  ~~still costs~~ still cost twice its bytes, filed as
+  [O168](#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made), applied since
+  (2026-11-29): its bytes and one record's room.
 
 ### O163. A partition the scan budget cannot hold is read, or encoded, before it is refused
 
@@ -6312,13 +6313,52 @@ archives; the before and after were measured in process, not on the lab.
 
 | | |
 | --- | --- |
-| **Rank** | **any time**, optional, and **moot for a sorted partition once M24 splits it across pages**, a page holding no more than its work bound. Found by [F134](../features/walked-records-uncopied.md)'s lab run (2026-11-08) |
-| **Impact** | Measured, by X19's E2 on F134 in process on europa. In the run's quick round, a merge left an archived sorted partition of 17 MiB of kibibyte rows with a fragment over its base. It was refused `ResponseTooLarge` at once, needing 35,791,616 bytes of a four-shard node's 32 MiB scan budget. In each of the four rounds, one of the same size with no fragment was served drawing 17.1 MiB, and one of 32-byte rows drawing 17.9. An overlay is folded over its archive the same way, and X19's overlaid 15 MiB partition drew 30.1 MiB before F134 and after it. A chain with fragments is folded into pieces of the page's own (`walk_pieces`), which validates and holds every record of it, base, pieces and fragments, until the fold's last piece is made, so its page draws its read and the pieces together, about twice its bytes. Whether a partition has a fragment depends on where its writes' segments sealed |
-| **Difficulty** | M. The fold reads its base and pieces in sort order (`DiskRows`), so a base record could be let go, and its room given to the pieces, once the fold has read past its last row; only the fragments, which lie over every record, must be held to the end. The wave would then draw the read and one record's room ahead rather than the whole copy, and a page's draws would be given back a record at a time |
+| **Rank** | ~~**any time**, optional, and **moot for a sorted partition once M24 splits it across pages**, a page holding no more than its work bound.~~ **Applied** (2026-11-29): a fold reads its base a record at a time and gives each record's room back once it has read past it, so a page of a partition with fragments draws its read and one record's room. M24's split bounds a client's page at its work bound, but such a page still drew twice its window, and a whole tablet's walk as a scan (the admin walk, the bench's `--scan-path walk`) or a partition within its page paid twice the partition. Found by [F134](../features/walked-records-uncopied.md)'s lab run (2026-11-08) |
+| **Impact** | Measured, by X19's E2 on F134 in process on europa. In the run's quick round, a merge left an archived sorted partition of 17 MiB of kibibyte rows with a fragment over its base. It was refused `ResponseTooLarge` at once, needing 35,791,616 bytes of a four-shard node's 32 MiB scan budget. In each of the four rounds, one of the same size with no fragment was served drawing 17.1 MiB, and one of 32-byte rows drawing 17.9. An overlay is folded over its archive the same way, and X19's overlaid 15 MiB partition drew 30.1 MiB before F134 and after it. A chain with fragments is folded into pieces of the page's own (`walk_pieces`), which validates and holds every record of it, base, pieces and fragments, until the fold's last piece is made, so its page draws its read and the pieces together, about twice its bytes. Whether a partition has a fragment depends on where its writes' segments sealed. **Measured after** (`scan_edges`' `what_a_fragmented_partition_draws`, in process on europa, `shoal-spike-scan/results/o168/`, 284159ba against O168, ABBA twice): a page's peak draw over its partition's bytes fell from **2.006, 2.001 and 1.999 to 1.245, 1.061 and 1.015** at 4, 16 and 64 MiB with a fragment over the base, the same in all eight rounds, its bytes and one record's room; one with no fragment drew 1.001 on both sides. E2's case, 17 MiB with a fragment on a four-shard node at its default 32 MiB, was refused needing 37,222,312 bytes and is served drawing 19,675,128. A page's time is its pace's and did not move, 666.6 ms against 668.4 at 64 MiB, the ranges overlapping, and its merge's own cpu there fell from 41.0 to 21.8 ms |
+| **Difficulty** | M. ~~The fold reads its base and pieces in sort order (`DiskRows`), so a base record could be let go, and its room given to the pieces, once the fold has read past its last row; only the fragments, which lie over every record, must be held to the end. The wave would then draw the read and one record's room ahead rather than the whole copy, and a page's draws would be given back a record at a time~~ As this said. `DiskRows` is a view of one record of the base at a time, and says when that record is read past and another is needed; the fold's loop owns one record an iteration, so no struct borrows a record it holds, and the parts' place is kept across records. A `FoldRoom` draws each piece as it is made and gives each record's read back once passed; the wave draws `fold_room` ahead with the reads, the largest record of the base, the fragments and a step |
 | **Depends on** | nothing |
 | **Blocks** | nothing |
-| **Tradeoff** | A fold that lets its records go as it passes them holds them in a type of its own rather than a slice of validated archives, and the draws given back mid-fold need the same care item 374 took with the ones drawn ahead |
-| **Benchmark** | X19's E2 with its partitions written so every one has a fragment over its base: the most a page draws against its bytes, before and after |
+| **Tradeoff** | A fold that lets its records go as it passes them holds them in a type of its own rather than a slice of validated archives, and the draws given back mid-fold need the same care item 374 took with the ones drawn ahead: ~~as this said~~ a page draws its reads and the fold's room together, so a piece is drawn past that room, and may wait for it while the page holds reads, only where the pieces encode to more than the records they came from by more than a step |
+| **Benchmark** | ~~X19's E2 with its partitions written so every one has a fragment over its base: the most a page draws against its bytes, before and after~~ `scan_edges`' `what_a_fragmented_partition_draws` (ignored), in process on europa, the user's choice (2026-11-29): X19's harness is a spike branch never merged, and a page's peak draw is a count of bytes, which repeats. Partitions of 4, 16 and 64 MiB of kibibyte rows with a fragment over the base and without, each on a node of one shard of its own, walked whole five times, then E2's case |
+
+**What was done**, as the user chose (2026-11-29), for the two folds over fragments alone: a whole partition's at the merge
+(`fold_records`) and a split one's window (`split_archived`). The fold (`walk_pieces`) validates its fragments first and
+holds them to its end, then reads its base a record at a time: each is validated as the fold reaches it, merged with the
+fragments' rows and the parts' own (`DiskRows`, `PartRows`), dropped once the fold has read past its last row and given
+back to the page (`FoldRoom::passed`). A record no part reaches is never validated. Each piece is drawn as it is made
+(`FoldRoom::made`), the last too, and what the reads still hold, the fragments' among it, goes back at the fold's end
+(`FoldRoom::ended`), never more than the page counted for them, so a read that followed a moved partition gives back
+what it drew. The wave plans a chain with fragments at its reads and `fold_room`, where it planned its reads and a copy
+of the whole, and the merge draws `fold_room` ahead where its read followed the partition onto fragments its view did not
+name. An overlay's fold under a resident partition (`encode_in_steps`) and a split's straddling record without fragments
+take `FoldRoom::unbudgeted()`: the fold lets their records go too, but their callers draw and give back as before.
+
+**Measured** (2026-11-29, in process on europa, one shard off cores 0 to 7 and the test's threads on cpus 12 to 14, the
+system allocator, the release test binaries of 284159ba and of O168, ABBA twice):
+
+| Partition | Peak / bytes before | Peak / bytes after | Page before (ms) | Page after (ms) | Merge cpu before (ms) | Merge cpu after (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 MiB, a fragment over it | 2.006 | 1.245 | 22.0 | 22.0 | 1.54 | 1.58 |
+| 16 MiB, a fragment over it | 2.001 | 1.061 | 166.8 | 166.1 | 7.05 | 6.79 |
+| 64 MiB, a fragment over it | 1.999 | 1.015 | 666.6 | 668.4 | 41.0 | 21.8 |
+| 64 MiB, no fragment | 1.000 | 1.001 | 668.8 | 667.9 | 4.98 | 4.93 |
+| E2: 17 MiB and a fragment, four shards at 32 MiB | refused, needs 37,222,312 | served, peak 19,675,128 | | | | |
+
+Each figure is the median of four rounds, each round's the median of five pages; every peak repeated to the byte. A
+page's time is its pace's at the default 100 MiB/s ceiling, so it did not move: the ranges overlap at every size. A first
+run of the same code, before the merge's cpu was read, found the 64 MiB pages 664.4 to 665.6 ms before and 669.6 to
+670.6 after, disjoint; this run did not repeat it, 664.0 to 667.9 against 667.3 to 670.8. The merge's own cpu at 64 MiB
+halved, 39.2 to 46.5 ms against 20.7 to 36.0, and is the same at the smaller sizes.
+
+**Left.**
+- An overlay's fold still draws its archive's read and a copy of it before it begins, and O163 projects that hold, so an
+  overlaid partition past half the budget is still refused
+  ([item 377](known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)); its
+  records are let go as the fold passes them, which a `FoldRoom` drawn as the fragments' folds draw it would turn into
+  room.
+- The fragments are held to the fold's end, and their rows land in the pieces too, so a partition whose fragments are
+  large holds them twice.
+- A part's own rows (an overlay's or a resident rest's) are held to the fold's end beside the pieces made from them.
 
 ### O169. A paced walk's reads into fresh heap buffers take longer in flight
 

@@ -2716,11 +2716,13 @@ where
     /// * `_parts` - The parts, which no step of this table makes
     /// * `_archived` - Its archive, unread
     /// * `_steps` - The page's steps
+    /// * `_room` - The fold's room on its page's draws, never drawn on
     fn walk_pieces<'a>(
         key: u64,
         _parts: Vec<WalkPart>,
         _archived: Option<crate::server::tables::storage::fs::ChainRead<crate::server::tables::partitions::RecordBytes>>,
         _steps: &'a mut crate::server::steps::Steps,
+        _room: crate::server::tables::walk::FoldRoom<'a>,
     ) -> crate::server::tables::walk::WalkFolding<'a> {
         // always refused, since a step takes an unsorted partition whole
         Box::pin(async move {

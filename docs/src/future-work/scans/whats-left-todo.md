@@ -1374,7 +1374,10 @@ change, and its box is green.
 was found by F134's lab run (2026-11-08): a partition a merge left with a fragment over its base is folded into
 pieces of the page's own, holding every record until the last piece, so it still costs its page twice its bytes,
 and one of 17 MiB was refused on a four-shard node. It is optional, and M24's split bounds what a page of a
-sorted partition holds.
+sorted partition holds. It is applied (2026-11-29): the fold reads its base a record at a time and gives each
+record's room back once it has read past it, so such a page draws its bytes and one record's room, 1.015 times
+a 64 MiB partition's where it drew 1.999, and E2's 17 MiB partition is served on a four-shard node. An overlay's fold
+keeps its draws, which stay item 377's.
 [O169](../../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight)
 was found by the same run: a paced walk that hands every row out is 2% slower on F134. Its reads spend longer in
 flight, and the device-time pace charges that time. Fresh heap pages faulted in for each read are the first
