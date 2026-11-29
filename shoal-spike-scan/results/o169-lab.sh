@@ -12,7 +12,9 @@
 # Each run is one process of shoal/tests/read_faults.rs's `what_a_paced_walks_reads_fault`: E4's million
 # archived kibibyte partitions in sixteen hot tablets on the Optane, read four ways by nodes of four shards on
 # cores 8 to 11 (and one shard on core 8), the test's own threads on cpus 4-7 and 20-23, each at the product's pace
-# and with its ceiling lifted so the device's share of busy time holds it, as it held X19's E4. Side A runs mimalloc
+# and with its ceiling lifted so the device's share of busy time holds it, as it held X19's E4. The rows are written
+# one hot tablet after another as E4's were, so a page's reads are long runs; LOAD=together writes every tablet at
+# once, a tablet's partitions then in short runs over every archive. Side A runs mimalloc
 # at its default purge delay, side B at a deployed node's 100 ms (MIMALLOC_PURGE_DELAY). Rounds run A B, B A,
 # A B, B A; a traced round of each side follows, `sudo -n bpftrace` counting every fault, whose timings are
 # not used.
@@ -41,6 +43,8 @@ DIR=/optane/o169
 EXCLUDE_CORES=0,1,2,3,4,5,6,7,12,13,14,15
 CLIENT_CPUS=4-7,20-23
 MIB=1024
+# how the rows are written: `tablets`, one hot tablet after another as E4 did, or `together`
+LOAD=${LOAD:-tablets}
 [ -n "${QUICK:-}" ] && { ROUNDS=1; MIB=102; }
 
 die() {
@@ -160,7 +164,7 @@ run_side() {
     env -u MIMALLOC_PURGE_DELAY ${rs_purge:+MIMALLOC_PURGE_DELAY=$rs_purge} \
         SHOAL_READ_FAULTS_DIR="$DIR" SHOAL_READ_FAULTS_DEVICE="$DEVICE" SHOAL_READ_FAULTS_MIB="$MIB" \
         SHOAL_READ_FAULTS_ROUND="$rs_round" SHOAL_READ_FAULTS_SIDE="$rs_side" SHOAL_READ_FAULTS_EXCLUDE_CORES="$EXCLUDE_CORES" \
-        SHOAL_READ_FAULTS_OUT="$rs_dir/lines.jsonl" ${rs_traced:+SHOAL_READ_FAULTS_TRACE=1} \
+        SHOAL_READ_FAULTS_OUT="$rs_dir/lines.jsonl" SHOAL_READ_FAULTS_LOAD="$LOAD" ${rs_traced:+SHOAL_READ_FAULTS_TRACE=1} \
         taskset -c "$CLIENT_CPUS" "$BIN" --ignored --nocapture --exact what_a_paced_walks_reads_fault > "$rs_dir/run.log" 2>&1 \
         || die "$rs_tag failed: $rs_dir/run.log"
     grep '^|' "$rs_dir/run.log"
@@ -205,7 +209,7 @@ cmd_start() {
         -p KillMode=mixed -p TimeoutStopSec=600 -p RefuseManualStop=yes -p LimitNOFILE=524288 -p LimitMEMLOCK=infinity \
         -p WorkingDirectory="$REPO" --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
         --setenv=LAB="$LAB" --setenv=OUT="$OUT" --setenv=ROUNDS="$ROUNDS" --setenv=ROUND_FROM="$ROUND_FROM" \
-        --setenv=QUICK="${QUICK:-}" \
+        --setenv=QUICK="${QUICK:-}" --setenv=LOAD="$LOAD" \
         sh -c "exec sh $LAB/run/o169-lab.sh run >> $LAB/run/o169-lab.log 2>&1"
     echo "started o169-lab; tail -f $LAB/run/o169-lab.log"
 }

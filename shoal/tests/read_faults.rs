@@ -24,7 +24,9 @@
 //! (1024: a million kibibyte partitions in sixteen hot tablets, E4's), `SHOAL_READ_FAULTS_ROUND`'s
 //! parity orders the arms, `SHOAL_READ_FAULTS_EXCLUDE_CORES` places the shards (a `taskset` does not:
 //! an executor pins itself where its conf says), `SHOAL_READ_FAULTS_DEVICE` names the device whose
-//! reads are counted, `SHOAL_READ_FAULTS_PACES` the paces each arm runs at (`product`, the product's,
+//! reads are counted, `SHOAL_READ_FAULTS_LOAD` how the rows are written (`tablets`, one hot tablet after
+//! another as E4 wrote them, so a page's reads are long runs, or `together`, every tablet at once, so they
+//! are short), `SHOAL_READ_FAULTS_PACES` the paces each arm runs at (`product`, the product's,
 //! which meets the Optane at its ceiling, and `share`, the ceiling lifted so the device's share of busy
 //! time holds a scan, as it held E4's), `SHOAL_READ_FAULTS_OUT` a file each arm's JSON line is appended to, and
 //! `SHOAL_READ_FAULTS_SIDE` a label it carries. `SHOAL_READ_FAULTS_TRACE` has `sudo -n bpftrace`
@@ -509,9 +511,15 @@ fn hot_tablets() -> Vec<u16> {
     (0..HOT).map(|at| u16::try_from(at * (TABLET_COUNT / HOT) + 7).expect("a tablet")).collect()
 }
 
-/// Write a node's rows, every hot tablet's at once, a bundle of 500 at a time each, and settle them
-/// archived: a start at a byte of memory archives and evicts every row, again until a measuring node's
-/// first page of a hot tablet reads nothing resident, so each arm's node reads them from disk
+/// Write a node's rows and settle them archived: a start at a byte of memory archives and evicts every
+/// row, again until a measuring node's first page of a hot tablet reads nothing resident, so each arm's
+/// node reads them from disk
+///
+/// `SHOAL_READ_FAULTS_LOAD` names how they are written. `tablets`, the default, writes one hot tablet
+/// whole before the next, bundles of 256 rows eight at once, as X19's E4 did, so a tablet's partitions lie
+/// in long runs of the few archives its writes were merged into and a page's reads are long. `together`
+/// writes every tablet at once, so each merge's archive holds a stretch of every tablet and a page's reads
+/// are short, a few partitions each.
 ///
 /// # Arguments
 ///
@@ -528,25 +536,16 @@ async fn load(dir: &tempfile::TempDir, cores: usize, rows_a_tablet: usize) -> Re
         tablets.push(ids);
     }
     let written: u64 = tablets.iter().map(|ids| ids.len() as u64).sum();
-    // the rows, written by a node with room for them, every tablet's bundles in turn beside the others'
+    // the rows, written by a node with room for them, a tablet at a time or every tablet at once
     let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, MEASURE_MEMORY, "product")).await?;
-    let writers = tablets.iter().map(|ids| {
-        let client = &client;
-        async move {
-            for chunk in ids.chunks(500) {
-                let mut bundle = client.query();
-                for id in chunk {
-                    bundle = bundle.add(Dense { id: *id, kind: 0, body: body(*id) });
-                }
-                let mut answers = client.send(bundle).await?;
-                while let Some(answer) = answers.next().await? {
-                    assert!(answer.error().is_none(), "a write failed");
-                }
-            }
-            Ok::<(), TestError>(())
+    if std::env::var("SHOAL_READ_FAULTS_LOAD").is_ok_and(|load| load == "together") {
+        let writers = tablets.iter().map(|ids| write_rows(&client, ids, 1));
+        futures::future::try_join_all(writers).await?;
+    } else {
+        for ids in &tablets {
+            write_rows(&client, ids, 8).await?;
         }
-    });
-    futures::future::try_join_all(writers).await?;
+    }
     pool.exit()?;
     drop(client);
     // archived: a start that archives and evicts what it replays, given time for its merges, until a
@@ -572,6 +571,35 @@ async fn load(dir: &tempfile::TempDir, cores: usize, rows_a_tablet: usize) -> Re
         }
     }
     panic!("the rows were still resident after five starts at a byte of memory");
+}
+
+/// Write rows of the given ids, bundles of 256 rows, some bundles at once, each answered whole
+///
+/// # Arguments
+///
+/// * `client` - The node's client
+/// * `ids` - The rows' ids
+/// * `at_once` - How many bundles are in flight together
+async fn write_rows(client: &Shoal<FaultDbClient>, ids: &[u64], at_once: usize) -> Result<(), TestError> {
+    // a wave of bundles sent, then every one of them answered
+    let chunks: Vec<&[u64]> = ids.chunks(256).collect();
+    for wave in chunks.chunks(at_once) {
+        let mut sends = Vec::with_capacity(wave.len());
+        for chunk in wave {
+            let mut bundle = client.query();
+            for id in *chunk {
+                bundle = bundle.add(Dense { id: *id, kind: 0, body: body(*id) });
+            }
+            sends.push(client.send(bundle));
+        }
+        for send in sends {
+            let mut answers = send.await?;
+            while let Some(answer) = answers.next().await? {
+                assert!(answer.error().is_none(), "a write failed");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What one arm's read of the table came to on the test's side
@@ -826,6 +854,7 @@ async fn what_a_paced_walks_reads_fault() -> Result<(), TestError> {
         line["side"] = json!(side);
         line["mebibytes"] = json!(mebibytes);
         line["allocator"] = json!(allocator);
+        line["load"] = json!(std::env::var("SHOAL_READ_FAULTS_LOAD").unwrap_or_else(|_| "tablets".to_owned()));
         line["purge_delay"] = json!(purge);
         eprintln!("{line}");
         if let Some(out) = out.as_mut() {
