@@ -7,6 +7,7 @@
 #   sh shoal-spike-scan/results/o169-lab.sh check       # built, and the tree clean
 #   QUICK=1 sh shoal-spike-scan/results/o169-lab.sh start   # one round of both sides at a tenth, and a traced one
 #   sh shoal-spike-scan/results/o169-lab.sh start       # four rounds of both sides, then a traced round of each
+#   RUN=control sh shoal-spike-scan/results/o169-lab.sh start   # X19's E4 from F134's own binaries, ABBA
 #   sh shoal-spike-scan/results/o169-lab.sh status | stop | verify
 #
 # Each run is one process of shoal/tests/read_faults.rs's `what_a_paced_walks_reads_fault`: E4's million
@@ -199,6 +200,39 @@ cmd_run() {
     echo "== $(date -u +%FT%TZ) every round done"
 }
 
+# X19's E4 on today's europa, from the binaries F134's run built (target/lab/o162-before and -after,
+# bb09726f and 6ea6f770 with X19's spike commits): its filter leg, a tablet at a time, the product's walk
+# handing every partition out beside pages that drop theirs, so the host's part in what F134 found is told
+# from the code's. Each in a directory of X19's (its driver refuses any other), removed after it
+cmd_control() {
+    ct_before=$REPO/target/lab/o162-before/target/release/x19
+    ct_after=$REPO/target/lab/o162-after/target/release/x19
+    [ -x "$ct_before" ] && [ -x "$ct_after" ] || die "X19's F134 binaries are not under target/lab/o162-*"
+    DEVICE=$(lsblk -no PKNAME "$(findmnt -no SOURCE /optane)")
+    mkdir -p "$OUT/x19-control" "$(dirname "$CHANGES")"
+    { echo "before $(sha256sum "$ct_before" | cut -d' ' -f1) bb09726f"; echo "after $(sha256sum "$ct_after" | cut -d' ' -f1) 6ea6f770"; } \
+        > "$OUT/x19-control/build.txt"
+    sudo mkdir -p /optane/x19 && sudo chown "$(id -un):$(id -gn)" /optane/x19
+    changed "europa: /optane/x19 made"
+    hold
+    trap 'sudo rm -rf /optane/x19; changed "europa: /optane/x19 removed"; restore' EXIT
+    trap 'exit 143' INT TERM
+    ct_round=1
+    for ct_side in after before before after; do
+        ct_out=$OUT/x19-control/x19-filter-r$ct_round-$ct_side.jsonl
+        [ -e "$ct_out" ] && die "$ct_out is there already"
+        roots_ok
+        echo "== $(date -u +%FT%TZ) x19 filter $ct_side round $ct_round"
+        eval "ct_bin=\$ct_$ct_side"
+        # X19's shards where its conf puts them, its client threads off core 15, which reef's node holds
+        taskset -c 1-14,17-30 "$ct_bin" filter --dir /optane/x19/filter --round "$ct_round" --device "$DEVICE" --client-cpus 12,13,14 > "$ct_out" \
+            || die "x19 filter $ct_side round $ct_round failed"
+        rm -rf /optane/x19/filter
+        ct_round=$((ct_round + 1))
+    done
+    echo "== $(date -u +%FT%TZ) every control round done"
+}
+
 # ---------------------------------------------------------------------------------------------
 # a run in a unit of its own
 
@@ -210,7 +244,7 @@ cmd_start() {
         -p WorkingDirectory="$REPO" --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
         --setenv=LAB="$LAB" --setenv=OUT="$OUT" --setenv=ROUNDS="$ROUNDS" --setenv=ROUND_FROM="$ROUND_FROM" \
         --setenv=QUICK="${QUICK:-}" --setenv=LOAD="$LOAD" \
-        sh -c "exec sh $LAB/run/o169-lab.sh run >> $LAB/run/o169-lab.log 2>&1"
+        sh -c "exec sh $LAB/run/o169-lab.sh ${RUN:-run} >> $LAB/run/o169-lab.log 2>&1"
     echo "started o169-lab; tail -f $LAB/run/o169-lab.log"
 }
 
@@ -244,6 +278,7 @@ case ${1:-} in
     check) cmd_check ;;
     start) cmd_start ;;
     run) cmd_run ;;
+    control) cmd_control ;;
     status) cmd_status ;;
     stop) cmd_stop ;;
     verify) cmd_verify ;;
