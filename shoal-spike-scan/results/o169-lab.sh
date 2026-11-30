@@ -143,7 +143,12 @@ for line in sys.stdin:
 
 cmd_check() {
     [ -x "$BIN" ] || die "build the measurement first: o169-lab.sh build"
-    grep -q "commit $(git -C "$REPO" rev-parse HEAD)" "$LAB/bin/build.txt" || die "the binary is not this commit's: build again"
+    # the binary's commit, or one since that changed nothing but the lab's scripts and records, which it does not
+    # build from: its build.txt still names the commit it was built at
+    ck_built=$(sed -n 's/^commit //p' "$LAB/bin/build.txt")
+    [ -n "$ck_built" ] || die "the binary's build.txt names no commit: build again"
+    git -C "$REPO" diff --quiet "$ck_built" HEAD -- . ':(exclude)shoal-spike-scan/results' \
+        || die "the binary is not this commit's: build again"
     cat "$LAB/bin/build.txt"
 }
 

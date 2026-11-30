@@ -4,9 +4,11 @@
 Reads every run's lines under a results directory (`runs/<round>-<side>[-traced]/lines.jsonl`, which
 `o169-lab.sh` writes) and prints, by arm and side, each figure a mebibyte read as the median of the timed
 rounds with its range, whether two arms' or two sides' ranges are disjoint, and the traced rounds' faults
-by kind of thread. Run it with `python3 -I`:
+by kind of thread. `control` reads X19's E4 from F134's own binaries instead (`x19-control/`), its traced
+rounds' faults each second set against the arm they fell in. Run it with `python3 -I`:
 
     python3 -I shoal-spike-scan/results/o169-report.py ../shoal-benchmarks/shoal-spike-scan/results/o169
+    python3 -I shoal-spike-scan/results/o169-report.py control ../shoal-benchmarks/shoal-spike-scan/results/o169
 """
 
 import json
@@ -117,9 +119,129 @@ def ratio(left, right):
     return f"{statistics.median(left) / statistics.median(right):.3f}"
 
 
+def control_class(comm):
+    """What a thread of X19's process is, by its name"""
+    if comm.startswith("unnamed-"):
+        return "shards"
+    if comm.startswith("iou-"):
+        return "io_workers"
+    return "driver"
+
+
+def control_line(line):
+    """One of X19's filter lines on its dense table as the figures the control reads, or none"""
+    if line.get("table") != "Dense":
+        return None
+    walk = line["walk"]
+    figures = line.get("figures", {})
+    busy = figures.get("after", {}).get("busy_us", 0) - figures.get("before", {}).get("busy_us", 0)
+    mib = max(line["device_read_bytes"], 1) / MIB
+    return {
+        "arm": line["arm"],
+        "seconds": walk["wall_ms"] / 1e3,
+        "busy_per_mib": busy / mib,
+        "paced_p50_ms": walk["page_paced_us"]["p50"] / 1e3,
+        "reads": walk["reads"],
+        "mib": mib,
+    }
+
+
+def control_faults(path):
+    """A traced round's faults each second: (epoch second, class, pin, count, nanoseconds)"""
+    seconds = []
+    at = None
+    for text in pathlib.Path(path).read_text().splitlines():
+        if text.startswith("t "):
+            at = int(text.split()[1])
+            continue
+        for prefix, counts in (("@n[", True), ("@ns[", False)):
+            if at is None or not text.startswith(prefix):
+                continue
+            key, _, value = text[len(prefix):].partition("]: ")
+            comm, _, pin = key.rpartition(", ")
+            seconds.append((at, control_class(comm), pin.strip() in ("true", "1"), counts, int(value)))
+    return seconds
+
+
+def control(root):
+    """X19's E4 from F134's own binaries on today's host, untraced and traced"""
+    base = pathlib.Path(root) / "x19-control"
+    print("# X19's E4 from F134's own binaries\n")
+    print("`before` is bb09726f and `after` 6ea6f770 (F134), each with X19's spike commits, as F134's run built them.")
+    print("A figure is the median of the untraced rounds with its range.\n")
+    rows = {}
+    for path in sorted(base.glob("x19-filter-r*-*.jsonl")):
+        side = path.stem.rsplit("-", 1)[1]
+        for text in path.read_text().splitlines():
+            line = control_line(json.loads(text))
+            if line:
+                rows.setdefault((side, line["arm"]), []).append(line)
+    figures = [("Seconds", "seconds"), ("Busy, µs a MiB", "busy_per_mib"), ("Pace wait a page, p50, ms", "paced_p50_ms"),
+               ("Reads", "reads")]
+    arms = ["product", "drop_work_1m", "drop_work_4m", "drop_work_16m"]
+    for side in ("before", "after"):
+        print(f"## {side}\n")
+        print("| Figure | " + " | ".join(arms) + " |")
+        print("| --- |" + " ---: |" * len(arms))
+        for title, key in figures:
+            cells = [summary([r[key] for r in rows.get((side, arm), [])]) for arm in arms]
+            print(f"| {title} | " + " | ".join(cells) + " |")
+        print()
+    print("## after against before, and the product's walk against its drop arm (ratio of medians, ranges)\n")
+    print("| Figure | product, after / before | drop_work_1m, after / before | after: product / drop_work_1m |")
+    print("| --- | --- | --- | --- |")
+    for title, key in figures[:3]:
+        def vals(side, arm):
+            return [r[key] for r in rows.get((side, arm), [])]
+        cells = [
+            f"{ratio(vals('after', 'product'), vals('before', 'product'))}, {disjoint(vals('after', 'product'), vals('before', 'product'))}",
+            f"{ratio(vals('after', 'drop_work_1m'), vals('before', 'drop_work_1m'))}, {disjoint(vals('after', 'drop_work_1m'), vals('before', 'drop_work_1m'))}",
+            f"{ratio(vals('after', 'product'), vals('after', 'drop_work_1m'))}, {disjoint(vals('after', 'product'), vals('after', 'drop_work_1m'))}",
+        ]
+        print(f"| {title} | " + " | ".join(cells) + " |")
+    print()
+    traced = sorted((base / "traced").glob("*.stamped"))
+    if not traced:
+        return
+    print("## The traced rounds: every fault in `handle_mm_fault` in each arm's window, a MiB read\n")
+    print("Each of X19's lines is stamped with the second it came and its arm's window is that second less its walk's wall; ")
+    print("a second's faults count toward the arm whose window holds the second's end. One round a side.\n")
+    print("| Side | Arm | Busy, µs a MiB (traced) | Shards' pins a MiB | Their µs a MiB | Shards' touches a MiB | Their µs a MiB | io workers' pins a MiB | Driver's touches a MiB |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for stamped in traced:
+        side = stamped.stem.rsplit("-", 1)[1]
+        seconds = control_faults(stamped.with_suffix(".faults"))
+        for text in stamped.read_text().splitlines():
+            stamp, _, body = text.partition(" ")
+            try:
+                raw = json.loads(body)
+            except ValueError:
+                continue
+            line = control_line(raw)
+            if not line:
+                continue
+            end = int(stamp)
+            start = end - line["seconds"]
+            sums = {}
+            for at, cls, pin, counts, value in seconds:
+                if start < at <= end:
+                    key = (cls, pin, counts)
+                    sums[key] = sums.get(key, 0) + value
+            mib = line["mib"]
+            def per(cls, pin, counts, scale=1.0):
+                return sums.get((cls, pin, counts), 0) / scale / mib
+            print(f"| {side} | {line['arm']} | {line['busy_per_mib']:.0f} | {per('shards', True, True):.2f} | "
+                  f"{per('shards', True, False, 1e3):.2f} | {per('shards', False, True):.2f} | {per('shards', False, False, 1e3):.2f} | "
+                  f"{per('io_workers', True, True):.2f} | {per('driver', False, True):.2f} |")
+    print()
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "control":
+        control(sys.argv[2])
+        return
     if len(sys.argv) != 2:
-        sys.exit("usage: o169-report.py <results directory>")
+        sys.exit("usage: o169-report.py [control] <results directory>")
     timed, traced_lines = load(sys.argv[1])
     rounds = sorted({line.get("round") for line in timed})
     print(f"# O169's figures\n\nTimed rounds: {len(rounds)} ({', '.join(str(r) for r in rounds)}). "
