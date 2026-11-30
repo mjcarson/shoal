@@ -247,7 +247,7 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
   the miss above.
 - **A client's connection probes its small answers for a loss that did not happen**
   ([O178](../../appendix/optimizations.md#o178-a-clients-connection-probes-three-in-a-hundred-of-its-small-answers-for-a-loss-that-did-not-happen)),
-  optional.
+  optional, since measured and not taken ([the record](link-pace.md#the-clients-minimum-o178)).
 - **Item 386 has a price**, 5 µs of the node's cpu a row and a shed page for each answered, on a
   node of five shards at the client's defaults. Its page says so now; its cure is still the user's.
 - **A standalone node's figures cannot be read from outside it**, which

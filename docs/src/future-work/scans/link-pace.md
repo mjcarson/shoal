@@ -574,6 +574,64 @@ So O179 stays optional and is not taken: it removes waits a run has not shown to
 traced arm's read p99 before its scan to 506 to 519 µs, against the untraced control's 463, so a traced arm is judged
 against its own before window and never against an untraced arm's reads.
 
+## The client's minimum (O178)
+
+**Run 2026-11-30, 04:02 to 06:01 UTC**: four rounds and 20 arms (`PACE_ONLY=1`), on the product at `d3ec15ba`.
+[O178](../../appendix/optimizations.md#o178-a-clients-connection-probes-three-in-a-hundred-of-its-small-answers-for-a-loss-that-did-not-happen)
+was filed from [M24's exit](m24-exit.md#the-link). There, a client's connection held `networking.rto_min`, 5 ms
+([Resolved #304](../../appendix/resolved/lone-frame-loss-probe.md)), and titan probed about forty of the cell's answers a
+second, each one DSACKed by europa as a duplicate.
+
+Linux probes a lone segment two round trips after it was sent, plus the connection's minimum RTO, which is there to
+cover the receiver's delayed acknowledgement. europa delays an acknowledgement 40 ms (`ato:40`), so at a 5 ms floor
+any answer whose connection carries no request within about 5 ms is probed before its acknowledgement comes.
+
+Each arm was the cell alone on a node made fresh and loaded:
+- the round's control, at the default 5 ms;
+- `networking.rto_min` at 20 ms, at 50 ms, and at the kernel's 200 ms (`0ms`);
+- the 5 ms default with europa's route to titan set `quickack 1`, so the client acknowledges every answer at once. This
+  stands in for a cap on the client's delayed acknowledgement (`TCP_DELACK_MAX_US`) on its own sockets, the cure that
+  would leave a lost answer's 5 ms wait as it is.
+
+The predictions were written before any round
+([predictions.md](../../../../shoal-spike-scan/results/o178/predictions.md), where each is marked), and the whole output is
+[report.md](../../../../shoal-spike-scan/results/o178/report.md). No cell operation failed, and both hosts matched their
+snapshots after; the route was removed after its arm in every round.
+
+| Arm, four rounds | titan's loss probes a second | titan's segments out an operation | europa's segments out an operation | titan's `rto`, ms | Cell, operations a second | Read p99, µs | Insert p99, ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| The control, 5 ms | 14.54 [12.17, 15.01] | 1.441 [1.425, 1.478] | 1.373 [1.364, 1.434] | 10.8 | 3,183 [3,149, 3,201] | 460 [456, 468] | 19.0 [18.6, 19.2] |
+| 20 ms | 0.06 [0.00, 0.16] | 1.284 [1.281, 1.286] | 1.358 [1.356, 1.486] | 24.0 | 3,189 [3,144, 3,201] | 460 [456, 478] | 18.9 [18.5, 19.3] |
+| 50 ms | 0.00 [0.00, 0.00] | 1.287 [1.280, 1.287] | 1.361 [1.354, 1.407] | 54.0 | 3,172 [3,124, 3,201] | 462 [451, 468] | 18.9 [18.7, 19.1] |
+| The kernel's, 200 ms | 0.00 [0.00, 0.00] | 1.285 [1.281, 1.286] | 1.358 [1.353, 1.425] | 204.0 | 3,185 [3,160, 3,211] | 460 [454, 463] | 18.7 [18.6, 19.1] |
+| 5 ms, the client acking at once | 0.00 [0.00, 0.01] | 1.471 [1.442, 1.481] | **2.120** [2.119, 2.124] | 6.0 | 3,178 [3,174, 3,187] | 463 [457, 465] | 18.8 [18.7, 18.9] |
+
+- **The probes are the client's delayed acknowledgements, and a floor of 20 ms ends them.** Every probe came back as a
+  DSACK. The client acknowledging at once took them all away at the same 5 ms floor, and so did any floor of 20 ms or
+  more.
+  - At this cell's rate there were 14.5 a second, about one answer in 220, not M24's three in a hundred: the cell ran
+    3,183 operations a second here against M24's 1,438, so a connection's next request comes sooner.
+- **The 5 ms floor costs titan its own early acknowledgements too.**
+  - titan sent 1.44 segments an operation at 5 ms, under quickack as well, against 1.28 at every floor of 20 ms or
+    more: about 470 a second more, the ranges disjoint.
+  - That is the node acknowledging the requests it cannot answer within about the floor, an insert waiting on its
+    sync among them. It fits Linux holding a connection's delayed acknowledgement under its minimum RTO
+    (`tcp_delack_max`, which 7.0's `net/tcp.h` declares). The kernel's code was not read here.
+  - The needless probes are 14.5 of the roughly 490 segments a second the floor adds.
+- **None of it costs the cell anything a run shows.** Every arm's rate and read and insert p99 overlapped the
+  control's.
+- **The client acknowledging at once is the dearer cure.** europa sent 2.12 segments an operation against 1.37,
+  2,400 a second more, to end 14.5 probes. Its RTT samples lost the delayed acknowledgements' wait, which took titan's
+  `rto` from 10.8 to 6.0 ms.
+- **A higher floor's cost lies elsewhere.** A lost answer is probed only after the floor: at 20 ms it waits about four
+  times as long as at 5. Resolved #304 measured that wait beside a full link at 5 and 200 ms alone (a paced read's
+  p99.9 14 against 111 ms), and the cell alone loses nothing, so no arm here could show it.
+
+**Decided with the user (2026-11-30): O178 is measured and not taken.** A client's connection keeps its 5 ms floor:
+the segments it adds cost nothing the cell shows, and the floor's point, a lost answer's short wait, stays.
+- The cap on the client's delayed acknowledgement is rejected: it spends 165 times the segments it saves.
+- Moving the default to 20 ms would owe Resolved #304's paced-reads A/B at 20 ms first, and nothing waits on it.
+
 ## Related
 
 - [F147](../../features/scan-link-pace.md), what is measured.

@@ -64,3 +64,34 @@ its own sockets, which would leave a lost answer's 5 ms wait as it is.
 - **3 right for `rto50` alone**: raising the floor ends the probes, at the cost of a lost answer waiting about 50 ms
   rather than 5. Resolved #304 measured that cost only at 5 and 200 ms (p99.9 14 against 111 ms), so a change of the
   default would owe its paced-reads A/B at the new value first.
+
+## The result (2026-11-30)
+
+Four rounds, 04:02 to 06:01 UTC, 20 arms on the build at `d3ec15ba`. No cell operation failed, and both hosts matched
+their snapshots after. The whole output is [report.md](report.md), and the record is
+[the client's minimum](../../../docs/src/future-work/scans/link-pace.md#the-clients-minimum-o178).
+
+1. **Wrong in number, right in kind.** The control probed 14.5 [12.2, 15.0] answers a second, not 30 to 50, and every
+   probe came back DSACKed (titan's `TCPDSACKRecv` equal to its probes, europa's `TCPDSACKOldSent` within 3%).
+   - The cell ran 3,183 operations a second where M24's exit ran 1,438, so a connection's next request comes sooner,
+     and fewer answers wait past 5 ms for their acknowledgement.
+2. **Wrong**: at 20 ms the probes were all but gone, 0.06 [0, 0.16] a second, under the 2 a second predicted.
+   Almost every connection sends its next request within 20 ms.
+3. **Held**: none at 50 ms or at the kernel's minimum, and 0.00 [0, 0.01] with the client acknowledging at once.
+4. **Held**: titan's segments in rose 2,406 a second under quickack, 0.76 of the cell's operations. europa sent 2.12
+   segments an operation against 1.37.
+5. **Held**: every arm's read and insert p99 overlapped the control's, and so did its rate.
+6. **Half held.**
+   - The floors took: titan's connections read `rto` 24, 54 and 204 ms at 20, 50 and the kernel's, never under the
+     floor.
+   - europa read `ato:40` under quickack too. A route's `quickack` acknowledges at once without changing the
+     connection's `ato`; the probes going is the evidence it acted.
+7. **Held**: titan's timeouts were 2.3 to 2.4 a second in every arm.
+
+Not predicted: **the 5 ms floor costs titan more than its probes.**
+- It sent 1.44 segments an operation at 5 ms, under quickack too, against 1.28 at every floor of 20 ms or more:
+  about 470 a second more, the ranges disjoint.
+- That is the node acknowledging requests it cannot answer within about the floor, which fits Linux holding a
+  connection's delayed acknowledgement under its minimum RTO (`tcp_delack_max`, declared in 7.0's `net/tcp.h`; the
+  kernel's code was not read here).
+- The needless probes are 14.5 of those segments.

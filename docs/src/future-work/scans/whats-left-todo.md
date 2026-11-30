@@ -445,6 +445,13 @@ O179's slice was measured again after the confirmation (2026-11-14, [the record]
 four rounds as decided with the user: with item 392 fixed it still took the io-wq workers' long waits away, 9.8 a second
 to 0.2, but the cell's inserts held at either slice, the ranges overlapping, and a scan's steps were as many. It is
 measured and not taken, and its box is green.
+O178 was measured on 2026-11-30 ([the record](link-pace.md#the-clients-minimum-o178)), four rounds of the cell alone.
+- A client's connection at the 5 ms floor has its answers probed for the client's 40 ms delayed acknowledgement, and
+  has the node acknowledging early: about 490 segments a second, the probes 14.5 of them.
+- Any floor of 20 ms or more ends both, and a client acknowledging at once ends the probes for 2,400 segments more.
+- No arm moved the cell's p99.
+
+It is measured and not taken, the floor kept for a lost answer's short wait, and its box is green.
 
 ```reef
 focus = "m24steps"

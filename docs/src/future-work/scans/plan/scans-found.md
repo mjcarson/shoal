@@ -786,12 +786,13 @@ nodes:
       why: "The rows encoder clones a chunk's groups and makes its vectors afresh each chunk, a client reading partitions copies each row twice, and shoalctl formats every kept row again at each page, without bound."
       what: "Each of these copies a row once, and shoalctl's scan view keeps its rows to a cap and formats each once, so a long scroll costs it nothing quadratic."
   - id: "O178"
-    title: "O178 A client's connection probes small answers for no loss"
+    title: "O178 A client's connection probes small answers for no loss, not taken"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o178-a-clients-connection-probes-three-in-a-hundred-of-its-small-answers-for-a-loss-that-did-not-happen"]
     description:
       why: "A client's connection holds a 5 ms minimum retransmission timeout until it carries an object, so its node probes about three in a hundred of its small answers for a loss that never happened."
-      what: "A client's connection takes a minimum timeout at which its node resends no answer that was not lost, weighed against the longer wait it means for one that was."
+      what: "Measured and not taken: a floor of 20 ms or more ended the needless probes and the node's early acknowledgements, but neither cost the cell anything, and the 5 ms floor keeps a lost answer's wait short."
   - id: "O179"
     title: "O179 A shard holds its cpu through its slice while its fsync waits, not taken"
     status: done
