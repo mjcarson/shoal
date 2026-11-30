@@ -1303,13 +1303,16 @@ python3 -I shoal-spike-scan/results/cell-ab-report.py ../shoal-benchmarks/shoal-
 # glommio, openraft and base2histogram, each built by `build` one after the other. `ab-report.py big` reads the Zen1
 # members' map figures since O181; the predictions are shoal-spike-scan/results/o181/predictions.md and the record
 # docs/src/future-work/scans/map-ahead-own-tablets.md
-BUILD=$PWD/target/lab/o181-ab/wt-before sh shoal-spike-scan/results/m23-lab.sh build
-BUILD=$PWD/target/lab/o181-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh build
+# `build` looks for its glommio link in $LAB, and `start` checks $BUILD before a round's side sets it, so both are named
+LAB=target/lab/o181-ab BUILD=$PWD/target/lab/o181-ab/wt-before sh shoal-spike-scan/results/m23-lab.sh build
+LAB=target/lab/o181-ab BUILD=$PWD/target/lab/o181-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh build
 LAB=target/lab/o181 sh shoal-spike-scan/results/m23-lab.sh snapshot
 QUICK=1 BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o181-ab/wt-before AB_B=$PWD/target/lab/o181-ab/wt-after \
-    LAB=target/lab/o181-quick OUT=target/lab/o181-quick/out sh shoal-spike-scan/results/m23-lab.sh start
+    BUILD=$PWD/target/lab/o181-ab/wt-after LAB=target/lab/o181-quick OUT=target/lab/o181-quick/out \
+    sh shoal-spike-scan/results/m23-lab.sh start
 BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o181-ab/wt-before AB_B=$PWD/target/lab/o181-ab/wt-after \
-    LAB=target/lab/o181 OUT=../shoal-benchmarks/shoal-spike-scan/results/o181 sh shoal-spike-scan/results/m23-lab.sh start
+    BUILD=$PWD/target/lab/o181-ab/wt-after LAB=target/lab/o181 OUT=../shoal-benchmarks/shoal-spike-scan/results/o181 \
+    sh shoal-spike-scan/results/m23-lab.sh start
 LAB=target/lab/o181 OUT=../shoal-benchmarks/shoal-spike-scan/results/o181 BUILD=$PWD/target/lab/o181-ab/wt-after \
     sh shoal-spike-scan/results/m23-lab.sh fetch
 python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o181/m23 > shoal-spike-scan/results/o181/report.md

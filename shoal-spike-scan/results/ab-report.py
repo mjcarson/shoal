@@ -43,7 +43,10 @@ scan reads.
 Since O181 (2026-11-30) `big` also reads the Zen1 members' reads of their archive maps, over the scan of Big
 alone and over the cell beside it, from every member's own figures over the arm: the map's bytes a partition
 the scan read and a byte of its data, its bytes a read, and the pages its walks took from the scans' cache a
-page they read.
+page they read. And Big alone's partitions a second over its whole arm, warmup and measure, beside the Zen1
+members' own over the arm: a scan of Big alone repeats, each scan a fast start and then a tail the Zen1 members
+read alone, so the measured minute's rate moves with where it falls in that cycle; and every node's cpu over the
+arm a 1,000 partitions the arm read, where the older figure divides it by the measured minute's partitions.
 """
 
 import json
@@ -232,12 +235,43 @@ def scan_delta(run, path):
                 figures = (figures or {}).get(key, 0)
         return figures or 0
     total, by_member = 0, {}
-    first, last = series[0]["scans"], series[-1]["scans"]
+    last = series[-1]["scans"]
     for member, figures in last.items():
-        moved = at(figures) - at(first.get(member) or {})
+        # from the first sample that has the member, since a member's first figures can come a second late,
+        # and counting it from nothing would take in every arm its node ran before (O181)
+        first = next((sample["scans"][member] for sample in series if member in sample["scans"]), {})
+        moved = at(figures) - at(first)
         by_member[member] = moved
         total += moved
     return total, by_member
+
+
+def zen1_per_sec(run, path):
+    """What the Zen1 members' figures at a path moved over a run, summed, a second of the run's series (O181)
+
+    Arguments:
+        run: the run
+        path: the keys into a member's `scans` figures
+    """
+    series = [sample for sample in run.get("server_series") or [] if sample.get("scans")]
+    if len(series) < 2:
+        return None
+    rate = 0.0
+    for host in ZEN1:
+        # from the first sample that has the member to the last
+        held = [sample for sample in series if host in sample["scans"]]
+        if len(held) < 2:
+            return None
+        first, last = held[0], held[-1]
+        secs = (last["at_ms"] - first["at_ms"]) / 1000
+        if secs <= 0:
+            return None
+        def at(figures):
+            for key in path:
+                figures = (figures or {}).get(key, 0)
+            return figures or 0
+        rate += (at(last["scans"][host]) - at(first["scans"][host])) / secs
+    return rate
 
 
 def map_figures(run, label, out):
@@ -381,6 +415,24 @@ def big_figures(capture):
         out["Big alone MiB/s"] = (scan.get("bytes_per_sec") or 0) / (1 << 20) or None
         copies_figures(scan, "Big alone", out)
         map_figures(alone, "Big alone", out)
+        # over its whole arm, warmup and measure, about four whole scans of Big: the measured minute holds one scan
+        # and part of the next, so where it falls in a scan's cycle, its fast start or its Zen1-bound tail, moves the
+        # minute's rate more than a few percent (O181)
+        warm_scan = (alone.get("warmup") or {}).get("scan") or {}
+        whole = [(part.get("partitions") or 0, part.get("partitions_per_sec") or 0) for part in (warm_scan, scan)]
+        if all(rate for _, rate in whole):
+            out["Big alone partitions/s over its arm"] = (
+                sum(count for count, _ in whole) / sum(count / rate for count, rate in whole))
+        # and the Zen1 members' own partitions a second over the arm, which read throughout it, their devices' share
+        # binding each scan's tail (O181)
+        zen1_rate = zen1_per_sec(alone, ("scan", "partitions"))
+        if zen1_rate:
+            out["Zen1 partitions/s, Big alone"] = zen1_rate
+        # every node's cpu over the arm a 1,000 partitions the arm read, both over the same seconds: the figure above
+        # takes the arm's cpu over the measured minute's partitions alone (O181)
+        arm_partitions = sum(count for count, _ in whole)
+        if arm_partitions:
+            out["node cpu ms a 1,000 partitions over its arm, Big alone"] = all_cpu(alone) * 1e6 / arm_partitions
         # the Zen1 members' partitions, warmup and measure, over their hosts' device reads, which the
         # counters span the same way (M23's exit's figure, m23-report.py's `scan_alone`)
         warm = (alone.get("warmup") or {}).get("scan") or {}
