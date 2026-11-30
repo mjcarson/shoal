@@ -125,3 +125,52 @@ Every scan arm is traced the same way, so the three compare among themselves:
   shards take only its shootdowns and its faults. 6 then carries the placement.
 - **8 wrong, the long steps' rows moving with the arm**: the event is not of a fixed size, and the reading above is
   wrong.
+
+## The second run: each long step taken apart
+
+Written 2026-11-30 at 08:40 UTC, after three rounds of the first run and before any round of the second, which the
+user chose to run (08:35) once the purge was shown not to hold the paced excess.
+
+Three rounds of the first run put the paced scan at 62.8 [59.8, 70.9] a 10,000 and `nopurge` at 59.0 [56.0, 61.1],
+the ranges overlapping, against `none`'s 36.2 [33.9, 37.6]. The purge's faults went with it, 2.7 to 0.3 a 10,000,
+and its calls past 100 µs, 2.4 a second. So prediction 3 is wrong, and about 25 a 10,000 of a paced scan's long
+steps are held by something else. Neither the per-cpu softirq nor the per-shard figures place it.
+- In every paced arm, two shards' cpus took 70 to 145 ticks of softirq over the scan, a pacing timer's each. Every
+  other shard's cpu took 0 to 3.
+- The long steps did not follow those cpus from round to round.
+
+The second run traces every step of a shard (`stepstrace=1`, `o180-steps.bt`). It marks each one's bounds by its
+clock's own system calls, then splits each long step's wall into these parts:
+- time off its cpu;
+- its cpu's interrupts and softirqs;
+- its page faults;
+- its system calls;
+- what is left, its work.
+
+It counts the steps by the idle gap before each one. Arms: `none` and `p25` traced, and the control untraced, over
+three rounds.
+
+### Predictions
+
+10. **The kernel holds few of them.** In `p25`, fewer than a fifth of the long steps are held most by a fault or a
+    system call. The purge's share was small in the first run.
+11. **Interrupts and softirqs hold under a third of them,** and those that do are on the two cpus taking their
+    paced sockets' softirq.
+12. **Most are held by their own work**, more than half in both arms. This is the reading the sweep gave and nobody
+    showed: a step made after its thread has been idle finds its caches cold.
+13. **The gap decides it.** In `p25`, a step made 10 ms or more after its thread's last interval passes 100 µs at
+    least twice as often as one made within 100 µs. A paced scan makes more of its steps after long gaps than an
+    unpaced one does. At each gap the two arms' rates lie within a factor of 1.5 of each other.
+14. **The trace costs the steps something.** Each traced arm's long steps a 10,000, by the node's own figures, lie
+    within 1.3 times the first run's same arm. A probe runs on every system call of a shard's thread.
+
+### What would change the plan
+
+- **12 and 13 right**: a cold start after an idle wait holds them.
+  - The remedies left are the step's own: a smaller first step after a gap, a step bound in rows lower than item
+    347's, or keeping the remainder apart.
+  - The user chooses, since no run has measured a cost to the foreground.
+- **11 wrong, softirqs holding most**: the paced sockets' transmit work lands inside the steps on their cpus. The
+  remedy is where a connection's writes and its pacing timer run.
+- **10 wrong, faults or system calls holding most**: a part of the allocator other than the purge, and the trace
+  names the call.

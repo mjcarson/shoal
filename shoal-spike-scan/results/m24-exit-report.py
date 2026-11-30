@@ -391,6 +391,67 @@ def alloc_spans(path, start_ms, end_ms):
     return out
 
 
+def steps_spans(path, start_ms, end_ms):
+    """What the kernel did inside each of the shards' long steps between two times, from the trace of the
+    node's host (`o180-steps.bt`, O180): none where the file is not there.
+
+    A long step is one past 100 µs by the wall as the trace timed it, between its clock's two reads of
+    its thread's cpu. Its wall is split into its time off its cpu, its cpu's interrupts and softirqs, its
+    page faults and its system calls, and what is left, its work in user space. Its seconds carry the
+    wall's second beside the monotonic clock, so the window is cut a second inside each end."""
+    if not os.path.exists(path):
+        return None
+    longs, seconds, offsets, senders = [], [], [], []
+    with open(path) as lines:
+        for line in lines:
+            parts = line.split()
+            # `L <at> <wall> <cpu> <off> <hard> <ipis> <soft> <vec> <vec µs> <faults> <fault µs> <sys µs> <sys> <gap>`
+            if len(parts) == 15 and parts[0] == "L":
+                longs.append([int(value) for value in parts[1:]])
+            # `<wall s> <at> S <4> G <6>`
+            elif len(parts) == 14 and parts[2] == "S" and parts[7] == "G":
+                wall_ms = int(parts[0]) * 1000 + 500
+                offsets.append(wall_ms - int(parts[1]))
+                seconds.append((wall_ms, [int(value) for value in parts[3:7] + parts[8:14]]))
+            # `@senders[<comm>, <the node's>]: <count>`, the run's whole
+            else:
+                match = re.match(r"@senders\[(.*), (true|false|1|0)\]: (\d+)$", line.strip())
+                if match:
+                    senders.append((match.group(1), match.group(2) in ("1", "true"), int(match.group(3))))
+    if not offsets:
+        return None
+    offset = statistics.median(offsets)
+    first, last = start_ms + 1000, end_ms - 1000
+    inside = [figures for wall_ms, figures in seconds if first <= wall_ms < last]
+    steps = [s for s in longs if first <= s[0] + offset < last]
+    out = {"secs": len(inside), "long": len(steps)}
+    totals = [sum(f[index] for f in inside) for index in range(10)]
+    out["steps"], out["steps_long"], out["polls"], out["polls_long"] = totals[:4]
+    # a step's long share by the time its thread spent since its last interval
+    out["by_gap"] = [(totals[4], totals[5]), (totals[6], totals[7]), (totals[8], totals[9])]
+    # each long step's wall split by what took it, and what took the most of it
+    held = {"off cpu": 0, "interrupts": 0, "softirqs": 0, "faults": 0, "system calls": 0, "its work": 0}
+    vectors, calls, parts_us = {}, {}, {key: [] for key in held}
+    for _, wall, _, off, hard, _, soft, vec, vec_us, _, fault_us, sys_us, sys_id, _ in steps:
+        work = max(wall - off - hard - soft - fault_us - sys_us, 0)
+        split = {"off cpu": off, "interrupts": hard, "softirqs": soft, "faults": fault_us, "system calls": sys_us,
+                 "its work": work}
+        held[max(split, key=split.get)] += 1
+        for key, value in split.items():
+            parts_us[key].append(value)
+        if soft:
+            vectors[vec] = vectors.get(vec, 0) + 1
+        if sys_us:
+            calls[sys_id] = calls.get(sys_id, 0) + 1
+    out["held_by"] = held
+    out["median_us"] = {key: statistics.median(values) if values else None for key, values in parts_us.items()}
+    out["wall_median_us"] = statistics.median([s[1] for s in steps]) if steps else None
+    out["ipis"] = sum(s[5] for s in steps)
+    out["vectors"], out["calls"] = vectors, calls
+    out["senders"] = sorted(senders, key=lambda s: -s[2])[:6]
+    return out
+
+
 def perf_spans(path, start_ms, end_ms):
     """The shards' cpus' counters a second between two times, summed over the cpus, from `perf stat`'s
     intervals on the node's host (O180): none where the file is not there. An interval is placed on the
@@ -507,7 +568,8 @@ def derive(caps, name, capture, host_series, cache):
     # counters, before the scan and beside it, in an arm traced or counted on the node's host
     if scan:
         arm["encodes"] = encode_window(cache[label], start_ms, end_ms)
-    for key, reader, ext in (("alloc", alloc_spans, "alloc"), ("perf", perf_spans, "perf")):
+    for key, reader, ext in (("alloc", alloc_spans, "alloc"), ("perf", perf_spans, "perf"),
+                             ("steps", steps_spans, "steps")):
         path = os.path.join(caps, f"{name}.{ext}")
         before_spans, during_spans = reader(path, lead_ms, start_ms), reader(path, start_ms, end_ms)
         if during_spans is not None:
@@ -722,11 +784,12 @@ def o180_report(data):
     beside them, and the shards' cpus' counters, each arm traced or counted on the node's host."""
     arms, shares = data["arms"], data.get("shares", {})
     # the sweep's arms traced or counted, in the run's order, the paced one at the default first among equals
-    tags = [tag for tag, value in shares.items() if "alloctrace=" in value or "perf=" in value]
+    tags = [tag for tag, value in shares.items() if "alloctrace=" in value or "perf=" in value or "stepstrace=" in value]
     if not tags:
         return
     reference = "p25" if "p25" in tags else tags[0]
-    label = lambda tag: f"{tag}: {shares.get(tag, tag).replace(',alloctrace=1', '').replace(',perf=1', '')}"
+    label = lambda tag: (f"{tag}: " + shares.get(tag, tag).replace(",alloctrace=1", "").replace(",perf=1", "")
+                         .replace(",stepstrace=1", ""))
 
     # an arm's figure a round, from its encode steps
     def per(rows, top, bottom, scale=1.0):
@@ -824,6 +887,59 @@ def o180_report(data):
             print(f"| {label(tag)} | {both(giga)} | {both(ipc)} | {both(kshare, 3)} | "
                   f"{spread([a_row(a, 'cycles') for a in rows], 0)} | {spread([a_row(a, 'kernel') for a in rows], 0)} | "
                   f"{spread([a_row(a, 'l2') for a in rows], 1)} | {spread([a_row(a, 'dtlb') for a in rows], 1)} |")
+        print()
+
+    stepped = [tag for tag in tags if any(a.get("steps") for a in pick(arms, "pace-" + tag))]
+    if stepped:
+        kinds = ["off cpu", "interrupts", "softirqs", "faults", "system calls", "its work"]
+        print("### What the kernel did inside each long step\n")
+        print("Every step of a shard past 100 µs by the wall, as a trace of titan timed it between its clock's two "
+              "reads of its thread's cpu (`o180-steps.bt`), over the scan's seconds. Its wall is split into its "
+              "time off its cpu, its cpu's interrupts (device interrupts, the timer and IPIs) and softirqs, its "
+              "page faults and its system calls, and what is left, its work. A step is counted under the part "
+              "that took the most of it, summed over the rounds; each median is a round's over its long steps, then "
+              "the median of the rounds'. A "
+              "step's gap is the time its thread spent since its last step or poll closed.\n")
+        print("| Arm | Steps traced | Past 100 µs | Its wall's median, µs | " + " | ".join(f"Held by {k}" for k in kinds)
+              + " | Median µs: " + ", ".join(kinds) + " | IPIs inside them | Past 100 µs a 10,000, by gap: "
+              "under 100 µs, to 10 ms, 10 ms or more |")
+        print("| --- | --- | --- | --- | " + " | ".join("---" for _ in kinds) + " | --- | --- | --- |")
+        for tag in stepped:
+            rows = [a["steps"]["during"] for a in pick(arms, "pace-" + tag) if a.get("steps")]
+            longs = sum(r["long"] for r in rows)
+            held = {k: sum(r["held_by"][k] for r in rows) for k in kinds}
+            # every long step's medians, weighted by the rounds' counts
+            medians = ", ".join(f"{statistics.median([r['median_us'][k] for r in rows if r['median_us'][k] is not None]):.0f}"
+                                if any(r["median_us"][k] is not None for r in rows) else "-" for k in kinds)
+            gaps = []
+            for index in range(3):
+                steps = sum(r["by_gap"][index][0] for r in rows)
+                gaps.append(f"{ratio(sum(r['by_gap'][index][1] for r in rows) * 10000.0, steps) or 0:.1f} of {steps:,}")
+            walls = [r["wall_median_us"] for r in rows if r["wall_median_us"] is not None]
+            print(f"| {label(tag)} | {sum(r['steps'] for r in rows):,} | {longs:,} | "
+                  f"{statistics.median(walls) if walls else 0:.0f} | "
+                  + " | ".join(f"{held[k]:,} ({100 * held[k] / longs if longs else 0:.0f}%)" for k in kinds)
+                  + f" | {medians} | {sum(r['ipis'] for r in rows):,} | {'; '.join(gaps)} |")
+        print()
+        # the softirq that took the most of each long step that took any, the longest system call of each
+        # that made one, and who sent the shootdowns over each arm's whole trace, summed over the rounds
+        print("| Arm | Long steps' top softirq (2 NET_TX, 3 NET_RX, 1 TIMER, 8 HRTIMER, 6 TASKLET, 9 RCU) | "
+              "Their longest system call, by number | Shootdowns sent over the trace, by thread |")
+        print("| --- | --- | --- | --- |")
+        for tag in stepped:
+            rows = [a["steps"]["during"] for a in pick(arms, "pace-" + tag) if a.get("steps")]
+            vectors, calls, senders = {}, {}, {}
+            for r in rows:
+                for key, count in r["vectors"].items():
+                    vectors[key] = vectors.get(key, 0) + count
+                for key, count in r["calls"].items():
+                    calls[key] = calls.get(key, 0) + count
+                for comm, node, count in r["senders"]:
+                    # a thread's name less its number, so a kind is summed over the rounds' nodes
+                    name = re.sub(r"[-/]\d+$", "", comm) + (" (the node)" if node else "")
+                    senders[name] = senders.get(name, 0) + count
+            top = lambda counts: ", ".join(f"{k}: {v:,}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:5]) or "-"
+            print(f"| {label(tag)} | {top(vectors)} | {top(calls)} | {top(senders)} |")
         print()
 
 

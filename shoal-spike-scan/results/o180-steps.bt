@@ -1,0 +1,264 @@
+// O180: what the kernel did inside each of a shard's long steps (docs/src/appendix/optimizations.md, O180).
+//
+// $1 the node's pid, $2 a mask of the shards' cpus, $3 the seconds to run.
+//
+// A step's clock (`StepClock`, shoal-core/src/server/step_clock.rs) reads its thread's counters with
+// getrusage(RUSAGE_THREAD), then its own cpu with clock_gettime(CLOCK_THREAD_CPUTIME_ID), at its start, and
+// that clock again at its stop. A future's poll (`PolledCpu`) reads the clock alone at each end. So on a
+// shard's thread each read of the thread's clock opens or closes an interval, and one opened within 2 µs of a
+// getrusage's return is a step. Nothing else in the node reads either.
+//
+// Inside each open interval the trace sums, on the thread's own cpu (a shard is pinned to one):
+//
+//   - its device interrupts' time and the cpu's vectors': the timer, function-call IPIs (a TLB shootdown
+//     among them), reschedules and irq work;
+//   - its softirqs' time, by vector;
+//   - the thread's page faults and their time, from `handle_mm_fault` to its return;
+//   - the thread's other system calls' time, and the longest's number;
+//   - the time the thread was off its cpu.
+//
+// Titan has no irq time accounting, so a step's own cpu holds its interrupts' and softirqs' time. Its
+// faults' and its system calls' time are its own cpu on any kernel. What is left of a step's wall is its
+// work in user space, and the kernel's own inside the clock's reads.
+//
+// A line for each step past 100 µs by the wall (`at` in milliseconds of the monotonic clock, every time
+// in microseconds):
+//
+//   L <at> <wall> <cpu> <off cpu> <hardirq> <ipis> <softirq> <top vector> <its µs> <faults> <fault µs>
+//     <syscall µs> <top syscall> <gap>
+//
+// `gap` is the time the thread spent since its last interval closed, so a step made after an idle wait
+// is told from one made at once. And a line a second, the wall's unix second and the monotonic `at`
+// read together:
+//
+//   S <steps> <past 100 µs> <polls> <polls past 100 µs>   every interval closed that second
+//   G <steps after a gap of under 100 µs> <of them past 100 µs> <after 100 µs to 10 ms> <past>
+//     <after 10 ms or more> <past>
+//
+// The figures are kept in plain maps a CPU may race another on. A lost count is noise here.
+
+BEGIN
+{
+    @secs = 0;
+}
+
+// --- the cpu's interrupts, each one's time summed on its cpu ---------------------------------------
+
+tracepoint:irq:irq_handler_entry
+/(1 << cpu) & $2/
+{
+    @hard_at[cpu] = nsecs;
+}
+
+tracepoint:irq:irq_handler_exit
+/((1 << cpu) & $2) && @hard_at[cpu]/
+{
+    @hard[cpu] += nsecs - @hard_at[cpu];
+    @hard_at[cpu] = 0;
+}
+
+tracepoint:irq_vectors:local_timer_entry,
+tracepoint:irq_vectors:call_function_entry,
+tracepoint:irq_vectors:call_function_single_entry,
+tracepoint:irq_vectors:reschedule_entry,
+tracepoint:irq_vectors:irq_work_entry
+/(1 << cpu) & $2/
+{
+    @vec_at[cpu] = nsecs;
+}
+
+tracepoint:irq_vectors:local_timer_exit,
+tracepoint:irq_vectors:call_function_exit,
+tracepoint:irq_vectors:call_function_single_exit,
+tracepoint:irq_vectors:reschedule_exit,
+tracepoint:irq_vectors:irq_work_exit
+/((1 << cpu) & $2) && @vec_at[cpu]/
+{
+    @hard[cpu] += nsecs - @vec_at[cpu];
+    @vec_at[cpu] = 0;
+}
+
+// a function-call IPI, which a TLB shootdown arrives as, counted
+tracepoint:irq_vectors:call_function_entry,
+tracepoint:irq_vectors:call_function_single_entry
+/(1 << cpu) & $2/
+{
+    @ipis[cpu] += 1;
+}
+
+tracepoint:irq:softirq_entry
+/(1 << cpu) & $2/
+{
+    @soft_at[cpu] = nsecs;
+}
+
+tracepoint:irq:softirq_exit
+/((1 << cpu) & $2) && @soft_at[cpu]/
+{
+    $ns = nsecs - @soft_at[cpu];
+    @soft[cpu] += $ns;
+    @soft_vec[cpu, args.vec] += $ns;
+    @soft_at[cpu] = 0;
+}
+
+// --- the thread's faults, system calls and time off its cpu -----------------------------------------
+
+kprobe:handle_mm_fault
+/pid == $1 && @open[tid]/
+{
+    @fault_at[tid] = nsecs;
+}
+
+kretprobe:handle_mm_fault
+/@fault_at[tid]/
+{
+    @fault_ns[tid] += nsecs - @fault_at[tid];
+    @faults[tid] += 1;
+    delete(@fault_at, tid);
+}
+
+// every system call of a shard's thread but the clock's own reads, timed while an interval is open
+tracepoint:raw_syscalls:sys_enter
+/pid == $1 && @open[tid] && args.id != 228 && args.id != 98/
+{
+    @sys_at[tid] = nsecs;
+    @sys_id[tid] = args.id;
+}
+
+tracepoint:raw_syscalls:sys_exit
+/@sys_at[tid]/
+{
+    $ns = nsecs - @sys_at[tid];
+    @sys_ns[tid] += $ns;
+    if ($ns > @sys_top_ns[tid]) {
+        @sys_top_ns[tid] = $ns;
+        @sys_top[tid] = @sys_id[tid];
+    }
+    delete(@sys_at, tid);
+    delete(@sys_id, tid);
+}
+
+// the thread off its cpu inside an interval, and back on
+tracepoint:sched:sched_switch
+/args.prev_pid != 0 && @open[args.prev_pid]/
+{
+    @off_at[args.prev_pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch
+/@off_at[args.next_pid]/
+{
+    @off_ns[args.next_pid] += nsecs - @off_at[args.next_pid];
+    delete(@off_at, args.next_pid);
+}
+
+// --- the intervals ----------------------------------------------------------------------------------
+
+// a getrusage(RUSAGE_THREAD) of a shard's thread returned: a step's clock about to start
+tracepoint:syscalls:sys_enter_getrusage
+/pid == $1 && ((1 << cpu) & $2) && args.who == 1/
+{
+    @rusage_in[tid] = 1;
+}
+
+tracepoint:syscalls:sys_exit_getrusage
+/@rusage_in[tid]/
+{
+    @rusage_at[tid] = nsecs;
+    delete(@rusage_in, tid);
+}
+
+// a read of the thread's own cpu clock: an interval opened or closed
+tracepoint:syscalls:sys_enter_clock_gettime
+/pid == $1 && ((1 << cpu) & $2) && args.which_clock == 3/
+{
+    if (!@open[tid]) {
+        // opened: a step if a getrusage returned just before, a poll if not
+        @open[tid] = nsecs - @rusage_at[tid] < 2000 ? 1 : 2;
+        @began[tid] = nsecs;
+        @gap[tid] = @closed[tid] ? nsecs - @closed[tid] : 0;
+        @hard0[tid] = @hard[cpu];
+        @soft0[tid] = @soft[cpu];
+        @ipis0[tid] = @ipis[cpu];
+        @net_tx0[tid] = @soft_vec[cpu, 2];
+        @net_rx0[tid] = @soft_vec[cpu, 3];
+        @timer0[tid] = @soft_vec[cpu, 1];
+        @hrtimer0[tid] = @soft_vec[cpu, 8];
+        @tasklet0[tid] = @soft_vec[cpu, 6];
+        @rcu0[tid] = @soft_vec[cpu, 9];
+        @fault_ns[tid] = 0; @faults[tid] = 0; @sys_ns[tid] = 0; @sys_top_ns[tid] = 0; @sys_top[tid] = 0;
+        @off_ns[tid] = 0;
+    } else {
+        // closed: what it held, and what the kernel did inside it
+        $kind = @open[tid];
+        $wall = (nsecs - @began[tid]) / 1000;
+        $gap = @gap[tid] / 1000;
+        if ($kind == 1) {
+            @steps += 1;
+            if ($gap < 100) { @g0 += 1; } else if ($gap < 10000) { @g1 += 1; } else { @g2 += 1; }
+        } else {
+            @polls += 1;
+        }
+        if ($wall > 100) {
+            if ($kind == 1) {
+                @steps_long += 1;
+                if ($gap < 100) { @g0l += 1; } else if ($gap < 10000) { @g1l += 1; } else { @g2l += 1; }
+                // the softirq vector that took the most of it: NET_TX 2, NET_RX 3, TIMER 1, HRTIMER 8,
+                // TASKLET 6, RCU 9
+                $tx = @soft_vec[cpu, 2] - @net_tx0[tid];
+                $rx = @soft_vec[cpu, 3] - @net_rx0[tid];
+                $tm = @soft_vec[cpu, 1] - @timer0[tid];
+                $hr = @soft_vec[cpu, 8] - @hrtimer0[tid];
+                $tl = @soft_vec[cpu, 6] - @tasklet0[tid];
+                $rc = @soft_vec[cpu, 9] - @rcu0[tid];
+                $top = 2; $top_ns = $tx;
+                if ($rx > $top_ns) { $top = 3; $top_ns = $rx; }
+                if ($tm > $top_ns) { $top = 1; $top_ns = $tm; }
+                if ($hr > $top_ns) { $top = 8; $top_ns = $hr; }
+                if ($tl > $top_ns) { $top = 6; $top_ns = $tl; }
+                if ($rc > $top_ns) { $top = 9; $top_ns = $rc; }
+                printf("L %llu %llu %d %llu %llu %llu %llu %d %llu %llu %llu %llu %llu %llu\n",
+                    nsecs / 1000000, $wall, cpu, @off_ns[tid] / 1000, (@hard[cpu] - @hard0[tid]) / 1000,
+                    @ipis[cpu] - @ipis0[tid], (@soft[cpu] - @soft0[tid]) / 1000, $top, $top_ns / 1000,
+                    @faults[tid], @fault_ns[tid] / 1000, @sys_ns[tid] / 1000, @sys_top[tid], $gap);
+            } else {
+                @polls_long += 1;
+            }
+        }
+        @open[tid] = 0;
+        @closed[tid] = nsecs;
+    }
+}
+
+// a TLB shootdown sent from any cpu (TLB_REMOTE_SEND_IPI), by the thread that sent it: the node's own, a
+// kernel thread's, or another process's; printed at the end as `@senders[<comm>, <the node's>]: <count>`
+tracepoint:tlb:tlb_flush
+/args.reason == 4/
+{
+    @senders[comm, pid == $1] = count();
+}
+
+// a line a second, every figure started again after it
+interval:s:1
+{
+    time("%s");
+    printf(" %llu S %d %d %d %d G %d %d %d %d %d %d\n", nsecs / 1000000, @steps, @steps_long, @polls, @polls_long,
+        @g0, @g0l, @g1, @g1l, @g2, @g2l);
+    @steps = 0; @steps_long = 0; @polls = 0; @polls_long = 0;
+    @g0 = 0; @g0l = 0; @g1 = 0; @g1l = 0; @g2 = 0; @g2l = 0;
+    @secs += 1;
+    if (@secs >= $3) { exit(); }
+}
+
+END
+{
+    // who sent the shootdowns, then nothing else but the lines above
+    print(@senders);
+    clear(@senders); clear(@secs); clear(@hard_at); clear(@hard); clear(@vec_at); clear(@ipis); clear(@soft_at); clear(@soft);
+    clear(@soft_vec); clear(@fault_at); clear(@fault_ns); clear(@faults); clear(@sys_at); clear(@sys_id);
+    clear(@sys_ns); clear(@sys_top_ns); clear(@sys_top); clear(@off_at); clear(@off_ns); clear(@rusage_in);
+    clear(@rusage_at); clear(@open); clear(@began); clear(@gap); clear(@closed); clear(@hard0); clear(@soft0);
+    clear(@ipis0); clear(@net_tx0); clear(@net_rx0); clear(@timer0); clear(@hrtimer0); clear(@tasklet0);
+    clear(@rcu0); clear(@steps); clear(@steps_long); clear(@polls); clear(@polls_long);
+    clear(@g0); clear(@g0l); clear(@g1); clear(@g1l); clear(@g2); clear(@g2l);
+}
