@@ -34,7 +34,7 @@ use crate::server::steps::Steps;
 use crate::server::budget::Shed;
 use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded,
-    Edge, FoldRoom, Past, PendingWalk, PieceAsk, WalkBounds, WalkFolding, WalkPart,
+    Edge, FoldRoom, Past, PendingWalk, PieceAsk, SortKeys, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -3115,7 +3115,11 @@ where
             Self::walk_fold,
             Self::walk_pieces,
         )
-        .with_edge(Self::walk_edge)
+        .with_sort_keys(SortKeys {
+            edge: Self::walk_edge,
+            order: Self::walk_order,
+            span: Self::walk_span,
+        })
         .with_looked_up(looked_up)
         .with_parts(parts))
     }
@@ -3538,6 +3542,55 @@ where
             last: Some(RkyvSupport::serialize(&last)?),
             past,
         })
+    }
+
+    /// Say how two of a partition's archived sort keys order, which a page cut inside a partition
+    /// under an overlay cuts its parts by and keeps a fragment by
+    /// ([O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition key, for an error
+    /// * `left` - One archived sort key
+    /// * `right` - The other
+    fn walk_order(key: u64, left: &[u8], right: &[u8]) -> Result<std::cmp::Ordering, ServerError> {
+        // a sort key that does not validate is named by its partition's key
+        let named = |error: rkyv::rancor::Error| {
+            ServerError::GlommioGeneric(format!(
+                "walked partition {key:016x}'s sort key does not validate: {error}"
+            ))
+        };
+        let left = <R::Sort as RkyvSupport>::access(left).map_err(named)?;
+        let right = <R::Sort as RkyvSupport>::access(right).map_err(named)?;
+        // archived, as every walk compares them
+        Ok(left.cmp(right))
+    }
+
+    /// Say a record's first and last archived sort keys, tombstones' included, or none for a record
+    /// that holds no row, which a page learns a fragment's span by (O172)
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition key, for an error
+    /// * `record` - One record of the partition
+    fn walk_span(key: u64, record: &[u8]) -> Result<Option<(AlignedVec, AlignedVec)>, ServerError> {
+        // a record that does not validate is named by its key
+        let named = |error: rkyv::rancor::Error| {
+            ServerError::GlommioGeneric(format!(
+                "walked partition {key:016x}'s record does not validate: {error}"
+            ))
+        };
+        let access = <SortedPartition<R> as RkyvSupport>::access(record).map_err(named)?;
+        // its first and last keys, a tombstone's as a row's
+        let mut rows = access.rows.iter();
+        let Some((first, _)) = rows.next() else {
+            return Ok(None);
+        };
+        let last = rows.last().map_or(first, |(last, _)| last);
+        // each in its own archive, as a position's key is
+        let first = <R::Sort as RkyvSupport>::deserialize(first).map_err(named)?;
+        let last = <R::Sort as RkyvSupport>::deserialize(last).map_err(named)?;
+        Ok(Some((RkyvSupport::serialize(&first)?, RkyvSupport::serialize(&last)?)))
     }
 
     /// Make the partition a walk hands out from an archived record, a resident copy, or both

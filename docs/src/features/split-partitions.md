@@ -41,6 +41,10 @@ is known of it before anything of it is read or encoded: an archived one by its 
 resident one by its table's count of it (`PendingWalk::judge`).
 
 - **It fits what the page has left**: handed out whole, as every partition was.
+- ~~A resident overlay is judged by its own rows~~ Since [item 476](../appendix/resolved/overlay-judged-with-its-archive.md) **a resident overlay is judged by its
+  rows and its archive together**, which its page reads and hands out with them. Judged by its rows alone, a large
+  archive under a few new rows was handed out whole in one page, past its bytes by the whole archive, or refused
+  `ResponseTooLarge` once the archive passed half the scan budget.
 - **It does not, and the page has covered a key**: the page ends before it (`WalkRows::full`), and the
   next page starts with it. A page that may cut reads no such partition ahead in a wave, so nothing is
   read to be thrown away.
@@ -51,7 +55,7 @@ resident one by its table's count of it (`PendingWalk::judge`).
 An unsorted partition is one row and is never cut. Nor is a sorted partition archived as one record: a
 page passes its bytes by a record at most.
 
-### Three ways a partition is handed out part way
+### ~~Three~~ Four ways a partition is handed out part way
 
 **From its archive** (`split_archived`). The page reads the partition's records one at a time, in sort
 order, until they hold what it has left, and hands each out where its read put it. Each record is
@@ -61,13 +65,26 @@ stops after the last record it took, and its position names that record's last s
 **From memory, held as its archive's records** (`split_shared`). The same, with no read: a window of
 the records, each copied out as it lies.
 
-**From memory, loaded** (`split_resident`). The partition is encoded in steps of the loop's second
+**From memory, loaded** (~~`split_resident`~~ `split_planned` since O172). The partition is encoded in steps of the loop's second
 inbox as it always was ([F126](encodes-in-steps.md)), from the position's sort key, and the steps stop
 once their pieces hold what the page has left. The page is cut after the last piece's last row.
 
 Where fragments lie over the records, or the position lies inside a record, the window is folded a
 step at a time into pieces of the page's own, bounded on both sides: after the position, and no
 further than the window's last record, so a fragment's rows past it stay the next page's.
+~~Every fragment over the partition is read for every page of it.~~ Since [O172](../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page) a page reads only
+the fragments that meet its window: each fragment's first and last sort keys are learned as a page reads it
+and kept on its table's archive map by where the fragment lies (`FragmentSpans`), and a later page skips a
+fragment whose span lies wholly at or before its position or wholly past its window's end. A window no
+fragment meets and no position lies inside is handed out record by record as it lies.
+
+**From memory, new rows over its archive** (`split_overlaid`, since [O172](../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page)). A partition written to since
+its last merge holds those rows resident over its archive (an overlay). The page reads a window of the archive's
+records from the position, as a page of the archive alone would, then asks the overlay's encode steps from the
+position until their pieces reach the window's last key, run out, or hold what the page has left. It is cut at
+the nearer of the window's end and where the steps stopped, the overlay's pieces past the cut dropped, and the
+pieces laid over the window and the fragments that meet it in one fold. Before it the whole archive was read
+under every page's pieces.
 
 ### The position
 
@@ -117,6 +134,16 @@ partition each time made its bytes a lower bound. Ending before it makes them an
 record at most, which is what a client sizing a buffer wants. It is so only for a page that may cut:
 a driver's and an operator's walk hand out as they did.
 
+**An overlay's window is its archive's, read before the overlay's steps go past it** (O172). The window's last
+key is what bounds the overlay's steps, so reading it first wastes a step at most past the window. Read after
+the steps, the window would have to be bounded by them, and steps taken over an appended-to partition's tail,
+past every window, would be thrown away whole each page. The chain is taken again after the last step instead.
+
+**Fragments' spans learned as they are read, kept in memory by where they lie** (O172, the user's choice of
+2026-11-30). Nothing a fragment's index slot holds says where its rows lie, and the slot has no room for two
+keys. A bounded cache costs no format and no wire version, and a scan of one partition goes to one copy a
+tablet, which learns the spans once.
+
 **One fold for every case that needs one.** [F127](folds-in-steps.md)'s fold already laid a part's
 rows over an archive within bounds on both sides. A window of records under their fragments is one
 such part, so the split added no second fold.
@@ -137,16 +164,35 @@ It costs a copy of every record cut, and a page's rows are met, not cut to, for 
 
 **Refusing a partition past some size.** What the walk did, and what the user ruled out.
 
+**A fragment's first and last keys in its index slot** (O172). Exact from a node's first page, but sixteen
+bytes or more a fragment in a slot that has none to spare: a page format of its own and a wire version, for
+reads the cache leaves at one a fragment a node.
+
+**Halving what the page has left between an overlay's window and its rows** (O172). It holds a page to its
+bytes and a record, but a page over an appended-to partition's archive, whose overlay lies past every window,
+then carries half a page, and the scan asks about twice as many pages of it.
+
 ## Limitations
 
 - **A sorted partition archived as one record is never cut.** A page passes its bytes by one record,
   a mebibyte at most by default.
 - **Rows stay a soft bound.** A page ends once it has handed out its rows; a partition is cut by
   bytes alone.
-- **A partition under a resident overlay is read whole for every page of it.** New rows written to a
+- ~~**A partition under a resident overlay is read whole for every page of it.** New rows written to a
   large archived partition lie over it in memory until a merge, and the fold of them reads every
   record each page ([O172](../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page)).
-  Its fragments are read every page too.
+  Its fragments are read every page too.~~ Since O172 a page reads a window of the archive and the overlay's
+  rows within it, and only the fragments that meet the window.
+- **A page cut inside a partition under an overlay may hold twice its bytes**, a record and a step past that:
+  its window takes what the page has left, and so do the overlay's rows within it. An overlay of rows past the
+  archive's end, an appended-to partition's, adds nothing until the last pages; one as dense as its archive
+  doubles a page (O172).
+- **A fragment is read once on each node before its span is known**, by the first page there cut inside its
+  partition, and again by every page whose window it meets. A fragment of rows across the whole partition is
+  read by every page of it. The spans are kept a table's map a shard, at most 256 and 64 KiB of keys (O172).
+- **The overlay's steps from the position to the window's end are asked again by the next page** where the
+  budget cut the page short of the window: what they took past the cut is dropped, a step at most where the
+  window bound them.
 - **A position found from its sort key alone reads the records before it once**, after a merge
   rewrote the partition under its scan.
 - **A row larger than a page is handed out alone and whole.** It cannot be split; the scan budget's
@@ -172,6 +218,20 @@ It costs a copy of every record cut, and a page's rows are met, not cut to, for 
 - **Each record is drawn before it is read, and released when it is let go.**
 - **A body ends inside a partition only when its answer carries a position for the key it reached.**
 - **Only a planned page cuts.** A captured page, a backup's, holds partitions whole.
+- **What is folded under an overlay is its archive as the map holds it after the overlay's last step**, so no
+  row a part's tombstone hid comes back (W5's third fact). A page cut inside an overlaid partition reads its
+  window after the first step and before the rest, so it takes the partition's chain again after the last step
+  and reads the window again if the chain moved. Records are never rewritten in place, so a chain unchanged is
+  the same bytes (O172).
+- **An overlay's parts are clamped at the page's cut before they are folded**: a part that starts at or past it
+  is dropped, and every part kept ends at it at the latest (`clamp_parts`). An unclamped part folds archive rows
+  past the window's last record that the next page hands out too.
+- **A page cut inside a record is hinted at that record marked `SEARCHING`**, never past it, so the next page
+  finds the record straddles the position and folds the rows before it out (O172).
+- **A fragment's span is kept only by where the fragment lies**, its archive's id and its offset, which name its
+  rows for good: archive ids are never reused and records never rewritten. Never by its partition's key or its
+  place in the chain, which a merge changes (O172).
+- **A planned overlay is judged by its rows and its archive's bytes together** ([item 476](../appendix/resolved/overlay-judged-with-its-archive.md)).
 
 ## Performance
 
@@ -185,6 +245,13 @@ times. Nothing was timed here; the gate's lab exit measured a scan's rate
 ([M24's exit](../future-work/scans/m24-exit.md)), on a table of one row a partition, so no partition
 was split in it.
 
+Since [O172](../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page)
+the same big group with an overlay over it, or two fragments, is held to what its archive holds, by its device's
+pace: written again a row in four and scanned in pages of 64 KiB it reads 761,856 bytes where it read 1,437,696,
+the archive once; and with two fragments past its base, in pages of 128 KiB, 942,080 where it read 1,122,304 on
+a node's first such scan, the base once and the fragments twice, and 851,968, all of it once, once their spans are
+known. A count, not a time, and the figures O172's page sets out.
+
 ## Tests
 
 | Test | Where | Breaks if |
@@ -197,6 +264,12 @@ was split in it.
 | `a_cut_partitions_body_says_more_of_it_is_to_come` | the same | A cut partition is written as whole, or a client reads a body that ends inside a partition its answer did not say was cut |
 | `a_position_reads_back_and_refuses_what_it_did_not_write` | `shoal-core`, `tables/walk.rs` | A position's bytes move, or bytes that are no position are compared by |
 | `a_page_reads_its_shards_tablets_in_order_until_a_bound` | `shoal`, `scan_pages.rs` | A page that may cut passes its bytes by a partition that did not fit |
+| `a_partition_under_a_small_overlay_is_cut_by_its_archive` | `shoal`, `scan_pages.rs` | A few rows over a large archive make a page hand the whole partition out past its bytes ([item 476](../appendix/resolved/overlay-judged-with-its-archive.md)) |
+| `a_partition_under_an_overlay_past_half_the_budget_is_served` | the same | An overlaid partition past half the scan budget is refused `ResponseTooLarge` (item 476) |
+| `a_partition_under_a_dense_overlay_reads_its_archive_about_once` | the same | A page under an overlay reads the whole archive, or a row is handed out twice, missed or with its older value (O172) |
+| `a_split_partition_reads_only_the_fragments_over_its_window` | the same | Every page reads every fragment over the partition (O172) |
+| `split_tests::parts_clamped_at_a_cut_keep_only_rows_at_or_before_it`, `split_tests::a_fragment_meets_a_window_only_where_its_keys_do` | `shoal-core`, `tables/walk.rs` | An overlay's part passes the page's cut, or a fragment is kept or skipped against its span |
+| `fragment_span_tests::a_maps_fragment_spans_stay_within_their_bounds` | `shoal-core`, `storage/fs/map.rs` | The spans a map keeps pass their count or bytes, or one is found by another fragment's place |
 
 ## Related
 
@@ -207,3 +280,5 @@ was split in it.
 - [F141](scan-pages-over-tablets.md), the page that cuts, and [F140](scan-frames.md), the position's
   place in the frames
 - [F126](encodes-in-steps.md) and [F127](folds-in-steps.md), the steps and the fold it reuses
+- [O172](../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page), which bounds a page under an overlay or fragments by its window, and
+  [item 476](../appendix/resolved/overlay-judged-with-its-archive.md), the overlay judged by its rows alone

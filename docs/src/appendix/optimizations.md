@@ -6401,13 +6401,65 @@ halved, 39.2 to 46.5 ms against 20.7 to 36.0, and is the same at the smaller siz
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, any time. Found building [F142](../features/split-partitions.md) (2026-11-10); nothing is built for it |
-| **Impact** | A sorted partition too large for a page is handed out a window of records a page, and a page going on inside it reads nothing before where the last stopped. Two cases still read more than their page. **A resident overlay over a large archived partition**: rows written to it since its last merge lie in memory over its archive, and each page's fold of them reads every record of the archive, so a partition of `n` records being appended to while it is scanned costs `n` records a page until a merge folds the overlay in. **Fragments**: every fragment over the partition is read for every page of it, since a fragment's rows may fall anywhere in its sort order. Neither loses or repeats a row |
-| **Difficulty** | Moderate. An overlay's steps already carry the sort keys they span (`WalkPart::after`, `last`), so the archive under one could be read as the same window of records a split of the archive alone reads, the position's hint choosing its first; what is missing is cutting the steps' pieces and the window at one key. Fragments need a first and last sort key kept beside each, in the chain or in the fragment's own head, so a page reads only those that overlap its window |
+| **Rank** | ~~**optional**, any time. Found building [F142](../features/split-partitions.md) (2026-11-10); nothing is built for it~~ **Applied** (2026-11-30): a page cut inside a sorted partition under an overlay reads a window of its archive's records and the overlay's rows within it, and reads only the fragments that meet its window once their spans are known. Found building [F142](../features/split-partitions.md) (2026-11-10). Building it found [item 476](resolved/overlay-judged-with-its-archive.md), an overlay judged by its rows alone, fixed with it |
+| **Impact** | A sorted partition too large for a page is handed out a window of records a page, and a page going on inside it reads nothing before where the last stopped. Two cases still read more than their page. **A resident overlay over a large archived partition**: rows written to it since its last merge lie in memory over its archive, and each page's fold of them reads every record of the archive, so a partition of `n` records being appended to while it is scanned costs `n` records a page until a merge folds the overlay in. **Fragments**: every fragment over the partition is read for every page of it, since a fragment's rows may fall anywhere in its sort order. Neither loses or repeats a row. **Measured** by the counts below: the big group of `scan_pages.rs` written again a row in four read its 744 KiB archive 1.89 times in pages of 64 KiB and reads it once, and with two fragments past its base read 1.32 times its bytes in pages of 128 KiB and reads its base once and its fragments twice on a node's first such scan, once after |
+| **Difficulty** | Moderate. An overlay's steps already carry the sort keys they span (`WalkPart::after`, `last`), so the archive under one could be read as the same window of records a split of the archive alone reads, the position's hint choosing its first; what is missing is cutting the steps' pieces and the window at one key. Fragments need a first and last sort key kept beside each, in the chain or in the fragment's own head, so a page reads only those that overlap its window. ~~As this said~~ The cut needed a table's order of two sort keys (`WalkOrder`) and a record's first and last (`WalkSpan`) beside its edge, set together as `SortKeys`; the spans are kept in memory, neither in the chain nor in a head |
 | **Depends on** | F142 |
 | **Blocks** | Nothing |
-| **Tradeoff** | A fragment's bounds are sixteen bytes or more a fragment in an index slot that has none to spare, or a read of each fragment's head |
-| **Benchmark** | X19's huge partition leg (`x19-lab.sh`, `LEGS=huge`) with a paced stream of inserts into the partition while it is scanned, reading each page's archive bytes against the page's own |
+| **Tradeoff** | ~~A fragment's bounds are sixteen bytes or more a fragment in an index slot that has none to spare, or a read of each fragment's head~~ Kept in memory by where each fragment lies, the bounds cost no format, and each node reads a fragment once before it knows them. A page under an overlay may hold twice its bytes, its window's and the overlay's within it |
+| **Benchmark** | ~~X19's huge partition leg (`x19-lab.sh`, `LEGS=huge`) with a paced stream of inserts into the partition while it is scanned, reading each page's archive bytes against the page's own~~ The counts `scan_pages.rs` holds a scan to, the user's choice (2026-11-30): the bytes a scan's reads took of their device's pace against a scan of whole pages, and its pages' cuts and largest page. `a_partition_under_a_dense_overlay_reads_its_archive_about_once`, `a_partition_under_a_small_overlay_is_cut_by_its_archive`, `a_partition_under_an_overlay_past_half_the_budget_is_served` and `a_split_partition_reads_only_the_fragments_over_its_window`, each printing its figures under `--nocapture`. X19's harness is a spike branch never merged, and these are counts, which repeat |
+
+**What was done**, as the user chose (2026-11-30):
+
+- **An overlay's window** (`split_overlaid`, `shoal-core/src/server/tables/walk.rs`).
+  - A planned partition handed out part way asks its first encode step alone, and an answer of new rows over its
+    archive (`Captured::Overlay`, an overlay's `Piece`) sends it here.
+  - The page reads a window of the archive's records from the position, as `split_archived` reads one (the record
+    loop is `read_window` now, shared by both), with what the page has left.
+  - It asks the overlay's steps on until a piece reaches the window's last key (by `order`), the overlay ends, or the
+    pieces hold what the page has left. It is cut at the nearer of the window's end and where they stopped
+    (`clamp_parts`), and the parts' bytes past the cut are given back.
+  - It takes the chain again after the last step and reads the window again if it moved, so the archive folded is
+    the map's after every step, as W5's third fact has it.
+  - A cut inside the window is hinted at the record it lies in, marked `SEARCHING`, which the next page's search
+    finds straddles the position.
+  - The overlay's rows, the window and the fragments that meet it go into one fold, its records given back as it
+    passes them (O168). The page's `from_archives` now counts the window's reads, which the whole-archive fold did
+    not.
+- **Fragments' spans** (`window_fragments`, and `FragmentSpans` on `ArchiveMap`, `storage/fs/map.rs`).
+  - Every fragment a page reads has its first and last sort keys taken by `WalkSpan` and kept by its archive's id
+    and offset: at most 256 spans and 64 KiB of keys a table's map, the oldest let go, a span past 4 KiB never
+    kept.
+  - A page skips a fragment whose span lies wholly at or before its position or wholly past its window's end, and
+    drops one it read that meets nothing.
+  - `split_archived` folds only when a fragment meets the window or the position lies inside its first record.
+    Otherwise it hands the window's records out as they lie.
+- **Item 476.** A planned overlay is judged by its estimate and its archive's bytes together, so a large archive
+  under a few rows is cut, or ends a page that covered a key, never handed out whole. Before, it was read whole and
+  handed out in one page, or refused `ResponseTooLarge` past half the scan budget.
+
+**Measured** (2026-11-30, in process on europa, one shard, `split_conf`'s records of at most 64 KiB, the test binary
+of 0dc758a5 with the new rows against O172's; a count, so one run each):
+
+| Row | Pages | Cut | Largest page (B) | Read by the pace (B) | Archive (B) |
+| --- | --- | --- | --- | --- | --- |
+| A row in four written again, pages of 64 KiB, before | 3 | 1 | 361,056 | 1,437,696 | 761,856 |
+| after | 6 | 5 | 128,920 | 761,856 | 761,856 |
+| Ten rows past its end, pages of 128 KiB, before | 2 | 0 | 647,160 | 761,856 | 761,856 |
+| after | 4 | 3 | 193,144 | 761,856 | 761,856 |
+| Two fragments past its base, pages of 128 KiB, before | 5 | 3 | | 1,122,304 | 851,968, 90,112 of it fragments |
+| after, the node's first scan of it in small pages | 5 | 3 | | 942,080 | 851,968 |
+| after, its spans known from an earlier scan | 5 | 3 | | 851,968 | 851,968 |
+| Four rows over it, a 1 MiB scan budget, pages of 128 KiB, before | refused `ResponseTooLarge`, needing 1,281,568 | | | | |
+| after | 4 | | peak draw 773,664 | | |
+
+`Read by the pace` is what the scan's reads took of their device's pace, in the whole blocks each read; `Archive` is
+what a scan of whole pages read of the same table. The page's own `from_archives` missed the archive an overlay's
+fold read, 5,840 bytes against 761,856, which is why the rows read the pace. With fragments, a node's first scan of
+the partition in small pages reads both fragments on the page that first meets it, to learn their spans, and again
+on the last page, which folds them: the 90,112 bytes past the archive. Once the spans are known, as the row's own
+scan finds them after `until_archived` scanned the table in the same pages, only the last page reads them. The row
+holds a scan to the first case's bound.
 
 ### O173. A record is validated up to three times on a page that cuts it
 

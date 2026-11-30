@@ -775,6 +775,7 @@
   - [462. An ordered range's copy held to what it can answer](appendix/resolved/ordered-range-copy-held-to-its-answer.md)
   - [463. A shed scan holds its turn only once it asks again](appendix/resolved/scan-turn-after-asking-again.md)
   - [474. A partition's pieces folded in one pass](appendix/resolved/pieces-folded-in-one-pass.md)
+  - [476. An overlay judged with its archive](appendix/resolved/overlay-judged-with-its-archive.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

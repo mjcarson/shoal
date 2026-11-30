@@ -1100,6 +1100,106 @@ impl<B: std::ops::Deref<Target = [u8]>> ChainRead<B> {
 
 
 
+/// The most fragments' spans one table's map keeps for its scans' pages
+/// ([O172](../../../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+pub const FRAGMENT_SPANS: usize = 256;
+
+/// The most bytes of sort keys one table's map keeps in its fragments' spans (O172)
+pub const FRAGMENT_SPAN_BYTES: usize = 64 << 10;
+
+/// The most bytes of sort keys one fragment's span may take and still be kept (O172)
+pub const FRAGMENT_SPAN_MOST: usize = 4 << 10;
+
+/// The first and last archived sort keys of a fragment over a sorted partition, tombstones' included,
+/// which a scan's page reads the fragment by only where they meet its window (O172)
+#[derive(Debug)]
+pub struct FragmentSpan {
+    /// Its first sort key, as its table archives one
+    pub first: rkyv::util::AlignedVec,
+    /// Its last sort key
+    pub last: rkyv::util::AlignedVec,
+}
+
+/// The spans of the fragments a table's scans have read on this shard, by where each fragment lies
+/// (O172)
+///
+/// A record is never rewritten in place and an archive's id is never used again, so where a fragment
+/// lies names its rows for good: a span kept here goes stale once its fragment is folded away, and is
+/// never wrong. It holds at most [`FRAGMENT_SPANS`] spans and [`FRAGMENT_SPAN_BYTES`] of their keys,
+/// the oldest let go first.
+#[derive(Debug, Default)]
+pub struct FragmentSpans {
+    /// Each span, by its fragment's archive and offset
+    spans: HashMap<(Uuid, u64), Rc<FragmentSpan>>,
+    /// Their places, oldest first
+    order: std::collections::VecDeque<(Uuid, u64)>,
+    /// The bytes of the keys held
+    bytes: usize,
+}
+
+impl FragmentSpans {
+    /// The span of the fragment that lies at an entry, if a page learned it
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where the fragment lies
+    #[must_use]
+    pub fn get(&self, entry: &ArchiveEntry) -> Option<Rc<FragmentSpan>> {
+        // by its archive and its place in it
+        self.spans.get(&(entry.archive, entry.offset)).cloned()
+    }
+
+    /// Keep the span of the fragment that lies at an entry, letting the oldest go to stay within the
+    /// bounds; a span past [`FRAGMENT_SPAN_MOST`] is not kept
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where the fragment lies
+    /// * `first` - Its first sort key
+    /// * `last` - Its last sort key
+    pub fn remember(&mut self, entry: &ArchiveEntry, first: rkyv::util::AlignedVec, last: rkyv::util::AlignedVec) {
+        let place = (entry.archive, entry.offset);
+        let size = first.len() + last.len();
+        // too large to be worth its room, or kept already
+        if size > FRAGMENT_SPAN_MOST || self.spans.contains_key(&place) {
+            return;
+        }
+        // the oldest let go until this one fits beside the rest
+        while self.spans.len() >= FRAGMENT_SPANS || self.bytes + size > FRAGMENT_SPAN_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(span) = self.spans.remove(&oldest) {
+                self.bytes -= span.first.len() + span.last.len();
+            }
+        }
+        self.bytes += size;
+        self.order.push_back(place);
+        self.spans.insert(place, Rc::new(FragmentSpan { first, last }));
+    }
+
+    /// How many spans are kept
+    #[cfg(test)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Whether none is kept
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// The bytes of the keys kept
+    #[cfg(test)]
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// A map of archives for the file system storage engine
 ///
 /// The archives, their handles and formats, what they hold per tablet and per archive, and the
@@ -1175,9 +1275,36 @@ pub struct ArchiveMap {
     pub intent_path: PathBuf,
     /// The config for this table
     conf: FileSystemTableConf,
+    /// The spans of the fragments this table's scans have read on this shard, which a page cut inside
+    /// a partition reads a fragment by only where it meets its window
+    /// ([O172](../../../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+    fragment_spans: RefCell<FragmentSpans>,
 }
 
 impl ArchiveMap {
+    /// The span of the fragment that lies at an entry, if a scan's page on this shard learned it (O172)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where the fragment lies
+    #[must_use]
+    pub fn fragment_span(&self, entry: &ArchiveEntry) -> Option<Rc<FragmentSpan>> {
+        // kept by where it lies, which names its rows for good
+        self.fragment_spans.borrow().get(entry)
+    }
+
+    /// Keep the span a scan's page learned of the fragment that lies at an entry (O172)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where the fragment lies
+    /// * `first` - Its first sort key
+    /// * `last` - Its last sort key
+    pub fn remember_fragment_span(&self, entry: &ArchiveEntry, first: rkyv::util::AlignedVec, last: rkyv::util::AlignedVec) {
+        // the oldest let go as the bounds say
+        self.fragment_spans.borrow_mut().remember(entry, first, last);
+    }
+
     /// Load an archive map for this shard from disk if one exists
     ///
     /// The committed manifest and the runs it names are opened, and the map's intent log is
@@ -1227,6 +1354,7 @@ impl ArchiveMap {
             temp_map_path: temp_dir.join(shard_name),
             intent_path,
             conf: conf.clone(),
+            fragment_spans: RefCell::new(FragmentSpans::default()),
         };
         // what was logged since the last commit, replayed over it
         let archive_dir = conf.get_archive_path(table_name);
@@ -2984,6 +3112,74 @@ pub async fn read_intents(path: &PathBuf) -> Result<Vec<MapIntent>, ServerError>
     // close our reader
     reader.close().await?;
     Ok(intents)
+}
+
+#[cfg(test)]
+mod fragment_span_tests {
+    use super::{ArchiveEntry, FragmentSpans, FRAGMENT_SPANS, FRAGMENT_SPAN_BYTES, FRAGMENT_SPAN_MOST};
+    use rkyv::util::AlignedVec;
+    use uuid::Uuid;
+
+    /// A sort key of some bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `len` - Its length
+    fn key(len: usize) -> AlignedVec {
+        let mut bytes = AlignedVec::with_capacity(len);
+        bytes.extend_from_slice(&vec![7u8; len]);
+        bytes
+    }
+
+    /// A fragment where it lies
+    ///
+    /// # Arguments
+    ///
+    /// * `archive` - Its archive
+    /// * `offset` - Its place in it
+    fn fragment(archive: Uuid, offset: u64) -> ArchiveEntry {
+        ArchiveEntry {
+            key: 1,
+            archive,
+            offset,
+            size: 100,
+        }
+    }
+
+    /// The spans a map keeps stay within their count and their bytes, the oldest let go first, a span
+    /// past its bound never kept, and each found again by where its fragment lies
+    /// ([O172](../../../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+    #[test]
+    fn a_maps_fragment_spans_stay_within_their_bounds() {
+        let archive = Uuid::new_v4();
+        let mut spans = FragmentSpans::default();
+        // past their count: the first ones go
+        for offset in 0..(FRAGMENT_SPANS as u64 + 10) {
+            spans.remember(&fragment(archive, offset), key(8), key(8));
+        }
+        assert_eq!(spans.len(), FRAGMENT_SPANS);
+        assert!(spans.get(&fragment(archive, 0)).is_none(), "the oldest span was kept");
+        assert!(spans.get(&fragment(archive, FRAGMENT_SPANS as u64 + 9)).is_some(), "the newest span was let go");
+        // past their bytes: as many large spans as the bytes hold, and never more
+        let mut spans = FragmentSpans::default();
+        let half = FRAGMENT_SPAN_MOST / 2;
+        for offset in 0..64u64 {
+            spans.remember(&fragment(archive, offset), key(half), key(half));
+            assert!(spans.bytes() <= FRAGMENT_SPAN_BYTES, "{} bytes of spans kept", spans.bytes());
+        }
+        assert_eq!(spans.len(), FRAGMENT_SPAN_BYTES / FRAGMENT_SPAN_MOST);
+        // a span past its own bound is not kept, and a place kept is not kept twice
+        let mut spans = FragmentSpans::default();
+        spans.remember(&fragment(archive, 1), key(FRAGMENT_SPAN_MOST), key(1));
+        assert!(spans.is_empty());
+        spans.remember(&fragment(archive, 2), key(8), key(8));
+        spans.remember(&fragment(archive, 2), key(8), key(8));
+        assert_eq!((spans.len(), spans.bytes()), (1, 16));
+        // and another archive's fragment at the same offset is another fragment
+        assert!(spans.get(&fragment(Uuid::new_v4(), 2)).is_none());
+        let span = spans.get(&fragment(archive, 2)).expect("a span kept by where it lies");
+        assert_eq!((span.first.len(), span.last.len()), (8, 8));
+    }
 }
 
 #[cfg(test)]

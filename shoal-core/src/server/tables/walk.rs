@@ -369,6 +369,108 @@ pub struct Edge {
 /// * `after` - The archived sort key of a position, none to ask only where the record ends
 pub type WalkEdge = fn(u64, &[u8], Option<&[u8]>) -> Result<Edge, ServerError>;
 
+/// Compare two of a sorted partition's archived sort keys, each validated here
+///
+/// A page cut inside a partition under an overlay cuts the overlay's parts at a key by it, and a page
+/// keeps a fragment only where its keys meet the page's window
+/// ([O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page)):
+///
+/// * `key` - The partition key, for an error
+/// * `left` - One archived sort key
+/// * `right` - The other
+pub type WalkOrder = fn(u64, &[u8], &[u8]) -> Result<std::cmp::Ordering, ServerError>;
+
+/// Say a record's first and last archived sort keys, tombstones' included, or none for a record that
+/// holds no row, which a page learns a fragment's span by (O172):
+///
+/// * `key` - The partition key, for an error
+/// * `record` - One record of the partition, validated here
+pub type WalkSpan = fn(u64, &[u8]) -> Result<Option<(AlignedVec, AlignedVec)>, ServerError>;
+
+/// How a table whose partitions a page can hand out part way reads its sort keys
+/// ([F142](../../../../docs/src/features/split-partitions.md), O172)
+#[derive(Debug, Clone, Copy)]
+pub struct SortKeys {
+    /// Where a record ends and where its rows lie beside a position
+    pub edge: WalkEdge,
+    /// How two sort keys order
+    pub order: WalkOrder,
+    /// A record's first and last sort keys
+    pub span: WalkSpan,
+}
+
+/// Whether a fragment whose keys run from `first` to `last` may hold a row of a window that starts
+/// after `after` and ends at `cut`, either bound none for the partition's start or end (O172)
+///
+/// # Arguments
+///
+/// * `key` - The partition key, for an error
+/// * `order` - How the table orders its sort keys
+/// * `first` - The fragment's first sort key
+/// * `last` - The fragment's last sort key
+/// * `after` - The sort key the window starts after, none for the partition's first row
+/// * `cut` - The sort key the window ends at, none for the partition's end
+fn span_meets(
+    key: u64,
+    order: WalkOrder,
+    first: &[u8],
+    last: &[u8],
+    after: Option<&AlignedVec>,
+    cut: Option<&AlignedVec>,
+) -> Result<bool, ServerError> {
+    // wholly at or before where the window starts: an earlier page's rows
+    if let Some(after) = after {
+        if order(key, last, after)? != std::cmp::Ordering::Greater {
+            return Ok(false);
+        }
+    }
+    // wholly past where it ends: a later page's
+    if let Some(cut) = cut {
+        if order(key, first, cut)? == std::cmp::Ordering::Greater {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Clamp a planned partition's parts at the sort key a page cuts it at: a part that starts at or past
+/// the cut is the next page's and is dropped, and every part kept ends at the cut at the latest, so
+/// the page's fold hands out no row past it, its own or its archive's
+/// ([O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+///
+/// Returns the bytes of the parts' rows dropped, which their page drew for and gives back.
+///
+/// # Arguments
+///
+/// * `key` - The partition key, for an error
+/// * `parts` - Its parts, in their order
+/// * `cut` - The sort key the page cuts it at
+/// * `order` - How the table orders its sort keys
+fn clamp_parts(key: u64, parts: &mut Vec<WalkPart>, cut: &AlignedVec, order: WalkOrder) -> Result<u64, ServerError> {
+    let mut dropped = 0u64;
+    let mut kept = Vec::with_capacity(parts.len());
+    for mut part in parts.drain(..) {
+        // a part that starts at or past the cut holds nothing of this page
+        if let Some(after) = &part.after {
+            if order(key, after, cut)? != std::cmp::Ordering::Less {
+                dropped = dropped.saturating_add(part.rows.as_ref().map_or(0, |rows| rows.len() as u64));
+                continue;
+            }
+        }
+        // one that ends past it, or at the partition's end, ends at it
+        let past = match &part.last {
+            Some(last) => order(key, last, cut)? == std::cmp::Ordering::Greater,
+            None => true,
+        };
+        if past {
+            part.last = Some(cut.clone());
+        }
+        kept.push(part);
+    }
+    *parts = kept;
+    Ok(dropped)
+}
+
 /// What identifies a partition's archive as it lies: its base, how many pieces it continues in,
 /// and its last piece
 ///
@@ -1726,10 +1828,11 @@ pub struct PendingWalk {
     /// Its capture taken apart, each part by the wall, its rest its step's to say
     /// ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
     parts: CaptureParts,
-    /// How the table says where a record of a sorted partition ends, none for a table whose
-    /// partitions are never handed out part way
-    /// ([F142](../../../../docs/src/features/split-partitions.md))
-    edge: Option<WalkEdge>,
+    /// How the table reads a sorted partition's sort keys: where a record ends, how two keys order and
+    /// a record's first and last; none for a table whose partitions are never handed out part way
+    /// ([F142](../../../../docs/src/features/split-partitions.md),
+    /// [O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+    sort_keys: Option<SortKeys>,
 }
 
 /// Planned partitions a page asks its shard's loop to encode, in one step: the partition the merge
@@ -1955,6 +2058,195 @@ enum Split {
     Cut(Option<Walked>, Option<Position>, u64),
 }
 
+/// A window of a sorted partition's archived records that a page cut inside it read, from where the
+/// page before left it ([F142](../../../../docs/src/features/split-partitions.md),
+/// [O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+struct Window {
+    /// The chain its records were read from, none for a partition with no archive
+    chain: Option<ChainEntry>,
+    /// That chain's stamp, zero for none
+    stamp: u64,
+    /// Its records, in sort order, each where its read put it
+    records: Vec<RecordBytes>,
+    /// Where each lies
+    entries: Vec<ArchiveEntry>,
+    /// What each read holds of its page, which a fold gives back as it passes each (O168)
+    needs: Vec<u64>,
+    /// Their bytes
+    bytes: u64,
+    /// What its page drew for them
+    drew: u64,
+    /// The place among the chain's records of its first
+    first: usize,
+    /// The place of the record after its last
+    at: usize,
+    /// Whether its first record holds rows at or before the position too
+    straddles: bool,
+    /// Its last record's last sort key, where its page may be cut; none once it reaches the
+    /// partition's last record
+    last: Option<AlignedVec>,
+    /// Whether it reaches the partition's last record
+    ends: bool,
+}
+
+impl Window {
+    /// The window of a partition with no archive: no record, and the partition's end
+    fn empty() -> Self {
+        // nothing read, nothing drawn, and nothing past it
+        Window {
+            chain: None,
+            stamp: 0,
+            records: Vec::new(),
+            entries: Vec::new(),
+            needs: Vec::new(),
+            bytes: 0,
+            drew: 0,
+            first: 0,
+            at: 0,
+            straddles: false,
+            last: None,
+            ends: true,
+        }
+    }
+}
+
+/// What reading a window of a partition's archived records came to (F142, O172)
+enum WindowRead {
+    /// The window
+    Window(Window),
+    /// The partition's archive moved under the read, to here
+    Moved(ChainEntry),
+    /// What the page comes to with no window: where its search for the position got to, or what
+    /// the budget shed
+    Done(Split),
+}
+
+/// The fragments over a partition that meet a page's window, read for its fold (O172)
+#[derive(Default)]
+struct KeptFragments {
+    /// Each one's bytes, oldest first
+    reads: Vec<RecordBytes>,
+    /// Where each lies
+    entries: Vec<ArchiveEntry>,
+    /// What their reads hold of the page
+    drew: u64,
+    /// The bytes of every fragment read, those that met nothing of the window among them
+    bytes: u64,
+}
+
+/// What reading a window's fragments came to (O172)
+enum Fragments {
+    /// The fragments that meet it
+    Kept(KeptFragments),
+    /// A fragment's archive moved under the read, to where the map says the partition is now, or
+    /// to nowhere once it has no archive
+    Moved(Option<ChainEntry>),
+    /// The budget had no room for one
+    Shed(Shed),
+}
+
+/// Give back bytes a scan page drew and holds no longer, for a page that draws
+///
+/// # Arguments
+///
+/// * `draws` - A scan page's draws on its node's scan budget, none for a page that draws nothing
+/// * `bytes` - The bytes let go
+fn release(draws: Option<&mut PageDraws>, bytes: u64) {
+    // only a page that draws counts what it holds
+    if let Some(draws) = draws {
+        draws.release(bytes);
+    }
+}
+
+/// Take one encode step's answer for a planned partition handed out part way into its parts, as
+/// [`PendingWalk::encode_in_steps`] takes each: a piece, its rows past `after` and up to its last,
+/// or the rest of the partition, whole, shared, overlaid, or in its archive once it is resident no
+/// longer (M23, [O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+///
+/// Returns where the partition's next step starts, none once the answer took the rest of it.
+///
+/// # Arguments
+///
+/// * `parts` - The parts taken so far, in their order
+/// * `answer` - The step's answer, none for a partition resident no longer
+/// * `after` - The archived sort key the step started after, none for the partition's first row
+/// * `taken` - The bytes the parts hold, which this adds the answer's to
+///
+/// # Errors
+///
+/// A step that planned the partition again, which a step never does.
+fn take_answer(
+    parts: &mut Vec<WalkPart>,
+    answer: Option<Captured>,
+    after: Option<AlignedVec>,
+    taken: &mut u64,
+) -> Result<Option<AlignedVec>, ServerError> {
+    match answer {
+        // a piece, and the next step from its last row
+        Some(Captured::Piece { bytes, overlay, last, .. }) => {
+            *taken = taken.saturating_add(bytes.len() as u64);
+            let next = last.clone();
+            parts.push(WalkPart {
+                rows: Some(bytes),
+                overlay,
+                after,
+                last,
+            });
+            Ok(next)
+        }
+        // whole or overlaid: its rows past the last piece are the rest
+        Some(Captured::Whole { bytes, .. }) => {
+            *taken = taken.saturating_add(bytes.len() as u64);
+            parts.push(WalkPart {
+                rows: Some(bytes),
+                overlay: false,
+                after,
+                last: None,
+            });
+            Ok(None)
+        }
+        Some(Captured::Overlay { bytes, .. }) => {
+            *taken = taken.saturating_add(bytes.len() as u64);
+            parts.push(WalkPart {
+                rows: Some(bytes),
+                overlay: true,
+                after,
+                last: None,
+            });
+            Ok(None)
+        }
+        // held as its archive's records now: each copied off the loop and bounded by the same cursor,
+        // since a record after the first may hold rows the steps before took too (F133)
+        Some(Captured::Shared { pieces }) => {
+            for piece in &pieces {
+                *taken = taken.saturating_add(piece.len() as u64);
+                parts.push(WalkPart {
+                    rows: Some(aligned(piece)),
+                    overlay: false,
+                    after: after.clone(),
+                    last: None,
+                });
+            }
+            Ok(None)
+        }
+        // no live row now, so nothing past the last piece
+        Some(Captured::Shadow) => Ok(None),
+        // resident no longer: the rest is in its archive as the map holds it now
+        None => {
+            parts.push(WalkPart {
+                rows: None,
+                overlay: true,
+                after,
+                last: None,
+            });
+            Ok(None)
+        }
+        Some(Captured::Planned { .. }) => {
+            Err(ServerError::GlommioGeneric("a planned partition's step planned it again".into()))
+        }
+    }
+}
+
 /// What a planned partition's encode steps came to (M23)
 #[derive(Debug)]
 enum Encoded {
@@ -2119,6 +2411,82 @@ impl PendingWalk {
         }
     }
 
+    /// Ask one encode step of its shard's loop for some planned partitions, the first of them from
+    /// `after`, its bytes drawn before the loop copies them and the draw set to what its answers hold
+    /// (M23, [F137](../../../../docs/src/features/encode-steps-together.md))
+    ///
+    /// Returns the first key's answer, the rest kept for the merge to reach in key order, or what the
+    /// budget shed.
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The planned partitions' keys, the one the merge reached first
+    /// * `after` - The archived sort key the first's last piece ended at, none for its first step
+    /// * `page` - The page, whose counts this keeps
+    /// * `draws` - A scan page's draws on its node's scan budget
+    /// * `pace` - A scan page's pace through its device, which a step taken moves
+    /// * `splitting` - Whether the page hands the first out part way, which draws for a partition shared
+    ///   as its archive's records by the records it takes of it, never for all of it
+    ///   ([F142](../../../../docs/src/features/split-partitions.md))
+    ///
+    /// # Errors
+    ///
+    /// Fails if the page has no way to its loop, or the loop is gone before it answers.
+    async fn ask_step(
+        &mut self,
+        keys: Vec<u64>,
+        after: Option<AlignedVec>,
+        page: &mut WalkRows,
+        mut draws: Option<&mut PageDraws>,
+        pace: Option<&PagePace>,
+        splitting: bool,
+    ) -> Result<Result<Option<Captured>, Shed>, ServerError> {
+        let step = STEP as u64;
+        // a step's bytes drawn before the loop copies them (F118)
+        if let Some(draws) = draws.as_deref_mut() {
+            if let Err(shed) = draws.cover(step).await {
+                return Ok(Err(shed));
+            }
+        }
+        page.encode_steps += 1;
+        let asked = keys.clone();
+        let answers = self.encode_planned(keys, after).await?;
+        // a step taken is the page moving, however long its partition takes (F128)
+        if let Some(pace) = pace {
+            pace.progressed();
+        }
+        // what the answers hold, a shared partition's copy off the loop included, drawn past the
+        // step's bytes or given back short of them
+        let copied: u64 = answers.iter().flatten().map(Captured::bytes).sum();
+        // a partition shared as its archive's records and handed out part way is drawn for by the
+        // records its page takes of it, never for all of it (F142)
+        let holds: u64 = answers
+            .iter()
+            .flatten()
+            .map(|answer| match answer {
+                Captured::Shared { .. } if splitting => 0,
+                answer => captured_held(answer),
+            })
+            .sum();
+        page.largest_step = page.largest_step.max(copied);
+        if let Some(draws) = draws.as_deref_mut() {
+            if holds > step {
+                if let Err(shed) = draws.cover(holds - step).await {
+                    return Ok(Err(shed));
+                }
+            } else {
+                draws.release(step - holds);
+            }
+        }
+        // the answers past the first wait for the merge, in key order
+        let mut answers = answers.into_iter();
+        let answer = answers.next().flatten();
+        for (next, later) in asked.into_iter().skip(1).zip(answers) {
+            self.encoded.push_back((next, later));
+        }
+        Ok(Ok(answer))
+    }
+
     /// Encode a planned partition in steps of its shard's loop, and fold what they took in steps
     /// of its scan queue
     ///
@@ -2165,7 +2533,6 @@ impl PendingWalk {
         pace: Option<&mut PagePace>,
         split: Option<SplitAsk>,
     ) -> Result<Result<(Encoded, Option<AlignedVec>), Shed>, ServerError> {
-        let step = STEP as u64;
         let mut parts: Vec<WalkPart> = Vec::new();
         // a partition handed out part way is encoded from where the page before left it, and only
         // until its pieces hold what this page has left (F142)
@@ -2187,55 +2554,19 @@ impl PendingWalk {
                     answer
                 }
                 None => {
-                    // a step's bytes drawn before the loop copies them (F118)
-                    if let Some(draws) = draws.as_deref_mut() {
-                        if let Err(shed) = draws.cover(step).await {
-                            return Ok(Err(shed));
-                        }
-                    }
-                    page.encode_steps += 1;
                     // a partition's first step asks for the small planned ones after it too (F137)
                     let keys = if first {
                         self.batch_keys(key, estimate, page.partitions.len())
                     } else {
                         vec![key]
                     };
-                    let asked = keys.clone();
-                    let answers = self.encode_planned(keys, after.clone()).await?;
-                    // a step taken is the page moving, however long its partition takes (F128)
-                    if let Some(pace) = pace.as_deref() {
-                        pace.progressed();
+                    match self
+                        .ask_step(keys, after.clone(), page, draws.as_deref_mut(), pace.as_deref(), splitting)
+                        .await?
+                    {
+                        Ok(answer) => answer,
+                        Err(shed) => return Ok(Err(shed)),
                     }
-                    // what the answers hold, a shared partition's copy off the loop included, drawn
-                    // past the step's bytes or given back short of them
-                    let copied: u64 = answers.iter().flatten().map(Captured::bytes).sum();
-                    // a partition shared as its archive's records and handed out part way is drawn
-                    // for by the records its page takes of it, never for all of it (F142)
-                    let holds: u64 = answers
-                        .iter()
-                        .flatten()
-                        .map(|answer| match answer {
-                            Captured::Shared { .. } if splitting => 0,
-                            answer => captured_held(answer),
-                        })
-                        .sum();
-                    page.largest_step = page.largest_step.max(copied);
-                    if let Some(draws) = draws.as_deref_mut() {
-                        if holds > step {
-                            if let Err(shed) = draws.cover(holds - step).await {
-                                return Ok(Err(shed));
-                            }
-                        } else {
-                            draws.release(step - holds);
-                        }
-                    }
-                    // the answers past the first wait for the merge, in key order
-                    let mut answers = answers.into_iter();
-                    let answer = answers.next().flatten();
-                    for (next, later) in asked.into_iter().skip(1).zip(answers) {
-                        self.encoded.push_back((next, later));
-                    }
-                    answer
                 }
             };
             // a partition handed out part way that is held as its archive's records, or resident
@@ -2823,7 +3154,7 @@ impl PendingWalk {
             map_pace: None,
             looked_up: 0,
             parts: CaptureParts::default(),
-            edge: None,
+            sort_keys: None,
         }
     }
 
@@ -2836,14 +3167,16 @@ impl PendingWalk {
     }
 
     /// The page, able to hand its table's sorted partitions out part way
-    /// ([F142](../../../../docs/src/features/split-partitions.md))
+    /// ([F142](../../../../docs/src/features/split-partitions.md)), a window of their records at a
+    /// time whatever lies over them (O172)
     ///
     /// # Arguments
     ///
-    /// * `edge` - How the table says where a record ends and where its rows lie beside a position
+    /// * `sort_keys` - How the table reads its sort keys: where a record ends and where its rows lie
+    ///   beside a position, how two keys order, and a record's first and last
     #[must_use]
-    pub fn with_edge(mut self, edge: WalkEdge) -> Self {
-        self.edge = Some(edge);
+    pub fn with_sort_keys(mut self, sort_keys: SortKeys) -> Self {
+        self.sort_keys = Some(sort_keys);
         self
     }
 
@@ -3237,7 +3570,10 @@ impl PendingWalk {
     ///
     /// A partition known to hold more than the page has left ends the page before it, once the
     /// page has covered a key. One that fits a page is handed out whole, as every partition was. A
-    /// sorted one too large for any page, or one the page goes on inside, is handed out part way.
+    /// sorted one too large for any page, or one the page goes on inside, is handed out part way. A
+    /// planned overlay is known by its own rows and the archive they lie over together, since a page
+    /// reads and hands out both
+    /// ([item 476](../../../../docs/src/appendix/resolved/overlay-judged-with-its-archive.md)).
     ///
     /// # Arguments
     ///
@@ -3267,8 +3603,14 @@ impl PendingWalk {
         let held = page.bytes.saturating_add(page.passed);
         let left = self.bounds.max_bytes.saturating_sub(held).max(1);
         if resume.is_none() {
-            // what the partition is known to hold before anything of it is read or encoded
+            // what the partition is known to hold before anything of it is read or encoded: an
+            // overlay its own rows and the archive under them, which its page reads with them, since
+            // judged by its rows alone a large archive under a few was handed out whole past its page,
+            // or refused once it passed half the budget (item 476)
             let known = match (&captured, &chain) {
+                (Some(Captured::Planned { estimate, overlay: true, .. }), Some(chain)) => {
+                    estimate.saturating_add(chain_bytes(chain))
+                }
                 (Some(Captured::Planned { estimate, .. }), _) => *estimate,
                 (None, Some(chain)) => chain_bytes(chain),
                 _ => return Ok(Split::Whole(captured, chain, state)),
@@ -3278,7 +3620,7 @@ impl PendingWalk {
                 return Ok(Split::Ends);
             }
             // a sorted one in memory, or archived in more than a record, can be handed out part way
-            let cuts = self.edge.is_some()
+            let cuts = self.sort_keys.is_some()
                 && match (&captured, &chain) {
                     (Some(Captured::Planned { .. }), _) => true,
                     (None, Some(chain)) => !chain.is_single(),
@@ -3288,7 +3630,7 @@ impl PendingWalk {
                 return Ok(Split::Whole(captured, chain, state));
             }
         }
-        let Some(edge) = self.edge else {
+        let Some(keys) = self.sort_keys else {
             return Err(ServerError::GlommioGeneric(format!(
                 "a page goes on inside partition {key:016x} of a table whose partitions are never cut"
             )));
@@ -3297,11 +3639,11 @@ impl PendingWalk {
             // deleted since the page before: nothing of it is left to hand out
             (Some(Captured::Shadow), _) => Ok(Split::Cut(None, None, 0)),
             (Some(Captured::Planned { estimate, .. }), _) => {
-                self.split_resident(key, estimate, resume, left, edge, page, steps, draws, pace)
+                self.split_planned(key, estimate, resume, left, keys, page, steps, draws, pace)
                     .await
             }
             (None, Some(chain)) => {
-                self.split_archived(key, chain, resume, left, edge, page, steps, draws, pace)
+                self.split_archived(key, chain, resume, left, keys, page, steps, draws, pace)
                     .await
             }
             // only a planned page cuts, and a planned page captures nothing else
@@ -3310,7 +3652,13 @@ impl PendingWalk {
     }
 
     /// Hand out part of a sorted partition that is resident: its rows past where the page before
-    /// left it, encoded in steps until they hold what this page has left (F142)
+    /// left it, encoded in steps until they hold what this page has left (F142), or, where they are
+    /// new rows over its archive, a window of its archive's records with those of its rows that lie
+    /// in it laid over them
+    /// ([O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+    ///
+    /// Its first step is asked alone, since a page cut inside it takes nothing after it, and its answer
+    /// says which way the partition is handed out.
     ///
     /// # Arguments
     ///
@@ -3318,48 +3666,70 @@ impl PendingWalk {
     /// * `estimate` - Its size as its table counted it when the page was planned
     /// * `resume` - Where the page goes on inside it
     /// * `left` - The bytes the page has left
-    /// * `edge` - How its table says where a record ends
+    /// * `keys` - How its table reads its sort keys
     /// * `page` - The page so far
     /// * `steps` - The page's steps
     /// * `draws` - A scan page's draws on its node's scan budget
     /// * `pace` - A scan page's pace through its device
     #[allow(clippy::too_many_arguments)]
-    async fn split_resident(
+    async fn split_planned(
         &mut self,
         key: u64,
         estimate: u64,
         resume: Option<Position>,
         left: u64,
-        edge: WalkEdge,
+        keys: SortKeys,
         page: &mut WalkRows,
         steps: &mut Steps,
         mut draws: Option<&mut PageDraws>,
-        mut pace: Option<&mut PagePace>,
+        pace: Option<&mut PagePace>,
     ) -> Result<Split, ServerError> {
         page.planned += 1;
         // an earlier step never took a partition this large beside its own, nor a page's first
         let _ = self.take_encoded(key);
-        let ask = SplitAsk {
-            from: resume.as_ref().map(|position| position.sort.clone()),
-            bytes: left,
+        let from = resume.as_ref().map(|position| position.sort.clone());
+        // its first step, alone, from where the page before left it
+        let first = match self
+            .ask_step(vec![key], from.clone(), page, draws.as_deref_mut(), pace.as_deref(), true)
+            .await?
+        {
+            Ok(answer) => answer,
+            Err(shed) => return Ok(Split::Shed(shed)),
         };
-        let encoded = self
-            .encode_in_steps(key, estimate, None, page, steps, draws.as_deref_mut(), pace.as_deref_mut(), Some(ask))
-            .await?;
-        match encoded {
-            Err(shed) => Ok(Split::Shed(shed)),
-            // its steps' pieces folded, cut where they held what the page had left
-            Ok((Encoded::Made(made), cut)) => {
-                page.resident += 1;
-                let cut = cut.map(|sort| Position { sort, hint: 0, stamp: 0 });
-                Ok(Split::Cut(made.map(into_walked), cut, 0))
+        match first {
+            // new rows over its archive: a window of its archive's records with its rows that lie in
+            // it, never its whole archive (O172)
+            Some(answer @ (Captured::Overlay { .. } | Captured::Piece { overlay: true, .. })) => {
+                self.split_overlaid(key, answer, resume, left, keys, page, steps, draws, pace)
+                    .await
+            }
+            // its rows alone: steps from the first's last row, cut where they hold what the page has left
+            Some(answer @ Captured::Piece { .. }) => {
+                let ask = SplitAsk { from, bytes: left };
+                let encoded = self
+                    .encode_in_steps(key, estimate, Some(Some(answer)), page, steps, draws, pace, Some(ask))
+                    .await?;
+                match encoded {
+                    Err(shed) => Ok(Split::Shed(shed)),
+                    // its steps' pieces folded, cut where they held what the page had left
+                    Ok((Encoded::Made(made), cut)) => {
+                        page.resident += 1;
+                        let cut = cut.map(|sort| Position { sort, hint: 0, stamp: 0 });
+                        Ok(Split::Cut(made.map(into_walked), cut, 0))
+                    }
+                    // a first piece is always folded with the steps after it
+                    Ok((Encoded::Captured(..), _)) => Err(ServerError::GlommioGeneric(format!(
+                        "partition {key:016x}'s steps answered a page that cuts it with a capture after its first piece"
+                    ))),
+                }
             }
             // held as its archive's records: a window of them, each as it lies
-            Ok((Encoded::Captured(Some(Captured::Shared { pieces }), _), _)) => {
-                self.split_shared(key, pieces, resume, left, edge, page, steps, draws).await
+            Some(Captured::Shared { pieces }) => {
+                self.split_shared(key, pieces, resume, left, keys.edge, page, steps, draws)
+                    .await
             }
             // whole after all: it shrank since the page was planned
-            Ok((Encoded::Captured(Some(Captured::Whole { rows, bytes, strip }), _), _)) => {
+            Some(Captured::Whole { rows, bytes, strip }) => {
                 page.resident += 1;
                 let walked = if strip {
                     made_by((self.fold)(key, None, Some(&bytes))?, key)?.map(whole)
@@ -3368,17 +3738,220 @@ impl PendingWalk {
                 };
                 Ok(Split::Cut(walked, None, 0))
             }
-            // deleted since, or resident no longer and in no archive
-            Ok((Encoded::Captured(Some(Captured::Shadow) | None, None), _)) => Ok(Split::Cut(None, None, 0)),
+            // deleted since
+            Some(Captured::Shadow) => Ok(Split::Cut(None, None, 0)),
             // resident no longer: its archive, as the map holds it now
-            Ok((Encoded::Captured(None, Some(chain)), _)) => {
-                self.split_archived(key, chain, resume, left, edge, page, steps, draws, pace)
-                    .await
+            None => match self.chain_now(key).await? {
+                Some(chain) => {
+                    self.split_archived(key, chain, resume, left, keys, page, steps, draws, pace)
+                        .await
+                }
+                None => Ok(Split::Cut(None, None, 0)),
+            },
+            Some(Captured::Planned { .. }) => {
+                Err(ServerError::GlommioGeneric("a planned partition's step planned it again".into()))
             }
-            Ok((Encoded::Captured(Some(_), _), _)) => Err(ServerError::GlommioGeneric(format!(
-                "partition {key:016x}'s step answered a page that cuts it with a capture it does not cut"
-            ))),
         }
+    }
+
+    /// Hand out part of a sorted partition whose resident rows are new rows over its archive: a window
+    /// of its archive's records past where the page before left it, as a page of the archive alone
+    /// reads one, with the overlay's rows that lie in the window laid over them, and the fragments
+    /// that meet it
+    /// ([O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+    ///
+    /// The window is read once the overlay's first step is taken, and the overlay's steps go on until
+    /// they reach the window's end, the overlay's own, or hold what the page has left; the page is cut
+    /// at the nearer of the window's end and where they stopped, so it holds at most twice its bytes.
+    /// The archive's chain is taken again after the last step and the window read again if it moved,
+    /// so what is folded under the overlay is the archive as the map holds it after every step (W5's
+    /// third fact), and no row a part's tombstone hid comes back.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `first` - The overlay's first step's answer, its draw held already
+    /// * `resume` - Where the page goes on inside it
+    /// * `left` - The bytes the page has left
+    /// * `keys` - How its table reads its sort keys
+    /// * `page` - The page so far
+    /// * `steps` - The page's steps
+    /// * `draws` - A scan page's draws on its node's scan budget
+    /// * `pace` - A scan page's pace through its device
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn split_overlaid(
+        &mut self,
+        key: u64,
+        first: Captured,
+        resume: Option<Position>,
+        left: u64,
+        keys: SortKeys,
+        page: &mut WalkRows,
+        steps: &mut Steps,
+        mut draws: Option<&mut PageDraws>,
+        mut pace: Option<&mut PagePace>,
+    ) -> Result<Split, ServerError> {
+        let after = resume.as_ref().map(|position| position.sort.clone());
+        // the overlay's parts, what their steps hold of the page, and where its next step starts
+        let mut parts: Vec<WalkPart> = Vec::new();
+        let mut parts_held = captured_held(&first);
+        let mut taken = 0u64;
+        let mut next = take_answer(&mut parts, Some(first), after.clone(), &mut taken)?;
+        // the window of its archive's records the page reads, as the map holds it after that step
+        let chain = self.chain_now(key).await?;
+        let mut read_bytes = 0u64;
+        let mut window = match self
+            .window_following(key, chain, resume.as_ref(), left, keys.edge, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
+            .await?
+        {
+            Ok(window) => window,
+            Err(split) => {
+                release(draws.as_deref_mut(), parts_held);
+                return Ok(split);
+            }
+        };
+        read_bytes = read_bytes.saturating_add(window.bytes);
+        // the overlay's steps until they reach the window's end, the overlay's own, or hold what the
+        // page has left where a cursor can say so
+        while let Some(from) = next.take() {
+            let reached = match (&window.last, window.ends) {
+                (Some(last), false) => (keys.order)(key, &from, last)? != std::cmp::Ordering::Less,
+                _ => false,
+            };
+            if reached || (taken >= left && Position::fits(from.len())) {
+                next = Some(from);
+                break;
+            }
+            let answer = match self
+                .ask_step(vec![key], Some(from.clone()), page, draws.as_deref_mut(), pace.as_deref(), false)
+                .await?
+            {
+                Ok(answer) => answer,
+                Err(shed) => {
+                    release(draws.as_deref_mut(), parts_held.saturating_add(window.drew));
+                    return Ok(Split::Shed(shed));
+                }
+            };
+            parts_held = parts_held.saturating_add(answer.as_ref().map_or(0, captured_held));
+            next = take_answer(&mut parts, answer, Some(from), &mut taken)?;
+        }
+        // the archive as the map holds it after the last step, a window read before a merge or a pass
+        // moved it read again, and the fragments over it that meet where the page is cut
+        let mut moves = 0;
+        let mut chain_after = self.chain_now(key).await?;
+        let (cut, at_window_end, kept) = loop {
+            if chain_after != window.chain {
+                release(draws.as_deref_mut(), window.drew);
+                window = match self
+                    .window_following(key, chain_after.take(), resume.as_ref(), left, keys.edge, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
+                    .await?
+                {
+                    Ok(window) => window,
+                    Err(split) => {
+                        release(draws.as_deref_mut(), parts_held);
+                        return Ok(split);
+                    }
+                };
+                read_bytes = read_bytes.saturating_add(window.bytes);
+            }
+            // cut at the window's end, or where the overlay's steps stopped short of it, whichever is
+            // nearer; nowhere once both reach the partition's end
+            let window_end = if window.ends { None } else { window.last.clone() };
+            let (cut, at_window_end) = match (window_end, next.clone()) {
+                (None, None) => (None, false),
+                (Some(end), None) => (Some(end), true),
+                (None, Some(stop)) => (Some(stop), false),
+                (Some(end), Some(stop)) => {
+                    if (keys.order)(key, &stop, &end)? == std::cmp::Ordering::Less {
+                        (Some(stop), false)
+                    } else {
+                        (Some(end), true)
+                    }
+                }
+            };
+            let Some(chain) = window.chain.clone() else {
+                break (cut, at_window_end, KeptFragments::default());
+            };
+            match self
+                .window_fragments(key, &chain, after.as_ref(), cut.as_ref(), keys, page, draws.as_deref_mut(), pace.as_deref_mut())
+                .await?
+            {
+                Fragments::Kept(kept) => break (cut, at_window_end, kept),
+                Fragments::Shed(shed) => {
+                    release(draws.as_deref_mut(), parts_held.saturating_add(window.drew));
+                    return Ok(Split::Shed(shed));
+                }
+                // moved, or gone, under the page: read again as the map holds it now, still after every step
+                Fragments::Moved(now) => {
+                    moves += 1;
+                    if moves >= SPLIT_MOVES {
+                        return Err(ServerError::GlommioGeneric(format!(
+                            "partition {key:016x} moved under its page more often than a page follows it"
+                        )));
+                    }
+                    page.reprobed += 1;
+                    chain_after = now;
+                }
+            }
+        };
+        read_bytes = read_bytes.saturating_add(kept.bytes);
+        // nothing of the overlay past the cut is this page's, and what those parts held is given back
+        if let Some(cut) = &cut {
+            let dropped = clamp_parts(key, &mut parts, cut, keys.order)?;
+            release(draws.as_deref_mut(), dropped);
+            parts_held = parts_held.saturating_sub(dropped);
+        }
+        // how far into its records the next page starts: past the window cut at its end, or at the
+        // first of its records the cut lies in, which the next page looks on from, since that record
+        // holds rows on both sides of the position (Resolved #385)
+        // truncation cannot happen: a partition is at most a few hundred records
+        #[allow(clippy::cast_possible_truncation)]
+        let hint = match &cut {
+            Some(cut) if !at_window_end => {
+                let mut hint = window.at as u32;
+                for (place, record) in window.records.iter().enumerate() {
+                    if (keys.edge)(key, record, Some(cut))?.past != Past::None {
+                        hint = (window.first + place) as u32 | Position::SEARCHING;
+                        break;
+                    }
+                }
+                hint
+            }
+            _ => window.at as u32,
+        };
+        page.resident += 1;
+        // the room the fold makes its pieces in, drawn beside what it folds before any is made: a
+        // record's room and the fragments', since the fold gives each record's read back as it passes
+        // it (O168)
+        let reads = window.drew.saturating_add(kept.drew);
+        if let Some(draws) = draws.as_deref_mut() {
+            if let Err(shed) = draws.cover_ahead(0, fold_room_over(window.entries.iter(), &kept.entries)).await {
+                draws.release(reads.saturating_add(parts_held));
+                return Ok(Split::Shed(shed));
+            }
+        }
+        // the overlay's parts over the window and the fragments that meet it, folded a step at a time
+        let archived = window.chain.clone().map(|chain| ChainRead {
+            chain,
+            base: std::mem::take(&mut window.records),
+            fragments: kept.reads,
+        });
+        let room = FoldRoom::new(draws.as_deref_mut(), std::mem::take(&mut window.needs), reads);
+        let made = match (self.pieces)(key, parts, archived, steps, room).await? {
+            Ok(made) => made,
+            Err(shed) => {
+                release(draws.as_deref_mut(), parts_held);
+                return Ok(Split::Shed(shed));
+            }
+        };
+        // the parts went with the fold, and the pieces it made were drawn as it made them
+        release(draws.as_deref_mut(), parts_held);
+        let position = cut.map(|sort| Position {
+            sort,
+            hint,
+            stamp: window.stamp,
+        });
+        Ok(Split::Cut(made.map(into_walked), position, read_bytes))
     }
 
     /// Hand out part of a sorted partition held in memory as its archive's records: the records
@@ -3500,18 +4073,23 @@ impl PendingWalk {
         Ok(Split::Cut(walked, cut, 0))
     }
 
-    /// Hand out part of a sorted partition from its archive: the records past where the page
-    /// before left it, read one at a time until they hold what this page has left, each handed out
-    /// where its read put it, or folded under its fragments (F142)
+    /// Read a window of a sorted partition's archived records for a page that hands it out part way:
+    /// the records past where the page before left it, one at a time, until they hold what this page
+    /// has left, each drawn before it is read and paced as a read alone is (F142)
     ///
     /// A position taken from this archive names the record to read next, and nothing before it is
     /// read. One taken from another, which a merge has since rewritten, is found from its sort key:
-    /// the records are read from the first, each wholly at or before the position passed over.
+    /// the records are read from the first, each wholly at or before the position passed over, and a
+    /// search that reads what the page has left ends the page where it got to (Resolved #385).
+    ///
+    /// Returns the window, an empty one that reaches the partition's end where it has no archive now,
+    /// where the map says its archive moved, or what the page comes to without one: where its search
+    /// got to, or what the budget shed.
     ///
     /// # Arguments
     ///
     /// * `key` - The partition's key
-    /// * `chain` - Where its records are
+    /// * `chain` - Where its records are, none for a partition with no archive
     /// * `resume` - Where the page goes on inside it
     /// * `left` - The bytes the page has left
     /// * `edge` - How its table says where a record ends
@@ -3520,227 +4098,398 @@ impl PendingWalk {
     /// * `draws` - A scan page's draws on its node's scan budget
     /// * `pace` - A scan page's pace through its device
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn split_archived(
-        &mut self,
+    async fn read_window(
+        &self,
         key: u64,
-        mut chain: ChainEntry,
-        resume: Option<Position>,
+        chain: Option<ChainEntry>,
+        resume: Option<&Position>,
         left: u64,
         edge: WalkEdge,
         page: &mut WalkRows,
         steps: &mut Steps,
         mut draws: Option<&mut PageDraws>,
         mut pace: Option<&mut PagePace>,
-    ) -> Result<Split, ServerError> {
-        // nothing is archived without a map
-        let Some(map) = self.archived.inner.as_ref().map(|(map, _)| map.clone()) else {
-            return Ok(Split::Cut(None, None, 0));
+    ) -> Result<WindowRead, ServerError> {
+        // nothing is archived without a map, and a partition with no chain has nothing in one
+        let (Some(map), Some(chain)) = (self.archived.inner.as_ref().map(|(map, _)| map.clone()), chain) else {
+            return Ok(WindowRead::Window(Window::empty()));
         };
-        let after = resume.as_ref().map(|position| &position.sort);
-        // where the page's view says first, then where the map says it moved, a few moves at most
-        'moves: for _ in 0..SPLIT_MOVES {
-            let records: Vec<ArchiveEntry> = chain.base_records().copied().collect();
-            let stamp = chain_stamp(&chain);
-            // the hint names a record of this archive, or of none
-            let hinted = resume.as_ref().map_or(0, |position| (position.hint & !Position::SEARCHING) as usize);
-            let trusted = resume
-                .as_ref()
-                .is_some_and(|position| position.stamp == stamp && hinted <= records.len());
-            // a hint a page left while it still looked for the position is where to look on from,
-            // never the record after the position
-            let found = trusted && resume.as_ref().is_some_and(|position| position.hint & Position::SEARCHING == 0);
-            let mut at = if trusted { hinted } else { 0 };
-            // the bytes of the records passed over looking for the position
-            let mut passed_over = 0u64;
-            let mut window: Vec<RecordBytes> = Vec::new();
-            // where each record of the window lies and what its read holds of the page, which a fold
-            // over them gives back as it passes each (O168)
-            let (mut window_entries, mut window_needs): (Vec<ArchiveEntry>, Vec<u64>) = (Vec::new(), Vec::new());
-            let (mut window_bytes, mut drew) = (0u64, 0u64);
-            let mut straddles = false;
-            let mut last = None;
-            let mut shed = None;
-            while at < records.len() {
-                // the page has what it has left: cut after the last record taken, where a cursor can say so
-                if window_bytes >= left {
-                    if let Some(taken) = window.last() {
-                        let sort = edge(key, taken, None)?.last.filter(|sort| Position::fits(sort.len()));
-                        if sort.is_some() {
-                            last = sort;
-                            break;
-                        }
-                    }
-                }
-                // the record's buffer drawn before it is read (F118)
-                let entry = records[at];
-                let need = record_need(&map, &entry);
-                if let Some(draws) = draws.as_deref_mut() {
-                    if let Err(refused) = draws.cover(need).await {
-                        shed = Some(refused);
+        let after = resume.map(|position| &position.sort);
+        let records: Vec<ArchiveEntry> = chain.base_records().copied().collect();
+        let stamp = chain_stamp(&chain);
+        // the hint names a record of this archive, or of none
+        let hinted = resume.map_or(0, |position| (position.hint & !Position::SEARCHING) as usize);
+        let trusted = resume.is_some_and(|position| position.stamp == stamp && hinted <= records.len());
+        // a hint a page left while it still looked for the position is where to look on from,
+        // never the record after the position
+        let found = trusted && resume.is_some_and(|position| position.hint & Position::SEARCHING == 0);
+        let mut at = if trusted { hinted } else { 0 };
+        // the bytes of the records passed over looking for the position
+        let mut passed_over = 0u64;
+        let mut window: Vec<RecordBytes> = Vec::new();
+        // where each record of the window lies and what its read holds of the page, which a fold
+        // over them gives back as it passes each (O168)
+        let (mut window_entries, mut window_needs): (Vec<ArchiveEntry>, Vec<u64>) = (Vec::new(), Vec::new());
+        let (mut window_bytes, mut drew) = (0u64, 0u64);
+        let mut straddles = false;
+        let mut last = None;
+        let mut shed = None;
+        while at < records.len() {
+            // the page has what it has left: cut after the last record taken, where a cursor can say so
+            if window_bytes >= left {
+                if let Some(taken) = window.last() {
+                    let sort = edge(key, taken, None)?.last.filter(|sort| Position::fits(sort.len()));
+                    if sort.is_some() {
+                        last = sort;
                         break;
                     }
                 }
-                let read = match self.read_one(&map, &entry, page, pace.as_deref_mut()).await {
-                    Ok(read) => read,
-                    // its archive is gone: moved by a pass, pruned, or lost
-                    Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
-                        if let Some(draws) = draws.as_deref_mut() {
-                            draws.release(drew.saturating_add(need));
+            }
+            // the record's buffer drawn before it is read (F118)
+            let entry = records[at];
+            let need = record_need(&map, &entry);
+            if let Some(draws) = draws.as_deref_mut() {
+                if let Err(refused) = draws.cover(need).await {
+                    shed = Some(refused);
+                    break;
+                }
+            }
+            let read = match self.read_one(&map, &entry, page, pace.as_deref_mut()).await {
+                Ok(read) => read,
+                // its archive is gone: moved by a pass, pruned, or lost
+                Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
+                    release(draws.as_deref_mut(), drew.saturating_add(need));
+                    return match map.chain_of(key).await? {
+                        None => Ok(WindowRead::Window(Window::empty())),
+                        Some(now) if now == chain => Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })),
+                        Some(now) => {
+                            page.reprobed += 1;
+                            Ok(WindowRead::Moved(now))
                         }
-                        match map.chain_of(key).await? {
-                            None => return Ok(Split::Cut(None, None, 0)),
-                            Some(now) if now == chain => {
-                                return Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path }));
+                    };
+                }
+                Err(error) => return Err(error),
+            };
+            // found from the sort key alone: a record wholly at or before the position is passed over
+            if !found && window.is_empty() {
+                if let Some(after) = after {
+                    match edge(key, &read, Some(after))?.past {
+                        Past::None => {
+                            release(draws.as_deref_mut(), need);
+                            steps.take(read.len()).await;
+                            at += 1;
+                            passed_over = passed_over.saturating_add(read.len() as u64);
+                            // the search is the page's work as any read is: once it has read what the
+                            // page has left, the page ends where the search got to, and the next page
+                            // looks on from there (Resolved #385)
+                            if passed_over >= left && at < records.len() {
+                                page.passed = page.passed.saturating_add(passed_over);
+                                // truncation cannot happen: a partition is at most a few hundred records
+                                #[allow(clippy::cast_possible_truncation)]
+                                let searching = Position {
+                                    sort: after.clone(),
+                                    hint: at as u32 | Position::SEARCHING,
+                                    stamp,
+                                };
+                                return Ok(WindowRead::Done(Split::Cut(None, Some(searching), passed_over)));
                             }
-                            Some(now) => {
-                                chain = now;
-                                page.reprobed += 1;
-                                continue 'moves;
-                            }
+                            continue;
                         }
-                    }
-                    Err(error) => return Err(error),
-                };
-                // found from the sort key alone: a record wholly at or before the position is passed over
-                if !found && window.is_empty() {
-                    if let Some(after) = after {
-                        match edge(key, &read, Some(after))?.past {
-                            Past::None => {
-                                if let Some(draws) = draws.as_deref_mut() {
-                                    draws.release(need);
-                                }
-                                steps.take(read.len()).await;
-                                at += 1;
-                                passed_over = passed_over.saturating_add(read.len() as u64);
-                                // the search is the page's work as any read is: once it has read
-                                // what the page has left, the page ends where the search got to,
-                                // and the next page looks on from there (Resolved #385)
-                                if passed_over >= left && at < records.len() {
-                                    page.passed = page.passed.saturating_add(passed_over);
-                                    // truncation cannot happen: a partition is at most a few hundred records
-                                    #[allow(clippy::cast_possible_truncation)]
-                                    let searching = Position {
-                                        sort: after.clone(),
-                                        hint: at as u32 | Position::SEARCHING,
-                                        stamp,
-                                    };
-                                    return Ok(Split::Cut(None, Some(searching), passed_over));
-                                }
-                                continue;
-                            }
-                            Past::Some => straddles = true,
-                            Past::All => {}
-                        }
+                        Past::Some => straddles = true,
+                        Past::All => {}
                     }
                 }
-                window_bytes = window_bytes.saturating_add(read.len() as u64);
-                drew = drew.saturating_add(need);
-                window.push(read);
-                window_entries.push(entry);
-                window_needs.push(need);
-                at += 1;
             }
-            // a draw that found no room cuts the partition at what was read, or sheds a page that read none
-            if let Some(refused) = shed {
-                let sort = match window.last() {
-                    Some(taken) => edge(key, taken, None)?.last.filter(|sort| Position::fits(sort.len())),
-                    None => None,
-                };
-                if sort.is_none() {
-                    if let Some(draws) = draws.as_deref_mut() {
-                        draws.release(drew);
-                    }
+            window_bytes = window_bytes.saturating_add(read.len() as u64);
+            drew = drew.saturating_add(need);
+            window.push(read);
+            window_entries.push(entry);
+            window_needs.push(need);
+            at += 1;
+        }
+        // a draw that found no room cuts the partition at what was read, or sheds a page that read none
+        if let Some(refused) = shed {
+            let sort = match window.last() {
+                Some(taken) => edge(key, taken, None)?.last.filter(|sort| Position::fits(sort.len())),
+                None => None,
+            };
+            if sort.is_none() {
+                release(draws.as_deref_mut(), drew);
+                return Ok(WindowRead::Done(Split::Shed(refused)));
+            }
+            last = sort;
+        }
+        let first = at - window.len();
+        let ends = at >= records.len();
+        Ok(WindowRead::Window(Window {
+            chain: Some(chain),
+            stamp,
+            records: window,
+            entries: window_entries,
+            needs: window_needs,
+            bytes: window_bytes,
+            drew,
+            first,
+            at,
+            straddles,
+            last: last.filter(|_| !ends),
+            ends,
+        }))
+    }
+
+    /// Read a window of a sorted partition's archived records, following its archive to where a
+    /// pass moved it a few moves at most (F142)
+    ///
+    /// Returns the window, or what the page comes to without one.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `chain` - Where its records are, none for a partition with no archive
+    /// * `resume` - Where the page goes on inside it
+    /// * `left` - The bytes the page has left
+    /// * `edge` - How its table says where a record ends
+    /// * `page` - The page so far
+    /// * `steps` - The page's steps
+    /// * `draws` - A scan page's draws on its node's scan budget
+    /// * `pace` - A scan page's pace through its device
+    #[allow(clippy::too_many_arguments)]
+    async fn window_following(
+        &self,
+        key: u64,
+        mut chain: Option<ChainEntry>,
+        resume: Option<&Position>,
+        left: u64,
+        edge: WalkEdge,
+        page: &mut WalkRows,
+        steps: &mut Steps,
+        mut draws: Option<&mut PageDraws>,
+        mut pace: Option<&mut PagePace>,
+    ) -> Result<Result<Window, Split>, ServerError> {
+        // where the chain says first, then where the map says it moved
+        for _ in 0..SPLIT_MOVES {
+            match self
+                .read_window(key, chain.take(), resume, left, edge, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
+                .await?
+            {
+                WindowRead::Window(window) => return Ok(Ok(window)),
+                WindowRead::Done(split) => return Ok(Err(split)),
+                WindowRead::Moved(now) => chain = Some(now),
+            }
+        }
+        Err(ServerError::GlommioGeneric(format!(
+            "partition {key:016x} moved under its page more often than a page follows it"
+        )))
+    }
+
+    /// Read the fragments over a sorted partition that may hold a row of a page's window, which
+    /// starts after `after` and ends at `cut`: every fragment, unless its span is known and lies
+    /// wholly outside the window, each drawn and paced as a read alone is, its span learned as it is
+    /// read and kept on the archive map by where it lies, and kept for the fold only if it meets the
+    /// window
+    /// ([O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+    ///
+    /// A fragment lies over every record of its partition, so a page that knew nothing of where its
+    /// rows lie read each one again for every page of the partition.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `chain` - Where its records are
+    /// * `after` - The sort key the window starts after, none for the partition's first row
+    /// * `cut` - The sort key the window ends at, none for the partition's end
+    /// * `keys` - How its table reads its sort keys
+    /// * `page` - The page so far
+    /// * `draws` - A scan page's draws on its node's scan budget
+    /// * `pace` - A scan page's pace through its device
+    #[allow(clippy::too_many_arguments)]
+    async fn window_fragments(
+        &self,
+        key: u64,
+        chain: &ChainEntry,
+        after: Option<&AlignedVec>,
+        cut: Option<&AlignedVec>,
+        keys: SortKeys,
+        page: &mut WalkRows,
+        mut draws: Option<&mut PageDraws>,
+        mut pace: Option<&mut PagePace>,
+    ) -> Result<Fragments, ServerError> {
+        let mut kept = KeptFragments::default();
+        // nothing is archived without a map
+        let Some(map) = self.archived.inner.as_ref().map(|(map, _)| map.clone()) else {
+            return Ok(Fragments::Kept(kept));
+        };
+        for fragment in &chain.fragments {
+            // a fragment whose span an earlier page learned, wholly outside this window, is not read
+            if let Some(span) = map.fragment_span(fragment) {
+                if !span_meets(key, keys.order, &span.first, &span.last, after, cut)? {
+                    continue;
+                }
+            }
+            // its buffer drawn before it is read (F118)
+            let need = record_need(&map, fragment);
+            if let Some(draws) = draws.as_deref_mut() {
+                if let Err(refused) = draws.cover(need).await {
+                    draws.release(kept.drew);
+                    return Ok(Fragments::Shed(refused));
+                }
+            }
+            let read = match self.read_one(&map, fragment, page, pace.as_deref_mut()).await {
+                Ok(read) => read,
+                // moved under the page: read again where the map says it is now
+                Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
+                    release(draws.as_deref_mut(), kept.drew.saturating_add(need));
+                    return match map.chain_of(key).await? {
+                        None => Ok(Fragments::Moved(None)),
+                        Some(now) if now == *chain => {
+                            Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path }))
+                        }
+                        Some(now) => Ok(Fragments::Moved(Some(now))),
+                    };
+                }
+                Err(error) => return Err(error),
+            };
+            kept.bytes = kept.bytes.saturating_add(read.len() as u64);
+            // its span, kept by where it lies, so a later page reads it only where it meets that page's
+            // window; a fragment of no row lays nothing over any
+            let meets = match (keys.span)(key, &read)? {
+                Some((first, last)) => {
+                    let meets = span_meets(key, keys.order, &first, &last, after, cut)?;
+                    map.remember_fragment_span(fragment, first, last);
+                    meets
+                }
+                None => false,
+            };
+            if meets {
+                kept.drew = kept.drew.saturating_add(need);
+                kept.reads.push(read);
+                kept.entries.push(*fragment);
+            } else {
+                release(draws.as_deref_mut(), need);
+            }
+        }
+        Ok(Fragments::Kept(kept))
+    }
+
+    /// Hand out part of a sorted partition from its archive: a window of its records past where the
+    /// page before left it, read one at a time until they hold what this page has left, each handed
+    /// out where its read put it, or folded under the fragments that meet the window (F142, O172)
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `chain` - Where its records are
+    /// * `resume` - Where the page goes on inside it
+    /// * `left` - The bytes the page has left
+    /// * `keys` - How its table reads its sort keys
+    /// * `page` - The page so far
+    /// * `steps` - The page's steps
+    /// * `draws` - A scan page's draws on its node's scan budget
+    /// * `pace` - A scan page's pace through its device
+    #[allow(clippy::too_many_arguments)]
+    async fn split_archived(
+        &mut self,
+        key: u64,
+        chain: ChainEntry,
+        resume: Option<Position>,
+        left: u64,
+        keys: SortKeys,
+        page: &mut WalkRows,
+        steps: &mut Steps,
+        mut draws: Option<&mut PageDraws>,
+        mut pace: Option<&mut PagePace>,
+    ) -> Result<Split, ServerError> {
+        let after = resume.as_ref().map(|position| position.sort.clone());
+        // where the page's view says first, then where the map says a fragment moved
+        let mut chain = Some(chain);
+        for _ in 0..SPLIT_MOVES {
+            let window = match self
+                .window_following(key, chain.take(), resume.as_ref(), left, keys.edge, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
+                .await?
+            {
+                Ok(window) => window,
+                Err(split) => return Ok(split),
+            };
+            // gone since the page's view: nothing of it is left to hand out
+            let Some(read_chain) = window.chain.clone() else {
+                return Ok(Split::Cut(None, None, 0));
+            };
+            // the window ends at its last record's last key, unless it reaches the partition's end
+            let cut = if window.ends { None } else { window.last.clone() };
+            // and only the fragments that meet it are read and folded over it
+            let kept = match self
+                .window_fragments(key, &read_chain, after.as_ref(), cut.as_ref(), keys, page, draws.as_deref_mut(), pace.as_deref_mut())
+                .await?
+            {
+                Fragments::Kept(kept) => kept,
+                Fragments::Shed(refused) => {
+                    release(draws.as_deref_mut(), window.drew);
                     return Ok(Split::Shed(refused));
                 }
-                last = sort;
-            }
-            let ends = at >= records.len();
-            if window.is_empty() && chain.fragments.is_empty() {
-                return Ok(Split::Cut(None, None, 0));
+                Fragments::Moved(None) => {
+                    release(draws.as_deref_mut(), window.drew);
+                    return Ok(Split::Cut(None, None, 0));
+                }
+                Fragments::Moved(Some(now)) => {
+                    release(draws.as_deref_mut(), window.drew);
+                    page.reprobed += 1;
+                    chain = Some(now);
+                    continue;
+                }
+            };
+            let read_bytes = window.bytes.saturating_add(kept.bytes);
+            // nothing past the position, from its records or its fragments
+            if window.records.is_empty() && kept.reads.is_empty() {
+                return Ok(Split::Cut(None, None, read_bytes));
             }
             page.archived += 1;
-            let mut read_bytes = window_bytes;
-            // fragments lie over every record, and a record the position lies in holds rows before
-            // it: both are folded, a step at a time, into pieces of the page's own
-            let walked = if !chain.fragments.is_empty() || straddles {
-                let mut fragments = Vec::with_capacity(chain.fragments.len());
-                for fragment in chain.fragments.clone() {
-                    let need = record_need(&map, &fragment);
-                    if let Some(draws) = draws.as_deref_mut() {
-                        if let Err(refused) = draws.cover(need).await {
-                            draws.release(drew);
-                            return Ok(Split::Shed(refused));
-                        }
-                    }
-                    drew = drew.saturating_add(need);
-                    match self.read_one(&map, &fragment, page, pace.as_deref_mut()).await {
-                        Ok(read) => {
-                            read_bytes = read_bytes.saturating_add(read.len() as u64);
-                            fragments.push(read);
-                        }
-                        // moved under the page: read again where the map says it is now
-                        Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
-                            if let Some(draws) = draws.as_deref_mut() {
-                                draws.release(drew);
-                            }
-                            match map.chain_of(key).await? {
-                                None => return Ok(Split::Cut(None, None, 0)),
-                                Some(now) if now == chain => {
-                                    return Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path }));
-                                }
-                                Some(now) => {
-                                    chain = now;
-                                    page.reprobed += 1;
-                                    page.archived -= 1;
-                                    continue 'moves;
-                                }
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                // the room the fold makes its pieces in, drawn beside what it folds before any is
-                // made: a record's room and the fragments', never a copy of the window, since the fold
-                // gives each record's read back once it has read past it (O168)
+            // fragments that meet the window, and a record the position lies in, which holds rows before
+            // it, are folded a step at a time into pieces of the page's own; anything else is handed out
+            // as it lies
+            let walked = if !kept.reads.is_empty() || window.straddles {
+                // the room the fold makes its pieces in, drawn beside what it folds before any is made: a
+                // record's room and the fragments', never a copy of the window, since the fold gives each
+                // record's read back once it has read past it (O168)
+                let reads = window.drew.saturating_add(kept.drew);
                 if let Some(draws) = draws.as_deref_mut() {
-                    if let Err(refused) = draws.cover_ahead(0, fold_room_over(window_entries.iter(), &chain.fragments)).await {
-                        draws.release(drew);
+                    if let Err(refused) = draws.cover_ahead(0, fold_room_over(window.entries.iter(), &kept.entries)).await {
+                        draws.release(reads);
                         return Ok(Split::Shed(refused));
                     }
                 }
                 let part = WalkPart {
                     rows: None,
                     overlay: true,
-                    after: after.cloned(),
+                    after: after.clone(),
                     // nothing past the window's last record is this page's, a fragment's rows included
-                    last: if ends { None } else { last.clone() },
+                    last: cut.clone(),
                 };
                 let read = ChainRead {
-                    chain: chain.clone(),
-                    base: window,
-                    fragments,
+                    chain: read_chain,
+                    base: window.records,
+                    fragments: kept.reads,
                 };
                 // the records' reads given back as the fold passes them, and its pieces drawn as it
                 // makes them, so nothing is held for a partition no row of which lived
-                let room = FoldRoom::new(draws.as_deref_mut(), window_needs, drew);
+                let room = FoldRoom::new(draws.as_deref_mut(), window.needs, reads);
                 match (self.pieces)(key, vec![part], Some(read), steps, room).await? {
                     Ok(made) => made.map(into_walked),
                     Err(refused) => return Ok(Split::Shed(refused)),
                 }
             } else {
-                match self.fold_apart(key, window, steps, draws.as_deref_mut()).await? {
+                match self.fold_apart(key, window.records, steps, draws.as_deref_mut()).await? {
                     Ok(walked) => walked,
                     Err(refused) => return Ok(Split::Shed(refused)),
                 }
             };
             // truncation cannot happen: a partition is at most a few hundred records
             #[allow(clippy::cast_possible_truncation)]
-            let cut = last.filter(|_| !ends).map(|sort| Position {
+            let position = cut.map(|sort| Position {
                 sort,
-                hint: at as u32,
-                stamp,
+                hint: window.at as u32,
+                stamp: window.stamp,
             });
-            return Ok(Split::Cut(walked, cut, read_bytes));
+            return Ok(Split::Cut(walked, position, read_bytes));
         }
         Err(ServerError::GlommioGeneric(format!(
             "partition {key:016x} moved under its page more often than a page follows it"
@@ -5076,4 +5825,108 @@ pub fn aligned(bytes: &[u8]) -> AlignedVec {
     let mut aligned = AlignedVec::with_capacity(bytes.len());
     aligned.extend_from_slice(bytes);
     aligned
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::{clamp_parts, span_meets, WalkPart};
+    use crate::server::ServerError;
+    use rkyv::util::AlignedVec;
+    use std::cmp::Ordering;
+
+    /// A sort key of these tests: a u64 in big-endian bytes, which order as the integer does
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The key
+    fn sort(at: u64) -> AlignedVec {
+        let mut bytes = AlignedVec::with_capacity(8);
+        bytes.extend_from_slice(&at.to_be_bytes());
+        bytes
+    }
+
+    /// The order of two of these tests' sort keys, as a table's `WalkOrder` says it
+    ///
+    /// # Arguments
+    ///
+    /// * `_key` - The partition key, for an error
+    /// * `left` - One key
+    /// * `right` - The other
+    fn order(_key: u64, left: &[u8], right: &[u8]) -> Result<Ordering, ServerError> {
+        // big-endian bytes order as their integers
+        Ok(left.cmp(right))
+    }
+
+    /// A part of a planned partition: rows of some bytes between two keys
+    ///
+    /// # Arguments
+    ///
+    /// * `after` - The key it starts after, none for the partition's first row
+    /// * `last` - The key it ends at, none for the partition's end
+    /// * `bytes` - The bytes its rows take
+    fn part(after: Option<u64>, last: Option<u64>, bytes: usize) -> WalkPart {
+        let mut rows = AlignedVec::with_capacity(bytes);
+        rows.extend_from_slice(&vec![0u8; bytes]);
+        WalkPart {
+            rows: Some(rows),
+            overlay: true,
+            after: after.map(sort),
+            last: last.map(sort),
+        }
+    }
+
+    /// The bounds of some parts, as keys, for an assertion
+    ///
+    /// # Arguments
+    ///
+    /// * `parts` - The parts
+    fn bounds(parts: &[WalkPart]) -> Vec<(Option<u64>, Option<u64>)> {
+        let key = |bytes: &AlignedVec| u64::from_be_bytes(bytes.as_slice().try_into().expect("eight bytes"));
+        parts
+            .iter()
+            .map(|part| (part.after.as_ref().map(key), part.last.as_ref().map(key)))
+            .collect()
+    }
+
+    /// Parts clamped at a cut keep only rows at or before it: a part that starts at or past it is
+    /// dropped and its bytes said, the one it lies in ends at it, the parts before it are left alone,
+    /// and parts sharing one cursor, a partition's records shared, each end at it
+    /// ([O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+    #[test]
+    fn parts_clamped_at_a_cut_keep_only_rows_at_or_before_it() -> Result<(), ServerError> {
+        // contiguous pieces, the cut inside the second
+        let mut parts = vec![part(Some(10), Some(20), 100), part(Some(20), Some(30), 200), part(Some(30), None, 400)];
+        let dropped = clamp_parts(7, &mut parts, &sort(25), order)?;
+        assert_eq!(dropped, 400);
+        assert_eq!(bounds(&parts), vec![(Some(10), Some(20)), (Some(20), Some(25))]);
+        // a cut at a part's own end leaves it, and drops the part that starts there
+        let mut parts = vec![part(None, Some(20), 100), part(Some(20), None, 200)];
+        let dropped = clamp_parts(7, &mut parts, &sort(20), order)?;
+        assert_eq!(dropped, 200);
+        assert_eq!(bounds(&parts), vec![(None, Some(20))]);
+        // records shared under one cursor each end at the cut, none dropped
+        let mut parts = vec![part(Some(5), None, 10), part(Some(5), None, 20), part(Some(5), None, 30)];
+        let dropped = clamp_parts(7, &mut parts, &sort(9), order)?;
+        assert_eq!(dropped, 0);
+        assert_eq!(bounds(&parts), vec![(Some(5), Some(9)); 3]);
+        Ok(())
+    }
+
+    /// A fragment meets a window only where its keys reach past the window's start and begin at or
+    /// before its end, either bound open (O172)
+    #[test]
+    fn a_fragment_meets_a_window_only_where_its_keys_do() -> Result<(), ServerError> {
+        // the window (10, 20]
+        let (after, cut) = (Some(sort(10)), Some(sort(20)));
+        let meets = |first: u64, last: u64| span_meets(7, order, &sort(first), &sort(last), after.as_ref(), cut.as_ref());
+        assert!(!meets(1, 10)?, "wholly at or before the window's start");
+        assert!(meets(1, 11)?, "reaching into it");
+        assert!(meets(12, 18)?, "inside it");
+        assert!(meets(20, 40)?, "starting at its end");
+        assert!(!meets(21, 40)?, "wholly past it");
+        // a window from the partition's first row, or to its end
+        assert!(span_meets(7, order, &sort(1), &sort(2), None, cut.as_ref())?);
+        assert!(span_meets(7, order, &sort(30), &sort(40), after.as_ref(), None)?);
+        Ok(())
+    }
 }

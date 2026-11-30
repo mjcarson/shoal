@@ -566,7 +566,7 @@ impl PendingWalk {
             if self.bounds.cut && !shadowed && matches!(ahead.state, ReadState::Unplanned) {
                 let partition_bytes = chain_bytes(&ahead.chain);
                 let resumed = self.bounds.resume.is_some() && key == self.bounds.start;
-                let oversize = self.edge.is_some()
+                let oversize = self.sort_keys.is_some()
                     && !ahead.chain.is_single()
                     && partition_bytes > self.bounds.max_bytes;
                 let unfit = (count > 0 || bytes > 0)

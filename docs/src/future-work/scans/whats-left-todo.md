@@ -320,7 +320,10 @@ a sorted partition that fits no page out part way, cut after a record of its arc
 in memory. Its answer's position is the last sort key handed out, and the next page goes on from that
 row, each record read once. [O172](../../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page),
 found building it, is drawn under *Found on the way, any time*: a partition under a resident overlay,
-or fragments, still reads more than its page. It is optional and before no gate.
+or fragments, still reads more than its page. It is optional and before no gate. It was applied on
+2026-11-30: such a page reads a window of its archive with the overlay's rows within it, and only the fragments
+that meet the window; building it found [item 476](../../appendix/resolved/overlay-judged-with-its-archive.md),
+an overlay judged by its rows alone, fixed with it.
 
 **The answer in rows is built** the same day ([F143](../../features/scan-rows.md)), its box green: a
 page's rows held to the scan's filter and built as its projection on the shard, in chunks of a get's

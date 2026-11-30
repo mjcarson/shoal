@@ -641,11 +641,62 @@ nodes:
           after: 0.6056
   - id: "O172"
     title: "O172 A split partition under an overlay reads more than its page"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page"]
     description:
       why: "A sorted partition handed out part way still reads every archived record a page while an overlay lies over it, and every fragment over it a page, whatever its page's window."
       what: "A page inside such a partition reads only its window's records and the fragments that overlap them, overlay or not."
+      details: "Decided with the user (2026-11-30): fragments' key spans kept in a bounded cache on each table's archive map by where each lies, never persisted; a page under an overlay may hold up to twice its bytes; the benchmark is the counts the tests assert. Found item 476 on the way, an overlay judged by its resident rows alone."
+    acceptance:
+      - integration: { text: "A scan in small pages reads an archived partition under a dense resident overlay about once, each row handed out once with its newest value", test: "shoal/tests/scan_pages.rs::a_partition_under_a_dense_overlay_reads_its_archive_about_once", status: met }
+      - integration: { text: "A scan in small pages of a partition with fragments past its base reads its base once and each fragment at most twice, never once a page", test: "shoal/tests/scan_pages.rs::a_split_partition_reads_only_the_fragments_over_its_window", status: met }
+      - integration: { text: "A page cut inside a partition under an overlay holds at most twice its bytes and a record and a step", test: "shoal/tests/scan_pages.rs::a_split_partition_holds_through_writes_and_a_restart", status: met }
+      - unit: { text: "Parts clamped at a cut keep only rows at or before it, and a fragment span cache stays within its bounds", test: "shoal-core/src/server/tables/walk.rs::split_tests::parts_clamped_at_a_cut_keep_only_rows_at_or_before_it", status: met }
+      - perf: { text: "A scan in pages of 64 KiB of a partition under a dense overlay reads at most 1.1 times its archive (overlay-archive-reads)", metric: overlay-archive-reads, at-most: 1.1 }
+    performance:
+      labels: ["0dc758a5", "O172"]
+      note: "`scan_pages.rs`' rows in process on europa (2026-11-30): one shard, records of at most 64 KiB, the big group of 600 kibibyte rows archived across a start; the test binary of 0dc758a5 with the new rows against O172's. Bytes read are what the scan's reads took of their device's pace, over what a scan of whole pages read of the same table. A count, so one run each."
+      metrics:
+        - name: "A row in four written again, pages of 64 KiB: archive bytes read over the archive's"
+          key: overlay-archive-reads
+          better: lower
+          before: 1.887
+          after: 1.0
+        - name: "Two fragments past its base, pages of 128 KiB, a node's first such scan: bytes read over the archive's"
+          key: fragment-archive-reads
+          better: lower
+          before: 1.317
+          after: 1.106
+        - name: "The same once the fragments' spans are known"
+          key: fragment-archive-reads-known
+          better: lower
+          before: 1.317
+          after: 1.0
+        - name: "Ten rows past its end, pages of 128 KiB: the largest page, KiB"
+          key: overlay-largest-page-kib
+          unit: KiB
+          better: lower
+          before: 632.0
+          after: 188.6
+  - id: "I476"
+    title: "Item 476: a client's scan hands out whole, or refuses, a large partition under an overlay"
+    status: done
+    docs: ["../../../appendix/resolved/overlay-judged-with-its-archive.md"]
+    description:
+      why: "A scan page judged a planned overlay by its resident rows alone, so a large archived partition with a few rows over it was read whole and handed out in one page past its bytes, or refused ResponseTooLarge past half the scan budget."
+      what: "A planned overlay is judged by its rows and its archive together, so such a partition is cut across pages by its archive's records and never refused for its size."
+      details: "Found reading O172's code (2026-11-30) and fixed in the same node."
+    acceptance:
+      - integration: { text: "A small overlay over a large archived partition is cut by its archive's records, every row once and no page past twice its bytes", test: "shoal/tests/scan_pages.rs::a_partition_under_a_small_overlay_is_cut_by_its_archive", status: met }
+      - integration: { text: "A partition under an overlay past half the scan budget is served in pages, never refused for its size", test: "shoal/tests/scan_pages.rs::a_partition_under_an_overlay_past_half_the_budget_is_served", status: met }
+  - id: "I477"
+    title: "Item 477: a scan at One reads nothing from a copy its row never waited for"
+    docs: ["../../../appendix/known-issues.md#477-a-scan-at-one-reads-nothing-from-a-copy-its-row-never-waited-for-under-the-workspaces-load"]
+    description:
+      why: "Under the workspace's load `a_scan_at_one_never_shows_an_uncommitted_write`'s scan from any copy read no note at all, an assertion of what a scan answered, which passes alone; its row waits for the first note on node two alone."
+      what: "The row waits for its first note on every copy before it cuts the leader's appends, or a defect in the scan's dealing at `One` is found and fixed."
+      details: "Found by O172's workspace run (2026-11-30). Not O172's code, since `Note` is an unsorted table that no page cuts."
   - id: "I377"
     title: "Item 377: a resident row past half the scan budget refused"
     docs: ["../../../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name"]

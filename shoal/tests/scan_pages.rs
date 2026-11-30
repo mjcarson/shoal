@@ -367,6 +367,9 @@ fn items_of(pages: &[Paged]) -> Vec<Item> {
 
 /// Wait until a table's rows have all left memory, so a scan reads them from their archives
 ///
+/// It looks in pages of 128 KiB, which a node whose scan budget is a mebibyte holds as readily as
+/// one at the default does.
+///
 /// # Arguments
 ///
 /// * `pool` - The node
@@ -374,7 +377,9 @@ fn items_of(pages: &[Paged]) -> Vec<Item> {
 fn until_archived(pool: &ShoalPool<PageDb>, table: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let (_, pages) = scan_whole(pool, Scan::of(table));
+        let mut scan = Scan::of(table);
+        scan.answer_bytes = 128 << 10;
+        let (_, pages) = scan_whole(pool, scan);
         let from_memory: u64 = pages.iter().map(|paged| paged.read.from_memory).sum();
         if from_memory == 0 {
             return;
@@ -975,8 +980,11 @@ async fn a_split_partition_holds_through_writes_and_a_restart() -> Result<(), Te
     // written while it stands there: rows deleted behind it and ahead of it, and rows added ahead
     delete_wide(&client, &[0, 1, reached, 580, 581, 582]).await?;
     insert_entries(&client, &(1000..1010).map(wide).collect::<Vec<Entry>>()).await?;
-    // the scan goes on over its archive with those changes resident over it
-    scan_some(&pool, &mut scan, &mut rows, 2);
+    // the scan goes on over its archive with those changes resident over it, each page a window of
+    // its records with the overlay's rows within it, never the rest of the partition at once (O172)
+    for paged in scan_some(&pool, &mut scan, &mut rows, 2) {
+        assert!(paged.read.bytes <= overlaid_bound(64 << 10), "an overlaid page of {} bytes", paged.read.bytes);
+    }
     // and through a restart, which merges them into an archive written anew
     pool.exit()?;
     drop(client);
@@ -989,6 +997,270 @@ async fn a_split_partition_holds_through_writes_and_a_restart() -> Result<(), Te
         .chain(1000..1010)
         .collect();
     check_groups(&rows, &expected);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// The most bytes a page cut inside a partition under an overlay may hold: twice its bytes, a record
+/// and a step, since its window of records takes what the page has left and so do the overlay's rows
+/// within it
+/// ([O172](../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+///
+/// # Arguments
+///
+/// * `page` - The bytes the page asked for
+fn overlaid_bound(page: u64) -> u64 {
+    // the window and the overlay's rows each past what the page had left by a record or a step
+    2 * page + (66 << 10) + (64 << 10)
+}
+
+/// The bytes every device's pace has given scans' reads since the node started, in the whole blocks
+/// each read took: what a scan read of its archives, an overlay's archive among them, which a page's
+/// `from_archives` does not count when an overlay's fold read it
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn paced_bytes(pool: &ShoalPool<PageDb>) -> u64 {
+    // a scan's read takes its bytes from its device's pace before it is issued (F119)
+    pool.scan_paces()
+        .iter()
+        .map(|pace| pace.idle_bytes().saturating_add(pace.trickled_bytes()))
+        .sum()
+}
+
+/// What a scan of whole pages reads of a table's archives, by its device's pace
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `table` - The table
+fn read_whole(pool: &ShoalPool<PageDb>, table: &str) -> u64 {
+    // every page of the table in one go, and the bytes its reads took
+    let before = paced_bytes(pool);
+    scan_whole(pool, Scan::of(table));
+    paced_bytes(pool) - before
+}
+
+/// Write the big group and the small ones, and start the node again so all of it is archived and
+/// nothing of it is resident
+///
+/// Returns the client and the node.
+///
+/// # Arguments
+///
+/// * `conf` - The node's conf
+async fn archived_groups(conf: &Conf) -> Result<(Shoal<PageDbClient>, ShoalPool<PageDb>), TestError> {
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    write_groups(&client).await?;
+    // a start compacts every log, and the loop evicts what it archived
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    until_archived(&pool, "Entry");
+    Ok((client, pool))
+}
+
+/// Scan the sorted table to its end, every page held and refused nothing, and return its pages
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `scan` - The scan
+/// * `rows` - Every row the scan has handed out so far, by group
+fn scan_unrefused(pool: &ShoalPool<PageDb>, scan: &mut Scan, rows: &mut BTreeMap<u64, Vec<u64>>) -> Vec<Paged> {
+    let mut pages = Vec::new();
+    while !scan.done() {
+        let paged = scan.page(pool);
+        // a refused tablet would leave the scan with rows it never handed out
+        assert!(paged.read.refusals.is_empty(), "a page was refused: {:?}", paged.read.refusals);
+        held(&paged);
+        take_rows(&paged, rows);
+        pages.push(paged);
+        assert!(pages.len() < 10_000, "the scan never ended");
+    }
+    pages
+}
+
+/// A row of the big group written again over its archive, its body told apart from the first
+///
+/// # Arguments
+///
+/// * `seq` - The row's place in the group
+fn rewritten(seq: u64) -> Entry {
+    Entry {
+        group: BIG,
+        seq,
+        body: format!("{seq:08} again {}", "r".repeat(1000)),
+    }
+}
+
+/// A sorted partition archived past a page with a few rows written over it since, a small overlay of
+/// a large archive, is cut across pages by its archive's records: no page holds the whole partition
+/// past its bytes, and the archive is read about once
+/// ([item 476](../../docs/src/appendix/resolved/overlay-judged-with-its-archive.md))
+#[tokio::test]
+async fn a_partition_under_a_small_overlay_is_cut_by_its_archive() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = split_conf(&temp_dir);
+    let (client, pool) = archived_groups(&conf).await?;
+    // what its archive holds, read once by a scan of whole pages
+    let archived = read_whole(&pool, "Entry");
+    // ten rows past its last, resident over its archive until the next start merges them
+    insert_entries(&client, &(1000..1010).map(wide).collect::<Vec<Entry>>()).await?;
+    // pages of 128 KiB, every row once, the ten new ones last
+    let mut rows = BTreeMap::new();
+    let mut scan = Scan::of("Entry");
+    scan.answer_bytes = 128 << 10;
+    let before = paced_bytes(&pool);
+    let pages = scan_unrefused(&pool, &mut scan, &mut rows);
+    let read = paced_bytes(&pool) - before;
+    check_groups(&rows, &(0..BIG_ROWS).chain(1000..1010).collect::<Vec<u64>>());
+    // cut across pages by its archive, none of them past twice its bytes
+    let cut = pages.iter().filter(|paged| !paged.read.position.is_empty()).count();
+    let largest = pages.iter().map(|paged| paged.read.bytes).max().unwrap_or(0);
+    eprintln!("small overlay: {} pages, {cut} cut, largest {largest}, read {read} of {archived}", pages.len());
+    assert!(cut >= 3, "600 KiB under an overlay in pages of 128 KiB was cut {cut} times");
+    assert!(largest <= overlaid_bound(128 << 10), "a page of {largest} bytes");
+    // and its archive read about once, never again for every page
+    assert!(read <= archived + (2 * 66 << 10), "{read} bytes read of an archive of {archived}");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A sorted partition under an overlay whose archive is past half the node's scan budget is served in
+/// pages, never refused for its size
+/// ([item 476](../../docs/src/appendix/resolved/overlay-judged-with-its-archive.md))
+///
+/// Judged by its resident rows alone, it was read whole with the fold's copy beside it, which the
+/// budget could never hold, so the scan was refused `ResponseTooLarge` until a merge took the overlay
+/// in and the loop evicted it.
+#[tokio::test]
+async fn a_partition_under_an_overlay_past_half_the_budget_is_served() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // a budget of 1 MiB, under twice the big group's 600 KiB, its floor held under it by a smaller frame
+    let mut conf = split_conf(&temp_dir);
+    conf.resources.scan_memory = Some(1 << 20);
+    conf.networking.max_frame_bytes = 768 << 10;
+    let (client, pool) = archived_groups(&conf).await?;
+    // a few rows over it since, an overlay of its archive
+    insert_entries(&client, &(1000..1004).map(wide).collect::<Vec<Entry>>()).await?;
+    // served in pages of 128 KiB, every row once
+    let mut rows = BTreeMap::new();
+    let mut scan = Scan::of("Entry");
+    scan.answer_bytes = 128 << 10;
+    let pages = scan_unrefused(&pool, &mut scan, &mut rows).len();
+    check_groups(&rows, &(0..BIG_ROWS).chain(1000..1004).collect::<Vec<u64>>());
+    // and every draw given back once the pages' answers are let go
+    let budget = pool.scan_budget();
+    eprintln!("past half the budget: {pages} pages, peak {} of {}", budget.peak(), budget.limit());
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A sorted partition handed out part way under an overlay that spans it, a row in four written again
+/// over its archive, reads its archive about once across the scan: each page reads a window of its
+/// records and lays the overlay's rows within it over them, never the whole archive
+/// ([O172](../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+#[tokio::test]
+async fn a_partition_under_a_dense_overlay_reads_its_archive_about_once() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = split_conf(&temp_dir);
+    let (client, pool) = archived_groups(&conf).await?;
+    // what its archive holds, read once by a scan of whole pages
+    let archived = read_whole(&pool, "Entry");
+    // a row in four written again, resident over the archive until the next start merges them
+    let again: Vec<u64> = (0..BIG_ROWS).filter(|seq| seq % 4 == 1).collect();
+    insert_entries(&client, &again.iter().map(|seq| rewritten(*seq)).collect::<Vec<Entry>>()).await?;
+    // pages of 64 KiB, every row once
+    let mut scan = small_pages();
+    let mut pages = Vec::new();
+    let mut bodies: BTreeMap<u64, String> = BTreeMap::new();
+    let before = paced_bytes(&pool);
+    let mut rows = BTreeMap::new();
+    while !scan.done() {
+        let paged = scan.page(&pool);
+        assert!(paged.read.refusals.is_empty(), "a page was refused: {:?}", paged.read.refusals);
+        held(&paged);
+        take_rows(&paged, &mut rows);
+        // each of the big group's rows with the value written last
+        for partition in &paged.read.partitions {
+            for row in walked_rows::<Entry>(partition).expect("a group reads back") {
+                if row.group == BIG {
+                    assert!(bodies.insert(row.seq, row.body).is_none(), "row {} handed out twice", row.seq);
+                }
+            }
+        }
+        pages.push(paged);
+        assert!(pages.len() < 10_000, "the scan never ended");
+    }
+    let read = paced_bytes(&pool) - before;
+    check_groups(&rows, &(0..BIG_ROWS).collect::<Vec<u64>>());
+    for seq in 0..BIG_ROWS {
+        let expected = if seq % 4 == 1 { rewritten(seq).body } else { wide(seq).body };
+        assert_eq!(bodies.get(&seq), Some(&expected), "row {seq} handed out with another value");
+    }
+    // cut across pages, none past twice its bytes, and the archive read about once
+    let cut = pages.iter().filter(|paged| !paged.read.position.is_empty()).count();
+    let largest = pages.iter().map(|paged| paged.read.bytes).max().unwrap_or(0);
+    eprintln!("dense overlay: {} pages, {cut} cut, largest {largest}, read {read} of {archived}", pages.len());
+    assert!(cut >= 5, "600 KiB under an overlay in pages of 64 KiB was cut {cut} times");
+    assert!(largest <= overlaid_bound(64 << 10), "a page of {largest} bytes");
+    assert!(read <= archived + (4 * 66 << 10), "{read} bytes read of an archive of {archived}");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A sorted partition handed out part way with fragments over it reads only the fragments over each
+/// page's window once it knows where each lies: two fragments of rows past its base are read by the
+/// first page and the last, never by every page between
+/// ([O172](../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
+#[tokio::test]
+async fn a_split_partition_reads_only_the_fragments_over_its_window() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = split_conf(&temp_dir);
+    let (mut client, mut pool) = archived_groups(&conf).await?;
+    // what its base holds, read once by a scan of whole pages
+    let base = read_whole(&pool, "Entry");
+    // two runs of rows past its last, each merged by a start into a fragment over its base
+    for run in 0..2u64 {
+        let seqs = (2000 + run * 40)..(2040 + run * 40);
+        insert_entries(&client, &seqs.map(wide).collect::<Vec<Entry>>()).await?;
+        pool.exit()?;
+        drop(client);
+        (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    }
+    until_archived(&pool, "Entry");
+    // the archive with its fragments, read once by a scan of whole pages, holds both
+    let archived = read_whole(&pool, "Entry");
+    assert!(archived >= base + (60 << 10), "no fragments were written: {archived} bytes against {base}");
+    // pages of 128 KiB, every row once, the fragments' rows last
+    let mut rows = BTreeMap::new();
+    let mut scan = Scan::of("Entry");
+    scan.answer_bytes = 128 << 10;
+    let before = paced_bytes(&pool);
+    let pages = scan_unrefused(&pool, &mut scan, &mut rows);
+    let read = paced_bytes(&pool) - before;
+    check_groups(&rows, &(0..BIG_ROWS).chain(2000..2080).collect::<Vec<u64>>());
+    let cut = pages.iter().filter(|paged| !paged.read.position.is_empty()).count();
+    let fragments = archived - base;
+    eprintln!("fragments: {} pages, {cut} cut, read {read} of {archived}, {fragments} fragments", pages.len());
+    assert!(cut >= 3, "the partition in pages of 128 KiB was cut {cut} times");
+    // the base read once and each fragment twice at most, never once a page
+    assert!(
+        read <= archived + fragments + (2 * 66 << 10),
+        "{read} bytes read of an archive of {archived}, {fragments} of them fragments"
+    );
     pool.exit()?;
     drop(client);
     Ok(())

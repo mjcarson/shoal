@@ -1800,6 +1800,14 @@ cargo test -p shoal --test scan_rows a_filter_that_keeps_nothing_still_moves_its
 cargo test -p shoal --test scan_frames a_page_given_up_for_no_progress_is_answered_a_timeout
 cargo test -p shoal --test scans a_callers_pause_is_not_counted_against_a_scans_patience
 cargo test -p shoal --test scan_pages a_search_for_a_position_is_held_to_its_pages_work
+# a page cut inside a sorted partition under an overlay reads a window of its archive and the overlay's rows within it, its
+# chain taken again after the overlay's last step, and only the fragments that meet the window, their spans kept on the map
+# by where each lies (O172); a planned overlay is judged by its rows and its archive together (Resolved #476). Each row
+# prints its pages, cuts, largest page and the bytes its reads took of the pace under `--nocapture`
+cargo test -p shoal --test scan_pages -- --nocapture a_partition_under_a_small_overlay_is_cut_by_its_archive \
+    a_partition_under_an_overlay_past_half_the_budget_is_served a_partition_under_a_dense_overlay_reads_its_archive_about_once \
+    a_split_partition_reads_only_the_fragments_over_its_window
+cargo test -p shoal-core --lib -- split_tests fragment_span_tests
 # M24's query path before and after on a Zen1 host (2026-11-12): the reference cell, the same cell reading alone and the
 # storage-free control, each side a znver1 `shoal-workload` in a worktree of its own built one after the other, copied
 # to the host as `before` and `after` beside m24-ab-host.sh as host.sh and o156-conf.yml as conf.yml, and run in a user
@@ -3560,7 +3568,11 @@ go through `shoal`.**
   its first is taken whole or left, never cut, none starts past the copy's deadline**, a continued partition is asked
   alone, and **a step its rows allowance ended teaches however few rows it took** (`EncodeTook::held_by_rows`). And
   **every piece of an
-  overlay folded over its archive as the map holds it after the last step, never before any piece's**. Since
+  overlay folded over its archive as the map holds it after the last step, never before any piece's**; since
+  [O172](docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page)
+  a page cut inside an overlaid partition reads a window of its archive before the later steps, so **its chain is
+  taken again after the last step and the window read again if it moved**, and **an overlay's parts are clamped at
+  the page's cut before they are folded**; a fragment's span is kept on its map by where the fragment lies alone. Since
   [F127](docs/src/features/folds-in-steps.md) **a fold of a scan's page yields after every 64 KiB of rows**, a partition
   handed out in pieces (`WalkedPartition::more`: **a reader of a sorted walked partition reads every piece**), and **a
   page's copy is checked before what its reads found**, so a page read across an install quarantines nothing.

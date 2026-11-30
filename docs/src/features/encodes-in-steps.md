@@ -64,7 +64,10 @@ to be waited for, so a test can change a copy under a page whose steps it holds.
   archive state from its own step or later. A state after every step is later than each piece's, so
   a tombstone a merge swept between two steps leaves no deleted row behind it, and the rest of a
   partition evicted between them is its archive as the map holds it now, at least as new as its
-  resident copy was (W5's first fact). One read serves every piece.
+  resident copy was (W5's first fact). One read serves every piece. Since [O172](../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page) a page cut inside an
+  overlaid partition reads a window of its archive after the overlay's first step and before the rest, so the
+  window's end bounds them; it takes the partition's chain again after the last step and reads the window again
+  if it moved, which leaves the archive folded the map's after every step.
 - **A step bounded by the partition's own count.** The step cannot know a row's encoded size before it
   encodes it; the count the table charges memory by (a row's heap, its key's and its slot of a node)
   is known, and over-counts what the row encodes to, so a piece is at most a step and one row.
@@ -133,8 +136,9 @@ to be waited for, so a test can change a copy under a page whose steps it holds.
   A row is never split.
 - **Every piece is taken over a fresh lookup of its key**, and a partition resident no longer between
   steps has its rest read from its archive as the map holds it after the last step.
-- **An overlay's pieces are folded over an archive read after the last step, never before any piece's
-  step** (W5's third fact).
+- **An overlay's pieces are folded over an archive ~~read after the last step, never before any piece's
+  step~~ as the map holds it after the last step** (W5's third fact): read after it, or read before a later
+  step and its chain found the same after the last, records being never rewritten in place ([O172](../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page)).
 - **A part contributes only its rows within its bounds**, and a whole or shared part shadows the
   archive within them.
 - **Every step's bytes are drawn before the step is asked.**
