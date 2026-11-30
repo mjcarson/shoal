@@ -303,7 +303,9 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
    confirmation 100 to 139 steps in 10,000 passed, 92 to 96% of them encode steps on their own cpu, and the remainder
    is filed as
    [O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety),
-   after M24.
+   after M24. Placed on 2026-11-30 and kept apart ([the record](link-pace.md#the-encode-steps-long-tail-o180)). It is not
+   a cost of the link being full: it is a paced socket's own sends, made from TCP's pacing timer on the shard's cpu,
+   and the allocator's purge.
 3. **Item 386's cure**, priced above. **Decided with the user on 2026-11-13**: it stays open after M24.
    **Resolved on 2026-11-15** ([Resolved #386](../../appendix/resolved/scan-pages-held-to-the-bound.md)), the user's
    choice: the client holds its pages on each connection to its node's bound.

@@ -453,6 +453,18 @@ O178 was measured on 2026-11-30 ([the record](link-pace.md#the-clients-minimum-o
 
 It is measured and not taken, the floor kept for a lost answer's short wait, and its box is green.
 
+O180 was placed on 2026-11-30 ([the record](link-pace.md#the-encode-steps-long-tail-o180)), in two runs on titan.
+- With the allocator never purging, a paced scan's encode steps still passed 100 µs on their own cpu as often as at
+  the default, so the purge is not what holds them.
+- A trace that took each long step apart found the paced scan's extra ones to be the kernel's work inside them. Most
+  were the paced sockets' sends, which TCP's pacing timer makes on the shard's cpu that armed it, a packet at a time on
+  titan's NIC. The rest were the purge's `madvise` and faults. Their own work held fewer of them than an unpaced
+  scan's.
+
+It is kept apart as decided with the user, and its box is green. The purge's part is filed as
+[O202](../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), optional, any time: an
+encode step's copies drawn from room its shard keeps, which would also take a sixth off every row's cost.
+
 ```reef
 focus = "m24steps"
 direction = "LR"

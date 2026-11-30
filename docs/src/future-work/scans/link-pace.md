@@ -133,9 +133,11 @@ Notes on the columns:
   is not the steps' share of the cpu. ~~The candidates are listed in item 391.~~ Item 391 placed it in titan's
   network path, [below](#item-391-placed).
 - **Long steps rise with the pace.** A paced scan in rows passes 100 µs in 88 to 115 of its steps
-  in 10,000, where the unpaced and the repeated scans pass it in 32 to 35. A slower scan's steps
-  find the shard idler and colder. It is the step clause's to read, beside item 391: the confirmation read it with its
-  remainder apart, as [O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety).
+  in 10,000, where the unpaced and the repeated scans pass it in 32 to 35. ~~A slower scan's steps
+  find the shard idler and colder.~~ Since [O180's runs](#the-encode-steps-long-tail-o180) (2026-11-30): the extra
+  long steps are the kernel's work inside them, the paced sockets' sends from TCP's pacing timer on the shards' cpus,
+  and the allocator's purge. An idle wait explains almost none of it. It is the step clause's to read, beside item
+  391: the confirmation read it with its remainder apart, as [O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety).
 
 ### Against the predictions
 
@@ -631,6 +633,102 @@ snapshots after; the route was removed after its arm in every round.
 the segments it adds cost nothing the cell shows, and the floor's point, a lost answer's short wait, stays.
 - The cap on the client's delayed acknowledgement is rejected: it spends 165 times the segments it saves.
 - Moving the default to 20 ms would owe Resolved #304's paced-reads A/B at 20 ms first, and nothing waits on it.
+
+## The encode steps' long tail (O180)
+
+[O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety)
+is [the confirmation](#the-confirmation)'s step clause's remainder. At the default share, a resident scan's encode
+steps passed W7's 100 µs on their own cpu about one in ninety, more often than an unpaced scan's. Two runs placed it
+on 2026-11-30, each run's predictions written before its rounds
+([predictions.md](../../../../shoal-spike-scan/results/o180/predictions.md), where each is marked). Every scan handed
+out every row once, no cell operation failed, and both hosts matched their snapshots after each run.
+
+**What the old captures already said.** The confirmation's and the sweep's raw captures were read again first, each
+shard's step figures beside titan's per-cpu ticks:
+- the long encode steps were spread over the five shards alike, while one shard's cpu took the paced sockets'
+  softirq;
+- a long step was the same in every arm, a dozen rows at about fifteen times a row's cpu, a fixed-size event
+  inside it, after which the copy's deadline cut the step short;
+- only a paced scan's long steps faulted;
+- a projected or filtered scan at the same share, which waits on no link, was as clean as an unpaced one.
+
+That looked like [Resolved #353](../../appendix/resolved/capture-allocations.md)'s mechanism: mimalloc's purge of
+memory empty for 100 ms, inside the next allocation, and the faults that bring it back.
+
+**The purge, tested** (four rounds, 07:09 to 08:57 UTC, `PACE_ONLY=1` on `4cb60e90`). Arms, each a node made fresh
+and loaded:
+- the cell beside a resident scan unpaced (`none`);
+- at the default 25% (`p25`);
+- at 25% with the allocator never purging (`nopurge`, a diagnostic only);
+- the cell alone, the control.
+
+Each scan arm traced the shards' `madvise`, `munmap` and `mmap` calls, their TLB shootdowns and their faults
+(`alloctrace=1`, `o180-alloc.bt`), and counted their cpus' cycles, L2 and dTLB misses (`perf=1`). The whole output
+is [report.md](../../../../shoal-spike-scan/results/o180/report.md).
+
+| Arm, four rounds | Encode steps past 100 µs on their own cpu, a 10,000 | Of them faulted | `MADV_DONTNEED` a second | Faults a second, shards | Every step's own cpu a row, µs | L2 misses an encoded row |
+| --- | --- | --- | --- | --- | --- | --- |
+| Unpaced | 35.1 [31.4, 37.6] | 0.1 | 1.8 | 557 | 0.91 | 171 |
+| 25% | 62.0 [59.8, 70.9] | 2.7 | 16.1 | 1,494 | 0.93 | 252 |
+| 25%, never purging | **57.5 [53.0, 61.1]** | 0.3 | 0 | 1.1 | **0.77** | 218 |
+
+- **The purge is not what makes them long.** With it off, the faults and the purge's calls went, and the long steps
+  stayed, their range overlapping the default's.
+- **But it costs every row.** With the purge off, every encode step's rows cost 0.77 µs of its own cpu against 0.93,
+  disjoint: a shard that reuses its memory without faulting it back saves a sixth of a row.
+- **A paced scan's rows are colder in all.** The shards' L2 misses rose 252 an encoded row beside it against 171
+  beside an unpaced scan. That is every part of the scan's work on the shards' cpus, the cell's rise beside it
+  included.
+- The cell's inserts held within the control's range beside every scan, 1.02 to 1.04 times their before.
+
+**Each long step taken apart** (three rounds, 14:46 to 15:33 UTC, `7e2a1233`), as decided with the user once the
+purge was shown not to hold them. The trace (`stepstrace=1`, `o180-steps.bt`) works as follows:
+- A step's clock reads `getrusage` and then its thread's cpu clock to start, and that clock again to stop. A poll's
+  clock reads it alone. So the trace marks each shard step's bounds by those system calls.
+- It splits every long step's wall into its time off its cpu, its cpu's interrupts and softirqs, its faults, its
+  system calls and what is left, its work.
+- It counts the steps by the idle gap before each one.
+
+The whole output is [steps-report.md](../../../../shoal-spike-scan/results/o180/steps-report.md).
+
+| Steps past 100 µs by the wall, a 10,000 of the steps traced | Every one | Held most by its work | Off its cpu | Softirqs | System calls | Faults |
+| --- | --- | --- | --- | --- | --- | --- |
+| Unpaced (127,311 steps) | 61.4 | 48.9 | 11.8 | 0.4 | 0.3 | 0 |
+| 25% (154,803 steps) | 77.0 | 39.3 | 13.6 | **13.8** | **9.4** | 0.8 |
+
+- **A paced scan's extra long steps are the kernel's work landing inside them**, about 13 a 10,000 of softirqs and
+  10 of the purge's calls and faults. Their own work holds about 10 fewer than an unpaced scan's.
+- **The softirq is TCP's own pacing.**
+  - HRTIMER was the vector that took the most of 267 of the long steps that took any softirq: a median of 95 µs
+    inside the step, at most 145.
+  - A paced socket's timer fires on the cpu that armed it, a shard's, and sends its next burst from the softirq.
+  - titan's r8169 has no segmentation, scatter-gather or generic segmentation offload, so the burst goes down a
+    packet at a time.
+  - These steps were on one or two cpus a round, those of the shards writing the paced connections, where the
+    purge's were spread over every shard.
+  - titan's kernel has no irq time accounting, so a step counts the softirq as its own cpu.
+- **The purge's `madvise` took a median of 121 µs inside its long steps**, at most 529, as
+  [O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)
+  found of a shard's purge in general.
+- **An idle wait explains almost none of it.**
+  - A step made 100 µs to 10 ms after its thread's last interval passed 100 µs 2.5 times as often as one made within
+    100 µs, alike in both arms.
+  - Under 1% of the steps came after such a gap, and none 10 ms or more after one.
+- **The trace cost something.** Its probes on every system call made each step take 19 rows rather than 27, and the
+  cell's reads rose 2.9 times beside the paced scan rather than 2.1. By the wall the traced arms' long steps were the
+  first run's, 80.1 and 47.5 a 10,000 against 80.2 and 48.6.
+- **Most of the host's TLB shootdowns were other processes'**, titan's `kubelet` and `etcd` among them. The node's own
+  shard threads sent a few hundred an arm.
+
+**Decided with the user (2026-11-30): O180 is placed and kept apart.**
+- The pacing timer's sends are the host's transmit work. On a NIC with segmentation offload each burst would be one
+  packet to the driver.
+- No run has measured a cost of these steps to the foreground: the inserts held beside every scan, and the reads rose
+  as the twin's did.
+- The purge's part is filed as
+  [O202](../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps): an encode step's
+  copies drawn from room its shard keeps, as [F136](../../features/capture-allocates-nothing.md) did for a capture's
+  collections. That would take the purge's calls and faults out of the steps, and the sixth out of every row.
 
 ## Related
 

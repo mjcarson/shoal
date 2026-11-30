@@ -165,6 +165,9 @@ rounds 1 to 4 the archived half held as at the exit: reads 0.69 and inserts 1.05
 - **The step clause's remainder beside the same scans** is M24's, not this item's. Encode steps pass 100 µs on their
   own cpu about once in ninety, and they are kept apart as
   [O180](../optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety).
+  It was placed on 2026-11-30 ([the record](../../future-work/scans/link-pace.md#the-encode-steps-long-tail-o180)):
+  the kernel's work inside them, a paced socket's sends from TCP's pacing timer on the shard's cpu and the allocator's
+  purge.
 
 ## Tests
 

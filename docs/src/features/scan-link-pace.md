@@ -211,9 +211,17 @@ was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit
   - the inserts within it at the median beside every resident scan, at 1.00 to 1.04;
   - the reads overlapping their twin's, the cell beside a paced bulk flow of the scan's rate.
 - **A paced scan passes 100 µs in three times the share of its steps the unpaced scan does**: 88
-  to 115 in 10,000 against 32. Its steps find the shard idler. In the confirmation, with item 392's fix, it was 100 to
+  to 115 in 10,000 against 32. ~~Its steps find the shard idler.~~ In the confirmation, with item 392's fix, it was 100 to
   139, kept apart from M24's step clause as
   [O180](../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety).
+  Since placed ([the record](../future-work/scans/link-pace.md#the-encode-steps-long-tail-o180), 2026-11-30). The
+  extra long steps are the kernel's work inside them:
+  - a paced socket's sends, which TCP's pacing timer makes on the shard's cpu that armed it, a packet at a time on
+    titan's NIC without segmentation offload, and which titan's kernel counts as the step's own cpu;
+  - the allocator's purge of what the scan's steps freed, filed as
+    [O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps).
+
+  An idle shard is not it.
 - **The default is a quarter**, chosen with the user. It cost the inserts what an eighth did and
   the read p99 0.09 ms more, for a scan twice as fast.
 

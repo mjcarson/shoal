@@ -135,7 +135,9 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   bulk flow of the scan's rate ([Resolved #391](../../appendix/resolved/paced-scan-reads-and-inserts.md)). The step
   clause was met with its remainder apart
   ([O180](../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety)),
-  as decided with the user.
+  as decided with the user. That remainder was placed on 2026-11-30 ([the record](link-pace.md#the-encode-steps-long-tail-o180))
+  and kept apart: the kernel's work inside the steps, a paced socket's sends from TCP's pacing timer on the shard's cpu
+  and the allocator's purge, not the steps' own.
 - **A scan's own rate**, idle: at least half of what its devices read sequentially, up to the ceiling.
   Set by X18; judged at M23, decided 2026-10-29 ([W42](scan-speed.md)): on the lab's SSDs the ceiling,
   100,800 of X16's `Big` partitions a second a node, where the walk reads 33,900. Since

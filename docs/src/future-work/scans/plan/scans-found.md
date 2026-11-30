@@ -802,13 +802,14 @@ nodes:
       why: "A shard's io-wq worker woken for its fdatasync waited out its shard's EEVDF slice, past a millisecond some ten times a second beside a resident scan, a suspect in item 391's insert rise."
       what: "Measured and not taken: a 100 µs slice for the node's threads took the long waits away, but after item 392's fix the cell's inserts were no better than at the default slice."
   - id: "O180"
-    title: "O180 A paced resident scan's encode steps past their bound"
+    title: "O180 A paced resident scan's encode steps past their bound, kept apart"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety"]
     description:
       why: "A paced resident scan's encode steps pass W7's 100 µs step bound on their own cpu about once in ninety, more often than an unpaced scan's, and why they cost more is not known."
-      what: "The steps' cost is placed, by their cache misses beside a paced and an unpaced scan, and a remedy chosen that holds them under the bound."
-      details: "The cell's reads beside the scan rise as its twin's do, so no run has measured a cost of these steps to the foreground."
+      what: "Placed and kept apart: a paced scan's extra long steps are the kernel's work inside them, its paced sockets' sends from TCP's pacing timer on the shards' cpus and the allocator's purge, not their own work or an idle wait; the purge's part is filed as O202."
+      details: "Two runs on titan (2026-11-30): the allocator never purging left the long steps at 57.5 a 10,000 against 62.0 at the default and 35.1 unpaced; a trace that took each long step apart found 13.4 a 10,000 more held by softirqs (HRTIMER, a median of 95 µs, on titan's r8169 without segmentation offload) and 9.4 more by the purge's madvise. No run has measured a cost of these steps to the foreground. The record is docs/src/future-work/scans/link-pace.md, its section The encode steps' long tail (O180)."
   - id: "O181"
     title: "O181 A walk of one tablet in no key order reads its map ahead"
     optional: true
@@ -1129,6 +1130,18 @@ nodes:
       why: "In O166's workspace run `a_scrub_refused_for_now_judges_its_group_again` saw a light scrub end with node two's copy no row names still there, an assertion of what a node holds, though it passed alone after."
       what: "Whether a scrub pass under load can end before it judges again a placement group its refused reads left, or before a rejoined node lists its slice, is known, and fixed if it is the engine."
       details: "Found by O166's workspace run (2026-11-29), at six threads in `/optane/shoal-target`; its sibling `unexplained_chunk_is_found_and_reclaimed` once in X44's waiting for the same kind of copy's removal. Keep the row's child logs on its next failure."
+  - id: "O202"
+    title: "O202 An encode step's copies from room its shard keeps"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps"]
+    description:
+      why: "An encode step copies each resident partition into a buffer of its own, so a paced scan's freed copies lie empty past mimalloc's purge delay, and the purge's madvise and refaults land inside its steps and cost every row a sixth more."
+      what: "An encode step copies into room its shard keeps, as F136 does for a capture's collections, so a paced scan's steps purge and fault nothing back."
+      details: "Found by O180's runs (2026-11-30) and filed as decided with the user: 9.4 a 10,000 of a paced scan's encode steps were held most by the purge's madvise, and with the purge off every row cost 0.77 µs against 0.93."
+    acceptance:
+      - perf: "A paced resident scan's shards call madvise(MADV_DONTNEED) and fault at most as often beside it as beside an unpaced scan, on titan, by o180-alloc.bt"
+      - perf: "A paced resident scan's encode steps past 100 µs on their own cpu a 10,000 fall by the purge's share, and every step's own cpu a row falls toward the purge-off arm's 0.77 µs (encode-cpu-per-row)"
+      - integration: "A node's resident set beside the cell stays within its budget with the kept room, and no row is evicted for it"
 ---
 # Found on the way, any time
 

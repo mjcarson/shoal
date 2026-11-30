@@ -126,6 +126,47 @@ Every scan arm is traced the same way, so the three compare among themselves:
 - **8 wrong, the long steps' rows moving with the arm**: the event is not of a fixed size, and the reading above is
   wrong.
 
+## The first run's result (2026-11-30)
+
+Four rounds, 07:09 to 08:57 UTC, 16 arms on the build at `4cb60e90`. Every scan handed out every row once, no cell
+operation failed, and both hosts matched their snapshots after. The whole output is
+[report.md](report.md).
+
+1. **Wrong in number.** `p25` passed 100 µs on its own cpu in 62.0 [59.8, 70.9] of its encode steps a 10,000, not 90
+   to 140, and 2.7 [1.9, 3.7] of them faulted, 4%. That is fewer than the confirmation's 121, on a build sixteen
+   days later and traced; why was not followed.
+2. **Held at its edge**: `none` 35.1 [31.4, 37.6], and 0.1 a 10,000 faulted.
+3. **Wrong.**
+   - `nopurge` passed it in 57.5 [53.0, 61.1], its range overlapping `p25`'s. The purge's faults went with it, 0.3
+     a 10,000.
+   - The purge is not what makes a paced scan's steps long. At most it makes a few of them long: about 4 a 10,000
+     at the medians.
+4. **Held.** `p25`'s shard threads called `madvise(MADV_DONTNEED)` 16.1 [13.5, 17.9] times a second and `nopurge`'s
+   never did. `none`'s called it 1.8 [0.3, 2.6] times a second, under a fifth of `p25`'s.
+5. **Held in number, and not the cause.**
+   - 2.4 of `p25`'s calls a second passed 100 µs, against its 2.9 long steps a second above `none`'s base.
+   - The calls run wherever the shard next allocates, encode steps or not, and `nopurge` lost them all and kept its
+     long steps.
+6. **Held at the medians alone.** The shards' cpus took 40.4 [15.1, 134.5] shootdowns a second beside `p25` and 6.2
+   [3.1, 128.8] beside `nopurge`, the ranges overlapping. The second run's trace found most of a run's shootdowns sent
+   by other processes on titan.
+7. **Wrong**, since a paced scan's rows are colder:
+   - its L2 misses an encoded row were 252 [209, 287] at `p25` and 218 [210, 248] at `nopurge`, against `none`'s 171
+     [167, 181];
+   - its kernel cycles a row were 29,300, 27,900 and 23,400;
+   - the dTLB misses were noisy, 24, 10 and 20.
+
+   These are all of the scan's work on the shards' cpus, the cell's rise beside it included.
+8. **Wrong.** A long step took 16 to 20 rows, at 7 to 9 µs of its own cpu a row in every arm, not about 12.5 at 12 to
+   17. It is still a fixed-size event: every step took 27 to 32 rows at 0.8 to 0.9 µs.
+9. **Held.**
+   - `p25`'s and `nopurge`'s read p99 overlapped, 1,021 [971, 1,102] µs against 1,031 [1,002, 1,083].
+   - Every scan arm's insert p99 overlapped the control's, at 1.02 to 1.04 times its before.
+   - The unpaced scan raised the reads 5.7 times, as M24's exit found.
+
+Not predicted: with the purge off, every encode step's rows cost 0.77 µs of its own cpu, against 0.93 at the default.
+A shard reusing its memory without faulting it back saves a sixth of a row's cost.
+
 ## The second run: each long step taken apart
 
 Written 2026-11-30 at 08:40 UTC, after three rounds of the first run and before any round of the second, which the
@@ -174,3 +215,59 @@ three rounds.
   remedy is where a connection's writes and its pacing timer run.
 - **10 wrong, faults or system calls holding most**: a part of the allocator other than the purge, and the trace
   names the call.
+
+## The second run's result (2026-11-30)
+
+Three rounds, 14:46 to 15:33 UTC, 9 arms on the build at `7e2a1233`. Every scan handed out every row once, no
+cell operation failed, and both hosts matched their snapshots after. The whole output is
+[steps-report.md](steps-report.md).
+
+The trace marked 127,311 of `none`'s steps and 154,803 of `p25`'s over the scans' seconds. It found these past
+100 µs by the wall, a 10,000, each by the part that took the most of it:
+
+| Arm | Every long step | Its work | Off its cpu | Softirqs | System calls | Faults |
+| --- | --- | --- | --- | --- | --- | --- |
+| `none` | 61.4 | 48.9 | 11.8 | 0.4 | 0.3 | 0 |
+| `p25` | 77.0 | 39.3 | 13.6 | 13.8 | 9.4 | 0.8 |
+
+10. **Held.** 13% of `p25`'s long steps were held most by a fault or a system call. The longest call of 168 of them
+    was `madvise` (28), the purge's.
+11. **Held.**
+    - Softirqs held 18% of them. The vector that took the most of a long step was HRTIMER in 267 of them,
+      against NET_RX's 29.
+    - The softirq-held steps were on one or two cpus a round, 109 of round 1's on cpus 1 and 4. `madvise`'s were
+      spread over every shard.
+    - HRTIMER is TCP's own pacing: a paced socket's timer fires on the cpu that armed it, a shard's, and sends the
+      next burst from its softirq.
+    - titan's r8169 has no segmentation, scatter-gather or generic segmentation offload (`ethtool -k`), so a burst
+      is sent a packet at a time.
+    - Inside a long step whose top vector it was, HRTIMER took a median of 95 µs (90th percentile 114, at most
+      145; 287 steps). `madvise` took a median of 121 µs inside its long steps (90th percentile 224, at most 529;
+      183 steps).
+12. **Held in share, wrong in its reading.**
+    - Their work held 51% of `p25`'s long steps and 80% of `none`'s.
+    - But a paced scan's steps were held by their work less often than an unpaced one's, 39.3 a 10,000 against
+      48.9. Their work is not what a paced scan adds.
+13. **Wrong.**
+    - A step made 100 µs to 10 ms after its thread's last interval passed 100 µs 2.5 times as often as one made
+      within 100 µs, in both arms: 195 and 152 a 10,000 against 77 and 60.
+    - Under 1% of either arm's steps came after such a gap, and none 10 ms or more after one, since the scan's
+      polls keep the thread busy. An idle wait explains almost none of the excess.
+14. **Half held.** By the wall, the traced arms' long steps were the first run's: 80.1 and 47.5 a 10,000 against
+    80.2 and 48.6. On their own cpu they were fewer, 49.1 and 25.6 against 62.0 and 35.1. The trace's probes raised
+    what a row was learned to cost, so each step took 19 rows rather than 27. The cell paid for the probes too:
+    its reads rose 2.9 and 7.8 times rather than 2.1 and 5.7.
+
+## So
+
+A paced scan's extra long steps are the kernel's work landing inside them. Of its 15.6 a 10,000 over an unpaced
+scan, about 13 come from its own paced sockets' sends, made from TCP's pacing timer on the shard's cpu. About 10 come
+from the allocator's purge and its faults. Its own work holds about 10 fewer. Titan's kernel has no irq time
+accounting, so the sends count as a step's own cpu. On a NIC with segmentation offload a burst would be one packet
+to the driver.
+
+The user chose on 2026-11-30 to keep the remainder apart: the sends are the host's, and no run has measured a cost
+to the foreground. They also chose to file the purge's part as
+[O202](../../../docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps):
+an encode step's copies drawn from room its shard keeps, as F136 did for a capture's collections. With the purge
+off, every row cost 0.77 µs of its step's own cpu against 0.93.
