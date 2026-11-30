@@ -42,6 +42,15 @@
 #     default share's quarter of the gigabit) from the node's host, which W7's read clause is
 #     judged against (docs/src/future-work/scans/link-pace.md).
 #
+# An item of SHARES whose share is `cell` is the cell alone on a node made fresh, under what its
+# options move. O178's two (docs/src/appendix/optimizations.md, its record in link-pace.md):
+#
+#   - `rto=<duration>` renders `networking.rto_min: <duration>`, the minimum retransmission timeout a
+#     client's connection holds until it carries an object; `0ms` leaves the kernel's 200 ms;
+#   - `quickack=1` gives europa a host route to the node with `quickack 1` for the arm, so the client
+#     acknowledges every answer at once rather than after its delayed ACK; the route is removed after
+#     the arm and on every way out, and the snapshot names it so `verify` finds one left behind.
+#
 # And X39's pre-check (docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced):
 #
 #   - STREAMS_ONLY=1 runs a scan alone at one and two streams a shard: a node made fresh at the
@@ -122,6 +131,8 @@ SCANS=${SCANS:-}
 # the sweep (item 391)
 RESOURCES_EXTRA=${RESOURCES_EXTRA:-}
 PURGE_DELAY=${PURGE_DELAY:-100}
+# extra lines for the node's `networking:` section, an arm's own in the sweep (O178's `rto_min`)
+NETWORKING_EXTRA=${NETWORKING_EXTRA:-}
 # an arm's own variable for the node's environment, KEY=VALUE, none unless an item names one
 NODE_ENV_EXTRA=${NODE_ENV_EXTRA:-}
 # the programs' features (`stage-profile` for item 391's write stages), and whether the node writes
@@ -185,7 +196,7 @@ snapshot_host() {
         systemctl is-active e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer; \
         cat /proc/sys/net/ipv4/tcp_slow_start_after_idle; ss -ltnH | grep -c ':$PORT '; \
         tc qdisc show dev \$(ip -o route get 172.16.2.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p') root | awk '{print \$2}'; \
-        sudo cat /sys/kernel/debug/sched/base_slice_ns" > "$sn_dir/state.txt"
+        sudo cat /sys/kernel/debug/sched/base_slice_ns; ip route show $NODE_ADDR/32" > "$sn_dir/state.txt"
 }
 
 cmd_snapshot() {
@@ -304,6 +315,7 @@ $(printf '%s\n' "$RESOURCES_EXTRA" | tr ';' '\n' | sed '/^ *$/d; s/^ */  /')
 networking:
   interface: $NODE_ADDR
   port: $PORT
+$(printf '%s\n' "$NETWORKING_EXTRA" | tr ';' '\n' | sed '/^ *$/d; s/^ */  /')
 auth:
   required: true
   users:
@@ -625,6 +637,34 @@ qdisc_set() {
     fi
 }
 
+# europa's route to the node set to acknowledge every segment at once for an arm (O178), or put back:
+# a host route of its own, by the device and source the subnet's route gives, so taking it away leaves
+# the subnet's route as it was; `default` removes the one a run made, as every way out does, and never
+# a host route the run did not make
+quickack_set() {
+    qa_kind=$1
+    if [ "$qa_kind" = default ]; then
+        if [ -f "$LAB/run/quickack-changed" ]; then
+            sudo ip route del "$NODE_ADDR/32" 2>/dev/null
+            changed "europa: the host route to $NODE_ADDR with quickack removed"
+        fi
+        rm -f "$LAB/run/quickack-changed"
+    else
+        # a host route already there is someone's: never replace or remove it
+        [ -z "$(ip route show "$NODE_ADDR/32")" ] || die "europa already has a host route to $NODE_ADDR"
+        # the device and source address the subnet's route reaches the node by
+        qa_route=$(ip -o route get "$NODE_ADDR")
+        qa_dev=$(printf '%s\n' "$qa_route" | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+        qa_src=$(printf '%s\n' "$qa_route" | sed -n 's/.* src \([^ ]*\).*/\1/p')
+        [ -n "$qa_dev" ] && [ -n "$qa_src" ] || die "europa's route to $NODE_ADDR names no device or source: $qa_route"
+        # recorded before it is made, so a way out between the two still removes it
+        touch "$LAB/run/quickack-changed"
+        sudo ip route add "$NODE_ADDR/32" dev "$qa_dev" src "$qa_src" quickack 1 \
+            || die "europa refused a host route to $NODE_ADDR with quickack"
+        changed "europa: a host route to $NODE_ADDR by $qa_dev from $qa_src with quickack 1"
+    fi
+}
+
 # an arm's fsyncs traced on the node's host (item 391's insert part): every fdatasync's time in the
 # kernel and from its ring's submission to its completion, and the run delay of the io-wq workers and
 # kworkers on the shards' cpus, by `item-391-fsync.bt` pinned to the sampler's cpu, its lines kept
@@ -743,11 +783,13 @@ round_pace() {
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
                 RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA=""; rp_flags=""; rp_qdisc=""; rp_bulk=""; rp_sendcpu=""
-                rp_trace=""; rp_slice=""; rp_nodeslice=""
+                rp_trace=""; rp_slice=""; rp_nodeslice=""; NETWORKING_EXTRA=""; rp_quickack=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
                         iowq=*) RESOURCES_EXTRA="io_worker_cpus: ${rp_opt#iowq=}" ;;
+                        rto=*) NETWORKING_EXTRA="rto_min: ${rp_opt#rto=}" ;;
+                        quickack=1) rp_quickack=1 ;;
                         page=*) rp_flags="$rp_flags $rp_opt" ;;
                         qdisc=*) rp_qdisc=${rp_opt#qdisc=} ;;
                         bulk=*) rp_bulk=${rp_opt#bulk=} ;;
@@ -761,6 +803,8 @@ round_pace() {
                 done
                 [ -n "$rp_qdisc" ] && qdisc_set "$rp_qdisc"
                 [ -n "$rp_slice" ] && slice_set "$rp_slice"
+                # before the node's load, so every connection the driver opens takes the route
+                [ -n "$rp_quickack" ] && quickack_set on
                 # a share of `cell` is the cell alone, a control under what the item moves
                 if [ "$rp_share" = cell ] && [ -n "$rp_bulk" ]; then
                     SCANS=""
@@ -784,7 +828,8 @@ round_pace() {
                 fi
                 [ -n "$rp_qdisc" ] && qdisc_set default
                 [ -n "$rp_slice" ] && slice_set default
-                RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA="" ;;
+                [ -n "$rp_quickack" ] && quickack_set default
+                RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA=""; NETWORKING_EXTRA="" ;;
         esac
     done
     samplers_stop
@@ -888,7 +933,7 @@ cmd_run() {
         on "$NODE_HOST" "uname -r; lscpu | grep 'Model name'"
         uname -r; lscpu | grep 'Model name'
     } > "$CAPS/run.txt"
-    trap 'samplers_stop; trace_stop; other_gone; node_gone; qdisc_set default; slice_set default; restore' EXIT
+    trap 'samplers_stop; trace_stop; other_gone; node_gone; qdisc_set default; slice_set default; quickack_set default; restore' EXIT
     trap 'exit 143' INT TERM
     hold
     node_stage

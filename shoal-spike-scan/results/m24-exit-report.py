@@ -21,7 +21,11 @@ import sys
 
 # the TCP counters read beside a scan, as `nstat` names them
 TCP = ["TcpRetransSegs", "TcpOutSegs", "TcpExtTCPLossProbes", "TcpExtTCPTimeouts", "TcpExtTCPFastRetrans",
-       "TcpExtTCPSlowStartRetrans", "TcpExtTCPLostRetransmit"]
+       "TcpExtTCPSlowStartRetrans", "TcpExtTCPLostRetransmit",
+       # O178: a probe of an answer that was not lost comes back as a duplicate, DSACKed by the client
+       # (`DSACKOldSent` at the client, `DSACKRecv` at the node), and an acknowledgement sent at once is a
+       # segment more into the node
+       "TcpInSegs", "TcpExtTCPDSACKRecv", "TcpExtTCPDSACKOldSent"]
 # the kinds of arm, in the order the tables print them, and what each is
 KINDS = [
     ("arc-cell", "the cell alone, archived (the control)"),
@@ -71,7 +75,8 @@ def samples(path):
                 if cur is not None:
                     out.append(cur)
                 at = float(line[2:])
-                cur = {"at": at, "nic": None, "tcp": {}, "threads": {}, "disk": None, "cpu": {}, "sched": {}}
+                cur = {"at": at, "nic": None, "tcp": {}, "threads": {}, "disk": None, "cpu": {}, "sched": {},
+                       "rto": [], "ato": []}
                 section = None
             elif line.startswith("# "):
                 section = line[2:].split()[0]
@@ -98,6 +103,16 @@ def samples(path):
                 # a thread's ns on its cpu and ns waiting to run (item 391)
                 if len(parts) >= 3:
                     cur["sched"][parts[0]] = (int(parts[1]), int(parts[2]))
+            elif section == "ss":
+                # each connection's retransmission timeout and delayed-acknowledgement timeout, in ms,
+                # from its info line (O178): the node's ends say the floor took, the client's its acks
+                for token in line.split():
+                    for key in ("rto", "ato"):
+                        if token.startswith(key + ":"):
+                            try:
+                                cur[key].append(float(token[len(key) + 1:]))
+                            except ValueError:
+                                pass
             elif section == "stat":
                 parts = line.split()
                 # busy ticks: everything but idle and iowait
@@ -127,6 +142,11 @@ def host_window(series, start, end):
         out["rx_bytes"] = b["nic"][0] - a["nic"][0]
         out["tx_bytes"] = b["nic"][1] - a["nic"][1]
     out["tcp"] = {name: b["tcp"].get(name, 0) - a["tcp"].get(name, 0) for name in TCP}
+    # the connections' retransmission and delayed-acknowledgement timeouts, as `ss` read them every
+    # fifth second inside the window (O178), their median over every connection and reading
+    for key in ("rto", "ato"):
+        values = [value for s in series if a["at"] <= s["at"] <= b["at"] for value in s.get(key, [])]
+        out[key + "_ms"] = statistics.median(values) if values else None
     # the node's threads there at both ends, in clock ticks of a hundredth of a second
     ticks, by_name = 0, {}
     for tid, (end_ticks, name) in b["threads"].items():
@@ -497,6 +517,51 @@ def pace_report(data):
     print()
 
 
+def rto_report(data):
+    """O178: the cell alone at each minimum retransmission timeout a client's connection holds, and with
+    its client acknowledging every answer at once, each beside the round's control."""
+    arms, shares = data["arms"], data.get("shares", {})
+    # the sweep's arms that move the minimum or the client's acknowledgements, in the run's order
+    tags = [tag for tag, value in shares.items() if "rto=" in value or "quickack=" in value]
+    if not tags:
+        return
+    control = pick(arms, "pace-ctl")
+
+    # a host's counter over the arm's window, a second; none where the arm read no samples
+    def rate(arm, host, name):
+        took, secs = get(arm, host, "tcp", name), get(arm, host, "secs")
+        return took / secs if took is not None and secs else None
+
+    print("## The client's minimum retransmission timeout (O178)\n")
+    print("Each arm is the cell alone on a node made fresh and loaded, read over its middle window; each figure is "
+          "its median over the rounds and its range. The control holds a client's connection at the node's default "
+          "minimum, 5 ms. A probe of an answer that was not lost comes back as a duplicate the client DSACKs. `rto` "
+          "and `ato` are the median of every connection's as `ss` read them every fifth second: the node's ends' "
+          "retransmission timeout, which says the floor took, and the client's ends' delayed-acknowledgement "
+          "timeout. `vs control` is whether an arm's range is disjoint from the control's.\n")
+    print("| Arm | titan rto, ms | europa ato, ms | titan loss probes /s | titan DSACKs in /s | europa DSACKs sent /s | "
+          "titan resent /s | titan segments in /s | Ops /s | Read p99, µs | vs control | Insert p99, µs | "
+          "vs control |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for tag in ["ctl"] + tags:
+        rows = pick(arms, "pace-" + tag)
+        if not rows:
+            continue
+        vs = lambda op: "-" if tag == "ctl" else disjoint(span([a[f"{op}_p99"][1] for a in rows]),
+                                                         span([a[f"{op}_p99"][1] for a in control]))
+        label = "the control: 5 ms" if tag == "ctl" else f"{tag}: {shares.get(tag, tag).replace('cell,', '')}"
+        print(f"| {label} | {spread([get(a, 'titan', 'rto_ms') for a in rows], 1)} | "
+              f"{spread([get(a, 'europa', 'ato_ms') for a in rows], 1)} | "
+              f"{spread([rate(a, 'titan', 'TcpExtTCPLossProbes') for a in rows])} | "
+              f"{spread([rate(a, 'titan', 'TcpExtTCPDSACKRecv') for a in rows])} | "
+              f"{spread([rate(a, 'europa', 'TcpExtTCPDSACKOldSent') for a in rows])} | "
+              f"{spread([rate(a, 'titan', 'TcpRetransSegs') for a in rows])} | "
+              f"{spread([rate(a, 'titan', 'TcpInSegs') for a in rows], 0)} | "
+              f"{spread([a['ops'][1] for a in rows], 0)} | {spread([a['read_p99'][1] for a in rows], 0)} | "
+              f"{vs('read')} | {spread([a['insert_p99'][1] for a in rows], 0)} | {vs('insert')} |")
+    print()
+
+
 def spread(values, digits=2, scale=1.0):
     """A figure's median over the rounds and its range, as `median [low, high]`."""
     values = [v * scale for v in values if v is not None]
@@ -706,6 +771,7 @@ def report(data):
     print("Cell operations answered with an error: "
           + (", ".join(f"{label} {count}" for label, count in failed) if failed else "none") + ".\n")
     pace_report(data)
+    rto_report(data)
     stages_report(data, None)
     traces_report(data)
 
