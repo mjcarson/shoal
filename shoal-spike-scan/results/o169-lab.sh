@@ -8,6 +8,8 @@
 #   QUICK=1 sh shoal-spike-scan/results/o169-lab.sh start   # one round of both sides at a tenth, and a traced one
 #   sh shoal-spike-scan/results/o169-lab.sh start       # four rounds of both sides, then a traced round of each
 #   RUN=control sh shoal-spike-scan/results/o169-lab.sh start   # X19's E4 from F134's own binaries, ABBA
+#   RUN=control-traced sh shoal-spike-scan/results/o169-lab.sh start   # once each, every fault traced a second
+#   RUN=placed sh shoal-spike-scan/results/o169-lab.sh start    # today's build, its shards on X19's cores
 #   sh shoal-spike-scan/results/o169-lab.sh status | stop | verify
 #
 # Each run is one process of shoal/tests/read_faults.rs's `what_a_paced_walks_reads_fault`: E4's million
@@ -233,6 +235,73 @@ cmd_control() {
     echo "== $(date -u +%FT%TZ) every control round done"
 }
 
+# the same, F134's binary and the one before it once each, every fault the process takes in handle_mm_fault
+# counted by thread name and pin or touch each second by bpftrace, and each of X19's lines stamped with the
+# second it came, so a second's faults are read against the arm it fell in (o169-report.py control)
+CONTROL_TRACE='kprobe:handle_mm_fault /pid == $1/ { @start[tid] = nsecs; @pin[tid] = (arg3 == 0); }
+kretprobe:handle_mm_fault /pid == $1 && @start[tid] > 0/ {
+  @n[comm, @pin[tid]] = count(); @ns[comm, @pin[tid]] = sum(nsecs - @start[tid]);
+  delete(@start[tid]); delete(@pin[tid]); }
+interval:s:1 { time("t %s\n"); print(@n); print(@ns); clear(@n); clear(@ns); }
+END { clear(@start); clear(@pin); clear(@n); clear(@ns); }'
+
+cmd_control_traced() {
+    ct_before=$REPO/target/lab/o162-before/target/release/x19
+    ct_after=$REPO/target/lab/o162-after/target/release/x19
+    [ -x "$ct_before" ] && [ -x "$ct_after" ] || die "X19's F134 binaries are not under target/lab/o162-*"
+    DEVICE=$(lsblk -no PKNAME "$(findmnt -no SOURCE /optane)")
+    mkdir -p "$OUT/x19-control/traced" "$(dirname "$CHANGES")"
+    sudo mkdir -p /optane/x19 && sudo chown "$(id -un):$(id -gn)" /optane/x19
+    changed "europa: /optane/x19 made"
+    hold
+    trap 'sudo pkill -INT -x bpftrace; sudo rm -rf /optane/x19; changed "europa: /optane/x19 removed"; restore' EXIT
+    trap 'exit 143' INT TERM
+    ct_round=5
+    for ct_side in after before; do
+        ct_out=$OUT/x19-control/traced/x19-filter-r$ct_round-$ct_side
+        [ -e "$ct_out.jsonl" ] && die "$ct_out.jsonl is there already"
+        roots_ok
+        echo "== $(date -u +%FT%TZ) x19 filter $ct_side round $ct_round, traced"
+        eval "ct_bin=\$ct_$ct_side"
+        # X19's lines stamped as they come, its process traced from its start
+        { taskset -c 1-14,17-30 "$ct_bin" filter --dir /optane/x19/filter --round "$ct_round" --device "$DEVICE" \
+            --client-cpus 12,13,14 & echo $! > "$ct_out.pid"; wait $!; } | while IFS= read -r ct_line; do
+            printf '%s %s\n' "$(date +%s)" "$ct_line"; done > "$ct_out.stamped" &
+        ct_pipe=$!
+        while [ ! -s "$ct_out.pid" ]; do sleep 0.1; done
+        sudo -n bpftrace -q -e "$CONTROL_TRACE" "$(cat "$ct_out.pid")" > "$ct_out.faults" 2>/dev/null &
+        wait "$ct_pipe" || die "x19 filter $ct_side round $ct_round failed"
+        sudo pkill -INT -x bpftrace
+        sleep 2
+        # the lines alone, as the untraced control's are
+        cut -d' ' -f2- "$ct_out.stamped" > "$ct_out.jsonl"
+        rm -rf /optane/x19/filter "$ct_out.pid"
+        ct_round=$((ct_round + 1))
+    done
+    echo "== $(date -u +%FT%TZ) every traced control round done"
+}
+
+# today's build with its shards where X19's sat (cores 1 to 4), every other core kept off: one round of the
+# walk and kept-none at the product's pace, so a placement's part in the busy time a MiB is told from the code's
+cmd_placed() {
+    EXCLUDE_CORES=0,5,6,7,8,9,10,11,12,13,14,15
+    CLIENT_CPUS=8-11,24-27
+    OUT=$OUT/placed
+    cmd_check
+    DEVICE=$(lsblk -no PKNAME "$(findmnt -no SOURCE /optane)")
+    mkdir -p "$OUT/runs" "$(dirname "$CHANGES")"
+    cp "$LAB/bin/build.txt" "$OUT/build.txt"
+    sudo mkdir -p "$DIR" && sudo chown "$(id -un):$(id -gn)" "$DIR"
+    changed "europa: $DIR made"
+    hold
+    trap 'sudo rm -rf "$DIR"; changed "europa: $DIR removed"; restore' EXIT
+    trap 'exit 143' INT TERM
+    export SHOAL_READ_FAULTS_ARMS=walk,kept-none SHOAL_READ_FAULTS_PACES=product
+    run_side A 1 ""
+    run_side B 2 ""
+    echo "== $(date -u +%FT%TZ) every placed round done"
+}
+
 # ---------------------------------------------------------------------------------------------
 # a run in a unit of its own
 
@@ -279,6 +348,8 @@ case ${1:-} in
     start) cmd_start ;;
     run) cmd_run ;;
     control) cmd_control ;;
+    control-traced) cmd_control_traced ;;
+    placed) cmd_placed ;;
     status) cmd_status ;;
     stop) cmd_stop ;;
     verify) cmd_verify ;;
