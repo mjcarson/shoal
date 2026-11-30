@@ -1,0 +1,1004 @@
+# Architecture in full
+
+Moved verbatim from CLAUDE.md on 2026-11-30 (from 0b94f94d), which now keeps only what every session needs.
+Paths are from the repository's root. Read the section for the code you are about to change: its invariants are here. Add a new invariant here, and its one line to CLAUDE.md's list only if breaking it breaks the system.
+
+## Architecture Overview
+
+Shoal is a high-performance, distributed database with persistence, built on three crates:
+
+### Crate Structure
+
+Seven implementation crates plus a facade, a spike and a deployable example. The split is
+[F15](docs/src/features/client-server-split.md) and the rule it enforces is simple: **nothing
+outside `shoal-proto`, `shoal-client`, `shoal-core` and `shoal-derive` names any of them — callers
+go through `shoal`.**
+
+- **shoal-proto** - The wire format and everything both peers agree about: `shared/protocol/`
+  (framing, handshake, auth frames), `shared/queries/` (including the SHQL parser),
+  `shared/responses.rs`, `shared/traits.rs`, `shared/auth/` (SCRAM), `shared/tls.rs` (rustls
+  config, no I/O), `client/errors.rs`, `stamps.rs`, and since F74 `shared/placement.rs` (the
+  tablet and placement rule, and the preferred leader) and `shared/routes.rs` (a client's route
+  table), and since M25 `shared/scan_lanes.rs` (a scan's tablets dealt to a lane a member and taken from the
+  others', X38's rule, pure and seeded by its caller), and since [Resolved #441](docs/src/appendix/resolved/key-named-beside-its-identity.md)
+  `shared/key_names.rs` (what a declared table's queries name their keys by beside their identities: **names kept by
+  identity, never by a query's position, `()` for an undeclared table so its queries' and intents' bytes never move,
+  every read and apply of a declared partition held to them, and `DECLARED_LAYOUT_VERSION` moved with any change to
+  what a declared table's queries or intents archive as**), and since F85 `shared/devices.rs` (a device's spec and report), `shared/poolmap.rs` (the
+  pool map, its eras and seats), `shared/pool_placement.rs` (placement, readiness, fitted weights
+  and exceptions) and `shared/rendezvous.rs` (the frozen log2 table every weighted choice reads,
+  the lead score's too), and since F86 `shared/stripes.rs` (a stripe row's next states, labels and
+  their marks, tags and commit identities, holes and floors), held to X1's model by
+  `tests/stripe_model_conformance.rs` through a dev-dependency on `shoal-model`, and
+  `shared/protocol/peer/chunk.rs` (the object lane's frames, a stage's bytes `bytes::Bytes` since F106). Since
+  [F132](docs/src/features/whole-partitions-in-answers.md) `shared/partitions.rs` is what a table's partition archives
+  as, which the engine's `SortedPartition` and `UnsortedPartition` archive *as* through rkyv's `as`: **never give the
+  engine's partitions an `archived =`, `derive(..)` or `bytecheck(..)`, keep the layouts' fields theirs in their order,
+  and move `PARTITION_LAYOUT_VERSION` with any change to those bytes**, which is an archive format change too; and
+  `shared/protocol/scan.rs` is a scan answer's chunk head and the client's reader of a body in partitions, which hands
+  out no row until every chunk of its page validated. Since [F140](docs/src/features/scan-frames.md)
+  `shared/protocol/scan/frames.rs` is `ScanPage` (type 32) and `ScanAnswer` (33), fixed little-endian heads and never
+  archives, and `token.rs` the resume token (`SHSC`, a CRC, unsigned: every page is authorized on its own): **every
+  count is capped before anything is sized by it, sections fill their frame exactly, a new field takes reserved bytes**,
+  and `shared/grants.rs` has `scan` as a privilege **`read` never implies**, `all` holding it. **Links no async runtime.** Do not add tokio,
+  glommio or kanal here
+- **shoal-channel** - `KeptReceiver`, a kanal receiver whose receive in progress survives the
+  future that waited on it ([Resolved #152](docs/src/appendix/resolved/kanal-receive-races.md)).
+  **Never race a bare kanal `recv()`** (`select!`, `timeout`, `race`): a dropped receive loses a
+  value already handed to it. Race a kept receiver's `next`; `tests/no_raced_receives.rs` scans
+  the workspace for the bare form. Depends on kanal alone
+- **shoal-client** - The tokio client: `Shoal<S>`, the three streaming modes, the `bb8` pool.
+  Links no storage engine
+- **shoal-core** - The database engine:
+  - `server/` - Shard management, query handling, TCP listener
+  - `server/database.rs` - `ShoalDatabase`, the trait a schema implements to be served
+  - `server/routing.rs` - `ShardRouting`, which splits a query across the shards owning its keys
+  - `server/tables/storage/` - Filesystem storage with DMA (glommio-based). Since
+    [F120](docs/src/features/one-operation-a-record-read.md) an archive a map holds open is one `OpenArchive`
+    shared by its cache and every read in flight: **every holder releases its share** (`OpenArchive::release`),
+    **a record is verified by the format its handle carries**, never by a lookup at the read, **never
+    `DmaFile::clone()` an archive's file** (its close is refused while a clone lives), and **the cache keeps an
+    archive only while `all_archives` names it**, which `remove_archive` takes it out of before it awaits.
+    Since [Resolved #340](docs/src/appendix/resolved/orphan-archives-swept.md) a start sweeps every table's
+    `archives/` of the files no map names (`fs/sweep.rs`), after the rehome and before any shard opens a table:
+    **a file is removed only once no map on disk names it, its log replayed and its index read, and never while
+    a shard runs**, since a fresh active archive is created before `all_archives` names it.
+    Since [F155](docs/src/features/listing-fields-apart.md) a bucket's `ObjectMeta` partition of one record may have a
+    **fields record** beside it (`ChainEntry::fields`), the row without its inline bytes: **the base is always the whole
+    partition**, so `records()`, `is_single()` and `bytes()` never name it and every get, load, merge, cut, digest,
+    snapshot and backup reads the base; **whatever counts, names or moves an archive's records takes `held_records()`**
+    (the replay, the counters, the gather, the sweep, a rehome); a fields record is made only from the base beside it
+    and dropped by any new base or fragment; only a walk of fields alone reads one, falling back to the base, and its rows
+    reach the object layer only as `ListedEntry`s, which no commit takes; and **no cluster node writes one before wire 19
+    is activated**, gated before a shard makes its tables (`FieldsGate`), a standalone node always.
+    Since [F133](docs/src/features/bounded-records.md) a sorted partition past `max_record_bytes` is a base and
+    the pieces its rows continue in (`ChainEntry::pieces`): **every reader of a chain reads its pieces** -
+    "no fragments" is not "one record", which is `is_single()` - above all the counters and the sweep, or an
+    archive holding pieces alone is deleted as empty; **`MapIntent` is append only and no larger than it was**
+    (`Pieces` is boxed: a reader finds an old frame's root by the enum's size), `LoggedChain`'s bytes are
+    pinned, and a slot's flags keep bit 0 for `REMOVED` and bits 1-7 for its piece count. Since
+    [O165](docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)
+    a get's pieces are checked in the loader's task through the check the table gives its map (`set_checker`, beside
+    `set_folder`), a sleep between two, and made archives on the loop by `ValidatedArchive::from_checked`: **every
+    `ValidatedArchive` was validated as its own type, by `new` or by the `CheckedRecord::check::<P>` it was made
+    from**, whose `TypeId` it holds to its own, and **the loader never checks two pieces in one poll**, nor yields
+    between them by its queue alone, which leaves the reactor waiting for the queue's 100 ms preemption. Since
+    [O164](docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)
+    bits 1-7 count runs where bit 14 of the slot's first-fragment index says its pieces are **packed**, each run a head
+    cell and its records' sizes four a cell: **a packed run's records lie where `write_record` lays each after the one
+    before** (`index::page::next_offset`), so never write anything between two pieces of a partition nor change
+    `ARCHIVE_RECORD_ALIGN` or `RECORD_PREFIX_LEN` without a page format of its own, and **no cluster node cuts a
+    partition past 128 records before wire 23 is activated** (`ArchiveMap::base_records`). Since
+    [O167](docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)
+    a merge rewrites only the pieces its batch and its fragments land in and keeps the rest where they lie, and a pass
+    moves only a chain's pieces in the archives it empties: **a write lands in the last piece whose first key is at or
+    before its own**, so **a piece's rows stay between its first key and the next piece's and a kept piece is never
+    changed**, and **a chain is named in its pieces' order whatever archives and offsets they lie at**, which every
+    reader takes it in, never sorted by offset. A condition judged in its piece is judged on the whole only while a
+    condition reads its own row and no other. Since
+    [Resolved #392](docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md) a walk page's view is
+    `ArchiveMap::scan_walk`, whose cursors read the map's runs sixteen pages ahead into a scans' cache of the index's
+    own (`PagedIndex::scan_cache`, `scan_cache_bytes`), apart from the point lookups' cache: **every read a scan's page
+    makes of its map is admitted through the `RunReads` its page hands down** (`PageMapReads`: its draws, **the pace
+    and read slot of the device the map lies on**, never its archives' since Resolved #445), **never `Unpaced` but for
+    a driver's page, a merge or a whole scan**, and **a merge forgets a
+    retired run's pages from the scans' cache**, which holds pages and never a run's handle
+  - `server/devices/` - A node's devices ([F85](docs/src/features/devices-and-pools.md)): the
+    claim (`claim.rs`, three outcomes, a path never created), the probe (`probe.rs`, tmpfs and btrfs
+    refused, a test's facts through `SHOAL_TEST_DEVICE_FACTS`), and `NodeDevices`, what was claimed,
+    shared by the control thread that reports it and the executors that serve it. Since
+    [F91](docs/src/features/rotational-devices.md) a disk the kernel calls rotational keeps a disk's
+    rules at the claim, each refusing the node's start by name: XFS, one slice, a journal on an SSD
+    (`journal: <dir>`, claimed and marked as a device is, `<journal>/<device>/slice-N/`, one a
+    filesystem, never created), and a cache writing through unless `write_cache: on`. **A journal is
+    never made again over a record**, and a slice reads only its own journal directory
+  - `server/objects/` - Object work: executors of their own on `resources.object_cpus`
+    (`executor.rs`, `ObjectStore` the handle), the budget every object buffer is drawn from
+    (`budget.rs`), and the device store (`store/`: the chunk and its header, the journal of free
+    segments and its seeded records, the free pool, the committer, the slice), and since
+    [F90](docs/src/features/erasure-coded-pools.md) the code (`codec.rs`: one `matrix_of(k, m)`
+    fixed forever, coders kept by thread, figures by node), run only on an object executor through
+    `ObjectStore::compute` in steps of at most 64 KiB, never on a shard. **Every file the
+    store is done with is closed explicitly** (`store::close`): glommio closes a dropped file on its
+    next I/O cycle, and never when its executor stops. Since [F86](docs/src/features/replicated-pools.md)
+    `serve.rs` answers a chunk request on a slice's owner (a whole chunk's pieces by one task a
+    stream), `put.rs` is a put's pipeline (unit CRCs computed once, `k + f` a stripe), `lane.rs` the
+    object lane (a link a remote slice an executor, a served lane handed in by a shard), and
+    `faults.rs` the fixture's crash points, held stager and forced ids, and since
+    [F108](docs/src/features/object-work-in-flight.md) `inflight.rs`, what each executor has in flight in
+    atomics the store reads without its mailbox: **a gauge is held by a guard its work's end drops,
+    never by a pair of calls**, and since [F109](docs/src/features/reads-from-stripe-buffers.md)
+    `range.rs`, a read's range as the parts its stripes were read in (`RangeParts`, a reply's
+    `range`): **a stripe answers exactly what was asked of it, or the read fails**, and a part is
+    never changed once it is in a range. **Every chunk request is
+    answered once**, and a dropped link answers every request it carried; **a reader's read is refused
+    by its link's sweep once its answer has not come within `object_read_timeout`**, and nothing else
+    is bounded there (item 316). **A served lane reads only
+    while its writer writes**: an answer it cannot frame or write ends the lane, so its asker's link
+    refuses what it carried (item 307). Since [F111](docs/src/features/lane-buffers.md) its writer
+    takes every answer ready, in order, into one call (at most 64 answers and 4 MiB), and its reader
+    reads a piece's units straight into a buffer its device writes from: **a frame's bytes are never
+    read past what its head says**. **A full lane holds its
+    sender while it writes** and refuses only once it wrote nothing for `STALL_AFTER` (item 238):
+    never refuse a request because a queue is full, or a put that outruns 1 GbE loses live holders.
+    **A staged record keeps every label it may be laid over** (`Record::also`) and an apply drops every
+    record at or below the sequence it applied (item 239): a record that kept one could not apply once
+    a fold moved its chunk, and writes in place stuck. **No walk of a chunk's records nests a call for each**: the
+    apply and the chain keep their path in a vector (item 313), since a chain a disk's batched applies left
+    a few hundred deep overflowed an executor's stack and ended its node. **Never `glommio::spawn_local` under a live `RefCell` borrow**:
+    glommio polls the task it spawns before the call returns, so the task runs under the spawner's
+    borrows (item 242: a stream's task panicked its executor on a failed slice's first piece)
+  - `server/shard/objects/` - The coordinator of an object operation, on the shard it reached (F86):
+    `place.rs` (a pool's pin, readiness and each stripe's holders), `put.rs` (inline, or registered,
+    striped and made current), `write.rs` (read, stage, conditional commit; the small write in its
+    commit, its fold and clear; extend and append), `read.rs`, `truncate.rs` (fence, then the
+    entry), `decide.rs` (a stage its stager left, settled by its row from shard zero), and since F89
+    `scrub.rs` (a light and a deep scrub of every placement group a shard leads, from a cursor
+    committed in its placement state), and since F90 `erasure.rs` (an erasure coded stripe's
+    gather, read, and write: whole, parity delta when `2d < k`, else reconstruct-write). **A stage
+    is discarded only on a definite refusal or a committed fact, never after a timeout**, and
+    **a record another record of its chunk stands on is decided with that one, never alone**: it
+    is committed, and its row may have cleared past it while a disk's apply waits (item 283)
+  - `server/tables/walk.rs`, `server/shard/walk.rs` - The walk of one tablet's rows
+    ([F87](docs/src/features/tablet-walk.md)): a page's resident partitions and the archive map's
+    view of its range captured on the loop in one step, read and merged off it, the copy checked
+    before and after; `TabletWalk` keeps a driver's cursor and floor, and asks a shed page again for
+    every driver (Resolved #345). A table's resident partitions are held by tablet
+    (`server/tables/resident.rs`). **Never await between a page's capture and its archive view**, and
+    a sorted partition with `check_disk` is merged over its archive, never taken whole. Since
+    [F129](docs/src/features/drivers-on-the-rebuilt-walk.md) every page is planned on the loop and read
+    on the rebuilt walk unless it asks to be captured (`WalkAsk::captured`, a backup archive's alone):
+    **a driver's page is never paced by the scans' share nor drawn from the scan budget, and its encode
+    steps are taken in order with its loop's messages, never from the second inbox**. Since
+    [O197](docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) a walk
+    may name its partitions (`NamedKeys`, an ordered page of whole rows' step): **a walk of named keys hands them out
+    in the order they were named, every comparison its merge, its reads ahead and its encode answers make going
+    through `walk_before`**, and **captures every key it names, never a saved position**, so a page stopped part way
+    covered a prefix in that order and a tombstone always shadows its archived copy. Since
+    [F130](docs/src/features/loop-steps-by-kind.md) every step a page holds its loop for is counted by
+    its kind, its thread's own cpu beside its wall (`server/step_clock.rs`): **a step's clock is
+    started and stopped on its loop's thread with nothing awaited between**, and `steps`,
+    `steps_past` and `longest_step_us` keep counting every step by the wall. **Every step's own cpu is read at its
+    stop**: [O152](docs/src/appendix/optimizations.md#o152-a-steps-own-cpu-read-only-past-its-bound)'s read only past
+    100 µs, sampled or teaching, was measured on the lab and not taken. Since
+    [Resolved #450](docs/src/appendix/resolved/ordered-index-steps-counted.md) an ordered page's steps of its index,
+    on its page's task, are a third kind (`indexes`): **each step is one future each of whose polls is a step
+    (`StepPolls`), its clock started and stopped inside the poll, and everything the step does but a page of whole
+    rows' walks is inside it, ~~a page of entries' last chunk placed in the step that ends it~~ every chunk of entries,
+    the page's last among them, placed in a step of its own after the core is offered up, never beside a range's read**
+    ([Resolved #455](docs/src/appendix/resolved/ordered-chunks-placed-apart.md)); a page of entries is one
+    of its class's `pages`, which no walk counts. Since item 353 a long
+    step's page faults and switches are read from its thread's counters outside its clock, **the
+    stop's read only past 100 µs by the wall**, and a node keeps its scan steps by shard beside each
+    shard's pinned cpu (`pinned_cpu`, `NodeStats::scan_steps_by_shard`). Since item 353's fix a capture
+    is timed by its parts, by the wall alone (`CaptureClock`): **its parts lie inside its step's clock**,
+    so its rest, the step's wall less its parts, is never below zero, and ~~**a capture's step allocates a fixed
+    number of times whatever its tablet's keys, its map's runs and its delta's entries**~~ since
+    [F136](docs/src/features/capture-allocates-nothing.md) **a warmed capture's step allocates nothing within its
+    thread's pools' bounds, and past them at most once a collection**: its keys, its captured partitions and its
+    view's delta copy go into buffers its thread kept (`KeyScratch`, `Resident`, `DeltaCopy`), emptied and kept again
+    as its page ends, the delta's values are `Rc<Change>` a copy shares, and **a scan's start copies the delta and
+    takes the runs, its cursors made at its first read over the runs as they stood at its start**, never later.
+    Since [F134](docs/src/features/walked-records-uncopied.md) every walk's archive read fills a buffer of the
+    heap's (`read_run_shared`, `read_record_shared`) and a record whose every row is live is handed out where
+    its read put it (`RecordBytes`): **a walk's record never leaves its executor as a glommio `ReadResult`**,
+    since a page's answer crosses threads and `ServerMsg`'s `unsafe impl Send` checks none of it, **a walked
+    partition's bytes are held no longer than its page's draw**, and a wave draws its reads in whole blocks at
+    its map's read alignment and copy room only where a fold will make bytes
+  - `server/shard/scan.rs`, `server/tables/walk/rows.rs` - A client's scan page (M24): a task over the walk of one
+    tablet, admitted once ([F141](docs/src/features/scan-pages-over-tablets.md)), its tablets read in ascending order
+    until its rows, its answer bytes, its work or its deadline, **no executor reading a tablet it does not host**
+    (`HostedElsewhere`), and **a page that covered a key answering with it**. A sorted partition that fits no page is
+    handed out part way ([F142](docs/src/features/split-partitions.md)): **a position's sort key is the last row
+    handed out, a hint is trusted only by its archive's stamp, and a hint marked `Position::SEARCHING` is where to
+    look on from, never the record after the position**, a page reading no more than its work looking (Resolved
+    #385). In rows ([F143](docs/src/features/scan-rows.md)) **every row read is a step's work, kept or not, and a row
+    held to a filter offers the core up after it** (`Steps::offer`, Resolved #382), a chunk drawn before it is made.
+    On the wire ([F144](docs/src/features/scan-pages-on-the-wire.md)) the refusals keep their order (a generated
+    table, an uncommitted one, the `scan` grant, the fingerprint, the layout, the bounds), **a page is answered once**
+    (its answer, one error frame, or its cancel's), every root of its body holds its draw, and at most
+    `SCAN_PAGES_A_CONNECTION` (8) are in flight a connection. **Only a cancel and an ended connection
+    `PageWatch::unask` a page**: one its waiter gave up is abandoned and still answered `Timeout` (Resolved #383).
+    On a cluster ([F152](docs/src/features/cluster-scan-pages.md)) **every tablet's copy is judged by its group before an
+    empty one is finished, a client's page reads a voter's copy alone** (`not_a_voter`: its map's spec and its applied
+    membership; a driver's walk still reads a learner's), each group at or past its floor and at `Quorum` past a barrier
+    (`page_copies`), and **what is waited for is waited for off the loop before the page takes a place**, every group at
+    once and never twice (`wait_for_copies`, `Waited`), four pages waiting a place at most. Since
+    [F156](docs/src/features/shard-aggregates.md) a page may be answered as an aggregate's partial
+    (`tables/walk/aggregate.rs`): its walks read as a page in rows reads and **every live row it keeps is counted
+    once and folded into each term where it lies**, a count alone of a scan that keeps every row taking each
+    partition's live rows as the walk counted them; its answer has no body and **holds its connection's place until
+    it is written** (Resolved #430). And since Resolved #429 **a page reads a tablet on, a walk at a time, while each
+    walk stops at its own bound and the page meets none of its own, its progress moved before each walk**, so a later
+    walk's refusal ends the page at the last key it covered and never names a tablet it read part of
+  - `pub use shoal_proto::shared` - so the whole of `server/` names the protocol unchanged.
+    Depends on `shoal-proto`, and **never** on `shoal-client`
+- **shoal-derive** - Procedural macros. Emits `::shoal::` paths only and depends on no shoal crate
+- **shoal** - The facade. `default-features = false` drops `shoal-core` and leaves a client
+- **shoal-client-check** - A schema that compiles against the client alone. Not a library: it
+  exists to fail if a server path creeps back into the client half of `#[shoal::db]`
+- **shoal-top** - The benchmark explorer ([F29](docs/src/features/benchmark-explorer.md)):
+  `index.rs` holds the portable index types and depends on `serde` alone, and everything behind the
+  `ui` feature draws them with `egui`/`egui_plot`. **`shoal-bench` enters it with
+  `default-features = false`**, which is what keeps egui out of `cargo tree -p shoal-bench
+  --no-default-features`. It must never depend on `shoal-bench`: that crate pulls `walkdir`, which
+  does not build for `wasm32-unknown-unknown`, and the explorer's primary target is a browser
+- **shoal-spike** - The Q1/Q13 spike ([F37](docs/src/features/node-identity-control-plane.md)): a
+  binary, `publish = false`, that drives N openraft groups on one pinned glommio executor through
+  a counting loopback network and prints what they cost; `fanout`
+  ([F39](docs/src/features/membership.md)) prices the topology push and the status reports
+  instead, and since X2 the pool map's frame beside it; `placement`
+  ([X2](docs/src/object-storage/placement-simulation.md)) simulates S5's placement candidates in
+  `src/placement/`, which is pure and names no engine type; `device`
+  ([X6](docs/src/object-storage/device-store-ssd.md)) drives S6's device store in `src/device/`,
+  where [X12](docs/src/object-storage/recovery-scrub-rates.md) adds real stripes, a rebuild and a
+  deep scrub at four paces, and a chunk server (`stripes.rs`, `rebuild.rs`, `deep.rs`, `net.rs`),
+  decoding with `rusty_erasure`, an edge the lockfile already held;
+  `stream` ([X11](docs/src/object-storage/streamed-bodies.md)) drives frames between glommio
+  executors and a tokio client in `src/stream/`, with the product's kTLS; `driver`
+  ([X13](docs/src/object-storage/benchmark-shape.md)) measures the bench driver alone in
+  `src/driver/` - seeded bytes made and checksummed, streamed to X11's server, a folder read -
+  with the one dependency a spike here adds to the lockfile, crc-fast; `store`
+  ([F85](docs/src/features/devices-and-pools.md)) retakes X6's figures from the product's store in
+  `src/store.rs`, and `fanout` sizes the real pool map beside X2's model. Depends on `shoal` with
+  the engine, and is the one place the control store is driven with three members in a group
+- **shoal-spike-erasure** - The X4 spike ([erasure coding crates](docs/src/object-storage/erasure-coding-crates.md)):
+  every erasure coding candidate S18 pinned behind one trait, checked against every loss pattern
+  and timed on one pinned core. **Not a workspace member**: its manifest carries an empty
+  `[workspace]`, so it has its own `Cargo.lock`, the erasure crates stay out of the workspace's
+  ~~until M18 adds the chosen one~~ (the chosen one, `rusty_erasure`, entered it ahead of M18 with
+  X9, ~~behind shoal-core's `x9` feature~~ through shoal-spike alone since F85), and `isa-l`'s C build (nasm, autotools, a `pkg-config` pinned at
+  0.3.22 so libisal-sys's source fallback is reachable) never touches a workspace build. Deleted
+  when M18 lands
+- **shoal-spike-checksum** - The X5 spike ([checksums](docs/src/object-storage/checksums.md)):
+  every checksum candidate S18 pinned behind one trait, held to published check values, compared
+  across hosts, builds and ways of feeding it, and timed on one pinned core, with a CRC combine of
+  its own written from zlib's method. **Not a workspace member**, for X4's reason: no candidate
+  reaches the workspace's lockfile until M13 adds the chosen one. Deleted when M13 lands
+- **shoal-spike-rows** - The X10 spike ([what a stripe row costs](docs/src/object-storage/stripe-row-costs.md)):
+  ~~a schema of four persistent unsorted tables shaped like S3's generated rows (`ObjectMeta`,
+  `StripeMeta`, a `StripeMeta` with a digest a chunk, and filler)~~ since M12 a schema of a bucket,
+  `spike: Bucket<Spike>`, whose generated rows it drives, and filler, with a `generated` feature that
+  opens the front door to them ([F79](docs/src/features/bucket-schema.md)); its node program `x10-node`, and
+  `x10`, a driver that aims writes at one tablet group's tablets and at its leader, reads every
+  member's `Replication` and `Stats` and every host's device and network counters around each cell,
+  and carries every `shoaladm` command. A workspace member, since it adds no crate to the lockfile;
+  thrown away like every spike's code
+- **shoal-spike-small** - The X8 spike ([one small write, three ways](docs/src/object-storage/small-writes.md)):
+  a schema of a row of bytes, X10's `StripeMeta` with a `pending` field and its `StripeHead`
+  projection, and filler; its node program `x8-node`; `x8-holder`, S6's holder of a stripe chunk on
+  one glommio executor (X6's ring journal and committer copied, a chunk file a slot, lanes under
+  the product's mutual kTLS); and `x8`, a driver that writes one small write by a row, by S7's B
+  and with its bytes in the commit, times each part, bounds the work a write leaves behind with a
+  gate a holder, counts every member's WAL syncs and every holder's, and carries every `shoaladm`
+  command. The holder's frames (`src/wire.rs`) are the spike's, not the product's. A workspace
+  member, since it adds no crate to the lockfile; thrown away like every spike's code
+- **shoal-spike-scan** - The X16 spike ([the walk beside the foreground](docs/src/future-work/scans/walk-beside-the-foreground.md)):
+  a schema of Cell, Big and Keyword, every table `dataset` so `shoaladm bench` drives them with its
+  scan kind and `scan` event; its node program `x16-node`, its admin program `x16` (every `shoaladm`
+  command) and `x16-data`, which writes Cell and Big from a seed and Keyword from the TMDB csv through
+  the TMDB loader's own rows. A workspace member, since it adds no crate to the lockfile; thrown away
+  once the scans spikes are done with it. Since [M24's exit](docs/src/future-work/scans/m24-exit.md) it has
+  `Tagged`, a table with a filterable tag and a projection, appended to the schema, `m24-node`, a standalone
+  node that writes its own figures to a file each second, and `m24-exit`, a driver of the reference cell's
+  mixture and a typed `client.scan(..)` on one client (`src/exit.rs` its captures). Since M27's exit it has
+  `SeriesLab` (`src/serieslab.rs`), the cell beside `Series`, a declared order of streams' sequences spread over four
+  tablets a stream, served by `m27-node` and driven by `m27`, every `shoaladm` command
+- **shoal-model** - The deterministic protocol model ([F36](docs/src/features/cluster-harness.md)):
+  the contract P1–P6 as executable checks over a Raft-shaped tablet group, with saved schedules
+  under `shoal-model/schedules/`. Since [X1](docs/src/object-storage/stripe-model.md) a second
+  model beside it, `src/stripe/`: the object store's stripe protocol held to P7–P13 and P15–P17,
+  its schedules under `schedules/stripe/`, kept as M11's acceptance tests; since the contract was
+  agreed (2026-10-09) it runs X8's small write in its commit both ways at r3, with a setting for
+  each rule that path depends on. A new field anywhere in a saved schedule (a knob, a weight, a row,
+  a message) is `#[serde(default, skip_serializing_if = ...)]` at today's behaviour, and the
+  generator draws nothing new for an old configuration, so every saved file and every block digest
+  in X1's records stays the same - `stripe_search report` against `target/lab/x1/runs/` proves it.
+  Depends on `serde` and
+  `serde_json` alone and names no shoal crate; keep it that way, since a schedule that needs the
+  engine to replay is worth nothing
+- **tmdb-dataset** - The TMDB dataset as a deployable database ([F54](docs/src/features/tmdb-dataset-deployment.md)),
+  under `examples/tmdb_dataset/`: the library is the schema, `tmdb-dataset-node` is its
+  `node::main`, and `tmdb-dataset-loader` is `load -i <inventory>` beside every shoaladm command
+  and the UI as `tui`. Both binaries use the one `Tmdb` type, so they cannot disagree about the
+  fingerprint. `shoaladm deploy` run in its directory finds `Tmdb` in the library and builds the
+  same node itself
+- **shoal-loadgen** - The schema generic benchmark ([F66](docs/src/features/dataset-benchmarks.md)):
+  the dataset folder and its streaming readers, the preload and insert pool, the spec and its arm
+  matrix, the seeded picker, per-second hdrhistogram windows, the driver, event window cutting,
+  the capture and compare. Generic over `S: DatasetSupport`; the per-table pieces come from the
+  table derives. **Links no engine** - `cargo tree -p shoal-loadgen | grep -c glommio` is 0. Since
+  [F94](docs/src/features/bench-object-endpoints.md) its object driver runs over an
+  `ObjectEndpoint`, a Shoal member's client or, behind `s3`, another store's S3 endpoint (SigV4,
+  `UNSIGNED-PAYLOAD`, path style): **the time of an operation is the same span through either**, and
+  `shoaladm bench s3` drives the others with the spec, arms and capture `bench run` uses
+- **bench-dataset** - `examples/bench_dataset/`, a small catalog schema with a committed dataset
+  (and a `dataset-bad/` refused by name) that the whole `shoaladm bench` path is tested against
+- **shoaladm** - Deploying and operating a cluster over ssh ([F51](docs/src/features/cluster-deployment.md)),
+  the inventory wizard ([F53](docs/src/features/inventory-wizard.md)), the cluster tab's model,
+  and since [F63](docs/src/features/shoaladm.md) building a schema's programs from its project:
+  `project` scans `src/main.rs` then `src/lib.rs` for `#[shoal::db]`, `build` generates a wrapper
+  crate under the project's `target/shoal-build/` and runs cargo, `cpu` probes a host and names
+  its `-C target-cpu`, `config` reads `~/.config/shoal/config.yaml` and installs programs under
+  `~/.local/shoal/bin`. The binary knows no schema: for a command that connects it builds the
+  schema's admin program and `exec`s it. Since F66 `bench/` is `shoaladm bench`: the bench's own
+  cluster (`owned.rs`, every root moved and checked disjoint), host changes undone on every way out
+  (`hosts.rs`), events, `--profile` builds (a wrapper of their own, `build::Flavor`), and the run on
+  a thread of its own drawn in the stats view. **Links no engine** - `cargo tree -p shoaladm | grep -c glommio`
+  is 0 - and every dependency is one the lockfile already resolves. Since F86 nodes may share a
+  machine (`deploy/machines.rs`): behind one ssh target each gets a unit `shoal-<cluster>-<node>`,
+  a directory of its own and listeners on its own address, refused by name if their cpus, roots or
+  devices overlap; a node alone keeps `shoal-<cluster>`. Since item 353's fix every unit runs its allocator at
+  `MIMALLOC_PURGE_DELAY=100` (`ALLOCATOR_PURGE_DELAY_MS`): **never `-1`**, since a node's budget is judged on its
+  resident memory every 250 ms, and a delay past that check would let a node evict again before its last eviction showed
+- **shoalctl** - The terminal UI, a library entered by `shoalctl::cli::main_blocking::<DbClient>()`
+  and a binary that builds that program for the project's schema and runs it (F63). Depends on
+  `shoaladm` for the cluster tab's model and for connecting to a deployed cluster; links no engine
+
+### Key Abstractions
+
+**Table Types:**
+- `Bucket<Marker, Db, TableNames>` - Not a table: the two persistent unsorted tables a bucket's
+  metadata lives in, generated by `#[shoal::db]` and held by its field ([F79](docs/src/features/bucket-schema.md)).
+  No `Drop` impl, since the generated `shutdown` moves its tables out
+- `PersistentSortedTable<T, Storage, TableNames>` - Partitioned + sorted with disk persistence
+- `PersistentUnsortedTable<T, Storage, TableNames>` - Partitioned only with disk persistence
+- `EphemeralSortedTable<T>` / `EphemeralUnsortedTable<T>` - In-memory only. **Aliases**, not
+  implementations: the same two tables with `NoStorage` as the engine, so they cannot drift from
+  the persistent pair ([F9](docs/src/features/ephemeral-tables.md)). A schema writes one generic
+  and the macro fills the rest in. Nothing they hold is ever evicted, and nothing survives a
+  restart.
+
+**Macros:**
+- `#[derive(ShoalSortedTable)]` - Generates query structs (Get, Insert, Update, Delete) and trait impl for sorted tables
+- `#[derive(ShoalUnsortedTable)]` - Same for unsorted tables
+- `#[shoal::db]` (`#[shoal::db(client)]` for the client half alone; there is no `shoal_db`) - Attribute macro that rewrites table field types (adds `<Self>` to storage and `TableNames`; for an ephemeral table there is no storage generic to add it to, so `Self` is pushed as one) and generates `TableNames` enum, `*Client` struct, `QueryKinds`/`ResponseKinds` enums. It classifies a field by looking for `Sorted`/`Unsorted`/`Persistent`/`Ephemeral`/`Bucket` in the first segment of the type name, so a table type named anything else is a compile error with a span. Since [F79](docs/src/features/bucket-schema.md) a field `posters: Bucket<Posters>` (a unit struct marker) is a bucket: it generates two persistent unsorted tables, `PostersObjectMeta` and `PostersStripeMeta`, whose rows' content is `shoal::shared::objects`, a `{Db}Buckets` enum and the marker's `BucketRows`. The fields are read once into a model (`shoal-derive/src/schema.rs`) every generator reads; a table is reached through its access path (`self.posters.objects`). **A client's query of a generated table is refused `GeneratedTable` at the front door whoever asks** (`refuse_generated`, before `authorize`), and no table grant reaches one
+
+**Field Attributes:**
+- `#[shoal_table(db = "DbName", dataset)]` - `dataset` lets the table be loaded from a dataset file
+  and benchmarked by name (F66); the row must also derive `serde::Deserialize`
+- `#[shoal(partition)]` - Partition key (required)
+- `#[shoal(sort)]` - Sort key (sorted tables only): any `SortKey`, several fields making a tuple, whose archived
+  form orders as it does (Resolved #42, #207); chrono's times through `shoal::time` (F131)
+- `#[shoal(filter)]` - Filterable field
+- `#[shoal(aggregate)]` - A field a scan's aggregate may sum, or take the least or greatest of: an integer of up to
+  64 bits, a float, an option of one or an alias of either, named on the wire by its position, so it moves no
+  fingerprint ([F156](docs/src/features/shard-aggregates.md))
+- `#[shoal(update)]` - Updatable field
+- `#[shoal_table(db = "DbName")]` - Links table to database schema
+
+### Server Model
+
+- One shard per CPU core (cpu 0 reserved for coordination; a cluster node also reserves the
+  control core's whole physical core for its control thread unless `cluster.control_core_shared`)
+- Since [F139](docs/src/features/io-workers-off-the-shards.md) `resources.io_worker_cpus` places every shard's io_uring
+  workers, which run what its rings cannot complete inline (each WAL batch's `fdatasync`), and its glommio blocking thread:
+  `own` (each on its shard's cpu, as before), `control`, `spare` or a list, resolved at the start (`server/io_workers.rs`) and
+  registered by the glommio fork as each shard's main ring is created (`LocalExecutorPoolBuilder::io_worker_cpus`). **The set
+  never holds a shard's cpu**, since Linux 7.0 leaves a worker on its executor's cpu when the set holds it; **the registration
+  comes before an executor's first request**, since a worker started before it keeps its cpu; and **every cpu is judged online
+  here**, since the kernel takes an offline one without a word
+  **`own` is the default, and is never moved off without a node's syncs measured where they are sent from**: a sync
+  goes through the hardware queue of the cpu that sends it, and on the lab (O147's A/B, 2026-11-10) five shards' syncs
+  sent from two cpus went through two of a 970 EVO's per-cpu queues, and the cell lost a quarter of its inserts (O171)
+- Since [F47](docs/src/features/local-rehome.md) a shard is two things: an *executor*, one per
+  core, that owns the `Shard-N` files, and a *slot*, the shard a peer names. A cluster node's
+  slots (`cluster.slots`, one per core by default) are claimed once into the marker's `shards`
+  and never move - every group identity is hashed from them - and `shoal-hosting.json` says
+  which executor hosts each slot and owns each tablet (`server/hosting.rs`); a standalone node
+  hosts per tablet. Changing `resources.cores` is a rehome (`server/rehome/`) run before any
+  shard starts under `shoal-rehome.json`, a manifest resumed at its step: fold, copy the moving
+  archived records, move the moving groups' WAL entries and sidecars through `GroupStore`,
+  reclaim, finalize. A peer never learns an executor number: `peer::listener::dispatch_target`
+  is the one place a slot becomes one, and a group's address on this node is `spec.me(node)`,
+  never the executor id. More cores than slots is refused; grow past them with a `Replace`.
+- Since [F44](docs/src/features/repair.md) every archive record is `[size][gxhash64][payload]`
+  behind a format 2 header, written by `write_record` and verified by `ArchiveMap::read_record`
+  and nowhere else; a scrub is `Command::scrub`, a command whose tablet is `SCRUB_TABLET`,
+  applied in committed order and never handed to a compactor; a quarantine is
+  `MachineState::quarantined`, persisted under `wal/Shard-N/quarantine/`, decided locally and
+  committed through the node's report; `Repair` is driven by the group's leader in
+  `shard/repair.rs` with every phase committed before the step it names, and a durable copy is
+  repaired by restarting its group from its held checkpoint with the received file pending
+- A `cluster:` block makes the node a cluster member ([F37](docs/src/features/node-identity-control-plane.md)):
+  `server/meta.rs` mints a `NodeId` and a `ClusterId` into a format 3 marker, `server/control/`
+  runs an embedded `openraft 0.10.0-alpha.34` group on a glommio `AsyncRuntime` written there, and
+  `ShoalPool::topology()` reports what it committed. Absent, none of that exists
+- Since [F39](docs/src/features/membership.md) the group is the cluster's membership: a node with
+  `seeds` joins through them as a learner, the leader promotes voters up to `control_voters`, a
+  `TabletMap` built from the committed state is pushed whole to every shard (`server/map.rs`)
+  and to every subscribed client, admin operations ride the client connection, writes are
+  admitted against the write quorum, and the leader's phi-accrual detector (`control/detector.rs`)
+  commits a silent member `Down`. Never hold a `RefCell` borrow across an `.await` on the control
+  core, and never retry a proposal on a metrics change without a backoff - both starve the one
+  executor RaftCore, the links and the loop share. The control store is no exception: a log
+  rewrite that held its state across its file writes met a replication stream's read (item 245).
+  **A control append waits for its answer at least `CONTROL_APPEND_FLOOR` (1 s)**, never openraft's
+  heartbeat-long budget, which dropped every late answer and left a leader without a lease; votes keep
+  openraft's (Resolved #358). The control listener answers a `Join`, a `StatusReport` or a forwarded
+  `Propose` off its loop, so the appends and votes behind one on its connection are never held
+- Since [F46](docs/src/features/capacity-rebalancing.md) a member has a `phase` beside its
+  `health` - `Member`, `Leaving`, `Removing`, `Removed` - and `is_placeable` is the one
+  placement check; a `Down` verdict under `auto_remove_after` opens a grace the leader counts
+  in committed eighths (`GraceElapsed`) and expires into a removal plan; `Decommission`,
+  `Remove`, `Maintenance` and `Rebalance` are operations recording plans (`control/plan.rs`)
+  whose steps the pure planner (`control/planner.rs`) derives from the sets as served, the
+  members' weights and the archived bytes and free bytes they report - kept in the leader's
+  memory, never committed - and the leader issues as ordinary moves; a drained member is
+  tombstoned before it leaves the control group and its identity is refused at every door.
+  Every stream a node sends draws on one token bucket (`stream_bytes_per_sec`, one `StreamBudget`
+  a node handed to every shard since Resolved #204; a bucket a shard before it), a shard
+  installs `concurrent_streams` at once, and `disk_reserve` is checked by the planner and again
+  by the receiver at the begin. Since [F82](docs/src/features/root-capacity.md) a node reports
+  every storage root (`StatusReport::roots`: size, free bytes, device, uses) and both checks judge
+  every root a move writes by one rule, `shoal::shared::capacity::RootCapacity::need`: every root
+  keeps the reserve, and the primary or a throughput root keeps the move's bytes too. The append
+  reserve reads the WAL's root alone
+- Since [F41](docs/src/features/read-consistency.md) a read is served at `One` or `Quorum`: a
+  `Quorum` read obtains a `ReadIndex` barrier from its group's leader - its own handle when it
+  leads, `ReplicateKind::ReadBarrier` over the lane when not - and waits for its own apply
+  through it on a spawned task that posts `ServerMsg::ReadReady`; a committed write's answer
+  carries a `SessionToken` a later read is served past. Every gather (`server/shard/gather.rs`)
+  has a slot per share, an attempt per bundle and a deadline (`networking.query_deadline`), the
+  sweeper runs on every node, and a read refusal is answered as a response, never through the
+  metadata's carried failure, which cannot reach a sealed answer. The read options and token
+  sections ride the wire only between peers that granted `CLIENT_CAP_READ_OPTIONS` at the hello.
+  Since [F100](docs/src/features/lease-reads.md) a node with `cluster.replication.lease_reads` takes a
+  barrier on a group it leads as openraft's `LeaseRead` while a quorum acknowledged it within half
+  its lease, and a round otherwise; off by default. **Never call `ReadPolicy::LeaseRead` without
+  `Lease::holds_for_reads` first**
+- Since [F40](docs/src/features/replication.md) every tablet is replicated: a shard hosts one
+  `openraft` group per table and replica set the map derives (`server/map.rs`, `GroupSpec`),
+  its log is the shard's shared format 2 WAL (`server/wal/`, one fsync per batch across groups),
+  a write is a `Command` proposed through the local replica and applied in committed order by
+  `apply` on every replica (`server/shard/groups.rs`), and a cluster node writes no intent log.
+  Never await a group's `apply` on the shard loop - `Raft::new` re-applies the checkpoint on the
+  caller's task, so groups start on spawned tasks and the loop only receives; only the placement
+  primary initializes a fresh group; and a sealed WAL segment is handed to a compactor only once
+  every group applied past it and deleted only once every group purged past it. Since
+  [F138](docs/src/features/wal-segments-written-ahead.md) a node may write its WALs `direct` or `shared`
+  (`cluster.replication.wal_mode`, `wal/direct.rs`, `wal/flush.rs`): **a direct segment is zero filled and
+  synced with its directory before its first batch and never reused, a recovered segment with frames is
+  never written directly, a write is durable only through a flush begun after it completed, a failed
+  shared flush poisons its device's group for good, and `shared` is refused off XFS and ext4**, where an
+  overwrite is not in place. **A checkpoint write's
+  capture and its sidecar's encoding are its task's, a group a step** (O159): a group's checkpoint and
+  entries are read in one borrow, and the capture whole is what a group started from reads
+  (`KeptCheckpoint`); taken whole on the loop they held a Zen1 shard 16 ms at every compacted segment. **The shard loop
+  yields between messages, and a replication link's answers reach the network from the link's own
+  task, never through the loop's queue** (item 284): a burst of client queries otherwise held a
+  leader's cores, links and answers until its lease lapsed. A member's unanswered requests are its
+  silence only while it sends nothing (`member_quiet_for`, by member). **A shard's loop never awaits a
+  core**: its groups' cores are probed at most once a second on a task of its own, which posts the dead
+  back (`ServerMsg::CoresProbed`, Resolved #352)
+- Since [F85](docs/src/features/devices-and-pools.md) a node claims the devices in
+  `storage.devices` and serves their slices on object executors of its own, one a cpu in
+  `resources.object_cpus`, taken off the shards one thread at a time and started in `ready` after
+  the shards answer; **object work never runs on a table shard**. Each executor has three queues at
+  a 100 µs goal and a budget carved from `node_memory` before the rows'. A device's identity is
+  committed by `ObserveDevices` and its failure by `ReportDevices` (`seq` ordered), both behind wire
+  8; the pool map rides `ControlState` and the shard-only half of `TabletMap`, and its generation
+  never moves on health. Placement is weighted rendezvous on `rendezvous::LOG2_TABLE`, integers
+  throughout; never take a weight as a float or a logarithm from libm. Under `apply_sync: shared` an
+  apply is durable by a sync of the slice's `flush` file, correct only while a chunk is overwritten
+  within written extents: ~~never fallocate,~~ never extend or leave an unwritten extent in a chunk
+  or a pool file, and since F96 never name a fresh file before every byte of it is written and it is
+  synced by itself. ~~No client's byte reaches a device until M15~~
+- Since [F86](docs/src/features/replicated-pools.md) a replicated pool's objects past the inline
+  threshold are stripes on devices across nodes: a pool is pinned by the control leader's `PinPool`
+  at the generation it was first ready at and places there until M16; a stripe's commit is F68's
+  conditional write on its row's sequence, its bundle id the write's, the stripe's and the try's,
+  and a reused identity on a generated table is answered `IdentityReused` "applied" or "refused";
+  a missed position is the write's label with its tag's top bit set; a write under the pool's
+  `small_writes` rides its commit as the row's pending bytes. Bytes between nodes ride
+  `Lane::Object` (wire 9, `CAP_OBJECT_LANE_V1`), whose hello names a slice and whose connection is
+  handed to the object executor that owns it. A slice keeps a chunk's previous state until its next
+  apply. **Nothing is decided by a time a row carries**
+- Since [F88](docs/src/features/recovery-and-moves.md) a placement group's state is its tablet
+  group's (`MachineState::placement`, `shoal-proto/src/shared/placement_state.rs`): an epoch, its
+  generation and positions, a move in flight, and the missed record derived at apply from committed
+  rows; persisted as of the checkpoint inside the retry table's sidecar and carried in a snapshot's
+  tagged trailer (format 3), a copy that cannot know it stalling. Every stripe commit claims the
+  epoch it was staged under and is refused `Placement` at any other, its frame excluded from
+  compaction (`ShardWal::exclude`); placement commands ride `PLACEMENT_TABLET` and never reach a
+  compactor. Each shard runs a rebuild task and a move task over the stripe groups it leads
+  (`shard/objects/recover.rs`, `moves.rs`), every request they make a background one that waits
+  for its slice's foreground and its device's `recovery_ceiling`, but a confirmation and a listing.
+  **A move's slot moves no topology version and is read from the control thread, never from a
+  shard's map** (item 243). **A rebuild is never staged and left, and no slice applies a whole
+  chunk older than its own**; **a moving position counts as
+  holding a label only where both its slices hold it**; a pool's groups move to its `target`, a
+  failed device on a live node is retired, and a down node is held through its grace. **A slot
+  bounds bytes, never safety** (item 250): a group whose old holders list nothing of it moves with
+  no admission, ahead of the rest, and its copier takes a slot before its first byte arrives. A
+  device serves nothing once it failed, was retired or was removed (`DeviceRecord::serves_nothing`,
+  item 333): a removal never fails it. Wire 10
+- Since [F89](docs/src/features/scrub-and-repair.md) a chunk that fails its own checksum, found by a
+  read, an apply, a listing or a deep scrub's `Verify`, is **set aside** in its slice's `quarantine/`
+  (`Slice::quarantine`), missing to every path from then on, counted against its device - ten in ten
+  minutes fail it - and removed only once a whole chunk placed at its id verifies. A read's failure
+  marks its position missed (`Meta::mark_missed`), and a rebuild marks a corrupt source in the commit
+  that makes its target current and reports a stripe no copy verifies as lost. Each shard drives a
+  light and a deep scrub over the stripe groups it leads (`shard/objects/scrub.rs`), one placement
+  group at a time from a cursor in the group's `PlacementState::scrub`, moved by `ScrubBegin`,
+  `ScrubStep` and `ScrubEnd`, which **move no epoch**; a step from anywhere but where the cursor was
+  read is refused. A scrub's request (`ChunkRequest::Scrub`) waits for its slice's foreground **and
+  recovery**, holds the slice's one scrub permit and draws on the device's ceiling. **A scrub never
+  makes a position current: it marks, and F88's rebuild mends.** A rebuild and a scrub of one shard
+  hold a stripe's row (`MetaClient::hold_row`) from their read to their commit. Wire 11
+- Since [F91](docs/src/features/rotational-devices.md) a disk's slice is on an object executor no
+  SSD's shares (the last; jobs and remote sends are dealt round the others), and **every slice's
+  applies run on the apply queue, counted as `applying`, never as foreground**: a rebuild, a move and a
+  scrub wait for every apply in flight. A rotational slice's applies wait for a batch
+  (`store/applier.rs`) issued whole once its foreground is done or one bound (`apply_batch`, 100 ms)
+  has passed; a range of its chunk is read in one span, and since [F105](docs/src/features/store-reads-in-place.md)
+  every slice's is, each unit verified in the buffer the device put it in and a range the file gives
+  whole answered from those buffers (`Span`, `!Send`, holding its read's draw); **a cache never holds
+  a device's buffer**. Since [F110](docs/src/features/store-checks-in-place.md) a read whose answer
+  crosses to a shard (the store's `serve`, never a lane's `answer`) reads its run in one read into a
+  buffer of the heap's (`read_run`, the fork's `read_into_at` into an `OwnedDmaBuffer`) and hands it
+  over as `ChunkBytes::Shared`, its draw inside: **a buffer handed to another thread is always the
+  heap's**, and shared bytes are copied before they change. The store's checks read in place
+  (`read_in_place`), and an apply writes a record's units from the journal's buffers. A whole stage beside a journal elsewhere joins
+  its own device's flush before its record is synced. Devices sharing a journal are one `device`
+  domain (`journal:<id>`). A pool that says `media: rotational` cuts `k` chunks of 4 MiB or more and
+  survives two losses unless `accept_rebuild_exposure`. A lost journal's disk serves with a fresh one
+  and its node asks a light scrub at once. Wire 13
+- Since [F90](docs/src/features/erasure-coded-pools.md) an erasure coded pool stores a 4 MiB stripe
+  as `k` contiguous data chunks and `m` parity chunks as long as the first; a data chunk past a short
+  stripe's end is never stored and its position is current by definition. A chunk's header, a
+  piece and a listed entry carry the stripe's length, which a rowless stripe is judged by. **A
+  decode takes only bytes at the label the row names** (`erasure::take`): never a chunk of a write
+  ahead or behind. Every erasure coded write is staged, never ridden in its commit; a parity holder
+  stages the new values a change folds to (`StageParity`), never the change, and reads its own
+  parity at the label it expects; a commit's `ChangedUnits` names only the touched positions. An
+  erasure coded position's missed record is always whole and is rebuilt by decode from `k` that
+  verify; a move copies the same position or decodes. A deep pass checks one placement group in
+  `parity_every` against its data by 4 KiB summaries (`VerifySummary`), and counts a mismatch
+  without mending it. Wire 12
+- Since [F92](docs/src/features/reclamation-and-device-lifecycle.md) what nothing refers to is removed
+  on the committed fact that frees it. Every chunk names its **owner**, the consumer's key for its
+  entry (`path_key` for a bucket), in its header's bytes 112 to 120, its pieces, its listing and its
+  row, and an entry keeps a retired object's `extent`. **A holder removes a retired object's chunks or
+  a released group only under a seal** (`ChunkRequest::Seal`, `store/slice/reclaim.rs`) set before the
+  driver's strong read of the fact; a sealed request waits, never refused, and a removal under a seal
+  that lapsed or was replaced is refused `NotSealed`; **a slice refuses a write of what it removed
+  for a seal's lapse after** (`refuse_removed`, `Removed`), so a late piece never brings it back, and
+  a put removes what a stale placement made it write on a holder its group moved off **on every
+  way out of its check, refused or committed** (Resolved #253). **Shard zero of every node sweeps its slices of stray groups** (`Reclaimer::sweep`): a
+  group whose state neither places on a slice nor names it left, and is not moving, is removed under
+  a seal set before the read that found it so; one the pool's target places there is never read, and
+  a release takes its group's emptied directory, or every pass finds it again. Each shard's
+  reclaimer (`shard/objects/reclaim.rs`) walks the object entries it leads every `reclaim_poll` and
+  takes a retired object past `reclaim_grace` on its own clock - chunks, rows tombstoned then
+  deleted, id - and a live object's oldest floor by X1's `Reclaim`; the move driver releases every
+  slice a switch or an abort names in `PgState::left`; a light scrub asks a row-less chunk's owner
+  and removes what its entry names nowhere.
+  **Registration never brings a retired id back**: a try given up after writing answers `Abandoned`,
+  which a client that minted its identity puts again under a new one. **`PgState::left` and
+  `PgView::left` are always written**: the sidecar and a placement answer are postcard, which skips no
+  field safely. A device is drained, removed and tombstoned, reweighted, and drained past
+  `checksum_drain` failures; **a drained, retired or removed device never begins an era again**, its
+  node refuses to serve it by name, and a removal is admitted on committed facts alone
+  (`ReportDevices::empty`). A pinned pool is fitted again at every generation. Wire 14
+- Since [F93](docs/src/features/operations-and-the-real-cluster.md) a schema has a **lineage**, its
+  id after every field (`SCHEMA_LINEAGE`, and `FINGERPRINT_LINEAGE` with the client wire mixed in),
+  which a hello, a join and a client are judged by, and each table a **fingerprint** of its own that
+  stands wherever a schema id stood for one table. The cluster's schema is committed
+  (`ControlState.schema`) and moves only by `ExtendSchema`, once every member's committed record
+  holds it; a query of a table not committed is refused `UncommittedTable`, and a build below the
+  committed schema stops. **Every `QueryKinds` payload is boxed** (`AsBox`, held by a const assert
+  to `QueryShape`): an inline payload changes every bundle's stride with the next append. A restore
+  judges each file by its table's fingerprint, never a schema id; a bucket is backed up as its
+  objects, `<path>/<op>/<Bucket>/<group>.objects`, each at one state, and never as its rows, and
+  **a restore judges every bucket's archives whole at the scan, each tablet in exactly one**, from
+  the tablets each manifest names (item 315). **Every node writes an ended backup's record beside its
+  files** (`<path>/<op>/backup.json`, `ControlPlane::record_backups`, from committed state alone, the
+  same bytes on each), and **a restore reads it before any file and refuses a backup without one**,
+  a failed group, a written file not gathered and a file it does not name (item 322); a group's table
+  and tablets are kept at the request (`BackupRecord.placed`), since its identity cannot name them. A
+  stripe whose holders are past its row (`Label::ahead_of`) and whose row a second `Quorum` read
+  leaves unchanged is refused `Behind` by name and kept for `ResolveStripe`. **A group's checkpoint
+  moves for every segment it is done with**, its table merged anything there or not (item 258). Wire 15
+- Since [F96](docs/src/features/chunk-file-classes.md) a stripe chunk's file is the **class** of
+  units it holds (`class_units`: the fewest, a power of two, capped at the chunk's), and nothing is
+  written ahead: a whole chunk takes a file of its class a removed chunk gave back, or makes one as
+  `free/<len>/<n>.tmp`, allocated, its units, zeros to its class and header written, and synced by
+  itself, then renamed over its chunk or into the pool under its record. The pool keeps at most
+  `free_files` a length. **A chunk is never extended in place**: a write that takes a chunk past
+  its class (`Geometry::outgrows`) reads the units it does not carry and is staged whole, an erasure
+  coded one rewritten whole (`plan_write`), and a holder refuses a stage of units past its file's
+  real room `Invalid`, which a rebuild answers with a whole copy. A small write rides its commit
+  only inside its class. **A holder sizes a file by class only once wire 16 is activated**
+  (`CLASS_WIRE_VERSION`, `Lanes::classed`); no frame moved. Wire 16
+- Since [Resolved #336](docs/src/appendix/resolved/restore-drives-fenced.md) a restore's group is driven by
+  one drive at a time once wire 17 is activated (`RESTORE_FENCE_WIRE_VERSION`): every progress carries the
+  term of the group's lead its drive drives under (`GroupRestore::term`, read again after the install's
+  restart), `apply_restore_progress` refuses an older term or a retried try `Superseded`, **never moves a
+  group's phase back**, and answers a drive behind the record `RestoreAhead` with it, which its loop drives
+  again from. **A drive learns where its group stands from the answer to its commit, never from its map**;
+  below 17 the term is set aside as a build before it drops it. No frame moved. Wire 17
+- Since [F151](docs/src/features/scan-wire-version.md) a cluster answers a client's scan only once wire 18 is activated
+  (`SCAN_WIRE_VERSION`): **a connection's grant of `CLIENT_CAP_SCANS` is judged once, at its accept, from its shard's
+  map** (`StreamSettings::answers_scans`), and **no committed grant names `scan` below 18**, held out at the proposal,
+  refused at every replica's apply (`change_grants`) and held out of a bootstrap's seed (`seeded_grants`, Resolved #404),
+  which `shoaladm`'s bootstrap grants again once it activated 18. Every node with scans on paces a scan's answers to its
+  link's share (F147), a cluster's too. No frame moved. Wire 18
+- Since [F155](docs/src/features/listing-fields-apart.md) a cluster's merges, passes and installs write a bucket's fields
+  records only once wire 19 is activated (`FIELDS_WIRE_VERSION`): a build before it ends its intent log at a `Fields`
+  frame and cannot follow an index slot's fields bit, so a node rolled back before activation meets none. No frame moved.
+  Wire 19
+- Since [F156](docs/src/features/shard-aggregates.md) a cluster answers a page as an aggregate's partial only once wire 20
+  is activated (`AGGREGATE_WIRE_VERSION`): **a connection's grant of `CLIENT_CAP_SCAN_AGGREGATES` is judged once, at its
+  accept, beside scans** (`ScanAnswers`), a standalone node granting it always, and the read relay ends a connection
+  that sends an aggregate's page it was not granted, since a build before it ends one for that body. Wire 20
+- Since [F158](docs/src/features/bucket-listing-on-the-shard.md) a cluster lists a bucket only once wire 21 is activated
+  (`LISTING_WIRE_VERSION`), a standalone node always. A listing is a scan page of kind 2: **its target is the bucket's
+  `BucketId`, never its generated table** (`judge_listing` maps it, a page of kind 1 naming the table still refused
+  `GeneratedTable`), **it is admitted by `scan` on the bucket**, which `read` never grants, and its fingerprint is
+  `listing_fingerprint` of its `ObjectMeta` table's. Its walks read fields alone, a resident row captured as its fields
+  (`EncodeAsk::fields`), and **only `ListedObject::from_archived` makes an entry**, of a live one's fields and never its
+  bytes, metadata or tags, in chunks of kind 4 riding the rows body (`RowsBody::place`). **`LISTING_LAYOUT_VERSION` moves
+  with any change to a `ListedObject`'s archived bytes.** No capability bit: an older build refuses a page of kind 2 by
+  name and keeps its connection. Wire 21
+- Since [F166](docs/src/features/ordered-pages.md) a cluster answers an ordered page only once wire 22 is activated
+  (`ORDERED_WIRE_VERSION`), a standalone node always: **a connection's grant of `CLIENT_CAP_ORDERED_SCANS` (bit 7, the
+  hello's last) is judged once, at its accept, beside scans**, and the read relay ends a connection that sends kind 3
+  ungranted, since a build before it ends one that names it. An ordered page reads **one tablet's range of its table's
+  order index**, between encodings of that tablet, **never a tablet marked for its entries to be made again** (F165,
+  refused `Unavailable`), its index's pages paced by ~~the archive map's device~~ **the device its maps lie on, never its
+  archives'** (`ArchiveMap::maps_pace`, Resolved #443) after each step, **its waits summed across its walks and its
+  index** and the page ended short past a second (Resolved #444), and its position the
+  last encoding it covered. **`ORDERED_LAYOUT_VERSION` moves with any change to an `OrderedEntry`'s archived bytes.**
+  Since [Resolved #461](docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md) a chunk keeps its entries
+  back to back in buffers it never gives up and archives its root from them (`tables/walk/ordered.rs`): **`EntryRef` and
+  `ChunkRef` keep an `OrderedEntry`'s and a `GetRows`'s fields in their order**, so a field added to either is added to
+  its shape, and `a_chunks_root_is_never_grown` holds the bytes to an owned chunk's. Since
+  [Resolved #462](docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md) **a range copies of each delta
+  map at most as many live entries as it hands back and as many removals as it passes over**, a map stopped short
+  bounding what it answers, and **a page's `RangeRead` and `OrderedChunks` are its shard thread's** (`OrderedScratch`),
+  **given back with no run, page, pace or place of the page's in them**.
+  Wire 22
+- Since [O164](docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)
+  a cluster's merges, passes and installs cut a sorted partition into more than 128 records, its pieces packed in its
+  index slot, only once wire 23 is activated (`PACKED_PIECES_WIRE_VERSION`), a standalone node always: a build before
+  it reads a packed slot's runs as an index past its page and panics. No frame moved. Wire 23
+- Since [O166](docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)
+  a snapshot file of format 4 carries a partition in pieces as its records, its base and each piece in sort order under
+  its key, in a row, where a cut folded it into one and an install cut it again: **a cluster cuts format 4 only once wire
+  24 is activated** (`SNAPSHOT_PIECES_WIRE_VERSION`, `SNAPSHOT_V4_FROM_WIRE`), since a build before it installs each
+  later record of a key over the one before, and an export always writes it. **Every reader of a snapshot takes a
+  partition through `SnapshotReader::next_partition`**, never assuming a record is a partition; **an install holds a
+  partition's records to `IntentReadSupport::check_pieces` before it writes them as they came** (each holds a row, each
+  begins past the last row of the one before; an unsorted partition is never more than one), and refuses a key the file
+  names twice; and **a restore file is never written past its cluster's activated format**: below 24 a backup holding
+  pieces is refused by name (`in_pieces_past`). A partition with fragments over it is still folded. No frame moved. Wire 24
+- Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
+  (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
+  (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this
+  node chose it for, `SliceState::chosen` since item 314, a remote slice's reads this node has
+  outstanding, each counted by `read_from` under a guard from the choice), a local copy on a tie and
+  remote ties in turn; a pool on SSDs reads its local copy first. **Count a read only through
+  `read_from`'s guard**, never by a pair of calls a cancelled read could leave half done.
+  Since [F101](docs/src/features/disk-read-margin.md) each remote holder's queue carries the node's
+  `storage.object_timings.disk_read_margin` (`order_by_queue`), four by default; `null`, the local
+  copy first
+- Since [F102](docs/src/features/read-unit-cache.md) a node may keep `resources.object_cache` (~~none unless
+  set~~ an eighth of `node_memory` unless set on a node that claims devices since
+  [F107](docs/src/features/cache-default-share.md), settled at its start, carved out of `node_memory`
+  beside `object_memory`) of the units its object reads verified:
+  each object executor keeps a `UnitCache` (`server/objects/store/cache.rs`), shared out by the
+  slices it owns and given to each as it opens. A reader's read takes a range from it only when
+  every unit is held at a label it asked for, and fills it under the chunk's read lock. **A unit is
+  put in only once a read verified it, at the label the read made**, **every change a slice makes
+  to a chunk drops its units** (`Slice::uncache`, beside `drop_previous` and `keep_previous`), and
+  **a background or scrub request neither takes from it nor fills it** (`serve_as`, which `gate`
+  hands it in its class since item 299: only a whole chunk's pieces are unwrapped)
+- Since [item 338](docs/src/appendix/resolved/resident-floor-reserve.md) a node's **floor**, what it holds resident
+  that eviction cannot free, is judged: the eviction list keeps the charge of what it names summed (`EvictionList`,
+  `server/memory.rs`; **change it only through its methods**), every shard publishes that and its rows at each memory
+  check (`NodeRows`), and a check past `node_memory` by more than the node's evictable rows hold is past the floor.
+  **Judge it by what eviction could free, never by every row**: a row past its last archive is in no list, and judged
+  as a row it had every check evict what the foreground read back. **Never evict at every check there**: the check is
+  counted (`floor_checks`) and warned of, and each shard holds its evictable rows to a reserve,
+  `memory_budget / ROW_RESERVE_SHARE`, a pass above it (`MemoryPressure::Floor`) leaving three fifths of it. A pass
+  past `node_memory` by no more than the evictable rows hold runs as #149's did. A node whose resident set at ready,
+  less its rows and with object work and scans carved out, reaches `node_memory` is refused by name
+  (`Resources::check_floor`, before the object executors start)
+- Since [F117](docs/src/features/scan-class.md) a table shard has a third queue, the scan queue (100 shares, 100 us),
+  where a scan's walk page reads in 64 KiB steps, and its loop a second inbox (`shard/idle.rs`) whose steps run only
+  while no message waits, or one at most every 10 ms and fifty of its holds. **A scan page's copy, boundary and
+  installs are read at its capture from the second inbox, never carried from its admission**, and a driver's page
+  is captured at its admission, as it always was (F116's class decides which), and since F129 planned there, its
+  encode steps taken from the main inbox in order. Since [F124](docs/src/features/scan-page-planned.md) a scan's page is
+  planned there (`WalkBounds::plan`), copying nothing, and **every planned partition is encoded in a step of the second inbox
+  over a fresh lookup of its key, an overlay folded only over the map as it is after that step, never the plan's view**.
+  Since [F125](docs/src/features/page-reads-in-runs.md) it reads its archives in waves ahead of its merge
+  (`tables/walk/reads.rs`): **a wave is drawn whole before any read is issued and each read paced before it is, a record
+  of a run is verified as a read of it alone is, and a run that cannot be read whole is read again a record at a time**.
+  Since [F126](docs/src/features/encodes-in-steps.md) **no encode step takes more than 64 KiB of a partition and a row**,
+  **nor more rows than its table's steps on the shard have shown 50 µs holds** (item 347, `EncodeCosts`),
+  **nor more than its copy takes in 25 µs of its loop, and a partition is taken whole and uncopied only within 64 rows**
+  (item 350, `ENCODE_COPY_TIME`, `ENCODE_ROWS_WHOLE`):
+  a sorted partition's rows past the last piece's a step, an accessible one's bytes shared. Since
+  [F137](docs/src/features/encode-steps-together.md) a partition's first step takes the small planned partitions after
+  it too (`ENCODE_KEYS`, 64, one `encode_tablet` call a step): **those bounds are the step's sum, every partition after
+  its first is taken whole or left, never cut, none starts past the copy's deadline**, a continued partition is asked
+  alone, and **a step its rows allowance ended teaches however few rows it took** (`EncodeTook::held_by_rows`). And
+  **every piece of an
+  overlay folded over its archive as the map holds it after the last step, never before any piece's**; since
+  [O172](docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page)
+  a page cut inside an overlaid partition reads a window of its archive before the later steps, so **its chain is
+  taken again after the last step and the window read again if it moved**, and **an overlay's parts are clamped at
+  the page's cut before they are folded**; a fragment's span is kept on its map by where the fragment lies alone. Since
+  [F127](docs/src/features/folds-in-steps.md) **a fold of a scan's page yields after every 64 KiB of rows**, a partition
+  handed out in pieces (`WalkedPartition::more`: **a reader of a sorted walked partition reads every piece**), and **a
+  page's copy is checked before what its reads found**, so a page read across an install quarantines nothing.
+  Since [F119](docs/src/features/scan-pacing.md) a scan page's
+  archived reads take their bytes from their device's pace (`server/scans.rs`, set on each table's `ArchiveMap`): its
+  ceiling always and its trickle too while any shard has a foreground read in flight there. **A foreground read is
+  counted from before it asks its device until its last byte is read, on its own shard's cache line, and never while
+  its outcome waits to be sent**. Since [F128](docs/src/features/device-time-pace.md) its device time too, from a share
+  of the device's busy time a second at what the scans' own reads have shown a byte costs (**every scan read charged
+  and taught the whole blocks it touches, each at least 4 KiB, an index page's read among them**, since Resolved #449:
+  a lone small record taught its latency over its own bytes), at most sixteen scan reads in
+  flight a device, and a page that has waited a second for its device ends short between waves. **Never cut a read to
+  the pace**: a disk's cost a byte rises as its reads shrink, which would cut them to single records. **A chunk and its
+  time are sized from one reading of the cost, again at every ask, and no take holds more than a bucket's burst**; **a
+  page's waiter gives it up only after a whole deadline without progress**. Since item 346 **a wave's reads are paced a
+  group at a time, as many as the device holds in flight within one take, and go out together**: a read paced alone goes
+  out alone once the share binds, and the device's time a byte is then learned as one read's whole latency. Since item
+  355 **a device serves its scans' waiting takes, and their reads waiting for a place, in the order they came**, the head
+  alone asking and keeping its turn through its own waits, its place left on every way out (a bucket grants a take only
+  whole, so a page asking a burst starved behind pages taking less), and **a page its waiter gave up takes and reads
+  nothing more** (`PageWatch`): its waits end, its merge ends at its next step, and it is counted as given up.
+  Since [F135](docs/src/features/scan-budget-floor.md) **a node's scan budget is never less than the largest row it
+  admits** (`Conf::scan_floor`: its request body bound and 64 KiB), and **the scan budget serves its waiting draws in
+  turn** (`Budget::in_turn`): a draw that does not wait is refused while one waits, and only the head waits past its
+  own bound. **Never let a draw behind the head wait past its own bound**, or the head waits on room a draw queued
+  behind it holds; **never await a draw on a shard's loop**, and **never make the object store's budget `in_turn`**
+  until its draws are shown to need it
+- Uses `glommio` LocalExecutor for thread-per-core async I/O
+- `kanal` channels for lock-free inter-shard communication
+- Consistent hash ring for partition routing
+
+### Client Model
+
+- `Shoal<S>` wraps TCP connection pool (min 10, max 50 connections)
+- Three streaming modes: `send()`, `stream()`, `stream_unordered()`
+- UUID-based query tracking for response routing
+- Since [F74](docs/src/features/client-routing.md) a client routes by topology by default: a
+  `RouteTable` built from every pushed frame (`shoal-proto/src/shared/routes.rs`) sends a write and
+  a strong read to its group's preferred leader and a read at `One` to a holder, a bundle bound for
+  several nodes goes as runs under its own id and indexes, and a pool to each node opens on first
+  use. **A test, arm or tool that means to reach one node pins `Routing::Endpoints`** - the
+  fixture's `pinned()`, shoal-bench's `Context::client()`, `contend` - or it stops exercising the
+  forward path it is about. The placement rule lives once, in `shoal-proto/src/shared/placement.rs`
+- Since [F80](docs/src/features/object-wire.md) `client.bucket::<M>()` is a bucket's handle: `put`,
+  `get`, `read_at`, `stat`, `delete` and `open` (an `ObjectFile` that reads and seeks), each one
+  object frame on a connection set apart for long streams, retried under the same identity, a
+  read's CRC-64/NVME ~~checked as it arrives~~ checked over its whole range once it is in (`client/objects.rs`,
+  `judge`; [Resolved #366](docs/src/appendix/resolved/wire-comments-and-answer-head.md)). ~~Every object is held in its
+  path's `ObjectMeta` entry until M14 gives a pool a device; writing in place is M15's~~ Since
+  [F86](docs/src/features/replicated-pools.md) it writes in place, appends and truncates, reads in
+  ranges of at most `max_read` restarting if the object changes under it, and `ObjectFile` writes
+  as `AsyncWrite`
+- Since [F145](docs/src/features/scan-driver.md) `client.scan(MovieScan::new())` reads a table whole from a standalone
+  node (`client/scans.rs`): a stream an executor learned from the pages' own `HostedElsewhere` refusals, **no row of a
+  page handed on until its whole answer is in, held to the page that asked it, and every chunk validated**, **every ask
+  under a fresh page id**, a checkpoint over exactly the pages handed out whole, and `split(n)`. **A short or empty page
+  never ends a scan**, and **its patience counts what the scan waits, never what its caller takes between pages**
+  (Resolved #384). SHQL's `SCAN` and shoalctl's paging share the driver ([F146](docs/src/features/shql-scan.md));
+  `SELECT` never scans. Since [F153](docs/src/features/cluster-scan-driver.md) a client routing by topology scans a
+  cluster by a state of its own (`client/scans/cluster.rs`, synchronous and tested apart): **every unfinished tablet is
+  in exactly one place**, a lane, one page in flight or resting; **a page is judged against the floors held at its ask**
+  and dropped whole below one; **a floor never lowers** and comes from answers and tokens alone, sent under the group an
+  answer named or the route table guesses; **at `Quorum` one page in flight takes a group's barrier**; and **every
+  stream takes from its own lane before any steals**. A client pinned to its endpoints is refused a cluster's scan
+- Since [F156](docs/src/features/shard-aggregates.md) `client.aggregate(MovieScan::new(), Aggregates::new().sum(..))` asks
+  a scan whose pages answer partials, `aggregate_shql`/`aggregate_text` SHQL's `SCAN COUNT(*), SUM(f) ... FROM`: **each
+  partial is held to its page's terms and its table's field kinds before anything is folded** (`Partial::from_answer`),
+  **and handed out once, where a scan of rows hands a page out**, so a checkpoint covers exactly what was folded and a
+  caller that resumes keeps its total beside it; `Scan::total` folds every page left
+- Since [F167](docs/src/features/client-ordered-scan.md) `client.ordered(ReadingScan::under(placement).from(..).to(..))`
+  reads one placement value of a declared table in its declared order (`client/scans/ordered.rs`), its entries or, by
+  `ordered_rows`, its whole rows: **a scan of each tablet the value spreads over, one tablet a scan, through the scan
+  driver**, so routing, floors, barriers and refusals are a scan's; **no entry is handed out while a tablet not finished
+  has none in hand**, and one at or before the last handed out ends the scan; its checkpoint's cursors are **each its
+  own tablet's bytes and the last encoding's rest**
+- Since [F75](docs/src/features/client-cancel.md) a result stream that ends before its answers
+  are all in - dropped, timed out, or failed - cancels what it is still owed on every connection
+  that owes it (`client/cancel.rs`, `cancel_owed`). A pooled connection's write half is shared
+  (`ConnShared`) so a cancel can reach it after the send returned it to the pool. **Every frame a
+  client writes on a pooled connection goes through `ConnShared::write`**, which writes queued
+  cancels first; that ordering is what keeps a retry behind its cancel
+
+### Wire Protocol
+
+Every frame begins with an eight byte header - version, message type, two flag bytes and a
+32-bit length that counts every byte after it - and a connection opens with a handshake that
+carries the schema fingerprint ([F10](docs/src/features/framing-and-protocol-evolution.md),
+`docs/src/architecture/wire-protocol.md`).
+
+- Client→Server: `[8-byte header][26-byte trace context, if flagged][rkyv-serialized Queries]`
+- Server→Client: `[8-byte header][16-byte query id][48-byte session token, if flagged][16-byte leader hint, if flagged][rkyv-serialized ResponseKinds]`
+- Since [F73](docs/src/features/bodies-across-frames.md) a body longer than a frame is a stream,
+  between peers that agreed to `CLIENT_CAP_STREAMS` at the hello: an opener (`Queries` or
+  `Response` with `Flags::STREAMED`, declaring the length), then `Data` frames
+  `[8-byte header][16-byte id][8-byte offset][bytes]` with `Flags::LAST` on the final one. Every
+  frame is judged by `stream::Inbound` in `shoal-proto`, and one that breaks its stream ends the
+  connection. A bundle that fits the server's frame is framed exactly as before, the server
+  routes a streamed bundle only once `BodyAssembly` holds all of it, and `shard/outbox.rs` writes
+  whole frames between a long answer's data frames. The client keeps
+  `StreamConfig::dedicated_connections` apart for long streams; never send one on the shared pool
+- Since [F80](docs/src/features/object-wire.md) an object operation is `ObjectOp` (type 28), a
+  fixed little-endian head of 56 bytes then the path and a put's attributes, answered by one
+  `ObjectAnswer` (type 29), an 80 byte head and a tail; a put's bytes and a read's range are F73's
+  `Data` frames under the operation's id. Sent only on a connection granted `CLIENT_CAP_OBJECTS`
+  (bit 4), which a server grants only beside streams. **Neither head is an archive**, a frame that
+  cannot be right ends its connection, and a request a bucket does not serve is answered by name.
+  On a server an operation is a task on the coordinating shard that sends ordinary queries of the
+  bucket's `ObjectMeta` row through the shard's ~~object lane~~ metadata client (`MetaClient`,
+  `server/shard/objects/`, `ServerMsg::Internal`, `Front::Internal`); **every internal bundle has a
+  fresh v7 id and no meter**, and **an object reply is never passed through `answered`**. Since
+  [F86](docs/src/features/replicated-pools.md) the object lane is the peer lane of chunk bytes:
+  `ChunkRequest` (type 30) and `ChunkResponse` (31), fixed little-endian heads, never archives.
+  Since [F106](docs/src/features/lane-copies.md) a holder writes a read's answer as its head
+  (`ChunkReply::bytes_head`) and the buffers its store read it into, one vectored frame, and the
+  asker keeps the bytes in the body its link read (`decode_owned`, `ChunkBytes`); **a served answer
+  holds its buffers, their draw and its request's room until it is written**, and the glommio fork's
+  streams write a vector as one `sendmsg` of at most 1,024 buffers, never with `MSG_ZEROCOPY`. A
+  piece's and a unit's bytes are `bytes::Bytes`, shared by every holder's request, sent as parts
+  (`encode_parts`) and sliced from the serving lane's body (`decode_shared`): **a request's carried
+  bytes are never changed once shared**. A small frame is one segment since, and the kernel probes
+  a lone segment's loss only after its minimum RTO, so **the replication and control lanes set
+  `TCP_RTO_MIN_US`** (`cluster.transport.rto_min`, 5 ms; `peer::lane_takes_rto_min`): at the kernel's
+  200 ms a table's strong reads across hosts had a 110 ms tail beside a full link. **A client's
+  connection holds `networking.rto_min` until its first object operation** (`ClientRto`), and **a
+  lane of bytes keeps the kernel's**: a connection idle past its timeout restarts its window, which
+  at 5 ms on every connection made gets at one in flight 0.61 times as fast
+  ([Resolved #304](docs/src/appendix/resolved/lone-frame-loss-probe.md)). Since
+  [F112](docs/src/features/object-congestion.md) **an object lane, and a client's connection from its
+  first object operation, may run under a named congestion control at both ends**
+  (`cluster.transport.object_congestion`, `networking.object_congestion`,
+  `ShoalBuilder::object_congestion`; ~~`bbr` unless named~~ the host's unless named since
+  [F113](docs/src/features/slow-start-after-idle.md)): a host that refuses it keeps the host's, said
+  once, and **its name is judged a word before a unit, run as root, writes it**
+  (`sockets::is_congestion_name`). **Never default it to BBR without its retransmissions read**:
+  where gets met at one link it resent 15 to 29 times the segments cubic did. Since F113 shoaladm
+  keeps every window through an idle with each node's host's `net.ipv4.tcp_slow_start_after_idle =
+  0`, in `/etc/sysctl.d/60-<unit>.conf`; **a unit's file carries the host's own value from before any
+  Shoal unit set it, and `destroy` puts it back only once no Shoal unit's file remains**
+- Since [F144](docs/src/features/scan-pages-on-the-wire.md) a scan's page is `ScanPage` (type 32), answered by one
+  `ScanAnswer` (33) under the page's id and its body in F73's `Data` frames of at most `SCAN_DATA_FRAME_BYTES`
+  (256 KiB), sent only on a connection granted `CLIENT_CAP_SCANS` (bit 5), which **a node grants only where it answers
+  scans, a standalone node before M25, and only beside streams and cancels**. A page's frame is held to
+  `MAX_SCAN_PAGE_FRAME` before anything is allocated for it, a frame that cannot be right ends its connection, and a
+  page the node will not serve is answered by name. A `Cancel` of a page's id stops it at its next step.
+  Since [F147](docs/src/features/scan-link-pace.md) a node reads its interfaces' speeds at its start and every connection
+  writing a scan's answer is paced by the kernel (`SO_MAX_PACING_RATE`) to its part of `scans.link_share` (25%) of the
+  link it leaves by, the link's rate shared out among the connections streaming one there, at most a data frame unsent
+  (`server/link_pace.rs`, `ConnPace` in `write_replies`): **only a connection's own write relay sets its socket's pace**,
+  since a descriptor is reused once closed, **a connection counts on its link through a guard**, a whole frame asks the
+  pace nothing, and loopback is never paced, **nor a connection whose peer is one of the host's own addresses**, which
+  rides loopback whichever of them it reached (Resolved #423). A client's scans ride `scan_pool`, apart from the connections its objects use
+- Since [F156](docs/src/features/shard-aggregates.md) a page's body byte may be 2, an aggregate's: its terms (4 bytes each,
+  counted at the head's 66..68) between the positions and the spec, and an answer with **no body, never `STREAMED`**, its
+  count `rows_out` and each term's value (32 bytes, counted at 76..78) between the map and the position, sent only on a
+  connection granted `CLIENT_CAP_SCAN_AGGREGATES` (bit 6). **A term names a field by its position, and every count is
+  capped at sixteen before anything is sized by it**
+- Since [F75](docs/src/features/client-cancel.md) `Cancel` (type 12) is `[8-byte header][16-byte
+  bundle id]`, sent only on a connection granted `CLIENT_CAP_CANCEL` and answered with exactly one
+  `Error` frame of code `Cancelled` (33). It covers the arrivals of the bundle on its connection
+  before it, bounded by the coordinating shard's attempt counter: the read relay hands it to that
+  shard's own queue behind the bundles it read. Every shard reads the node's `CancelBoard`
+  (`server/cancel.rs`) before it runs a query and answers a covered one `Cancelled` - **refused,
+  never dropped** - and only a read: **a cancel never stops a write**, whose answer alone is
+  dropped. `Outbox::cancel` takes back what the relay owes, and every answer carries the
+  coordinator's attempt, the flushed path's too.
+  **Keep `CancelBoard::covers` one atomic load while the board is empty**; it is on every query's
+  path. A `PeerCancel` follows forwards only down a data lane that negotiated `CAP_CANCEL_V1`
+  Since [F114](docs/src/features/early-cancel-cut.md) the read relay leaves a cancel for the write
+  relay as it reads it (`ReplyBacklog::note_cancel`), which cuts a stream of the bundle already begun
+  before its next frame; **no stream of a cancelled bundle opens between its cut and its
+  acknowledgement** (`Outbox::hold`), since a client ends its connection on a second opener under an
+  id it is still assembling, and the write relay yields between stream frames so the read relay runs
+
+## Configuration (shoal.yml)
+
+```yaml
+resources:
+  cores: 12                    # Number of cores for shards
+  exclude_cores: [12, 13, 14, 15]  # Physical cores to exclude, both SMT threads of each
+  memory: "4Gi"                # Memory limit; exceeding it evicts 40% of current usage
+  object_cpus: [1]             # F85: one object executor a cpu, needed by any device
+  object_memory: 256MiB        # F85: the object budget, carved out of memory before the rows'
+  object_cache: 2GiB           # F102: the units reads verified, answered again without a device; F107: an eighth of memory unless set, 0 for none
+  scan_memory: 64MiB           # F118: a scan page's buffers, drawn before allocated; 8 MiB a shard unless set (F125), none with scans off; never under the largest row admitted and 64 KiB (F135)
+storage:
+  default:
+    filesystem:
+      latency_sensitive:
+        path: "/opt/shoal"
+      throughput_sensitive:
+        path: "/opt/shoal"
+  devices:                     # F85: a pool's disks, each a mounted directory, never created
+    - {path: /mnt/nvme1/shoal, class: ssd}    # slices, weight, reserve, apply_sync, journal_size, free_files
+    - {path: /mnt/hdd0/shoal, class: hdd, journal: /mnt/nvme1/shoal-journal}   # F91: a disk's journal on an SSD
+  pools:                       # F80: a bucket's storage, committed at bootstrap
+    fast: {class: ssd, redundancy: {replicas: 3}, inline: 16KiB}   # F85: placement_groups; F86: small_writes
+    bulk: {class: hdd, media: rotational, redundancy: {replicas: 3}}   # F91: 4 MiB chunks, two losses survived
+  buckets:
+    Posters: {pool: fast}      # every declared bucket bound, or the start is refused
+tracing:
+  level: Info                  # Trace/Debug/Info/Warn/Error/Off
+scans:                         # F116: a scan's walk pages, admitted apart from the drivers'
+  enabled: true
+  pages_in_flight: 2
+  ceiling: 100MiB              # F119: a second, every shard's scans of one device together
+  trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
+  device_time: 75ms            # F128: a device's busy time a second its scans take, at what their reads show a byte costs
+  device_reads: 16             # F128: scan reads in flight on a device at once (O146); never under 4 (O155)
+  link_share: 25%              # F147: of each link's speed, every scan answer leaving by it together; null for none
+```
+
+## Usage Pattern
+
+```rust
+// 1. Define table with derive macros
+#[derive(ShoalUnsortedTable)]
+#[shoal_table(db = "MyDb")]
+pub struct MyTable {
+    #[shoal(partition)]
+    pub id: u64,
+    #[shoal(filter)]
+    pub name: String,
+}
+
+// 2. Define database schema
+#[shoal::db]
+pub struct MyDb {
+    pub my_table: PersistentUnsortedTable<MyTable, FileSystem>,
+}
+
+// 3. Start server
+let conf = Conf::from_file("shoal.yml")?;
+let pool = ShoalPool::<MyDb>::start(conf)?;
+
+// 4. Create client and send queries
+let client = Shoal::<MyDbClient>::new("127.0.0.1:12000").await?;
+let mut results = client.send(queries).await?;
+```
+
+## Key Dependencies
+
+- `rkyv` - Zero-copy serialization (all data types must derive rkyv traits). **0.8.18 at least**: before it,
+  its check never held an archived B-tree's or hash table's stored count to what it holds, and both iterators
+  trust that count (Resolved #368, #470). Never lower the floor; `shoal-proto`'s `traits::tests` fail on 0.8.12
+- `glommio` - Thread-per-core async runtime with DMA filesystem support
+- `gxhash` - Fast hashing for partition keys
+- `kanal` - Lock-free channels
+- `bb8` - Connection pooling
+- `openraft` and `base2histogram` - forks beside the repository (`../openraft`, `../base2histogram`), each the
+  published crate in its first commit and Shoal's patches after it, entered through the workspace's
+  `[patch.crates-io]` as glommio's fork is (O158). Commit a change there on its current branch; never push
