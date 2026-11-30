@@ -938,7 +938,7 @@ mod tests {
     use crate::server::tables::storage::fs::map::write_record;
     use crate::server::tables::storage::fs::ArchiveMap;
     use crate::server::tables::walk::{
-        ArchivedWalk, Captured, Folded, NamedKeys, PageDraws, PendingWalk, WalkBounds, WalkRows, PACED_BOUND,
+        ArchivedWalk, Captured, Folded, NamedKeys, PageDraws, PendingWalk, ReadOn, WalkBounds, WalkRows, PACED_BOUND,
     };
     use crate::server::ServerError;
     use crate::shared::identity::TableId;
@@ -1087,9 +1087,10 @@ mod tests {
             resume: None,
             fields: false,
             keys: None,
+            read_on: ReadOn::driver(),
         };
         // the view a table's walk takes, its cursors reading the map ahead to the page's high end
-        let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high));
+        let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high, None));
         PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
     }
 
@@ -1113,9 +1114,10 @@ mod tests {
             resume: None,
             fields: true,
             keys: None,
+            read_on: ReadOn::driver(),
         };
         // the view a table's walk of fields alone takes
-        let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high)).fields_only(true);
+        let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high, None)).fields_only(true);
         PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
     }
 
@@ -1354,6 +1356,7 @@ mod tests {
             resume: None,
             fields: false,
             keys: Some(named.clone()),
+            read_on: ReadOn::driver(),
         };
         // the view a table's walk of named keys takes, in their order, and a resident tombstone of 40
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk_points(named.sorted().clone())).in_order(named.clone());
@@ -1426,10 +1429,11 @@ mod tests {
                     resume: None,
                     fields: false,
                     keys: None,
+                    read_on: ReadOn::driver(),
                 };
                 let resident: VecDeque<(u64, Captured)> =
                     (1..=3_000u64).map(|key| (key * 10, Captured::Shadow)).collect();
-                let archived = ArchivedWalk::new(map.clone(), map.scan_walk(0, u64::MAX, u64::MAX));
+                let archived = ArchivedWalk::new(map.clone(), map.scan_walk(0, u64::MAX, u64::MAX, None));
                 PendingWalk::new(bounds, u64::MAX, resident, archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
             };
             // a scan's page, with a budget and a device of its own

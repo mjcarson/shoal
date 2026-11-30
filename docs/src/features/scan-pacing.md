@@ -171,7 +171,8 @@ The two are kept apart, and the limitation is recorded.
   task, as F117 left them. M23's plan step reads them.~~ Since
   [Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md) they are: a scan page's
   every read of its archive map's runs takes its bytes from its device's pace and a place among its
-  scan reads, as its reads of records do, and reads sixteen pages ahead for its walk's next pages.
+  scan reads, as its reads of records do, and reads ~~sixteen pages ahead~~ up to sixteen pages a read ahead
+  for its walk's next pages, since [O181](../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss) only through the tablets its own page reads.
   Unpaced, they were a resident scan's every read of its device, a few hundred a second beside the
   intent logs' fdatasyncs, and [item 391](../appendix/resolved/paced-scan-reads-and-inserts.md)'s insert part.
 - **A record looked up again after its archive moved** is read on what its first ~~credit~~ take was

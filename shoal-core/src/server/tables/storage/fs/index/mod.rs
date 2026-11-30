@@ -152,10 +152,20 @@ struct ScanStart {
     /// The ranges
     ranges: ScanRanges,
     /// A walk page's read ahead: the map's cache of the pages its walks read ahead, none where it
-    /// has no room for a page, and the last key the walk will ask for; none for any other scan. Only
-    /// an `Rc`'s count moves at the start, so a capture's view still asks the allocator for nothing
-    /// (item 392, O154)
-    ahead: Option<(Option<Rc<RefCell<PageCache>>>, u64)>,
+    /// has no room for a page, the last key whose every page it may read ahead to, and the tablets its
+    /// page reads past it; none for any other scan. Only an `Rc`'s and an `Arc`'s counts move at the
+    /// start, so a capture's view still asks the allocator for nothing (item 392, O154, O181)
+    ahead: Option<AheadStart>,
+}
+
+/// What a walk page's read ahead is made of at its scan's first read (item 392, O181)
+struct AheadStart {
+    /// The map's cache of the pages its walks read ahead, none where it has no room for a page
+    cache: Option<Rc<RefCell<PageCache>>>,
+    /// The last key whose every page it may read ahead to
+    to: u64,
+    /// The tablets its page reads, ascending, whose pages past `to` alone it may read on through
+    then: Option<Arc<[u16]>>,
 }
 
 /// The entries a merged run holds from which its merge is logged at info, not debug
@@ -335,8 +345,8 @@ impl Scan {
                 // a range of each point, made here off the loop (O197)
                 ScanRanges::Points(points) => points.iter().map(|key| (*key, *key)).collect(),
             };
-            // a walk page's cursors read ahead together, made here off the loop (item 392)
-            self.ahead = ahead.map(|(cache, to)| Rc::new(ReadAhead::new(cache, to)));
+            // a walk page's cursors read ahead together, made here off the loop (item 392, O181)
+            self.ahead = ahead.map(|AheadStart { cache, to, then }| Rc::new(ReadAhead::new(cache, to, then)));
             let mut sources = Vec::with_capacity(1 + runs.len());
             sources.push(Source::Delta(delta));
             sources.extend(runs.iter().map(|run| {
@@ -734,17 +744,19 @@ impl PagedIndex {
         self.scan_from(began, ScanRanges::Many(normalize(ranges)))
     }
 
-    /// A walk page's view of its range, whose cursors may read ahead up to `to`, the last key the
-    /// walk's next pages will ask for
-    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    /// A walk page's view of its range, whose cursors may read ahead every page up to `to`, and past it
+    /// only through the pages of the tablets its page reads after it
+    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md),
+    /// [O181](../../../../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
     ///
     /// # Arguments
     ///
     /// * `low` - The range's first key
     /// * `high` - Its last key, inclusive
-    /// * `to` - The last key the walk will ask for, at or past `high`
+    /// * `to` - The last key whose every page the walk may read ahead to, at or past `high`
+    /// * `then` - The tablets the walk's page reads, ascending, none for a walk of no other tablet
     #[must_use]
-    pub fn scan_walk(&self, low: u64, high: u64, to: u64) -> Scan {
+    pub fn scan_walk(&self, low: u64, high: u64, to: u64, then: Option<Arc<[u16]>>) -> Scan {
         let began = Instant::now();
         // a range that holds no key is no range, as `normalize` has it
         let ranges = if low <= high {
@@ -753,7 +765,7 @@ impl PagedIndex {
             ScanRanges::Many(Vec::new())
         };
         // read ahead no further than the walk will ask, and never behind its own range
-        self.scan_ahead_from(began, ranges, Some(to.max(high)))
+        self.scan_ahead_from(began, ranges, Some((to.max(high), then)))
     }
 
     /// A walk page's view of some named keys, its cursors reading through the scans' cache the page of
@@ -768,7 +780,7 @@ impl PagedIndex {
     pub fn scan_points(&self, points: Arc<[u64]>) -> Scan {
         let began = Instant::now();
         // a read ahead to the least key reads nothing past each key's own page, and keeps that page
-        self.scan_ahead_from(began, ScanRanges::Points(points), Some(0))
+        self.scan_ahead_from(began, ScanRanges::Points(points), Some((0, None)))
     }
 
     /// The live chains of one key range in key order, as the index stands now
@@ -805,14 +817,16 @@ impl PagedIndex {
     }
 
     /// A scan of some ranges as the index stands now, its cursors reading ahead through the scans'
-    /// cache up to a last key if one is given (item 392)
+    /// cache up to a last key, and past it through some tablets' pages, if one is given (item 392,
+    /// O181)
     ///
     /// # Arguments
     ///
     /// * `began` - When the scan began, which its parts are timed from
     /// * `ranges` - The ranges
-    /// * `to` - The last key a walk's cursors may read ahead to, none for no read ahead
-    fn scan_ahead_from(&self, began: Instant, ranges: ScanRanges, to: Option<u64>) -> Scan {
+    /// * `ahead` - The last key whose every page a walk's cursors may read ahead to, and the tablets
+    ///   whose pages alone they may read on through past it; none for no read ahead
+    fn scan_ahead_from(&self, began: Instant, ranges: ScanRanges, ahead: Option<(u64, Option<Arc<[u16]>>)>) -> Scan {
         // each part of the scan's start timed by the wall, so a walk page's capture can say which
         // held its view (item 353): a read through the vDSO a part
         let delta = self.delta.borrow();
@@ -858,9 +872,9 @@ impl PagedIndex {
         let taken = Instant::now();
         // a walk counts what it reads of the runs, and reads ahead only where the scans' cache holds
         // a page, since a read ahead it could not keep would be a read thrown away (item 392)
-        let ahead = to.map(|to| {
+        let ahead = ahead.map(|(to, then)| {
             let cache = self.scan_cache.borrow().holds_a_page().then(|| self.scan_cache.clone());
-            (cache, to)
+            AheadStart { cache, to, then }
         });
         Scan {
             start: Some(ScanStart {
@@ -1087,6 +1101,7 @@ mod tests {
     use glommio::LocalExecutor;
     use std::collections::{BTreeMap, HashMap};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -1096,6 +1111,7 @@ mod tests {
     use crate::server::tables::storage::fs::conf::ArchiveMapConf;
     use crate::server::tables::storage::fs::map::{ArchiveEntry, ChainEntry};
     use crate::server::ServerError;
+    use crate::shared::placement::tablet_range;
 
     /// Create a temp dir on a filesystem that supports direct IO
     ///
@@ -1181,7 +1197,7 @@ mod tests {
         let (mut walked, mut device, mut bytes, mut cached) = (0usize, 0u64, 0u64, 0u64);
         for page in keys.chunks(50) {
             let (low, high) = (page[0], page[page.len() - 1]);
-            let mut scan = index.scan_walk(low, high, to);
+            let mut scan = index.scan_walk(low, high, to, None);
             while let Some((found, _)) = scan.next_with(reads).await.expect("a read") {
                 assert!(found >= low && found <= high, "{found} outside {low}..={high}");
                 walked += 1;
@@ -1249,6 +1265,119 @@ mod tests {
             assert!(bytes <= bound, "{bytes} bytes read in {reads} reads of a run of {pages} pages, at most {bound}");
             assert!(index.scan_cached_pages() as u64 * super::page::PAGE_SIZE as u64 <= bound);
             assert!(cached > 0, "no page was taken from the scans' cache");
+            index.close().await.expect("a close");
+        });
+    }
+
+    /// Commit one run of keys in each of some tablets, and return how many it holds
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index
+    /// * `tablets` - The tablets
+    /// * `each` - How many keys each holds
+    async fn tablets_run(index: &PagedIndex, tablets: std::ops::Range<u16>, each: u64) -> usize {
+        let archive = Uuid::new_v4();
+        let mut keys = std::collections::BTreeSet::new();
+        for tablet in tablets {
+            // spread below the tablet's own bits
+            let (low, _) = tablet_range(tablet);
+            for at in 0..each {
+                let found = low | (key(u64::from(tablet) * each + at) >> 12);
+                index.apply(found, Change::Set(chain(found, archive, at)));
+                keys.insert(found);
+            }
+        }
+        index.commit(MapState::default()).await.expect("a commit");
+        keys.len()
+    }
+
+    /// Walk some tablets one walk page each, a scan's: each page's view its tablet's whole range, its
+    /// cursors reading ahead to its last key and on through the tablets its page names
+    ///
+    /// Returns how many partitions the pages handed out, and what their cursors read of the device: reads
+    /// and bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index
+    /// * `tablets` - The tablets, ascending, as a page reads them
+    /// * `then` - The tablets their page names, none for walks of one tablet each
+    async fn walk_tablets(index: &PagedIndex, tablets: &[u16], then: Option<Arc<[u16]>>) -> (usize, u64, u64) {
+        let (mut walked, mut device, mut bytes) = (0usize, 0u64, 0u64);
+        for tablet in tablets {
+            // a view of its whole range, reading ahead to its last key
+            let (low, high) = tablet_range(*tablet);
+            let mut scan = index.scan_walk(low, high, high, then.clone());
+            while let Some((found, _)) = scan.next_with(&mut super::Unpaced).await.expect("a read") {
+                assert!(found >= low && found <= high, "{found:016x} outside tablet {tablet}");
+                walked += 1;
+            }
+            if let Some(counts) = scan.reads() {
+                device += counts.reads.get();
+                bytes += counts.bytes.get();
+            }
+        }
+        (walked, device, bytes)
+    }
+
+    /// A scan's walk reads its map ahead past its own tablet only through the pages of the tablets its page
+    /// names: alone where they lie past one read, through the few between them where they lie within one,
+    /// never past the last of them, and sixteen pages a read where its page names every tablet
+    /// ([O181](../../../../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+    #[test]
+    fn a_walks_read_ahead_reads_only_its_own_tablets_pages() {
+        LocalExecutor::default().run(async {
+            let page = super::page::PAGE_SIZE as u64;
+            // a fresh index of sixty four tablets of 300 keys each, about two pages a tablet
+            let indexes = || async {
+                let dir = test_dir();
+                let index = open(dir.path(), &ArchiveMapConf::builder()).await;
+                assert_eq!(tablets_run(&index, 0..64, 300).await, 64 * 300);
+                (dir, index)
+            };
+            // the first and one past the last page a tablet's keys lie on in an index's one run
+            let pages_of = |index: &PagedIndex, tablet: u16| {
+                let run = index.runs.borrow()[0].clone();
+                let (low, high) = tablet_range(tablet);
+                let first = run.page_for(low).unwrap_or(0);
+                let end = run.page_for(high).map_or(run.pages(), |at| at + 1);
+                (u64::from(first), u64::from(end))
+            };
+            // every sixteenth tablet, each more than one read's sixteen pages past the one before: each read
+            // alone, of its own pages and no more
+            let (_dir, index) = indexes().await;
+            let far: Vec<u16> = (0..64).step_by(16).collect();
+            let (walked, reads, bytes) = walk_tablets(&index, &far, Some(far.clone().into())).await;
+            assert_eq!(walked, far.len() * 300);
+            let own: u64 = far.iter().map(|tablet| pages_of(&index, *tablet)).map(|(first, end)| end - first).sum();
+            assert!(bytes <= own * page, "{bytes} bytes in {reads} reads, where its tablets lie on {own} pages");
+            index.close().await.expect("a close");
+            // every fourth tablet, within a read of each other: a read runs on through the few pages between
+            // them, never past the last
+            let (_dir, index) = indexes().await;
+            let near: Vec<u16> = (0..64).step_by(4).collect();
+            let (walked, reads, bytes) = walk_tablets(&index, &near, Some(near.clone().into())).await;
+            assert_eq!(walked, near.len() * 300);
+            let (_, last) = pages_of(&index, 60);
+            assert!(bytes <= last * page, "{bytes} bytes in {reads} reads, past the last tablet's page {last}");
+            assert!((reads as usize) < near.len(), "{reads} reads for {} tablets within a read of each other", near.len());
+            index.close().await.expect("a close");
+            // the same tablets walked one alone each, as an admin walk asks: each its own pages alone
+            let (_dir, index) = indexes().await;
+            let (walked, reads, bytes) = walk_tablets(&index, &near, None).await;
+            assert_eq!(walked, near.len() * 300);
+            let own: u64 = near.iter().map(|tablet| pages_of(&index, *tablet)).map(|(first, end)| end - first).sum();
+            assert!(bytes <= own * page, "{bytes} bytes in {reads} reads, where its tablets lie on {own} pages");
+            index.close().await.expect("a close");
+            // every tablet, as a page over all of an executor's: sixteen pages a read, each page read once
+            let (_dir, index) = indexes().await;
+            let every: Vec<u16> = (0..64).collect();
+            let (walked, reads, bytes) = walk_tablets(&index, &every, Some(every.clone().into())).await;
+            assert_eq!(walked, every.len() * 300);
+            let pages = index.run_pages();
+            assert!(bytes <= pages * page, "{bytes} bytes in {reads} reads of a run of {pages} pages");
+            assert!(reads <= pages.div_ceil(16) + 1, "{reads} reads of a run of {pages} pages");
             index.close().await.expect("a close");
         });
     }
@@ -1325,7 +1454,7 @@ mod tests {
                 refuse: true,
                 ..Counting::default()
             };
-            let mut scan = other.scan_walk(other_keys[0], other_keys[49], u64::MAX);
+            let mut scan = other.scan_walk(other_keys[0], other_keys[49], u64::MAX, None);
             assert!(scan.next_with(&mut refusing).await.is_err());
             assert_eq!((other.run_reads(), refusing.done), (0, 0));
             index.close().await.expect("a close");
@@ -1379,7 +1508,7 @@ mod tests {
             let mut walked = 0usize;
             for page in keys.chunks(50) {
                 let (low, high) = (page[0], page[page.len() - 1]);
-                let mut scan = index.scan_walk(low, high, u64::MAX);
+                let mut scan = index.scan_walk(low, high, u64::MAX, None);
                 while let Some((found, _)) = scan.next().await.expect("a read") {
                     assert!(found >= low && found <= high, "{found} outside {low}..={high}");
                     walked += 1;

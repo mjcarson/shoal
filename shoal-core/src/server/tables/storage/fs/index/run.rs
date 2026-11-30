@@ -19,11 +19,13 @@ use std::collections::VecDeque;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use tracing::{event, Level};
 use uuid::Uuid;
 
 use crate::server::errors::ShoalError;
 use crate::server::ServerError;
+use crate::shared::placement::tablet_range;
 
 use super::bloom::Bloom;
 use super::cache::PageCache;
@@ -480,22 +482,32 @@ pub struct CursorReads {
     pub cached: Cell<u64>,
 }
 
-/// A walk page's read ahead: the scans' cache of its map's pages, the last key its walk will ask
-/// for, and what its cursors read, which every walk page counts whether it reads ahead or not
-/// (item 392)
+/// A walk page's read ahead: the scans' cache of its map's pages, the last key whose every page its
+/// walk may read ahead to, the tablets past it whose pages alone it may read on through, and what its
+/// cursors read, which every walk page counts whether it reads ahead or not (item 392, O181)
 ///
 /// A walk asks for a tablet a page at a time, each page's view its own scan of the map, so each
 /// page read its range's index pages and the next read its boundary page again. A walk's cursor
-/// reads up to [`SCAN_PAGES`] at once, ahead of its range up to `to`, and keeps the pages it did not
-/// need yet, and its range's last, in a cache of the scans' own, which its walk's next pages take
-/// them from. A run's pages never change, so a cached page is never stale.
+/// reads up to [`SCAN_PAGES`] at once, ahead of its range up to `to`, and on through the pages of
+/// `then`'s tablets past it, and keeps the pages it did not need yet, and its range's last, in a
+/// cache of the scans' own, which its walk's next pages take them from. A run's pages never change,
+/// so a cached page is never stale.
+///
+/// A driver's walk goes on through its tablets in key order, so its `to` is the map's end. A scan's
+/// is its own range's last key and `then` its page's tablets: a read never runs on past a page the
+/// scan's own request does not read, though it may run through a few between two of its tablets
+/// within one read, a read being dearer to a device than the pages it spans
+/// ([O181](../../../../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)).
 #[derive(Debug)]
 pub struct ReadAhead {
     /// The map's cache of the pages its walks read ahead, apart from the point lookups' cache; none
     /// where it has no room for a page, and then nothing is read ahead
     cache: Option<Rc<RefCell<PageCache>>>,
-    /// The last key the walk will ask for, past which nothing is read ahead
+    /// The last key whose every page the walk may read ahead to
     to: u64,
+    /// The tablets the walk's page reads, ascending, whose pages past `to` alone it may read on
+    /// through; none for a walk of no other tablet (O181)
+    then: Option<Arc<[u16]>>,
     /// What the scan's cursors read and took from the cache
     pub counts: CursorReads,
 }
@@ -506,14 +518,70 @@ impl ReadAhead {
     /// # Arguments
     ///
     /// * `cache` - The map's cache of the pages its walks read ahead, none for no read ahead
-    /// * `to` - The last key the walk will ask for
+    /// * `to` - The last key whose every page the walk may read ahead to
+    /// * `then` - The tablets the walk's page reads, ascending, whose pages past `to` alone it may read
+    ///   on through, none for a walk of no other tablet
     #[must_use]
-    pub fn new(cache: Option<Rc<RefCell<PageCache>>>, to: u64) -> Self {
+    pub fn new(cache: Option<Rc<RefCell<PageCache>>>, to: u64, then: Option<Arc<[u16]>>) -> Self {
         ReadAhead {
             cache,
             to,
+            then,
             counts: CursorReads::default(),
         }
+    }
+
+    /// One past the last page of a run a read from `from` may read: every page up to the one holding
+    /// `to`, and on through the pages of `then`'s tablets past it while each begins within the read's
+    /// [`SCAN_PAGES`], never past the last of them it reaches (item 392, O181)
+    ///
+    /// # Arguments
+    ///
+    /// * `run` - The run read
+    /// * `from` - The first page the read reads
+    /// * `end` - One past the last page of the range being read, which a read always reaches
+    fn last_page(&self, run: &Run, from: u32, end: u32) -> u32 {
+        // a bound past the run's last key reads ahead to its last page, one before its first reads none
+        // ahead
+        let past = if self.to > run.last_key {
+            run.pages()
+        } else {
+            run.page_for(self.to).map_or(end, |page| page + 1)
+        };
+        let mut last = past.clamp(end, run.pages());
+        // past it, only the pages of the tablets the page reads after it (O181)
+        let Some(then) = &self.then else {
+            return last;
+        };
+        // no further than one read reaches, nor than the run's end
+        let window = from.saturating_add(SCAN_PAGES).min(run.pages());
+        // its tablets past the last key read already, in ascending order
+        let after = then.partition_point(|tablet| tablet_range(*tablet).1 <= self.to);
+        for tablet in &then[after..] {
+            // a read that reaches its end already runs no further for any tablet after
+            if last >= window {
+                break;
+            }
+            let (low, high) = tablet_range(*tablet);
+            // a tablet past the run's last key has no page in it, nor has any after it
+            if low > run.last_key {
+                break;
+            }
+            // one whose first page is past the read is read by a read of its own, as is any after it
+            let first = run.page_for(low).unwrap_or(0);
+            if first >= window {
+                break;
+            }
+            // read through to its last page, the run's last where it runs past the run, or to the
+            // read's end
+            let end = if high > run.last_key {
+                run.pages()
+            } else {
+                run.page_for(high).map_or(first + 1, |page| page + 1)
+            };
+            last = last.max(end.min(window));
+        }
+        last
     }
 }
 
@@ -663,18 +731,10 @@ impl RunCursor {
                 continue;
             }
             // a few pages at once, in one read: the range's pages left, or for a walk's cursor every
-            // page up to the last its walk will ask for, at most `SCAN_PAGES` either way
+            // page up to the last its walk may read ahead to and on through its page's tablets, at
+            // most `SCAN_PAGES` either way (item 392, O181)
             let last = match self.ahead.as_ref().filter(|ahead| ahead.cache.is_some()) {
-                // a bound past the run's last key reads ahead to its last page, one before its
-                // first reads none ahead
-                Some(ahead) => {
-                    let past = if ahead.to > self.run.last_key {
-                        self.run.pages()
-                    } else {
-                        self.run.page_for(ahead.to).map_or(self.end_page, |page| page + 1)
-                    };
-                    past.clamp(self.end_page, self.run.pages())
-                }
+                Some(ahead) => ahead.last_page(&self.run, self.next_page, self.end_page),
                 None => self.end_page,
             };
             let count = (last - self.next_page).min(SCAN_PAGES);

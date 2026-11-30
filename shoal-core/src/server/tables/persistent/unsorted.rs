@@ -2595,7 +2595,7 @@ where
         // where it has one (F155)
         let archived = match &bounds.keys {
             Some(named) => self.storage.archived_walk_points(named.clone()),
-            None => self.storage.archived_walk(bounds.start, end),
+            None => self.storage.archived_walk(bounds.start, end, &bounds.read_on),
         }
         .fields_only(bounds.fields);
         // the view's time, the last of the timed parts, and what the plan and the view took

@@ -115,8 +115,9 @@ A tablet is a key's top twelve bits, so it is a key range of every run. `scan_ta
 `scan_all` merge the delta and every run in key order, a few pages a read and never through the
 cache. ~~A walk page's view is such a scan too, of its own range, every page reading its range's
 index pages again.~~ Since [Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)
-a walk page's view is `scan_walk`: its cursors read sixteen pages ahead of its range, past its
-tablet, and keep them in a scans' cache of their own (`scan_cache_bytes`) that its walk's next
+a walk page's view is `scan_walk`: its cursors read sixteen pages ahead of its range, ~~past its
+tablet~~ past its tablet for a driver's walk and, since [O181](../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss), for a scan's only
+through the tablets its own page reads (`ReadOn`), and keep them in a scans' cache of their own (`scan_cache_bytes`) that its walk's next
 pages take theirs from, and each read of a scan's page is drawn from its budget and paced by its
 device through the `RunReads` its page hands down. The snapshot cut, a snapshot install, a tablet drop, the canonical cut, a digest's keys, an
 export and a rehome step are scans; whether a shard holds any partition of some tablets is read

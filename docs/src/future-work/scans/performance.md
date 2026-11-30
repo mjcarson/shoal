@@ -193,7 +193,8 @@ Hypotheses, each set by a spike before the gate that is judged by it:
   object's size. On the lab ([F155's record](../../features/listing-fields-apart.md#performance)), a page a tablet of a
   bucket of sixty-four 16 KiB objects a tablet listed 4,987 entries a second a member for fields alone on titan and
   26,016 on europa, against 1,871 and 5,996 whole, at the product's pace; most of what it read beyond its records was
-  the archive map, read ahead for a next tablet its driver never asked (O181). ~~M26's exit sets the line.~~ ✅ Set by
+  the archive map, read ahead for a next tablet its driver never asked (O181, [built](map-ahead-own-tablets.md) on
+  2026-11-30). ~~M26's exit sets the line.~~ ✅ Set by
   [M26's exit](m26-exit.md) (2026-11-18): a client's listing of a cluster of three, its pages over every executor's
   tablets, lists 26,463 entries a second [25,964, 27,201] of a bucket of 262,144 objects of 16 KiB held inline, every
   row archived, and 95,020 of one of 64 KiB objects held as stripes, at the product's pace, beside which the cell kept

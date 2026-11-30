@@ -135,6 +135,7 @@ log-structured merge of sorted runs:
 - a **scans' cache**, the pages walks' cursors read ahead of their ranges, up to
   `scan_cache_bytes` (1 MiB), apart from the page cache so a scan never evicts what lookups cached:
   a walk page's cursor reads sixteen pages at once and its walk's next pages take theirs from here,
+  a scan's only as far as the tablets its own page reads ([O181](../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)),
   and every read of a scan's is drawn from its budget and paced by its device
   ([Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md));
 - the **manifest**, which names the runs and is the map's commit point.

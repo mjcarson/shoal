@@ -1345,8 +1345,15 @@ pub trait StorageSupport: Sized {
     ///
     /// * `start` - The first key of the range
     /// * `end` - The last key of the range
-    fn archived_walk(&self, start: u64, end: u64) -> crate::server::tables::walk::ArchivedWalk {
-        let _ = (start, end);
+    /// * `read_on` - How far its view may read the map ahead of its range
+    ///   ([O181](../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+    fn archived_walk(
+        &self,
+        start: u64,
+        end: u64,
+        read_on: &crate::server::tables::walk::ReadOn,
+    ) -> crate::server::tables::walk::ArchivedWalk {
+        let _ = (start, end, read_on);
         crate::server::tables::walk::ArchivedWalk::empty()
     }
 

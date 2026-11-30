@@ -1723,7 +1723,7 @@ fn a_moved_record_is_read_where_it_moved() {
         map.remove_archive(&first).await;
         std::fs::remove_file(conf.get_archive_path("TestRecord").join(first.to_string())).unwrap();
         // the page reads the moved record where it is, and leaves the deleted one out
-        let bounds = WalkBounds { tablet: 3, start: low, high, limit: 10, max_bytes: 1 << 20, plan: false, cut: false, resume: None, fields: false, keys: None };
+        let bounds = WalkBounds { tablet: 3, start: low, high, limit: 10, max_bytes: 1 << 20, plan: false, cut: false, resume: None, fields: false, keys: None, read_on: crate::server::tables::walk::ReadOn::driver() };
         let fold: crate::server::tables::walk::WalkFold =
             |_, archived, _| Ok(archived.map(|_| crate::server::tables::walk::Folded::AsItLies(1)));
         let pieces: crate::server::tables::walk::WalkPieces = |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) });

@@ -39,6 +39,11 @@ answered and the tablets a member's streams took from another member's lane, bes
 alone; how long the whole scan beside the cell took, from its event's `done` mark; and the paced stream's
 insert p99, the median second before the scan and while it ran, which for Keyword writes to the groups the
 scan reads.
+
+Since O181 (2026-11-30) `big` also reads the Zen1 members' reads of their archive maps, over the scan of Big
+alone and over the cell beside it, from every member's own figures over the arm: the map's bytes a partition
+the scan read and a byte of its data, its bytes a read, and the pages its walks took from the scans' cache a
+page they read.
 """
 
 import json
@@ -235,6 +240,33 @@ def scan_delta(run, path):
     return total, by_member
 
 
+def map_figures(run, label, out):
+    """The Zen1 members' reads of their archive maps over a run, beside the data their scan read (O181)
+
+    Arguments:
+        run: the run
+        label: what the run was, which names its figures
+        out: the figures, added to
+    """
+    # each Zen1 member's figures moved over the run, summed over the two
+    def zen1(path):
+        _, by_member = scan_delta(run, path)
+        return sum(by_member.get(host, 0) for host in ZEN1)
+    reads = zen1(("scan", "map_reads"))
+    taken = zen1(("scan", "map_bytes"))
+    cached = zen1(("scan", "map_cached"))
+    partitions = zen1(("scan", "partitions"))
+    data = zen1(("scan", "bytes"))
+    if partitions:
+        out[f"Zen1 map bytes a partition, {label}"] = taken / partitions
+    if data:
+        out[f"Zen1 map bytes a data byte, {label}"] = taken / data
+    if reads:
+        out[f"Zen1 map bytes a read, {label}"] = taken / reads
+    if taken:
+        out[f"Zen1 map pages cached a page read, {label}"] = cached * 4096 / taken
+
+
 def rounds(root, which):
     """Every round of a kind under a results directory, its side and its capture, in round order
 
@@ -333,6 +365,7 @@ def big_figures(capture):
         out["whole scan beside the cell s"] = whole_scan_secs(beside)
         copies_figures(during.get("scan"), "beside the cell", out)
         paced_figures(beside, out)
+        map_figures(beside, "beside the cell", out)
     # the cell alone after the restart, every row of Big on disk beside it (O149)
     cell = arm(capture, "rw50/b1/none")
     if cell is not None:
@@ -347,6 +380,7 @@ def big_figures(capture):
         out["Big alone partitions/s"] = scan.get("partitions_per_sec")
         out["Big alone MiB/s"] = (scan.get("bytes_per_sec") or 0) / (1 << 20) or None
         copies_figures(scan, "Big alone", out)
+        map_figures(alone, "Big alone", out)
         # the Zen1 members' partitions, warmup and measure, over their hosts' device reads, which the
         # counters span the same way (M23's exit's figure, m23-report.py's `scan_alone`)
         warm = (alone.get("warmup") or {}).get("scan") or {}

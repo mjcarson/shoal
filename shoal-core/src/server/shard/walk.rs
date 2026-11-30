@@ -55,7 +55,7 @@ use crate::server::errors::ShoalError;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
 use crate::server::shard::ShardContact;
 use crate::server::tables::walk::{
-    NamedKeys, PageDraws, PartitionBody, WalkBounds, WalkRows, WalkedPartition, NAMED_KEYS_MAX, PACED_BOUND,
+    NamedKeys, PageDraws, PartitionBody, ReadOn, WalkBounds, WalkRows, WalkedPartition, NAMED_KEYS_MAX, PACED_BOUND,
 };
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, TableId};
@@ -733,6 +733,11 @@ pub struct WalkCall {
     /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)).
     /// Only a shard's own scan page names keys: nothing on the wire or in an admin walk can
     pub keys: Option<Arc<NamedKeys>>,
+    /// The tablets of the scan's page this is one tablet of, ascending, whose pages of its map alone its
+    /// read ahead may run on through past its own; none for every other page, whose read ahead is its
+    /// class's
+    /// ([O181](../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+    pub then: Option<Arc<[u16]>>,
 }
 
 impl std::fmt::Debug for WalkCall {
@@ -793,6 +798,8 @@ pub struct QueuedCapture {
     resume: Option<Vec<u8>>,
     /// The partitions it walks, named in the order it hands them out (O197)
     keys: Option<Arc<NamedKeys>>,
+    /// The tablets of the scan's page it is one tablet of, whose map its read ahead may run on through (O181)
+    then: Option<Arc<[u16]>>,
 }
 
 /// A refusal of a scan's page that found no room in its node's scan budget
@@ -1492,6 +1499,7 @@ pub async fn walk_page<D: ShoalDatabase>(
         paged: false,
         resume: None,
         keys: None,
+        then: None,
     };
     if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
         return Err(WalkRefusal::new(ErrorCode::Unavailable, LOOP_GONE));
@@ -1706,9 +1714,10 @@ where
             paged,
             resume,
             keys,
+            then,
         } = call;
         let class = ask.class;
-        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume, keys) {
+        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume, keys, then) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -1729,6 +1738,8 @@ where
     /// * `paged` - Whether it is one tablet of a scan's page over several, admitted with it (F141)
     /// * `resume` - Where it goes on inside the partition at its cursor (F142)
     /// * `keys` - The partitions it walks, named in the order it hands them out (O197)
+    /// * `then` - The tablets of the scan's page it is one tablet of, whose map its read ahead may run on
+    ///   through (O181)
     #[allow(clippy::too_many_arguments)]
     fn start_walk(
         &mut self,
@@ -1740,6 +1751,7 @@ where
         paged: bool,
         resume: Option<Vec<u8>>,
         keys: Option<Arc<NamedKeys>>,
+        then: Option<Arc<[u16]>>,
     ) -> Result<(), WalkRefusal> {
         // a node that answers no scan says so, never as a refusal a scan asks again (F116)
         self.answers_scans(&ask)?;
@@ -1751,7 +1763,7 @@ where
             )
         })?;
         // the range has to be the tablet's, the bounds the ones a page may ask, and its named keys its range's
-        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref())?;
+        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref(), then.as_ref())?;
         // the executor hosting the tablet on this node
         let host = self.walk_host(ask.tablet)?;
         if host != self.shard_id {
@@ -1776,6 +1788,7 @@ where
                 paged,
                 resume,
                 keys,
+                then,
             };
             let mut comms = self.comms.clone();
             let reply = reply.clone();
@@ -1872,6 +1885,7 @@ where
                 paged,
                 resume,
                 keys,
+                then,
             })));
             return Ok(());
         }
@@ -1918,6 +1932,7 @@ where
             paged,
             resume,
             keys,
+            then,
         } = queued;
         let class = ask.class;
         // a page its waiter gave up while it waited for its capture is let go uncaptured, its bytes
@@ -1926,7 +1941,9 @@ where
             self.walks.class_figures(class).abandoned += 1;
             return;
         }
-        if let Err(refusal) = self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume, keys) {
+        if let Err(refusal) =
+            self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume, keys, then)
+        {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -2028,6 +2045,8 @@ where
     /// * `paged` - Whether it is one tablet of a scan's page over several (F141)
     /// * `resume` - Where it goes on inside the partition at its cursor (F142)
     /// * `keys` - The partitions it walks, named in the order it hands them out (O197)
+    /// * `then` - The tablets of the scan's page it is one tablet of, whose map its read ahead may run on
+    ///   through (O181)
     #[allow(clippy::too_many_arguments)]
     fn capture_now(
         &mut self,
@@ -2039,6 +2058,7 @@ where
         paged: bool,
         resume: Option<Vec<u8>>,
         keys: Option<Arc<NamedKeys>>,
+        then: Option<Arc<[u16]>>,
     ) -> Result<(), WalkRefusal> {
         // the table and the bounds, as admission found them
         let table = D::table_of_id(ask.table).ok_or_else(|| {
@@ -2047,7 +2067,7 @@ where
                 format!("this schema has no table with the identity {}", ask.table),
             )
         })?;
-        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref())?;
+        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref(), then.as_ref())?;
         // still hosted here: a rehome or a move cannot have taken it while the page waited
         if self.walk_host(ask.tablet)? != self.shard_id {
             return Err(WalkRefusal::new(
@@ -2246,11 +2266,13 @@ where
     ///   partition (F142)
     /// * `resume` - Where it goes on inside the partition at its cursor, if an earlier page cut it
     /// * `keys` - The partitions it walks, named in the order it hands them out, if it names them (O197)
+    /// * `then` - The tablets of the scan's page it is one tablet of, if it is one (O181)
     fn walk_bounds(
         ask: &WalkAsk,
         paged: bool,
         resume: Option<&[u8]>,
         keys: Option<&Arc<NamedKeys>>,
+        then: Option<&Arc<[u16]>>,
     ) -> Result<Option<WalkBounds>, WalkRefusal> {
         // a tablet id is twelve bits
         if usize::from(ask.tablet) >= TABLET_COUNT {
@@ -2322,6 +2344,13 @@ where
             resume: resume.map(<[u8]>::to_vec),
             fields: ask.fields,
             keys: keys.cloned(),
+            // a driver's walk goes on through its tablets in key order, so it reads its map ahead past
+            // its tablet; a scan's reads it only as far as its own request does: to its range's last
+            // key, and on through the tablets its page reads after it, an `Arc`'s count moved (O181)
+            read_on: match ask.class {
+                WalkClass::Driver => ReadOn::driver(),
+                WalkClass::Scan => ReadOn::scan(ask.high, then.cloned()),
+            },
         }))
     }
 
@@ -2702,6 +2731,7 @@ where
                 paged: false,
                 resume: None,
                 keys: None,
+                then: None,
             }),
             // a scan's page on a node answering none is refused by name before it draws (F116);
             // otherwise it draws its bytes first off the loop, waiting its turn for room until its
@@ -2726,6 +2756,7 @@ where
                                     paged: false,
                                     resume: None,
                                     keys: None,
+                                    then: None,
                                 };
                                 if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
                                     let _ = reply.try_send(Err(WalkRefusal::new(

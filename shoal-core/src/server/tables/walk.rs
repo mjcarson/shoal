@@ -254,6 +254,48 @@ pub struct WalkBounds {
     /// their least and greatest; none for a page of every key of its span
     /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
     pub keys: Option<Arc<NamedKeys>>,
+    /// How far the page's view may read its table's archive map ahead of its range
+    /// ([O181](../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+    pub read_on: ReadOn,
+}
+
+/// How far a walk page's view may read its table's archive map ahead of its own range, into the scans'
+/// cache for the walks after it
+/// ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md),
+/// [O181](../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+///
+/// A driver's walk goes on through its tablets in key order, so its read ahead runs on past its tablet,
+/// sixteen pages a read. A scan's walk is read where its request asks: an admin walk asks one tablet, in
+/// whatever order its driver deals them, and a client's page asks some tablets of its executor, dealt from
+/// a lane in an order drawn from the scan's id. So a scan's read ahead runs to its own range's last key,
+/// and past it only through the pages of the tablets its own page reads after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOn {
+    /// The last key whose every page the view may read ahead to
+    pub to: u64,
+    /// The tablets its page reads, ascending, whose pages past `to` alone a read may run on through;
+    /// none for a walk whose request names no tablet but its own
+    pub then: Option<Arc<[u16]>>,
+}
+
+impl ReadOn {
+    /// A driver's walk's read ahead: every page, past its tablet, as far as one read goes
+    #[must_use]
+    pub fn driver() -> Self {
+        ReadOn { to: u64::MAX, then: None }
+    }
+
+    /// A scan's walk's read ahead: its own range to its last key, then only the pages of the tablets its
+    /// page reads after it
+    ///
+    /// # Arguments
+    ///
+    /// * `high` - The last key of the walk's range
+    /// * `then` - The tablets its page reads, ascending, none for a walk of one tablet
+    #[must_use]
+    pub fn scan(high: u64, then: Option<Arc<[u16]>>) -> Self {
+        ReadOn { to: high, then }
+    }
 }
 
 /// How far into a sorted partition a page got when it handed the partition out part way
@@ -5119,7 +5161,7 @@ mod position_tests {
 
 #[cfg(test)]
 mod capture_tests {
-    use super::{walk_before, Captured, NamedKeys, PendingWalk, WalkBounds};
+    use super::{walk_before, Captured, NamedKeys, PendingWalk, ReadOn, WalkBounds};
     use crate::server::alloc_count::allocations_of;
     use crate::server::step_clock::CaptureClock;
     use crate::server::ServerError;
@@ -5143,6 +5185,7 @@ mod capture_tests {
             resume: None,
             fields: false,
             keys: None,
+            read_on: ReadOn::driver(),
         };
         // every key planned, as a planned page names a live partition
         let planned = |_key: u64| -> Result<Option<Captured>, ServerError> {

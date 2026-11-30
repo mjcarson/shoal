@@ -87,7 +87,8 @@ gates' diagram. It read the two as alike, and the rule gave the tie to followers
 ([its record](copies-two-ways.md)). Its control ran the bench's rotated driver at the same commit and found what both
 options share, dealing and taking, worth 5.1 times beside the cell. It also found that walks of one tablet at a time,
 asked in no key order, read their map ahead for nothing: [O181](../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss),
-which is optional and drawn under *Found on the way*. Nothing is left open before M25. ~~**M25 is under way since
+which is optional and drawn under *Found on the way*, and built on 2026-11-30
+([its record](map-ahead-own-tablets.md)). Nothing is left open before M25. ~~**M25 is under way since
 2026-11-15**, drawn down to its steps under [Finishing M25](#finishing-m25).~~ **M25 was delivered on 2026-11-16**, once
 its exit's rounds, run again on item 423's fix, held W7 as they had held it before
 ([the record](m25-exit.md#the-rounds-again-on-item-423s-fix)). Every box of [Finishing M25](#finishing-m25) is green.

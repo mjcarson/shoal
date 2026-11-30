@@ -1298,6 +1298,21 @@ BIGCELL_ONLY=1 AB_ORDER="A C B B C A A C B B C A" AB_B_POLL=4 AB_C_WALDEV=null R
 python3 -I shoal-spike-scan/results/x44-report.py ../shoal-benchmarks/shoal-spike-scan/results/x44 > shoal-spike-scan/results/x44/devices-report.md
 python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/x44/m23 --pair A,B   # and A,C
 python3 -I shoal-spike-scan/results/cell-ab-report.py ../shoal-benchmarks/shoal-spike-scan/results/x44/cell --pair A,C   # and A,B
+# O181 (2026-11-30): a scan's map read ahead only through its own page's tablets, M23's Big rounds through client pages, the
+# commit before (wt-before) against O181's (wt-after), ABBA twice. Both worktrees sit in target/lab/o181-ab beside links to
+# glommio, openraft and base2histogram, each built by `build` one after the other. `ab-report.py big` reads the Zen1
+# members' map figures since O181; the predictions are shoal-spike-scan/results/o181/predictions.md and the record
+# docs/src/future-work/scans/map-ahead-own-tablets.md
+BUILD=$PWD/target/lab/o181-ab/wt-before sh shoal-spike-scan/results/m23-lab.sh build
+BUILD=$PWD/target/lab/o181-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh build
+LAB=target/lab/o181 sh shoal-spike-scan/results/m23-lab.sh snapshot
+QUICK=1 BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o181-ab/wt-before AB_B=$PWD/target/lab/o181-ab/wt-after \
+    LAB=target/lab/o181-quick OUT=target/lab/o181-quick/out sh shoal-spike-scan/results/m23-lab.sh start
+BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o181-ab/wt-before AB_B=$PWD/target/lab/o181-ab/wt-after \
+    LAB=target/lab/o181 OUT=../shoal-benchmarks/shoal-spike-scan/results/o181 sh shoal-spike-scan/results/m23-lab.sh start
+LAB=target/lab/o181 OUT=../shoal-benchmarks/shoal-spike-scan/results/o181 BUILD=$PWD/target/lab/o181-ab/wt-after \
+    sh shoal-spike-scan/results/m23-lab.sh fetch
+python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o181/m23 > shoal-spike-scan/results/o181/report.md
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # and a shard's tick and a sealed segment's sweep timed by their parts in that build (O160): the tick a kind of its own
 # (`message:Tick`) and each of its steps a `tick:*` part, a sweep's parts named by whoever asked, `sealed:*` for a sealed

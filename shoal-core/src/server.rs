@@ -1078,6 +1078,7 @@ where
             paged: false,
             resume: None,
             keys: None,
+            then: None,
         })))
         .map_err(|_| ServerError::ShardFailed {
             shard: 0,

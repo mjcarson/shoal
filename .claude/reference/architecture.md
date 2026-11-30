@@ -98,7 +98,10 @@ go through `shoal`.**
     condition reads its own row and no other. Since
     [Resolved #392](docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md) a walk page's view is
     `ArchiveMap::scan_walk`, whose cursors read the map's runs sixteen pages ahead into a scans' cache of the index's
-    own (`PagedIndex::scan_cache`, `scan_cache_bytes`), apart from the point lookups' cache: **every read a scan's page
+    own (`PagedIndex::scan_cache`, `scan_cache_bytes`), apart from the point lookups' cache, **a driver's past its
+    tablet and a scan's only through the tablets its own page reads, never past the last of them** (`ReadOn`, the
+    page's tablets handed to each walk in `WalkCall::then`;
+    [O181](docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)): **every read a scan's page
     makes of its map is admitted through the `RunReads` its page hands down** (`PageMapReads`: its draws, **the pace
     and read slot of the device the map lies on**, never its archives' since Resolved #445), **never `Unpaced` but for
     a driver's page, a merge or a whole scan**, and **a merge forgets a

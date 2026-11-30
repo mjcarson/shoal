@@ -340,7 +340,8 @@ It does not change the verdict: X38's two options ran at this commit, so they pa
 - **[O181](../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)**
   (optional): a walk of one tablet at a time, asked in no key order, reads its map sixteen pages ahead, and its next
   walk seldom uses them. Since item 392 the 970 EVOs pay for those pages from their scan share. The control found it
-  ([above](#why-the-rotated-driver-is-slower-at-this-commit)).
+  ([above](#why-the-rotated-driver-is-slower-at-this-commit)). Built 2026-11-30: a scan's walk reads its map ahead only
+  through the tablets its own request reads ([its record](map-ahead-own-tablets.md)).
 - **Not a defect**: the QUICK pass's leads before they settled are the caveat above. O63's handback is paced so a
   restart does not move every lead at once.
 

@@ -1353,15 +1353,23 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
     ///
     /// * `start` - The first key of the range
     /// * `end` - The last key of the range
-    fn archived_walk(&self, start: u64, end: u64) -> crate::server::tables::walk::ArchivedWalk {
+    /// * `read_on` - How far its view may read the map ahead of its range
+    fn archived_walk(
+        &self,
+        start: u64,
+        end: u64,
+        read_on: &crate::server::tables::walk::ReadOn,
+    ) -> crate::server::tables::walk::ArchivedWalk {
         // the view is taken before this returns, so it is the map as the page found it; its cursors
-        // read the map's runs up to sixteen pages ahead of its range, past its tablet too, since a
-        // walk goes on through its executor's tablets in key order and a shard's map holds only its
-        // own partitions, so the next tablet's entries are the run's next pages
-        // ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+        // read the map's runs up to sixteen pages ahead of its range, a shard's map holding only its
+        // own partitions so the next tablet's entries are the run's next pages
+        // ([item 392](../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md)):
+        // a driver's past its tablet, since it goes on through its tablets in key order, and a scan's
+        // only through the tablets its own page reads, an `Arc`'s count moved and nothing allocated
+        // ([O181](../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
         crate::server::tables::walk::ArchivedWalk::new(
             self.map.clone(),
-            self.map.scan_walk(start, end, u64::MAX),
+            self.map.scan_walk(start, end, read_on.to, read_on.then.clone()),
         )
     }
 

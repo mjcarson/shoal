@@ -1695,18 +1695,22 @@ impl ArchiveMap {
     }
 
     /// A walk page's view of its range, whose cursors read the map's runs ahead up to the last key
-    /// the walk will ask for and keep the pages for its next pages, apart from the point lookups'
-    /// cache ([item 392](../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    /// the walk will ask for, and past it through the pages of the tablets its page reads after it, and
+    /// keep the pages for its next pages, apart from the point lookups' cache
+    /// ([item 392](../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md),
+    /// [O181](../../../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
     ///
     /// # Arguments
     ///
     /// * `low` - The first key of the range
     /// * `high` - The last key of the range
-    /// * `to` - The last key the walk will ask for
+    /// * `to` - The last key whose every page the walk may read ahead to
+    /// * `then` - The tablets the walk's page reads, ascending, whose pages past `to` alone it may read
+    ///   on through; none for a walk of no other tablet
     #[must_use]
-    pub fn scan_walk(&self, low: u64, high: u64, to: u64) -> Scan {
+    pub fn scan_walk(&self, low: u64, high: u64, to: u64, then: Option<Arc<[u16]>>) -> Scan {
         // nothing is allocated here either: the read ahead is made at the scan's first read (O154)
-        self.index.scan_walk(low, high, to)
+        self.index.scan_walk(low, high, to, then)
     }
 
     /// A walk page's view of some named keys, its cursors reading only the pages that hold them and

@@ -879,6 +879,10 @@ struct PageTask<D: ShoalDatabase> {
     mine: Vec<u16>,
     /// The tablets of `mine` that hold something, ascending: the ones a page is read of
     read: Vec<u16>,
+    /// The same tablets, shared with each of their walks so a walk's read ahead of its map runs on past
+    /// its tablet only through them; made at the page's first walk, in its task and off the loop
+    /// ([O181](../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+    then: Option<Arc<[u16]>>,
     /// The tablets the page refused at its admission, ascending
     refusals: Vec<ScanRefusal>,
     /// This shard's loop, which reads each tablet's page
@@ -2105,6 +2109,10 @@ impl<D: ShoalDatabase> PageTask<D> {
                 }
             }
         };
+        // the page's tablets, which the walk's read ahead of its map runs on through and past which it
+        // reads nothing, shared rather than copied (O181)
+        let read = &self.read;
+        let then = self.then.get_or_insert_with(|| Arc::from(read.as_slice())).clone();
         // asked of this loop as a walk's page of the tablet alone, a scan's, admitted with this one
         let (reply, answer) = kanal::bounded(1);
         let call = WalkCall {
@@ -2116,6 +2124,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             paged: true,
             resume,
             keys,
+            then: Some(then),
         };
         if self.loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
             return Err(stop(
@@ -2573,6 +2582,8 @@ where
             ask: call.ask,
             mine,
             read,
+            // shared with its walks once the first is asked, off the loop (O181)
+            then: None,
             refusals,
             loop_tx: self.shard_local_tx.clone(),
             budget: self.scans.budget.clone(),

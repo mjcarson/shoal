@@ -100,7 +100,9 @@ Through a node in process, a walk of 8,000 partitions in 4,096 pages read the ma
 - **Skipping the map over tablets whose partitions are all resident.** It needs an exact count kept through evictions,
   restarts and moves of what is archived and not resident; a miscount loses rows.
 - **Reading ahead only to the page's tablet's end.** A tablet of the lab's table is about 1.7 index pages a run, walked
-  in about one page, so a bound at the tablet would have saved the boundary re-reads alone.
+  in about one page, so a bound at the tablet would have saved the boundary re-reads alone. A scan's read ahead is
+  bounded since [O181](../optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss), by its own request's tablets rather than its tablet's end, so a page over many tablets
+  still reads ahead through them.
 
 ## Invariants to uphold
 
@@ -133,8 +135,11 @@ Through a node in process, a walk of 8,000 partitions in 4,096 pages read the ma
   and item 391 is resolved.
 - The cache fills only when walks run, but holds up to `scan_cache_bytes` a table a shard: on a node of many tables and
   shards that is map memory a node's floor counts ([item 338](resident-floor-reserve.md)).
-- A walk of a single tablet reads ahead past it into pages it may never use, one 64 KiB read where it read 8 to 12 KiB;
-  a driver's walk of one placement group's tablet is such a walk.
+- ~~A walk of a single tablet reads ahead past it into pages it may never use, one 64 KiB read where it read 8 to 12 KiB;
+  a driver's walk of one placement group's tablet is such a walk.~~ A scan's walk reads ahead only through the tablets
+  its own request reads since [O181](../optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss) (2026-11-30): an admin walk its own tablet, a client's page its own
+  tablets, never past the last. A driver's walk still reads ahead past its tablet, since a driver walks its tablets in
+  key order.
 
 ## Tests
 

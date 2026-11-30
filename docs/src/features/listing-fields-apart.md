@@ -217,7 +217,9 @@ Medians of the four rounds, with their ranges:
   describes: this driver asks one tablet at a time, the last first, so each walk's sixteen pages of map read ahead past
   its tablet are missed by the next. It was not counted (the driver reads no `map_reads`). Where it is paid, it is now
   most of a fields listing's device bytes: at 16 KiB 1,365 to 1,831 of 1,701 to 2,167. A listing on M26's client pages
-  walks an executor's tablets in ascending order ([F141](scan-pages-over-tablets.md)) and reads ahead for itself.
+  walks an executor's tablets in ascending order ([F141](scan-pages-over-tablets.md)) and reads ahead for itself, ~~as
+  far as a read goes~~ since O181 only through the tablets its own page names
+  ([the record](../future-work/scans/map-ahead-own-tablets.md)).
 - **A whole walk of L1k read 2,555 device bytes an entry on titan, where X19's read 1,514**, for the same bucket: the
   map's cost above, which X19's build, before [item 392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md)
   read its map ahead, did not pay. At 16 and 64 KiB the whole walks read what X19's did within 2%.

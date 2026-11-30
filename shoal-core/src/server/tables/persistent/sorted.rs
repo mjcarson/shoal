@@ -3102,7 +3102,7 @@ where
             Ok(Some(captured))
         })?;
         // the archive's view of the same range, taken with nothing awaited since the capture
-        let archived = self.storage.archived_walk(bounds.start, end);
+        let archived = self.storage.archived_walk(bounds.start, end, &bounds.read_on);
         // the view's time, the last of the timed parts, and what the plan and the view took
         clock.ended(CapturePart::View);
         let (delta_entries, runs) = archived.taken();

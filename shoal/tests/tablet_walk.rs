@@ -16,6 +16,7 @@ use shoal::shared::identity::TableId;
 use shoal::shared::placement::{tablet_of, tablet_range, TABLET_COUNT};
 use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest, WalkAnswer, WalkClass};
 use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::scan::TabletSet;
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::traits::PartitionKeySupport;
 use shoal::storage::fs::conf::ArchiveMapConf;
@@ -546,52 +547,208 @@ fn walks(pool: &ShoalPool<WalkDb>) -> ScanFigures {
     figures
 }
 
+/// The bytes of one page of an archive map's runs
+const MAP_PAGE: u64 = 4096;
+
+/// A node holding some items, every one of them in its table's archive map's runs: written, then the node
+/// restarted, since a start compacts every table's intent logs, its map writing its entries to a run every
+/// 512 partitions
+///
+/// # Arguments
+///
+/// * `conf` - The node's settings, which the map's are set in
+/// * `items` - How many items it holds
+async fn archived_items(
+    conf: &mut shoal::server::conf::Conf,
+    items: u64,
+) -> Result<(Shoal<WalkDbClient>, ShoalPool<WalkDb>), TestError> {
+    // a map whose entries go to its runs every 512 partitions
+    conf.storage.default.filesystem.map = ArchiveMapConf::default().delta_entries(512);
+    let (client, pool) = utils::start_with_conf::<WalkDb>(conf.clone()).await?;
+    let rows: Vec<Item> = (0..items).map(|id| item(id, 1)).collect();
+    insert_all(&client, rows).await?;
+    // a start compacts every table's intent logs, so after one every partition is in its map
+    pool.exit()?;
+    drop(client);
+    Ok(utils::start_with_conf::<WalkDb>(conf.clone()).await?)
+}
+
+/// What a class of walks read of its tables' maps between two of a node's figures: reads, bytes and the
+/// pages it took from the scans' cache
+///
+/// # Arguments
+///
+/// * `before` - The node's figures before
+/// * `after` - Its figures after
+/// * `class` - The class whose reads are counted
+fn map_read(before: &ScanFigures, after: &ScanFigures, class: WalkClass) -> (u64, u64, u64) {
+    // the class's own figures, a driver's or a scan's
+    let (before, after) = match class {
+        WalkClass::Scan => (&before.scan, &after.scan),
+        _ => (&before.driver, &after.driver),
+    };
+    (
+        after.map_reads - before.map_reads,
+        after.map_bytes - before.map_bytes,
+        after.map_cached - before.map_cached,
+    )
+}
+
+/// Every tablet in an order drawn from a seed, as the bench's walk path deals them
+///
+/// # Arguments
+///
+/// * `seed` - What the order is drawn from
+fn seeded_tablets(seed: u64) -> Vec<u16> {
+    // a Fisher-Yates shuffle, its swaps drawn by SplitMix64 from the seed
+    let mut order: Vec<u16> = every_tablet().collect();
+    let mut draw = seed;
+    for at in (1..order.len()).rev() {
+        draw = draw.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = (draw ^ (draw >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        order.swap(at, (mixed % (at as u64 + 1)) as usize);
+    }
+    order
+}
+
 /// A walk reads its table's archive map ahead, sixteen of its pages a read and past its tablet, so a
 /// walk of a table in small pages reads each page of the map's runs about once and takes the rest
 /// from the scans' cache, where every page once read its range's index pages and the next its
 /// boundary again, every read counted in its class's figures, a driver's and a scan's alike
-/// ([item 392](../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+/// ([item 392](../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md)). Since
+/// [O181](../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)
+/// a driver's walk reads ahead past its tablet as it goes on through its tablets in key order, and a scan
+/// reads ahead through the tablets its own page names, which a client's page over an executor's every
+/// tablet is
 #[tokio::test]
 async fn a_walk_reads_its_tables_map_ahead_and_counts_it() -> Result<(), TestError> {
     let temp_dir = utils::test_dir();
-    // a map whose entries go to its runs every 512 partitions
     let mut conf = utils::build_config(&temp_dir);
-    conf.storage.default.filesystem.map = ArchiveMapConf::default().delta_entries(512);
-    let (client, pool) = utils::start_with_conf::<WalkDb>(conf.clone()).await?;
-    let items: Vec<Item> = (0..8_000).map(|id| item(id, 1)).collect();
-    insert_all(&client, items).await?;
-    // a start compacts every table's intent logs, so after one every partition is in its map
+    let (client, pool) = archived_items(&mut conf, 8_000).await?;
+    // a driver's walk in pages of sixty four, a page a tablet or so, in key order
+    let before = walks(&pool);
+    let walk = walk_tablets(&pool, "Item", every_tablet(), 64);
+    let after = walks(&pool);
+    assert_eq!(walk.partitions.len(), 8_000);
+    let (reads, bytes, cached) = map_read(&before, &after, WalkClass::Driver);
+    // a few reads of each shard's runs, where every page read its own
+    assert!(reads > 0, "the driver's walk counted no read of its map");
+    assert!(reads * 10 < walk.pages as u64, "{reads} reads of the map for {} pages", walk.pages);
+    assert!(bytes <= reads * 16 * MAP_PAGE, "{bytes} bytes in {reads} reads");
+    assert!(cached > reads, "{cached} pages from the scans' cache beside {reads} reads");
     pool.exit()?;
     drop(client);
+    // then a client's scan of every tablet on a node started again, so its scans' cache holds nothing yet
     let (client, pool) = utils::start_with_conf::<WalkDb>(conf).await?;
-    // walked in pages of sixty four, a page a tablet or so, as a driver's pages and as a scan's
-    for class in [WalkClass::Driver, WalkClass::Scan] {
-        CLASS.with(|asked| asked.set(class));
-        let before = walks(&pool);
-        let walk = walk_tablets(&pool, "Item", every_tablet(), 64);
-        let after = walks(&pool);
-        CLASS.with(|asked| asked.set(WalkClass::Driver));
-        assert_eq!(walk.partitions.len(), 8_000);
-        let (before, after) = match class {
-            WalkClass::Scan => (before.scan, after.scan),
-            _ => (before.driver, after.driver),
-        };
-        let reads = after.map_reads - before.map_reads;
-        let bytes = after.map_bytes - before.map_bytes;
-        let cached = after.map_cached - before.map_cached;
-        // a few reads of each shard's runs, where every page read its own
-        assert!(
-            reads * 10 < walk.pages as u64,
-            "{class:?}: {reads} reads of the map for {} pages",
-            walk.pages
-        );
-        assert!(bytes <= reads * 16 * 4096, "{class:?}: {bytes} bytes in {reads} reads");
-        assert!(cached > reads, "{class:?}: {cached} pages from the scans' cache beside {reads} reads");
-        // the first walk read the map, which the second found read ahead
-        if class == WalkClass::Driver {
-            assert!(reads > 0, "the driver's walk counted no read of its map");
+    let before = walks(&pool);
+    let mut scan = client.scan(ItemScan::new()).start().await?;
+    let mut rows = 0usize;
+    while let Some(page) = scan.next_page().await {
+        rows += page?.len();
+    }
+    drop(scan);
+    let after = walks(&pool);
+    assert_eq!(rows, 8_000);
+    let (reads, bytes, cached) = map_read(&before, &after, WalkClass::Scan);
+    // a few reads of each shard's runs for its every tablet, each one walk of the scan
+    assert!(reads > 0, "the scan counted no read of its map");
+    assert!(reads * 10 < TABLET_COUNT as u64, "{reads} reads of the map for {TABLET_COUNT} tablets");
+    assert!(bytes <= reads * 16 * MAP_PAGE, "{bytes} bytes in {reads} reads");
+    assert!(cached > reads, "{cached} pages from the scans' cache beside {reads} reads");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A scan's walks of one tablet each, asked in an order drawn from a seed as the bench's walk path asks them,
+/// read their table's map no further than each tablet's own pages: each read at most the two pages a tablet
+/// of a few partitions a shard lies across, where a read ahead past the tablet read sixteen for a next walk
+/// that seldom came
+/// ([O181](../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+#[tokio::test]
+async fn a_scans_walk_of_one_tablet_reads_its_map_no_further_than_its_tablet() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    let (client, pool) = archived_items(&mut conf, 8_000).await?;
+    // how many items each tablet holds, which its walk hands out
+    let mut held: BTreeMap<u16, usize> = BTreeMap::new();
+    for id in 0..8_000 {
+        *held.entry(tablet_of(item(id, 1).get_partition_key()) as u16).or_default() += 1;
+    }
+    // a scan's walks of a quarter of the tablets, each walked whole before the next, in a seeded order
+    CLASS.with(|asked| asked.set(WalkClass::Scan));
+    let before = walks(&pool);
+    let mut walked = 0usize;
+    for tablet in seeded_tablets(0x0181).into_iter().take(TABLET_COUNT / 4) {
+        let mut ask = WalkAsk::tablet(TableId::of("Item"), tablet);
+        let mut found = 0usize;
+        loop {
+            let page = page(&pool, ask).unwrap_or_else(|refusal| panic!("a page was refused: {refusal:?}"));
+            // every key inside its tablet
+            for partition in &page.partitions {
+                assert_eq!(tablet_of(partition.key), usize::from(tablet));
+            }
+            found += page.partitions.len();
+            match page.next {
+                Some(next) => ask.after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(found, held.get(&tablet).copied().unwrap_or(0), "tablet {tablet}");
+        walked += found;
+    }
+    let after = walks(&pool);
+    CLASS.with(|asked| asked.set(WalkClass::Driver));
+    assert!(walked > 0, "the walks found nothing");
+    let (reads, bytes, cached) = map_read(&before, &after, WalkClass::Scan);
+    // each read no more than the pages its tablet lies across
+    assert!(reads > 0, "the walks counted no read of their map");
+    assert!(
+        bytes <= reads * 2 * MAP_PAGE,
+        "{bytes} bytes in {reads} reads, {cached} pages from the scans' cache: more than two pages a read"
+    );
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A client's scan of a few tablets reads their table's map through its own tablets' pages and no further:
+/// each read at most the two pages tablets lying within a sixty-fourth of the key space span, where a read
+/// ahead ran on sixteen pages past the last of them, every row handed out once
+/// ([O181](../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+#[tokio::test]
+async fn a_scan_of_a_few_tablets_reads_its_map_no_further_than_its_last() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    let (client, pool) = archived_items(&mut conf, 8_000).await?;
+    // three tablets a thirty-second of the key space apart, and the items they hold
+    let tablets: Vec<u16> = vec![0, 32, 64];
+    let held = (0..8_000)
+        .filter(|id| tablets.contains(&(tablet_of(item(*id, 1).get_partition_key()) as u16)))
+        .count();
+    // a client's scan of them, a page an executor over the ones it hosts
+    let before = walks(&pool);
+    let only: TabletSet = tablets.iter().copied().collect();
+    let mut scan = client.scan(ItemScan::new()).tablets(only).start().await?;
+    let mut keys = BTreeSet::new();
+    while let Some(page) = scan.next_page().await {
+        for row in page? {
+            assert!(keys.insert(row.get_partition_key()), "a row handed out twice");
         }
     }
+    drop(scan);
+    let after = walks(&pool);
+    assert!(held > 0, "the tablets hold no item");
+    assert_eq!(keys.len(), held);
+    let (reads, bytes, cached) = map_read(&before, &after, WalkClass::Scan);
+    // each read no more than the pages its tablets lie across, never on past the last
+    assert!(reads > 0, "the scan read nothing of the map");
+    assert!(
+        bytes <= reads * 2 * MAP_PAGE,
+        "the scan read {bytes} bytes of the map in {reads} reads, {cached} pages cached: more than two pages a read"
+    );
     pool.exit()?;
     drop(client);
     Ok(())
