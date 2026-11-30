@@ -1,0 +1,145 @@
+// O180: what the allocator does to a node's shards beside a scan. That is the memory a shard's threads hand
+// back to the kernel and map again, the TLB shootdowns their cpus take for it, and the faults that bring it
+// back (docs/src/appendix/optimizations.md, O180; Resolved #353's mechanism).
+//
+// $1 the node's pid, $2 a mask of the shards' cpus, $3 the seconds to run. Every time is in microseconds
+// and every `at` in milliseconds of the monotonic clock. Only the node's own threads on the shards'
+// cpus are counted: the shards' executors, and the io-wq workers bound beside them.
+//
+// A line for each system call of theirs past 50 µs:
+//
+//   c <at> <us> <cpu> <call> <behaviour> <bytes>   ended at `at`; `call` is m (madvise), u (munmap) or
+//                                                  p (mmap), and `behaviour` is madvise's (4 is
+//                                                  MADV_DONTNEED, 8 MADV_FREE), 0 for the others
+//
+// and a line a second: the wall's unix second and the monotonic `at`, read together, then
+//
+//   D <calls> <sum> <max> <over 100 µs>   madvise(MADV_DONTNEED): mimalloc's purge of an empty page
+//   F <calls> <sum> <max> <over 100 µs>   madvise(MADV_FREE)
+//   O <calls> <sum> <max> <over 100 µs>   any other madvise
+//   U <calls> <sum> <max> <over 100 µs>   munmap
+//   P <calls> <sum> <max> <over 100 µs>   mmap
+//   T <taken> <sent>                      TLB shootdowns the shards' cpus took from another cpu, and
+//                                         those they sent, of any process
+//   Q <faults>                            page faults the node's threads took on them
+//
+// The second's figures are kept in plain maps a CPU may race another on. A lost count is noise here.
+
+BEGIN
+{
+    @secs = 0;
+}
+
+// a madvise of the node's on a shard's cpu, its behaviour and length kept for its end
+tracepoint:syscalls:sys_enter_madvise
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    @at[tid] = nsecs;
+    @call[tid] = 1;
+    @behaviour[tid] = args.behavior;
+    @bytes[tid] = args.len_in;
+}
+
+// a munmap of the node's on a shard's cpu
+tracepoint:syscalls:sys_enter_munmap
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    @at[tid] = nsecs;
+    @call[tid] = 2;
+    @behaviour[tid] = 0;
+    @bytes[tid] = args.len;
+}
+
+// an mmap of the node's on a shard's cpu
+tracepoint:syscalls:sys_enter_mmap
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    @at[tid] = nsecs;
+    @call[tid] = 3;
+    @behaviour[tid] = 0;
+    @bytes[tid] = args.len;
+}
+
+// each of the three ended, counted by its kind, and said if it was long
+tracepoint:syscalls:sys_exit_madvise,
+tracepoint:syscalls:sys_exit_munmap,
+tracepoint:syscalls:sys_exit_mmap
+/@at[tid]/
+{
+    $us = (nsecs - @at[tid]) / 1000;
+    $call = @call[tid];
+    $behaviour = @behaviour[tid];
+    if ($us > 50) {
+        printf("c %llu %llu %d %s %d %llu\n", nsecs / 1000000, $us, cpu,
+            $call == 1 ? "m" : ($call == 2 ? "u" : "p"), $behaviour, @bytes[tid]);
+    }
+    if ($call == 1 && $behaviour == 4) {
+        @dn += 1; @dsum += $us;
+        if ($us > @dmax) { @dmax = $us; }
+        if ($us > 100) { @dover += 1; }
+    } else if ($call == 1 && $behaviour == 8) {
+        @fn += 1; @fsum += $us;
+        if ($us > @fmax) { @fmax = $us; }
+        if ($us > 100) { @fover += 1; }
+    } else if ($call == 1) {
+        @on += 1; @osum += $us;
+        if ($us > @omax) { @omax = $us; }
+        if ($us > 100) { @oover += 1; }
+    } else if ($call == 2) {
+        @un += 1; @usum += $us;
+        if ($us > @umax) { @umax = $us; }
+        if ($us > 100) { @uover += 1; }
+    } else {
+        @pn += 1; @psum += $us;
+        if ($us > @pmax) { @pmax = $us; }
+        if ($us > 100) { @pover += 1; }
+    }
+    delete(@at[tid]);
+    delete(@call[tid]);
+    delete(@behaviour[tid]);
+    delete(@bytes[tid]);
+}
+
+// a TLB shootdown a shard's cpu took from another cpu (TLB_REMOTE_SHOOTDOWN), or sent (TLB_REMOTE_SEND_IPI)
+tracepoint:tlb:tlb_flush
+/((1 << cpu) & $2) && (args.reason == 1 || args.reason == 4)/
+{
+    if (args.reason == 1) { @taken += 1; } else { @sent += 1; }
+}
+
+// a page fault of the node's on a shard's cpu
+tracepoint:exceptions:page_fault_user
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    @faults += 1;
+}
+
+// a line a second, every figure started again after it
+interval:s:1
+{
+    time("%s");
+    printf(" %llu D %d %d %d %d F %d %d %d %d O %d %d %d %d U %d %d %d %d P %d %d %d %d T %d %d Q %d\n",
+        nsecs / 1000000,
+        @dn, @dsum, @dmax, @dover, @fn, @fsum, @fmax, @fover, @on, @osum, @omax, @oover,
+        @un, @usum, @umax, @uover, @pn, @psum, @pmax, @pover, @taken, @sent, @faults);
+    @dn = 0; @dsum = 0; @dmax = 0; @dover = 0;
+    @fn = 0; @fsum = 0; @fmax = 0; @fover = 0;
+    @on = 0; @osum = 0; @omax = 0; @oover = 0;
+    @un = 0; @usum = 0; @umax = 0; @uover = 0;
+    @pn = 0; @psum = 0; @pmax = 0; @pover = 0;
+    @taken = 0; @sent = 0; @faults = 0;
+    @secs += 1;
+    if (@secs >= $3) { exit(); }
+}
+
+END
+{
+    // nothing printed at exit but the lines above
+    clear(@at); clear(@call); clear(@behaviour); clear(@bytes); clear(@secs);
+    clear(@dn); clear(@dsum); clear(@dmax); clear(@dover);
+    clear(@fn); clear(@fsum); clear(@fmax); clear(@fover);
+    clear(@on); clear(@osum); clear(@omax); clear(@oover);
+    clear(@un); clear(@usum); clear(@umax); clear(@uover);
+    clear(@pn); clear(@psum); clear(@pmax); clear(@pover);
+    clear(@taken); clear(@sent); clear(@faults);
+}

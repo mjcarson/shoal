@@ -297,6 +297,137 @@ def node_window(rows, start_ms, end_ms):
     return out
 
 
+def encode_totals(row):
+    """One line of figures' encode steps of the scan class, summed over the node's shards, each shard's
+    steps past 100 µs on their own cpu apart (O180)."""
+    total = {"steps": 0, "rows": 0, "cpu_ns": 0, "past_wall": 0, "past_cpu": 0, "past_cpu_faulted": 0,
+             "past_switched": 0, "long_steps": 0, "long_rows": 0, "long_cpu_ns": 0, "shards_past_cpu": [],
+             "shards_steps": []}
+    for shard in row["walks"]:
+        encodes = shard.get("scan", {}).get("encodes")
+        if not encodes:
+            continue
+        total["steps"] += encodes["all"]["steps"]
+        total["rows"] += encodes["all"]["rows"]
+        total["cpu_ns"] += encodes["all"]["cpu_ns"]
+        total["past_wall"] += (encodes["past"] or [0])[0]
+        total["past_cpu"] += (encodes["past_cpu"] or [0])[0]
+        total["past_cpu_faulted"] += encodes["past_cpu_faulted"]
+        total["past_switched"] += encodes["past_switched"]
+        total["long_steps"] += encodes["long"]["steps"]
+        total["long_rows"] += encodes["long"]["rows"]
+        total["long_cpu_ns"] += encodes["long"]["cpu_ns"]
+        total["shards_past_cpu"].append((encodes["past_cpu"] or [0])[0])
+        total["shards_steps"].append(encodes["all"]["steps"])
+    return total
+
+
+def encode_window(rows, start_ms, end_ms):
+    """What the node's scan encode steps did between two times (O180)."""
+    if not rows:
+        return None
+    a = min(rows, key=lambda r: abs(r["unix_ms"] - start_ms))
+    b = min(rows, key=lambda r: abs(r["unix_ms"] - end_ms))
+    if b["unix_ms"] <= a["unix_ms"] or abs(a["unix_ms"] - start_ms) > 3000 or abs(b["unix_ms"] - end_ms) > 3000:
+        return None
+    first, last = encode_totals(a), encode_totals(b)
+    out = {key: last[key] - first[key] for key in last if not key.startswith("shards_")}
+    # each shard's steps past 100 µs on its own cpu a 10,000 of its own steps, in shard order
+    out["shards_per_10k"] = [ratio((p1 - p0) * 10000.0, s1 - s0) for p0, p1, s0, s1 in
+                             zip(first["shards_past_cpu"], last["shards_past_cpu"], first["shards_steps"], last["shards_steps"])]
+    out["secs"] = (b["unix_ms"] - a["unix_ms"]) / 1000.0
+    return out
+
+
+def alloc_spans(path, start_ms, end_ms):
+    """What the allocator did to the node's shards between two times, from the trace of its host
+    (`o180-alloc.bt`, O180): none where the file is not there.
+
+    Its seconds carry the wall's second beside the monotonic clock, as `item-391-fsync.bt`'s do, so
+    its calls are placed on the wall to within half a second; the window is cut a second inside each
+    end for it."""
+    if not os.path.exists(path):
+        return None
+    calls, seconds, offsets = [], [], []
+    names = ["D", "F", "O", "U", "P"]
+    with open(path) as lines:
+        for line in lines:
+            parts = line.split()
+            if len(parts) == 7 and parts[0] == "c":
+                calls.append((int(parts[1]), int(parts[2]), parts[4], int(parts[5])))
+            # `<wall s> <at> D <4> F <4> O <4> U <4> P <4> T <taken> <sent> Q <faults>`
+            elif len(parts) == 32 and parts[2] == "D" and parts[27] == "T" and parts[30] == "Q":
+                wall_ms = int(parts[0]) * 1000 + 500
+                offsets.append(wall_ms - int(parts[1]))
+                figures = {}
+                # each call's four figures follow its letter
+                for index, name in enumerate(names):
+                    at = 2 + index * 5
+                    figures[name] = [int(value) for value in parts[at + 1:at + 5]]
+                figures["T"] = [int(parts[28]), int(parts[29])]
+                figures["Q"] = [int(parts[31])]
+                seconds.append((wall_ms, figures))
+    if not offsets:
+        return None
+    offset = statistics.median(offsets)
+    first, last = start_ms + 1000, end_ms - 1000
+    inside = [figures for wall_ms, figures in seconds if first <= wall_ms < last]
+    secs = max(len(inside), 1)
+    out = {"secs": len(inside)}
+    for name, key in zip(names, ("dontneed", "free", "other", "munmap", "mmap")):
+        count = sum(f[name][0] for f in inside)
+        out[f"{key}_per_sec"] = count / secs
+        out[f"{key}_mean_us"] = ratio(sum(f[name][1] for f in inside), count)
+        out[f"{key}_max_us"] = max((f[name][2] for f in inside), default=0)
+        out[f"{key}_over_100"] = sum(f[name][3] for f in inside)
+    out["shootdowns_taken_per_sec"] = sum(f["T"][0] for f in inside) / secs
+    out["shootdowns_sent_per_sec"] = sum(f["T"][1] for f in inside) / secs
+    out["faults_per_sec"] = sum(f["Q"][0] for f in inside) / secs
+    # every call past 100 µs inside the window, and the longest
+    long_calls = [(us, call, behaviour) for at, us, call, behaviour in calls
+                  if first <= at + offset < last and us > 100]
+    out["calls_over_100"] = len(long_calls)
+    out["longest_call_us"] = max((us for us, _, _ in long_calls), default=0)
+    return out
+
+
+def perf_spans(path, start_ms, end_ms):
+    """The shards' cpus' counters a second between two times, summed over the cpus, from `perf stat`'s
+    intervals on the node's host (O180): none where the file is not there. An interval is placed on the
+    wall by the time `perf` started at, the file's first line, and the window is cut a second inside each
+    end."""
+    if not os.path.exists(path):
+        return None
+    started, per_second = None, {}
+    with open(path) as lines:
+        for line in lines:
+            if line.startswith("wall "):
+                started = float(line.split()[1]) * 1000.0
+                continue
+            parts = line.strip().split(",")
+            # `<interval s>,CPU<n>,<count>,<unit>,<event>,<run time>,<percent running>,...`
+            if len(parts) < 5 or not parts[1].startswith("CPU"):
+                continue
+            try:
+                at, count = float(parts[0]), float(parts[2])
+            except ValueError:
+                continue
+            key = round(at)
+            per_second.setdefault(key, {})
+            per_second[key][parts[4]] = per_second[key].get(parts[4], 0.0) + count
+    if started is None or not per_second:
+        return None
+    first, last = start_ms + 1000, end_ms - 1000
+    inside = [counts for at, counts in per_second.items() if first <= started + at * 1000.0 < last]
+    if not inside:
+        return None
+    events = {name for counts in inside for name in counts}
+    out = {"secs": len(inside)}
+    for name in events:
+        out[name] = sum(counts.get(name, 0.0) for counts in inside) / len(inside)
+    return out
+
+
 def ratio(top, bottom):
     """One figure over another, or none when there is nothing to divide by."""
     return top / bottom if bottom else None
@@ -372,6 +503,15 @@ def derive(caps, name, capture, host_series, cache):
             summary["rate"] = len(spans["ring"]) / secs
             return summary
         arm["trace"] = {"before": summed(before_trace, lead_ms, start_ms), "during": summed(during_trace, start_ms, end_ms)}
+    # the scan's encode steps alone (O180), and what the allocator did to the shards and their cpus'
+    # counters, before the scan and beside it, in an arm traced or counted on the node's host
+    if scan:
+        arm["encodes"] = encode_window(cache[label], start_ms, end_ms)
+    for key, reader, ext in (("alloc", alloc_spans, "alloc"), ("perf", perf_spans, "perf")):
+        path = os.path.join(caps, f"{name}.{ext}")
+        before_spans, during_spans = reader(path, lead_ms, start_ms), reader(path, start_ms, end_ms)
+        if during_spans is not None:
+            arm[key] = {"before": before_spans, "during": during_spans}
     for host in ("titan", "europa"):
         arm[host] = host_window(host_series.get((rnd, host), []), start_ms / 1000.0, end_ms / 1000.0)
         # and the window before, for a rate to read the scan's against
@@ -424,7 +564,8 @@ def gather(caps):
 
 def share_order(tag, shares):
     """Where a sweep's share sorts: no pace first, then by its percent."""
-    value = shares.get(tag, tag)
+    # the share alone, before any option an item moves its arm by
+    value = shares.get(tag, tag).split(",")[0]
     if value in ("null", "none"):
         return -1.0
     try:
@@ -560,6 +701,130 @@ def rto_report(data):
               f"{spread([a['ops'][1] for a in rows], 0)} | {spread([a['read_p99'][1] for a in rows], 0)} | "
               f"{vs('read')} | {spread([a['insert_p99'][1] for a in rows], 0)} | {vs('insert')} |")
     print()
+
+
+def counter(spans, name):
+    """A counter a second from an arm's `perf stat` spans, by its event's name as `perf` printed it, or
+    none where it was not counted."""
+    if not spans:
+        return None
+    if name in spans:
+        return spans[name]
+    # a raw event `perf` may print as its PMU's, `cpu/<name>/`
+    for key, value in spans.items():
+        if key != "secs" and key.strip("/").split("/")[-1] == name:
+            return value
+    return None
+
+
+def o180_report(data):
+    """O180: a scan's encode steps past 100 µs on their own cpu, what the allocator did to the shards
+    beside them, and the shards' cpus' counters, each arm traced or counted on the node's host."""
+    arms, shares = data["arms"], data.get("shares", {})
+    # the sweep's arms traced or counted, in the run's order, the paced one at the default first among equals
+    tags = [tag for tag, value in shares.items() if "alloctrace=" in value or "perf=" in value]
+    if not tags:
+        return
+    reference = "p25" if "p25" in tags else tags[0]
+    label = lambda tag: f"{tag}: {shares.get(tag, tag).replace(',alloctrace=1', '').replace(',perf=1', '')}"
+
+    # an arm's figure a round, from its encode steps
+    def per(rows, top, bottom, scale=1.0):
+        return [ratio(get(a, "encodes", top) * scale, get(a, "encodes", bottom))
+                if get(a, "encodes", top) is not None and get(a, "encodes", bottom) else None for a in rows]
+
+    print("## A paced scan's long encode steps (O180)\n")
+    print("Each arm is the cell beside a scan of its resident rows, on a node made fresh and loaded, read over the "
+          "scan's own seconds from the node's own figures; each figure is its median over the rounds and its range. "
+          "A step past 100 µs on its own cpu passed it by its work, by the interrupts its cpu took (titan has no irq "
+          "time accounting), or by what the kernel did for it inside, a page fault or a system call. A long step is "
+          f"one past 100 µs by the wall. `vs {reference}` is whether an arm's range is disjoint from {reference}'s.\n")
+    print(f"| Arm | Scan, s | Encode steps | Rows a step | Past 100 µs by the wall, a 10,000 | On their own cpu, a 10,000 | "
+          f"vs {reference} | Of them faulted, a 10,000 | Long steps switched off their cpu, a 10,000 | A long step's rows | "
+          "Its own cpu a row, µs | Every step's own cpu a row, µs | Each shard's, on their own cpu, a 10,000 |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    own = {tag: per(pick(arms, "pace-" + tag), "past_cpu", "steps", 10000.0) for tag in tags}
+    for tag in tags:
+        rows = [a for a in pick(arms, "pace-" + tag) if a.get("encodes")]
+        if not rows:
+            continue
+        vs = "-" if tag == reference else disjoint(span(own[tag]), span(own[reference]))
+        shards = " / ".join(f"{statistics.median(v):.0f}" for v in zip(*[
+            [x if x is not None else 0.0 for x in a["encodes"]["shards_per_10k"]] for a in rows]))
+        print(f"| {label(tag)} | {spread([get(a, 'scan', 'secs') for a in rows], 1)} | "
+              f"{spread([get(a, 'encodes', 'steps') for a in rows], 0)} | {spread(per(rows, 'rows', 'steps'), 1)} | "
+              f"{spread(per(rows, 'past_wall', 'steps', 10000.0), 1)} | {spread(own[tag], 1)} | {vs} | "
+              f"{spread(per(rows, 'past_cpu_faulted', 'steps', 10000.0), 1)} | "
+              f"{spread(per(rows, 'past_switched', 'steps', 10000.0), 1)} | "
+              f"{spread(per(rows, 'long_rows', 'long_steps'), 1)} | "
+              f"{spread(per(rows, 'long_cpu_ns', 'long_rows', 0.001), 2)} | "
+              f"{spread(per(rows, 'cpu_ns', 'rows', 0.001), 2)} | {shards} |")
+    print()
+
+    traced = [tag for tag in tags if any(a.get("alloc") for a in pick(arms, "pace-" + tag))]
+    if traced:
+        print("### What the allocator did to the shards\n")
+        print("The node's own threads on the shards' cpus, by a trace of titan (`o180-alloc.bt`), in the window "
+              "before the arm's scan and beside it, a second: `madvise(MADV_DONTNEED)` is mimalloc's purge of an "
+              "empty page, which waits for every other cpu running the node to flush its TLB. A shootdown taken is "
+              "a shards' cpu flushing its TLB for another cpu, of any process. Beside them, the scan's encode steps "
+              "past 100 µs on their own cpu a second, from the node's figures.\n")
+        print("| Arm | Encode steps past 100 µs on their own cpu a second | DONTNEED a second, before, during | "
+              "Their mean, µs | Past 100 µs a second | Calls of every kind past 100 µs a second | Longest, µs | "
+              "FREE a second | munmap a second | mmap a second | Shootdowns taken a second, before, during | "
+              "Faults a second, before, during |")
+        print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for tag in traced:
+            rows = [a for a in pick(arms, "pace-" + tag) if a.get("alloc")]
+            during = lambda key, scale=1.0: spread([get(a, "alloc", "during", key) for a in rows], 1, scale)
+            pair = lambda key: (f"{spread([get(a, 'alloc', 'before', key) for a in rows], 1)}, "
+                                f"{spread([get(a, 'alloc', 'during', key) for a in rows], 1)}")
+            over = lambda key: spread([ratio(get(a, "alloc", "during", key), get(a, "alloc", "during", "secs"))
+                                       for a in rows], 2)
+            print(f"| {label(tag)} | {spread(per(rows, 'past_cpu', 'secs'), 2)} | {pair('dontneed_per_sec')} | "
+                  f"{during('dontneed_mean_us')} | {over('dontneed_over_100')} | {over('calls_over_100')} | "
+                  f"{spread([get(a, 'alloc', 'during', 'longest_call_us') for a in rows], 0)} | "
+                  f"{during('free_per_sec')} | {during('munmap_per_sec')} | {during('mmap_per_sec')} | "
+                  f"{pair('shootdowns_taken_per_sec')} | {pair('faults_per_sec')} |")
+        print()
+
+    counted = [tag for tag in tags if any(a.get("perf") for a in pick(arms, "pace-" + tag))]
+    if counted:
+        print("### The shards' cpus\n")
+        print("Every shard's cpu counted by `perf stat` on titan, summed over the cpus, a second: the cell's work "
+              "on them as well as the scan's. A scan's own is its seconds' rise over the window before it on the "
+              "same node, divided by the rows its encode steps took a second. Cold caches would raise its L2 and "
+              "dTLB misses a row; the allocator's purge and faults, its kernel cycles a row.\n")
+        print("| Arm | Cycles a second, G, before, during | IPC before, during | Kernel's share of cycles, before, during | "
+              "Cycles an encoded row | Kernel cycles an encoded row | L2 misses an encoded row | "
+              "dTLB misses an encoded row |")
+        print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        events = {"cycles": "cycles", "kernel": "cycles:k", "instructions": "instructions",
+                  "l2": "l2_cache_req_stat.ic_dc_miss_in_l2", "dtlb": "ls_l1_d_tlb_miss.all"}
+        for tag in counted:
+            rows = [a for a in pick(arms, "pace-" + tag) if a.get("perf") and a["perf"].get("before")]
+
+            # a counter a second in a window of an arm
+            def at(arm, window, key):
+                return counter(arm["perf"][window], events[key])
+
+            # what the scan added a row it encoded: its seconds' rise over the window before, over its rows a second
+            def a_row(arm, key):
+                before, during = at(arm, "before", key), at(arm, "during", key)
+                rows_per_sec = ratio(get(arm, "encodes", "rows"), get(arm, "encodes", "secs"))
+                if before is None or during is None or not rows_per_sec:
+                    return None
+                return (during - before) / rows_per_sec
+
+            both = lambda make, digits=2: (f"{spread([make(a, 'before') for a in rows], digits)}, "
+                                           f"{spread([make(a, 'during') for a in rows], digits)}")
+            giga = lambda arm, window: ratio(at(arm, window, "cycles"), 1e9)
+            ipc = lambda arm, window: ratio(at(arm, window, "instructions"), at(arm, window, "cycles"))
+            kshare = lambda arm, window: ratio(at(arm, window, "kernel"), at(arm, window, "cycles"))
+            print(f"| {label(tag)} | {both(giga)} | {both(ipc)} | {both(kshare, 3)} | "
+                  f"{spread([a_row(a, 'cycles') for a in rows], 0)} | {spread([a_row(a, 'kernel') for a in rows], 0)} | "
+                  f"{spread([a_row(a, 'l2') for a in rows], 1)} | {spread([a_row(a, 'dtlb') for a in rows], 1)} |")
+        print()
 
 
 def spread(values, digits=2, scale=1.0):
@@ -772,6 +1037,7 @@ def report(data):
           + (", ".join(f"{label} {count}" for label, count in failed) if failed else "none") + ".\n")
     pace_report(data)
     rto_report(data)
+    o180_report(data)
     stages_report(data, None)
     traces_report(data)
 

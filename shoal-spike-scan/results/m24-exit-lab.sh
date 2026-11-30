@@ -51,6 +51,18 @@
 #     acknowledges every answer at once rather than after its delayed ACK; the route is removed after
 #     the arm and on every way out, and the snapshot names it so `verify` finds one left behind.
 #
+# Two more options of any item, O180's (docs/src/appendix/optimizations.md, a paced resident scan's
+# long encode steps), each started once the arm's node is loaded and stopped after the arm and on every
+# way out, neither changing anything on the host:
+#
+#   - `alloctrace=1` traces what the allocator does to the shards (`o180-alloc.bt`, pinned to the
+#     sampler's cpu): the node's madvise, munmap and mmap calls on the shards' cpus, the TLB shootdowns
+#     those cpus take, and the node's faults on them, its lines kept as <label>.alloc. Never beside
+#     `trace=1` in one arm;
+#   - `perf=1` counts the shards' cpus each second (`perf stat -C $SHARD_CPUS -A -I 1000`, PERF_EVENTS,
+#     pinned to the sampler's cpu), its lines kept as <label>.perf after a first line of the wall's time
+#     it started at.
+#
 # And X39's pre-check (docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced):
 #
 #   - STREAMS_ONLY=1 runs a scan alone at one and two streams a shard: a node made fresh at the
@@ -161,6 +173,10 @@ DRIVER_CPUS=${DRIVER_CPUS:-12-15,28-31}
 SAMPLER_CPU=${SAMPLER_CPU:-7}
 # the node's shards' cpus as a mask, for an arm traced with `trace=1` (item 391): cpus 1 to 4 and 6
 SHARD_MASK=${SHARD_MASK:-94}
+# the same cpus as a list, for an arm counted with `perf=1` (O180), and what is counted on them: five
+# events, within a Zen1 thread's six counters less the watchdog's one, so none is multiplexed
+SHARD_CPUS=${SHARD_CPUS:-1-4,6}
+PERF_EVENTS=${PERF_EVENTS:-cycles,cycles:k,instructions,l2_cache_req_stat.ic_dc_miss_in_l2,ls_l1_d_tlb_miss.all}
 if [ -n "${QUICK:-}" ]; then
     ROUNDS=1; TAGGED_ROWS=200000; CELL_ROWS=20000; WARMUP=10; BEFORE=10; DURING=10; AFTER=5; SETTLE=5
 fi
@@ -298,6 +314,12 @@ cmd_check() {
     if [ -n "$OTHER_HOST" ]; then
         on "$OTHER_HOST" "[ ! -e $OTHER_STAGE ]" || die "$OTHER_HOST already has $OTHER_STAGE: a run left it, look before removing it"
     fi
+    # the node's host has what an arm's trace or count runs, and none is left running from a run before (O180)
+    case " $SHARES " in *trace=1*|*perf=1*)
+        on "$NODE_HOST" "command -v bpftrace > /dev/null && command -v perf > /dev/null" || die "$NODE_HOST has no bpftrace or perf"
+        [ "$(on "$NODE_HOST" "pgrep -fc '[i]tem-391-fsync.bt|[o]180-alloc.bt|^perf stat -C'; true")" = 0 ] \
+            || die "$NODE_HOST already runs a trace or a count: a run left it, look before stopping it" ;;
+    esac
     echo "check: the build is clean at $(git -C "$BUILD" rev-parse --short HEAD), $NODE_HOST is free, the clocks agree"
 }
 
@@ -665,18 +687,19 @@ quickack_set() {
     fi
 }
 
-# an arm's fsyncs traced on the node's host (item 391's insert part): every fdatasync's time in the
-# kernel and from its ring's submission to its completion, and the run delay of the io-wq workers and
-# kworkers on the shards' cpus, by `item-391-fsync.bt` pinned to the sampler's cpu, its lines kept
-# beside the arm's capture as <label>.trace
+# an arm traced on the node's host by a bpftrace script of this directory, pinned to the sampler's cpu,
+# its lines kept beside the arm's capture as <label>.<ext>. `item-391-fsync.bt` (item 391's insert part,
+# `trace=1`, `.trace`) times every fdatasync in the kernel and from its ring's submission to its
+# completion, and the run delay of the io-wq workers and kworkers on the shards' cpus; `o180-alloc.bt`
+# (O180, `alloctrace=1`, `.alloc`) what the allocator does to the shards
 trace_start() {
-    ts_label=$1
+    ts_label=$1; ts_script=${2:-item-391-fsync.bt}; ts_ext=${3:-trace}
     ts_pid=$(on "$NODE_HOST" "systemctl show $UNIT -p MainPID --value")
     [ -n "$ts_pid" ] && [ "$ts_pid" != 0 ] || die "the node has no pid to trace ($ts_label)"
-    scp -q "$REPO/shoal-spike-scan/results/item-391-fsync.bt" "$NODE_HOST:/tmp/item-391-fsync.bt" \
+    scp -q "$REPO/shoal-spike-scan/results/$ts_script" "$NODE_HOST:/tmp/$ts_script" \
         || die "the trace did not copy"
-    ssh -o BatchMode=yes "$NODE_HOST" "sudo taskset -c $SAMPLER_CPU bpftrace -q /tmp/item-391-fsync.bt $ts_pid $SHARD_MASK \
-        $((WARMUP + BEFORE + DURING + AFTER + 60))" > "$CAPS/$ts_label.trace" 2>&1 &
+    ssh -o BatchMode=yes "$NODE_HOST" "sudo taskset -c $SAMPLER_CPU bpftrace -q /tmp/$ts_script $ts_pid $SHARD_MASK \
+        $((WARMUP + BEFORE + DURING + AFTER + 60))" > "$CAPS/$ts_label.$ts_ext" 2>&1 &
     echo $! > "$LAB/run/trace.pid"
     # its probes attached before the arm's driver starts
     sleep 10
@@ -684,10 +707,31 @@ trace_start() {
 
 # the trace stopped, wherever it is, and its script removed: after a traced arm and on every way out
 trace_stop() {
-    on "$NODE_HOST" "sudo pkill -INT -f '[i]tem-391-fsync.bt'; rm -f /tmp/item-391-fsync.bt; true"
+    on "$NODE_HOST" "sudo pkill -INT -f '[i]tem-391-fsync.bt|[o]180-alloc.bt'; rm -f /tmp/item-391-fsync.bt /tmp/o180-alloc.bt; true"
     if [ -s "$LAB/run/trace.pid" ]; then
         wait "$(cat "$LAB/run/trace.pid")" 2>/dev/null
         rm -f "$LAB/run/trace.pid"
+    fi
+}
+
+# the shards' cpus counted each second for an arm (O180), by `perf stat` pinned to the sampler's cpu:
+# PERF_EVENTS on each of SHARD_CPUS, every cpu apart, kept beside the arm's capture as <label>.perf
+# after a first line `wall <unix seconds>` read as it starts, which its intervals count from
+perf_start() {
+    pf_label=$1
+    ssh -o BatchMode=yes "$NODE_HOST" "echo wall \$(date +%s.%N); exec sudo taskset -c $SAMPLER_CPU perf stat -C $SHARD_CPUS -A \
+        -x, -I 1000 -e $PERF_EVENTS -- sleep $((WARMUP + BEFORE + DURING + AFTER + 60)) 2>&1" > "$CAPS/$pf_label.perf" 2>&1 &
+    echo $! > "$LAB/run/perf.pid"
+    # counting before the arm's driver starts
+    sleep 2
+}
+
+# the count stopped, wherever it is: after a counted arm and on every way out
+perf_stop() {
+    on "$NODE_HOST" "sudo pkill -INT -f '^perf stat -C $SHARD_CPUS' 2>/dev/null; true"
+    if [ -s "$LAB/run/perf.pid" ]; then
+        wait "$(cat "$LAB/run/perf.pid")" 2>/dev/null
+        rm -f "$LAB/run/perf.pid"
     fi
 }
 
@@ -783,7 +827,7 @@ round_pace() {
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
                 RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA=""; rp_flags=""; rp_qdisc=""; rp_bulk=""; rp_sendcpu=""
-                rp_trace=""; rp_slice=""; rp_nodeslice=""; NETWORKING_EXTRA=""; rp_quickack=""
+                rp_trace=""; rp_slice=""; rp_nodeslice=""; NETWORKING_EXTRA=""; rp_quickack=""; rp_alloc=""; rp_perf=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
@@ -796,11 +840,15 @@ round_pace() {
                         sendcpu=*) rp_sendcpu=${rp_opt#sendcpu=} ;;
                         nodeenv=*) NODE_ENV_EXTRA=${rp_opt#nodeenv=} ;;
                         trace=1) rp_trace=1 ;;
+                        alloctrace=1) rp_alloc=1 ;;
+                        perf=1) rp_perf=1 ;;
                         slice=*) rp_slice=${rp_opt#slice=} ;;
                         nodeslice=*) rp_nodeslice=${rp_opt#nodeslice=} ;;
                         *) die "an item of SHARES names $rp_opt, which no arm moves" ;;
                     esac
                 done
+                # one trace an arm: both write the trace's pid and stop each other's script
+                [ -n "$rp_trace" ] && [ -n "$rp_alloc" ] && die "$rp_tag names trace=1 and alloctrace=1, which never run in one arm"
                 [ -n "$rp_qdisc" ] && qdisc_set "$rp_qdisc"
                 [ -n "$rp_slice" ] && slice_set "$rp_slice"
                 # before the node's load, so every connection the driver opens takes the route
@@ -815,16 +863,22 @@ round_pace() {
                     fresh_node "r$rd-pace-$rp_tag"
                     [ -n "$rp_nodeslice" ] && node_slice "r$rd-pace-$rp_tag" "$rp_nodeslice"
                     [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_tag"
+                    [ -n "$rp_alloc" ] && trace_start "r$rd-pace-$rp_tag" o180-alloc.bt alloc
+                    [ -n "$rp_perf" ] && perf_start "r$rd-pace-$rp_tag"
                     arm "r$rd-pace-$rp_tag" cell resident
-                    [ -n "$rp_trace" ] && trace_stop
+                    [ -n "$rp_perf" ] && perf_stop
+                    { [ -n "$rp_trace" ] || [ -n "$rp_alloc" ]; } && trace_stop
                 else
                     SCANS="link_share: $rp_share"
                     fresh_node "r$rd-pace-$rp_tag"
                     [ -n "$rp_nodeslice" ] && node_slice "r$rd-pace-$rp_tag" "$rp_nodeslice"
                     [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_tag"
+                    [ -n "$rp_alloc" ] && trace_start "r$rd-pace-$rp_tag" o180-alloc.bt alloc
+                    [ -n "$rp_perf" ] && perf_start "r$rd-pace-$rp_tag"
                     # shellcheck disable=SC2086
                     arm "r$rd-pace-$rp_tag" rows resident $rp_flags
-                    [ -n "$rp_trace" ] && trace_stop
+                    [ -n "$rp_perf" ] && perf_stop
+                    { [ -n "$rp_trace" ] || [ -n "$rp_alloc" ]; } && trace_stop
                 fi
                 [ -n "$rp_qdisc" ] && qdisc_set default
                 [ -n "$rp_slice" ] && slice_set default
@@ -933,7 +987,7 @@ cmd_run() {
         on "$NODE_HOST" "uname -r; lscpu | grep 'Model name'"
         uname -r; lscpu | grep 'Model name'
     } > "$CAPS/run.txt"
-    trap 'samplers_stop; trace_stop; other_gone; node_gone; qdisc_set default; slice_set default; quickack_set default; restore' EXIT
+    trap 'samplers_stop; trace_stop; perf_stop; other_gone; node_gone; qdisc_set default; slice_set default; quickack_set default; restore' EXIT
     trap 'exit 143' INT TERM
     hold
     node_stage
