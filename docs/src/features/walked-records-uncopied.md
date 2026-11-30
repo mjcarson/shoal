@@ -161,8 +161,12 @@ their entries.
   row is unchanged by this, and a resident partition past half the budget is still refused by name.
 - **Walk reads use no registered buffers** and share no overlapping read, unlike a get's. Each read fills a
   buffer the heap gave it, and a buffer handed out is freed wherever its page is dropped. On the lab, a paced
-  walk that handed every row out was 2% slower, disjoint, because its reads spent longer in flight. Fresh
-  pages faulted in for each read are the first suspect, not yet attributed
+  walk that handed every row out was 2% slower, disjoint, because its reads spent longer in flight. ~~Fresh
+  pages faulted in for each read are the first suspect, not yet attributed~~ It was fresh pages its shards
+  pinned as they issued its reads, 37 a MiB read against 2.4 for a walk that dropped its rows, and their time
+  covers the walk's extra time in flight. **No build since pays it** (2026-11-30): a walk handed out on another
+  thread, a client's scan whose shard drops every record and a scan in partitions keep their device as busy a
+  MiB, the walk the least, each under 1.5 faults a MiB, so no pool of read buffers is kept
   ([O169](../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight)).
 - **A read that followed a moved partition onto fragments its view did not name draws its fold's pieces
   at the merge**, and may wait for that room while it holds its read: a pass moving a partition under a
@@ -298,7 +302,11 @@ What it took:
   Its pages waited longer for their pace, 28.4 to 28.7 ms at the median against 27.7 to 27.9, though both sides
   made as many reads, 8,190 to 8,257 a walk, of the same device bytes. So their reads spent longer in flight, and
   the pace learns a byte's cost from that time. A page that drops its rows paced alike on both sides, and the
-  same arm unpaced was no slower.
+  same arm unpaced was no slower. O169 attributed it (2026-11-30): F134's own binaries, run again on europa, kept
+  its device busy 1,084 µs a MiB read against 1,046 for the drop arm, disjoint, and traced, its shards took 36.9
+  pins a MiB for the device, 45 µs a MiB of them, against 2.4 and 3.3 µs. Today's build keeps its device busy
+  524 to 531 µs a MiB at the median handing its rows out and 548 to 550 dropping them, with under a fault a
+  MiB pinned.
 - **The resident table is unchanged** on both sides (the warm rows of X19's table).
 
 **F133's timing again** ran `the_longest_hold_a_scan_page_makes_on_its_shard` on europa, one shard in

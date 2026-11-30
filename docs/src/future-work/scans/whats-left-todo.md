@@ -1380,8 +1380,10 @@ a 64 MiB partition's where it drew 1.999, and E2's 17 MiB partition is served on
 keeps its draws, which stay item 377's.
 [O169](../../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight)
 was found by the same run: a paced walk that hands every row out is 2% slower on F134. Its reads spend longer in
-flight, and the device-time pace charges that time. Fresh heap pages faulted in for each read are the first
-suspect. It is optional, and is to be attributed first.
+flight, and the device-time pace charges that time. ~~Fresh heap pages faulted in for each read are the first
+suspect. It is optional, and is to be attributed first.~~ Attributed and not taken (2026-11-30): it was fresh
+pages F134's shards pinned as they issued its reads, and no build since pays it, in process or over the wire, so
+no pool of read buffers is built.
 Item 375 was found by F133's timing: a page of a 64 MiB partition in bounded records still delays a get on its shard past
 a millisecond about once a page, at most 2.7 ms, unchanged by a smaller bound. ~~It is to be attributed first; M24's
 split and O162 each cut the fresh memory a page holds, the first suspect. O162, built as F134, halved that

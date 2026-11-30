@@ -597,11 +597,48 @@ nodes:
           after: [21.8, 20.7, 36.0]
   - id: "O169"
     title: "O169 A paced walk's reads take longer in flight"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight"]
     description:
       why: "Since F134 a paced walk that hands its records out has its reads longer in flight, so it waits longer for its pace; the cause is not attributed, fresh heap buffers the first suspect."
-      what: "The extra time is attributed by the shard thread's faults around a wave's reads, and if those faults are the cause a shard reuses the read buffers its dropped pages hand back."
+      what: "Attributed: F134's shards pinned fresh pages as they issued a handed-out walk's reads, which covers its extra time in flight. No build since pays it, in process or over the wire, so no read-buffer pool is built."
+    acceptance:
+      - perf: { text: "A paced walk's extra time in flight is attributed: every thread's minor faults, and traced, its GUP faults and their time, a MiB read, beside the device's scan busy time a MiB, for a walk handed out, a scan keeping nothing, a scan in partitions and one on a one-shard node, at mimalloc's default purge delay and at 100 ms", test: "shoal/tests/read_faults.rs::what_a_paced_walks_reads_fault", status: met }
+      - feature: { text: "The run's figures are on O169's optimizations entry and in its performance key, and F134's Limitations say which callers pay", test: "shoal/tests/read_faults.rs::what_a_paced_walks_reads_fault", status: met }
+      - feature: { text: "The pool is decided from them and recorded: filed as O200 if a scan over the wire pays, not taken if only the in-process walk does", test: "shoal/tests/read_faults.rs::what_a_paced_walks_reads_fault", status: met }
+    performance:
+      labels: ["Records dropped on the shard", "Records handed out"]
+      note: "europa (Ryzen 9 7945HX, governor `performance`, the Optane), E4's million archived kibibyte partitions in sixteen hot tablets, paced. F134's rows: X19's E4 filter leg from F134's own binary (6ea6f770), its product arm against its drop arm at a work bound of 1 MiB, four rounds ABBA beside the build before. Today's rows: `shoal/tests/read_faults.rs` at a2f4320c, a walk handing every record out on the test's thread against a client's scan whose shard drops every record, four shards at the product's pace, four rounds ABBA a side. A busy figure is the median and range of the rounds; pins are one traced round each (bpftrace on `handle_mm_fault`, a fault by `get_user_pages`), whose timings are not used. The report is `shoal-spike-scan/results/o169/report.md`, the data in `../shoal-benchmarks`."
+      metrics:
+        - name: "F134's binary: device busy a MiB read, µs"
+          key: read-busy-us-per-mib-f134
+          unit: µs
+          better: lower
+          before: [1046, 1045, 1046]
+          after: [1084, 1079, 1089]
+        - name: "F134's binary: shards' pins a MiB, traced"
+          key: read-pins-per-mib-f134
+          better: lower
+          before: 2.42
+          after: 36.89
+        - name: "Today's build, purge delay 100 ms: device busy a MiB read, µs"
+          key: read-busy-us-per-mib
+          unit: µs
+          better: lower
+          before: [548.4, 540.8, 560.6]
+          after: [530.9, 525.4, 534.9]
+        - name: "Today's build, mimalloc's default purge delay: device busy a MiB read, µs"
+          key: read-busy-us-per-mib-default-purge
+          unit: µs
+          better: lower
+          before: [550.2, 534.6, 557.1]
+          after: [523.6, 515.1, 533.2]
+        - name: "Today's build, purge delay 100 ms: shards' pins a MiB, traced"
+          key: read-pins-per-mib
+          better: lower
+          before: 0.2011
+          after: 0.6056
   - id: "O172"
     title: "O172 A split partition under an overlay reads more than its page"
     optional: true

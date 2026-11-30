@@ -1769,6 +1769,11 @@ SHOAL_READ_FAULTS_DIR=/optane/o169 SHOAL_READ_FAULTS_DEVICE=nvme1n1 SHOAL_READ_F
 sh shoal-spike-scan/results/o169-lab.sh snapshot && sh shoal-spike-scan/results/o169-lab.sh build && sh shoal-spike-scan/results/o169-lab.sh check
 QUICK=1 sh shoal-spike-scan/results/o169-lab.sh start   # one round of each side at a tenth, and a traced one; then start, status, verify
 python3 -I shoal-spike-scan/results/o169-report.py ../shoal-benchmarks/shoal-spike-scan/results/o169 > shoal-spike-scan/results/o169/report.md
+# and its control, which attributed F134's gap (2026-11-30): X19's E4 from F134's own binaries (target/lab/o162-before,
+# -after) ABBA, then once each with every fault counted a second; `placed` runs today's build with its shards on X19's
+# cores 1 to 4. The report's parts and what each found are shoal-spike-scan/results/o169/report.md
+RUN=control sh shoal-spike-scan/results/o169-lab.sh start   # then RUN=control-traced, RUN=placed; verify after each
+python3 -I shoal-spike-scan/results/o169-report.py control ../shoal-benchmarks/shoal-spike-scan/results/o169
 # a scan budget of at least the largest row a node admits (F135): the floor its request body bound and a row's slack of
 # 64 KiB (`Conf::scan_floor`), a default or a named budget under it raised, and the scan budget's waiting draws served in
 # turn, its head waiting past 250 ms up to `TURN_WAIT` (10 s) or until its page is given up (`Budget::in_turn`, item
