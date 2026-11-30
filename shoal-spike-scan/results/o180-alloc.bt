@@ -94,10 +94,10 @@ tracepoint:syscalls:sys_exit_mmap
         if ($us > @pmax) { @pmax = $us; }
         if ($us > 100) { @pover += 1; }
     }
-    delete(@at[tid]);
-    delete(@call[tid]);
-    delete(@behaviour[tid]);
-    delete(@bytes[tid]);
+    delete(@at, tid);
+    delete(@call, tid);
+    delete(@behaviour, tid);
+    delete(@bytes, tid);
 }
 
 // a TLB shootdown a shard's cpu took from another cpu (TLB_REMOTE_SHOOTDOWN), or sent (TLB_REMOTE_SEND_IPI)
