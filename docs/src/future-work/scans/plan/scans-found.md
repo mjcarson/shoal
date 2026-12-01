@@ -1004,10 +1004,17 @@ nodes:
       details: "Found by O160's measurement (2026-11-28): 96% of a sealed segment's hold, and europa's every hand-off, which runs between messages."
   - id: "I456"
     title: "Item 456: a disk's first apply batch after cheap applies runs many bounds long"
-    docs: ["../../../appendix/known-issues.md#456-a-disks-apply-batch-is-sized-by-what-its-last-applies-cost-so-the-first-batch-after-they-cost-more-runs-many-bounds-long"]
+    status: done
+    docs: ["../../../appendix/resolved/apply-batch-held-to-its-bound.md"]
     description:
       why: "A rotational slice sizes a batch by what its last applies cost, so after cheap applies its next batch takes up to 128 and runs whole: on the Optane 64 applies ran 658 ms against a 50 ms bound, a read waiting 628 ms."
       what: "A batch of applies is held to its bound however cheap the applies before it were, and the test judges the bound rather than the device under it."
+      details: "Found by the workspace run in `/optane/shoal-target` (2026-11-26) and fixed in the same node: a batch is issued in parts, its first apply alone and each part after it what is left of the bound holds at what an apply of the part before took."
+    acceptance:
+      - unit: { text: "A part of a batch is what is left of its bound holds at what an apply of the part before took, its first one apply, none once what is left holds none", test: "shoal-core/src/server/objects/store/applier.rs::tests::a_part_is_what_is_left_of_its_bound", status: met }
+      - unit: { text: "A batch issued in parts holds its bound to within one apply at any cost of an apply, from a microsecond to the bound itself", test: "shoal-core/src/server/objects/store/applier.rs::tests::a_batch_of_parts_holds_its_bound_at_any_cost", status: met }
+      - integration: { text: "After applies as cheap as the device makes them, a disk's batch under a 50 ms arm holds its 250 ms bound and a read among it waits for one batch, on btrfs and on the Optane", test: "shoal/tests/device_store.rs::a_disks_batch_after_cheap_applies_holds_its_bound", status: met }
+      - integration: { text: "A disk's applies, every one under the slowed arm, are batched in parts each whole in flight, each batch bounded and a read behind one batch, and an SSD never batches", test: "shoal/tests/device_store.rs::rotational_applies_are_batched_and_bounded", status: met }
   - id: "I457"
     title: "Item 457: a devices test of a disk whose kernel names no cache reads the host's disk"
     docs: ["../../../appendix/known-issues.md#457-a-devices-test-of-a-disk-whose-kernel-names-no-cache-starts-it-on-a-filesystem-the-claim-probes"]

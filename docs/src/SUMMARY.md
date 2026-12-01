@@ -773,6 +773,7 @@
   - [452. The `hotpath` build's attribute on a constant](appendix/resolved/hotpath-attribute-on-its-impl.md)
   - [454. An ordered page shed at a chunk ended by its deadline](appendix/resolved/ordered-page-shed-ends-by-its-budget.md)
   - [455. An ordered page's chunk placed in a step of its own](appendix/resolved/ordered-chunks-placed-apart.md)
+  - [456. A disk's batch of applies held to its bound](appendix/resolved/apply-batch-held-to-its-bound.md)
   - [461. An ordered page's entries handed out in place](appendix/resolved/ordered-entries-handed-out-in-place.md)
   - [462. An ordered range's copy held to what it can answer](appendix/resolved/ordered-range-copy-held-to-its-answer.md)
   - [463. A shed scan holds its turn only once it asks again](appendix/resolved/scan-turn-after-asking-again.md)

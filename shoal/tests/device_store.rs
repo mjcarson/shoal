@@ -26,6 +26,14 @@ const UNIT: u32 = 64 << 10;
 /// A chunk of four units
 const CHUNK: u64 = 4 * UNIT as u64;
 
+/// Held by each test that slows a disk's arm for its whole length: the arm is process wide
+static ARM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take the arm's turn, whichever test before it panicked
+fn arm_turn() -> std::sync::MutexGuard<'static, ()> {
+    ARM.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A device of one slice under a test directory, which reserves nothing unless told
 ///
 /// # Arguments
@@ -942,9 +950,10 @@ fn a_parity_stage_folds_its_change_and_refuses_another_base() {
 
 
 /// S13's `rotational_applies_are_batched_and_bounded`. On a device the kernel calls rotational,
-/// committed applies are issued a whole batch at a time, every apply of a batch in flight at once,
-/// each batch bounded by its time, and a foreground read waits for no more than one batch; a
-/// solid state slice beside it never batches (X7, F91)
+/// committed applies are issued a batch at a time in parts, every apply of a part in flight at
+/// once, each batch bounded by its time, and a foreground read waits for no more than one batch; a
+/// solid state slice beside it never batches (X7, F91). Every apply runs under the slowed arm, the
+/// first ones too, so it judges the bound rather than the device under it (item 456)
 #[test]
 fn rotational_applies_are_batched_and_bounded() {
     use shoal::server::objects::Holder;
@@ -952,6 +961,7 @@ fn rotational_applies_are_batched_and_bounded() {
     use shoal::shared::protocol::peer::chunk::{ChunkReply, ChunkRequest};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+    let _turn = arm_turn();
     let dir = utils::test_dir();
     let disk = utils::test_dir();
     let journal = utils::test_dir();
@@ -977,8 +987,10 @@ fn rotational_applies_are_batched_and_bounded() {
         node: store.node(),
         slice: slice.id,
     };
-    // sixty-four chunks on the disk, and a unit of each staged over them
+    // sixty-four chunks on the disk, applied under the slowed arm as every apply after them is, and
+    // a unit of each staged over them
     const CHUNKS: u128 = 64;
+    shoal::server::objects::faults::slow_arm(arm);
     futures::executor::block_on(async {
         for object in 1..=CHUNKS {
             store.stage_whole(slice.id, whole(object, label(1), CHUNK)).await.expect("staged");
@@ -996,7 +1008,6 @@ fn rotational_applies_are_batched_and_bounded() {
     });
     let issued_before = slice.apply_batches.load(Ordering::Relaxed);
     // every apply at once, as a write's holders are told, and a read arriving among them
-    shoal::server::objects::faults::slow_arm(arm);
     let reader = {
         let store = store.clone();
         std::thread::spawn(move || {
@@ -1028,11 +1039,13 @@ fn rotational_applies_are_batched_and_bounded() {
     // batched: several applies a batch, each batch whole in flight at once
     let batches = slice.apply_batches.load(Ordering::Relaxed) - issued_before;
     let peak = slice.apply_batch_peak.load(Ordering::Relaxed);
+    let part = slice.apply_part_peak.load(Ordering::Relaxed);
     let inflight = slice.apply_inflight_peak.load(Ordering::Relaxed);
     let longest = Duration::from_micros(slice.apply_batch_longest_us.load(Ordering::Relaxed));
-    println!("{batches} batches, at most {peak} applies a batch, {inflight} at once, the longest {longest:?}; a read took {read_took:?}");
+    println!("{batches} batches, at most {peak} applies a batch and {part} a part, {inflight} at once, the longest {longest:?}; a read took {read_took:?}");
     assert!(peak >= 2, "no batch held more than one apply");
-    assert_eq!(inflight, peak, "a batch's applies were not all in flight at once");
+    assert!(part >= 2, "no part of a batch held more than one apply");
+    assert_eq!(inflight, part, "a part's applies were not all in flight at once");
     assert!(batches >= CHUNKS as u64 / peak, "{batches} batches for {CHUNKS} applies of at most {peak}");
     // bounded: as many as the bound holds at what an arm takes, and no longer than it
     let holds = (bound.as_micros() / arm.as_micros()) as u64 + 1;
@@ -1053,6 +1066,105 @@ fn rotational_applies_are_batched_and_bounded() {
         });
         assert_eq!(ssd_slice.apply_batches.load(Ordering::Relaxed), 0, "a solid state slice batched its applies");
     }
+    pool.exit().expect("the node stops");
+}
+
+/// Item 456. A disk's applies first cost what the device makes them, with no arm, and then the arm
+/// is slowed far past anything a device's own apply costs; the next batch still holds its bound,
+/// and a read among its applies waits for that one batch, whatever the device under the test
+#[test]
+fn a_disks_batch_after_cheap_applies_holds_its_bound() {
+    use shoal::server::objects::Holder;
+    use shoal::shared::devices::Millis;
+    use shoal::shared::protocol::peer::chunk::{ChunkReply, ChunkRequest};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let _turn = arm_turn();
+    let dir = utils::test_dir();
+    let disk = utils::test_dir();
+    let journal = utils::test_dir();
+    let _facts = utils::disk_facts(&[disk.path().to_path_buf()], Some("write through"));
+    // a batch bounded at 250 ms, and an arm that takes 50 ms for each apply and each read once slowed
+    let bound = Duration::from_millis(250);
+    let arm = Duration::from_millis(50);
+    let pool = node(
+        &dir,
+        &[DeviceSpec::new(disk.path(), "hdd").journal(journal.path()).apply_batch(Millis(250))],
+        1,
+        |conf| conf,
+    );
+    let store = pool.object_store().expect("the node has object executors").clone();
+    let devices = pool.devices();
+    let disk_report = devices.iter().find(|device| device.class == "hdd").expect("the disk");
+    let (_, slice) = pool.device_slice(disk_report.slices[0].id).expect("the disk's slice");
+    let holder = Holder {
+        node: store.node(),
+        slice: slice.id,
+    };
+    // thirty-two chunks applied one at a time with no arm, as cheap as the device makes them, and a
+    // unit of each staged over them
+    const CHUNKS: u128 = 32;
+    shoal::server::objects::faults::slow_arm(Duration::ZERO);
+    futures::executor::block_on(async {
+        for object in 1..=CHUNKS {
+            store.stage_whole(slice.id, whole(object, label(1), CHUNK)).await.expect("staged");
+            store.apply(slice.id, chunk(object), label(1)).await.expect("applied");
+            let units = StageUnits {
+                id: chunk(object),
+                makes: label(2),
+                expects: label(1),
+                also: Vec::new(),
+                length: CHUNK,
+                units: vec![(1, bytes(object as u8, UNIT as usize))],
+            };
+            store.stage_units(slice.id, units).await.expect("staged");
+        }
+    });
+    let issued_before = slice.apply_batches.load(Ordering::Relaxed);
+    let cheap_longest = Duration::from_micros(slice.apply_batch_longest_us.load(Ordering::Relaxed));
+    // the arm slowed, every apply at once, and a read arriving among them
+    shoal::server::objects::faults::slow_arm(arm);
+    let reader = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            let request = ChunkRequest::Read {
+                chunk: chunk(CHUNKS),
+                offset: 0,
+                len: CHUNK,
+                labels: vec![label(2), label(1)],
+            };
+            let reply = futures::executor::block_on(store.ask_holder(holder, request));
+            (started.elapsed(), reply)
+        })
+    };
+    let replies = futures::executor::block_on(futures::future::join_all((1..=CHUNKS).map(|object| {
+        store.ask_holder(
+            holder,
+            ChunkRequest::Apply {
+                chunk: chunk(object),
+                label: label(2),
+            },
+        )
+    })));
+    let (read_took, read) = reader.join().expect("the reader finished");
+    shoal::server::objects::faults::slow_arm(Duration::ZERO);
+    assert!(replies.iter().all(|reply| matches!(reply, ChunkReply::Done)), "{replies:?}");
+    assert!(matches!(read, ChunkReply::Bytes { .. }), "{read:?}");
+    let batches = slice.apply_batches.load(Ordering::Relaxed) - issued_before;
+    let peak = slice.apply_batch_peak.load(Ordering::Relaxed);
+    let longest = Duration::from_micros(slice.apply_batch_longest_us.load(Ordering::Relaxed));
+    println!(
+        "the cheap applies' longest batch {cheap_longest:?}; then {batches} batches, at most {peak} applies a batch, the longest {longest:?}; a read took {read_took:?}"
+    );
+    // bounded: no batch past what the bound holds at the slowed arm, nor longer than the bound
+    let holds = (bound.as_micros() / arm.as_micros()) as u64 + 1;
+    assert!(peak <= holds, "a batch of {peak} applies past the {holds} the bound holds");
+    assert!(longest <= bound + arm + Duration::from_millis(60), "a batch took {longest:?} against a bound of {bound:?}");
+    // a read waits for the one batch in flight when it came, and no other
+    assert!(slice.read_batches_peak.load(Ordering::Relaxed) <= 1, "a read waited behind more than one batch");
+    assert!(read_took <= bound + 2 * arm + Duration::from_millis(100), "a read beside applies took {read_took:?}");
     pool.exit().expect("the node stops");
 }
 

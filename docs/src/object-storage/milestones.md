@@ -667,8 +667,8 @@ disk is read ahead. Applies deferred and batched in offset order.~~, as
 - a rotational device runs with its write cache off, checked at start;
 - its journal on an SSD of the node, with the failure domain a shared journal makes;
 - its slice on an executor never shared with an SSD's;
-- applies deferred and issued a whole batch at a time, the batch bounded by its time, with no
-  offset order;
+- applies deferred and issued ~~a whole batch at a time~~ a batch at a time in parts, each whole in
+  flight ([Resolved #456](../appendix/resolved/apply-batch-held-to-its-bound.md)), the batch bounded by its time, with no offset order;
 - whole chunks of 4 MiB or more, read whole;
 - XFS only;
 - a deep scrub paced by the arm's idle time, under its byte budget.

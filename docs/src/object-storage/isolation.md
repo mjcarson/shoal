@@ -246,7 +246,8 @@ One executor ordering one slice's work makes a priority order possible, and it i
 
 1. reads and stages for foreground operations;
 2. applies of committed writes, batched, ~~and on a rotational disk in offset order~~ and on a
-   rotational disk a whole batch in flight at once, the batch bounded by the time it takes;
+   rotational disk ~~a whole batch in flight at once~~ a batch issued in parts, each in flight at
+   once, the batch bounded by the time it takes ([Resolved #456](../appendix/resolved/apply-batch-held-to-its-bound.md));
 3. rebuilds and moves, inside the device's byte budget ([S10](recovery.md#budgets)) as their
    ceiling, and issued only while the slice has no foreground operation in flight, one piece at a
    time ([X12](recovery-scrub-rates.md));

@@ -83,8 +83,10 @@ pub struct SliceState {
     pub apply_batches: AtomicU64,
     /// Whether a batch of applies is in flight on it, one or zero
     pub apply_batch_in_flight: AtomicU64,
-    /// The most applies one batch on it took
+    /// The most applies one batch on it took, over all its parts
     pub apply_batch_peak: AtomicU64,
+    /// The most applies one part of a batch on it issued at once (item 456)
+    pub apply_part_peak: AtomicU64,
     /// The most applies ever running on it at once
     pub apply_inflight_peak: AtomicU64,
     /// The longest one batch on it took, in microseconds
@@ -422,6 +424,7 @@ impl DeviceState {
                         apply_batches: AtomicU64::new(0),
                         apply_batch_in_flight: AtomicU64::new(0),
                         apply_batch_peak: AtomicU64::new(0),
+                        apply_part_peak: AtomicU64::new(0),
                         apply_inflight_peak: AtomicU64::new(0),
                         apply_batch_longest_us: AtomicU64::new(0),
                         read_batches_peak: AtomicU64::new(0),

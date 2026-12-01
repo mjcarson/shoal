@@ -177,21 +177,28 @@ to the slice's applier, so a writer's, a decide's, a fold's and a rebuild's appl
 The applier's loop:
 1. take every apply sent; one sent twice runs twice, and the second finds its chunk at the label;
 2. wait until the slice has no foreground request in flight, for at most one bound;
-3. take as many as the bound holds at what an apply was reckoned to take, a reckoning that starts at
+3. ~~take as many as the bound holds at what an apply was reckoned to take, a reckoning that starts at
    10 ms, X7's seek and revolution; at least one and at most 128, X7's largest batch, and capped
-   at a quarter of the executor's budget;
-4. issue every one of them at once on the apply queue, each its slice's own apply under its chunk's
-   lock, and wait for all;
-5. update the reckoning by what the batch took an apply, and go round again.
+   at a quarter of the executor's budget;~~ issue the batch in parts, since
+   [Resolved #456](../appendix/resolved/apply-batch-held-to-its-bound.md): its first part one apply
+   alone, and each part after it as many as what is left of the bound holds at what an apply of the
+   part before took; at most 128 in all, X7's largest batch, and each part capped at a quarter of the
+   executor's budget;
+4. issue every one of ~~them~~ a part's applies at once on the apply queue, each its slice's own apply
+   under its chunk's lock, and wait for all;
+5. ~~update the reckoning by what the batch took an apply, and go round again.~~ end the batch once
+   what is left of its bound holds no apply, nothing is pending or 128 were taken, and go round
+   again. Nothing is carried from one batch to the next.
 
 It never waits to fill a batch: an idle disk applies at once, and a busy one gathers its next batch
-while the last is in flight. So a read waits for the batch in flight when it arrives and no other,
-and an apply waits at most one bound a batch. A closed slice answers what it never ran with an
-error, and its records stay for the next start's decide.
+while the last is in flight, an apply that arrives while a part runs going in the batch's later
+parts. So a read waits for the batch in flight when it arrives and no other, and an apply waits at
+most one bound a batch. A closed slice answers what it never ran with an error, and its records stay
+for the next start's decide.
 
-The block layer and the disk's queue order a batch in flight, which X7 found kept its offer where
-one at a time in offset order bought nothing. The slice keeps figures a test reads:
-- the batches it issued, and the most applies one batch took;
+The block layer and the disk's queue order ~~a batch~~ each part in flight, which X7 found kept its
+offer where one at a time in offset order bought nothing. The slice keeps figures a test reads:
+- the batches it issued, the most applies one batch took, and the most one part issued at once;
 - the most applies in flight at once, and the longest batch;
 - the most batches one read waited behind.
 
@@ -326,6 +333,12 @@ with the user for an explicit key.
 **A batch bounded by a count.** A count holds a different time on every disk and every chunk length;
 a bound in time is what a read's wait is.
 
+**A batch sized by a reckoning of the batches before it**, F91's first answer: a reckoning that
+moved a quarter of the way to each batch's cost an apply. After applies that cost almost nothing it
+sized the next batch at 128 and the batch ran many bounds long
+([Resolved #456](../appendix/resolved/apply-batch-held-to-its-bound.md)), which also rejects a
+reckoning floored at a disk's seek, and a window admitting an apply as each finishes.
+
 **An executor for each disk.** X7 could not say a disk needs one, and each costs a shard.
 
 ## Limitations
@@ -339,8 +352,12 @@ a bound in time is what a read's wait is.
 - **A lost journal's scrub is light**: it finds a stale label, never a torn chunk, which the deep
   scrub's schedule finds.
 - **A standalone node does not scrub a lost journal's pool**, since it scrubs nothing (F89).
-- **The batch's bound is reckoned from the batches before it**, not measured ahead of each, so the
-  first batch after a change of chunk size or load can run past it by the difference.
+- ~~**The batch's bound is reckoned from the batches before it**, not measured ahead of each, so the
+  first batch after a change of chunk size or load can run past it by the difference.~~ Since
+  [Resolved #456](../appendix/resolved/apply-batch-held-to-its-bound.md) a batch is measured as it
+  goes, its first apply alone: **applies whose cost grows within one batch** carry it past its bound
+  by up to the part that meets the change, and a disk's batch is a lone apply and about two parts
+  where it was one set in flight, unmeasured on a real disk.
 - **A disk with no serial in udev gets no rule**: its cache is off until its next power cycle.
 - **The wizard neither probes a host's disks nor proposes 4+2 for one**
   ([todo](../appendix/todos.md#what-f85-left-for-later)).
@@ -366,7 +383,9 @@ a bound in time is what a read's wait is.
   others are.
 - **An apply is never counted as foreground**, and a background waits for every apply in flight.
 - **A rotational slice's batch is issued only once its foreground is done or one bound has passed**,
-  so a read waits for at most one batch.
+  so a read waits for at most one batch. Its parts follow each other inside its bound and count as
+  one batch.
+- **A batch's first apply goes alone, and nothing a batch before it cost sizes it** (Resolved #456).
 - **A disk's slice is never on an executor with an SSD's.**
 - **The sysfs write cache knob is never written alone**: it changes what the kernel believes, never
   the disk.
@@ -376,8 +395,14 @@ a bound in time is what a read's wait is.
 ### In the fixture
 
 `rotational_applies_are_batched_and_bounded` drives sixty-four applies at once at a slow arm of 10 ms
-and a bound of 50 ms. On europa: 19 batches of at most 4 applies, every apply of a batch in flight at
-once, the longest batch 42 ms, and a read among them answered in 23 ms. A lost journal's light scrub
+and a bound of 50 ms. On europa: ~~19 batches of at most 4 applies, every apply of a batch in flight at
+once, the longest batch 42 ms, and a read among them answered in 23 ms~~ since Resolved #456, its
+setup applies under the arm too, 16 batches of at most 4 applies and parts of at most 3, every apply of
+a part in flight at once, the longest batch 42 to 43 ms, and a read among them answered in 22 ms, the
+same on btrfs and on the Optane. `a_disks_batch_after_cheap_applies_holds_its_bound` runs 32 applies
+with no arm and then 32 at a 50 ms arm and a 250 ms bound: 8 batches of at most 4, the longest 202
+to 203 ms, a read answered in 152 ms, where the unfixed applier took 16 or 32 at once for 0.8 or
+1.7 s. A lost journal's light scrub
 and rebuild run in under a minute.
 
 ### On the lab
@@ -388,7 +413,8 @@ and rebuild run in under a minute.
 
 | Test | What breaks if it is reverted |
 | --- | --- |
-| `device_store` `rotational_applies_are_batched_and_bounded` | A disk's applies are issued one at a time, a batch is not in flight at once, runs past its bound, or a read waits behind more than one batch, or an SSD batches |
+| `device_store` `rotational_applies_are_batched_and_bounded` | A disk's applies are issued one at a time, a ~~batch~~ part is not in flight at once, a batch runs past its bound, or a read waits behind more than one batch, or an SSD batches |
+| `device_store` `a_disks_batch_after_cheap_applies_holds_its_bound` | A batch after cheap applies is sized by them and runs past its bound, or a read waits behind it (Resolved #456) |
 | `device_store` `rotational_slice_never_shares_an_ssd_executor` | A disk's slice shares an SSD's executor, or one executor is taken for both |
 | `devices` `rotational_device_with_its_cache_on_is_refused` | A disk whose cache writes back starts, or one said to be on deliberately is refused or not warned of |
 | `devices` `rotational_device_needs_a_journal_device` | A disk with no journal, of two slices, on ext4, with its journal missing, on a disk or inside it, starts; a journal is made where it is not named; two disks on one journal are two domains |
@@ -403,7 +429,8 @@ and rebuild run in under a minute.
 | `claim` `a_moved_journal_is_refused_while_chunks_are_held` | A journal moves from under a device holding chunks, or an empty device's old journal stays |
 | `claim` `a_lost_journal_is_claimed_fresh_and_said` | A lost journal fails its disk, keeps its old id, or goes unsaid |
 | `claim` `a_replaced_devices_journal_is_removed` | A replaced device's journal directory is left behind |
-| `applier` `a_batch_is_what_its_bound_holds` | A batch's size does not follow its bound and reckoning |
+| `applier` ~~`a_batch_is_what_its_bound_holds`~~ `a_part_is_what_is_left_of_its_bound` since Resolved #456 | A batch's ~~size does not follow its bound and reckoning~~ first part is not one apply, or a later part not what is left of its bound at the cost the part before took |
+| `applier` `a_batch_of_parts_holds_its_bound_at_any_cost` | A batch of parts on one arm runs past its bound and one apply at some cost of an apply, or stops short with room for another |
 | `devices` `a_device_reads_as_documented`, `a_device_that_cannot_be_is_refused` | A journal, a cache or a bound key is read wrong, or a journal inside its device, a relative one or a bound out of range is taken |
 | `inventory` `devices_resolve_whole_and_are_held_clear_of_every_root` | An inventory's journal in a root, a device or the remote directory, or a relative one, is accepted |
 | `ops` `a_disks_write_cache_is_turned_off_by_hdparm_and_kept_off` | Deploy turns a cache off by the sysfs knob alone, keeps it off by no rule, or writes a script that does not parse |
