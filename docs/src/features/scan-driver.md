@@ -37,7 +37,7 @@ handed out as, `ScanBuilder<'a, S, T>`, and a scan parsed from SHQL runs on the 
 | --- | --- |
 | `level(level)` | Reads each page at a level, the table's policy unless named |
 | `page(rows, answer_bytes, work)` | Bounds each page; zero is a page's default |
-| `streams_per_shard(n)` | Asks `n` pages at once of each executor, two unless named |
+| `streams_per_shard(n)` | Asks `n` pages at once of each executor, ~~two~~ one unless named (since [O182](../future-work/scans/one-stream-a-shard.md)) |
 | `tablets(set)` | Reads only some tablets |
 | `split(n)` | Cuts the scan into `n` builders over disjoint ranges of tablets |
 | `patience(time)` | How long the scan goes on asking with no page moving it on, a minute unless named |
@@ -66,8 +66,8 @@ the others `HostedElsewhere`. The refused tablets leave the stream and become a 
 After as many pages as the node has executors there is a stream for each.
 
 A stream has one page in flight. Once a page of it comes back with no tablet refused, the stream is
-one executor's alone, and its tablets are shared out over `streams_per_shard` streams, each over
-tablets of its own. A shard's own admission (`scans.pages_in_flight`) has the last word: a page past
+one executor's alone, and its tablets are shared out over `streams_per_shard` streams, ~~two~~ one unless named
+([O182](../future-work/scans/one-stream-a-shard.md)), each over tablets of its own. A shard's own admission (`scans.pages_in_flight`) has the last word: a page past
 it is shed and asked again.
 
 ### What a page's answer is held to
@@ -226,7 +226,7 @@ no figure is claimed here.~~ [M24's lab exit](../future-work/scans/m24-exit.md) 
 (2026-11-12, titan the node, europa the client over 1 GbE, `performance`): a scan of a million
 archived kibibyte rows took 59.4 s alone, 16.7 MiB a second, its device's share, and 270 s beside the
 reference cell on the same client; of resident rows 9 s, 110.6 MiB a second, the link. The driver's
-cpu was 0.69 µs a row. At its default of two streams a shard on a node of five shards a page was shed
+cpu was 0.69 µs a row. At its default then of two streams a shard (one since [O182](../future-work/scans/one-stream-a-shard.md)) on a node of five shards a page was shed
 for nearly every page answered ([item 386](../appendix/resolved/scan-pages-held-to-the-bound.md), resolved
 since by the client holding its pages to the node's bound), which cost the node cpu and the scan no time.
 

@@ -74,9 +74,10 @@ use shoal_proto::shared::queries::{ScanSpec, ShqlList, ShqlScan, TableScan};
 use shoal_proto::shared::responses::ArchivedGetRows;
 use shoal_proto::shared::traits::{QuerySupport, RkyvSupport, ShoalProjection, ShoalTableSupport};
 
-/// How many pages a stream asks at once of the executor it settled on, unless a scan names it:
-/// what a shard admits of the scan class by default
-pub const DEFAULT_STREAMS_PER_SHARD: usize = 2;
+/// How many pages a stream asks at once of the executor it settled on, unless a scan names it: one,
+/// half of what a shard admits of the scan class by default, so the rest is left to other principals'
+/// scans ([O182](../../../../docs/src/future-work/scans/one-stream-a-shard.md))
+pub const DEFAULT_STREAMS_PER_SHARD: usize = 1;
 
 /// The most pages a scan has in flight at once on one node
 const MAX_PAGES_IN_FLIGHT: usize = 64;
@@ -1352,7 +1353,7 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         self
     }
 
-    /// Ask this many pages at once of each executor, two unless named; a shard's admission has
+    /// Ask this many pages at once of each executor, one unless named; a shard's admission has
     /// the last word
     ///
     /// # Arguments

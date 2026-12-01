@@ -179,8 +179,9 @@ flowchart TD
 A stream is a sequence of pages to one hosting shard, one in flight at a time, since each page
 starts where the last one ended. On three nodes of three slots a scan runs nine streams, or eighteen
 at two a shard, which keeps every shard's scan class at work and is ScyllaDB's two requests a replica
-shard. Two is a default, not a promise: a shard admits pages by its own count and refuses the rest
-`Shedding` ([W7](isolation.md#admission)), and a stream that is shed backs off. Since
+shard. ~~Two is a default~~ Two was the default until [O182](one-stream-a-shard.md), one since, which leaves half a
+shard's class to other principals' scans; either is a default, not a promise: a shard admits pages by its own count
+and refuses the rest `Shedding` ([W7](isolation.md#admission)), and a stream that is shed backs off. Since
 [X38](copies-two-ways.md) a member's streams take their tablets from its lane ([Choosing copies](#choosing-copies)),
 so a stream's pages cover the tablets dealt to its member, or taken by it, that its shard hosts. Streams ride a
 client's connections set apart for long streams, one pool to each node, never the shared pool a get

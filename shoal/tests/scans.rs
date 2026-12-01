@@ -1058,10 +1058,12 @@ async fn an_answer_of_another_kind_to_a_page_is_refused_before_it_is_allocated()
 /// A scan never asks more pages of a connection than its node serves there
 /// ([item 386](../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
 ///
-/// A node of six executors serves eight pages of scans in flight a connection, and a scan asks two
-/// pages an executor once it has learned them. Read alone in pages of 64 KiB, so every stream has
-/// pages to ask for the whole scan, it hands out every film once and no page of it is shed: its
-/// client keeps each connection's pages to the node's bound and opens another for the rest.
+/// A node of six executors serves eight pages of scans in flight a connection, and a scan named two
+/// pages an executor asks them once it has learned them (one is the default since
+/// [O182](../../docs/src/future-work/scans/one-stream-a-shard.md)). Read alone in pages of 64 KiB, so
+/// every stream has pages to ask for the whole scan, it hands out every film once and no page of it
+/// is shed: its client keeps each connection's pages to the node's bound and opens another for the
+/// rest.
 #[tokio::test]
 async fn a_scan_asks_no_more_pages_of_a_connection_than_its_node_serves() -> Result<(), TestError> {
     let _turn = turn();
@@ -1072,10 +1074,12 @@ async fn a_scan_asks_no_more_pages_of_a_connection_than_its_node_serves() -> Res
     let (client, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
     let rows: Vec<Film> = (0..3_000).map(|id| film(id, 8_000)).collect();
     load(&client, &rows).await?;
-    // small pages, so every stream is asking for as long as the scan lasts
+    // small pages, so every stream is asking for as long as the scan lasts, and two streams an
+    // executor named, since one a node of six would never pass eight a connection
     let mut scan = client
         .scan(FilmScan::new())
         .page(1_000, 64 << 10, 4 << 20)
+        .streams_per_shard(2)
         .start()
         .await?;
     let mut got = Vec::new();
@@ -1097,6 +1101,57 @@ async fn a_scan_asks_no_more_pages_of_a_connection_than_its_node_serves() -> Res
     }
     assert_eq!(figures.client.shed, 0, "the node shed pages of a lone scan: {:?}", figures.client);
     assert_eq!(stats.asked_again, 0, "a lone scan asked pages again: {stats:?}");
+    drop(pool);
+    Ok(())
+}
+
+/// A client's scan asks one page at a time of each executor unless it names more
+/// ([O182](../../docs/src/future-work/scans/one-stream-a-shard.md))
+///
+/// A node of four executors, each admitting two pages of scans at once. A scan at the default makes
+/// one stream an executor, four, and so holds half of each shard's scan class; the same scan named
+/// two streams an executor makes eight. Each hands out every film once, asks no page again, and the
+/// node sheds neither.
+#[tokio::test]
+async fn a_scan_asks_one_page_at_a_time_of_each_executor_by_default() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // a node of four executors
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.cores = Some(4);
+    let (client, pool) = utils::start_with_conf::<DriveDb>(conf).await?;
+    let rows: Vec<Film> = (0..2_000).map(|id| film(id, 4_000)).collect();
+    load(&client, &rows).await?;
+    let expected: BTreeSet<u64> = rows.iter().map(|row| row.id).collect();
+    // the default, and two streams an executor named, each with the streams it should make
+    for (named, made) in [(None, 4), (Some(2), 8)] {
+        // small pages, so every executor's streams are learned and asking for as long as the scan lasts
+        let mut builder = client.scan(FilmScan::new()).page(1_000, 32 << 10, 4 << 20);
+        if let Some(named) = named {
+            builder = builder.streams_per_shard(named);
+        }
+        let mut scan = builder.start().await?;
+        let mut got = Vec::new();
+        while let Some(row) = scan.next().await {
+            got.push(row?);
+        }
+        assert_eq!(ids_once(&got), expected, "a scan of {named:?} streams an executor missed films");
+        // a stream an executor learned, and each settled stream shared out into the streams named
+        let stats = scan.stats();
+        assert_eq!(stats.streams, made, "a scan of {named:?} streams an executor made {}: {stats:?}", stats.streams);
+        assert_eq!(stats.asked_again, 0, "a lone scan asked pages again: {stats:?}");
+    }
+    // the node shed nothing of either
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    assert_eq!(figures.client.shed, 0, "the node shed pages of a lone scan: {:?}", figures.client);
     drop(pool);
     Ok(())
 }
@@ -1286,10 +1341,11 @@ async fn a_client_sending_no_cancels_forgets_a_left_page_when_its_connection_end
 /// ([item 386](../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
 ///
 /// A client with one connection for its scans, eight pages' room, and a node of four executors, so
-/// one scan's two streams an executor nearly fill it. Two scans are each read a page at a time
-/// until they have pages in flight and then left unpolled, together asking more than the eight; a
-/// third scan on the same client is read whole beside them. The paused scans' answers give their
-/// places back as they arrive, so the third never waits for callers that are not polling.
+/// one scan named two streams an executor nearly fills it. Two such scans are each read a page at a
+/// time until they have pages in flight and then left unpolled, together asking more than the
+/// eight; a third scan on the same client, at the default of one stream an executor, is read whole
+/// beside them. The paused scans' answers give their places back as they arrive, so the third never
+/// waits for callers that are not polling.
 #[tokio::test]
 async fn a_paused_scan_holds_no_places_its_answers_left() -> Result<(), TestError> {
     let _turn = turn();
@@ -1310,12 +1366,14 @@ async fn a_paused_scan_holds_no_places_its_answers_left() -> Result<(), TestErro
         .streams(streams)
         .build()
         .await?;
-    // two scans, each read until its executors' streams have pages in flight, then paused
+    // two scans of two streams an executor, each read until its executors' streams have pages in
+    // flight, then paused: sixteen asks between them, past the connection's eight
     let mut paused = Vec::new();
     for _ in 0..2 {
         let mut scan = client
             .scan(FilmScan::new())
             .page(1_000, 32 << 10, 4 << 20)
+            .streams_per_shard(2)
             .start()
             .await?;
         // far enough that every executor's two streams are learned and asking

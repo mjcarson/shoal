@@ -312,6 +312,38 @@ def o182(folder):
         )
     print()
     print(f"**By the rule O182 is {'taken' if held else 'not taken'}.**")
+    print()
+    # each round's two cells side by side, and which ran first, since a round runs both on one node
+    print("## Round by round")
+    print()
+    print(
+        "| Round | First | Read p99, one stream, µs | Two, µs | One/two | Second by second, one, µs | Two, µs | One/two | "
+        "Insert p99, one, µs | Two, µs | Ops/s, one | Two | The cell alone's read p99, µs |"
+    )
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    rnd = 1
+    while True:
+        names = [os.path.join(folder, f"r{rnd}-cell-{arm}.json") for arm in ("s1", "s2", "alone")]
+        if not all(os.path.exists(name) for name in names[:2]):
+            break
+        arms = []
+        for name in names:
+            if os.path.exists(name):
+                with open(name) as handle:
+                    arms.append(json.load(handle))
+            else:
+                arms.append(None)
+        one, two, alone = arms
+        a, b = cell_figures(one), cell_figures(two)
+        # the arm that started first, by the driver's own clock
+        first = "one" if one["started_unix_ms"] < two["started_unix_ms"] else "two"
+        alone_read = f"{cell_figures(alone)['read']:,}" if alone else "-"
+        print(
+            f"| {rnd} | {first} | {a['read']:,} | {b['read']:,} | {a['read'] / b['read']:.2f} | "
+            f"{a['read_seconds']:,} | {b['read_seconds']:,} | {a['read_seconds'] / b['read_seconds']:.2f} | "
+            f"{a['insert']:,} | {b['insert']:,} | {a['ops']:,.0f} | {b['ops']:,.0f} | {alone_read} |"
+        )
+        rnd += 1
 
 
 def main():

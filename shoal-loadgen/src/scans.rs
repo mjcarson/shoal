@@ -1047,6 +1047,10 @@ where
 
     /// How many pages a scan keeps in flight when it is not told: two a shard of every member
     /// the topology lists, or [`DEFAULT_STREAMS`] when it lists none
+    ///
+    /// Through a client's pages this is a cap: the client's driver asks one page at a time of each
+    /// executor unless a scan names more, so it keeps a page a shard in flight
+    /// ([O182](../../docs/src/future-work/scans/one-stream-a-shard.md)).
     #[must_use]
     pub fn default_streams(&self) -> usize {
         // every member's shards, as any member's topology lists them
@@ -1361,7 +1365,7 @@ where
     /// # Arguments
     ///
     /// * `table` - The table, by the name the schema spells it
-    /// * `streams` - How many pages are in flight
+    /// * `streams` - The most pages in flight, under the client's one a shard by default
     /// * `clock` - The arm's clock
     /// * `seconds` - The windows a page is recorded in, one a second of the clock
     pub async fn scan_once_client(

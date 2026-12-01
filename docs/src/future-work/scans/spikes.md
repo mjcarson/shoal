@@ -227,7 +227,8 @@ put that at 5.1 times beside the cell and 2.66 alone on `Big`, and 17.8 times on
 
 **Reported 2026-11-15** ([the record](cursor-sent-ahead.md)): **measured, not taken.** With the ahead one stream a shard
 read as fast as two without it, but the cell beside it read 1.06 times slower at the p99 second by second, the ranges
-disjoint, and at two streams it bought nothing. Its client half is reverted; O182 is filed.
+disjoint, and at two streams it bought nothing. Its client half is reverted; O182 is filed, and was taken on
+2026-12-01 ([the record](one-stream-a-shard.md)).
 
 Filed 2026-11-15, when the *After M24* box was taken up ([Finishing After M24](whats-left-todo.md#finishing-after-m24)).
 W4 left sending a stream's next page before its rows are read as a later gain "priced on M24's streams"

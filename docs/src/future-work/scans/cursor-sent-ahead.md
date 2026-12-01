@@ -131,8 +131,9 @@ The cell beside a resident scan, over the scan's window:
 - **One stream a shard without the ahead is filed apart** as
   [O182](../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard): it costs a resident scan
   alone up to half a percent and would hold half a node's scan class a scan, room
-  [F148](../../features/scan-shares.md) shares with other principals. Nobody measured the cell beside it, which is what
-  taking it would need.
+  [F148](../../features/scan-shares.md) shares with other principals. ~~Nobody measured the cell beside it, which is what
+  taking it would need.~~ It was measured and taken on 2026-12-01 ([the record](one-stream-a-shard.md)): without the
+  ahead the cell beside one stream was no worse by a disjoint range.
 - **W4's alternative stands as it was**: a later gain, now priced, not taken.
 
 ## Limitations
@@ -147,8 +148,8 @@ The cell beside a resident scan, over the scan's window:
 ## Found on the way
 
 - **[O182](../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard), a client's default of
-  one scan stream a shard.** Optional, after M24: what it costs a scan alone is measured here, what it costs the cell
-  is not.
+  one scan stream a shard.** Optional, after M24: what it costs a scan alone is measured here, ~~what it costs the cell
+  is not~~ and what it costs the cell [since](one-stream-a-shard.md), where it was taken (2026-12-01).
 
 ## Related
 

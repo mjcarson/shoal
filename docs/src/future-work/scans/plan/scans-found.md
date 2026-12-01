@@ -812,11 +812,13 @@ nodes:
       details: "Two runs on titan (2026-11-30): the allocator never purging left the long steps at 57.5 a 10,000 against 62.0 at the default and 35.1 unpaced; a trace that took each long step apart found 13.4 a 10,000 more held by softirqs (HRTIMER, a median of 95 µs, on titan's r8169 without segmentation offload) and 9.4 more by the purge's madvise. No run has measured a cost of these steps to the foreground. The record is docs/src/future-work/scans/link-pace.md, its section The encode steps' long tail (O180)."
   - id: "O181"
     title: "O181 A walk of one tablet in no key order reads its map ahead"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss"]
     description:
       why: "A scan page's cursors read its map sixteen pages past its tablet, but a walk asking one tablet at a time out of key order seldom uses them, its device's share paying for them."
-      what: "A walk asking one tablet out of key order reads no more of its map than it uses, by bounding its read-ahead at the tablet or by asking a member's tablets in key order."
+      what: "A scan's walk reads its map ahead only through pages its own request will use, an admin walk to its tablet's end and a client page through its own tablets, while drivers keep the read ahead."
+      details: "Decided with the user on 2026-11-30. Measured in process and by a lab A/B of Big through client pages: a Zen1 member's map bytes a partition 0.51 of what they were, a scan of Big 3 to 6% faster over its arm, the cell beside it unmoved. The record is `docs/src/future-work/scans/map-ahead-own-tablets.md` (*On the lab*)."
   - id: "O182"
     title: "O182 A client's default of one scan stream a shard"
     optional: true

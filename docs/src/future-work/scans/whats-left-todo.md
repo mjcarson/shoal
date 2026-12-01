@@ -551,6 +551,14 @@ Its client half is reverted. What one stream a shard is worth without it is file
 [O182](../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard), optional, under
 *Found on the way*.
 
+O182 was measured on titan's node on 2026-12-01 ([the record](one-stream-a-shard.md)), six rounds by a rule written
+before them, and taken: a client's scan now asks one page at a time of each executor unless it names more.
+- A scan alone at one stream a shard was as fast as at two, resident and archived, the ranges overlapping.
+- The cell beside it was no worse by a disjoint range. Its reads lean higher by their medians, partly by the order
+  the cells ran in.
+
+The lab's cluster A/B follows, M23's Big rounds through client pages, and the default is reverted if its rule fails.
+
 **X40 is reported and saved positions are built** (2026-11-15, [the record](saved-positions-priced.md),
 [F150](../../features/saved-positions.md)), both boxes green. At the depth a lab-sized node holds of the smallest
 rows, 62,914 partitions a tablet, a planned page's pass over its tablet's resident keys held its loop up to 840 µs

@@ -30,7 +30,7 @@ F145's, and a scan of a standalone node takes F145's path unchanged.
   quarantined; no route names a learner), followers first unless the scan names leaders or any copy
   (`.copies(Prefer)`), the member dealt the fewest so far, its order and its ties drawn from the scan's id. A tablet
   with no copy to ask rests until a map gives it one.
-- **Each member's executors are read by streams of their own**, `streams_per_shard` (two, at most eight since
+- **Each member's executors are read by streams of their own**, `streams_per_shard` (~~two~~ one since [O182](../future-work/scans/one-stream-a-shard.md), at most eight since
   [Resolved #411](../appendix/resolved/cluster-scan-facts-and-streams.md)) a slot it holds copies on,
   each asking one page at a time of that member's node over at most 64 tablets (`BATCH`, as many as a page carries
   cursors): **every stream takes from its own lane before any stream takes from another's**, and a stream left with

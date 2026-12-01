@@ -21,7 +21,8 @@ is M25's tenth step.
 - **A scan arm and the `scan` event read by the spec's path** (`ScanDriver::scan_whole`). On client pages the scan goes
   through a client routed by topology (`Cluster::scan_client`, `shoaladm/src/bench/orchestrate.rs`): a deployed cluster's
   connected as the driver's principal, which has to hold `scan` on the table; `--addr`'s with no credentials. Its pages
-  are F153's, at most `--scan-streams` in flight across every node, two a shard of every member unless named.
+  are F153's, at most `--scan-streams` in flight across every node, two a shard of every member unless named. Since
+  [O182](../future-work/scans/one-stream-a-shard.md) that is a cap that never binds unless named lower: the client asks one page at a time of each executor.
 - **`--scan-copies leaders`** joins followers and voters: on client pages the copies the scan's driver reads first,
   followers unless named (the walk's rotated choice reads as followers there); on the walk, every tablet dealt to its
   leader.

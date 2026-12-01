@@ -11,8 +11,9 @@ later addition that changes no frame", and placed it after M24, once a client sc
 
 Two things showed what the gap costs:
 
-- **One client's scan fills a shard's class by default.** A scan asks two pages an executor and a shard admits
-  two, so a second tenant's scan is shed at every shard ~~for as long as the first runs~~, its streams backing off
+- **~~One client's scan fills a shard's class by default.~~** A scan asked two pages an executor and a shard admits
+  two (since [O182](../future-work/scans/one-stream-a-shard.md) a scan asks one unless it names more, half the
+  class), so a second tenant's scan is shed at every shard ~~for as long as the first runs~~, its streams backing off
   up to a quarter second and asking again. *Measured since* (2026-11-15, the *After M24* exit): two tenants asking
   two pages at once each took turns at a class of two without the share, each as likely to ask first when a place
   freed, the second 91% to 99% of the way through the table when the first ended. What one takes is in proportion to

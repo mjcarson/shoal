@@ -121,8 +121,8 @@ gives the place back.
 
 | Test | What breaks if the fix is reverted |
 | --- | --- |
-| `a_scan_asks_no_more_pages_of_a_connection_than_its_node_serves` (`shoal/tests/scans.rs`) | A lone scan on six executors is shed at the node's eight a connection, and asks pages again |
-| `a_paused_scan_holds_no_places_its_answers_left` (`shoal/tests/scans.rs`) | With the places given back only when an ask runs again, two paused scans hold seven of the eight places after their answers came |
+| `a_scan_asks_no_more_pages_of_a_connection_than_its_node_serves` (`shoal/tests/scans.rs`) | A lone scan on six executors is shed at the node's eight a connection, and asks pages again. It names two streams an executor since [O182](../../future-work/scans/one-stream-a-shard.md) made one the default |
+| `a_paused_scan_holds_no_places_its_answers_left` (`shoal/tests/scans.rs`) | With the places given back only when an ask runs again, two paused scans hold seven of the eight places after their answers came. Its paused scans name two streams an executor since [O182](../../future-work/scans/one-stream-a-shard.md) |
 | `a_scan_takes_connections_of_its_own` (`shoal/tests/scans.rs`) | A scan's pages went on a connection set apart for long streams |
 
 ## Related
