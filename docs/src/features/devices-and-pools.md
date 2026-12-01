@@ -152,7 +152,10 @@ The probe warns and never overrules:
 
 **The test override.** The repository's test directories are on btrfs and `/tmp` is tmpfs, so a test
 names the facts it stands in for (`probe::set_override`, or `SHOAL_TEST_DEVICE_FACTS` for a
-fixture's child), and every claim under one logs a warning that it did.
+fixture's child), and every claim under one logs a warning that it did. A fact the override
+says nothing of is the kernel's, so a test that means a kernel naming no write cache says so with
+`write_cache_unknown`, or it reads the disk under its directory
+([Resolved #457](../appendix/resolved/test-disk-that-names-no-cache.md)).
 
 ### Reports, commands and reads
 

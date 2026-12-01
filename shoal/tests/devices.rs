@@ -231,8 +231,9 @@ fn rotational_device_with_its_cache_on_is_refused() -> Result<(), ServerError> {
         let facts = utils::disk_facts(&[device.path().to_path_buf()], Some("write back"));
         refused_naming(node(&dir, std::slice::from_ref(&spec)), "write cache is write back");
         drop(facts);
-        // as does a kernel that says nothing of it
-        let _facts = utils::disk_facts(&[device.path().to_path_buf()], None);
+        // as does a kernel that names no cache, whatever the disk under the test's directory says
+        // (Resolved #457)
+        let _facts = utils::disk_facts_naming_no_cache(&[device.path().to_path_buf()]);
         refused_naming(node(&dir, std::slice::from_ref(&spec)), "write cache is unknown");
     }
     // the configuration's word that the cache is on starts it, named in a warning
@@ -310,6 +311,7 @@ fn rotational_device_needs_a_journal_device() -> Result<(), ServerError> {
             rotational: disk.to_vec(),
             shared_filesystem: true,
             write_cache: Some("write through".to_string()),
+            write_cache_unknown: false,
             every_device_rotational: false,
         }));
         refused_naming(node(&dir, std::slice::from_ref(&spec)), "XFS alone");

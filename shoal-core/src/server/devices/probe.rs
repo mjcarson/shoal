@@ -19,7 +19,9 @@
 //! **A test may say what a directory is on, and says so loudly.** The repository's test
 //! directories are on btrfs and `/tmp` is tmpfs, so a test that runs the device store names the
 //! facts it stands in for through [`set_override`] or `SHOAL_TEST_DEVICE_FACTS`, and every claim
-//! under one logs a warning that it did.
+//! under one logs a warning that it did. An override that says nothing of a fact leaves the
+//! kernel's, so a test that means a kernel naming no write cache says so
+//! (`write_cache_unknown`), or it reads the host's disk (item 457).
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -106,9 +108,14 @@ pub struct ProbeOverride {
     /// Whether two devices may stand on one filesystem, as a test's directories do
     #[serde(default)]
     pub shared_filesystem: bool,
-    /// What every device's write cache is reported to do
+    /// What every device's write cache is reported to do, or none for what the kernel says
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_cache: Option<String>,
+    /// Whether the kernel is reported to name no write cache for any device, as it names none for
+    /// an anonymous device, whatever sysfs says of the disk under it; `write_cache`, where it names
+    /// one, is reported over it ([Resolved #457](../../../../docs/src/appendix/resolved/test-disk-that-names-no-cache.md))
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write_cache_unknown: bool,
     /// Whether every device is reported rotational, as [`ROTATIONAL_ENV`] reports them; a journal
     /// directory is never marked by it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -160,19 +167,41 @@ pub fn test_rotational() -> bool {
 
 /// Stand a rotational disk in for a device's facts when a test asks every device to be one
 ///
-/// Its write cache is reported writing through unless the override names one, as a disk the
-/// deployment turned the cache off on is. Applied to devices alone, never a journal directory.
+/// Its write cache is reported writing through, as a disk the deployment turned the cache off on
+/// is, unless the override names one or says the kernel names none. Applied to devices alone,
+/// never a journal directory.
 ///
 /// # Arguments
 ///
 /// * `facts` - A device's facts, as the probe found them
 pub fn stand_in_rotational(facts: &mut Facts) {
+    // only a test that asks for disks gets one
     if !test_rotational() {
         return;
     }
+    // a disk, its cache as the test's override has it
     facts.rotational = true;
-    let named = current_override().and_then(|over| over.write_cache);
-    facts.write_cache = Some(named.unwrap_or_else(|| "write through".to_string()));
+    facts.write_cache = stood_in_cache(current_override().as_ref());
+}
+
+/// The write cache a stand-in disk reports: the one the override names, none where it says the
+/// kernel names none, and writing through otherwise
+///
+/// # Arguments
+///
+/// * `over` - The override in force, if any
+fn stood_in_cache(over: Option<&ProbeOverride>) -> Option<String> {
+    match over {
+        // a cache the test names is reported whatever else it says
+        Some(ProbeOverride {
+            write_cache: Some(named),
+            ..
+        }) => Some(named.clone()),
+        // a kernel the test says names no cache names none, as the cache test asks (item 457)
+        Some(over) if over.write_cache_unknown => None,
+        // and otherwise a disk whose cache the deployment turned off
+        _ => Some("write through".to_string()),
+    }
 }
 
 /// The name of a filesystem by its `statfs` magic
@@ -282,15 +311,7 @@ pub fn probe(path: &Path) -> std::io::Result<Facts> {
     };
     // a test's facts over the kernel's, and a warning that they were
     if let Some(over) = current_override() {
-        if let Some(filesystem) = &over.filesystem {
-            facts.filesystem.clone_from(filesystem);
-        }
-        if over.rotational.iter().any(|named| named == path) {
-            facts.rotational = true;
-        }
-        if over.write_cache.is_some() {
-            facts.write_cache.clone_from(&over.write_cache);
-        }
+        lay_over(&mut facts, path, &over);
         tracing::event!(
             tracing::Level::WARN,
             msg = "a test's device facts stand in for the kernel's",
@@ -301,9 +322,83 @@ pub fn probe(path: &Path) -> std::io::Result<Facts> {
     Ok(facts)
 }
 
+/// Lay a test's facts over what the kernel said of a directory
+///
+/// # Arguments
+///
+/// * `facts` - What the kernel said, replaced where the test says otherwise
+/// * `path` - The device's directory
+/// * `over` - The facts the test stands in
+fn lay_over(facts: &mut Facts, path: &Path, over: &ProbeOverride) {
+    // the filesystem the test names
+    if let Some(filesystem) = &over.filesystem {
+        facts.filesystem.clone_from(filesystem);
+    }
+    // a disk the test names rotational
+    if over.rotational.iter().any(|named| named == path) {
+        facts.rotational = true;
+    }
+    // a kernel the test says names no cache, whatever the disk under the directory says (item 457)
+    if over.write_cache_unknown {
+        facts.write_cache = None;
+    }
+    // and a cache the test names, over either
+    if over.write_cache.is_some() {
+        facts.write_cache.clone_from(&over.write_cache);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{filesystem_name, probe, Facts};
+    use std::path::Path;
+
+    use super::{filesystem_name, lay_over, probe, stood_in_cache, Facts, ProbeOverride};
+
+    /// [Resolved #457](../../../../docs/src/appendix/resolved/test-disk-that-names-no-cache.md).
+    /// An override can say the kernel names no write cache, which reports none whatever sysfs said;
+    /// a cache it names is reported over that, one that says nothing leaves the kernel's, and a
+    /// rotational stand-in keeps its word
+    #[test]
+    fn an_override_can_say_the_kernel_names_no_cache() {
+        let path = Path::new("/devices/a");
+        // a disk whose kernel says its cache writes through, as the Optane's does
+        let kernel = Facts {
+            filesystem: "xfs".to_string(),
+            write_cache: Some("write through".to_string()),
+            ..Facts::default()
+        };
+        let laid = |over: &ProbeOverride| {
+            let mut facts = kernel.clone();
+            lay_over(&mut facts, path, over);
+            facts.write_cache
+        };
+        let unknown = ProbeOverride {
+            write_cache_unknown: true,
+            ..ProbeOverride::default()
+        };
+        let named = ProbeOverride {
+            write_cache: Some("write back".to_string()),
+            ..ProbeOverride::default()
+        };
+        let both = ProbeOverride {
+            write_cache: Some("write back".to_string()),
+            write_cache_unknown: true,
+            ..ProbeOverride::default()
+        };
+        // an override that says nothing of the cache leaves the kernel's word
+        assert_eq!(laid(&ProbeOverride::default()).as_deref(), Some("write through"));
+        // one that says the kernel names none reports none, whatever the disk said
+        assert_eq!(laid(&unknown), None);
+        // and a cache it names is reported, over the kernel's and over its own word of none
+        assert_eq!(laid(&named).as_deref(), Some("write back"));
+        assert_eq!(laid(&both).as_deref(), Some("write back"));
+        // a rotational stand-in keeps the same word, and writes through where nothing is said
+        assert_eq!(stood_in_cache(Some(&unknown)), None);
+        assert_eq!(stood_in_cache(Some(&named)).as_deref(), Some("write back"));
+        assert_eq!(stood_in_cache(Some(&both)).as_deref(), Some("write back"));
+        assert_eq!(stood_in_cache(Some(&ProbeOverride::default())).as_deref(), Some("write through"));
+        assert_eq!(stood_in_cache(None).as_deref(), Some("write through"));
+    }
 
     /// The filesystems the store names are named, and the two it refuses are refused
     #[test]

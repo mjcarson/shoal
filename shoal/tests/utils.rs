@@ -646,20 +646,54 @@ pub fn device_facts(rotational: &[std::path::PathBuf]) -> std::sync::MutexGuard<
 /// # Arguments
 ///
 /// * `rotational` - Devices the kernel is to be reported to call rotational
-/// * `write_cache` - What every device's write cache is reported to do, or none for the probe's
+/// * `write_cache` - What every device's write cache is reported to do, or none for what the probe
+///   reads of the host's disk
 pub fn disk_facts(
     rotational: &[std::path::PathBuf],
     write_cache: Option<&str>,
 ) -> std::sync::MutexGuard<'static, ()> {
+    stand_in(rotational, write_cache, false)
+}
+
+/// Stand a measured filesystem in for the test directories, devices the kernel calls rotational
+/// among them, and a kernel that names no write cache for any disk, whatever the disk under the
+/// test's directory says, and hold the turn
+/// ([Resolved #457](../../docs/src/appendix/resolved/test-disk-that-names-no-cache.md))
+///
+/// # Arguments
+///
+/// * `rotational` - Devices the kernel is to be reported to call rotational
+pub fn disk_facts_naming_no_cache(
+    rotational: &[std::path::PathBuf],
+) -> std::sync::MutexGuard<'static, ()> {
+    stand_in(rotational, None, true)
+}
+
+/// Take the turn and stand a measured filesystem in, with the rotational devices and the write
+/// cache a test names
+///
+/// # Arguments
+///
+/// * `rotational` - Devices the kernel is to be reported to call rotational
+/// * `write_cache` - What every device's write cache is reported to do, or none for the kernel's
+/// * `write_cache_unknown` - Whether the kernel is reported to name no write cache
+fn stand_in(
+    rotational: &[std::path::PathBuf],
+    write_cache: Option<&str>,
+    write_cache_unknown: bool,
+) -> std::sync::MutexGuard<'static, ()> {
+    // the override is process-wide, so take the turn before setting it
     let held = DEVICE_FACTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // a measured filesystem, the named disks, and their cache as the test says
     shoal::server::devices::probe::set_override(Some(
         shoal::server::devices::probe::ProbeOverride {
             filesystem: Some("xfs".to_string()),
             rotational: rotational.to_vec(),
             shared_filesystem: true,
             write_cache: write_cache.map(ToString::to_string),
+            write_cache_unknown,
             every_device_rotational: false,
         },
     ));

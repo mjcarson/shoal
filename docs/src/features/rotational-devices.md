@@ -274,7 +274,9 @@ state, 64 MiB/s on a disk. ~~By the class: `ssd` exactly got the first, and any 
   it that long in turn.
 - **`SHOAL_TEST_ROTATIONAL=1`** does for a whole run what `.disks()` does for one cluster, in process
   and in every child. Every M14 to M18 test that names a device runs again under it, as the gate
-  asks. A test's multi-slice part is skipped there, and says so, since a disk has one slice.
+  asks. A test's multi-slice part is skipped there, and says so, since a disk has one slice. Its
+  stand-in disk's cache writes through unless the test's override names one, or says the kernel
+  names none ([Resolved #457](../appendix/resolved/test-disk-that-names-no-cache.md)).
 
 ## Design choices
 
@@ -416,7 +418,7 @@ and rebuild run in under a minute.
 | `device_store` `rotational_applies_are_batched_and_bounded` | A disk's applies are issued one at a time, a ~~batch~~ part is not in flight at once, a batch runs past its bound, or a read waits behind more than one batch, or an SSD batches |
 | `device_store` `a_disks_batch_after_cheap_applies_holds_its_bound` | A batch after cheap applies is sized by them and runs past its bound, or a read waits behind it (Resolved #456) |
 | `device_store` `rotational_slice_never_shares_an_ssd_executor` | A disk's slice shares an SSD's executor, or one executor is taken for both |
-| `devices` `rotational_device_with_its_cache_on_is_refused` | A disk whose cache writes back starts, or one said to be on deliberately is refused or not warned of |
+| `devices` `rotational_device_with_its_cache_on_is_refused` | A disk whose cache writes back, or whose kernel names no cache, starts, or one said to be on deliberately is refused or not warned of. Its unknown case says so through `disk_facts_naming_no_cache`, never reading the host's disk ([Resolved #457](../appendix/resolved/test-disk-that-names-no-cache.md)) |
 | `devices` `rotational_device_needs_a_journal_device` | A disk with no journal, of two slices, on ext4, with its journal missing, on a disk or inside it, starts; a journal is made where it is not named; two disks on one journal are two domains |
 | `cluster_fixture` `rotational_stage_is_acknowledged_from_its_journal_device` | A stage of part of a disk's chunk writes or syncs the disk, is not in the SSD journal, or is lost to a crash before its apply |
 | `objects` `rotational_pool_of_one_loss_is_refused` | A rotational pool of two copies, 2+1 or one copy starts unaccepted, an accepted one is not warned of, or its chunk is under 4 MiB |

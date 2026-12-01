@@ -1017,10 +1017,16 @@ nodes:
       - integration: { text: "A disk's applies, every one under the slowed arm, are batched in parts each whole in flight, each batch bounded and a read behind one batch, and an SSD never batches", test: "shoal/tests/device_store.rs::rotational_applies_are_batched_and_bounded", status: met }
   - id: "I457"
     title: "Item 457: a devices test of a disk whose kernel names no cache reads the host's disk"
-    docs: ["../../../appendix/known-issues.md#457-a-devices-test-of-a-disk-whose-kernel-names-no-cache-starts-it-on-a-filesystem-the-claim-probes"]
+    status: done
+    docs: ["../../../appendix/resolved/test-disk-that-names-no-cache.md"]
     description:
       why: "A test's disk facts that name no write cache leave it to the kernel, so on XFS over the Optane, which reports `write through`, the disk meant to be refused as `write cache is unknown` starts."
       what: "A test can say the kernel names no cache, and `rotational_device_with_its_cache_on_is_refused` passes whatever disk its directory is on."
+      details: "Found by the workspace run in `/optane/shoal-target` (2026-11-26) and fixed in the same node: the probe's override says the kernel names no cache with `write_cache_unknown`, and the rotational stand-in keeps that word, which leaves item 252 its journal test alone."
+    acceptance:
+      - unit: { text: "An override can say the kernel names no write cache: it reports none whatever sysfs said, a cache it names is reported over it, and a rotational stand-in keeps its word", test: "shoal-core/src/server/devices/probe.rs::tests::an_override_can_say_the_kernel_names_no_cache", status: met }
+      - integration: { text: "The cache test refuses a disk whose kernel names no cache on btrfs and on the Optane's XFS, whose kernel says `write through`", test: "shoal/tests/devices.rs::rotational_device_with_its_cache_on_is_refused", status: met }
+      - integration: { text: "The cache test passes under `SHOAL_TEST_ROTATIONAL=1`, every device a stand-in disk", test: "shoal/tests/devices.rs::rotational_device_with_its_cache_on_is_refused", status: met }
   - id: "I458"
     title: "Item 458: the failed-rotation test finds the start's rotated log gone on XFS"
     docs: ["../../../appendix/known-issues.md#458-the-failed-rotation-test-finds-the-starts-own-rotated-log-gone-between-its-two-reads-on-xfs"]
