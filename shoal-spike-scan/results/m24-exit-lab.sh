@@ -80,6 +80,16 @@
 #     measured, not taken, and the client's ahead and the driver's --ahead were reverted after it
 #     (docs/src/future-work/scans/cursor-sent-ahead.md).
 #
+# And O182's A/B (docs/src/appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard),
+# a client's default of one scan stream a shard, on any build since the driver names its streams:
+#
+#   - ONE_STREAM_ONLY=1 makes a node fresh and loads it, then runs a scan of its resident rows alone at
+#     one and two streams a shard, their order alternating by round; the cell beside a resident scan at
+#     each count and the cell alone between them, their order alternating too; and a scan of its
+#     archived rows alone at each count, the node restarted before each, in the other order. Every arm
+#     names its streams, so no arm moves with the client's default. Its captures are read by
+#     `x39-report.py o182`, its rule and predictions in shoal-spike-scan/results/o182/predictions.md.
+#
 #   sh shoal-spike-scan/results/m24-exit-lab.sh snapshot    # both hosts' state, before anything
 #   sh shoal-spike-scan/results/m24-exit-lab.sh build       # the worktree at HEAD, znver1
 #   sh shoal-spike-scan/results/m24-exit-lab.sh check       # the build, the hosts, the clocks
@@ -622,6 +632,36 @@ round_ahead() {
     round_figures "$ra"
 }
 
+# O182's A/B: a scan alone at one and two streams a shard, resident and archived, and the cell beside a
+# resident scan at each count and alone, every arm naming its streams
+round_one_stream() {
+    ro=$1
+    echo "== $(date -u +%FT%TZ) round $ro, O182's"
+    samplers_start "$ro"
+    fresh_node "r$ro-fresh"
+    # each block's order alternating by round, the archived scans in the resident ones' other order
+    if [ $((ro % 2)) -eq 1 ]; then ro_order="2 1"; ro_back="1 2"; ro_cells="s2 alone s1"
+    else ro_order="1 2"; ro_back="2 1"; ro_cells="s1 alone s2"; fi
+    # resident, with no restart, so the rows are still in memory
+    for ro_n in $ro_order; do
+        arm "r$ro-res-s$ro_n" rows alone resident "streams=$ro_n"
+    done
+    # the cell beside a resident scan at each count, and the cell alone between them, its control
+    for ro_cell in $ro_cells; do
+        case $ro_cell in
+            alone) arm "r$ro-cell-alone" cell resident ;;
+            *) arm "r$ro-cell-$ro_cell" rows resident "streams=${ro_cell#s}" ;;
+        esac
+    done
+    # archived, the node restarted before each so nothing is resident
+    for ro_n in $ro_back; do
+        restarted "r$ro-arc-s$ro_n"
+        arm "r$ro-arc-s$ro_n" rows alone "streams=$ro_n"
+    done
+    samplers_stop
+    round_figures "$ro"
+}
+
 # a node made fresh with the scan settings SCANS names now, and loaded; its figures under a label
 fresh_node() {
     fn_label=$1
@@ -987,6 +1027,8 @@ cmd_run() {
             echo "mode X39's pre-check, a scan alone at one and two streams a shard"
         elif [ -n "${AHEAD_ONLY:-}" ]; then
             echo "mode X39's A/B, the next cursor sent ahead off and on"
+        elif [ -n "${ONE_STREAM_ONLY:-}" ]; then
+            echo "mode O182's A/B, a scan and the cell beside it at one and two streams a shard"
         elif [ -n "${CONFIRM:-}" ]; then
             echo "mode the confirmation, scans '${CONFIRM_SCANS:-defaults}', other client $OTHER_HOST cpus $OTHER_CPUS, twin $CONFIRM_BULK bytes a second"
         else
@@ -1019,6 +1061,8 @@ cmd_run() {
             round_streams "$rn"
         elif [ -n "${AHEAD_ONLY:-}" ]; then
             round_ahead "$rn"
+        elif [ -n "${ONE_STREAM_ONLY:-}" ]; then
+            round_one_stream "$rn"
         elif [ -n "${CONFIRM:-}" ]; then
             round_confirm "$rn"
         else
@@ -1045,7 +1089,7 @@ cmd_start() {
         --setenv=SETTLE="$SETTLE" --setenv=NODE_MEMORY="$NODE_MEMORY" --setenv=CORES="$CORES" \
         --setenv=ROOT="$ROOT" --setenv=PORT="$PORT" --setenv=DRIVER_CPUS="$DRIVER_CPUS" --setenv=SAMPLER_CPU="$SAMPLER_CPU" \
         --setenv=PACE_ONLY="${PACE_ONLY:-}" --setenv=SHARES="$SHARES" --setenv=CONFIRM="${CONFIRM:-}" \
-        --setenv=STREAMS_ONLY="${STREAMS_ONLY:-}" --setenv=AHEAD_ONLY="${AHEAD_ONLY:-}" \
+        --setenv=STREAMS_ONLY="${STREAMS_ONLY:-}" --setenv=AHEAD_ONLY="${AHEAD_ONLY:-}" --setenv=ONE_STREAM_ONLY="${ONE_STREAM_ONLY:-}" \
         --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=CONFIRM_BULK="$CONFIRM_BULK" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
         --setenv=NODE_HOST="$NODE_HOST" --setenv=STAGES="$STAGES" --setenv=STAGE_SAMPLE="$STAGE_SAMPLE" \
         --setenv=STAGE_FLUSH_AT="$STAGE_FLUSH_AT" \

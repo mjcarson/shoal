@@ -1965,6 +1965,20 @@ cargo test --release -p shoal --test scan_depth -- --ignored --nocapture
 STREAMS_ONLY=1 ROUNDS=6 LAB=target/lab/x39 OUT=shoal-spike-scan/results/x39 sh shoal-spike-scan/results/m24-exit-lab.sh start
 python3 -I shoal-spike-scan/results/x39-report.py shoal-spike-scan/results/x39/precheck
 python3 -I shoal-spike-scan/results/x39-report.py ab shoal-spike-scan/results/x39/ab
+# O182 (2026-12-01), a client's default of one scan stream a shard: on M24's exit harness at HEAD, a scan alone at one
+# and two streams a shard resident and archived, and the cell beside a resident scan at each and alone, six rounds.
+# Every arm names its streams. The rule and predictions are shoal-spike-scan/results/o182/predictions.md; `x39-report.py
+# o182` prints the verdict. If it takes O182, M23's Big rounds run the commit before against O182's as O181's did.
+LAB=target/lab/o182 OUT=../shoal-benchmarks/shoal-spike-scan/results/o182/standalone sh shoal-spike-scan/results/m24-exit-lab.sh snapshot
+LAB=target/lab/o182 OUT=../shoal-benchmarks/shoal-spike-scan/results/o182/standalone sh shoal-spike-scan/results/m24-exit-lab.sh build
+# the quick round in a LAB of its own, its own snapshot, the build's worktree named, and verify after it
+LAB=target/lab/o182-quick OUT=target/lab/o182-quick/out BUILD=$PWD/target/lab/o182/wt sh shoal-spike-scan/results/m24-exit-lab.sh snapshot
+QUICK=1 ONE_STREAM_ONLY=1 LAB=target/lab/o182-quick OUT=target/lab/o182-quick/out BUILD=$PWD/target/lab/o182/wt \
+    sh shoal-spike-scan/results/m24-exit-lab.sh start
+ONE_STREAM_ONLY=1 ROUNDS=6 LAB=target/lab/o182 OUT=../shoal-benchmarks/shoal-spike-scan/results/o182/standalone \
+    sh shoal-spike-scan/results/m24-exit-lab.sh start     # then status, fetch, verify with the same LAB and OUT
+python3 -I shoal-spike-scan/results/x39-report.py o182 ../shoal-benchmarks/shoal-spike-scan/results/o182/standalone/captures \
+    > shoal-spike-scan/results/o182/standalone-report.md
 # X41, a scan answer's hop between shards, measured, not taken: two pinned executors in process, and the same built for
 # znver1 on a Zen1 host, its node stopped and its governor at performance for the run
 cargo run -p shoal-spike --release -- hop --host 10 --writer 11 --sink 14
