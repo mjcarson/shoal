@@ -1,8 +1,13 @@
 # O182. A client's scan asks one page at a time of each executor
 
-**Measured on titan's node and taken, 2026-12-01**, as decided with the user. Six rounds found one stream a shard no
-slower than two and the cell beside it no worse by a disjoint range
-([on titan's node](#on-titans-node)). This record covers
+**Measured and taken, 2026-12-01**, as decided with the user.
+- **On titan's node**, six rounds found one stream a shard no slower than two, and the cell beside it no worse by a
+  disjoint range ([on titan's node](#on-titans-node)).
+- **On the lab's cluster**, eight rounds found it faster. A scan of Big alone read 1.26 times as many partitions a
+  second, and a whole scan beside the cell took 0.66 of the time, with the cell unmoved. Europa answered 0.62 of the
+  pages rather than 0.43 ([on the cluster](#on-the-cluster)).
+
+This record covers
 [O182](../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard): the rule it was taken by,
 what changed, and what it was measured to do.
 
@@ -36,7 +41,8 @@ the ahead, and taking O182 needed that.
 - **The constant moved, nothing else.** A scan that names its streams asks what it names; a shard's admission still has
   the last word.
 - **Decided by a rule written before any round** (`shoal-spike-scan/results/o182/predictions.md`), and on titan's node
-  first, since that is where X39 priced a scan alone. The cluster's A/B judges the same rule on M23's figures.
+  first, since that is where X39 priced a scan alone. The cluster's A/B judged the same rule on M23's figures, and the
+  default would have been reverted had it failed.
 - **The rule fails a clause only on a difference the rounds hold apart.** It was amended before any round, once X39's
   own archived A/B was seen to fail a bound on the medians alone: 1.0101 times, with the ranges overlapping.
 
@@ -49,8 +55,11 @@ the ahead, and taking O182 needed that.
 
 ## Limitations
 
-- **The cell's read p99 leans higher beside one stream**, by its medians, though no range is apart
-  ([on titan's node](#on-titans-node)). The rule holds; the lean is not explained.
+- **The cell's read p99 leans higher beside one stream on titan's node**, by its medians, though no range is apart
+  ([on titan's node](#on-titans-node)). The rule holds; the lean is not explained. On the cluster the cell's p99s were
+  the same.
+- **Why europa answers more at one stream a shard is not known**
+  ([O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages)).
 - **One node, one link, one scan.** What half a class left free buys another principal's scan was not measured; F148's
   shares decide how it is spent.
 
@@ -114,9 +123,47 @@ Three rounds a position cannot say whether that is the count or noise. The rule 
 
 ### On the cluster
 
-The lab's cluster A/B runs after the change is committed, as decided with the user: M23's Big rounds through client
-pages, the commit before against O182's, four rounds a side. Its rule is in the predictions, and its figures follow
-here once measured.
+M23's Big rounds through client pages, `BIG_ONLY=1 AB_SIDES=1` in the order A B B A A B B A (2026-12-01):
+- **side A** is the commit before (0e7d0c1b), two streams a shard;
+- **side B** is O182's (629be441), one stream a shard;
+- every round is a fresh `m23` cluster on the lab's three hosts, preloaded and restarted, then Big's capture;
+- the hosts run under `performance`, and every scan setting is the product's default.
+
+The figures come from `ab-report.py big` (`shoal-spike-scan/results/o182/cluster-report.md`), and the captures are
+under `../shoal-benchmarks` at the same path.
+
+| Figure | Two streams a shard (A) | One stream a shard (B) | B/A | Ranges |
+| --- | --- | --- | --- | --- |
+| Big alone, partitions a second over its arm | 74,200 [73,880, 74,500] | 93,170 [93,000, 93,360] | 1.256 | disjoint |
+| Big alone, partitions a second over its measured minute | 61,780 [61,730, 61,980] | 93,160 [92,510, 93,980] | 1.508 | disjoint |
+| The whole scan of Big beside the cell, s | 85.3 [83.7, 87.7] | 56.2 [55.9, 57.3] | 0.659 | disjoint |
+| Europa's share of Big alone's pages | 0.426 [0.418, 0.431] | 0.618 [0.613, 0.621] | 1.450 | disjoint |
+| The Zen1 members' partitions a second, Big alone | 35,290 [35,140, 35,670] | 35,800 [35,580, 35,840] | 1.014 | overlapping |
+| Node cpu ms a 1,000 partitions over its arm, Big alone | 29.8 [29.6, 30.0] | 20.8 [20.5, 20.9] | 0.698 | disjoint |
+| The cell's read p99 beside the scan, ms | 3.23 [2.70, 3.30] | 3.26 [3.13, 3.32] | 1.008 | overlapping |
+| The cell's insert p99 beside the scan, ms | 32.4 [25.1, 32.7] | 32.3 [31.4, 32.8] | 0.996 | overlapping |
+
+Against the cluster's rule every clause holds: Big alone is faster, not 1% slower; the whole scan beside the cell is
+shorter; and the cell's p99s overlap.
+
+**Where the gain comes from.**
+- **The Zen1 members read as fast as before**: each is held by its 970 EVO's share.
+- **Europa answers far more of the scan.** At two streams a shard a second page of each of europa's shards held europa
+  back, and at one it did not. The cause is not followed here. It is what
+  [O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages) asks, and its
+  entry now carries this run.
+- **The nodes spent 0.70 of the cpu a partition**, fewer pages being asked of a class that sheds what it cannot take.
+
+**Against the predictions**, written before the rounds:
+- **6 failed, in the scan's favour.** It predicted Big alone within 1% and named a risk: that europa would answer fewer
+  pages. Europa answered more, and the rate rose by a quarter.
+- **7 failed for the scan too**: the whole scan beside the cell took 0.66 of its time, not about the same. The cell's
+  p99s held, the ranges overlapping.
+
+**The cell ran slow on both sides.** From round 2 on it inserted about 1,700 rows a second at a p99 of 32 ms, against
+2,700 in round 1 and 3,300 in O181's run of 2026-11-30. Hyperion's 970 EVO flushed in 0.91 ms in round 1 and in about
+1.4 ms in every round after, level with titan's. Both sides ran under that from round 2 on, so the A/B stands, but the
+cell's figures are not O181's.
 
 ## Tests
 

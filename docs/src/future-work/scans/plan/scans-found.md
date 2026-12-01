@@ -821,12 +821,13 @@ nodes:
       details: "Decided with the user on 2026-11-30. Measured in process and by a lab A/B of Big through client pages: a Zen1 member's map bytes a partition 0.51 of what they were, a scan of Big 3 to 6% faster over its arm, the cell beside it unmoved. The record is `docs/src/future-work/scans/map-ahead-own-tablets.md` (*On the lab*)."
   - id: "O182"
     title: "O182 A client's default of one scan stream a shard"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard"]
     description:
       why: "A client's scan asks two pages at once of each executor by default, a shard's whole scan class, though on the lab one stream a shard read as fast."
-      what: "A client's scan asks one page at a time of each executor by default, leaving half its node's scan class to other principals' scans."
-      details: "Taking it needs the cell beside a scan at one stream a shard measured, which nobody has done."
+      what: "A client's scan asks one page at a time of each executor by default, leaving half its node's scan class to other principals' scans; on the lab's cluster a scan of Big reads a quarter faster for it, europa answering more of its pages."
+      details: "Decided with the user (2026-11-30), by a rule written before the rounds. On titan's node, six rounds: a scan alone as fast at one stream a shard as at two, the cell beside it no worse by a disjoint range, its reads leaning higher by their medians. On the lab's cluster, M23's Big rounds, four a side: Big alone 1.26 times as many partitions a second, a whole scan beside the cell 0.66 of the time, the cell unmoved, europa answering 0.62 of the pages rather than 0.43 (carried to O187). The record is `docs/src/future-work/scans/one-stream-a-shard.md`."
   - id: "O183"
     title: "O183 A rows page shed at a chunk cuts back further than it needs"
     optional: true

@@ -551,13 +551,14 @@ Its client half is reverted. What one stream a shard is worth without it is file
 [O182](../../appendix/optimizations.md#o182-a-clients-default-of-one-scan-stream-a-shard), optional, under
 *Found on the way*.
 
-O182 was measured on titan's node on 2026-12-01 ([the record](one-stream-a-shard.md)), six rounds by a rule written
-before them, and taken: a client's scan now asks one page at a time of each executor unless it names more.
-- A scan alone at one stream a shard was as fast as at two, resident and archived, the ranges overlapping.
-- The cell beside it was no worse by a disjoint range. Its reads lean higher by their medians, partly by the order
-  the cells ran in.
-
-The lab's cluster A/B follows, M23's Big rounds through client pages, and the default is reverted if its rule fails.
+O182 was measured on 2026-12-01 ([the record](one-stream-a-shard.md)) by a rule written before the rounds, and
+taken: a client's scan now asks one page at a time of each executor unless it names more.
+- **On titan's node**, six rounds: a scan alone at one stream a shard was as fast as at two, resident and archived.
+  The cell beside it was no worse by a disjoint range, though its reads lean higher by their medians, partly by the
+  order the cells ran in.
+- **On the lab's cluster**, M23's Big rounds through client pages, four a side: Big alone read 1.26 times as many
+  partitions a second, and a whole scan beside the cell took 0.66 of the time, the cell unmoved. Europa answered 0.62
+  of the pages rather than 0.43, which O187 now carries.
 
 **X40 is reported and saved positions are built** (2026-11-15, [the record](saved-positions-priced.md),
 [F150](../../features/saved-positions.md)), both boxes green. At the depth a lab-sized node holds of the smallest

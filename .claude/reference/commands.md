@@ -1979,6 +1979,16 @@ ONE_STREAM_ONLY=1 ROUNDS=6 LAB=target/lab/o182 OUT=../shoal-benchmarks/shoal-spi
     sh shoal-spike-scan/results/m24-exit-lab.sh start     # then status, fetch, verify with the same LAB and OUT
 python3 -I shoal-spike-scan/results/x39-report.py o182 ../shoal-benchmarks/shoal-spike-scan/results/o182/standalone/captures \
     > shoal-spike-scan/results/o182/standalone-report.md
+# and O182's cluster A/B: the commit before (wt-before, 0e7d0c1b) against O182's (wt-after, 629be441), both in
+# target/lab/o182-ab beside links to glommio, openraft and base2histogram, built one after the other
+LAB=target/lab/o182-ab BUILD=$PWD/target/lab/o182-ab/wt-before sh shoal-spike-scan/results/m23-lab.sh build
+LAB=target/lab/o182-ab BUILD=$PWD/target/lab/o182-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh build
+LAB=target/lab/o182-cluster BUILD=$PWD/target/lab/o182-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh snapshot
+BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o182-ab/wt-before AB_B=$PWD/target/lab/o182-ab/wt-after \
+    BUILD=$PWD/target/lab/o182-ab/wt-after LAB=target/lab/o182-cluster OUT=../shoal-benchmarks/shoal-spike-scan/results/o182/cluster \
+    sh shoal-spike-scan/results/m23-lab.sh start          # QUICK=1 first in a LAB of its own; then fetch, verify
+python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o182/cluster/m23 \
+    > shoal-spike-scan/results/o182/cluster-report.md
 # X41, a scan answer's hop between shards, measured, not taken: two pinned executors in process, and the same built for
 # znver1 on a Zen1 host, its node stopped and its governor at performance for the run
 cargo run -p shoal-spike --release -- hop --host 10 --writer 11 --sink 14
