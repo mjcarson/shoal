@@ -594,7 +594,11 @@ What M16's backfill reads a placement group's stripe rows by, and what the `walk
 sixteen *terms*, each a sum, a least or a greatest of one field marked `#[shoal(aggregate)]`, in their answer's own
 frame, no row handed out ([F156](../features/shard-aggregates.md)). A page's part is its *partial*; the client folds
 the partials of the pages it accepts into a *total*, an average being a sum over the rows that had a value. Asked
-by `client.aggregate` or SHQL's `SCAN COUNT(*), SUM(f) ... FROM`, behind wire 20.
+by `client.aggregate` or SHQL's `SCAN COUNT(*), SUM(f) ... FROM`, behind wire 20. A count alone reads no row: a
+resident partition is counted at its capture
+([O184](optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)), and an
+unsorted table's archived one from its index entry, its record never read
+([O185](optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
 
 **Scan class** — A table shard's third task queue, `ScanPriority:{shard}`, 100 shares at a 100 µs
 goal, below its high and medium queues, where a scan's page reads in *steps* of 64 KiB of work that

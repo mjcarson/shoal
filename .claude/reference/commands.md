@@ -2122,6 +2122,24 @@ cargo test -p shoal --test scan_rows -- a_filtered_page_reads_its_tablet_to_its_
 # side-rounds ABBA twice, run from copies of the scripts in a unit of its own (sudo systemd-run, RefuseManualStop)
 sh target/lab/f156-lab/run/chain.sh
 python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/f156-lab/big/m23
+# O185 (2026-12-02): a count of an unsorted table takes each archived partition's one row from its index entry
+# (`EntryRows`, `ReadState::Counted`), never reading, drawing or pacing its record; reproduced first on the tree before it
+# (1,249 archive reads for 1,500 archived sales). The sorted half is O203, filed and not built
+cargo test -p shoal-core --lib -- an_archived_partition a_counted_
+cargo test -p shoal --test scan_aggregates a_count_of_archived_unsorted_rows_reads_no_record
+# its measurement in process: the commit before (wt-before, d9295008, the benchmark's archive and map reads already
+# printed) against O185's (wt-after), each a release test binary built one after the other, four rounds a side alternating,
+# the dir wiped before each, europa's tmdb node stopped and never reef.service
+SHOAL_AGGREGATE_DIR=/optane/o185 SHOAL_AGGREGATE_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 <wt>/target/release/deps/scan_aggregates-<hash> \
+    --ignored --nocapture what_an_aggregate_costs_beside_a_scan_of_rows
+# and on the lab, O181's runbook with both sides counting Big (`--scan-path count`), from copies of the scripts in a unit
+# of its own (F156's chain.sh); the predictions are shoal-spike-scan/results/o185/predictions.md
+LAB=target/lab/o185-ab BUILD=$PWD/target/lab/o185-ab/wt-before sh shoal-spike-scan/results/m23-lab.sh build
+LAB=target/lab/o185-ab BUILD=$PWD/target/lab/o185-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh build
+QUICK=1 BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o185-ab/wt-before AB_B=$PWD/target/lab/o185-ab/wt-after \
+    AB_A_BENCH="--scan-path count" AB_B_BENCH="--scan-path count" BUILD=$PWD/target/lab/o185-ab/wt-after \
+    LAB=target/lab/o185-quick OUT=target/lab/o185-quick/out sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o185/m23 > shoal-spike-scan/results/o185/report.md
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

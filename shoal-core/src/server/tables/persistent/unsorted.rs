@@ -2617,7 +2617,7 @@ where
         clock.ended(CapturePart::View);
         let (delta_entries, runs) = archived.taken();
         let parts = clock.parts(resident.len(), delta_entries, runs, archived.took_ns());
-        Ok(PendingWalk::new(
+        let page = PendingWalk::new(
             bounds.clone(),
             end,
             resident,
@@ -2626,7 +2626,31 @@ where
             Self::walk_pieces,
         )
         .with_looked_up(looked_up)
-        .with_parts(parts))
+        .with_parts(parts);
+        // a count's archived partition is its one row, taken from its entry and never read
+        // ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+        Ok(if bounds.counts {
+            page.with_entry_rows(Self::entry_rows)
+        } else {
+            page
+        })
+    }
+
+    /// An archived partition's live rows from its entry alone: one for a whole record, which every
+    /// unsorted partition an archive holds is, and none for anything else, which is read
+    /// ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+    ///
+    /// An unsorted partition is one row, never written as fragments or pieces, and a merge prunes one
+    /// whose row was deleted rather than archiving its tombstone (`apply_intents`), so an entry the map
+    /// names holds one live row. Only a fixture's `ERASE` writes a tombstone as a record, which a count
+    /// then counts as the row its merge wrote; a scrub is what finds it.
+    ///
+    /// # Arguments
+    ///
+    /// * `chain` - Where the page's view says the partition's records are
+    fn entry_rows(chain: &crate::server::tables::storage::fs::map::ChainEntry) -> Option<u32> {
+        // a fields record beside the base is the same row, and anything more is read to be sure
+        chain.is_single().then_some(1)
     }
 
     /// An encode step of some planned partitions, each as a fresh lookup of its key finds it: one

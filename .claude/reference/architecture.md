@@ -231,7 +231,11 @@ go through `shoal`.**
     (`tables/walk/aggregate.rs`): its walks read as a page in rows reads and **every live row it keeps is counted
     once and folded into each term where it lies**, a count alone of a scan that keeps every row taking each
     partition's live rows as the walk counted them; its answer has no body and **holds its connection's place until
-    it is written** (Resolved #430). And since Resolved #429 **a page reads a tablet on, a walk at a time, while each
+    it is written** (Resolved #430). Since [O185](docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)
+    such a count takes an unsorted table's archived partition's one row from its index entry (`EntryRows`,
+    `ReadState::Counted`), never reading, drawing or pacing its record: **an entry's count is only ever the live rows a
+    read would hand out**, which holds for an unsorted table only while a merge prunes a deleted partition rather
+    than archiving its tombstone. And since Resolved #429 **a page reads a tablet on, a walk at a time, while each
     walk stops at its own bound and the page meets none of its own, its progress moved before each walk**, so a later
     walk's refusal ends the page at the last key it covered and never names a tablet it read part of
   - `pub use shoal_proto::shared` - so the whole of `server/` names the protocol unchanged.

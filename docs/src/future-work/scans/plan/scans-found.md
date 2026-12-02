@@ -867,7 +867,15 @@ nodes:
     docs: ["../../../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows"]
     description:
       why: "An archived count reads every record of every partition from its device at the scan class's pace, to count rows the merge that wrote them already counted."
-      what: "An archive's index keeps each record's live rows beside its key, so a count of a partition nothing overlays reads the index alone, never its rows."
+      what: "A count of an unsorted table takes each archived partition's one live row from its index entry, never reading its record; a sorted table's count from a stored row count is O203."
+      details: "Decided with the user (2026-12-02): the unsorted half now, the sorted half filed as O203. An unsorted archive entry always holds exactly one live row, since a merge prunes a deleted partition rather than archiving its tombstone and an unsorted partition is never written as fragments or pieces, so its count needs no format change, no wire gate and no rollback row. A count's walk takes it from the entry (`EntryRows`, `ReadState::Counted`): in no wave, nothing drawn, paced or read, standing in its page's bound at its record's size. Measured in process (`what_an_aggregate_costs_beside_a_scan_of_rows`, archived) and on the lab (Big's count through client pages on M23's harness), the commit before against O185."
+    acceptance:
+      - unit: { text: "A count page's archived single records whose table counts them from their entries are handed out by their rows with no bytes, no read issued and nothing drawn for them, each standing in the page's bound at its record's size", test: "shoal-core/src/server/tables/walk/reads.rs::tests::an_archived_partition_counted_from_its_entry_is_never_read" }
+      - unit: { text: "An entry the table's count refuses, one a resident copy shadows, and the same entries on a page that is not a count are read and counted as before", test: "shoal-core/src/server/tables/walk/reads.rs::tests::an_archived_partition_its_entry_does_not_count_is_read" }
+      - integration: { text: "After a restart a count of unsorted sales issues no archive read and equals a rows scan's rows beside rows read back by gets, deletes and new rows; a filter's count and a sum still read records, and a sorted table's count still comes to every row", test: "shoal/tests/scan_aggregates.rs::a_count_of_archived_unsorted_rows_reads_no_record" }
+      - performance: "In process, an archived count of 200,000 sales takes at most half the commit before's time, the ranges disjoint (count-seconds-archived)"
+      - performance: "On the lab, a count of Big alone reads at least 1.5 times the commit before's partitions a second, the ranges disjoint (big-count-partitions-per-second)"
+      - performance: "Every other in-process way, a rows scan, two sums, a filter's count and the sorted table's count, stays within the commit before's ranges"
   - id: "O186"
     title: "O186 An aggregate's walk past WALK_MAX_LIMIT partitions"
     optional: true
@@ -1189,6 +1197,15 @@ nodes:
       - perf: "A paced resident scan's shards call madvise(MADV_DONTNEED) and fault at most as often beside it as beside an unpaced scan, on titan, by o180-alloc.bt"
       - perf: "A paced resident scan's encode steps past 100 µs on their own cpu a 10,000 fall by the purge's share, and every step's own cpu a row falls toward the purge-off arm's 0.77 µs (encode-cpu-per-row)"
       - integration: "A node's resident set beside the cell stays within its budget with the kept room, and no row is evicted for it"
+  - id: "O203"
+    title: "O203 A sorted partition's live rows kept in its index slot"
+    optional: true
+    needs: ["O185"]
+    docs: ["../../../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot"]
+    description:
+      why: "A count of a sorted table still reads every archived record nothing overlays, since no index slot keeps a chain's live rows, so only an unsorted entry (always one row) is counted from its index (O185)."
+      what: "Each sorted chain's index slot keeps its live rows as its merge counted them, so a count of a partition with no fragments and nothing overlaying it reads the index alone."
+      details: "Filed from O185 (2026-12-02), as decided with the user. What it takes, from O185's exploration: the 28-byte slot has no room and its flags byte is full, so a page format named by the header's reserved word with 32-byte slots, about 145 to 127 entries a page; a new boxed `MapIntent` variant carrying the count, gated by wire 25 as F155 (19) and O164 (23) were, since an older build ends its log at an intent it cannot read; `ChainEntry` carrying `rows` through `apply_change`, the delta and run merges; O167's piece merge knowing only its touched pieces' rows; `gather` handing singles back bare; a rehome copying it, an install counting it from the records it validates. Nothing is measured."
 ---
 # Found on the way, any time
 

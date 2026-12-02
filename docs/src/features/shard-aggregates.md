@@ -146,6 +146,16 @@ record, it hands out the count, lets the step's answer go, and gives back what t
 A counted partition is handed out by its rows alone, no bytes. Its archive is never read. It stands in the page's
 bounds and work at the size its table counts, as its encoded copy did.
 
+**An unsorted table's archived partition is counted from its index entry.** Since
+[O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows) a count's
+walk takes such a partition's one row from the entry its page's view holds, with nothing resident over it
+(`EntryRows`, `ReadState::Counted`). An unsorted partition is one row, never fragments or pieces. A merge prunes one
+whose row was deleted and never archives its tombstone, so every entry the map names is one live row. The entry
+goes into no wave: nothing is drawn, paced or read for it. It is handed out by its row, no bytes, and stands in its
+page's bound at its record's size, so a count's pages end where they did. Its index pages are read as before. A
+sorted table's archived partitions are still read, since no slot keeps a chain's rows
+([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
+
 **The answer** carries the partial in its frame, sent whole and never paced, and holds its connection's place until
 it is written. Its pages are counted `in_aggregates`, and as handing no row out.
 
@@ -241,8 +251,14 @@ the first thing a caller asks.
 
   Each of these is still encoded in steps to be counted. The second is any sorted partition written into after it
   was archived and not read since. Folding it needs its archive.
-- **An archived count reads every record.** No archive keeps a record's row count beside its key
-  ([O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
+- ~~**An archived count reads every record.** No archive keeps a record's row count beside its key
+  ([O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).~~
+  Since O185 a count of an unsorted table reads none of its archived records, each entry its one row. **A sorted
+  table's archived count still reads every record**, since no slot keeps a chain's live rows
+  ([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
+- **A count no longer verifies an unsorted record it counts.** It reads none, so a record changed under its map is
+  counted as its merge wrote it. Examples are the fixture's `ERASE` (a tombstone written as a record) and `CORRUPT`.
+  A scrub finds them, as it always did; a count never was the check.
 - **A walk hands a page at most 10,000 partitions**, so a table of small partitions ends a count's walk there and
   reads on in another walk of the same page
   ([O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)).
@@ -277,6 +293,11 @@ the first thing a caller asks.
   the count, holds no record of it**. Its tombstones then shadow nothing, and its live rows are every row.
 - **A counted partition stands in its page's bounds at the size its table counts**, as its encoded copy did, so a
   count's pages end where they did, and is never cut, since it holds nothing.
+- **An archived partition is counted from its entry only where the entry holds exactly the live rows a read would
+  hand out** (O185). For an unsorted table that is every whole record, one row, and it holds only while a merge
+  prunes a deleted partition rather than archiving its tombstone. A table names its count only for a page that
+  counts alone (`with_entry_rows`), after its capture and never inside its closure. A counted entry stands in its
+  page's bound at its record's size, and nothing is drawn, paced or read for it.
 - **Keep a count's branch out of the unsorted capture's closure.** With one inside it, the compiler called the
   closure out of line for every key. That cost every page's capture, not only a count's, about a third of its own
   cpu: 8.6 to 9.0 µs a capture against 6.4 to 6.5 on europa. An unsorted count turns its planned partitions into
@@ -422,6 +443,9 @@ capture. No scan arm of any round had one.
 | `a_counted_partition_is_handed_out_by_its_rows_and_hides_its_archive` (`shoal-core` `walk/reads.rs` tests) | O184: a counted partition's archive is read, it stands otherwise in its page's bound, or it is asked of an encode step |
 | `a_counted_partition_a_page_goes_on_inside_is_planned_again` (`walk/reads.rs` tests) | O184: a partition a page goes on inside is counted whole again at its capture |
 | `a_counted_overlay_over_an_archived_record_is_planned_again` (`walk/reads.rs` tests) | O184: new rows over an archived record are handed out by their own count, never folded over the record |
+| `an_archived_partition_counted_from_its_entry_is_never_read` (`walk/reads.rs` tests) | O185: a count's archived partition its table counts from its entry is read, drawn or paced, hands out bytes, or stands otherwise in its page's bound |
+| `an_archived_partition_its_entry_does_not_count_is_read` (`walk/reads.rs` tests) | O185: an entry the table's count refuses, one a resident copy shadows, or a page of rows is counted from the entry rather than read |
+| `a_count_of_archived_unsorted_rows_reads_no_record` (`scan_aggregates.rs`) | O185: a count of archived sales reads their records, before or after deletes are merged, or a filter's count, a sum or a sorted table's count reads none |
 | `a_nan_makes_a_sum_nan_and_is_skipped_by_a_least_and_a_greatest` (`scan_aggregates.rs`) | A float's NaN is folded otherwise |
 | `a_sorted_partition_split_over_pages_is_counted_once` (`scan_aggregates.rs`) | A partition cut across pages is counted twice or partly |
 | `an_aggregate_resumed_or_split_folds_to_the_whole` (`scan_aggregates.rs`) | A resumed or split aggregate folds to another total, or a token of other terms resumes |

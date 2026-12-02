@@ -744,6 +744,15 @@ impl Captured {
 /// * `resident` - The resident overlay, or a whole copy whose tombstones are to be taken out
 pub type WalkFold = fn(u64, Option<&[u8]>, Option<&[u8]>) -> Result<Option<Folded>, ServerError>;
 
+/// How many live rows an archived partition holds, judged from its archive map's entry alone with
+/// nothing read, or none where only a read of its records can say
+/// ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
+/// A table names one of these for a page that counts its rows alone, and only where an entry it
+/// answers for holds exactly the live rows a read of its records would hand out:
+///
+/// * `chain` - Where the page's view says the partition's records are
+pub type EntryRows = fn(&ChainEntry) -> Option<u32>;
+
 /// What a table's fold found or made of the bytes it was handed
 /// ([F134](../../../../docs/src/features/walked-records-uncopied.md))
 #[derive(Debug)]
@@ -875,7 +884,9 @@ pub struct WalkRows {
     pub passed: u64,
     /// How many partitions came from memory
     pub resident: u32,
-    /// How many came from an archive, merged with an overlay or not
+    /// How many came from an archive, merged with an overlay or not, or counted from its entry and
+    /// never read
+    /// ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
     pub archived: u32,
     /// How many archived records had moved and were looked up again
     pub reprobed: u32,
@@ -1911,6 +1922,10 @@ pub struct PendingWalk {
     /// ([F142](../../../../docs/src/features/split-partitions.md),
     /// [O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
     sort_keys: Option<SortKeys>,
+    /// How the table counts an archived partition's live rows from its entry, for a page that counts
+    /// its rows alone; none to read every archived partition
+    /// ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+    entry_rows: Option<EntryRows>,
 }
 
 /// Planned partitions a page asks its shard's loop to encode, in one step: the partition the merge
@@ -3244,6 +3259,7 @@ impl PendingWalk {
             looked_up: 0,
             parts: CaptureParts::default(),
             sort_keys: None,
+            entry_rows: None,
         }
     }
 
@@ -3267,6 +3283,33 @@ impl PendingWalk {
     pub fn with_sort_keys(mut self, sort_keys: SortKeys) -> Self {
         self.sort_keys = Some(sort_keys);
         self
+    }
+
+    /// The page, able to count its table's archived partitions from their entries where it counts
+    /// its rows alone, never reading their records
+    /// ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+    ///
+    /// # Arguments
+    ///
+    /// * `entry_rows` - How the table counts an archived partition's live rows from its entry
+    #[must_use]
+    pub fn with_entry_rows(mut self, entry_rows: EntryRows) -> Self {
+        self.entry_rows = Some(entry_rows);
+        self
+    }
+
+    /// The live rows an archived partition's entry says it holds, where the page counts its rows alone
+    /// and its table counts them from their entries; none where its records are to be read (O185)
+    ///
+    /// # Arguments
+    ///
+    /// * `chain` - Where the page's view says the partition's records are
+    pub(super) fn entry_counted(&self, chain: &ChainEntry) -> Option<u32> {
+        // a page that hands its rows out, or holds them to a filter or a term, reads every record
+        if !self.bounds.counts {
+            return None;
+        }
+        self.entry_rows.and_then(|rows| rows(chain))
     }
 
     /// Read the page: merge the resident partitions with the archived ones in key order
@@ -3486,8 +3529,9 @@ impl PendingWalk {
                     | Some(Captured::Counted { .. })
             );
             // the merge reads a partition itself where no reader of the page did: a driver's page, a
-            // record whose run could not be read whole, a captured overlay's archive
-            let alone = reads && chain.is_some() && !state.is_read();
+            // record whose run could not be read whole, a captured overlay's archive; never one its
+            // entry counted, which is read by nothing (O185)
+            let alone = reads && chain.is_some() && !state.is_read() && !state.is_counted();
             // nor one it would read alone (F128)
             if alone {
                 if let Some(next) = self.paced_out(&page, pace.as_ref()) {
@@ -3535,6 +3579,15 @@ impl PendingWalk {
             // the bytes a partition counted at its capture stands for, which count toward the page's
             // bound and its memory as its encoded copy's did, though it hands none out (O184)
             let mut counted = 0u64;
+            // the live rows of an archived partition its entry counted, never read, and the bytes it
+            // stands for in the page's bound, its records' as a read of them would count, and in
+            // neither its memory nor its archives' bytes, since nothing of it was copied or read
+            // ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+            let entry_counted = match (&made, &captured, &state) {
+                (None, None, ReadState::Counted { rows }) => Some(*rows),
+                _ => None,
+            };
+            let mut stands = 0u64;
             let walked = match (made, captured) {
                 (Some(made), _) => made,
                 // a whole resident copy is the state, and its archive is not read
@@ -3582,8 +3635,15 @@ impl PendingWalk {
                 // a partition only its archive holds, as the page's reader read it or read now: its
                 // records handed out as they lie, a record a step, and one with fragments over them
                 // folded in steps of the scan queue (F133, F134)
-                (None, None) => match &chain {
-                    Some(chain) => match self.archived_partition(key, chain, state, &mut page).await? {
+                // an archived partition its entry counted: its live rows alone, no bytes, and its records
+                // never read (O185)
+                (None, None) => match (&chain, entry_counted) {
+                    (Some(chain), Some(rows)) => {
+                        page.archived += 1;
+                        stands = chain_bytes(chain);
+                        (rows > 0).then(|| (rows, Vec::new(), Vec::new()))
+                    }
+                    (Some(chain), None) => match self.archived_partition(key, chain, state, &mut page).await? {
                         Some(read) => {
                             page.archived += 1;
                             read_bytes = read.len();
@@ -3616,7 +3676,7 @@ impl PendingWalk {
                         }
                         None => None,
                     },
-                    None => None,
+                    (None, _) => None,
                 },
                 // a step always captures, so a planned partition is never planned again, and its
                 // pieces are folded before the merge reaches it
@@ -3628,8 +3688,9 @@ impl PendingWalk {
             steps.take(handled).await;
             // where its bytes came from, as a scan's answer says (F141)
             page.from_archives = page.from_archives.saturating_add(read_bytes as u64).saturating_add(cut_read);
-            // and what a counted partition stands for in the page's bound (O184)
-            page.passed = page.passed.saturating_add(counted);
+            // and what a counted partition stands for in the page's bound, at its capture (O184) or from
+            // its entry (O185)
+            page.passed = page.passed.saturating_add(counted).saturating_add(stands);
             // hand it out, every piece of it
             if let Some((rows, mut pieces, piece_rows)) = walked {
                 let size: u64 = pieces.iter().map(|piece| piece.len() as u64).sum();
@@ -4822,8 +4883,10 @@ impl PendingWalk {
                 }
                 Ok(read)
             }
-            // a driver's page's partition, or one a run could not read whole, read now
-            ReadState::Unplanned | ReadState::Planned | ReadState::Alone => {
+            // a driver's page's partition, or one a run could not read whole, read now; and one its
+            // entry counted, which the merge hands out by its rows and never brings here, is read as
+            // any other would be rather than counted short (O185)
+            ReadState::Unplanned | ReadState::Planned | ReadState::Alone | ReadState::Counted { .. } => {
                 self.read(key, chain, page).await
             }
         }

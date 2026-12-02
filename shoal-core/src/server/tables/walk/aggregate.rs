@@ -21,6 +21,10 @@
 //! [`COUNT_ROWS`](super::COUNT_ROWS), and hands it out by its rows alone with no bytes, so such a partition is
 //! only ever folded here
 //! ([O184](../../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)).
+//! An archived partition its table counts from its entry, an unsorted table's whole record of one row, is
+//! handed out the same way, its record never read, drawn or paced
+//! ([O185](../../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)):
+//! **an entry's count is only ever the live rows a read of its records would hand out.**
 
 use crate::server::steps::Steps;
 use crate::server::ServerError;

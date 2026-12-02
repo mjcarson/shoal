@@ -100,6 +100,13 @@ pub(super) enum ReadState {
     Chain(Result<(Option<ChainRead<RecordBytes>>, bool), ServerError>),
     /// Its run could not be read whole, so its merge reads it alone
     Alone,
+    /// Counted from its entry on a page that counts its rows alone, in no wave and never read: the live
+    /// rows its table says its entry holds
+    /// ([O185](../../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+    Counted {
+        /// Its live rows
+        rows: u32,
+    },
 }
 
 impl ReadState {
@@ -108,6 +115,13 @@ impl ReadState {
     pub(super) fn is_read(&self) -> bool {
         // a run's record, or a chain read alone by the reader
         matches!(self, ReadState::Record(_) | ReadState::Chain(_))
+    }
+
+    /// Whether this partition was counted from its entry, so nothing reads it (O185)
+    #[must_use]
+    pub(super) fn is_counted(&self) -> bool {
+        // its rows are its entry's, and its records are never read
+        matches!(self, ReadState::Counted { .. })
     }
 }
 
@@ -321,10 +335,14 @@ impl PageReads {
     /// which a page ending now would throw away after paying its device for them (F128)
     #[must_use]
     pub(super) fn holds_reads(&self) -> bool {
-        // a partition in no wave, or one its merge reads alone, was paid for by nothing yet
-        self.ahead
-            .iter()
-            .any(|ahead| !matches!(ahead.state, ReadState::Unplanned | ReadState::Alone))
+        // a partition in no wave, one its merge reads alone, or one counted from its entry was paid for
+        // by nothing (O185)
+        self.ahead.iter().any(|ahead| {
+            !matches!(
+                ahead.state,
+                ReadState::Unplanned | ReadState::Alone | ReadState::Counted { .. }
+            )
+        })
     }
 
     /// Whether the archived partition at the front is in no wave yet
@@ -579,6 +597,21 @@ impl PendingWalk {
                     break;
                 }
             }
+            // a count's partition its table counts from its entry goes into no wave: nothing is drawn,
+            // paced or read for it, and it counts toward the page's bounds as its merge will count it, at
+            // its records' size, so a count's pages end where they would had it been read
+            // ([O185](../../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+            if !shadowed && matches!(self.reads.ahead[at].state, ReadState::Unplanned) {
+                if let Some(rows) = self.entry_counted(&self.reads.ahead[at].chain) {
+                    let ahead = &mut self.reads.ahead[at];
+                    ahead.state = ReadState::Counted { rows };
+                    count += 1;
+                    bytes = bytes.saturating_add(chain_bytes(&ahead.chain));
+                    at += 1;
+                    continue;
+                }
+            }
+            let ahead = &mut self.reads.ahead[at];
             if !shadowed && matches!(ahead.state, ReadState::Unplanned) {
                 // a whole record goes into a run, and a chain is read alone
                 let partition_bytes = chain_bytes(&ahead.chain);
@@ -2045,6 +2078,133 @@ mod tests {
             // so 10 as it lies and 25 by its count, the step's answer for it let go
             let walked: Vec<(u64, u32)> = page.partitions.iter().map(|partition| (partition.key, partition.rows)).collect();
             assert_eq!(walked, vec![(10, 1), (25, 2)]);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A table's count of an archived partition from its entry: one row for a whole record, and none,
+    /// read, for anything else, as an unsorted table counts them
+    /// ([O185](../../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+    ///
+    /// # Arguments
+    ///
+    /// * `chain` - Where the page's view says the partition's records are
+    fn one_row_a_record(chain: &crate::server::tables::storage::fs::ChainEntry) -> Option<u32> {
+        // a whole record is the one row an unsorted partition is
+        chain.is_single().then_some(1)
+    }
+
+    /// A count's page hands each archived partition its table counts from its entry out by its rows
+    /// alone, with no bytes: no read issued, no byte of a record paced by its device or drawn from the
+    /// page's budget, nothing said to come from its archives or its memory. Each stands in the page's
+    /// bound at its record's size, so a page whose bound its records meet ends where a page that read
+    /// them ends
+    /// ([O185](../../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+    #[test]
+    fn an_archived_partition_counted_from_its_entry_is_never_read() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // three archived partitions of 4 KiB, nothing resident
+            write(&map, &[(Some(10), 4096), (Some(20), 4096), (Some(30), 4096)], 1).await;
+            // a count's page with a budget and a device of its own, counting from its entries
+            let budget = Budget::new("a test's scan budget", 64 << 20);
+            let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
+            let page = count_page_of(&map, 0, VecDeque::new(), 1 << 20, None)
+                .with_entry_rows(one_row_a_record)
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .await
+                .expect("a count's page");
+            let walked: Vec<(u64, u32, usize)> = page
+                .partitions
+                .iter()
+                .map(|partition| (partition.key, partition.rows, partition.bytes.len()))
+                .collect();
+            assert_eq!(walked, vec![(10, 1, 0), (20, 1, 0), (30, 1, 0)]);
+            // every one from its archive, and none of them read
+            assert_eq!((page.resident, page.archived, page.reads), (0, 3, 0));
+            assert_eq!((page.from_archives, page.from_memory, page.bytes), (0, 0, 0));
+            // each standing in its bound at its record's size
+            assert_eq!(page.passed, 3 * 4096);
+            // its device paced nothing but its map's reads, and its budget held nothing at the end
+            assert_eq!(device.idle_bytes(), page.map_bytes, "a counted record's bytes were paced");
+            assert!(
+                page.map_reads > 0 || budget.peak() == 0,
+                "the page drew {} with nothing to read",
+                budget.peak()
+            );
+            drop(page);
+            assert_eq!(budget.used(), 0);
+            // a page whose bound the records meet ends at 20, where a page that read them ends
+            let counted = count_page_of(&map, 0, VecDeque::new(), 2 * 4096, None)
+                .with_entry_rows(one_row_a_record)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a bounded count's page");
+            let read = count_page_of(&map, 0, VecDeque::new(), 2 * 4096, None)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a bounded count's page that reads");
+            let keys = |page: &WalkRows| page.partitions.iter().map(|partition| partition.key).collect::<Vec<u64>>();
+            assert_eq!(keys(&counted), vec![10, 20]);
+            assert_eq!((keys(&counted), counted.next), (keys(&read), read.next));
+            assert_eq!((counted.reads, read.reads > 0), (0, true));
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// An archived partition is read and counted as it always was where its entry is not counted: one its
+    /// table's count refuses, one a resident copy counted at its capture shadows, and every one of them on
+    /// a page that does not count its rows alone, whose table's count is never asked
+    /// ([O185](../../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+    #[test]
+    fn an_archived_partition_its_entry_does_not_count_is_read() {
+        /// A table's count that refuses 30's entry, as an unsorted table refuses a chain of more than a
+        /// record
+        ///
+        /// # Arguments
+        ///
+        /// * `chain` - Where the page's view says the partition's records are
+        fn refusing_30(chain: &crate::server::tables::storage::fs::ChainEntry) -> Option<u32> {
+            // every whole record but 30's is its one row
+            (chain.base.key != 30).then(|| one_row_a_record(chain)).flatten()
+        }
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // four archived partitions of 4 KiB, 20 counted whole at its capture over its archive
+            write(&map, &[(Some(10), 4096), (Some(20), 4096), (Some(30), 4096), (Some(40), 4096)], 1).await;
+            let resident = VecDeque::from([(20, Captured::Counted { rows: 5, overlay: false, estimate: 3000 })]);
+            let page = count_page_of(&map, 0, resident, 1 << 20, None)
+                .with_entry_rows(refusing_30)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a count's page");
+            let walked: Vec<(u64, u32, usize)> = page
+                .partitions
+                .iter()
+                .map(|partition| (partition.key, partition.rows, partition.bytes.len()))
+                .collect();
+            // 10 and 40 by their entries, 20 by its capture, its archive hidden, and 30 read
+            assert_eq!(walked, vec![(10, 1, 0), (20, 5, 0), (30, 1, 4096), (40, 1, 0)]);
+            assert_eq!((page.resident, page.archived, page.reads), (1, 3, 1));
+            assert_eq!(page.from_archives, 4096);
+            // a page that hands its rows out reads every record, whatever its table could count
+            let rows = page_of(&map, 0, 1000, true)
+                .with_entry_rows(one_row_a_record)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a page of rows");
+            let walked: Vec<(u64, usize)> = rows
+                .partitions
+                .iter()
+                .map(|partition| (partition.key, partition.bytes.len()))
+                .collect();
+            assert_eq!(walked, vec![(10, 4096), (20, 4096), (30, 4096), (40, 4096)]);
+            assert!(rows.reads > 0, "a page of rows read no record");
+            assert_eq!(rows.from_archives, 4 * 4096);
             map.close_all().await.unwrap();
         });
     }

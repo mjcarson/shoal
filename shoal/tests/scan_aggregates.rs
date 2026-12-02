@@ -568,6 +568,116 @@ async fn a_count_over_archives_counts_overlays_deletes_and_rows_read_back() -> R
     Ok(())
 }
 
+/// The archive reads of records a node's scans issued between two readings of its walk figures
+///
+/// # Arguments
+///
+/// * `before` - The figures before
+/// * `pool` - The node, read again now
+fn reads_since(before: &ScanFigures, pool: &ShoalPool<TallyDb>) -> u64 {
+    walks(pool).scan.reads - before.scan.reads
+}
+
+/// Wait until a scan of every sale reads none of them from memory, which a node that evicts what it archived
+/// reaches soon after its start
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+async fn wait_sales_archived(client: &Shoal<TallyDbClient>, pool: &ShoalPool<TallyDb>) -> Result<(), TestError> {
+    // a scan of rows counts what it took from memory, until nothing is
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let before = walks(pool);
+        rows_scanned(client).await?;
+        if walks(pool).scan.resident == before.scan.resident {
+            return Ok(());
+        }
+        assert!(std::time::Instant::now() < deadline, "the sales never left memory");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A count of an unsorted table read back from its archives takes each archived partition's one row from
+/// its index entry and reads no record, beside sales read back by gets, deleted and written since; after a
+/// second restart, which prunes the deleted sales from the map, it still reads none. A count of a filter,
+/// a sum and a sorted table's count still read their records, and every count comes to every row a scan
+/// hands out
+/// ([O185](../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
+#[tokio::test]
+async fn a_count_of_archived_unsorted_rows_reads_no_record() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // a node that evicts what it archived, so a restart's sales are read from their archives
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    let sales: Vec<Sale> = (0..1500).map(sale).collect();
+    insert_sales(&client, &sales).await?;
+    let readings: Vec<Reading> = (100..130u64).flat_map(|sensor| (0..20).map(move |at| reading(sensor, at))).collect();
+    insert_readings(&client, &readings).await?;
+    // archived by the restart, which compacts every log
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    wait_sales_archived(&client, &pool).await?;
+    // every sale counted from its archive's index alone
+    let before = walks(&pool);
+    assert_eq!(total_of(&client, SaleScan::new(), Aggregates::new()).await?.rows, 1500);
+    assert_eq!(reads_since(&before, &pool), 0, "a count of archived sales read their records");
+    assert_eq!(rows_scanned(&client).await?, 1500);
+    // some read back by gets, which hold them as their archives' bytes until they are evicted again, three
+    // deleted and fifty written
+    for id in (0..1500).step_by(7) {
+        let answer = client.send_one(SaleGet::new(vec![id])).await?;
+        assert!(answer.error().is_none(), "a get of sale {id} failed");
+    }
+    for id in [3, 4, 5] {
+        client.send_one(SaleDelete::new(id)).await?;
+    }
+    let new: Vec<Sale> = (2000..2050).map(sale).collect();
+    insert_sales(&client, &new).await?;
+    let live = 1500 - 3 + 50;
+    let before = walks(&pool);
+    assert_eq!(total_of(&client, SaleScan::new(), Aggregates::new()).await?.rows, live);
+    assert_eq!(reads_since(&before, &pool), 0, "a count beside resident sales read archived records");
+    assert_eq!(rows_scanned(&client).await?, live);
+    // a count of a filter and a sum read every row, so they read the records
+    let region = SaleFilter {
+        region: Some(vec![1]),
+        ..Default::default()
+    };
+    let kept = sales
+        .iter()
+        .chain(new.iter())
+        .filter(|sale| ![3, 4, 5].contains(&sale.id) && sale.region == 1)
+        .count() as u64;
+    let before = walks(&pool);
+    assert_eq!(total_of(&client, SaleScan::new().filters(region), Aggregates::new()).await?.rows, kept);
+    assert!(reads_since(&before, &pool) > 0, "a count of a filter read no record");
+    let before = walks(&pool);
+    let summed = total_of(&client, SaleScan::new(), Aggregates::new().sum(SaleAggregate::Units)).await?;
+    assert_eq!(summed.rows, live);
+    assert!(reads_since(&before, &pool) > 0, "a sum read no record");
+    // a sorted table's count reads its records, and comes to every row
+    let before = walks(&pool);
+    assert_eq!(readings_counted(&client, None).await?, 600);
+    assert!(reads_since(&before, &pool) > 0, "a sorted table's count read no record");
+    assert_eq!(readings_scanned(&client).await?, 600);
+    // a second restart archives the new sales and prunes the deleted ones from the map
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    wait_sales_archived(&client, &pool).await?;
+    let before = walks(&pool);
+    assert_eq!(total_of(&client, SaleScan::new(), Aggregates::new()).await?.rows, live);
+    assert_eq!(reads_since(&before, &pool), 0, "a count after the deletes were merged read records");
+    assert_eq!(rows_scanned(&client).await?, live);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// An aggregate is answered as partials, so its client refuses a limit and partitions by name before any
 /// page is sent
 #[tokio::test]
