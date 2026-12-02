@@ -752,11 +752,31 @@ nodes:
       what: "Records passed over count as the page's work, and a page that reaches its work ends with a position marked as searching, so the next page looks on from where it got to."
   - id: "O173"
     title: "O173 A record validated up to three times on a page that cuts it"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it"]
     description:
       why: "A page that cuts a sorted partition validates a record up to three times, and once more in rows, each a run on the shard of up to a record that never yields."
-      what: "A record's first look keeps what it learned, a flag and its first and last sort keys, so a page validates each record it cuts once."
+      what: "A record's first look validates it once and keeps the type it validated as, and its sort keys' span beside it, so every later look reads it where it lies; a resident record is validated by no walk."
+      details: "Applied 2026-12-02. A `RecordBytes` keeps what validating it found, the archived type's `TypeId` and its root (`RecordBytes::check`, the only setter, which validates first; no constructor sets it and a copy keeps none). Tables read a record through a `Look`; a fold over pieces takes a kept record with no validation (`ValidatedArchive::from_record`); the rows, aggregate and listing encoders read a piece by `archived::<R::Partition>()`, one type with the table's since the engine's partitions archive as shoal-proto's layouts. A resident archive's records are shared keeping their load's validation (`SharedRecord`) only where a clone of its bytes is a handle to the same buffer (`SharedBytes`). `walk_edge` is gone: a record's span is learned by its first look and kept for the cut. Every validation on a walk's path is counted (`ScanFigures::validated`), added first, by which it was reproduced: on the tree before, an archived cut partition validated 14 records for the 10 it read and a resident one 18 where it need validate none. Measured in process only, as decided with the user (x19-lab.sh has no huge leg); the record is `shoal-spike-scan/results/o173/README.md`, every prediction held, one only just."
+    performance:
+      labels: ["The commit before", "O173"]
+      metrics:
+        - { name: "a scan in rows of a 64 MiB sorted partition cut at every page, from its archive, the shard's cpu a row, ns", key: "cut-rows-cpu-ns-archived", unit: "ns", better: lower, before: [344.2, 336.9, 349.2], after: [308.6, 301.8, 311.8] }
+        - { name: "the same scan's bytes validated a run, MB", key: "cut-validated-bytes-archived", unit: "MB", better: lower, before: 171.93, after: 69.04 }
+        - { name: "a scan in partitions of it from its archive, the shard's cpu a row, ns", key: "cut-partitions-cpu-ns-archived", unit: "ns", better: lower, before: [246.0, 243.0, 250.2], after: [236.5, 232.7, 238.3] }
+        - { name: "a scan in rows of it held in memory as its archive's records, the shard's cpu a row, ns", key: "cut-rows-cpu-ns-resident", unit: "ns", better: lower, before: [191.6, 190.5, 192.9], after: [156.7, 153.4, 158.1] }
+        - { name: "a scan in partitions of it held in memory, the shard's cpu a row, ns", key: "cut-partitions-cpu-ns-resident", unit: "ns", better: lower, before: [117.4, 117.1, 117.6], after: [70.4, 70.2, 70.7] }
+        - { name: "the records a scan in partitions of it held in memory validated a run", key: "cut-validated-records-resident", better: lower, before: 134, after: 0 }
+      note: "In process on europa, release: `what_a_cut_partition_costs` (scan_pages.rs), one shard on cpu 8, 65,536 rows of a kibibyte in 68 records at the default bound, scanned whole at a page's default bounds so every page cuts it; the client on 12 to 14, storage on the Optane, its tmdb node stopped. `eb9815ee` against `ff4de637`, four rounds a side (A B B A B A A B), a round's figure its median of three runs. Archived wall time is its device's pace, 660.6 ms on both sides; resident partitions' 7.70 ms to 4.63. `where_a_scans_cpu_lands` beside it: archived ways' validated bytes a row 2,144 to 1,072, their tasks' cpu a row 14 to 32% less, no way slower. Each figure `[median, lo, hi]` (2026-12-02)."
+    acceptance:
+      - unit: { text: "A record validated as an archived type keeps that, and a later look as that type reads it where it lies with no validation; a look as another type, a copy of a record held in its own bytes, and bytes that failed are each validated again", test: "shoal-core/src/server/tables/partitions.rs::tests::a_record_validated_once_is_read_as_its_type_without_validating", status: met }
+      - unit: { text: "A resident record shared from its validated archive, and a kept record a fold over pieces takes (`ValidatedArchive::from_record`), are read by every look with no validation", test: "shoal-core/src/server/tables/partitions.rs::tests::a_shared_or_kept_record_is_never_validated_again", status: met }
+      - integration: { text: "A sorted partition cut across pages from its archive, in rows and in partitions, has each record the scan reads validated once: the node's validations equal its archive reads of records, and every row is handed out once", test: "shoal/tests/scan_pages.rs::a_cut_partition_validates_each_record_it_reads_once", status: met }
+      - integration: { text: "The same partition cut across pages while resident as its archive's records is validated by no walk or fold, and a page in rows validates each copy it hands out once", test: "shoal/tests/scan_pages.rs::a_resident_cut_partition_is_validated_only_as_its_copies", status: met }
+      - performance: { text: "In process, a scan in rows of a 64 MiB sorted partition cut across pages from its archive costs the node's threads less cpu a row than the commit before, the ranges disjoint: at most side A's least (cut-rows-cpu-ns-archived)", metric: "cut-rows-cpu-ns-archived", at-most: 336.9 }
+      - performance: { text: "Its validated bytes a run fall to its bytes read, 69.04 MB (cut-validated-bytes-archived)", metric: "cut-validated-bytes-archived", at-most: 69.04 }
+      - performance: { text: "No way of `where_a_scans_cpu_lands` is slower than the commit before beyond its ranges", test: "shoal/tests/scan_cpu.rs::where_a_scans_cpu_lands", status: met }
   - id: "O174"
     title: "O174 A loop round trip for every tablet of a page"
     optional: true

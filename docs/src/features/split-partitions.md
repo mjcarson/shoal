@@ -275,6 +275,10 @@ Since [O173](../appendix/optimizations.md#o173-a-record-is-validated-up-to-three
 record is validated once a page: the same big group scanned from its archive in pages of 64 KiB validates as many
 records as it reads, their bytes the bytes it read, where it validated 14 for 10 read in partitions, and held in
 memory as its archive's records it validates none, where it validated 18. A count, held by the tests below.
+Timed in process (2026-12-02, [O173's record](../../../shoal-spike-scan/results/o173/README.md)), a 64 MiB partition
+of 68 records at the default bound, cut at every page of the default bounds: the shard's cpu a row fell to 0.897 of
+the commit before's in rows from its archive and 0.961 in partitions, and held in memory to 0.818 in rows and 0.600 in
+partitions, every range disjoint. An archived scan's wall time is its device's pace and did not move.
 
 ## Tests
 
