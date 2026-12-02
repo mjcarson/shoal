@@ -745,6 +745,7 @@
   - [418. One scan page could ask 255 barriers at once](appendix/resolved/page-barriers-capped.md)
   - [419. A bootstrap's grants of `scan` were lost for good when its activation failed](appendix/resolved/scan-regrant-on-activate.md)
   - [420. Every new connection of a node that authenticates nobody walked every holder's count under one lock](appendix/resolved/holders-swept-in-batches.md)
+  - [421. A node that named users but required no authentication held every connection to nothing](appendix/resolved/users-require-authentication.md)
   - [423. A client on a node's own host was paced as the node's network link, though its answers never left the host](appendix/resolved/own-host-scans-unpaced.md)
   - [424. A late retry of an inline put made a replaced or deleted object current again](appendix/resolved/inline-put-retry-after-replace.md)
   - [425. An inline object's write in place or append answered offset 0, not where its bytes went](appendix/resolved/inline-write-offset.md)

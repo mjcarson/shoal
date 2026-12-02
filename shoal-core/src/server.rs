@@ -201,6 +201,10 @@ where
                 Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>,
             >,
     {
+        // a user named on a server that requires no authentication could never sign in, and every
+        // connection would hold every table, so it refuses the start by name rather than reading as
+        // a server that grants by user ([Resolved #421](../../../docs/src/appendix/resolved/users-require-authentication.md))
+        conf.auth.check_required()?;
         // a grant on a table or bucket this schema does not serve is a grant on nothing, and one
         // on a table a bucket generated reaches what only the bucket may, so either refuses the
         // start by name rather than leaving its principal refused with no word about why

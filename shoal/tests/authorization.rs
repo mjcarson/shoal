@@ -4,8 +4,9 @@
 //! `shoal-proto` holds the catalog's own rules and `shoal-core` holds what a grant compiles to.
 //! These hold the things only a running server can: that a standalone server reads its grants
 //! from `auth.grants`, that a principal is held to them query by query inside one bundle, that a
-//! refused query changes nothing and says why by name, and that a server requiring no
-//! authentication holds nobody to anything. The cluster's committed grants are the fixture's.
+//! refused query changes nothing and says why by name, that a server requiring no authentication
+//! holds nobody to anything, and that one naming users without requiring authentication refuses to
+//! start. The cluster's committed grants are the fixture's.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -330,6 +331,54 @@ async fn a_grant_on_a_table_the_schema_does_not_serve_refuses_the_start() {
             assert!(said.contains("Ledgr") && said.contains("Ledger"), "{said}");
         }
     }
+}
+
+/// Users named on a node that requires no authentication refuse the start by name
+///
+/// A node that requires nothing asks no connection to authenticate, a client offering credentials
+/// included, so its users could never sign in and every connection held every table, whatever
+/// their grants named. The start is refused instead, naming the users and the setting
+/// ([Resolved #421](../../docs/src/appendix/resolved/users-require-authentication.md)).
+#[tokio::test]
+async fn users_without_authentication_required_refuse_the_start() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // a user granted a read of the ledger alone, and no authentication required
+    let auth = Auth::default()
+        .user("reader", PASSWORD)
+        .grant("reader", "Ledger", Privileges::READ);
+    let conf = utils::build_config(&temp_dir).auth(auth);
+    match ShoalPool::<GrantDb>::start(conf) {
+        // the defect: the node starts, and its user is held to nothing
+        Ok(mut pool) => {
+            let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+            // the user signs in with its credentials, which the node never asks for
+            let client = connect_as(&addr, "reader").await?;
+            // and writes and reads a table it was granted nothing on
+            let wrote = client
+                .send_one(Secret {
+                    name: "launch".to_string(),
+                    value: "now".to_string(),
+                })
+                .await;
+            let read = client
+                .send_one(SecretGet::new(vec!["launch".to_string()]))
+                .await
+                .map(|response| response.access::<Secret>().map(|row| row.is_some()));
+            pool.exit()?;
+            panic!(
+                "a node naming users without requiring authentication started, and `reader`, \
+                 granted only a read of Ledger, wrote Secret: {:?}, and read it back: {read:?}",
+                wrote.map(|_| ())
+            );
+        }
+        // the fix: refused by name, the users and the setting both
+        Err(error) => {
+            let said = format!("{error:?}");
+            assert!(said.contains("reader"), "the refusal named no user: {said}");
+            assert!(said.contains("required"), "the refusal named no setting: {said}");
+        }
+    }
+    Ok(())
 }
 
 /// A table's position is where the schema declares it, the order `table_names` lists, which is

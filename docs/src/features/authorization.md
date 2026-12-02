@@ -7,7 +7,9 @@ or both. A query on a table its principal holds too little on is answered `Unaut
 who, what, which table, and what it does hold - and is never routed, so it reads and changes
 nothing. The rest of its bundle runs. A principal the catalog does not name holds nothing; a
 cluster's admins hold every table; and a server that requires no authentication has no principal
-to hold, so it serves every client as it always did.
+to hold, so it serves every client as it always did. Such a server names no users: since
+[Resolved #421](../appendix/resolved/users-require-authentication.md) users without
+`auth.required: true` refuse the start by name, since none of them could sign in.
 
 A standalone server reads its grants from `auth.grants`. A cluster seeds them once, from the
 bootstrapping node's `auth.grants`, into its committed policy, and changes them after with the
@@ -285,9 +287,13 @@ bundles follow.
 **A principal named nowhere compiles to nothing on every table**, never to a missing entry the
 check could read as unrestricted; a position past the schema's tables reads as nothing too.
 
-**A connection with no principal is never held to the grants, and exists only where nothing is
-required.** The check's fast path is `principals.is_empty()`, one length load a bundle, which is
-what keeps every benchmark that does not authenticate where it was.
+**A connection with no principal is never held to the grants, and ~~exists only where nothing is
+required~~ a client's exists only on a node that requires nothing and names no users**: users without
+`required` refuse the start ([Resolved #421](../appendix/resolved/users-require-authentication.md)),
+since such a node authenticated nobody and held every connection to nothing. The node's own object
+lane and a peer's lane carry none either, and stay unrestricted by it. The check's fast path is
+`principals.is_empty()`, one length load a bundle, which is what keeps every benchmark that does
+not authenticate where it was.
 
 **`TableNameSupport::position` is the table's index in `QuerySupport::table_names`.** The derive
 emits both from the same fields in the same order, and
@@ -381,6 +387,7 @@ runs, as each was retried, and none `Unauthorized`.
 | `shoal` `authorization::a_bundle_is_refused_query_by_query` | a bundle refused whole, or its refused write applied: the answers must be served, refused, refused, and the row unchanged |
 | `shoal` `authorization::an_open_server_holds_nobody_to_its_grants` | a server requiring no authentication starts refusing anonymous clients because it has grants |
 | `shoal` `authorization::a_grant_on_a_table_the_schema_does_not_serve_refuses_the_start` | a misspelled grant becomes a grant on nothing |
+| `shoal` `authorization::users_without_authentication_required_refuse_the_start` | a node naming users without requiring authentication starts, and holds a user granted one table to nothing ([Resolved #421](../appendix/resolved/users-require-authentication.md)) |
 | `shoal` `authorization::a_tables_position_is_its_place_among_the_table_names` | a compiled grant indexes another table's privileges |
 | `cluster_fixture` `grants_hold_on_every_node_and_change_by_committed_operations` | the seeded grant held on every node, carol refused a read, bob refused a self-grant, a grant on nothing refused, alice's grant and revoke reaching connections bob already held on every node, and the `grants` read whole to the admin and narrowed for bob |
 | `shoal-core` `control::types::tests::grants_are_seeded_then_changed_by_committed_operations` | the bootstrap seed, versioning, idempotence, refusals and the map carrying the grants while the client frame does not |

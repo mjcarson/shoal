@@ -891,10 +891,15 @@ nodes:
       what: "A failed build of a member's pools is tried again after a backoff and every lookup runs under a timeout, so one failed lookup no longer cuts the member off."
   - id: "I421"
     title: "Item 421: users named, none required: an unauthenticated connection holds all"
-    docs: ["../../../appendix/known-issues.md#421-on-a-node-with-users-that-requires-no-authentication-an-unauthenticated-connection-holds-every-privilege"]
+    status: done
+    docs: ["../../../appendix/resolved/users-require-authentication.md"]
     description:
-      why: "On a node that names users but requires no authentication, a connection that skips authenticating is restricted by nothing, reading, writing and scanning every table with no grant."
-      what: "An unauthenticated connection on a node with users holds only what an anonymous grant names, or such a configuration is refused by name at the start."
+      why: "On a node that names users but requires no authentication, no connection authenticates at all, a client offering credentials included, so every one reads, writes and scans every table with no grant."
+      what: "Users named without `auth.required` true refuse the node's start, naming every user and the setting; grants alone on an open node are left as F77 keeps them."
+      details: "Reproduced on the unfixed tree, `reader`, granted a read of `Ledger` alone, wrote and read `Secret`. Found on the way, filed as item 478 (I478): a cluster member whose file requires nothing serves every client everything."
+    acceptance:
+      - integration: { text: "A node naming users without requiring authentication refuses to start, naming the user and `required`, where it started and let a user granted one table write and read another", test: "shoal/tests/authorization.rs::users_without_authentication_required_refuse_the_start", status: met }
+      - unit: { text: "`Auth::check_required` refuses users without `required`, naming every user in order and the setting, and passes users that are required, grants alone and no auth section", test: "shoal-core/src/server/conf.rs::tests::users_without_required_are_refused", status: met }
   - id: "I422"
     title: "Item 422: the admin walk's refusal names the admins"
     docs: ["../../../appendix/known-issues.md#422-the-admin-walks-refusal-names-the-clusters-admins-to-the-caller-it-refuses"]
@@ -1146,6 +1151,15 @@ nodes:
       why: "In O166's workspace run `a_scrub_refused_for_now_judges_its_group_again` saw a light scrub end with node two's copy no row names still there, an assertion of what a node holds, though it passed alone after."
       what: "Whether a scrub pass under load can end before it judges again a placement group its refused reads left, or before a rejoined node lists its slice, is known, and fixed if it is the engine."
       details: "Found by O166's workspace run (2026-11-29), at six threads in `/optane/shoal-target`; its sibling `unexplained_chunk_is_found_and_reclaimed` once in X44's waiting for the same kind of copy's removal. Keep the row's child logs on its next failure."
+  - id: "I478"
+    title: "Item 478: a cluster member whose file requires no authentication serves every client everything"
+    docs: ["../../../appendix/known-issues.md#478-a-cluster-member-whose-file-requires-no-authentication-serves-every-client-everything-whatever-the-others-require"]
+    description:
+      why: "Each node reads `auth.required` from its own file and nothing compares it with the cluster's, so a member that requires nothing serves every client that reaches it every table, whatever the other members require."
+      what: "A member whose file requires no authentication is refused by name on a cluster that requires it."
+      details: "Filed while fixing item 421 (2026-12-02), established by reading the source and not reproduced. shoaladm renders `required` true into every node's file, so a deployed cluster does not meet it; a cluster started by hand does."
+    acceptance:
+      - integration: "A cluster member whose file requires no authentication is refused by name where the cluster requires it, and a client reaching it is never served a table its grants do not name"
   - id: "O202"
     title: "O202 An encode step's copies from room its shard keeps"
     optional: true

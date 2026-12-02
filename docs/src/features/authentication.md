@@ -51,6 +51,11 @@ auth:
 The second stanza is produced by `cargo run --example scram_credential -- <username>`, which reads
 the password off stdin rather than off the command line and prints exactly the block above.
 
+**Users need `required: true`.** A server that requires nothing asks no connection for anything, a
+client offering credentials included, so a user named beside it could never sign in. Since
+[Resolved #421](../appendix/resolved/users-require-authentication.md) such a config refuses the
+start, naming the users and the setting.
+
 A client that has credentials says so with a second constructor. `Shoal::new` is unchanged, and
 every one of its call sites — fifteen of them across the workloads, the tests and the examples —
 still compiles and still connects:

@@ -56,7 +56,7 @@ networking:
     key: "/etc/shoal/server.key"     # the private key for that chain
 
 auth:                                # optional; omitting it requires nothing
-  required: false                    # default
+  required: true                     # default false; naming users refuses the start without it
   mechanisms: ["SCRAM-SHA-256"]      # default; the only one that can be selected today
   iterations: 4096                   # default; PBKDF2 rounds for a password named below
   users:
@@ -427,6 +427,11 @@ login by anything that reads it. A config file carrying one wants permissions on
 
 A user that names neither is a config error and refuses to start, naming the user.
 
+**Users without `required: true` refuse the start**, naming them and the setting
+([Resolved #421](../appendix/resolved/users-require-authentication.md)). A server that requires
+nothing asks no connection to authenticate, a client offering credentials included, so its users
+could never sign in and every connection would hold every table whatever the grants say.
+
 `iterations` is the PBKDF2 cost, paid by the server once per connection. Raising it raises time to
 first query — the pool opens ten connections before it is idle — rather than the cost of an offline
 guess against a file an attacker has to have stolen first.
@@ -440,7 +445,7 @@ the start by name. Since [F79](../features/bucket-schema.md) `buckets` grants a 
 declares the same way, by its marker's name or `*`, and a table grant naming one of a bucket's
 generated tables refuses the start, naming the bucket to grant on instead: those tables are reached
 through their bucket alone, and a client's query of one is refused whatever it was granted. Without `required: true` no connection has a principal, so the grants hold
-nobody. A standalone server reads them once, at its start. On a cluster node they are the seed
+nobody, and such a server names no users. A standalone server reads them once, at its start. On a cluster node they are the seed
 only: the bootstrapping node's commits them into the cluster's policy, a joiner's are ignored as its
 `cluster.admins` are, and from then on the `grant` and `revoke` admin operations change them on
 every node at once.

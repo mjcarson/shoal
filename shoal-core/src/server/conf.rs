@@ -1321,6 +1321,34 @@ impl Auth {
             .map_err(|error| ServerError::Shoal(ShoalError::InvalidConfig(error.to_string())))
     }
 
+    /// Check this config requires authentication if it names any user
+    ///
+    /// A server that requires nothing asks no connection to authenticate, a client offering
+    /// credentials included, so a user named beside it could never sign in and every connection
+    /// would hold every table whatever the grants say. The start is refused by name instead
+    /// ([Resolved #421](../../../docs/src/appendix/resolved/users-require-authentication.md)).
+    /// Grants alone are left alone: they hold nobody on such a server, and a bootstrapping node's
+    /// are a cluster's seed whatever it requires ([F77](../../../docs/src/features/authorization.md)).
+    ///
+    /// # Errors
+    ///
+    /// Users named while `required` is false, naming every one of them.
+    pub fn check_required(&self) -> Result<(), ServerError> {
+        // a server that requires authentication, or names nobody to authenticate as, is consistent
+        if self.required || self.users.is_empty() {
+            return Ok(());
+        }
+        // name every user, in one order whatever the map's, so the refusal reads the same each time
+        let mut users = self.users.keys().map(String::as_str).collect::<Vec<_>>();
+        users.sort_unstable();
+        Err(ServerError::Shoal(ShoalError::InvalidConfig(format!(
+            "auth.users names {} but auth.required is false: a server that requires no \
+             authentication authenticates nobody, so no connection could sign in as them and every \
+             one would hold every table; set auth.required: true, or remove auth.users",
+            users.join(", ")
+        ))))
+    }
+
     /// Build the store the server checks connections against
     ///
     /// Every password in this config is derived here and is not held past this call, which is the
@@ -3890,6 +3918,42 @@ mod tests {
             "resources:\n  memory: \"4Gi\"\nauth:\n  grants:\n    reader:\n      tables:\n        Review: [delete]\n",
         );
         assert!(bad.is_err(), "a privilege nobody knows was read");
+    }
+
+    #[test]
+    /// Users named without `required` are refused by name, and every consistent config passes:
+    /// users that are required, grants alone on an open server, and no auth section at all
+    /// ([Resolved #421](../../../docs/src/appendix/resolved/users-require-authentication.md))
+    fn users_without_required_are_refused() {
+        // users named, and nothing required
+        let (_dir, conf) = load(
+            "resources:\n  memory: \"4Gi\"\nauth:\n  users:\n    service:\n      password: hunter3\n    reader:\n      password: hunter2\n",
+        );
+        let conf = conf.expect("a config naming users failed to load");
+        let refused = conf
+            .auth
+            .check_required()
+            .expect_err("users named without required were accepted");
+        let said = refused.to_string();
+        // every user named, in order, and the setting that would make them mean something
+        assert!(said.contains("reader, service"), "{said}");
+        assert!(said.contains("auth.required"), "{said}");
+        // the same users, required
+        let (_dir, conf) = load(
+            "resources:\n  memory: \"4Gi\"\nauth:\n  required: true\n  users:\n    reader:\n      password: hunter2\n",
+        );
+        let conf = conf.expect("a config requiring its users failed to load");
+        assert!(conf.auth.check_required().is_ok());
+        // grants alone on a server requiring nothing, which hold nobody and seed a cluster (F77)
+        let (_dir, conf) = load(
+            "resources:\n  memory: \"4Gi\"\nauth:\n  grants:\n    reader:\n      tables:\n        Review: [read]\n",
+        );
+        let conf = conf.expect("a config naming grants alone failed to load");
+        assert!(conf.auth.check_required().is_ok());
+        // and no auth section at all, which is every benchmark and most tests
+        let (_dir, conf) = load("resources:\n  memory: \"4Gi\"\n");
+        let conf = conf.expect("a config with no auth section failed to load");
+        assert!(conf.auth.check_required().is_ok());
     }
 
     #[test]

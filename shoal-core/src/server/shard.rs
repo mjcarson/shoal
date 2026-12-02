@@ -3494,6 +3494,8 @@ pub(super) struct Shard<D: ShoalDatabase> {
     ///
     /// Empty on a server that requires no authentication, which is what keeps the check below
     /// one length load for every bundle there ([F77](../../../docs/src/features/authorization.md)).
+    /// Such a server names no users, or it refuses to start
+    /// ([Resolved #421](../../../docs/src/appendix/resolved/users-require-authentication.md)).
     principals: HashMap<Uuid, String>,
     /// The connections this shard ended because their clients took none of a scan's answer for the
     /// node's bound ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
@@ -4617,9 +4619,11 @@ where
 
     /// What a client's principal may do to each table, when it is held to anything at all
     ///
-    /// None for a connection with no principal, which exists only on a server requiring no
-    /// authentication, and for an admin, which holds every table; either way no query of its
-    /// bundle needs checking ([F77](../../../docs/src/features/authorization.md)).
+    /// None for a connection with no principal and for an admin, which holds every table; either
+    /// way no query of its bundle needs checking ([F77](../../../docs/src/features/authorization.md)).
+    /// A connection with no principal is a client of a server that requires no authentication and
+    /// so names no users ([Resolved #421](../../../docs/src/appendix/resolved/users-require-authentication.md)),
+    /// or this node's own object lane or a peer's, which the coordinator that forwarded held to it.
     ///
     /// # Arguments
     ///

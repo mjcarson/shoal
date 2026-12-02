@@ -13,10 +13,12 @@
 //!
 //! # Invariants
 //!
-//! **A connection with no principal is never held to the grants.** It exists only on a server
-//! that requires no authentication, where nobody can be named, and that is every benchmark and
-//! test that does not ask for authentication; the check costs such a bundle one load of an empty
-//! map's length.
+//! **A connection with no principal is never held to the grants.** A client's exists only on a
+//! server that requires no authentication, where nobody can be named, and that is every benchmark
+//! and test that does not ask for authentication; the check costs such a bundle one load of an
+//! empty map's length. Such a server names no users, or it refuses to start
+//! ([Resolved #421](../../../docs/src/appendix/resolved/users-require-authentication.md)). The
+//! node's own object lane and a peer's lane carry no principal either, and are unrestricted by it.
 //!
 //! **An admin holds every table.** `cluster.admins` can grant itself anything, so refusing it a
 //! table would protect nothing; it is compiled to [`Access::Everything`], which skips the check.
