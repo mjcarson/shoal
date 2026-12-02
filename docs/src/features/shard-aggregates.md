@@ -25,6 +25,11 @@ device bounds both, and the count saved 4%. On the lab's cluster the 970 EVOs' s
 of three million archived rows ran at 1.53 times a rows scan's rate, its pages a quarter as many and its nodes' cpu
 0.63 of the rows scan's, and the cell beside it kept its budget. A count of small records was no faster.
 
+**Since [O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)** a count
+of an unsorted table reads none of its archived records, each partition's one row taken from its index entry. In
+process an archived count of 200,000 sales took 0.064 s against 2.561. On the lab the count of those three million
+rows read only its maps, at 7.74 times the rate before it. A sorted table's count still reads its records.
+
 ## Context
 
 The scans plan placed this after [M25](../future-work/scans/milestones.md#m25-scans-across-a-cluster), once scans run
@@ -240,7 +245,9 @@ the first thing a caller asks.
   reads. A count kept as a row is still the way to count often ([tradeoffs](../future-work/scans/tradeoffs.md)).
 - **Where its devices' share holds a scan, a count gains little.** On the lab both a rows scan and a count of archived
   rows took the 970 EVOs' whole share of device time. A count ran at 1.53 times the rate on `Big`, from larger reads
-  and europa's pages, and at 1.02 times on `Keyword`'s small records ([on the lab](#on-the-lab)).
+  and europa's pages, and at 1.02 times on `Keyword`'s small records ([on the lab](#on-the-lab)). Since O185 that
+  holds of a sorted table's count alone, such as `Keyword`'s: an unsorted table's reads only its maps, and `Big`'s
+  ran 7.74 times as fast again.
 - ~~**A resident partition is still copied on the loop to be counted.** A count's resident pages pay the encode steps a
   page of rows does
   ([O184](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)).~~
@@ -331,6 +338,13 @@ shards placed on cpus 8 and 9 (2026-12-02):
 - every other way, and every archived one, was within its ranges
   ([the figures](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)). **Archived, the
 scan class's pace through the device binds both**, about 27 MB a second at the defaults, and an aggregate saves 4%.
+~~A count of archived rows reads them all.~~ **Since O185** a count of an unsorted table reads none of its archived
+records. Four rounds a side against the commit before, as O184's (2026-12-02):
+- an archived count of 200,000 sales took 0.064 s [0.063, 0.064] against 2.561 [2.554, 2.567], as fast as a
+  resident one;
+- its archive reads a run fell from 61,060 to none, its map reads and pages unmoved;
+- a filter's count, two sums, a rows scan and the sorted table's count were within their ranges
+  ([the figures](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
 
 ### The reference cell on titan
 
@@ -388,6 +402,17 @@ Over `Keyword` the share binds harder. Titan's reads of its small records cost a
 Big's 3.3 to 3.9. So 75 ms of device time buys about 2.3 MiB a second, and a count gains nothing.
 
 In process, where nothing paces a resident scan, a count was 1.45 times as fast. Archived, it was within 4%, as here.
+
+**Since [O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)** a count
+of `Big` reads none of its records, each archived partition's one row taken from its index entry. The same harness,
+both sides counting, the commit before against O185, eight side-rounds (2026-12-02,
+[the record](../../../shoal-spike-scan/results/o185/README.md)):
+- `Big` alone was counted at 836,600 partitions a second against 108,050, 7.74 times. The 970 EVOs' share no longer
+  held it: the Zen1 hosts read their maps alone, and europa answered 0.73 of the pages.
+- The whole count beside the cell took 9.75 s against 47.05, and every node's cpu a 1,000 partitions fell to 0.15.
+- The cell kept its budget, its read p99 3.10 ms against 3.32.
+- `Keyword`'s sorted count was unmoved, as O185 leaves it
+  ([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
 
 The predictions, held or missed on these figures:
 

@@ -2139,7 +2139,16 @@ LAB=target/lab/o185-ab BUILD=$PWD/target/lab/o185-ab/wt-after sh shoal-spike-sca
 QUICK=1 BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o185-ab/wt-before AB_B=$PWD/target/lab/o185-ab/wt-after \
     AB_A_BENCH="--scan-path count" AB_B_BENCH="--scan-path count" BUILD=$PWD/target/lab/o185-ab/wt-after \
     LAB=target/lab/o185-quick OUT=target/lab/o185-quick/out sh shoal-spike-scan/results/m23-lab.sh start
+LAB=target/lab/o185 BUILD=$PWD/target/lab/o185-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh snapshot
+BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o185-ab/wt-before AB_B=$PWD/target/lab/o185-ab/wt-after \
+    AB_A_BENCH="--scan-path count" AB_B_BENCH="--scan-path count" BUILD=$PWD/target/lab/o185-ab/wt-after \
+    LAB=target/lab/o185 OUT=../shoal-benchmarks/shoal-spike-scan/results/o185 sh shoal-spike-scan/results/m23-lab.sh start
+LAB=target/lab/o185 OUT=../shoal-benchmarks/shoal-spike-scan/results/o185 BUILD=$PWD/target/lab/o185-ab/wt-after \
+    sh shoal-spike-scan/results/m23-lab.sh fetch
+LAB=target/lab/o185 BUILD=$PWD/target/lab/o185-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh verify
 python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o185/m23 > shoal-spike-scan/results/o185/report.md
+# the in-process rounds (target/lab/o185-ab/inproc.sh, kept beside its runs in ../shoal-benchmarks) read side by side
+python3 -I shoal-spike-scan/results/o185/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o185/inproc > shoal-spike-scan/results/o185/inproc-report.md
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row
