@@ -111,7 +111,9 @@ objects never holds its shard for the entries it drops. Entries gather into chun
 drawn from the scan budget before it is made and placed into the body as a chunk of rows is (`RowsBody::place`, split
 out of the rows encoder for both). So a shed chunk cuts the body back to its last whole row as
 [item 389](../appendix/resolved/rows-page-shed-answers-what-it-covered.md) has it, and the answer is streamed, paced
-and held to its connection's place unchanged.
+and held to its connection's place unchanged. A listing keeps its marks at chunk ends, where a page of a table's rows
+marks a partition inside a chunk too since [O183](../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs): a
+listing's row holds one entry but for paths that collide, so a chunk of its ends at a row's end nearly always.
 
 **Counted beside scans:** `ScanPageFigures::listings`, the pages answered of a listing, and `entries_listed`, the
 entries they handed out, both among `in_rows` and `rows`. A build before them reads them as zero.

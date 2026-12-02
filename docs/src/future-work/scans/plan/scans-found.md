@@ -830,11 +830,18 @@ nodes:
       details: "Decided with the user (2026-11-30), by a rule written before the rounds. On titan's node, six rounds: a scan alone as fast at one stream a shard as at two, the cell beside it no worse by a disjoint range, its reads leaning higher by their medians. On the lab's cluster, M23's Big rounds, four a side: Big alone 1.26 times as many partitions a second, a whole scan beside the cell 0.66 of the time, the cell unmoved, europa answering 0.62 of the pages rather than 0.43 (carried to O187). The record is `docs/src/future-work/scans/one-stream-a-shard.md`."
   - id: "O183"
     title: "O183 A rows page shed at a chunk cuts back further than it needs"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs"]
     description:
       why: "A page in rows whose chunk is shed cuts back to the last place a chunk ended a partition whole, which for partitions of many rows lags far behind what it handed out."
-      what: "A partition is marked whole at its last row as it is encoded, whatever chunk it ends in, so a shed page gives up only what it must."
+      what: "A partition is marked whole at its last row as it is encoded, whatever chunk it ends in, and a shed makes the placed chunk it ended inside again up to that end, so a shed page gives up only what it must."
+      details: "Decided with the user (2026-12-02): measured in process, not on the lab, since the path gains a copy of a few words a chunk and a mark a partition, never a draw, allocation or wait. The encoder keeps the last placed chunk a partition ended inside, its rows up to that end, until a later mark; a shed makes it again under the chunk's own draws (`RowsBody::cut_inside`, `walk/rows.rs`), and one that would come to more than it drew falls back to the mark before it. A mark inside the shed chunk itself is in no placed chunk. `shoal/tests/rows_page_sheds.rs`: a tablet of four documents of ten 8 KiB lines, refused whole before with a chunk shed, now answers with two whole documents (whole rows, fourth chunk shed) or one, ending at the document its filter left nothing of (projections, third chunk shed). A bucket's listing keeps its chunk-end marks: its rows hold one entry but for paths that collide."
+    acceptance:
+      - integration: { text: "A page in rows shed at a chunk keeps every partition that ended inside a chunk it placed, ending at the last of them by its budget", test: "shoal/tests/rows_page_sheds.rs::a_page_in_rows_shed_at_a_chunk_keeps_every_partition_that_ended_inside_its_chunks", status: met }
+      - integration: { text: "A shed page of projections ends at a partition its filter left nothing of, its body read by the client", test: "shoal/tests/rows_page_sheds.rs::a_shed_page_of_projections_ends_at_a_partition_its_filter_left_nothing_of", status: met }
+      - unit: { text: "A cut inside a chunk keeps its rows to the mark under the chunk's own draws and gives the rest back", test: "shoal-core/src/server/tables/walk/rows.rs::tests::a_cut_inside_a_chunk_keeps_its_rows_to_the_mark_and_gives_the_rest_back", status: met }
+      - unit: { text: "A cut whose chunk's draws cannot hold it falls back to the last whole mark", test: "shoal-core/src/server/tables/walk/rows.rs::tests::a_cut_its_chunks_draw_cannot_hold_falls_back_to_the_last_whole_mark", status: met }
   - id: "O184"
     title: "O184 A count's resident partitions counted without their copy"
     optional: true

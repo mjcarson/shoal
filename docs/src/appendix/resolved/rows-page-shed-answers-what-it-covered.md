@@ -36,9 +36,13 @@ assertion `left == right` failed: the shed page was refused whole: ScanPageFigur
 - **A body knows how far it holds each partition whole.** As it writes a tablet's partitions it marks where
   it stands (`RowsBody::mark_whole`): at the tablet's start, every partition before it whole, and after each
   partition every row of which is in a chunk with none waiting, one whose last chunk ended at its end or whose
-  every row the filter dropped. A partition the page stopped inside is never marked.
+  every row the filter dropped. A partition the page stopped inside is never marked. Since [O183](../optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs) a
+  partition that ended inside a chunk is marked there too (`RowsBody::mark_inside`), and the encoder keeps that
+  chunk's rows up to the mark until a later one.
 - **A shed cuts the body back to its last mark** (`cut_to_whole`): the chunks past it go and their draws are
-  given back to the scan budget at once.
+  given back to the scan budget at once. A mark inside a placed chunk is cut back to by making that chunk again up
+  to it, under the chunk's own draws (`cut_inside`, O183); one inside the shed chunk is in no placed chunk, and
+  the mark before it is cut back to.
 - **The page then ends short there, by its budget.** Its progress is the last partition of the tablet the
   body held whole, or as far as the tablets before it if none was, and the walk's own position inside a
   partition is not handed out. It is refused only when it covered nothing, and its scan asks it again from
@@ -59,9 +63,12 @@ waits again holds the budget longest when it is shortest.
 
 - **A page that covered a key answers with it**, in rows as in partitions; it is refused only if it covered
   nothing.
-- **A body is cut back only to a mark**, and a mark is taken only where every partition before it is whole in
-  the body: never inside a partition, never at one the page stopped inside.
-- **What a cut takes away is given back to the scan budget as it is cut**, its draws dropped with its chunks.
+- **A body is cut back only to a mark**, and a mark is taken only ~~where every partition before it is whole in
+  the body~~ at a partition's end, every partition before it whole in the rows up to it (O183): never inside a
+  partition, never at one the page stopped inside. A mark inside a placed chunk is cut back to only by making that
+  chunk again up to it, within what it drew, never by a draw of its own.
+- **What a cut takes away is given back to the scan budget as it is cut**, its draws dropped with its chunks, and a
+  chunk made again keeps of its draws only what it now holds.
 
 ## Still open
 
@@ -73,6 +80,10 @@ Nothing of this item.
 | --- | --- |
 | `a_page_in_rows_shed_at_a_chunk_answers_what_it_covered` (`shoal/tests/scans.rs`) | The shed page is refused whole and asked again, and no page ends by its budget |
 | `an_answer_that_cannot_be_right_ends_its_scan_by_name` (`shoal/tests/scans.rs`) | A body cut back so that its chunks no longer fill it would be refused by the client, and the node's own check (Resolved #387) |
+| `a_page_in_rows_shed_at_a_chunk_keeps_every_partition_that_ended_inside_its_chunks` (`shoal/tests/rows_page_sheds.rs`) | O183: a page of documents whose ends no chunk's end falls on is refused whole when a chunk sheds, rather than ending at the last document its placed chunks ended |
+| `a_shed_page_of_projections_ends_at_a_partition_its_filter_left_nothing_of` (`shoal/tests/rows_page_sheds.rs`) | O183: the same of projections, a chunk made again from rows built for it, ending at a document the filter left nothing of |
+| `a_cut_inside_a_chunk_keeps_its_rows_to_the_mark_and_gives_the_rest_back` (`shoal-core/src/server/tables/walk/rows.rs`) | O183: a chunk made again keeps more of its draws than it holds, or the chunks after it keep theirs |
+| `a_cut_its_chunks_draw_cannot_hold_falls_back_to_the_last_whole_mark` (`shoal-core/src/server/tables/walk/rows.rs`) | O183: a chunk made again past what it drew is placed anyway, or the cut that follows keeps a draw past the last whole mark |
 
 ## Related
 
@@ -81,3 +92,5 @@ Nothing of this item.
 - [Resolved #387](reached-never-in-a-refused-tablet.md), whose check holds every answer to its page before it
   is sent, a cut one included.
 - [The *After M24* box](../../future-work/scans/whats-left-todo.md#finishing-after-m24), with which it was fixed.
+- [O183](../optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs), which marks a partition that ended inside a chunk, so a shed
+  page gives up only the rows past the last partition its placed chunks ended.

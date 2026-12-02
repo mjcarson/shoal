@@ -121,7 +121,9 @@ short would have to say how far its rows got, which its partitions' position doe
 rows cannot be written is refused whole; one whose chunk the scan budget sheds ends short** since
 [Resolved #389](../appendix/resolved/rows-page-shed-answers-what-it-covered.md): its body marks where it
 holds each partition whole, which says how far its rows got, and a shed cuts it back to the last mark,
-refusing the page only when it covered nothing.
+refusing the page only when it covered nothing. Since [O183](../appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs) a partition
+that ended inside a chunk is marked there too, and a shed makes that chunk again up to its end, so the page gives up
+only the rows past the last partition its placed chunks ended.
 
 ## Alternatives rejected
 

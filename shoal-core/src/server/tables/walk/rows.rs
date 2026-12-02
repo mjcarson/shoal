@@ -20,6 +20,13 @@
 //!
 //! **A row a filter drops is read and never handed out, and counted as read.** A partition whose
 //! every row was dropped is in no chunk.
+//!
+//! **A shed chunk cuts the body back to the last partition its placed chunks ended, wherever it ended**
+//! ([O183](../../../../../docs/src/appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs)).
+//! A partition that ended at a chunk's end marks the body whole there. One that ended inside a placed chunk is cut
+//! back to by making that chunk again from the rows the encoder still holds, up to the partition's end and under the
+//! chunk's own draws, never a draw of its own; one that ended inside the shed chunk is in no chunk placed, and the
+//! mark before it is cut back to.
 
 use std::sync::Arc;
 
@@ -73,6 +80,20 @@ pub struct RowsBody {
     /// Where it stood at the last partition it holds whole, which a page shed part way is cut
     /// back to ([item 389](../../../../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md))
     whole: Whole,
+    /// A partition that ended inside one of its chunks since its last whole mark, which a page shed part way is cut
+    /// back to by making that chunk again up to the partition's end
+    /// ([O183](../../../../../docs/src/appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs))
+    inside: Option<Inside>,
+}
+
+/// A partition that ended inside a chunk a body holds, later than the body's last whole mark
+#[derive(Debug, Clone, Copy)]
+struct Inside {
+    /// The body as it stood before that chunk, which need hold no partition whole, with the partition that ended
+    /// inside the chunk as its key
+    before: Whole,
+    /// How many of the body's draws hold the chunk
+    permits: usize,
 }
 
 /// Where a body stood once every row of every partition so far was in its chunks
@@ -179,13 +200,13 @@ impl RowsBody {
         super::body::range_of(self.heads.into_iter().zip(self.roots), held)
     }
 
-    /// Mark the body as it stands as holding every row of every partition so far
+    /// Where the body stands now
     ///
     /// # Arguments
     ///
     /// * `key` - The last partition of the tablet being written it holds whole, none at its start
-    pub(super) fn mark_whole(&mut self, key: Option<u64>) {
-        self.whole = Whole {
+    fn state(&self, key: Option<u64>) -> Whole {
+        Whole {
             chunks: self.heads.len(),
             drawn: self.drawn.len(),
             len: self.len,
@@ -193,7 +214,49 @@ impl RowsBody {
             partitions: self.partitions,
             last: self.last,
             key,
-        };
+        }
+    }
+
+    /// Mark the body as it stands as holding every row of every partition so far
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The last partition of the tablet being written it holds whole, none at its start
+    pub(super) fn mark_whole(&mut self, key: Option<u64>) {
+        self.whole = self.state(key);
+        // a mark at the body's end is later than any inside a chunk
+        self.inside = None;
+    }
+
+    /// Mark a partition that ended inside the chunk just placed, which a shed is cut back to by making that chunk
+    /// again up to the partition's end
+    /// ([O183](../../../../../docs/src/appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs))
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - The body as it stood before the chunk
+    /// * `key` - The partition that ended inside it
+    fn mark_inside(&mut self, before: Whole, key: u64) {
+        self.inside = Some(Inside {
+            before: Whole { key: Some(key), ..before },
+            permits: self.drawn.len() - before.drawn,
+        });
+    }
+
+    /// Put the body back as it stood at a mark, the chunks past it dropped and their draws given back at once
+    ///
+    /// # Arguments
+    ///
+    /// * `to` - Where it stood
+    fn restore(&mut self, to: Whole) {
+        // the chunks past it go, and their draws with them
+        self.heads.truncate(to.chunks);
+        self.roots.truncate(to.chunks);
+        self.drawn.truncate(to.drawn);
+        self.len = to.len;
+        self.rows = to.rows;
+        self.partitions = to.partitions;
+        self.last = to.last;
     }
 
     /// Cut the body back to the last partition it holds whole, its later chunks dropped and what they
@@ -202,18 +265,64 @@ impl RowsBody {
     /// A page whose chunk the scan budget sheds part way answers with what it covered, as far as
     /// its body holds every row of each partition, rather than being refused whole
     /// ([item 389](../../../../../docs/src/appendix/resolved/rows-page-shed-answers-what-it-covered.md)).
+    /// A partition that ended inside a chunk is held whole only once its encoder has made that chunk again up to
+    /// its end ([`RowsBody::cut_inside`]).
     /// Returns none when the tablet being written had no partition whole.
     pub fn cut_to_whole(&mut self) -> Option<u64> {
         let whole = self.whole;
+        // a partition that ended inside a chunk is not cut back to here, which has no rows to make it again from
+        self.inside = None;
         // the chunks past it go, and their draws with them
-        self.heads.truncate(whole.chunks);
-        self.roots.truncate(whole.chunks);
-        self.drawn.truncate(whole.drawn);
-        self.len = whole.len;
-        self.rows = whole.rows;
-        self.partitions = whole.partitions;
-        self.last = whole.last;
+        self.restore(whole);
         whole.key
+    }
+
+    /// Cut the body back to the partition that ended inside one of its chunks since its last whole mark, that chunk
+    /// made again up to the partition's end and held by what it drew, every chunk after it dropped and what they drew
+    /// given back at once, and mark the body whole there
+    ///
+    /// A shed page then gives up only the rows past the last partition its placed chunks ended, however few chunks
+    /// ended at a partition's end
+    /// ([O183](../../../../../docs/src/appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs)).
+    /// Returns whether it cut the body: not when no partition ended inside a chunk since its last whole mark, nor
+    /// when the chunk made again comes to more than it drew, which [`RowsBody::cut_to_whole`] then cuts back past.
+    ///
+    /// # Arguments
+    ///
+    /// * `chunk` - The chunk made again, its rows up to the partition's end
+    pub(super) fn cut_inside(&mut self, chunk: Chunk<'_>) -> bool {
+        // a partition that ended inside a chunk since the last whole mark
+        let Some(inside) = self.inside else {
+            return false;
+        };
+        let before = inside.before;
+        let draws = before.drawn..before.drawn + inside.permits;
+        // held by what the chunk drew whole, never by a draw of its own: the budget just shed one
+        let held = held_bytes(chunk.root.len() as u64);
+        let Some(drew) = self.drawn.get(draws.clone()).map(|drawn| drawn.iter().map(Permit::bytes).sum::<u64>()) else {
+            return false;
+        };
+        if held > drew {
+            return false;
+        }
+        let Ok(head) = Self::head_of(&chunk) else {
+            return false;
+        };
+        self.inside = None;
+        // the chunk's draws kept, and the body back as it stood before it, every later chunk's draws given back
+        let mut permits: Vec<Permit> = self.drawn.drain(draws).collect();
+        self.restore(before);
+        // what its draws held past what it now comes to given back
+        let mut keep = held;
+        for permit in &mut permits {
+            permit.shrink_to(keep);
+            keep -= permit.bytes();
+        }
+        permits.retain(|permit| permit.bytes() > 0);
+        // placed where it was, and the body whole at the partition's end
+        self.push(head, chunk, permits);
+        self.mark_whole(before.key);
+        true
     }
 
     /// The body copied into one buffer aligned as a client's is, for a reader in this process
@@ -245,6 +354,19 @@ struct Gathering<'a, P: Archive> {
     groups: Vec<RowGroup>,
     /// About the bytes its rows hold where they lie
     bytes: u64,
+    /// Where the last partition that ended inside it ended, which a page shed after it is placed is cut back to (O183)
+    whole: Option<Mark>,
+}
+
+/// Where a partition ended inside a chunk being gathered
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    /// The chunk's rows up to there
+    rows: usize,
+    /// The chunk's groups up to there, which cover exactly those rows: a partition that ended gains no row
+    groups: usize,
+    /// The partition
+    key: u64,
 }
 
 impl<P: Archive> Gathering<'_, P> {
@@ -255,7 +377,37 @@ impl<P: Archive> Gathering<'_, P> {
             scratch: Vec::new(),
             groups: Vec::new(),
             bytes: 0,
+            whole: None,
         }
+    }
+
+    /// Its rows as a get's answer hands them out, each still where its partition holds it or built
+    fn rows(&self) -> Vec<RowRef<'_, P>>
+    where
+        P: ShoalProjection,
+    {
+        self.found
+            .iter()
+            .map(|found| match found {
+                Found::Archived(archived) => RowRef::archived(*archived),
+                Found::Built(at) => RowRef::new(&self.scratch[*at]),
+            })
+            .collect()
+    }
+
+    /// Keep only its rows up to a partition's end, and the projections they name
+    ///
+    /// # Arguments
+    ///
+    /// * `mark` - Where the partition ended
+    fn keep_to(&mut self, mark: Mark) {
+        // its rows and groups up to there
+        self.found.truncate(mark.rows);
+        self.groups.truncate(mark.groups);
+        // a row's projection was built in the order of its rows, so those kept name the first of them
+        let built = self.found.iter().filter(|found| matches!(found, Found::Built(_))).count();
+        self.scratch.truncate(built);
+        self.whole = None;
     }
 }
 
@@ -303,6 +455,8 @@ where
     };
     let filter = spec.filters.as_ref();
     let mut chunk = Gathering::<P>::new();
+    // the chunk placed last that a partition ended inside, kept up to that end so a shed can make it again (O183)
+    let mut marked: Option<Gathering<'_, P>> = None;
     let last_partition = partitions.len().saturating_sub(1);
     // every partition before this tablet's is whole in the body, which a shed is cut back to (item 389)
     body.mark_whole(None);
@@ -353,7 +507,7 @@ where
                 // a step's bytes of rows are a chunk, which ends inside this partition
                 if chunk.bytes >= STEP as u64 {
                     let full = std::mem::replace(&mut chunk, Gathering::new());
-                    if let Err(shed) = flush(full, None, body, budget, steps, given_up).await? {
+                    if let Err(shed) = write_chunk(full, None, &mut marked, body, budget, steps, given_up).await? {
                         return Ok(Err(shed));
                     }
                 }
@@ -363,23 +517,147 @@ where
             let ended = index + 1 == pieces && !(open && at == last_partition);
             if ended && chunk.bytes >= STEP as u64 {
                 let full = std::mem::replace(&mut chunk, Gathering::new());
-                if let Err(shed) = flush(full, Some(key), body, budget, steps, given_up).await? {
+                if let Err(shed) = write_chunk(full, Some(key), &mut marked, body, budget, steps, given_up).await? {
                     return Ok(Err(shed));
                 }
             }
         }
-        // a partition every row of which is in a chunk, none waiting, is whole in the body: one
-        // whose last chunk ended at its end, or whose every row the filter dropped (item 389)
-        if chunk.found.is_empty() && !(open && at == last_partition) {
-            body.mark_whole(Some(key));
+        // a partition the page did not stop inside ends here
+        if !(open && at == last_partition) {
+            if chunk.found.is_empty() {
+                // every row of it is in a chunk, none waiting, so it is whole in the body: one whose last chunk
+                // ended at its end, or whose every row the filter dropped (item 389)
+                body.mark_whole(Some(key));
+                marked = None;
+            } else {
+                // it ended inside the chunk being gathered, and is whole once that chunk is placed (O183)
+                chunk.whole = Some(Mark {
+                    rows: chunk.found.len(),
+                    groups: chunk.groups.len(),
+                    key,
+                });
+            }
         }
     }
     // what is left is the last chunk, which ends its last partition unless the page stopped inside it
     let through = chunk.groups.last().map(|group| group.partition).filter(|_| !open);
-    Ok(flush(chunk, through, body, budget, steps, given_up).await?)
+    write_chunk(chunk, through, &mut marked, body, budget, steps, given_up).await
+}
+
+/// Write a gathered chunk into the page's answer and mark where a partition ended inside it, or, if the scan budget
+/// sheds it, make the chunk placed last that a partition ended inside again up to that end, so the body is cut back
+/// no further than it must
+/// ([O183](../../../../../docs/src/appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs))
+///
+/// A chunk that ends where a partition did leaves the body whole there. One a partition ended inside is kept up to
+/// that end, until a later mark or the page's end, and the body marked inside it.
+///
+/// # Arguments
+///
+/// * `chunk` - The chunk's rows
+/// * `through` - The key the chunk ends, if it ends one
+/// * `kept` - The chunk placed last that a partition ended inside, kept up to that end
+/// * `body` - The page's answer so far
+/// * `budget` - The node's scan budget
+/// * `steps` - The page's steps
+/// * `given_up` - Whether the page's waiter gave it up
+async fn write_chunk<'a, P>(
+    mut chunk: Gathering<'a, P>,
+    through: Option<u64>,
+    kept: &mut Option<Gathering<'a, P>>,
+    body: &mut RowsBody,
+    budget: &Arc<Budget>,
+    steps: &mut Steps,
+    given_up: &dyn Fn() -> bool,
+) -> Result<Result<(), Shed>, ServerError>
+where
+    P: ShoalProjection,
+    for<'r, 'b> GetRows<RowRef<'r, P>>: rkyv::Serialize<
+        Strategy<
+            rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'b>, rkyv::ser::sharing::Share>,
+            rkyv::rancor::Error,
+        >,
+    >,
+{
+    // the body as it stood before the chunk, which a partition that ended inside it is cut back past
+    let before = body.state(None);
+    if let Err(shed) = flush(&chunk, through, body, budget, steps, given_up).await? {
+        // the chunk placed last that a partition ended inside made again up to that end; a partition that ended
+        // inside this one is in no chunk placed, so is not whole
+        if let Some(kept) = kept.as_ref() {
+            remake(kept, body, steps).await;
+        }
+        return Ok(Err(shed));
+    }
+    match chunk.whole {
+        // a chunk that ends where a partition did leaves the body whole there
+        Some(mark) if mark.rows == chunk.found.len() => {
+            body.mark_whole(Some(mark.key));
+            *kept = None;
+        }
+        // one a partition ended inside is kept up to that end, the body marked inside it
+        Some(mark) => {
+            body.mark_inside(before, mark.key);
+            chunk.keep_to(mark);
+            *kept = Some(chunk);
+        }
+        // and one no partition ended inside leaves the last mark, and the chunk it names, as they were
+        None => {}
+    }
+    Ok(Ok(()))
+}
+
+/// Make a placed chunk again up to where a partition ended inside it, and cut the body back to it, held by what the
+/// chunk drew
+/// ([O183](../../../../../docs/src/appendix/optimizations.md#o183-a-page-in-rows-shed-at-a-chunk-cuts-back-further-than-it-needs))
+///
+/// A chunk that cannot be made again within what it drew is left, and [`RowsBody::cut_to_whole`] cuts the body back
+/// to its last whole mark.
+///
+/// # Arguments
+///
+/// * `kept` - The chunk, its rows up to the partition's end
+/// * `body` - The page's answer, marked inside the chunk
+/// * `steps` - The page's steps, which the chunk's work is counted into
+async fn remake<P>(kept: &Gathering<'_, P>, body: &mut RowsBody, steps: &mut Steps)
+where
+    P: ShoalProjection,
+    for<'r, 'b> GetRows<RowRef<'r, P>>: rkyv::Serialize<
+        Strategy<
+            rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'b>, rkyv::ser::sharing::Share>,
+            rkyv::rancor::Error,
+        >,
+    >,
+{
+    // a get's answer of its rows up to the partition's end, as the chunk was first made
+    let got = GetRows {
+        rows: kept.rows(),
+        groups: kept.groups.clone(),
+    };
+    // one that cannot be serialized again is cut back past
+    let Ok(root) = rkyv::to_bytes::<rkyv::rancor::Error>(&got) else {
+        return;
+    };
+    drop(got);
+    let made = root.len();
+    // it ends the last partition it holds rows of
+    let placed = Chunk {
+        root,
+        count: kept.found.len(),
+        groups: &kept.groups,
+        through: kept.groups.last().map(|group| group.partition),
+        kind: ChunkKind::Rows,
+    };
+    if body.cut_inside(placed) {
+        // the chunk's work counted into a step, as every chunk's is
+        body.stepped += made as u64;
+        steps.take(made).await;
+    }
 }
 
 /// Write a gathered chunk into the page's answer: drawn, serialized, its head made, a step taken
+///
+/// The chunk's rows are left to its caller, which keeps them if a partition ended inside it (O183).
 ///
 /// # Arguments
 ///
@@ -390,7 +668,7 @@ where
 /// * `steps` - The page's steps
 /// * `given_up` - Whether the page's waiter gave it up
 async fn flush<P>(
-    chunk: Gathering<'_, P>,
+    chunk: &Gathering<'_, P>,
     through: Option<u64>,
     body: &mut RowsBody,
     budget: &Arc<Budget>,
@@ -424,14 +702,7 @@ where
         Err(shed) => return Ok(Err(shed)),
     };
     // a get's answer of rows that are still where their partitions hold them
-    let rows: Vec<RowRef<'_, P>> = chunk
-        .found
-        .iter()
-        .map(|found| match found {
-            Found::Archived(archived) => RowRef::archived(*archived),
-            Found::Built(at) => RowRef::new(&chunk.scratch[*at]),
-        })
-        .collect();
+    let rows = chunk.rows();
     let count = rows.len();
     let got = GetRows {
         rows,
@@ -501,15 +772,8 @@ impl RowsBody {
         steps: &mut Steps,
         given_up: &dyn Fn() -> bool,
     ) -> Result<Result<(), Shed>, ServerError> {
-        let Chunk {
-            root,
-            count,
-            groups,
-            through,
-            kind,
-        } = chunk;
         // what it drew past what it came to goes back, and what it came to past its draw is drawn
-        let held = held_bytes(root.len() as u64);
+        let held = held_bytes(chunk.root.len() as u64);
         let mut more = None;
         if held > permit.bytes() {
             match budget.draw_until(held - permit.bytes(), DRAW_WAIT, given_up).await {
@@ -519,29 +783,184 @@ impl RowsBody {
         } else {
             permit.shrink_to(held);
         }
-        let length = u32::try_from(root.len())
+        let head = Self::head_of(&chunk)?;
+        let made = chunk.root.len();
+        // pushed behind its head, held by its draws
+        self.push(head, chunk, std::iter::once(permit).chain(more));
+        // the chunk's work counted into a step, which a scan's page yields at
+        self.stepped += made as u64;
+        steps.take(made).await;
+        Ok(Ok(()))
+    }
+
+    /// The head a chunk is placed behind
+    ///
+    /// # Arguments
+    ///
+    /// * `chunk` - The chunk
+    ///
+    /// # Errors
+    ///
+    /// Fails if the chunk's root is past what a chunk can hold.
+    fn head_of(chunk: &Chunk<'_>) -> Result<ChunkHead, ServerError> {
+        // its root's length, which a head names in 32 bits
+        let length = u32::try_from(chunk.root.len())
             .map_err(|_| ServerError::GlommioGeneric("a scan's chunk is past what a chunk can hold".into()))?;
-        let head = ChunkHead {
-            kind,
-            ..ChunkHead::rows(length, u32::try_from(count).unwrap_or(u32::MAX), through)
-        };
+        Ok(ChunkHead {
+            kind: chunk.kind,
+            ..ChunkHead::rows(length, u32::try_from(chunk.count).unwrap_or(u32::MAX), chunk.through)
+        })
+    }
+
+    /// Push a chunk into the body behind its head, held by its draws, its partitions counted once each
+    ///
+    /// # Arguments
+    ///
+    /// * `head` - Its head
+    /// * `chunk` - The chunk
+    /// * `permits` - What holds it of the scan budget
+    fn push(&mut self, head: ChunkHead, chunk: Chunk<'_>, permits: impl IntoIterator<Item = Permit>) {
         // the partitions it hands rows of, one that goes on from the chunk before counted once
-        for group in groups {
+        for group in chunk.groups {
             if self.last != Some(group.partition) {
                 self.partitions += 1;
                 self.last = Some(group.partition);
             }
         }
         self.len += CHUNK_HEAD_LEN as u64 + head.padded();
-        self.rows += count as u64;
+        self.rows += chunk.count as u64;
         self.heads.push(head.encode());
-        self.drawn.push(permit);
-        self.drawn.extend(more);
-        let made = root.len();
-        self.roots.push(root);
-        // the chunk's work counted into a step, which a scan's page yields at
-        self.stepped += made as u64;
-        steps.take(made).await;
-        Ok(Ok(()))
+        self.drawn.extend(permits);
+        self.roots.push(chunk.root);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{held_bytes, Chunk, RowsBody};
+    use crate::server::budget::Budget;
+    use crate::shared::protocol::scan::{padding_of, ChunkKind, CHUNK_HEAD_LEN};
+    use crate::shared::responses::RowGroup;
+    use rkyv::util::AlignedVec;
+    use std::sync::Arc;
+
+    /// A chunk of some bytes of root over some partitions' rows
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Its root's bytes
+    /// * `groups` - The partitions its rows came from, in order
+    /// * `through` - The key it ends, if it ends one
+    fn chunk(bytes: usize, groups: &[RowGroup], through: Option<u64>) -> Chunk<'_> {
+        // a root of so many bytes, which the body never reads
+        let mut root = AlignedVec::new();
+        root.extend_from_slice(&vec![1u8; bytes]);
+        let count = groups.iter().map(|group| group.len as usize).sum();
+        Chunk {
+            root,
+            count,
+            groups,
+            through,
+            kind: ChunkKind::Rows,
+        }
+    }
+
+    /// Place a chunk into a body as a page's encoder would, drawn from a budget for what it holds
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The body
+    /// * `budget` - The budget
+    /// * `chunk` - The chunk
+    fn place(body: &mut RowsBody, budget: &Arc<Budget>, chunk: Chunk<'_>) {
+        // drawn for what it holds, then pushed behind its head
+        let permit = budget.try_draw(held_bytes(chunk.root.len() as u64)).expect("room for the chunk");
+        let head = RowsBody::head_of(&chunk).expect("a chunk's head");
+        body.push(head, chunk, [permit]);
+    }
+
+    /// The bytes a body of chunks of some roots comes to, heads and padding included
+    ///
+    /// # Arguments
+    ///
+    /// * `roots` - Each chunk's root's bytes
+    fn body_len(roots: &[usize]) -> u64 {
+        roots.iter().map(|root| (CHUNK_HEAD_LEN + root + padding_of(*root)) as u64).sum()
+    }
+
+    /// A body of three chunks, the first ending inside partition 1, the second holding its end and the first rows of
+    /// partition 2, and the third more of partition 2; the second's partition marked as ending inside it
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - The budget the chunks are drawn from
+    /// * `first` - The groups of the first chunk
+    fn three_chunks(budget: &Arc<Budget>, first: &[RowGroup]) -> RowsBody {
+        let mut body = RowsBody::default();
+        // the tablet's start, every partition before it whole
+        body.mark_whole(None);
+        place(&mut body, budget, chunk(1000, first, None));
+        // partition 1 ends inside the second chunk
+        let before = body.state(None);
+        let second = [RowGroup { partition: 1, len: 2 }, RowGroup { partition: 2, len: 6 }];
+        place(&mut body, budget, chunk(1000, &second, None));
+        body.mark_inside(before, 1);
+        place(&mut body, budget, chunk(1000, &[RowGroup { partition: 2, len: 8 }], None));
+        body
+    }
+
+    /// A cut inside a chunk keeps the chunk made again up to the partition that ended inside it, under the chunk's own
+    /// draws shrunk to what it now holds, and gives back the chunk after it: the body is whole at that partition, and
+    /// a cut to its whole mark after keeps it so (O183)
+    #[test]
+    fn a_cut_inside_a_chunk_keeps_its_rows_to_the_mark_and_gives_the_rest_back() {
+        let budget = Budget::new("a test's budget", 1 << 20);
+        let mut body = three_chunks(&budget, &[RowGroup { partition: 1, len: 8 }]);
+        assert_eq!((body.chunks(), body.rows(), body.partitions()), (3, 24, 2));
+        // the second chunk made again with its two rows of partition 1, which it ends
+        let groups = [RowGroup { partition: 1, len: 2 }];
+        assert!(body.cut_inside(chunk(300, &groups, Some(1))));
+        // two chunks, ten rows of one partition, and the budget holding exactly them
+        assert_eq!((body.chunks(), body.rows(), body.partitions()), (2, 10, 1));
+        assert_eq!(body.len(), body_len(&[1000, 300]));
+        assert_eq!(budget.used(), held_bytes(1000) + held_bytes(300));
+        assert_eq!(body.drawn(), budget.used());
+        // the body's last whole mark is the partition's end, and a cut to it moves nothing
+        assert_eq!(body.cut_to_whole(), Some(1));
+        assert_eq!((body.chunks(), body.rows(), body.len()), (2, 10, body_len(&[1000, 300])));
+        assert_eq!(budget.used(), held_bytes(1000) + held_bytes(300));
+        // and a cut with no partition ended inside a chunk since cuts nothing
+        assert!(!body.cut_inside(chunk(100, &groups, Some(1))));
+        assert_eq!(body.chunks(), 2);
+        drop(body);
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// A chunk made again that comes to more than the chunk drew is never placed: the cut leaves the body as it was,
+    /// and a cut to its whole mark cuts back to the last partition a chunk ended, every later draw given back (O183)
+    #[test]
+    fn a_cut_its_chunks_draw_cannot_hold_falls_back_to_the_last_whole_mark() {
+        let budget = Budget::new("a test's budget", 1 << 20);
+        let mut body = RowsBody::default();
+        body.mark_whole(None);
+        // partition 0 ends at the first chunk's end, which marks the body whole there
+        place(&mut body, &budget, chunk(500, &[RowGroup { partition: 0, len: 3 }], Some(0)));
+        body.mark_whole(Some(0));
+        // partition 1 ends inside the second chunk
+        let before = body.state(None);
+        let second = [RowGroup { partition: 1, len: 2 }, RowGroup { partition: 2, len: 6 }];
+        place(&mut body, &budget, chunk(1000, &second, None));
+        body.mark_inside(before, 1);
+        place(&mut body, &budget, chunk(1000, &[RowGroup { partition: 2, len: 8 }], None));
+        // made again past what the second chunk drew: refused, nothing moved
+        let groups = [RowGroup { partition: 1, len: 2 }];
+        assert!(!body.cut_inside(chunk(2000, &groups, Some(1))));
+        assert_eq!((body.chunks(), body.rows()), (3, 19));
+        assert_eq!(budget.used(), held_bytes(500) + 2 * held_bytes(1000));
+        // so the cut goes back to partition 0, the first chunk alone held
+        assert_eq!(body.cut_to_whole(), Some(0));
+        assert_eq!((body.chunks(), body.rows(), body.partitions()), (1, 3, 1));
+        assert_eq!(body.len(), body_len(&[500]));
+        assert_eq!(budget.used(), held_bytes(500));
     }
 }
