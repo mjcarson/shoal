@@ -2149,6 +2149,15 @@ LAB=target/lab/o185 BUILD=$PWD/target/lab/o185-ab/wt-after sh shoal-spike-scan/r
 python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o185/m23 > shoal-spike-scan/results/o185/report.md
 # the in-process rounds (target/lab/o185-ab/inproc.sh, kept beside its runs in ../shoal-benchmarks) read side by side
 python3 -I shoal-spike-scan/results/o185/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o185/inproc > shoal-spike-scan/results/o185/inproc-report.md
+# O173 (2026-12-02): each record a page that cuts a sorted partition reads, validated once. Its figures came first: every
+# validation on a walk's path (its looks, its tables' folds, its pages' encoders) is counted on its shard's thread and
+# reported as `ScanFigures::validated` and `validated_bytes`; the predictions are shoal-spike-scan/results/o173/predictions.md.
+# Its measurement in process: a 64 MiB sorted partition cut at every page, archived then resident, in rows and in
+# partitions, a JSON line a run; and F157's harness, placed and with each way's validated bytes a row
+SHOAL_O173_DIR=/optane/o173 SHOAL_O173_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test scan_pages -- --ignored --nocapture --exact what_a_cut_partition_costs
+SHOAL_SCAN_CPU_DIR=/optane/o173 SHOAL_SCAN_CPU_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test scan_cpu -- --ignored --nocapture where_a_scans_cpu_lands
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

@@ -21,7 +21,8 @@ use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::scan::{
     ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, TabletSet, SCAN_MAX_ANSWER_BYTES,
 };
-use shoal::shared::traits::PartitionKeySupport;
+use shoal::shared::protocol::stats::ScanFigures;
+use shoal::shared::traits::{PartitionKeySupport, RkyvSupport};
 use shoal::server::conf::Conf;
 use shoal::shared::partitions::PARTITION_LAYOUT;
 use shoal::shared::protocol::scan::{PageExpect, PartitionPage};
@@ -185,6 +186,10 @@ struct Scan {
     rows: u32,
     /// The bytes a page's answer may reach, or zero for the default
     answer_bytes: u32,
+    /// How its pages are answered: in partitions, or in rows by its spec
+    body: ScanBody,
+    /// What a page in rows asks of each row, archived; empty for a page in partitions
+    spec: Vec<u8>,
 }
 
 /// What one page of a scan came to, as a test reads it
@@ -209,7 +214,22 @@ impl Scan {
             cursors: BTreeMap::new(),
             rows: 0,
             answer_bytes: 0,
+            body: ScanBody::Partitions,
+            spec: Vec::new(),
         }
+    }
+
+    /// The same scan answered in rows by a spec, every row handed out whole
+    /// ([O173](../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - What it asks of each row, archived
+    fn in_rows(mut self, spec: Vec<u8>) -> Self {
+        // a page in rows names no partition layout, and carries its spec
+        self.body = ScanBody::Rows;
+        self.spec = spec;
+        self
     }
 
     /// The frame the scan's next page is asked by: every tablet left, and every cursor
@@ -219,11 +239,11 @@ impl Scan {
             scan: self.id,
             target: self.table.0,
             fingerprint: 0,
-            // these pages are read as the partitions the walk hands out
-            layout: PARTITION_LAYOUT,
+            // a page in partitions is read as the partitions the walk hands out, one in rows names none
+            layout: if self.body == ScanBody::Partitions { PARTITION_LAYOUT } else { 0 },
             kind: ScanTarget::Table,
             level: None,
-            body: ScanBody::Partitions,
+            body: self.body,
             tablet_bits: 12,
             groups: false,
             rows: self.rows,
@@ -234,7 +254,7 @@ impl Scan {
             cursors: self.cursors.values().cloned().collect(),
             floors: Vec::new(),
             terms: Vec::new(),
-            spec: Vec::new(),
+            spec: self.spec.clone(),
         }
     }
 
@@ -266,9 +286,14 @@ impl Scan {
     /// * `asked` - The frame the page was asked by
     /// * `read` - What the node read
     fn took(&mut self, asked: &ScanPage, read: &ScanRead) {
-        // the answer the page is, held to its page as a client holds it
-        let answer = read.answer(asked, 0, 0);
-        assert_eq!(answer.check_against(asked, u64::from(SCAN_MAX_ANSWER_BYTES)), Ok(()));
+        // the answer the page is, held to its page as a client holds it: a body in rows by its
+        // chunks, which may reach twice an answer's bytes, as a client allows it
+        let (chunks, body_len, most) = match read.rows_body.as_ref() {
+            Some(body) => (body.chunks(), body.len(), u64::from(SCAN_MAX_ANSWER_BYTES) * 2),
+            None => (0, 0, u64::from(SCAN_MAX_ANSWER_BYTES)),
+        };
+        let answer = read.answer(asked, chunks, body_len);
+        assert_eq!(answer.check_against(asked, most), Ok(()));
         for tablet in answer.finished(asked).iter() {
             self.unfinished.remove(tablet);
             self.cursors.remove(&tablet);
@@ -1335,6 +1360,186 @@ async fn a_cut_partitions_body_says_more_of_it_is_to_come() -> Result<(), TestEr
     }
     assert!(cut_pages >= 5);
     assert_eq!(handed, (0..BIG_ROWS).collect::<Vec<u64>>());
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// The group a cut partition's measurement scans
+const CUT: u64 = 7373;
+
+/// How many rows that group holds: 64 MiB of rows of about a kibibyte, some 64 records at the
+/// default record bound
+const CUT_ROWS: u64 = 65_536;
+
+/// A row of the measured group, about a kibibyte
+///
+/// # Arguments
+///
+/// * `seq` - The row's place in it
+fn cut_row(seq: u64) -> Entry {
+    Entry {
+        group: CUT,
+        seq,
+        body: format!("{seq:08} {}", "c".repeat(1000)),
+    }
+}
+
+/// What every shard of a node's walk pages did since it started, read through each shard
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn walks(pool: &ShoalPool<PageDb>) -> ScanFigures {
+    // each shard's figures, summed as the control thread sums them
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures = serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// The time on its cpu of every thread of this process the node's executors run on, in
+/// nanoseconds, from each thread's `schedstat`: glommio names them `unnamed-` and a number
+fn shards_cpu() -> u64 {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for task in tasks.flatten() {
+        let path = task.path();
+        // a thread that ended between the listing and the reads is skipped
+        let (Ok(name), Ok(schedstat)) = (
+            std::fs::read_to_string(path.join("comm")),
+            std::fs::read_to_string(path.join("schedstat")),
+        ) else {
+            continue;
+        };
+        if !name.trim().starts_with("unnamed-") {
+            continue;
+        }
+        // its time on its cpu is the first of schedstat's three figures
+        total += schedstat.split_whitespace().next().and_then(|first| first.parse::<u64>().ok()).unwrap_or(0);
+    }
+    total
+}
+
+/// Scan the sorted table whole at a page's default bounds, in partitions or in rows, and say what
+/// the run cost its node, as one JSON line
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `state` - Whether the measured group is read from its archive or resident
+/// * `rows` - Whether its pages are answered in rows rather than in partitions
+/// * `run` - Which run of its way this is
+fn cut_run(pool: &ShoalPool<PageDb>, state: &str, rows: bool, run: usize) -> serde_json::Value {
+    let mut scan = Scan::of("Entry");
+    if rows {
+        scan = scan.in_rows(RkyvSupport::serialize(&EntryScan::new().spec()).expect("a spec archives").to_vec());
+    }
+    let before = walks(pool);
+    let cpu_before = shards_cpu();
+    let started = Instant::now();
+    // every page asked and taken, as a client's driver takes it
+    let (mut handed, mut pages, mut cut, mut from_archives, mut from_memory) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    while !scan.done() {
+        let paged = scan.page(pool);
+        handed += paged.read.rows;
+        pages += 1;
+        cut += u64::from(!paged.read.position.is_empty());
+        from_archives += paged.read.from_archives;
+        from_memory += paged.read.from_memory;
+        assert!(pages < 100_000, "the scan never ended");
+    }
+    let took = started.elapsed();
+    let cpu = shards_cpu().saturating_sub(cpu_before);
+    let after = walks(pool);
+    assert_eq!(handed, CUT_ROWS, "{state} rows={rows} handed out {handed} rows");
+    // the scan class's own figures, the later less the earlier
+    let (was, now) = (&before.scan, &after.scan);
+    let merge_polls: [u64; 3] = [0, 1, 2].map(|at| now.polls.merges.past[at] - was.polls.merges.past[at]);
+    let task_polls: [u64; 3] = [0, 1, 2].map(|at| now.polls.tasks.past[at] - was.polls.tasks.past[at]);
+    serde_json::json!({
+        "state": state,
+        "body": if rows { "rows" } else { "partitions" },
+        "run": run,
+        "seconds": took.as_secs_f64(),
+        "rows": handed,
+        "pages": pages,
+        "cut_pages": cut,
+        "from_archives": from_archives,
+        "from_memory": from_memory,
+        "shards_cpu_ns": cpu,
+        "merge_cpu_ns": now.merge_cpu_ns - was.merge_cpu_ns,
+        "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+        "validated": after.validated - before.validated,
+        "validated_bytes": after.validated_bytes - before.validated_bytes,
+        "reads": now.reads - was.reads,
+        "encodes": now.encodes.all.steps - was.encodes.all.steps,
+        "merge_polls_past": merge_polls,
+        "task_polls_past": task_polls,
+        "merge_poll_longest_us": now.polls.merges.longest_us,
+        "task_poll_longest_us": now.polls.tasks.longest_us,
+    })
+}
+
+/// What a sorted partition far past a page costs its node when every page cuts it: 64 MiB of rows of
+/// about a kibibyte at the default record bound, scanned whole at a page's default bounds in rows and
+/// in partitions, first from its archive and then resident as its archive's records once a get has
+/// loaded it. Each run's wall time, its node's shard threads' cpu, its pages' merges' and tasks'
+/// cpu and long polls, and the records validated on its walks' path, three runs a way, a JSON line
+/// each
+/// ([O173](../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)).
+/// A measurement, not a check: run it on a quiet host in release, its storage on a filesystem that
+/// reads directly, its shard placed by the physical cores it keeps off
+///
+/// `SHOAL_O173_DIR=/optane/o173 SHOAL_O173_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_pages -- --ignored --nocapture --exact what_a_cut_partition_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a cut partition costs, printed rather than judged"]
+async fn what_a_cut_partition_costs() -> Result<(), TestError> {
+    let _turn = turn();
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_O173_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // one shard with room for the group resident, placed by the physical cores it keeps off: a
+    // taskset places only the client's threads
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.resources.memory = 2 << 30;
+    conf.resources.exclude_cores = std::env::var("SHOAL_O173_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    insert_entries(&client, &(0..CUT_ROWS).map(cut_row).collect::<Vec<Entry>>()).await?;
+    // a start replays what its logs still held over the archive of what they had compacted and
+    // compacts them; after a second, nothing is replayed and the group is archived alone
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    for state in ["archived", "resident"] {
+        // resident: a get loads the group as its archive's records, each validated once as it loads
+        if state == "resident" {
+            let got = client.send_one(EntryGet::new(vec![CUT])).await?;
+            assert!(got.error().is_none(), "the get of the measured group failed");
+        }
+        for rows in [true, false] {
+            for run in 0..3 {
+                println!("{}", cut_run(&pool, state, rows, run));
+            }
+        }
+    }
     pool.exit()?;
     drop(client);
     Ok(())

@@ -26,7 +26,7 @@ use crate::server::messages::{Answer, LoadedPartition, QueryMetadata, SealReply,
 use crate::server::replication::digest::{hash_partition, PartitionDigest, PendingDigest};
 use crate::server::replication::{CommandResult, ResultKind};
 use crate::server::stage_profile::{StageOp, StageStamps};
-use crate::server::tables::partitions::{RecordBytes, SortedPartition};
+use crate::server::tables::partitions::{count_walk_validated, RecordBytes, SortedPartition};
 use crate::server::tables::storage::fs::{ChainRead, MAX_BASE_RECORDS};
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
@@ -445,6 +445,8 @@ where
         let own = match &part.rows {
             Some(bytes) => {
                 let own = <SortedPartition<R> as RkyvSupport>::access(bytes)?;
+                // counted as a record validated on a walk's path (O173)
+                count_walk_validated(bytes.len());
                 let rows: Box<dyn Iterator<Item = ArchivedEntry<'p, R>> + 'p> = Box::new(own.rows.iter());
                 Some(rows.peekable())
             }
@@ -3434,6 +3436,8 @@ where
             for record in fragments {
                 let len = record.len();
                 fragments_held.push(ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(record).map_err(named)?);
+                // counted as a record validated on a walk's path (O173)
+                count_walk_validated(len);
                 steps.take(len).await;
             }
             let mut fragment_rows: Vec<ArchivedRows<'_, R>> = fragments_held.iter().map(archived_rows).collect();
@@ -3451,6 +3455,8 @@ where
                     Some(bytes) => {
                         let len = bytes.len();
                         let record = ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(bytes).map_err(named)?;
+                        // counted as a record validated on a walk's path (O173)
+                        count_walk_validated(len);
                         steps.take(len).await;
                         Some(record)
                     }
@@ -3581,6 +3587,8 @@ where
             ))
         };
         let access = <SortedPartition<R> as RkyvSupport>::access(record).map_err(named)?;
+        // counted as a record validated on a walk's path (O173)
+        count_walk_validated(record.len());
         let after = match after {
             Some(bytes) => Some(<R::Sort as RkyvSupport>::access(bytes).map_err(named)?),
             None => None,
@@ -3644,6 +3652,8 @@ where
             ))
         };
         let access = <SortedPartition<R> as RkyvSupport>::access(record).map_err(named)?;
+        // counted as a record validated on a walk's path (O173)
+        count_walk_validated(record.len());
         // its first and last keys, a tombstone's as a row's
         let mut rows = access.rows.iter();
         let Some((first, _)) = rows.next() else {
@@ -3687,6 +3697,8 @@ where
             // unless it holds a tombstone
             (Some(archived), None) => {
                 let access = <SortedPartition<R> as RkyvSupport>::access(archived).map_err(named)?;
+                // counted as a record validated on a walk's path (O173)
+                count_walk_validated(archived.len());
                 let live = access.live_row_values().count();
                 if live == 0 {
                     return Ok(None);
@@ -3702,9 +3714,12 @@ where
             // the resident rows, over the archived ones if there are any
             (archived, Some(resident)) => {
                 let access = <SortedPartition<R> as RkyvSupport>::access(resident).map_err(named)?;
+                // counted as a record validated on a walk's path (O173)
+                count_walk_validated(resident.len());
                 let mut partition = SortedPartition::<R>::deserialize(access).map_err(named)?;
                 if let Some(archived) = archived {
                     let disk = <SortedPartition<R> as RkyvSupport>::access(archived).map_err(named)?;
+                    count_walk_validated(archived.len());
                     partition.merge_from_disk(SortedPartition::<R>::deserialize(disk).map_err(named)?);
                 }
                 partition

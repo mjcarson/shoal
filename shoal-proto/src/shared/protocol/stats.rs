@@ -2121,6 +2121,12 @@ pub struct ScanFigures {
     pub link_paced: u64,
     /// The times a connection's pace was set, every link's summed
     pub link_rates_set: u64,
+    /// The partition records validated on a walk's path since the node started, every shard's
+    /// summed: its walks' looks at a record, their tables' folds and their pages' encoders'
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    pub validated: u64,
+    /// The bytes of those records, each validation's counted (O173)
+    pub validated_bytes: u64,
 }
 
 /// The pages of clients' scans a node answered, which its figures carry beside its walk classes
@@ -2278,6 +2284,9 @@ impl ScanFigures {
         self.link_streaming = self.link_streaming.max(other.link_streaming);
         self.link_paced = self.link_paced.max(other.link_paced);
         self.link_rates_set = self.link_rates_set.max(other.link_rates_set);
+        // and the records each shard validated on its walks' path, its own (O173)
+        self.validated += other.validated;
+        self.validated_bytes += other.validated_bytes;
     }
 
     /// Whether the node walked nothing and its scans read nothing

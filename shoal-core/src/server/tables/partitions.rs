@@ -249,6 +249,37 @@ impl std::fmt::Debug for RecordBytes {
 // buffer only through `&mut self` too. Which arm a value is never changes.
 unsafe impl StableBytes for RecordBytes {}
 
+thread_local! {
+    /// The partition records this thread validated on a walk's path since it started, and their
+    /// bytes: its walks' looks, their tables' folds and its pages' encoders'
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    ///
+    /// A shard's walks and its pages' tasks all run on its executor's thread, so this is the shard's.
+    static WALK_VALIDATED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Count one partition record validated on a walk's path, which its shard's scan figures report
+/// (O173)
+///
+/// # Arguments
+///
+/// * `bytes` - The record's length
+pub fn count_walk_validated(bytes: usize) {
+    // one more record, and its bytes
+    WALK_VALIDATED.with(|validated| {
+        let (records, total) = validated.get();
+        validated.set((records + 1, total.saturating_add(bytes as u64)));
+    });
+}
+
+/// The partition records this thread validated on a walk's path since it started, and their bytes
+/// (O173)
+#[must_use]
+pub fn walk_validated() -> (u64, u64) {
+    // the thread's own count, as its shard reports it
+    WALK_VALIDATED.with(std::cell::Cell::get)
+}
+
 /// A partition read for a get, as the table holds it
 /// ([F133](../../../../docs/src/features/bounded-records.md))
 #[derive(Debug, Clone)]

@@ -2797,6 +2797,8 @@ where
                 "walked partition {key:016x} does not validate: {error}"
             ))
         })?;
+        // counted as a record validated on a walk's path (O173)
+        crate::server::tables::partitions::count_walk_validated(bytes.len());
         match &partition.row {
             // a resident copy handed in is copied, and an archived record is handed out as it lies
             ArchivedMaybeRow::Row(_) if resident.is_some() => Ok(Some(Folded::Made(1, aligned(bytes)))),

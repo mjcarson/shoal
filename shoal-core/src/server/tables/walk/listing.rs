@@ -110,6 +110,8 @@ where
             // the piece as the table's archived partition, validated where it lies
             let archived = rkyv::access::<<M::ObjectMeta as PartitionedRow>::Partition, rkyv::rancor::Error>(piece)
                 .map_err(|error| named(key, error))?;
+            // counted as a record validated on a walk's path (O173)
+            crate::server::tables::partitions::count_walk_validated(piece.len());
             // about what reading one of its entries took, which the page's steps count
             let entries: usize = archived
                 .live_values()

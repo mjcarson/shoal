@@ -146,6 +146,9 @@ struct Cost {
     task_ns: u64,
     /// Everything the node's shards' threads spent on their cpus across the run
     threads_ns: u64,
+    /// The bytes of the records validated on its walks' path, every validation's counted
+    /// ([O173](../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    validated_bytes: u64,
 }
 
 impl Cost {
@@ -165,6 +168,7 @@ impl Cost {
             merge_ns: after.scan.merge_cpu_ns - before.scan.merge_cpu_ns,
             task_ns: after.scan.task_cpu_ns - before.scan.task_cpu_ns,
             threads_ns: 0,
+            validated_bytes: after.validated_bytes - before.validated_bytes,
         }
     }
 }
@@ -297,12 +301,13 @@ fn print_way(state: &str, way: &str, rows: u64, cost: &Cost) {
     #[allow(clippy::cast_precision_loss)]
     let rate = rows as f64 / cost.took.as_secs_f64();
     println!(
-        "| {state} | {way} | {:.3} | {rate:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {share:.0}% |",
+        "| {state} | {way} | {:.3} | {rate:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {share:.0}% | {:.0} |",
         cost.took.as_secs_f64(),
         per_row(cost.steps_ns),
         per_row(cost.merge_ns),
         per_row(cost.task_ns),
         per_row(cost.threads_ns),
+        per_row(cost.validated_bytes),
     );
 }
 
@@ -321,9 +326,11 @@ async fn start(conf: Conf) -> Result<(Shoal<ExecDbClient>, ShoalPool<ExecDb>), T
 /// scan queues, and the pages' tasks, whose work on each row is what a scan executor would take off
 /// the shards (X42), and every thread's own time on its cpu beside them, which says what the counted
 /// parts leave out. A measurement, not a check: run it on a quiet host in release, its storage on a
-/// filesystem that reads directly
+/// filesystem that reads directly, its shards placed by the physical cores they keep off; and since
+/// [O173](../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)
+/// the bytes each way validated a row
 ///
-/// `SHOAL_SCAN_CPU_DIR=/optane/f157 taskset -c 12-15 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture where_a_scans_cpu_lands`
+/// `SHOAL_SCAN_CPU_DIR=/optane/f157 SHOAL_SCAN_CPU_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture where_a_scans_cpu_lands`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement of where a scan's cpu lands, printed rather than judged"]
 async fn where_a_scans_cpu_lands() -> Result<(), TestError> {
@@ -338,13 +345,17 @@ async fn where_a_scans_cpu_lands() -> Result<(), TestError> {
     let rows: Vec<Item> = (0..200_000).map(item).collect();
     let count = rows.len() as u64;
     println!(
-        "| State | Way | Median seconds | Rows a second | Loop steps, ns a row | Merges, ns a row | Tasks, ns a row | Shards' threads, ns a row | Tasks' share |"
+        "| State | Way | Median seconds | Rows a second | Loop steps, ns a row | Merges, ns a row | Tasks, ns a row | Shards' threads, ns a row | Tasks' share | Validated, bytes a row |"
     );
-    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     // resident: room for every row, so the reads are of memory; archived: a restart that evicts
     // what it archived
     let mut conf = utils::build_config(&temp_dir);
     conf.resources.memory = 2 << 30;
+    // the physical cores its shards keep off, which places them: a taskset places only the client's threads
+    conf.resources.exclude_cores = std::env::var("SHOAL_SCAN_CPU_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
     let (client, pool) = start(conf.clone()).await?;
     insert_items(&client, &rows).await?;
     let mut node = Some((client, pool));

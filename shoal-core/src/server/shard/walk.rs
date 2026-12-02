@@ -1287,6 +1287,12 @@ impl Walks {
                 figures.link_rates_set += link.rates_set();
             }
         }
+        // and the records its walks, their tables and its pages' encoders validated, which this
+        // shard's thread counted
+        // ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+        let (validated, validated_bytes) = crate::server::tables::walk_validated();
+        figures.validated = validated;
+        figures.validated_bytes = validated_bytes;
         figures
     }
 

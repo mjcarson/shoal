@@ -470,6 +470,8 @@ where
         for (index, piece) in partition.pieces().enumerate() {
             // the piece as its table's archived partition, validated where it lies
             let archived = rkyv::access::<R::Partition, rkyv::rancor::Error>(piece).map_err(|error| named(key, error))?;
+            // counted as a record validated on a walk's path (O173)
+            crate::server::tables::partitions::count_walk_validated(piece.len());
             // about what one of its rows holds, which a chunk is filled by
             let live = archived.live_values().count().max(1) as u64;
             let each = (piece.len() as u64 / live).max(1);
