@@ -1088,6 +1088,7 @@ mod tests {
             fields: false,
             keys: None,
             read_on: ReadOn::driver(),
+            counts: false,
         };
         // the view a table's walk takes, its cursors reading the map ahead to the page's high end
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high, None));
@@ -1115,6 +1116,7 @@ mod tests {
             fields: true,
             keys: None,
             read_on: ReadOn::driver(),
+            counts: false,
         };
         // the view a table's walk of fields alone takes
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high, None)).fields_only(true);
@@ -1357,6 +1359,7 @@ mod tests {
             fields: false,
             keys: Some(named.clone()),
             read_on: ReadOn::driver(),
+            counts: false,
         };
         // the view a table's walk of named keys takes, in their order, and a resident tombstone of 40
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk_points(named.sorted().clone())).in_order(named.clone());
@@ -1430,6 +1433,7 @@ mod tests {
                     fields: false,
                     keys: None,
                     read_on: ReadOn::driver(),
+                    counts: false,
                 };
                 let resident: VecDeque<(u64, Captured)> =
                     (1..=3_000u64).map(|key| (key * 10, Captured::Shadow)).collect();
@@ -1830,6 +1834,217 @@ mod tests {
                 .await
                 .expect("a page after a merge");
             assert_eq!(keys_of(&after, |key| if key == 20 { 2 } else { 1 }), vec![10, 20, 30]);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A count's page over the table's archived partitions with some resident partitions counted at its
+    /// capture, at most `max_bytes` of its bounds
+    /// ([O184](../../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map
+    /// * `start` - The first key the page may hand out
+    /// * `resident` - The resident partitions, each counted at its capture, in key order
+    /// * `max_bytes` - The page's bound of bytes
+    /// * `resume` - Where the page goes on inside the partition at `start`, if an earlier page left it there
+    fn count_page_of(
+        map: &Arc<ArchiveMap>,
+        start: u64,
+        resident: VecDeque<(u64, Captured)>,
+        max_bytes: u64,
+        resume: Option<Vec<u8>>,
+    ) -> PendingWalk {
+        let bounds = WalkBounds {
+            tablet: 0,
+            start,
+            high: 1000,
+            limit: 1000,
+            max_bytes,
+            plan: true,
+            cut: true,
+            resume,
+            fields: false,
+            keys: None,
+            read_on: ReadOn::driver(),
+            counts: true,
+        };
+        // the view a table's walk takes, its cursors reading the map ahead to the page's high end
+        let archived = ArchivedWalk::new(map.clone(), map.scan_walk(start, 1000, 1000, None));
+        PendingWalk::new(bounds, 1000, resident, archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
+            .with_sort_keys(unread_sort_keys())
+    }
+
+    /// A table's sort keys that are never read: a page that cuts nothing and goes on inside a partition
+    /// only through a step that finds it deleted reads none
+    fn unread_sort_keys() -> crate::server::tables::walk::SortKeys {
+        use crate::server::tables::walk::{Edge, SortKeys};
+        /// Where a record ends beside a position, never asked
+        fn edge(_key: u64, _record: &[u8], _after: Option<&[u8]>) -> Result<Edge, ServerError> {
+            Err(ServerError::GlommioGeneric("no sort key is read".into()))
+        }
+        /// How two sort keys order, never asked
+        fn order(_key: u64, _first: &[u8], _second: &[u8]) -> Result<std::cmp::Ordering, ServerError> {
+            Err(ServerError::GlommioGeneric("no sort key is compared".into()))
+        }
+        /// A record's first and last sort keys, never asked
+        fn span(_key: u64, _record: &[u8]) -> Result<Option<(AlignedVec, AlignedVec)>, ServerError> {
+            Err(ServerError::GlommioGeneric("no record's span is read".into()))
+        }
+        SortKeys { edge, order, span }
+    }
+
+    /// The keys a page's encode steps were asked for and the sort key each asked from, as its loop saw them
+    type Asked = std::rc::Rc<std::cell::RefCell<Vec<(Vec<u64>, Option<Vec<u8>>)>>>;
+
+    /// A page's way to a loop whose every step finds its partition deleted since its page's capture, and
+    /// keeps what it was asked
+    ///
+    /// # Arguments
+    ///
+    /// * `asked` - Where each step's keys and the sort key it asked from are kept
+    fn deleting_loop(asked: &Asked) -> crate::server::tables::walk::Encoder {
+        use crate::server::tables::walk::{EncodeAsk, Encoder};
+        let seen = asked.clone();
+        Encoder(Box::new(move |ask: EncodeAsk| {
+            // kept, and answered at once with every key it asked deleted
+            seen.borrow_mut().push((ask.keys.clone(), ask.after.as_ref().map(|after| after.to_vec())));
+            let deleted = ask.keys.iter().map(|_| Some(Captured::Shadow)).collect();
+            let _ = ask.reply.send(deleted);
+            Box::pin(async { true })
+        }))
+    }
+
+    /// A count's page hands each partition counted at its capture out by its live rows alone, with no
+    /// bytes, in key order among its archived ones: a whole one over its archived copy, which it hides and
+    /// is never read, and new rows over no archived record, which are the whole partition, none of them
+    /// live handing nothing out. Each stands in the page's bound at its table's count of it, as its encoded
+    /// copy did, so the page ends where a page of rows would; and no encode step is asked, the page having
+    /// no way to one
+    /// ([O184](../../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    #[test]
+    fn a_counted_partition_is_handed_out_by_its_rows_and_hides_its_archive() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // three archived partitions of 4 KiB, 20 among them
+            write(&map, &[(Some(10), 4096), (Some(20), 4096), (Some(30), 4096)], 1).await;
+            // 20 counted whole over its archive, 25 new rows over no archived record, and 27 new rows of
+            // which none lives
+            let resident = || {
+                VecDeque::from([
+                    (20, Captured::Counted { rows: 5, overlay: false, estimate: 3000 }),
+                    (25, Captured::Counted { rows: 3, overlay: true, estimate: 2000 }),
+                    (27, Captured::Counted { rows: 0, overlay: true, estimate: 500 }),
+                ])
+            };
+            // a page with room for everything: every partition in key order, the counted ones by their
+            // rows alone and the archived ones as they lie
+            let page = count_page_of(&map, 0, resident(), 1 << 20, None)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a count's page");
+            let walked: Vec<(u64, u32, usize)> = page
+                .partitions
+                .iter()
+                .map(|partition| (partition.key, partition.rows, partition.bytes.len()))
+                .collect();
+            assert_eq!(walked, vec![(10, 1, 4096), (20, 5, 0), (25, 3, 0), (30, 1, 4096)]);
+            // 20's archive hidden, unread: 10 and 30 a read each, the record between them read by none
+            assert_eq!((page.resident, page.archived, page.reads), (3, 2, 2));
+            // the counted ones stand in its bound at their estimates, and those handed out in its memory,
+            // beside the archived records it read, and nothing was encoded
+            assert_eq!((page.bytes, page.passed), (2 * 4096, 5500));
+            assert_eq!((page.from_archives, page.from_memory), (2 * 4096, 5000));
+            assert_eq!((page.planned, page.encode_steps), (0, 0));
+            assert_eq!(page.next, None);
+            // a page whose bound the counted ones meet ends at 25, as a page of rows would have
+            let bounded = count_page_of(&map, 0, resident(), 4096 + 5000, None)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a bounded count's page");
+            let keys: Vec<u64> = bounded.partitions.iter().map(|partition| partition.key).collect();
+            assert_eq!(keys, vec![10, 20, 25]);
+            assert_eq!(bounded.next, Some(25));
+            // and one that has covered 10 has no room for 20's estimate, so it ends before it
+            let short = count_page_of(&map, 0, resident(), 4096 + 1000, None)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a short count's page");
+            let keys: Vec<u64> = short.partitions.iter().map(|partition| partition.key).collect();
+            assert_eq!(keys, vec![10]);
+            assert!(short.full, "the page ended for want of room for 20");
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A partition counted at its capture that its page goes on inside, past a position an earlier page
+    /// left in it, is planned and asked of an encode step from the position, never counted whole again
+    /// ([O184](../../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    #[test]
+    fn a_counted_partition_a_page_goes_on_inside_is_planned_again() {
+        use crate::server::tables::walk::Position;
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // an earlier page left partition 20 at a sort key, which this page's capture counted whole,
+            // with 25 after it
+            let mut sort = AlignedVec::new();
+            sort.extend_from_slice(&[7u8; 8]);
+            let position = Position { sort, hint: 0, stamp: 0 }.encode();
+            let resident = VecDeque::from([
+                (20, Captured::Counted { rows: 9, overlay: false, estimate: 3000 }),
+                (25, Captured::Counted { rows: 3, overlay: false, estimate: 2000 }),
+            ]);
+            let mut walk = count_page_of(&map, 20, resident, 1 << 20, Some(position));
+            // a loop whose steps find the partition deleted since
+            let asked = Asked::default();
+            walk.set_encoder(deleting_loop(&asked));
+            let page = walk.finish(Steps::yielding(), None, None).await.expect("a count's page");
+            // 20 planned and asked of a step from its position alone, which found nothing of it left
+            assert_eq!(asked.borrow().clone(), vec![(vec![20], Some(vec![7u8; 8]))]);
+            assert_eq!(page.planned, 1);
+            // so only 25 is counted
+            let walked: Vec<(u64, u32)> = page.partitions.iter().map(|partition| (partition.key, partition.rows)).collect();
+            assert_eq!(walked, vec![(25, 3)]);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// New rows a count's capture counted over an archive whose record the page's view holds are planned
+    /// and asked of an encode step, to be folded over their archive as a page of rows's are, never handed
+    /// out by their own count; and their step takes the counted overlays after them as it takes planned
+    /// ones, so a count's overlays take no more steps than a page of rows's, but new rows over no archived
+    /// record are their count whatever a step took of them
+    /// ([O184](../../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    #[test]
+    fn a_counted_overlay_over_an_archived_record_is_planned_again() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // two archived partitions, 10 and 20
+            write(&map, &[(Some(10), 4096), (Some(20), 4096)], 1).await;
+            // new rows counted over 20's archived record, and over no record at 25
+            let resident = VecDeque::from([
+                (20, Captured::Counted { rows: 4, overlay: true, estimate: 1000 }),
+                (25, Captured::Counted { rows: 2, overlay: true, estimate: 1000 }),
+            ]);
+            let mut walk = count_page_of(&map, 0, resident, 1 << 20, None);
+            // a loop whose steps find the partition deleted since
+            let asked = Asked::default();
+            walk.set_encoder(deleting_loop(&asked));
+            let page = walk.finish(Steps::yielding(), None, None).await.expect("a count's page");
+            // 20 planned and asked of a step from its first row, which took 25's rows beside it as it
+            // takes a planned overlay's, and found both deleted
+            assert_eq!(asked.borrow().clone(), vec![(vec![20, 25], None)]);
+            assert_eq!((page.planned, page.encode_steps), (1, 1));
+            // so 10 as it lies and 25 by its count, the step's answer for it let go
+            let walked: Vec<(u64, u32)> = page.partitions.iter().map(|partition| (partition.key, partition.rows)).collect();
+            assert_eq!(walked, vec![(10, 1), (25, 2)]);
             map.close_all().await.unwrap();
         });
     }

@@ -10,8 +10,10 @@ use rkyv::{Archive, Deserialize, Serialize};
 use shoal::aggregates::{AggregateKind, Aggregates, AggregateFields, Number, Partial};
 use shoal::client::{Errors, Shoal};
 use shoal::shared::protocol::scan::TokenError;
+use shoal::shared::protocol::stats::ScanFigures;
 use shoal::storage::FileSystem;
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
+use shoal::ShoalPool;
 use shoal_derive::{db, ShoalSortedTable, ShoalUnsortedTable};
 
 mod utils;
@@ -418,6 +420,154 @@ async fn an_aggregate_resumed_or_split_folds_to_the_whole() -> Result<(), TestEr
     Ok(())
 }
 
+/// How many rows a scan of every reading hands out
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn readings_scanned(client: &Shoal<TallyDbClient>) -> Result<u64, TestError> {
+    let mut scan = client.scan(ReadingScan::new()).start().await?;
+    let mut rows = 0;
+    while let Some(page) = scan.next_page().await {
+        rows += page?.len() as u64;
+    }
+    Ok(rows)
+}
+
+/// A count of every reading, its pages bounded by some work
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `work` - Each page's bound of work, none for the default
+async fn readings_counted(client: &Shoal<TallyDbClient>, work: Option<u32>) -> Result<u64, TestError> {
+    let mut count = client.aggregate(ReadingScan::new(), Aggregates::new());
+    if let Some(work) = work {
+        count = count.page(0, 0, work);
+    }
+    Ok(count.start().await?.total().await?.rows)
+}
+
+/// The encode steps a node's scans asked of its shards' loops between two readings of its walk figures
+///
+/// # Arguments
+///
+/// * `before` - The figures before
+/// * `pool` - The node, read again now
+fn encodes_since(before: &ScanFigures, pool: &ShoalPool<TallyDb>) -> u64 {
+    walks(pool).scan.encodes.all.steps - before.scan.encodes.all.steps
+}
+
+/// A count of resident rows comes to every row a scan hands out and takes no encode step: unsorted sales,
+/// a hundred deleted, and sorted partitions of twenty readings, some with rows deleted, each counted at
+/// its page's capture where it lies; and a sorted partition past what a capture counts is planned and
+/// encoded as a page of rows's is, and counted once across pages that go on inside it
+/// ([O184](../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+#[tokio::test]
+async fn a_count_of_resident_partitions_takes_no_encode_step() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<TallyDb>(&temp_dir).await?;
+    // 1,500 sales, the first hundred deleted, every one resident with its tombstones
+    let sales: Vec<Sale> = (0..1500).map(sale).collect();
+    insert_sales(&client, &sales).await?;
+    for id in 0..100 {
+        client.send_one(SaleDelete::new(id)).await?;
+    }
+    // forty sensors of twenty readings, the first five of ten of them deleted
+    let readings: Vec<Reading> = (100..140u64).flat_map(|sensor| (0..20).map(move |at| reading(sensor, at))).collect();
+    insert_readings(&client, &readings).await?;
+    for sensor in 100..110 {
+        for at in 0..5 {
+            client.send_one(ReadingDelete::new(sensor, at)).await?;
+        }
+    }
+    let live_readings = 40 * 20 - 10 * 5;
+    // every count, in pages of the default work and in pages of 16 KiB, before any scan of rows
+    let before = walks(&pool);
+    assert_eq!(total_of(&client, SaleScan::new(), Aggregates::new()).await?.rows, 1400);
+    let small = client
+        .aggregate(SaleScan::new(), Aggregates::new())
+        .page(0, 0, 16 << 10)
+        .start()
+        .await?
+        .total()
+        .await?;
+    assert_eq!(small.rows, 1400, "a count in small pages");
+    assert_eq!(readings_counted(&client, None).await?, live_readings);
+    assert_eq!(readings_counted(&client, Some(16 << 10)).await?, live_readings, "a count in small pages");
+    assert_eq!(encodes_since(&before, &pool), 0, "a count of resident partitions took encode steps");
+    // which is every row a scan hands out
+    assert_eq!(rows_scanned(&client).await?, 1400);
+    assert_eq!(readings_scanned(&client).await?, live_readings);
+    // one sensor of more readings than a capture counts: planned, encoded, and counted once across the
+    // 256 KiB pages that go on inside it
+    let past = shoal::tables::walk::COUNT_ROWS as u64 + 500;
+    let many: Vec<Reading> = (0..past).map(|at| reading(7, at)).collect();
+    insert_readings(&client, &many).await?;
+    let before = walks(&pool);
+    assert_eq!(readings_counted(&client, Some(256 << 10)).await?, live_readings + past);
+    assert!(encodes_since(&before, &pool) > 0, "a partition past what a capture counts was not encoded");
+    assert_eq!(readings_scanned(&client).await?, live_readings + past);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A count over archives after a restart comes to every row a scan hands out: partitions read back by gets,
+/// and new readings over an archived partition, some at sort keys its archive holds, and deletes of
+/// archived rows, an overlay over an archived record planned and encoded over it
+/// ([O184](../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+#[tokio::test]
+async fn a_count_over_archives_counts_overlays_deletes_and_rows_read_back() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    let sales: Vec<Sale> = (0..600).map(sale).collect();
+    insert_sales(&client, &sales).await?;
+    let readings: Vec<Reading> = (100..130u64).flat_map(|sensor| (0..20).map(move |at| reading(sensor, at))).collect();
+    insert_readings(&client, &readings).await?;
+    // archived by the restart, which compacts every log
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    // some of each read back by gets, which hold them as their archives' bytes
+    for id in (0..600).step_by(7) {
+        let answer = client.send_one(SaleGet::new(vec![id])).await?;
+        assert!(answer.error().is_none(), "a get of sale {id} failed");
+    }
+    for sensor in (100..130).step_by(3) {
+        let answer = client.send_one(ReadingGet::new(vec![sensor])).await?;
+        assert!(answer.error().is_none(), "a get of sensor {sensor} failed");
+    }
+    assert_eq!(total_of(&client, SaleScan::new(), Aggregates::new()).await?.rows, 600);
+    assert_eq!(readings_counted(&client, None).await?, 600);
+    assert_eq!((rows_scanned(&client).await?, readings_scanned(&client).await?), (600, 600));
+    // new readings over two archived sensors, half of them at sort keys their archives hold, and archived
+    // rows deleted: a sale, and readings of a third sensor
+    let over: Vec<Reading> = [101u64, 104]
+        .into_iter()
+        .flat_map(|sensor| (10..30).map(move |at| reading(sensor, at)))
+        .collect();
+    insert_readings(&client, &over).await?;
+    for id in [3, 4, 5] {
+        client.send_one(SaleDelete::new(id)).await?;
+    }
+    for at in 0..8 {
+        client.send_one(ReadingDelete::new(110, at)).await?;
+    }
+    // ten new readings each over the two sensors, and eight deleted of the third
+    let live = 600 + 2 * 10 - 8;
+    let before = walks(&pool);
+    assert_eq!(total_of(&client, SaleScan::new(), Aggregates::new()).await?.rows, 597);
+    assert_eq!(readings_counted(&client, None).await?, live);
+    assert!(encodes_since(&before, &pool) > 0, "an overlay was not encoded over its archive");
+    assert_eq!(rows_scanned(&client).await?, 597);
+    assert_eq!(readings_scanned(&client).await?, live);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// An aggregate is answered as partials, so its client refuses a limit and partitions by name before any
 /// page is sent
 #[tokio::test]
@@ -456,12 +606,68 @@ where
     Ok((took[runs / 2], last.0, last.1))
 }
 
+/// What every shard of a node's walk pages did since it started, read through each shard
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn walks(pool: &ShoalPool<TallyDb>) -> ScanFigures {
+    // each shard's figures, summed as the control thread sums them
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's walk figures")).expect("walk figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// What a scan's pages held their shards' loops for between two readings of their figures: encode steps,
+/// captures, the captures' own cpu, and the captures past 100 µs of it
+#[derive(Debug, Clone, Copy)]
+struct LoopSteps {
+    /// The encode steps
+    encodes: u64,
+    /// The captures
+    captures: u64,
+    /// The captures' own cpu, in nanoseconds
+    capture_cpu_ns: u64,
+    /// The captures that held their loop past 100 µs of their own cpu
+    captures_past: u64,
+}
+
+impl LoopSteps {
+    /// The scan class's loop steps between two readings of a node's walk figures
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - The figures before
+    /// * `after` - The figures after
+    fn between(before: &ScanFigures, after: &ScanFigures) -> Self {
+        // the scan class's alone: a count and a scan of rows are both a scan's pages
+        let (was, now) = (&before.scan, &after.scan);
+        LoopSteps {
+            encodes: now.encodes.all.steps - was.encodes.all.steps,
+            captures: now.captures.all.steps - was.captures.all.steps,
+            capture_cpu_ns: now.captures.all.cpu_ns - was.captures.all.cpu_ns,
+            captures_past: now.captures.past_cpu[0] - was.captures.past_cpu[0],
+        }
+    }
+}
+
 /// What an aggregate costs beside a scan of rows of the same table, resident and archived: the wall time of
 /// a scan handing every row out, a count alone, two sums of every row and a count held to a filter, and
-/// what each answered its client (F156). A measurement, not a check: run it on a quiet host in release,
-/// its storage on a filesystem that reads directly
+/// what each answered its client (F156); and since
+/// [O184](../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)
+/// the same of a sorted table of ten rows a partition, a scan of its rows and a count, and the encode steps
+/// and captures each way held its shards' loops for. A measurement, not a check: run it on a quiet host in
+/// release, its storage on a filesystem that reads directly, its shards placed by the physical cores they
+/// keep off
 ///
-/// `SHOAL_AGGREGATE_DIR=/optane/f156 taskset -c 12-15 cargo test --release -p shoal --test scan_aggregates -- --ignored --nocapture what_an_aggregate_costs`
+/// `SHOAL_AGGREGATE_DIR=/optane/f156 SHOAL_AGGREGATE_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_aggregates -- --ignored --nocapture what_an_aggregate_costs`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement of what an aggregate costs, printed rather than judged"]
 async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError> {
@@ -476,13 +682,24 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
     // resident: room for every row, so the first reads are of memory
     let mut conf = utils::build_config(&temp_dir);
     conf.resources.memory = 2 << 30;
+    // the physical cores its shards keep off, which places them: a taskset places only the client's threads
+    conf.resources.exclude_cores = std::env::var("SHOAL_AGGREGATE_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
     let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
     // and archived after a restart that evicts what it archived
     conf.resources.memory = 1;
     let sales: Vec<Sale> = (0..200_000).map(sale).collect();
     insert_sales(&client, &sales).await?;
-    println!("| State | Way | Median seconds | Rows a second | Pages | Answer bytes |");
-    println!("| --- | --- | ---: | ---: | ---: | ---: |");
+    // and 10,000 sensors of ten readings each, a sorted partition of ten rows of about a kibibyte
+    let readings: Vec<Reading> = (0..10_000u64)
+        .flat_map(|sensor| (0..10).map(move |at| reading(sensor, at)))
+        .collect();
+    insert_readings(&client, &readings).await?;
+    println!(
+        "| State | Way | Median seconds | Rows a second | Pages | Answer bytes | Encode steps | Captures | Capture cpu µs | Captures past 100 µs |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     let mut pool = Some(pool);
     let mut client = Some(client);
     for state in ["resident", "archived"] {
@@ -495,8 +712,10 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
             pool = Some(started);
         }
         let client = client.as_ref().expect("a client");
+        let node = pool.as_ref().expect("a node");
         let rows = sales.len() as u64;
         // every row handed out and decoded, as a caller reading the table reads it
+        let before = walks(node);
         let (took, pages, bytes) = timed(3, || async {
             let mut scan = client.scan(SaleScan::new()).start().await?;
             let mut read = 0u64;
@@ -507,7 +726,8 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
             Ok((scan.stats().pages, scan.stats().bytes))
         })
         .await?;
-        print_way(state, "rows", took, rows, pages, bytes);
+        let steps = LoopSteps::between(&before, &walks(node));
+        print_way(state, "rows", took, rows, pages, bytes, steps);
         // aggregates: a count alone, two sums of every row, and a count of a filter's rows
         let filter = SaleFilter {
             region: Some(vec![1]),
@@ -523,6 +743,7 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
             ("count of a filter", SaleScan::new().filters(filter), Aggregates::new()),
         ];
         for (way, scan, asked) in ways {
+            let before = walks(node);
             let (took, pages, bytes) = timed(3, || {
                 let (scan, asked) = (scan.clone(), asked.clone());
                 async move {
@@ -533,8 +754,34 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
                 }
             })
             .await?;
-            print_way(state, way, took, rows, pages, bytes);
+            let steps = LoopSteps::between(&before, &walks(node));
+            print_way(state, way, took, rows, pages, bytes, steps);
         }
+        // the sorted table: every reading handed out, then a count of them
+        let rows = readings.len() as u64;
+        let before = walks(node);
+        let (took, pages, bytes) = timed(3, || async {
+            let mut scan = client.scan(ReadingScan::new()).start().await?;
+            let mut read = 0u64;
+            while let Some(page) = scan.next_page().await {
+                read += page?.len() as u64;
+            }
+            assert_eq!(read, rows);
+            Ok((scan.stats().pages, scan.stats().bytes))
+        })
+        .await?;
+        let steps = LoopSteps::between(&before, &walks(node));
+        print_way(state, "sorted rows", took, rows, pages, bytes, steps);
+        let before = walks(node);
+        let (took, pages, bytes) = timed(3, || async {
+            let mut running = client.aggregate(ReadingScan::new(), Aggregates::new()).start().await?;
+            let total = running.total().await?;
+            assert_eq!(total.rows, rows);
+            Ok((running.stats().pages, running.stats().bytes))
+        })
+        .await?;
+        let steps = LoopSteps::between(&before, &walks(node));
+        print_way(state, "sorted count", took, rows, pages, bytes, steps);
     }
     pool.take().expect("a node").exit()?;
     Ok(())
@@ -550,11 +797,18 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
 /// * `rows` - The rows read
 /// * `pages` - The pages it took
 /// * `bytes` - What its answers' bodies held
-fn print_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages: u64, bytes: u64) {
+/// * `steps` - What its runs held their shards' loops for, every run's together
+fn print_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages: u64, bytes: u64, steps: LoopSteps) {
     #[allow(clippy::cast_precision_loss)]
     let rate = rows as f64 / took.as_secs_f64();
+    // the captures' own cpu each, in microseconds
+    #[allow(clippy::cast_precision_loss)]
+    let capture_us = steps.capture_cpu_ns as f64 / steps.captures.max(1) as f64 / 1_000.0;
     println!(
-        "| {state} | {way} | {:.3} | {rate:.0} | {pages} | {bytes} |",
-        took.as_secs_f64()
+        "| {state} | {way} | {:.3} | {rate:.0} | {pages} | {bytes} | {} | {} | {capture_us:.1} | {} |",
+        took.as_secs_f64(),
+        steps.encodes,
+        steps.captures,
+        steps.captures_past
     );
 }

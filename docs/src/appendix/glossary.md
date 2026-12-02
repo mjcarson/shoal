@@ -617,7 +617,8 @@ link's rate shared out among those streaming one there. Loopback is never paced,
 on the node's own host ([Resolved #423](resolved/own-host-scans-unpaced.md)).
 
 **Step (on a loop)** — What a walk page holds its shard's loop for in one go: its *capture*, its
-tablet's resident keys looked at and its own planned, or an *encode step*, one planned partition
+tablet's resident keys looked at and its own planned (a count's counted where they fit its allowance, since
+[O184](optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)), or an *encode step*, one planned partition
 looked up again and a piece of it taken. W7 fails a scan with a step past 100 µs. Since
 [F130](../features/loop-steps-by-kind.md) a node counts each kind apart, with the thread's *own cpu*
 beside the wall: a step past 100 µs *by the wall alone* had its thread off its cpu for part of it,

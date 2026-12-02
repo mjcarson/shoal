@@ -17,7 +17,9 @@ let total = client
 let total = client.aggregate_text("SCAN COUNT(*), AVG(vote_average) FROM Movie WHERE year = 1979")?.start().await?;
 ```
 
-Resident in process, a count of 200,000 rows took 0.120 s where a scan handing them out took 0.174 s. It took 19
+Resident in process, a count of 200,000 rows took 0.120 s where a scan handing them out took 0.174 s, and since
+[O184](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy) 0.069 s
+against the commit before's 0.116, its resident partitions counted where they lie. It took 19
 pages of no body, where the scan took 202 pages and 73 MB of answers. Archived, the scan class's pace through the
 device bounds both, and the count saved 4%. On the lab's cluster the 970 EVOs' share of device time held both. A count
 of three million archived rows ran at 1.53 times a rows scan's rate, its pages a quarter as many and its nodes' cpu
@@ -123,7 +125,26 @@ row held to the filter where it lies, then counted and folded into every term. E
 the core is offered up after every row held to a filter or folded into a term.
 
 **A count alone reads no row.** With no filter and no term, the count is each partition's live rows as the walk
-counted them, which a page in partitions hands out as its rows too.
+counted them, which a page in partitions hands out as its rows too. Since
+[O184](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy) its
+walk counts a resident partition's live rows at its capture, on the loop, rather than having it encoded in steps
+only to count the copy (`WalkAsk::counts`, `Captured::Counted`). Which resident partitions are counted there:
+- **An unsorted partition, always**: it holds one row.
+- **A sorted one**, loaded or as its archive's bytes, while the capture's rows stay within `COUNT_ROWS` (1,024,
+  tombstones among them). The allowance is read from each partition's length, so the count's hold of its loop is
+  bounded. A sorted partition past what is left is planned and encoded as a page of rows's is.
+
+A sorted partition written before it was read holds only its new rows (`check_disk`), which is every sorted
+partition a write made until a read loads it. Its rows are counted at the capture too, as an overlay. The merge
+hands an overlay out by that count only where the page's view of its archive, taken in the same step, holds no
+record of it: there its new rows are the whole partition. One whose archive holds a record is planned and encoded
+over it, as is a counted partition the page goes on inside, of which only the rows past its position count. An
+encode step takes the counted overlays after its partition as it takes planned ones ([F137](encode-steps-together.md)).
+So a count's overlays take no more steps than a page of rows's did. Where the merge then finds one with no archived
+record, it hands out the count, lets the step's answer go, and gives back what the step drew for it.
+
+A counted partition is handed out by its rows alone, no bytes. Its archive is never read. It stands in the page's
+bounds and work at the size its table counts, as its encoded copy did.
 
 **The answer** carries the partial in its frame, sent whole and never paced, and holds its connection's place until
 it is written. Its pages are counted `in_aggregates`, and as handing no row out.
@@ -176,7 +197,10 @@ least and a greatest of floats skip NaN as `f64::min` and `f64::max` do, and a N
 paced on no link and never held for a client's assembly.
 
 **A count alone reads nothing it does not need.** With no filter and no term, the walk's own count of each
-partition's live rows is the answer. No row is validated, and a page in partitions trusts that count too.
+partition's live rows is the answer. No row is validated, and a page in partitions trusts that count too. Since
+O184 a resident partition's count is taken where it lies, at the page's capture. The other choice was a step that
+counts rather than copies. A count at the capture needs no message, no step and no lookup again. Its cost on the
+loop is bounded by the allowance, and a partition past the allowance keeps the steps it had.
 
 **A wire version.** Activation makes every member answer one, so a cluster in a rolling upgrade never leaves a
 tablet whose voters cannot. A capability alone would leave the client to route around old members, and a tablet held
@@ -207,9 +231,16 @@ the first thing a caller asks.
 - **Where its devices' share holds a scan, a count gains little.** On the lab both a rows scan and a count of archived
   rows took the 970 EVOs' whole share of device time. A count ran at 1.53 times the rate on `Big`, from larger reads
   and europa's pages, and at 1.02 times on `Keyword`'s small records ([on the lab](#on-the-lab)).
-- **A resident partition is still copied on the loop to be counted.** A count's resident pages pay the encode steps a
+- ~~**A resident partition is still copied on the loop to be counted.** A count's resident pages pay the encode steps a
   page of rows does
-  ([O184](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)).
+  ([O184](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)).~~
+  Since O184 a count's resident partitions are counted at their capture, except three kinds:
+  - a sorted partition past what is left of a capture's 1,024 rows;
+  - new rows over an archive that holds a record of their partition;
+  - one the page goes on inside.
+
+  Each of these is still encoded in steps to be counted. The second is any sorted partition written into after it
+  was archived and not read since. Folding it needs its archive.
 - **An archived count reads every record.** No archive keeps a record's row count beside its key
   ([O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
 - **A walk hands a page at most 10,000 partitions**, so a table of small partitions ends a count's walk there and
@@ -234,6 +265,22 @@ the first thing a caller asks.
 - **A field's position is its declaration order**, which the fingerprint pins; a derive that reorders positions
   without moving the fingerprint would fold the wrong field.
 - **A count alone trusts the walk's live-row count**, which must count exactly the rows a page in rows would hand out.
+- **A partition counted at its capture counts what its encode step would have handed out** (O184). Never
+  handed out by its count:
+  - new rows over an archive whose record the page's view holds;
+  - a partition the page goes on inside, past a position.
+
+  Each is planned at the merge. A sorted one past what is left of `COUNT_ROWS` is planned at the capture.
+  Counting a sorted partition costs its loop a step through every row, so its allowance is judged by its length
+  before anything is counted.
+- **An overlay's count is the whole partition only where the page's view of its archive, taken in the same step as
+  the count, holds no record of it**. Its tombstones then shadow nothing, and its live rows are every row.
+- **A counted partition stands in its page's bounds at the size its table counts**, as its encoded copy did, so a
+  count's pages end where they did, and is never cut, since it holds nothing.
+- **Keep a count's branch out of the unsorted capture's closure.** With one inside it, the compiler called the
+  closure out of line for every key. That cost every page's capture, not only a count's, about a third of its own
+  cpu: 8.6 to 9.0 µs a capture against 6.4 to 6.5 on europa. An unsorted count turns its planned partitions into
+  counted ones in a pass after the capture instead (`PersistentUnsortedTable::walk`).
 
 ## Performance
 
@@ -255,7 +302,13 @@ XFS, two shards, every scan setting its default, 200,000 sales of about 365 byte
 | archived | count of a filter | 2.607 | 76,700 | 19 | 0 |
 
 **Resident, a count is 1.45 times as fast** as a scan handing every row out, and two sums or a filter cost what the
-count does. So the fold is not the cost: the walk's copy of each resident partition is (O184). **Archived, the
+count does. So the fold is not the cost: the walk's copy of each resident partition is (O184). **Since O184** a
+count's capture counts its resident partitions where they lie. Four rounds a side against the commit before, the
+shards placed on cpus 8 and 9 (2026-12-02):
+- a resident count took 0.069 s [0.066, 0.072] against 0.116 [0.108, 0.116];
+- it took no encode step against 4,193 a run;
+- every other way, and every archived one, was within its ranges
+  ([the figures](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)). **Archived, the
 scan class's pace through the device binds both**, about 27 MB a second at the defaults, and an aggregate saves 4%.
 
 ### The reference cell on titan
@@ -364,6 +417,11 @@ capture. No scan arm of any round had one.
 | `an_aggregate_page_on_a_connection_not_granted_one_ends_it` (`scan_frames.rs`) | A node serves an aggregate's page on a connection it never granted one |
 | `an_aggregates_answer_holds_its_place_until_it_is_written` (`scan_frames.rs`) | A client that reads nothing queues aggregates' answers without bound |
 | `a_count_and_its_terms_are_every_row_resident_archived_and_overlaid` (`shoal/tests/scan_aggregates.rs`) | A count misses or doubles a row resident, archived or under deletes, or a term is wrong |
+| `a_count_of_resident_partitions_takes_no_encode_step` (`scan_aggregates.rs`) | O184: a count's resident partitions, sorted ones written and never read among them, are encoded in steps again, or a count at the capture misses a tombstone, or a sorted partition past `COUNT_ROWS` is counted whole on the loop or twice across pages |
+| `a_count_over_archives_counts_overlays_deletes_and_rows_read_back` (`scan_aggregates.rs`) | O184: a count at the capture takes an overlay without its archive, or a row read back as its archive's bytes is counted otherwise than a scan hands it out |
+| `a_counted_partition_is_handed_out_by_its_rows_and_hides_its_archive` (`shoal-core` `walk/reads.rs` tests) | O184: a counted partition's archive is read, it stands otherwise in its page's bound, or it is asked of an encode step |
+| `a_counted_partition_a_page_goes_on_inside_is_planned_again` (`walk/reads.rs` tests) | O184: a partition a page goes on inside is counted whole again at its capture |
+| `a_counted_overlay_over_an_archived_record_is_planned_again` (`walk/reads.rs` tests) | O184: new rows over an archived record are handed out by their own count, never folded over the record |
 | `a_nan_makes_a_sum_nan_and_is_skipped_by_a_least_and_a_greatest` (`scan_aggregates.rs`) | A float's NaN is folded otherwise |
 | `a_sorted_partition_split_over_pages_is_counted_once` (`scan_aggregates.rs`) | A partition cut across pages is counted twice or partly |
 | `an_aggregate_resumed_or_split_folds_to_the_whole` (`scan_aggregates.rs`) | A resumed or split aggregate folds to another total, or a token of other terms resumes |

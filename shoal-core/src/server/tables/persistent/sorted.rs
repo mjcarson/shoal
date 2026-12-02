@@ -33,7 +33,7 @@ use crate::server::step_clock::CaptureClock;
 use crate::server::steps::Steps;
 use crate::server::budget::Shed;
 use crate::server::tables::walk::{
-    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded,
+    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded, COUNT_ROWS,
     Edge, FoldRoom, Past, PendingWalk, PieceAsk, SortKeys, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
@@ -3028,6 +3028,8 @@ where
         // its resident partitions in the range, in order, until the page's bounds are met, from where
         // the page before it left the tablet's keys while no key was added since (F150)
         let place = self.partitions.saved_place(bounds.tablet);
+        // the rows a count's capture may still step through on the loop to count its partitions (O184)
+        let mut count_left = COUNT_ROWS;
         let (resident, end, looked_up) = PendingWalk::capture_saving(bounds, place, keys, &mut clock, |key| {
             let Some(entry) = map.and_then(|map| map.get(&key)) else {
                 return Ok(None);
@@ -3037,6 +3039,15 @@ where
             // each encoded later in a step of the loop (M23)
             if bounds.plan {
                 let estimate = entry.size() as u64;
+                // a count's partition is counted where it lies, within its capture's rows, and planned
+                // past them; new rows over an archive are counted as an overlay, which the merge plans
+                // after all where its view holds an archived record of it
+                // ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+                if bounds.counts {
+                    if let Some(counted) = Self::count_resident(entry, estimate, &mut count_left) {
+                        return Ok(Some(counted));
+                    }
+                }
                 return Ok(Some(match entry {
                     MaybeLoaded::Loaded { partition, .. } if partition.check_disk => Captured::Planned {
                         overlay: true,
@@ -3185,6 +3196,58 @@ where
             Self::walk_piece,
             Self::walk_whole,
         )
+    }
+
+    /// Count a resident partition's live rows where it lies, for a count's capture on the loop, within
+    /// what is left of the rows the capture may step through
+    /// ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    ///
+    /// Returns its count, a shadow if it is whole and no row of it lives, or none for a partition with more
+    /// rows than are left, which the capture leaves to be planned and encoded. New rows over an archive are
+    /// counted as an overlay, which the merge hands out by its count only where the page's view holds no
+    /// archived record of it. Its rows are judged by its length before any is counted, so no partition
+    /// holds the loop past the allowance whatever it holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The partition, as the table holds it
+    /// * `estimate` - Its size as the table counts it, which the page's bounds count it by
+    /// * `left` - The rows the capture may still step through, tombstones among them, which this takes
+    ///   a counted partition's from
+    fn count_resident(entry: &MaybeLoaded<SortedPartition<R>>, estimate: u64, left: &mut usize) -> Option<Captured> {
+        // every row it holds, tombstones among them, which counting it steps through
+        let held = match entry {
+            MaybeLoaded::Loaded { partition, .. } => partition.rows.len(),
+            // an archive held in memory, every record's rows
+            MaybeLoaded::Accessible(read) => read.pieces().iter().map(|piece| piece.archived().rows.len()).sum(),
+        };
+        // one past what the capture has left is planned, as a page of rows's is
+        if held > *left {
+            return None;
+        }
+        *left -= held;
+        // its live rows, each record's apart, as a page of rows folds a partition in records
+        let live = match entry {
+            MaybeLoaded::Loaded { partition, .. } => partition.live_row_values().count(),
+            MaybeLoaded::Accessible(read) => read
+                .pieces()
+                .iter()
+                .map(|piece| piece.archived().live_row_values().count())
+                .sum(),
+        };
+        // new rows over an archive not read yet, whose tombstones shadow only the rows they name
+        let overlay = matches!(entry, MaybeLoaded::Loaded { partition, .. } if partition.check_disk);
+        // truncation cannot happen: the allowance bounds a counted partition's rows far below u32
+        #[allow(clippy::cast_possible_truncation)]
+        Some(match (live, overlay) {
+            // a whole partition with no live row hides its archived copy
+            (0, false) => Captured::Shadow,
+            (live, overlay) => Captured::Counted {
+                rows: live as u32,
+                overlay,
+                estimate,
+            },
+        })
     }
 
     /// A planned partition after an encode step's first, taken whole into the room the step has left

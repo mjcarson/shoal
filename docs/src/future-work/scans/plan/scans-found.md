@@ -844,12 +844,22 @@ nodes:
       - unit: { text: "A cut whose chunk's draws cannot hold it falls back to the last whole mark", test: "shoal-core/src/server/tables/walk/rows.rs::tests::a_cut_its_chunks_draw_cannot_hold_falls_back_to_the_last_whole_mark", status: met }
   - id: "O184"
     title: "O184 A count's resident partitions counted without their copy"
+    status: done
     optional: true
     needs: ["F156"]
     docs: ["../../../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy"]
     description:
       why: "A page that counts its rows alone still copies each resident partition off the loop in encode steps, only to count the copy and drop it, which is most of a resident count's cost."
       what: "A count-only page takes each resident partition's live rows from its resident copy at its capture, with no encode step, counting exactly what a page of rows would hand out."
+      details: "Decided with the user (2026-12-02): measured in process, not on the lab, whose counts read archived rows, which O184 leaves alone; and a sorted partition counted at the capture only within an allowance of its rows. A count's walk asks its capture to count (`WalkAsk::counts`). The capture counts a resident partition where it lies (`Captured::Counted`): an unsorted one always, a sorted one while the capture's rows stay within `COUNT_ROWS` (1,024, tombstones among them, judged by its length). A sorted partition written before it was read (`check_disk`) is counted as an overlay, handed out by its count only where the page's view holds no archived record of it; over a record, or where the page goes on inside it, it is planned at the merge and encoded as before, and an encode step batches counted overlays as it batches planned ones (F137). Found on the way: a count's branch inside the unsorted capture's closure had the compiler call it out of line for every key, every page's capture 8.6 to 9.0 µs of its own cpu against 6.4 to 6.5; the unsorted table counts in a pass after its unchanged capture. In process on europa, four rounds a side: a resident count of 200,000 sales 0.069 s against 0.116, no encode step against 4,193 a run, every other way within its ranges."
+    acceptance:
+      - unit: { text: "A count's walk hands out each partition counted at its capture by its rows alone, with no bytes and in key order among archived ones, its archive hidden and never read, its estimate counted toward the page's bound, and no encode step asked", test: "shoal-core/src/server/tables/walk/reads.rs::tests::a_counted_partition_is_handed_out_by_its_rows_and_hides_its_archive", status: met }
+      - unit: { text: "A counted partition the page goes on inside is planned and encoded past its position, never counted whole again", test: "shoal-core/src/server/tables/walk/reads.rs::tests::a_counted_partition_a_page_goes_on_inside_is_planned_again", status: met }
+      - integration: { text: "A count of resident unsorted sales and small sorted partitions comes to every row a scan hands out under deletes and takes no encode step, and a sorted partition past COUNT_ROWS counted across 256 KiB pages is planned, encoded and counted once", test: "shoal/tests/scan_aggregates.rs::a_count_of_resident_partitions_takes_no_encode_step", status: met }
+      - integration: { text: "After a restart, rows read back by gets, new readings over an archived partition (some at existing sort keys) and deletes of archived rows are each counted as a scan hands them out", test: "shoal/tests/scan_aggregates.rs::a_count_over_archives_counts_overlays_deletes_and_rows_read_back", status: met }
+      - performance: { text: "A count of 200,000 resident sales answers faster than at the commit before, below its whole range over four rounds a side: 0.069 s [0.066, 0.072] against 0.116 [0.108, 0.116]", status: met }
+      - unit: { text: "New rows counted over an archived record the page's view holds are planned and folded over it, batched with the counted overlays after them as planned ones are, and new rows over no record are their count", test: "shoal-core/src/server/tables/walk/reads.rs::tests::a_counted_overlay_over_an_archived_record_is_planned_again", status: met }
+      - performance: { text: "Every way of reading the table other than a count, and every archived way, within the commit before's ranges, the captures of a scan of rows unmoved at 6.5 µs", status: met }
   - id: "O185"
     title: "O185 A count from an archive's row counts"
     optional: true

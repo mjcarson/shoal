@@ -153,6 +153,10 @@ pub struct WalkAsk {
     /// reclaimer read, and whose rows reach the object layer only as [`ListedRow`]s
     /// ([F155](../../../../docs/src/features/listing-fields-apart.md))
     pub fields: bool,
+    /// Whether the page counts its rows alone, a scan's aggregate with no filter and no term: its resident
+    /// partitions are counted at its capture where they can be, never encoded only to be counted
+    /// ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    pub counts: bool,
 }
 
 impl WalkAsk {
@@ -178,6 +182,7 @@ impl WalkAsk {
             class: WalkClass::Driver,
             plan: true,
             fields: false,
+            counts: false,
         }
     }
 
@@ -262,6 +267,8 @@ impl WalkAsk {
             plan: true,
             // reading whole records unless it asks for fields alone (F155)
             fields: fields.unwrap_or(false),
+            // an admin walk hands its rows out, and counts none of them alone (O184)
+            counts: false,
         })
     }
 }
@@ -1207,7 +1214,9 @@ impl Walks {
             figures.ended_range += 1;
         } else if page.partitions.len() >= limit {
             figures.ended_limit += 1;
-        } else if page.bytes >= max_bytes {
+        } else if page.bytes.saturating_add(page.passed) >= max_bytes {
+            // the merge's own bound: the bytes it handed out and those it read past or counted at its
+            // capture (item 371, O184)
             figures.ended_bytes += 1;
         } else {
             figures.ended_short += 1;
@@ -2343,6 +2352,8 @@ where
             cut: paged && ask.class == WalkClass::Scan,
             resume: resume.map(<[u8]>::to_vec),
             fields: ask.fields,
+            // only a scan's page over several tablets counts its rows alone, as an aggregate's page asks (O184)
+            counts: ask.counts && paged && ask.class == WalkClass::Scan,
             keys: keys.cloned(),
             // a driver's walk goes on through its tablets in key order, so it reads its map ahead past
             // its tablet; a scan's reads it only as far as its own request does: to its range's last

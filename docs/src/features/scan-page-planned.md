@@ -19,9 +19,18 @@ bytes ([the plan](../future-work/scans/milestones.md#m23-the-walk-rebuilt-for-lo
 
 A scan's page is **planned** (`WalkBounds::plan`): its capture names each resident partition of its
 range by its kind and the size its table counts for it (`Captured::Planned`), copying nothing, and
-takes its archive's view in the same step, as before. A page bounded by a count of partitions selects
-the smallest keys it could hold rather than sorting every resident key of its tablet, and reads no
-further than the last of them, its next page going on from there.
+takes its archive's view in the same step, as before. ~~Every resident partition with a live row is planned.~~
+Since [O184](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)
+a page that counts its rows alone, an aggregate's with no filter and no term, takes some of them by their live rows
+at its capture instead (`Captured::Counted`), and no step encodes those. It counts:
+- an unsorted partition;
+- a sorted one within the capture's `COUNT_ROWS`;
+- new rows over no archived record.
+
+New rows over an archived record, and a partition the page goes on inside, are planned at its merge as here.
+
+A page bounded by a count of partitions selects the smallest keys it could hold rather than sorting every
+resident key of its tablet, and reads no further than the last of them, its next page going on from there.
 
 The page's task, off the loop, reads its archives as it always did (since
 [F125](page-reads-in-runs.md) in runs ahead of its merge, several in flight). When its merge reaches a planned
@@ -86,7 +95,8 @@ too, and only a backup archive's is captured.
 ## Invariants to uphold
 
 - **A planned page copies nothing in its plan**, and every planned partition is encoded in a step over
-  a fresh lookup of its key, never from the plan's view.
+  a fresh lookup of its key, never from the plan's view. A count's partition counted at its capture (O184) is
+  no planned partition: it is the capture's state, as its archive's view is.
 - **An overlay is folded only over an archive state from its step's time or later.**
 - **A step never awaits**: an encode step is a capture, synchronous on the loop.
 - **A page that selected its keys ends at the last of them**, so no resident key past them is skipped

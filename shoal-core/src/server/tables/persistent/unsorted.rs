@@ -2578,7 +2578,7 @@ where
             };
             Ok(Some(captured))
         };
-        let (resident, end, looked_up) = match &bounds.keys {
+        let (mut resident, end, looked_up) = match &bounds.keys {
             // a walk of named keys looks each of them up alone, in the order it names them, never at the
             // tablet's other keys nor at a saved position of them
             // ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
@@ -2590,6 +2590,21 @@ where
                 PendingWalk::capture_saving(bounds, place, keys, &mut clock, capture)?
             }
         };
+        // a count's live partition is its one row, counted where it lies and never encoded: what the
+        // capture planned is taken as counted in a pass of its own, so the capture's own code is every
+        // other page's, which a branch inside it took out of line and slowed by a third
+        // ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+        if bounds.counts {
+            for (_, captured) in resident.iter_mut() {
+                if let Captured::Planned { overlay: false, live: true, estimate } = *captured {
+                    *captured = Captured::Counted {
+                        rows: 1,
+                        overlay: false,
+                        estimate,
+                    };
+                }
+            }
+        }
         // the archive's view of the same range, or of the same named keys in their order, taken with
         // nothing awaited since the capture; a page of fields alone reads a partition's fields record
         // where it has one (F155)

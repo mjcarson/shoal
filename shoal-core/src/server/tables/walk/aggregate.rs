@@ -16,7 +16,11 @@
 //! ([Resolved #382](../../../../../docs/src/appendix/resolved/dropped-rows-stepped.md)).
 //!
 //! **A page that counts alone, with no filter and no term, reads no row**: its count is each partition's live
-//! rows as the walk counted them, which a page in partitions hands out as its rows too.
+//! rows as the walk counted them, which a page in partitions hands out as its rows too. Its walk counts a
+//! resident partition held whole at its capture, where it lies, within the capture's
+//! [`COUNT_ROWS`](super::COUNT_ROWS), and hands it out by its rows alone with no bytes, so such a partition is
+//! only ever folded here
+//! ([O184](../../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)).
 
 use crate::server::steps::Steps;
 use crate::server::ServerError;

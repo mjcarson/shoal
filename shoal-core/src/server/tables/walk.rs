@@ -257,7 +257,20 @@ pub struct WalkBounds {
     /// How far the page's view may read its table's archive map ahead of its range
     /// ([O181](../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
     pub read_on: ReadOn,
+    /// Whether the page counts its rows alone, a scan's aggregate with no filter and no term: a planned
+    /// page's capture counts a resident partition's live rows where it can, within [`COUNT_ROWS`], and
+    /// plans the rest
+    /// ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    pub counts: bool,
 }
+
+/// The most rows, tombstones among them, a count's capture steps through on its loop to count its sorted
+/// partitions' live rows: a partition whose rows do not fit what is left is planned and encoded as a page
+/// of rows's is. Each partition's rows are judged by its length before any is counted, so the capture's
+/// hold of its loop is bounded whatever its partitions hold; an unsorted partition is one row, looked at
+/// already, and never counts against it
+/// ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+pub const COUNT_ROWS: usize = 1_024;
 
 /// How far a walk page's view may read its table's archive map ahead of its own range, into the scans'
 /// cache for the walks after it
@@ -625,6 +638,22 @@ pub enum Captured {
         /// Each record's bytes in sort order, the table's own, which nothing changes
         pieces: Vec<PartitionBytes>,
     },
+    /// A resident partition a count's capture counted where it lies: its live rows, which the count is,
+    /// and nothing copied; handed out by its rows alone, its archive never read. New rows over an archive
+    /// are counted too, and handed out so only where the page's view of the archive, taken in the same
+    /// step, holds no record of it: there they are the whole partition. One whose archive holds a record
+    /// is planned at the merge and encoded over it, as a page of rows's is
+    /// ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    Counted {
+        /// Its live rows: one at least for a whole partition, which would be a shadow with none, and
+        /// any number for new rows over an archive
+        rows: u32,
+        /// Whether its rows are new rows over an archive not read yet, which shadow none of it but the
+        /// rows they hold
+        overlay: bool,
+        /// Its size as the table counts it, which the page's bounds count it by, as a planned one's
+        estimate: u64,
+    },
 }
 
 impl Captured {
@@ -641,6 +670,9 @@ impl Captured {
             // a piece's and a shared partition's are an encode step's, which no page's bounds count
             Captured::Piece { overlay, .. } => !*overlay,
             Captured::Shared { .. } => true,
+            // a counted partition is certain once one of its rows lives, as a planned one is: a whole one
+            // always, or it would be a shadow (O184)
+            Captured::Counted { rows, .. } => *rows > 0,
         }
     }
 
@@ -648,9 +680,9 @@ impl Captured {
     /// partition is estimated to hold
     #[must_use]
     pub fn bound_bytes(&self) -> u64 {
-        // a planned partition by the table's own count of it
+        // a planned partition by the table's own count of it, and a counted one as it would be (O184)
         match self {
-            Captured::Planned { estimate, .. } => *estimate,
+            Captured::Planned { estimate, .. } | Captured::Counted { estimate, .. } => *estimate,
             other => other.bytes(),
         }
     }
@@ -663,8 +695,8 @@ impl Captured {
             Captured::Whole { bytes, .. }
             | Captured::Overlay { bytes, .. }
             | Captured::Piece { bytes, .. } => bytes.len() as u64,
-            // nothing of a shadow, a planned partition or a shared one was copied off the loop
-            Captured::Shadow | Captured::Planned { .. } | Captured::Shared { .. } => 0,
+            // nothing of a shadow, a planned partition, a shared one or a counted one was copied off the loop
+            Captured::Shadow | Captured::Planned { .. } | Captured::Shared { .. } | Captured::Counted { .. } => 0,
         }
     }
 
@@ -676,7 +708,11 @@ impl Captured {
         // a piece counts every row it took, a whole partition its live ones
         match self {
             Captured::Piece { rows, .. } | Captured::Whole { rows, .. } => Some(*rows),
-            Captured::Overlay { .. } | Captured::Shadow | Captured::Planned { .. } | Captured::Shared { .. } => None,
+            Captured::Overlay { .. }
+            | Captured::Shadow
+            | Captured::Planned { .. }
+            | Captured::Shared { .. }
+            | Captured::Counted { .. } => None,
         }
     }
 
@@ -691,7 +727,7 @@ impl Captured {
             Captured::Piece { rows, .. } | Captured::Whole { rows, .. } | Captured::Overlay { rows, .. } => {
                 u64::from(*rows)
             }
-            Captured::Shadow | Captured::Planned { .. } | Captured::Shared { .. } => 0,
+            Captured::Shadow | Captured::Planned { .. } | Captured::Shared { .. } | Captured::Counted { .. } => 0,
         }
     }
 }
@@ -2286,6 +2322,8 @@ fn take_answer(
         Some(Captured::Planned { .. }) => {
             Err(ServerError::GlommioGeneric("a planned partition's step planned it again".into()))
         }
+        // a step copies, and counts nothing: only a count's capture counts (O184)
+        Some(Captured::Counted { .. }) => Err(ServerError::GlommioGeneric("a planned partition's step counted it".into())),
     }
 }
 
@@ -2395,8 +2433,13 @@ impl PendingWalk {
                 break;
             }
             match captured {
-                // a small planned partition after it, while the step's bytes hold them
-                Captured::Planned { estimate, .. } => {
+                // a small planned partition after it, while the step's bytes hold them, and new rows a
+                // count's capture counted, which its merge plans where their archive holds a record of
+                // them, as a written partition's most often does: taken as a planned overlay is, so a
+                // count's overlays take the steps a page of rows's did and no more, and one with no
+                // archived record has its answer let go (F137,
+                // [O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+                Captured::Planned { estimate, .. } | Captured::Counted { overlay: true, estimate, .. } => {
                     let total = planned.saturating_add(*estimate);
                     if *estimate > step || total > step {
                         break;
@@ -2404,8 +2447,8 @@ impl PendingWalk {
                     planned = total;
                     keys.push(*next);
                 }
-                // a shadow needs no step
-                Captured::Shadow => continue,
+                // a shadow needs no step, nor a whole partition a count's capture counted (O184)
+                Captured::Shadow | Captured::Counted { overlay: false, .. } => continue,
                 // a planned page captures nothing else
                 _ => break,
             }
@@ -2729,6 +2772,10 @@ impl PendingWalk {
                 }
                 Some(Captured::Planned { .. }) => {
                     return Err(ServerError::GlommioGeneric("a planned partition's step planned it again".into()));
+                }
+                // a step copies, and counts nothing: only a count's capture counts (O184)
+                Some(Captured::Counted { .. }) => {
+                    return Err(ServerError::GlommioGeneric("a planned partition's step counted it".into()));
                 }
             }
         }
@@ -3343,6 +3390,21 @@ impl PendingWalk {
                 ),
                 _ => None,
             };
+            // a partition a count's capture counted is planned after all where its count is not the page's
+            // to take: new rows over an archive the page's view holds a record of, which they are folded
+            // over, and one the page goes on inside, of which only the rows past its position count;
+            // either is encoded in steps as a page of rows's is
+            // ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+            let captured = match captured {
+                Some(Captured::Counted { rows, overlay, estimate }) if (overlay && chain.is_some()) || resume.is_some() => {
+                    Some(Captured::Planned {
+                        overlay,
+                        live: !overlay || rows > 0,
+                        estimate,
+                    })
+                }
+                other => other,
+            };
             // a page that may cut a partition judges this one before anything of it is read or
             // encoded: it ends the page, is handed out whole as every partition was, or is handed
             // out part way here, with where it was cut (F142)
@@ -3403,13 +3465,25 @@ impl PendingWalk {
                 }
                 other => (other, chain, state),
             };
-            // a scan page draws a record's bytes before it is read, a whole or shared copy's archive
-            // unread; a partition its reader read was drawn with its wave, and one it hands out where
-            // its read put it draws nothing more
-            // ([F134](../../../../docs/src/features/walked-records-uncopied.md))
+            // a partition a count's capture counted that a step took beside a planned one was taken for
+            // nothing: its answer goes, and what the step drew for it with it (O184)
+            if matches!(captured, Some(Captured::Counted { .. })) {
+                if let Some(Some(answer)) = self.take_encoded(key) {
+                    if let Some(draws) = draws.as_mut() {
+                        draws.release(captured_held(&answer));
+                    }
+                }
+            }
+            // a scan page draws a record's bytes before it is read, a whole, shared or counted copy's
+            // archive unread; a partition its reader read was drawn with its wave, and one it hands out
+            // where its read put it draws nothing more
+            // ([F134](../../../../docs/src/features/walked-records-uncopied.md), O184)
             let reads = !matches!(
                 captured,
-                Some(Captured::Whole { .. }) | Some(Captured::Shadow) | Some(Captured::Shared { .. })
+                Some(Captured::Whole { .. })
+                    | Some(Captured::Shadow)
+                    | Some(Captured::Shared { .. })
+                    | Some(Captured::Counted { .. })
             );
             // the merge reads a partition itself where no reader of the page did: a driver's page, a
             // record whose run could not be read whole, a captured overlay's archive
@@ -3458,6 +3532,9 @@ impl PendingWalk {
             // the bytes of the archived records it read, which count toward the page's bound when it
             // hands none of them out (item 371, [item 376](../../../../docs/src/appendix/resolved/dead-archived-bytes-counted.md))
             let mut read_bytes = 0usize;
+            // the bytes a partition counted at its capture stands for, which count toward the page's
+            // bound and its memory as its encoded copy's did, though it hands none out (O184)
+            let mut counted = 0u64;
             let walked = match (made, captured) {
                 (Some(made), _) => made,
                 // a whole resident copy is the state, and its archive is not read
@@ -3472,6 +3549,15 @@ impl PendingWalk {
                 }
                 // a deleted partition hides its archived copy
                 (None, Some(Captured::Shadow)) => None,
+                // a partition a count's capture counted, whole or new rows over no archived record: its live
+                // rows alone, no bytes, and its archive, which it shadows, not read; new rows of which none
+                // lives hand nothing out
+                // ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+                (None, Some(Captured::Counted { rows, estimate, .. })) => {
+                    page.resident += 1;
+                    counted = estimate;
+                    (rows > 0).then(|| (rows, Vec::new(), Vec::new()))
+                }
                 // a resident partition its step shared as its archive's records, each folded off the
                 // loop as an archived record is, copied since its bytes never leave their shard's
                 // thread, and its archive not read (M23, F133)
@@ -3542,12 +3628,15 @@ impl PendingWalk {
             steps.take(handled).await;
             // where its bytes came from, as a scan's answer says (F141)
             page.from_archives = page.from_archives.saturating_add(read_bytes as u64).saturating_add(cut_read);
+            // and what a counted partition stands for in the page's bound (O184)
+            page.passed = page.passed.saturating_add(counted);
             // hand it out, every piece of it
             if let Some((rows, mut pieces, piece_rows)) = walked {
                 let size: u64 = pieces.iter().map(|piece| piece.len() as u64).sum();
                 page.bytes = page.bytes.saturating_add(size);
+                // a counted partition's memory is what its encoded copy's would have been (O184)
                 if read_bytes == 0 && cut_read == 0 {
-                    page.from_memory = page.from_memory.saturating_add(size);
+                    page.from_memory = page.from_memory.saturating_add(size).saturating_add(counted);
                 }
                 let bytes = if pieces.is_empty() { RecordBytes::default() } else { pieces.remove(0) };
                 // the rows of each piece after the first, beside them: none for a partition whole
@@ -3654,6 +3743,9 @@ impl PendingWalk {
                     estimate.saturating_add(chain_bytes(chain))
                 }
                 (Some(Captured::Planned { estimate, .. }), _) => *estimate,
+                // a counted partition as its encoded copy would be, so a count's pages end where a
+                // page of rows's do (O184)
+                (Some(Captured::Counted { estimate, .. }), _) => *estimate,
                 (None, Some(chain)) => chain_bytes(chain),
                 _ => return Ok(Split::Whole(captured, chain, state)),
             };
@@ -3661,7 +3753,8 @@ impl PendingWalk {
             if page.covered.is_some() && known > left {
                 return Ok(Split::Ends);
             }
-            // a sorted one in memory, or archived in more than a record, can be handed out part way
+            // a sorted one in memory, or archived in more than a record, can be handed out part way; a
+            // counted one holds nothing to cut, and is counted whole however large (O184)
             let cuts = self.sort_keys.is_some()
                 && match (&captured, &chain) {
                     (Some(Captured::Planned { .. }), _) => true,
@@ -3792,6 +3885,10 @@ impl PendingWalk {
             },
             Some(Captured::Planned { .. }) => {
                 Err(ServerError::GlommioGeneric("a planned partition's step planned it again".into()))
+            }
+            // a step copies, and counts nothing: only a count's capture counts (O184)
+            Some(Captured::Counted { .. }) => {
+                Err(ServerError::GlommioGeneric("a planned partition's step counted it".into()))
             }
         }
     }
@@ -5186,6 +5283,7 @@ mod capture_tests {
             fields: false,
             keys: None,
             read_on: ReadOn::driver(),
+            counts: false,
         };
         // every key planned, as a planned page names a live partition
         let planned = |_key: u64| -> Result<Option<Captured>, ServerError> {

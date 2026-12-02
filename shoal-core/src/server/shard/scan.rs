@@ -2080,6 +2080,9 @@ impl<D: ShoalDatabase> PageTask<D> {
             // a client's scan reads whole records, and a bucket's listing its rows' fields records,
             // never an inline object's bytes (F155, F158)
             fields: self.ask.listing,
+            // a count of every row counts its resident partitions at their capture, copying none
+            // ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+            counts: self.count_only,
         };
         // a page that covered a key ends short on whatever stops it, and one that covered none
         // is refused by it; an ordered page's progress is its position, the last walk it left (F166)
