@@ -49,7 +49,7 @@ use shoal_channel::KeptReceiver;
 use tracing::{event, instrument, Level, Span};
 use uuid::Uuid;
 
-use super::walk::{Serve, WalkAsk, WalkCall, WalkPage, WalkRefusal};
+use super::walk::{Serve, WalkAsk, WalkCall, WalkPage, WalkRefusal, AGGREGATE_WALK_LIMIT};
 use super::{objects, Shard, ShardContact};
 use crate::server::messages::{Reply, ReplyKind};
 use crate::shared::grants::Privileges;
@@ -2050,6 +2050,13 @@ impl<D: ShoalDatabase> PageTask<D> {
     ) -> Result<WalkedTablet, Stop> {
         // what the page has left of its rows, and of its answer and its work together
         let rows_left = u64::from(self.ask.rows).saturating_sub(page.rows).max(1);
+        // the most partitions a walk holds: an aggregate's hands out none, so its walk is bounded by its bytes
+        // and runs past a page of rows's bound, its capture still at most a capture's most (O186)
+        let most = if page.aggregate.is_some() {
+            AGGREGATE_WALK_LIMIT
+        } else {
+            WALK_MAX_LIMIT
+        };
         let bytes_left = self.ask.read_chunk(page.bytes, page.work);
         // a span from past where the scan stands, or named keys between their least and greatest
         let (low, high, after, resume, keys) = match within {
@@ -2068,9 +2075,9 @@ impl<D: ShoalDatabase> PageTask<D> {
             low,
             high,
             after,
-            // truncation cannot happen: the rows left are held to a page's most
+            // truncation cannot happen: the rows left are held to a walk's most
             #[allow(clippy::cast_possible_truncation)]
-            limit: rows_left.min(u64::from(WALK_MAX_LIMIT)) as u32,
+            limit: rows_left.min(u64::from(most)) as u32,
             max_bytes: bytes_left,
             // a cluster's tablet is read at or past its group's floor or barrier, which the copy
             // reached at the page's admission and the walk judges again at its capture (F152)

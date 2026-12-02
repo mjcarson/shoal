@@ -264,6 +264,13 @@ pub struct WalkBounds {
     pub counts: bool,
 }
 
+/// The most resident keys one capture takes, whatever its page's limit: a walk's whole bound of partitions,
+/// [`WALK_MAX_LIMIT`](crate::shared::protocol::admin::WALK_MAX_LIMIT), every page but an aggregate's asks no more
+/// than. An aggregate's walk asks more, and its capture still takes this many in its one step of its loop, its page
+/// ending at the last of them, so only its archived partitions run on past it
+/// ([O186](../../../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions))
+pub const CAPTURE_KEYS_MAX: usize = crate::shared::protocol::admin::WALK_MAX_LIMIT as usize;
+
 /// The most rows, tombstones among them, a count's capture steps through on its loop to count its sorted
 /// partitions' live rows: a partition whose rows do not fit what is left is planned and encoded as a page
 /// of rows's is. Each partition's rows are judged by its length before any is counted, so the capture's
@@ -3040,8 +3047,9 @@ impl PendingWalk {
     where
         C: FnMut(u64) -> Result<Option<Captured>, ServerError>,
     {
-        // the page's keys, at most the count it is bounded by, and whether any is left past them
-        let take = bounds.limit.max(1);
+        // the page's keys, at most the count it is bounded by and a capture's most, and whether any is left
+        // past them (O186)
+        let take = bounds.limit.min(CAPTURE_KEYS_MAX).max(1);
         let (keys, more) = saved.next_keys(bounds.start, take);
         let looked_up = keys.len() as u64;
         let last = keys.last().copied();
@@ -3115,8 +3123,9 @@ impl PendingWalk {
         );
         let keys = &mut scratch.keys;
         // a planned page selects the smallest keys a page bounded by count could hold rather than
-        // sorting every resident key of its tablet, and reads no further than the last of them
-        let take = bounds.limit.max(1);
+        // sorting every resident key of its tablet, and reads no further than the last of them; never more
+        // than a capture's most, which ends an aggregate's page there (O186)
+        let take = bounds.limit.min(CAPTURE_KEYS_MAX).max(1);
         let selected = bounds.plan && keys.len() > take;
         // the range's keys kept for a saved position, the page's own sorted at the front (F150)
         let mut kept = None;
@@ -5389,6 +5398,51 @@ mod capture_tests {
         assert_eq!((large.0, large.1, again.1), (10, 1, 1), "past what a thread keeps");
         let after = count((0..40).map(|at| at * 7).collect(), 1_000);
         assert_eq!(after.1, 0, "a capture after a large one made {} allocations", after.1);
+    }
+
+    /// A capture takes at most a capture's most of its tablet's resident keys whatever its page's limit, the
+    /// smallest of them, and ends its page at the last it took: an aggregate's walk asks past `WALK_MAX_LIMIT`,
+    /// and only its archived partitions run on past what its capture took
+    /// ([O186](../../../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions))
+    #[test]
+    fn a_capture_takes_no_more_keys_than_its_most_whatever_its_limit() {
+        // a page of a whole tablet, planned, at a limit of partitions
+        let bounds = |limit| WalkBounds {
+            tablet: 0,
+            start: 0,
+            high: u64::MAX,
+            limit,
+            max_bytes: u64::MAX,
+            plan: true,
+            cut: false,
+            resume: None,
+            fields: false,
+            keys: None,
+            read_on: ReadOn::driver(),
+            counts: false,
+        };
+        // every key planned, as a planned page names a live partition
+        let planned = |_key: u64| -> Result<Option<Captured>, ServerError> {
+            Ok(Some(Captured::Planned {
+                overlay: false,
+                live: true,
+                estimate: 1,
+            }))
+        };
+        // how many of some keys, given largest first, a capture at a limit took, and the key its page ends at
+        let capture = |keys: u64, limit: usize| {
+            let mut clock = CaptureClock::start();
+            let (resident, end, _) =
+                PendingWalk::capture(&bounds(limit), (0..keys).rev(), &mut clock, planned).expect("a capture");
+            (resident.len(), end)
+        };
+        let most = super::CAPTURE_KEYS_MAX;
+        // a limit past the capture's most takes its most, the smallest keys, its page ending at the last of them
+        assert_eq!(capture(most as u64 * 2, 64 * 1024), (most, most as u64 - 1));
+        // a limit under it takes the limit, as every page did
+        assert_eq!(capture(most as u64 * 2, 1_000), (1_000, 999));
+        // and a tablet of fewer keys than either is taken whole, its page ending at its range's end
+        assert_eq!(capture(500, 64 * 1024), (500, u64::MAX));
     }
 
     /// A capture of named keys asks the allocator for nothing once its thread has captured before, however

@@ -124,8 +124,15 @@ An aggregate's page is admitted, routed, waited for and paced as a scan's page i
 `judge_scan` judges the terms before anything is drawn, and `start_scan` judges them again for every page.
 
 **How a page reads.** It reads its tablets as a page of rows does, a tablet on past one walk of it
-([Resolved #429](../appendix/resolved/sub-walks-to-the-pages-bound.md)). The rows bound and the answer bytes do not
-end it; its work and its deadline do. `take` folds each walk's partitions (`tables/walk/aggregate.rs`): every live
+([Resolved #429](../appendix/resolved/sub-walks-to-the-pages-bound.md)). ~~The rows bound and the answer bytes do not
+end it; its work and its deadline do.~~ The rows bound does not end it; its work and its deadline do. The answer bound
+does too, though the page fills none of it: each walk is sized by it, and a walk whose next partition passes it ends
+`full`, which ends the page there
+([item 479](../appendix/known-issues.md#479-an-aggregates-page-over-a-tablet-past-its-answer-bound-ends-there-as-if-its-answer-were-full)).
+Since [O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions) each walk asks up to
+65,536 partitions (`AGGREGATE_WALK_LIMIT`) where a page of rows's asks at most `WALK_MAX_LIMIT`'s 10,000. Its capture
+still takes at most 10,000 resident keys (`CAPTURE_KEYS_MAX`) in its step of the loop, so only archived partitions run
+on past 10,000. `take` folds each walk's partitions (`tables/walk/aggregate.rs`): every live
 row held to the filter where it lies, then counted and folded into every term. Every row read is a step's work, and
 the core is offered up after every row held to a filter or folded into a term.
 
@@ -266,9 +273,18 @@ the first thing a caller asks.
 - **A count no longer verifies an unsorted record it counts.** It reads none, so a record changed under its map is
   counted as its merge wrote it. Examples are the fixture's `ERASE` (a tombstone written as a record) and `CORRUPT`.
   A scrub finds them, as it always did; a count never was the check.
-- **A walk hands a page at most 10,000 partitions**, so a table of small partitions ends a count's walk there and
+- ~~**A walk hands a page at most 10,000 partitions**, so a table of small partitions ends a count's walk there and
   reads on in another walk of the same page
-  ([O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)).
+  ([O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)).~~ Since O186 an
+  aggregate's walk asks up to 65,536 partitions, which its bytes end first. A tablet dense with resident partitions
+  still walks 10,000 at a time, its capture held to them.
+- **Each walk of an aggregate's page is held to its answer bound, 1 MiB by default**, which it never fills: a page
+  sizes every walk by the fewer of its answer and its work left
+  ([O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)). **And a walk that
+  meets it ends its page**, `AnswerBytes`, with three quarters of its work left
+  ([item 479](../appendix/known-issues.md#479-an-aggregates-page-over-a-tablet-past-its-answer-bound-ends-there-as-if-its-answer-were-full)).
+  An aggregate over tablets past 1 MiB takes about four times the pages its work allows: since O186 a count of small
+  partitions too, 14 pages where it took 4.
 - **No grouping, no distinct count, no `COUNT(field)`.** A term is a sum, a least or a greatest of one field over
   every row kept.
 - **A float's sum is not reproducible bit for bit**, its pages folded in the order they arrive.
@@ -345,6 +361,15 @@ records. Four rounds a side against the commit before, as O184's (2026-12-02):
 - its archive reads a run fell from 61,060 to none, its map reads and pages unmoved;
 - a filter's count, two sums, a rows scan and the sorted table's count were within their ranges
   ([the figures](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
+
+**Since [O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)** an aggregate's
+walk runs past 10,000 archived partitions. `what_a_count_of_small_partitions_costs` packs 400,000 ticks, a `u64` key and
+a `u32`, into four tablets. Four rounds a side against the commit before, as O184's (2026-12-02):
+- an archived count took 0.1235 s [0.121, 0.126] against 0.1335 [0.132, 0.135], and a sum 0.4485 [0.441, 0.456]
+  against 0.4895 [0.469, 0.495], both disjoint;
+- their walks a run fell from 43 to 16, and their pages rose from 4 to 14, each ending at its answer bound (item 479);
+- every resident way, and a rows scan in both states, were within their ranges, a count's capture of 10,000 resident
+  partitions holding its loop 1.2 ms of its own cpu on both sides.
 
 ### The reference cell on titan
 
@@ -471,6 +496,9 @@ capture. No scan arm of any round had one.
 | `an_archived_partition_counted_from_its_entry_is_never_read` (`walk/reads.rs` tests) | O185: a count's archived partition its table counts from its entry is read, drawn or paced, hands out bytes, or stands otherwise in its page's bound |
 | `an_archived_partition_its_entry_does_not_count_is_read` (`walk/reads.rs` tests) | O185: an entry the table's count refuses, one a resident copy shadows, or a page of rows is counted from the entry rather than read |
 | `a_count_of_archived_unsorted_rows_reads_no_record` (`scan_aggregates.rs`) | O185: a count of archived sales reads their records, before or after deletes are merged, or a filter's count, a sum or a sorted table's count reads none |
+| `a_count_past_walk_max_limit_in_one_tablet_is_every_row` (`scan_aggregates.rs`) | O186: a count or a sum over a tablet of more partitions than a walk holds, resident or archived, misses or doubles a partition where a walk stops and the page reads on |
+| `a_capture_takes_no_more_keys_than_its_most_whatever_its_limit` (`shoal-core` `tables/walk.rs` tests) | O186: an aggregate's capture takes more than 10,000 resident keys in its one step of the loop, or its walk runs past the last it took |
+| `only_a_scan_pages_walk_asks_past_walk_max_limit` (`shoal-core` `shard/walk.rs` tests) | O186: a driver's or an admin read's walk is admitted past `WALK_MAX_LIMIT`, or an aggregate's refused past it |
 | `a_nan_makes_a_sum_nan_and_is_skipped_by_a_least_and_a_greatest` (`scan_aggregates.rs`) | A float's NaN is folded otherwise |
 | `a_sorted_partition_split_over_pages_is_counted_once` (`scan_aggregates.rs`) | A partition cut across pages is counted twice or partly |
 | `an_aggregate_resumed_or_split_folds_to_the_whole` (`scan_aggregates.rs`) | A resumed or split aggregate folds to another total, or a token of other terms resumes |

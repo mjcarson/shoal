@@ -55,7 +55,8 @@ use crate::server::errors::ShoalError;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
 use crate::server::shard::ShardContact;
 use crate::server::tables::walk::{
-    NamedKeys, PageDraws, PartitionBody, ReadOn, WalkBounds, WalkRows, WalkedPartition, NAMED_KEYS_MAX, PACED_BOUND,
+    NamedKeys, PageDraws, PartitionBody, ReadOn, WalkBounds, WalkRows, WalkedPartition, CAPTURE_KEYS_MAX, NAMED_KEYS_MAX,
+    PACED_BOUND,
 };
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, TableId};
@@ -117,6 +118,16 @@ const ENCODE_ROWS_LEARNED: u32 = 8;
 /// ([F137](../../../../docs/src/features/encode-steps-together.md),
 /// [O145](../../../../docs/src/appendix/optimizations.md#o145-a-planned-partitions-encode-step-is-a-message-through-its-loop-each))
 pub const ENCODE_KEYS: usize = 64;
+
+/// The most partitions an aggregate's walk of one tablet holds: a scan page's walk, which only an aggregate's
+/// page asks past [`WALK_MAX_LIMIT`], since a page in rows asks no more than the rows it has left
+///
+/// An aggregate hands out no row, so its walk is bounded by its bytes as every walk is: the 1 MiB its page
+/// sizes it by ends it first for any partition of 16 bytes or more. Its capture still takes at most
+/// [`CAPTURE_KEYS_MAX`](crate::server::tables::walk::CAPTURE_KEYS_MAX) resident keys, so only its archived
+/// partitions run on past `WALK_MAX_LIMIT`
+/// ([O186](../../../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions))
+pub const AGGREGATE_WALK_LIMIT: u32 = 64 * 1024;
 
 /// The most times what a row cost in one step counts past what it was learned to cost, so one step
 /// slowed by something else, its core taken or its pages faulted in, moves it at most 1.75 times
@@ -1218,6 +1229,10 @@ impl Walks {
             // the merge's own bound: the bytes it handed out and those it read past or counted at its
             // capture (item 371, O184)
             figures.ended_bytes += 1;
+        } else if page.resident as usize >= CAPTURE_KEYS_MAX {
+            // its capture's bound of resident keys, which an aggregate's walk meets before its own limit
+            // (O186)
+            figures.ended_limit += 1;
         } else {
             figures.ended_short += 1;
         }
@@ -1460,6 +1475,24 @@ fn named_refusal(ask: &WalkAsk, resume: Option<&[u8]>, named: &NamedKeys) -> Opt
         ));
     }
     None
+}
+
+/// The most partitions a page of a walk may ask for: a scan page's walk of one of its tablets, which only an
+/// aggregate's page asks past [`WALK_MAX_LIMIT`], up to [`AGGREGATE_WALK_LIMIT`], and every other page
+/// `WALK_MAX_LIMIT`
+/// ([O186](../../../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions))
+///
+/// # Arguments
+///
+/// * `ask` - What the page asks for
+/// * `paged` - Whether it is one tablet of a scan's page over several
+fn most_partitions(ask: &WalkAsk, paged: bool) -> u32 {
+    // only a scan's page sends a walk of one of its tablets
+    if paged && ask.class == WalkClass::Scan {
+        AGGREGATE_WALK_LIMIT
+    } else {
+        WALK_MAX_LIMIT
+    }
 }
 
 /// The bytes past which a page holds no more partitions: what it asked, a scan's held to
@@ -2301,11 +2334,12 @@ where
                 ),
             ));
         }
-        // a page holds at least one partition and at most the most any page may
-        if ask.limit == 0 || ask.limit > WALK_MAX_LIMIT {
+        // a page holds at least one partition and at most the most any page of its kind may (O186)
+        let most = most_partitions(ask, paged);
+        if ask.limit == 0 || ask.limit > most {
             return Err(WalkRefusal::new(
                 ErrorCode::InvalidRequest,
-                format!("a page holds 1 to {WALK_MAX_LIMIT} partitions, not {}", ask.limit),
+                format!("a page holds 1 to {most} partitions, not {}", ask.limit),
             ));
         }
         if ask.max_bytes == 0 || ask.max_bytes > WALK_MAX_BYTES {
@@ -2886,14 +2920,14 @@ pub(super) fn not_a_voter(
 #[cfg(test)]
 mod tests {
     use super::{
-        answered_while_moving, asked_past_sheds, named_refusal, page_bytes, refusal_level, EncodeCosts, NamedKeys,
-        WalkAsk, WalkRefusal, ENCODE_ROWS_FIRST, LOOP_GONE, NAMED_KEYS_MAX, SHED_WAIT,
+        answered_while_moving, asked_past_sheds, most_partitions, named_refusal, page_bytes, refusal_level, EncodeCosts,
+        NamedKeys, WalkAsk, WalkRefusal, AGGREGATE_WALK_LIMIT, ENCODE_ROWS_FIRST, LOOP_GONE, NAMED_KEYS_MAX, SHED_WAIT,
     };
     use tracing::Level;
     use crate::shared::protocol::error::ErrorCode;
     use crate::shared::identity::TableId;
     use crate::shared::protocol::admin::{
-        AdminKind, WalkClass, SCAN_MAX_BYTES, WALK_DEFAULT_BYTES, WALK_MAX_BYTES,
+        AdminKind, WalkClass, SCAN_MAX_BYTES, WALK_DEFAULT_BYTES, WALK_MAX_BYTES, WALK_MAX_LIMIT,
     };
     use glommio::LocalExecutor;
     use shoal_channel::KeptReceiver;
@@ -3087,6 +3121,21 @@ mod tests {
         // a scan's page asking less than the cap holds what it asked
         ask.max_bytes = WALK_DEFAULT_BYTES;
         assert_eq!(page_bytes(&ask.as_scan()), WALK_DEFAULT_BYTES);
+    }
+
+    /// A scan page's walk of one of its tablets may ask up to an aggregate's most partitions, and every other
+    /// page, a driver's or an admin read's of a scan's class, no more than `WALK_MAX_LIMIT`
+    /// ([O186](../../../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions))
+    #[test]
+    fn only_a_scan_pages_walk_asks_past_walk_max_limit() {
+        let ask = WalkAsk::tablet(TableId::of("Item"), 7);
+        // a driver's page, alone or as if paged, and a scan's asked alone
+        assert_eq!(most_partitions(&ask, false), WALK_MAX_LIMIT);
+        assert_eq!(most_partitions(&ask, true), WALK_MAX_LIMIT);
+        assert_eq!(most_partitions(&ask.as_scan(), false), WALK_MAX_LIMIT);
+        // and a scan page's walk of one of its tablets, which an aggregate's asks past it
+        assert_eq!(most_partitions(&ask.as_scan(), true), AGGREGATE_WALK_LIMIT);
+        assert!(AGGREGATE_WALK_LIMIT > WALK_MAX_LIMIT);
     }
 
     /// An admin walk that names no class is a driver's, and one naming a scan's is a scan's (F116)

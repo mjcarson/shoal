@@ -886,12 +886,30 @@ nodes:
       - performance: { text: "Every other in-process way, a rows scan, two sums, a filter's count and the sorted table's count, stays within the commit before's ranges", test: "shoal/tests/scan_aggregates.rs::what_an_aggregate_costs_beside_a_scan_of_rows", status: met }
   - id: "O186"
     title: "O186 An aggregate's walk past WALK_MAX_LIMIT partitions"
+    status: done
     optional: true
     needs: ["F156"]
     docs: ["../../../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions"]
     description:
       why: "A walk hands a page at most `WALK_MAX_LIMIT` partitions, a bound sized for rows handed out, so an aggregate over small partitions ends each walk early and plans its map's view again."
-      what: "An aggregate's walks take a larger limit, bounded by their work as every walk is, so a count of small partitions takes fewer walks a page."
+      what: "An aggregate's walk asks up to 65,536 partitions, bounded by its bytes, while its capture still takes at most 10,000 resident keys, so an aggregate of small archived partitions takes fewer walks."
+      details: "Decided with the user (2026-12-02): measured first, then decided, by a rule set before either side ran: applied only if an aggregate of small partitions was faster, the ranges disjoint, with no more captures past 100 µs. Two findings from reading the source shaped it: each walk of an aggregate's page is also held to its 1 MiB answer bound, so the limit came first only for partitions under about 105 bytes in a tablet of more than 10,000 (the cap filed as O204); and a capture of 10,000 resident partitions already holds its loop about 1.2 ms, so the capture keeps the old limit. Applied: an archived count of 400,000 ticks took 0.925 times as long and a sum 0.916, both disjoint, every resident way and capture the same; the record is `shoal-spike-scan/results/o186/README.md`. Found on the way, filed as item 479 (I479): side B's walks met their 1 MiB, and a walk at its bytes ends an aggregate's page as `AnswerBytes`, its pages a run 4 to 14; the user chose to apply O186 with that in hand."
+    performance:
+      labels: ["The commit before", "O186"]
+      metrics:
+        - { name: "an archived count of 400,000 small partitions in four tablets, seconds", key: "count-seconds-small-archived", unit: "s", better: lower, before: [0.1335, 0.132, 0.135], after: [0.1235, 0.121, 0.126] }
+        - { name: "an archived sum of the same, seconds", key: "sum-seconds-small-archived", unit: "s", better: lower, before: [0.4895, 0.469, 0.495], after: [0.4485, 0.441, 0.456] }
+        - { name: "the archived count's walks of a tablet a page", key: "count-walks-a-page-archived", better: lower, before: 10.75, after: 1.14 }
+        - { name: "the archived count's walks of a tablet a run", key: "count-walks-archived", better: lower, before: 43, after: 16 }
+        - { name: "the archived count's pages a run (item 479)", key: "count-pages-archived", better: lower, before: 4, after: 14 }
+        - { name: "a resident count of the same, seconds", key: "count-seconds-small-resident", unit: "s", better: lower, before: [0.1365, 0.136, 0.156], after: [0.137, 0.135, 0.138] }
+      note: "`what_a_count_of_small_partitions_costs` (`shoal/tests/scan_aggregates.rs`, ignored): 400,000 ticks of a u64 key and a u32 packed into tablets 0 to 3, in process on europa, release, two shards on cpus 8 and 9, the client on 12 to 14, the Optane, its tmdb node stopped, governor powersave; `495a8963` against the candidate `92619404` (lab branch `lab/o186-candidate`, whose code O186 is), four rounds a side (A B B A B A A B), each the median of three runs, walk and page counts the same in every round; resident ways and their captures past 100 µs (42 of 43 a run) the same on both sides. Each figure `[median, lo, hi]` (2026-12-02)."
+    acceptance:
+      - integration: { text: "A count and a sum over tablets of more than `WALK_MAX_LIMIT` small one-row partitions each, resident and archived, come to every row a scan hands out", test: "shoal/tests/scan_aggregates.rs::a_count_past_walk_max_limit_in_one_tablet_is_every_row", status: met }
+      - performance: { text: "In process, the candidate's archived count of small partitions takes fewer walks a page than the commit before (count-walks-a-page-archived)", test: "shoal/tests/scan_aggregates.rs::what_a_count_of_small_partitions_costs", status: met }
+      - performance: { text: "The candidate is applied only if an aggregate of small partitions is faster than the commit before, the ranges disjoint (its median at most side A's fastest round, 0.132 s), with no more captures past 100 µs; otherwise O186 is measured and not taken", metric: "count-seconds-small-archived", at-most: 0.132 }
+      - unit: { text: "A capture takes at most `CAPTURE_KEYS_MAX` resident keys whatever its limit, the smallest, its page ending at the last of them", test: "shoal-core/src/server/tables/walk.rs::capture_tests::a_capture_takes_no_more_keys_than_its_most_whatever_its_limit", status: met }
+      - unit: { text: "A scan page's walk is admitted up to `AGGREGATE_WALK_LIMIT`, and a driver's or an admin read's no further than `WALK_MAX_LIMIT`", test: "shoal-core/src/server/shard/walk.rs::tests::only_a_scan_pages_walk_asks_past_walk_max_limit", status: met }
   - id: "O187"
     title: "O187 What holds europa's share of a scan through client pages"
     optional: true
@@ -1214,6 +1232,24 @@ nodes:
       why: "A count of a sorted table still reads every archived record nothing overlays, since no index slot keeps a chain's live rows, so only an unsorted entry (always one row) is counted from its index (O185)."
       what: "Each sorted chain's index slot keeps its live rows as its merge counted them, so a count of a partition with no fragments and nothing overlaying it reads the index alone."
       details: "Filed from O185 (2026-12-02), as decided with the user. What it takes, from O185's exploration: the 28-byte slot has no room and its flags byte is full, so a page format named by the header's reserved word with 32-byte slots, about 145 to 127 entries a page; a new boxed `MapIntent` variant carrying the count, gated by wire 25 as F155 (19) and O164 (23) were, since an older build ends its log at an intent it cannot read; `ChainEntry` carrying `rows` through `apply_change`, the delta and run merges; O167's piece merge knowing only its touched pieces' rows; `gather` handing singles back bare; a rehome copying it, an install counting it from the records it validates. Nothing is measured."
+  - id: "I479"
+    title: "Item 479: an aggregate's page over a tablet past its answer bound ends there"
+    needs: ["F156"]
+    docs: ["../../../appendix/known-issues.md#479-an-aggregates-page-over-a-tablet-past-its-answer-bound-ends-there-as-if-its-answer-were-full"]
+    description:
+      why: "Each walk of an aggregate's page is sized by its 1 MiB answer bound, and a walk whose next partition passes it ends full, which ends the page as `AnswerBytes` with three quarters of its 4 MiB of work left."
+      what: "An aggregate's page ends at its work or its deadline, never at an answer bound it has nothing of, so an aggregate over large tablets takes the pages its work allows."
+      details: "Found by O186's in-process A/B (2026-12-02): once O186's walks met their bytes before their limit, an archived count of 400,000 ticks took 14 pages a run against 4. Read from the source, the same holds on the tree before O186 for any aggregate over a tablet past 1 MiB, a tablet of 365-byte sales ending its page after about 2,870. O204's sizing of an aggregate's walk by its work would end it; short of that, an aggregate's page could read on after a full walk while its work has room, keeping F142's rule for a cut partition."
+  - id: "O204"
+    title: "O204 An aggregate's walk sized by its work, not its answer"
+    optional: true
+    needs: ["F156"]
+    helps: ["I479"]
+    docs: ["../../../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer"]
+    description:
+      why: "An aggregate's page answers no body, yet each of its walks is sized by `read_chunk`, the fewer of its 1 MiB answer bound and its work left, and a walk that meets that bound ends its page with three quarters of its 4 MiB of work left (item 479)."
+      what: "An aggregate's walk is sized by the work its page has left, its draw from the scan budget judged apart, so its page ends at its work and takes fewer walks of a tablet."
+      details: "Found by O186's plan (2026-12-02), and filed apart from it as decided with the user. O186's A/B then showed what the bound costs past a walk: once its walks met their bytes before their limit, an archived count took 14 pages a run against 4, each ended full at its answer bound (I479). The tradeoff: a walk's draw is sized by the same `read_chunk`, so a walk sized by its work would draw up to 4 MiB of a shard's default 8 MiB scan budget, two aggregate pages in flight holding all of it. The draw would need sizing apart from the walk's byte bound, or a page of small partitions would shed other scans."
 ---
 # Found on the way, any time
 
