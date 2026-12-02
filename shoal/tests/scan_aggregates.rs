@@ -9,8 +9,10 @@ use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::aggregates::{AggregateKind, Aggregates, AggregateFields, Number, Partial};
 use shoal::client::{Errors, Shoal};
+use shoal::shared::placement::tablet_of;
 use shoal::shared::protocol::scan::TokenError;
 use shoal::shared::protocol::stats::ScanFigures;
+use shoal::shared::traits::PartitionKeySupport;
 use shoal::storage::FileSystem;
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
 use shoal::ShoalPool;
@@ -65,13 +67,29 @@ pub struct Reading {
     pub body: String,
 }
 
-/// A schema of an unsorted table and a sorted one, each with fields that aggregate
+/// A tick of a counter, one small row a partition, so a tablet can hold more of them than one walk hands a page
+/// ([O186](../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions))
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "TallyDb")]
+pub struct Tick {
+    /// The partition key
+    #[shoal(partition)]
+    pub id: u64,
+    /// What it counted, which an aggregate sums
+    #[shoal(aggregate)]
+    pub n: u32,
+}
+
+/// A schema of two unsorted tables and a sorted one, each with fields that aggregate
 #[db]
 pub struct TallyDb {
     /// The sales
     pub sales: PersistentUnsortedTable<Sale, FileSystem>,
     /// The readings
     pub readings: PersistentSortedTable<Reading, FileSystem>,
+    /// The ticks, small partitions packed into a few tablets (O186)
+    pub ticks: PersistentUnsortedTable<Tick, FileSystem>,
 }
 
 /// A sale, its numbers a function of its id
@@ -106,6 +124,98 @@ fn reading(sensor: u64, at: u64) -> Reading {
         value: (at % 50) as f32 - 20.5,
         body: format!("{at:08} {}", "r".repeat(1000)),
     }
+}
+
+/// The first ticks whose partitions lie in some tablets, in id order, each counting a function of its id
+///
+/// One key in 4,096 lies in a given tablet, so a tablet of more partitions than a walk hands a page takes tens of
+/// millions of ids looked at: they are looked at in rounds, each split among a few threads.
+///
+/// # Arguments
+///
+/// * `count` - How many ticks
+/// * `tablets` - The tablets they lie in
+fn ticks_in_tablets(count: usize, tablets: std::ops::Range<usize>) -> Vec<Tick> {
+    // the ids a round looks at, and the threads it is split among
+    const ROUND: u64 = 1 << 24;
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(8) as u64;
+    let share = ROUND / threads;
+    let mut ids: Vec<u64> = Vec::with_capacity(count);
+    let mut start = 0u64;
+    while ids.len() < count {
+        // each thread's share of the round, the ids it found in order, joined in the threads' order
+        let found: Vec<Vec<u64>> = std::thread::scope(|scope| {
+            let searches: Vec<_> = (0..threads)
+                .map(|at| {
+                    let low = start + at * share;
+                    let tablets = tablets.clone();
+                    scope.spawn(move || {
+                        (low..low + share)
+                            .filter(|id| tablets.contains(&tablet_of(Tick::get_partition_key_from_values(id))))
+                            .collect::<Vec<u64>>()
+                    })
+                })
+                .collect();
+            searches
+                .into_iter()
+                .map(|search| search.join().expect("a search of ids"))
+                .collect()
+        });
+        ids.extend(found.into_iter().flatten());
+        start += share * threads;
+    }
+    // the first of them, each a tick
+    ids.truncate(count);
+    ids.into_iter()
+        .map(|id| Tick {
+            id,
+            n: (id % 13) as u32 + 1,
+        })
+        .collect()
+}
+
+/// Write ticks through the client, a bundle at a time
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `rows` - The ticks
+async fn insert_ticks(client: &Shoal<TallyDbClient>, rows: &[Tick]) -> Result<(), TestError> {
+    for chunk in rows.chunks(500) {
+        let mut bundle = client.query();
+        for row in chunk {
+            bundle = bundle.add(row.clone());
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write failed");
+        }
+    }
+    Ok(())
+}
+
+/// How many rows a scan of every tick hands out
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn ticks_scanned(client: &Shoal<TallyDbClient>) -> Result<u64, TestError> {
+    let mut scan = client.scan(TickScan::new()).start().await?;
+    let mut rows = 0;
+    while let Some(page) = scan.next_page().await {
+        rows += page?.len() as u64;
+    }
+    Ok(rows)
+}
+
+/// Fold a whole aggregate of every tick
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `aggregates` - What it folds
+async fn ticks_total(client: &Shoal<TallyDbClient>, aggregates: Aggregates<TickAggregate>) -> Result<Partial, TestError> {
+    Ok(client.aggregate(TickScan::new(), aggregates).start().await?.total().await?)
 }
 
 /// Write sales through the client, a bundle at a time
@@ -599,6 +709,77 @@ async fn wait_sales_archived(client: &Shoal<TallyDbClient>, pool: &ShoalPool<Tal
     }
 }
 
+/// Wait until a scan of every tick reads none of them from memory, as [`wait_sales_archived`] waits for the sales
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `within` - How long eviction may take
+async fn wait_ticks_archived(
+    client: &Shoal<TallyDbClient>,
+    pool: &ShoalPool<TallyDb>,
+    within: std::time::Duration,
+) -> Result<(), TestError> {
+    // a scan of rows counts what it took from memory, until nothing is
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let before = walks(pool);
+        ticks_scanned(client).await?;
+        if walks(pool).scan.resident == before.scan.resident {
+            return Ok(());
+        }
+        assert!(std::time::Instant::now() < deadline, "the ticks never left memory");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A count and a sum over one tablet of more one-row partitions than a walk hands a page come to every row a scan
+/// hands out, resident and archived after a restart: a page reads its tablet on past a walk's bound of
+/// partitions, every partition counted once
+/// ([O186](../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions))
+#[tokio::test]
+async fn a_count_past_walk_max_limit_in_one_tablet_is_every_row() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    // 12,000 ticks, every one in tablet 7: past a walk's 10,000 partitions
+    let ticks = ticks_in_tablets(12_000, 7..8);
+    insert_ticks(&client, &ticks).await?;
+    let rows = ticks.len() as u64;
+    let summed: i128 = ticks.iter().map(|tick| i128::from(tick.n)).sum();
+    // resident: every tick counted from memory, and summed
+    let before = walks(&pool);
+    assert_eq!(ticks_total(&client, Aggregates::new()).await?.rows, rows);
+    let counted = walks(&pool);
+    assert_eq!(counted.scan.resident - before.scan.resident, rows, "a resident count read from its archives");
+    // its tablet's walks stopped at their bound of partitions, read on from where each stopped
+    assert!(
+        counted.scan.ended_limit > before.scan.ended_limit,
+        "no walk of the tablet stopped at its bound of partitions: {:?}",
+        counted.scan
+    );
+    let total = ticks_total(&client, Aggregates::new().sum(TickAggregate::N)).await?;
+    assert_eq!((total.rows, total.sum(TickAggregate::N)), (rows, Some(Number::Int(summed))));
+    assert_eq!(ticks_scanned(&client).await?, rows);
+    // archived: after a restart that evicts what it archived, every tick counted from its archive's entries
+    pool.exit()?;
+    drop(client);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    wait_ticks_archived(&client, &pool, std::time::Duration::from_secs(30)).await?;
+    let before = walks(&pool);
+    assert_eq!(ticks_total(&client, Aggregates::new()).await?.rows, rows);
+    let counted = walks(&pool);
+    assert_eq!(counted.scan.archived - before.scan.archived, rows, "an archived count read from memory");
+    let total = ticks_total(&client, Aggregates::new().sum(TickAggregate::N)).await?;
+    assert_eq!((total.rows, total.sum(TickAggregate::N)), (rows, Some(Number::Int(summed))));
+    assert_eq!(ticks_scanned(&client).await?, rows);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// A count of an unsorted table read back from its archives takes each archived partition's one row from
 /// its index entry and reads no record, beside sales read back by gets, deleted and written since; after a
 /// second restart, which prunes the deleted sales from the map, it still reads none. A count of a filter,
@@ -738,9 +919,23 @@ fn walks(pool: &ShoalPool<TallyDb>) -> ScanFigures {
 /// What a scan's pages held their shards' loops for between two readings of their figures: encode steps,
 /// captures, the captures' own cpu, and the captures past 100 µs of it; and since
 /// [O185](../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)
-/// the reads they made of their archives' records and of their maps' runs
+/// the reads they made of their archives' records and of their maps' runs; and since
+/// [O186](../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)
+/// their walks of a tablet and why each ended, and the map reads the scans' cache answered
 #[derive(Debug, Clone, Copy)]
 struct LoopSteps {
+    /// The walks of a tablet the pages took
+    walks: u64,
+    /// The walks that ended at their bound of partitions
+    ended_limit: u64,
+    /// The walks that ended at their bound of bytes
+    ended_bytes: u64,
+    /// The walks that ended at the end of their range
+    ended_range: u64,
+    /// The walks that ended short, their budget spent
+    ended_short: u64,
+    /// The reads of the archive maps' runs the scans' cache answered
+    map_cached: u64,
     /// The encode steps
     encodes: u64,
     /// The captures
@@ -766,6 +961,12 @@ impl LoopSteps {
         // the scan class's alone: a count and a scan of rows are both a scan's pages
         let (was, now) = (&before.scan, &after.scan);
         LoopSteps {
+            walks: now.pages - was.pages,
+            ended_limit: now.ended_limit - was.ended_limit,
+            ended_bytes: now.ended_bytes - was.ended_bytes,
+            ended_range: now.ended_range - was.ended_range,
+            ended_short: now.ended_short - was.ended_short,
+            map_cached: now.map_cached - was.map_cached,
             encodes: now.encodes.all.steps - was.encodes.all.steps,
             captures: now.captures.all.steps - was.captures.all.steps,
             capture_cpu_ns: now.captures.all.cpu_ns - was.captures.all.cpu_ns,
@@ -932,5 +1133,135 @@ fn print_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages
         steps.captures_past,
         steps.reads,
         steps.map_reads
+    );
+}
+
+/// How many runs each way of [`what_a_count_of_small_partitions_costs`] takes, its median the one printed
+const TICK_RUNS: usize = 3;
+
+/// What a count of small partitions costs, packed so a tablet holds more of them than one walk hands a page: the
+/// wall time of a scan handing every tick out, a count alone and a sum of every tick, resident and archived, with
+/// the walks of a tablet each way took a run, why each ended, and what they held their shards' loops for and read
+/// ([O186](../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)). A
+/// measurement, not a check, run as [`what_an_aggregate_costs_beside_a_scan_of_rows`] is
+///
+/// `SHOAL_AGGREGATE_DIR=/optane/o186 SHOAL_AGGREGATE_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_aggregates -- --ignored --nocapture --exact what_a_count_of_small_partitions_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a count of small partitions costs, printed rather than judged"]
+async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_AGGREGATE_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // resident: room for every row, so the first reads are of memory
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 2 << 30;
+    // the physical cores its shards keep off, which places them: a taskset places only the client's threads
+    conf.resources.exclude_cores = std::env::var("SHOAL_AGGREGATE_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    // and archived after a restart that evicts what it archived
+    conf.resources.memory = 1;
+    // 400,000 ticks in four tablets, about 100,000 a tablet: ten walks' worth of partitions each
+    let ticks = ticks_in_tablets(400_000, 0..4);
+    insert_ticks(&client, &ticks).await?;
+    let rows = ticks.len() as u64;
+    let summed: i128 = ticks.iter().map(|tick| i128::from(tick.n)).sum();
+    println!(
+        "| State | Way | Median seconds | Rows a second | Pages | Walks | Walks a page | Ended at limit | Ended at bytes | Ended at range | Ended short | Captures | Capture cpu µs | Captures past 100 µs | Archive reads | Map reads | Map reads cached |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    let mut pool = Some(pool);
+    let mut client = Some(client);
+    for state in ["resident", "archived"] {
+        // archived: after a restart, which compacted every log, and once eviction has let every tick go
+        if state == "archived" {
+            pool.take().expect("a node").exit()?;
+            client.take();
+            let (restarted, started) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+            wait_ticks_archived(&restarted, &started, std::time::Duration::from_secs(120)).await?;
+            client = Some(restarted);
+            pool = Some(started);
+        }
+        let client = client.as_ref().expect("a client");
+        let node = pool.as_ref().expect("a node");
+        // every tick handed out and decoded, the control: a page in rows keeps its walks' bound
+        let before = walks(node);
+        let (took, pages, _) = timed(TICK_RUNS, || async {
+            let mut scan = client.scan(TickScan::new()).start().await?;
+            let mut read = 0u64;
+            while let Some(page) = scan.next_page().await {
+                read += page?.len() as u64;
+            }
+            assert_eq!(read, rows);
+            Ok((scan.stats().pages, scan.stats().bytes))
+        })
+        .await?;
+        print_tick_way(state, "rows", took, rows, pages, LoopSteps::between(&before, &walks(node)));
+        // a count alone, and a sum of every tick
+        let ways: [(&str, Aggregates<TickAggregate>); 2] =
+            [("count", Aggregates::new()), ("sum", Aggregates::new().sum(TickAggregate::N))];
+        for (way, asked) in ways {
+            let before = walks(node);
+            let (took, pages, _) = timed(TICK_RUNS, || {
+                let asked = asked.clone();
+                async move {
+                    let mut running = client.aggregate(TickScan::new(), asked).start().await?;
+                    let total = running.total().await?;
+                    // every tick counted once, and summed where a sum was asked
+                    assert_eq!(total.rows, rows);
+                    if let Some(sum) = total.sum(TickAggregate::N) {
+                        assert_eq!(sum, Number::Int(summed));
+                    }
+                    Ok((running.stats().pages, running.stats().bytes))
+                }
+            })
+            .await?;
+            print_tick_way(state, way, took, rows, pages, LoopSteps::between(&before, &walks(node)));
+        }
+    }
+    pool.take().expect("a node").exit()?;
+    Ok(())
+}
+
+/// Print one way's row of [`what_a_count_of_small_partitions_costs`]'s table, its walks and steps a run
+///
+/// # Arguments
+///
+/// * `state` - Whether the rows were resident or archived
+/// * `way` - How they were read
+/// * `took` - The median run's wall time
+/// * `rows` - The rows read
+/// * `pages` - The pages its last run took
+/// * `steps` - What its runs walked, held their shards' loops for and read, every run's together
+fn print_tick_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages: u64, steps: LoopSteps) {
+    // every figure a run's, the runs' together divided among them
+    let runs = TICK_RUNS as u64;
+    #[allow(clippy::cast_precision_loss)]
+    let rate = rows as f64 / took.as_secs_f64();
+    // the walks of a tablet a page took
+    #[allow(clippy::cast_precision_loss)]
+    let walks_a_page = steps.walks as f64 / runs as f64 / pages.max(1) as f64;
+    // the captures' own cpu each, in microseconds
+    #[allow(clippy::cast_precision_loss)]
+    let capture_us = steps.capture_cpu_ns as f64 / steps.captures.max(1) as f64 / 1_000.0;
+    println!(
+        "| {state} | {way} | {:.3} | {rate:.0} | {pages} | {} | {walks_a_page:.2} | {} | {} | {} | {} | {} | {capture_us:.1} | {} | {} | {} | {} |",
+        took.as_secs_f64(),
+        steps.walks / runs,
+        steps.ended_limit / runs,
+        steps.ended_bytes / runs,
+        steps.ended_range / runs,
+        steps.ended_short / runs,
+        steps.captures / runs,
+        steps.captures_past / runs,
+        steps.reads / runs,
+        steps.map_reads / runs,
+        steps.map_cached / runs
     );
 }
