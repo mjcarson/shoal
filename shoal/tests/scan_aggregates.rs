@@ -626,7 +626,9 @@ fn walks(pool: &ShoalPool<TallyDb>) -> ScanFigures {
 }
 
 /// What a scan's pages held their shards' loops for between two readings of their figures: encode steps,
-/// captures, the captures' own cpu, and the captures past 100 µs of it
+/// captures, the captures' own cpu, and the captures past 100 µs of it; and since
+/// [O185](../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)
+/// the reads they made of their archives' records and of their maps' runs
 #[derive(Debug, Clone, Copy)]
 struct LoopSteps {
     /// The encode steps
@@ -637,6 +639,10 @@ struct LoopSteps {
     capture_cpu_ns: u64,
     /// The captures that held their loop past 100 µs of their own cpu
     captures_past: u64,
+    /// The archive reads of records issued, a chain's records a read each
+    reads: u64,
+    /// The reads of the archive maps' runs from the device
+    map_reads: u64,
 }
 
 impl LoopSteps {
@@ -654,6 +660,8 @@ impl LoopSteps {
             captures: now.captures.all.steps - was.captures.all.steps,
             capture_cpu_ns: now.captures.all.cpu_ns - was.captures.all.cpu_ns,
             captures_past: now.captures.past_cpu[0] - was.captures.past_cpu[0],
+            reads: now.reads - was.reads,
+            map_reads: now.map_reads - was.map_reads,
         }
     }
 }
@@ -663,7 +671,9 @@ impl LoopSteps {
 /// what each answered its client (F156); and since
 /// [O184](../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)
 /// the same of a sorted table of ten rows a partition, a scan of its rows and a count, and the encode steps
-/// and captures each way held its shards' loops for. A measurement, not a check: run it on a quiet host in
+/// and captures each way held its shards' loops for; and since
+/// [O185](../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)
+/// the reads each way made of its archives' records and of their maps. A measurement, not a check: run it on a quiet host in
 /// release, its storage on a filesystem that reads directly, its shards placed by the physical cores they
 /// keep off
 ///
@@ -697,9 +707,9 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
         .collect();
     insert_readings(&client, &readings).await?;
     println!(
-        "| State | Way | Median seconds | Rows a second | Pages | Answer bytes | Encode steps | Captures | Capture cpu µs | Captures past 100 µs |"
+        "| State | Way | Median seconds | Rows a second | Pages | Answer bytes | Encode steps | Captures | Capture cpu µs | Captures past 100 µs | Archive reads | Map reads |"
     );
-    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     let mut pool = Some(pool);
     let mut client = Some(client);
     for state in ["resident", "archived"] {
@@ -797,7 +807,7 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
 /// * `rows` - The rows read
 /// * `pages` - The pages it took
 /// * `bytes` - What its answers' bodies held
-/// * `steps` - What its runs held their shards' loops for, every run's together
+/// * `steps` - What its runs held their shards' loops for and read, every run's together
 fn print_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages: u64, bytes: u64, steps: LoopSteps) {
     #[allow(clippy::cast_precision_loss)]
     let rate = rows as f64 / took.as_secs_f64();
@@ -805,10 +815,12 @@ fn print_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages
     #[allow(clippy::cast_precision_loss)]
     let capture_us = steps.capture_cpu_ns as f64 / steps.captures.max(1) as f64 / 1_000.0;
     println!(
-        "| {state} | {way} | {:.3} | {rate:.0} | {pages} | {bytes} | {} | {} | {capture_us:.1} | {} |",
+        "| {state} | {way} | {:.3} | {rate:.0} | {pages} | {bytes} | {} | {} | {capture_us:.1} | {} | {} | {} |",
         took.as_secs_f64(),
         steps.encodes,
         steps.captures,
-        steps.captures_past
+        steps.captures_past,
+        steps.reads,
+        steps.map_reads
     );
 }
