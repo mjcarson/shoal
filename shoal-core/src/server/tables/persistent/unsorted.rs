@@ -31,7 +31,7 @@ use crate::server::tables::partitions::PartitionRead;
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
 use crate::server::tables::walk::{
-    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeTook, Folded, PendingWalk, WalkBounds,
+    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeTook, Folded, Look, PendingWalk, WalkBounds,
     WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
@@ -2739,7 +2739,7 @@ where
             },
             MaybeLoaded::Accessible(read) => match &read.archived().row {
                 ArchivedMaybeRow::Row(_) => Ok(Captured::Shared {
-                    pieces: vec![PartitionBytes::Record(read.shared())],
+                    pieces: vec![crate::server::tables::SharedRecord::from(read.shared_record())],
                 }),
                 ArchivedMaybeRow::Tombstone => Ok(Captured::Shadow),
             },
@@ -2780,30 +2780,36 @@ where
     /// # Arguments
     ///
     /// * `key` - The partition key, for an error
-    /// * `archived` - The record its archive holds, if it has one
+    /// * `archived` - A look at the record its archive holds, if it has one, which validates it unless
+    ///   an earlier look kept that it was
+    ///   ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
     /// * `resident` - A resident copy, which an unsorted table never asks to fold
     fn walk_fold(
         key: u64,
-        archived: Option<&[u8]>,
+        archived: Option<Look<'_>>,
         resident: Option<&[u8]>,
     ) -> Result<Option<Folded>, ServerError> {
-        // a resident copy is the newer, if one is ever handed in
-        let Some(bytes) = resident.or(archived) else {
-            return Ok(None);
+        // a resident copy is the newer, if one is ever handed in, and an archived record is looked at
+        // through what an earlier look kept of it, if it kept anything (O173)
+        let look = match (resident, archived) {
+            (Some(bytes), _) => Look::bytes(bytes),
+            (None, Some(look)) => look,
+            (None, None) => return Ok(None),
         };
-        // validated before it is handed out, and left out if its row was deleted
-        let partition = <UnsortedPartition<R> as RkyvSupport>::access(bytes).map_err(|error| {
-            ServerError::GlommioGeneric(format!(
-                "walked partition {key:016x} does not validate: {error}"
-            ))
-        })?;
-        // counted as a record validated on a walk's path (O173)
-        crate::server::tables::partitions::count_walk_validated(bytes.len());
-        match &partition.row {
+        // validated before it is handed out, unless an earlier look kept that it was, and left out if
+        // its row was deleted
+        let partition = look
+            .archived::<crate::server::tables::partitions::ArchivedUnsortedPartition<R>>()
+            .map_err(|error| {
+                ServerError::GlommioGeneric(format!(
+                    "walked partition {key:016x} does not validate: {error}"
+                ))
+            })?;
+        match (&partition.row, resident) {
             // a resident copy handed in is copied, and an archived record is handed out as it lies
-            ArchivedMaybeRow::Row(_) if resident.is_some() => Ok(Some(Folded::Made(1, aligned(bytes)))),
-            ArchivedMaybeRow::Row(_) => Ok(Some(Folded::AsItLies(1))),
-            ArchivedMaybeRow::Tombstone => Ok(None),
+            (ArchivedMaybeRow::Row(_), Some(bytes)) => Ok(Some(Folded::Made(1, aligned(bytes)))),
+            (ArchivedMaybeRow::Row(_), None) => Ok(Some(Folded::AsItLies(1))),
+            (ArchivedMaybeRow::Tombstone, _) => Ok(None),
         }
     }
 

@@ -89,6 +89,27 @@ pub unsafe trait StableBytes: Deref<Target = [u8]> {}
 // completes, so every deref yields the same bytes.
 unsafe impl StableBytes for ReadResult {}
 
+// SAFETY: a `bytes::Bytes` changes its pointer or length only through `&mut self`, which a
+// `ValidatedArchive` and a `SharedRecord` never hand out, and the buffer behind one is never written
+// through it: its storage is reached through `&self` alone. Its clone is another handle to that buffer.
+unsafe impl StableBytes for bytes::Bytes {}
+
+/// Stable bytes whose clone is another handle to the very same bytes, never a copy of them, which a
+/// look kept with an archive's bytes may travel with
+/// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+///
+/// # Safety
+///
+/// A clone must deref to the same pointer and length as the value it was cloned from, for as long as
+/// either lives.
+pub unsafe trait SharedBytes: StableBytes + Clone {}
+
+// SAFETY: a `ReadResult`'s clone is another handle to its DMA buffer, its pointer and length copied
+unsafe impl SharedBytes for ReadResult {}
+
+// SAFETY: a `bytes::Bytes`'s clone is another handle to its buffer, its pointer and length copied
+unsafe impl SharedBytes for bytes::Bytes {}
+
 // SAFETY: an `AlignedVec` only moves its buffer through `&mut self`, and a
 // `ValidatedArchive` never hands one out, so every deref yields the same bytes.
 //
@@ -149,6 +170,12 @@ pub const RECORD_BYTES_ALIGN: usize = 16;
 /// capture made. A glommio [`ReadResult`] never leaves its executor, so a walk's reads fill heap
 /// buffers instead, whose records cross with the page that hands them out.
 ///
+/// A record keeps what the first look a walk took at it found: that its bytes validated as an
+/// archived type, and where that archive's root lies. Every later look at it as that type reads it
+/// where it lies, with no validation: its table's span and fold, a fold over its pieces and its page's
+/// encoder
+/// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)).
+///
 /// # Invariants
 ///
 /// **A read record is always at a [`RECORD_BYTES_ALIGN`] boundary.** [`RecordBytes::read`] is the
@@ -158,10 +185,19 @@ pub const RECORD_BYTES_ALIGN: usize = 16;
 /// **A read record holds its whole read buffer**, other records' bytes included, until the last
 /// record of that read is dropped; a page's draw on its scan budget covers the buffer for as long as
 /// the page holds any of them.
-#[derive(Clone, Default)]
+///
+/// **A kept look is what validating these very bytes found.** [`RecordBytes::check`] is the only
+/// way to set one, and it validates first; every constructor sets none; the bytes never change
+/// ([`StableBytes`]) and `held` is never assigned after a record is made; and a clone keeps it only
+/// for a read record, whose clone is a handle to the same buffer. A copy of bytes of their own is
+/// other bytes, at another address, and keeps none (O173).
+#[derive(Default)]
 pub struct RecordBytes {
     /// What holds the bytes, private so a read record is made only by [`RecordBytes::read`]
     held: HeldBytes,
+    /// What a look that validated these bytes found, private so only [`RecordBytes::check`] sets it
+    /// (O173)
+    kept: Option<Kept>,
 }
 
 /// What holds a [`RecordBytes`]'s bytes
@@ -181,6 +217,80 @@ impl Default for HeldBytes {
     }
 }
 
+/// What validating a record's bytes as an archived type found: the type, and where its root lies,
+/// kept with the bytes so no later look at them as that type validates them again
+/// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+///
+/// Private, and made only by [`Kept::validate`], so one that exists was found by validating the bytes
+/// it was kept with, as [`CheckedRecord`]'s check was.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    /// The archived type the bytes validated as
+    kind: TypeId,
+    /// The offset of the archive's root, from the length validation saw
+    root_pos: usize,
+}
+
+impl Kept {
+    /// Validate bytes as an archived type, counted as a validation on a walk's path, and keep what it
+    /// found
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The record's bytes
+    fn validate<T>(bytes: &[u8]) -> Result<Kept, rkyv::rancor::Error>
+    where
+        T: rkyv::Portable + for<'a> CheckBytes<crate::shared::partitions::PartitionValidator<'a>> + 'static,
+    {
+        // every byte validated, the one time a look validates them
+        rkyv::access::<T, rkyv::rancor::Error>(bytes)?;
+        count_walk_validated(bytes.len());
+        Ok(Kept {
+            kind: TypeId::of::<T>(),
+            root_pos: rkyv::api::root_position::<T>(bytes.len()),
+        })
+    }
+
+    /// Whether the bytes were found an archive of this type
+    fn is<T: 'static>(&self) -> bool {
+        // the very type, never one of the same layout
+        self.kind == TypeId::of::<T>()
+    }
+
+    /// Read bytes as the archived type they were found to be, where they lie, with no validation
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be the very bytes [`Kept::validate`] found this of, unchanged since, and `T` the
+    /// type it found them to be ([`Kept::is`]). `rkyv::access` is a check of the root's position
+    /// followed by `access_pos_unchecked` at it, so this is the second half of a call that already
+    /// succeeded, as [`ValidatedArchive::archived`] is.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes it was found of
+    unsafe fn read<'b, T: rkyv::Portable>(&self, bytes: &'b [u8]) -> &'b T {
+        // SAFETY: the caller's, above
+        unsafe { rkyv::api::access_pos_unchecked::<T>(bytes, self.root_pos) }
+    }
+}
+
+/// Read bytes as an archived type, validating them, counted as a validation on a walk's path
+/// (O173)
+///
+/// # Arguments
+///
+/// * `bytes` - The record's bytes
+fn validated_walked<T>(bytes: &[u8]) -> Result<&T, rkyv::rancor::Error>
+where
+    T: rkyv::Portable + for<'a> CheckBytes<crate::shared::partitions::PartitionValidator<'a>> + 'static,
+{
+    // validated, and counted, but kept nowhere
+    let archived = rkyv::access::<T, rkyv::rancor::Error>(bytes)?;
+    count_walk_validated(bytes.len());
+    Ok(archived)
+}
+
 impl RecordBytes {
     /// A record where its read put it, or a copy of it if it does not lie at a sixteen byte boundary
     ///
@@ -196,10 +306,12 @@ impl RecordBytes {
             owned.extend_from_slice(&bytes);
             return RecordBytes {
                 held: HeldBytes::Owned(owned),
+                kept: None,
             };
         }
         RecordBytes {
             held: HeldBytes::Read(bytes),
+            kept: None,
         }
     }
 
@@ -209,13 +321,81 @@ impl RecordBytes {
         // a read record is a range of its read's buffer
         matches!(self.held, HeldBytes::Read(_))
     }
+
+    /// Whether a look validated these bytes and kept that it did, as any type (O173)
+    #[must_use]
+    pub fn is_kept(&self) -> bool {
+        // a look keeps what it found only when it validated
+        self.kept.is_some()
+    }
+
+    /// Read the record as an archived type, validating it the first time and keeping that it did, so
+    /// every later look at it as that type reads it where it lies
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    ///
+    /// # Errors
+    ///
+    /// Bytes that do not validate as the type, which keep nothing.
+    pub fn check<T>(&mut self) -> Result<&T, rkyv::rancor::Error>
+    where
+        T: rkyv::Portable + for<'a> CheckBytes<crate::shared::partitions::PartitionValidator<'a>> + 'static,
+    {
+        // validated only if no look kept that these bytes are this type
+        let kept = match self.kept.filter(Kept::is::<T>) {
+            Some(kept) => kept,
+            None => {
+                let kept = Kept::validate::<T>(self)?;
+                self.kept = Some(kept);
+                kept
+            }
+        };
+        // SAFETY: `kept` was found of these very bytes, which never change and are never replaced
+        // (this type's invariants), as `T`
+        Ok(unsafe { kept.read::<T>(self) })
+    }
+
+    /// Read the record as an archived type: where it lies if a look kept that it validated as that
+    /// type, and validated otherwise, keeping nothing (O173)
+    ///
+    /// # Errors
+    ///
+    /// Bytes that do not validate as the type.
+    pub fn archived<T>(&self) -> Result<&T, rkyv::rancor::Error>
+    where
+        T: rkyv::Portable + for<'a> CheckBytes<crate::shared::partitions::PartitionValidator<'a>> + 'static,
+    {
+        match self.kept.filter(Kept::is::<T>) {
+            // SAFETY: `kept` was found of these very bytes, which never change and are never
+            // replaced (this type's invariants), as `T`
+            Some(kept) => Ok(unsafe { kept.read::<T>(self) }),
+            None => validated_walked::<T>(self),
+        }
+    }
+}
+
+impl Clone for RecordBytes {
+    /// Another handle to a read record's buffer, which keeps what a look found of it, or a copy of
+    /// bytes of their own, which keeps nothing: it is other bytes (O173)
+    fn clone(&self) -> Self {
+        match &self.held {
+            HeldBytes::Read(read) => RecordBytes {
+                held: HeldBytes::Read(read.clone()),
+                kept: self.kept,
+            },
+            HeldBytes::Owned(owned) => RecordBytes {
+                held: HeldBytes::Owned(owned.clone()),
+                kept: None,
+            },
+        }
+    }
 }
 
 impl From<AlignedVec> for RecordBytes {
-    /// Bytes of their own, as a fold or a capture made them
+    /// Bytes of their own, as a fold or a capture made them, which no look has validated yet
     fn from(owned: AlignedVec) -> Self {
         RecordBytes {
             held: HeldBytes::Owned(owned),
+            kept: None,
         }
     }
 }
@@ -248,6 +428,155 @@ impl std::fmt::Debug for RecordBytes {
 // the read is done: `Bytes::from_owner` reaches it through `AsRef` alone. An `AlignedVec` moves its
 // buffer only through `&mut self` too. Which arm a value is never changes.
 unsafe impl StableBytes for RecordBytes {}
+
+/// A record of a partition held resident as its archive's records, shared with a walk from the
+/// archive its load validated, and keeping that it did: no look a walk takes at it validates it again
+/// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+///
+/// What it keeps comes only from [`ValidatedArchive::shared_record`], so it was found of its bytes;
+/// [`SharedRecord::unkept`] keeps nothing, and every look at one validates it. A walk hands out a copy
+/// of it, since its bytes are its table's and never leave its shard's thread, and the copy keeps
+/// nothing. It is never cloned: a clone of bytes of their own would be a copy.
+pub struct SharedRecord<B = PartitionBytes> {
+    /// The archive's bytes, another handle to them, private and never handed out by `&mut`
+    raw: B,
+    /// What the archive's validation found of them, as an archived type, if they were validated
+    kept: Option<Kept>,
+}
+
+impl SharedRecord<PartitionBytes> {
+    /// A resident record no validation is kept for, which every look at it validates: a fake
+    /// capture's in a test
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - The record's bytes
+    #[must_use]
+    pub fn unkept(raw: PartitionBytes) -> Self {
+        // nothing found, so nothing kept
+        SharedRecord { raw, kept: None }
+    }
+}
+
+impl From<SharedRecord<ReadResult>> for SharedRecord<PartitionBytes> {
+    /// The same handle to the same bytes as a partition's, keeping what their validation found
+    fn from(record: SharedRecord<ReadResult>) -> Self {
+        // a record's arm derefs to the very read it holds
+        SharedRecord {
+            raw: PartitionBytes::Record(record.raw),
+            kept: record.kept,
+        }
+    }
+}
+
+impl<B: StableBytes> Deref for SharedRecord<B> {
+    type Target = [u8];
+
+    /// The record's archived bytes, where its load put them
+    fn deref(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+impl<B: StableBytes> std::fmt::Debug for SharedRecord<B> {
+    /// Its length, never its bytes
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SharedRecord").field("len", &self.raw.len()).finish()
+    }
+}
+
+/// One record of a partition as a walk hands it to its table to read, and what an earlier look at
+/// it found
+/// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+///
+/// Its fields are private, and each constructor borrows what it reads from for as long as the look
+/// lives, so a look that reads a record where it lies reads the very bytes a validation found it of.
+pub struct Look<'a> {
+    /// What it reads, and what it knows of it
+    at: LookAt<'a>,
+}
+
+/// What a [`Look`] reads
+enum LookAt<'a> {
+    /// A record a walk read or made, which keeps what a look that validates it finds
+    Record(&'a mut RecordBytes),
+    /// Bytes whose archive was validated, and what that found
+    Kept(&'a [u8], Kept),
+    /// Bytes no look is kept for, validated every time: a resident copy or a part's own rows
+    Bytes(&'a [u8]),
+}
+
+impl<'a> Look<'a> {
+    /// A look at a record a walk read or made, which keeps what it finds if it validates it
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record
+    pub fn record(record: &'a mut RecordBytes) -> Self {
+        Look {
+            at: LookAt::Record(record),
+        }
+    }
+
+    /// A look at a resident record shared from its validated archive, which validates nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record
+    pub fn shared<B: StableBytes>(record: &'a SharedRecord<B>) -> Self {
+        // what its archive's validation found, if it was validated
+        match record.kept {
+            Some(kept) => Look {
+                at: LookAt::Kept(&record.raw, kept),
+            },
+            None => Look {
+                at: LookAt::Bytes(&record.raw),
+            },
+        }
+    }
+
+    /// A look at bytes no look is kept for, which validates them each time
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes
+    pub fn bytes(bytes: &'a [u8]) -> Self {
+        Look {
+            at: LookAt::Bytes(bytes),
+        }
+    }
+
+    /// The bytes it reads
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        // whatever holds them
+        match &self.at {
+            LookAt::Record(record) => record,
+            LookAt::Kept(bytes, _) | LookAt::Bytes(bytes) => bytes,
+        }
+    }
+
+    /// Read the record as an archived type: where it lies if an earlier look found it that type, and
+    /// validated otherwise, which a record keeps
+    ///
+    /// # Errors
+    ///
+    /// Bytes that do not validate as the type.
+    pub fn archived<T>(self) -> Result<&'a T, rkyv::rancor::Error>
+    where
+        T: rkyv::Portable + for<'v> CheckBytes<crate::shared::partitions::PartitionValidator<'v>> + 'static,
+    {
+        match self.at {
+            // validated once, and kept with the record
+            LookAt::Record(record) => record.check::<T>(),
+            // SAFETY: `kept` was found of these very bytes by their archive's validation, as
+            // `SharedRecord` and `ValidatedArchive` keep them, and they are borrowed from it unchanged
+            LookAt::Kept(bytes, kept) if kept.is::<T>() => Ok(unsafe { kept.read::<T>(bytes) }),
+            // nothing kept for them as this type
+            LookAt::Kept(bytes, _) | LookAt::Bytes(bytes) => validated_walked::<T>(bytes),
+        }
+    }
+}
 
 thread_local! {
     /// The partition records this thread validated on a walk's path since it started, and their
@@ -384,6 +713,9 @@ impl<P, B: StableBytes> ValidatedArchive<P, B> {
     /// * ~~`new` is the only constructor~~ `new` validates, and `from_checked` takes only a record
     ///   checked as this same `P` (its `TypeId`) over the same length, so a `ValidatedArchive` that
     ///   exists was validated (O165). `CheckedRecord` keeps its bytes as privately as this does.
+    ///   [`Self::from_record`] takes a walk's record only where a look kept that it validated as
+    ///   `P`'s archived type, and validates it otherwise (O173); `RecordBytes` keeps its bytes and
+    ///   its look as privately.
     /// * `raw` is private and is never exposed by reference or by `&mut`, so the bytes behind
     ///   it are the bytes validation saw.
     /// * [`StableBytes`] requires every deref to yield that same pointer and length.
@@ -421,6 +753,59 @@ impl<P, B: StableBytes> ValidatedArchive<P, B> {
     {
         // a buffer that never moves and never changes, shared rather than copied
         self.raw.clone()
+    }
+
+    /// Another handle to the same validated bytes as a walk's record, keeping that they validated as
+    /// `P`'s archived type, so no look a walk takes at them validates them again
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    ///
+    /// Only for bytes whose clone is a handle to the very same bytes ([`SharedBytes`]): a copy is
+    /// other bytes, which no validation of these found anything of.
+    pub fn shared_record(&self) -> SharedRecord<B>
+    where
+        B: SharedBytes,
+        P: Archive,
+        <P as Archive>::Archived: 'static,
+    {
+        // the archive's validation, kept with a handle to the bytes it saw
+        SharedRecord {
+            raw: self.raw.clone(),
+            kept: Some(Kept {
+                kind: TypeId::of::<<P as Archive>::Archived>(),
+                root_pos: self.root_pos,
+            }),
+        }
+    }
+}
+
+impl<P> ValidatedArchive<P, RecordBytes> {
+    /// The archive of a record a walk read, which validates nothing where a look kept that the record
+    /// validated as `P`'s archived type, and validates it otherwise, as [`Self::new`] would
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record
+    ///
+    /// # Errors
+    ///
+    /// A record no look kept as the type whose bytes do not validate as it.
+    pub fn from_record(mut record: RecordBytes) -> Result<Self, rkyv::rancor::Error>
+    where
+        P: Archive,
+        <P as Archive>::Archived:
+            rkyv::Portable + for<'a> CheckBytes<crate::shared::partitions::PartitionValidator<'a>> + 'static,
+    {
+        // validated only if no look kept that these bytes are this type
+        record.check::<<P as Archive>::Archived>()?;
+        let kept = record.kept.ok_or_else(|| rkyv::rancor::Error::new(CheckRefused("a checked record kept nothing".into())))?;
+        let len = record.len();
+        Ok(ValidatedArchive {
+            raw: record,
+            len,
+            root_pos: kept.root_pos,
+            kind: PhantomData,
+        })
     }
 }
 
@@ -4759,6 +5144,98 @@ mod tests {
         assert!(ValidatedArchive::<SortedPartition<TestRow>, _>::new(truncated).is_err());
         // and the archive it came from is still fine
         assert!(ValidatedArchive::<SortedPartition<TestRow>, _>::new(raw).is_ok());
+    }
+
+    /// The records this thread validated on a walk's path since it started
+    fn validated() -> u64 {
+        // the thread's own count, records alone
+        super::walk_validated().0
+    }
+
+    /// A record a look validated as an archived type keeps that it did: every later look at it as that
+    /// type reads it where it lies with no validation, while a look as another type, a copy of a
+    /// record held in bytes of its own, and bytes that failed are each validated again
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    #[test]
+    fn a_record_validated_once_is_read_as_its_type_without_validating() {
+        use super::{ArchivedSortedPartition, Look, RecordBytes};
+        let raw = archived_of(&["a", "b", "c"]);
+        // a record of bytes of its own: its first look validates it, once, and keeps that it did
+        let mut record = RecordBytes::from(aligned_copy(&raw));
+        assert!(!record.is_kept());
+        let before = validated();
+        assert_eq!(record.check::<ArchivedSortedPartition<TestRow>>().unwrap().rows.len(), 3);
+        assert_eq!(validated(), before + 1);
+        assert!(record.is_kept());
+        // every later look as that type reads it where it lies
+        assert_eq!(record.check::<ArchivedSortedPartition<TestRow>>().unwrap().rows.len(), 3);
+        assert_eq!(record.archived::<ArchivedSortedPartition<TestRow>>().unwrap().rows.len(), 3);
+        let looked = Look::record(&mut record).archived::<ArchivedSortedPartition<TestRow>>().unwrap();
+        assert_eq!(looked.rows.len(), 3);
+        assert_eq!(validated(), before + 1);
+        // a look as another type validates, and keeps nothing over what was kept
+        record.archived::<rkyv::Archived<u32>>().unwrap();
+        assert_eq!(validated(), before + 2);
+        record.archived::<ArchivedSortedPartition<TestRow>>().unwrap();
+        assert_eq!(validated(), before + 2);
+        // a copy of bytes of their own is other bytes, at another address, and keeps nothing
+        let copy = record.clone();
+        assert!(!copy.is_kept());
+        copy.archived::<ArchivedSortedPartition<TestRow>>().unwrap();
+        assert_eq!(validated(), before + 3);
+        // a read record's clone is a handle to the same buffer, and keeps what its look found
+        let mut read = RecordBytes::read(bytes::Bytes::from_owner(raw.clone()));
+        assert!(read.is_read());
+        read.check::<ArchivedSortedPartition<TestRow>>().unwrap();
+        let handle = read.clone();
+        assert!(handle.is_kept());
+        assert_eq!(handle.as_ptr(), read.as_ptr());
+        let before = validated();
+        handle.archived::<ArchivedSortedPartition<TestRow>>().unwrap();
+        assert_eq!(validated(), before);
+        // bytes that do not validate keep nothing, and the next look validates them again
+        let mut broken = RecordBytes::from(aligned_copy(&raw[..raw.len() - 1]));
+        assert!(broken.check::<ArchivedSortedPartition<TestRow>>().is_err());
+        assert!(!broken.is_kept());
+        assert!(broken.check::<ArchivedSortedPartition<TestRow>>().is_err());
+        assert_eq!(validated(), before);
+    }
+
+    /// A resident record shared from the archive its load validated, and a walk's record a look kept
+    /// that it validated, are read by every look and taken as a fold's archive with no validation; a
+    /// shared record nothing is kept for is validated at every look, and a record no look validated is
+    /// validated as a fold takes it (O173)
+    #[test]
+    fn a_shared_or_kept_record_is_never_validated_again() {
+        use super::{ArchivedSortedPartition, Look, PartitionBytes, RecordBytes, SharedRecord};
+        let raw = archived_of(&["a", "b", "c"]);
+        // a resident archive, validated as a load validates it, shared with a walk as its record
+        let archive =
+            ValidatedArchive::<SortedPartition<TestRow>, bytes::Bytes>::new(bytes::Bytes::from_owner(raw.clone())).unwrap();
+        let shared = archive.shared_record();
+        let before = validated();
+        let looked = Look::shared(&shared).archived::<ArchivedSortedPartition<TestRow>>().unwrap();
+        assert_eq!(looked.rows.len(), 3);
+        assert_eq!(Look::shared(&shared).as_bytes().as_ptr(), archive.as_bytes().as_ptr());
+        assert_eq!(validated(), before);
+        // a shared record nothing is kept for, as a test's fake capture shares, is validated each look
+        let unkept = SharedRecord::unkept(PartitionBytes::Folded(aligned_copy(&raw)));
+        Look::shared(&unkept).archived::<ArchivedSortedPartition<TestRow>>().unwrap();
+        Look::shared(&unkept).archived::<ArchivedSortedPartition<TestRow>>().unwrap();
+        assert_eq!(validated(), before + 2);
+        // a record a look kept is taken as a fold's archive with no validation
+        let mut kept = RecordBytes::from(aligned_copy(&raw));
+        kept.check::<ArchivedSortedPartition<TestRow>>().unwrap();
+        let before = validated();
+        let taken = ValidatedArchive::<SortedPartition<TestRow>, RecordBytes>::from_record(kept).unwrap();
+        assert_eq!(taken.archived().rows.len(), 3);
+        assert_eq!(validated(), before);
+        // one no look validated is validated as it is taken, and one that does not validate is refused
+        let fresh = RecordBytes::from(aligned_copy(&raw));
+        ValidatedArchive::<SortedPartition<TestRow>, RecordBytes>::from_record(fresh).unwrap();
+        assert_eq!(validated(), before + 1);
+        let broken = RecordBytes::from(aligned_copy(&raw[..raw.len() - 1]));
+        assert!(ValidatedArchive::<SortedPartition<TestRow>, RecordBytes>::from_record(broken).is_err());
     }
 
     #[test]

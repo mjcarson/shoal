@@ -50,6 +50,14 @@ since [O165](../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pie
 of a get's partition at a time; `archived` then reads without validating. `MaybeLoaded::Accessible` holds one of these instead of a bare buffer, so the
 type carries the fact that validation happened rather than each reader having to redo it.
 
+**A walk's records carry the same fact** since
+[O173](../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it). A
+`RecordBytes` keeps what the first look its page took at it found, the archived type it validated as (its
+`TypeId`) and its root's position, set only by `RecordBytes::check`, which validates first. `from_record` makes a
+`ValidatedArchive` of such a record with no validation, and validates one nothing was kept for. A resident
+archive shares its bytes with a scan's page through `shared_record`, keeping its own validation, only where a
+clone of its bytes is a handle to the same buffer (`SharedBytes`): a copy is other bytes.
+
 **Four sites construct one**, and they are exactly the places a partition arrives from disk:
 `PersistentSortedTable::load_partition`, `PersistentUnsortedTable::load_partition` (twice, for the
 vacant and the stale-accessible entry), and `FileSystem::load_scanned` on the recovery path.
@@ -163,7 +171,8 @@ This is the section to read before changing `ValidatedArchive`.
 1. ~~**`new` must remain the only constructor.**~~ **Every constructor validates these bytes as `P`, or
    takes a proof that they were.** Since O165 there are two: `new`, and `from_checked`, which takes a
    `CheckedRecord` only `CheckedRecord::check::<P>` makes and refuses one whose `TypeId` or length is not
-   its own. Every guarantee here reduces to "this value exists,
+   its own. Since O173 a third, `from_record`, takes a walk's `RecordBytes` whose kept look names `P`'s
+   archived type, which only `RecordBytes::check` sets after validating it, and validates any other. Every guarantee here reduces to "this value exists,
    therefore these bytes were validated". A third way to build one — a `From`, a struct literal
    reachable from outside the module, a `#[cfg(test)]` shortcut — voids it, and so does a way to make a
    `CheckedRecord` that did not run `P::access` or to reach its bytes by `&mut`. This is also where
@@ -292,6 +301,8 @@ Recorded rather than explained away, and filed as
 | `an_accessible_unsorted_get_returns_its_row` | The unsorted archived get |
 | `an_accessible_unsorted_tombstone_is_tombstoned` | An archived tombstone read as a live row |
 | `an_accessible_unsorted_update_deserializes` | An update against an archived unsorted partition |
+| `a_record_validated_once_is_read_as_its_type_without_validating` | A walk's record validated again after a look kept that it was, or read unchecked as a type it was never validated as, or a copy keeping its original's look (O173) |
+| `a_shared_or_kept_record_is_never_validated_again` | A resident record shared with a page, or a kept record taken by `from_record`, validated again, or an unkept one taken unvalidated (O173) |
 | `partition_sorted/maybe_loaded/*` | Not a test — the benchmark group that adjudicates this, and the first one to reach `MaybeLoaded` at all |
 
 ## Related

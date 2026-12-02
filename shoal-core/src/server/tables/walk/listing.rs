@@ -107,11 +107,12 @@ where
             body.last_read = Some(key);
         }
         for piece in partition.pieces() {
-            // the piece as the table's archived partition, validated where it lies
-            let archived = rkyv::access::<<M::ObjectMeta as PartitionedRow>::Partition, rkyv::rancor::Error>(piece)
+            // the piece as the table's archived partition where it lies: validated only if no look the
+            // walk took at it kept that it was
+            // ([O173](../../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+            let archived = piece
+                .archived::<<M::ObjectMeta as PartitionedRow>::Partition>()
                 .map_err(|error| named(key, error))?;
-            // counted as a record validated on a walk's path (O173)
-            crate::server::tables::partitions::count_walk_validated(piece.len());
             // about what reading one of its entries took, which the page's steps count
             let entries: usize = archived
                 .live_values()

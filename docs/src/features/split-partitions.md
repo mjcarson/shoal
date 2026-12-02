@@ -86,6 +86,20 @@ the nearer of the window's end and where the steps stopped, the overlay's pieces
 pieces laid over the window and the fragments that meet it in one fold. Before it the whole archive was read
 under every page's pieces.
 
+### Each record looked at once
+
+~~A page asked its table where a record ends (`walk_edge`) each time it needed to know: once for a record it
+searched past, again for the last record it took when it cut, and the fold validated the record once more, so a
+record was validated up to three times and a page in rows validated it a fourth.~~ Since
+[O173](../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it) a record
+is validated once, by the first look its page takes at it, and keeps that it was (`RecordBytes::check`). Every
+later look reads it where it lies: its table's span and fold, a fold over pieces
+(`ValidatedArchive::from_record`), and the rows, aggregate and listing encoders. What a look learns of a record's
+sort keys, its first and last (`WalkSpan`), is kept beside it for the cut, and where its rows lie beside a position
+is its span ordered against the position's key. A partition held in memory as its archive's records shares each
+record keeping that its load validated it (`SharedRecord`), so its page validates none of them; a page in rows
+validates the copy it hands out, once. A node counts every validation on a walk's path (`ScanFigures::validated`).
+
 ### The position
 
 `Position` is the last sort key handed out, in its table's archived form, with a hint beside it: how
@@ -232,6 +246,11 @@ then carries half a page, and the scan asks about twice as many pages of it.
   rows for good: archive ids are never reused and records never rewritten. Never by its partition's key or its
   place in the chain, which a merge changes (O172).
 - **A planned overlay is judged by its rows and its archive's bytes together** ([item 476](../appendix/resolved/overlay-judged-with-its-archive.md)).
+- **A record's kept look is what validating its very bytes found** (O173). Only `RecordBytes::check` sets one, and it
+  validates first; a resident record's comes only from the archive its load validated
+  (`ValidatedArchive::shared_record`); every constructor sets none, and a copy of bytes of their own keeps none. A
+  look that finds nothing kept validates, so a path that forgets one validates again rather than trusting bytes no
+  validation saw.
 
 ## Performance
 
@@ -252,6 +271,11 @@ the archive once; and with two fragments past its base, in pages of 128 KiB, 942
 a node's first such scan, the base once and the fragments twice, and 851,968, all of it once, once their spans are
 known. A count, not a time, and the figures O172's page sets out.
 
+Since [O173](../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it) a
+record is validated once a page: the same big group scanned from its archive in pages of 64 KiB validates as many
+records as it reads, their bytes the bytes it read, where it validated 14 for 10 read in partitions, and held in
+memory as its archive's records it validates none, where it validated 18. A count, held by the tests below.
+
 ## Tests
 
 | Test | Where | Breaks if |
@@ -270,6 +294,8 @@ known. A count, not a time, and the figures O172's page sets out.
 | `a_split_partition_reads_only_the_fragments_over_its_window` | the same | Every page reads every fragment over the partition (O172) |
 | `split_tests::parts_clamped_at_a_cut_keep_only_rows_at_or_before_it`, `split_tests::a_fragment_meets_a_window_only_where_its_keys_do` | `shoal-core`, `tables/walk.rs` | An overlay's part passes the page's cut, or a fragment is kept or skipped against its span |
 | `fragment_span_tests::a_maps_fragment_spans_stay_within_their_bounds` | `shoal-core`, `storage/fs/map.rs` | The spans a map keeps pass their count or bytes, or one is found by another fragment's place |
+| `a_cut_partition_validates_each_record_it_reads_once` | `shoal`, `scan_pages.rs` | A page cut inside an archived partition validates a record again, at its cut, its fold or its encoder in rows (O173) |
+| `a_resident_cut_partition_is_validated_only_as_its_copies` | the same | A page cut inside a partition held as its archive's records validates a record its load validated (O173) |
 
 ## Related
 

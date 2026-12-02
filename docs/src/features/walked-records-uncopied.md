@@ -78,6 +78,14 @@ overlay's archive after its encode steps.
 (`Captured::Shared`) is still copied. Its buffer is the table's, read by a get on that shard, and never
 leaves its thread. The page's encode step drew the copy already, as it always did.
 
+**A record handed out as it lies keeps that it was validated.** Since
+[O173](../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it) the fold
+looks at an archived record through what an earlier look kept of it (`Look`), validates it only if nothing was
+kept, and the record keeps that it did (`RecordBytes::check`), so the page's rows, aggregate or listing encoder
+reads it where it lies with no validation. A resident partition's records are shared keeping that their load
+validated them (`SharedRecord`), so its fold validates nothing; its copy is other bytes and keeps nothing, and the
+encoder validates it once.
+
 **A page draws what it holds, once.**
 
 - A wave draws the heap buffers its reads fill, in whole blocks, and the copies its reader makes of a run
@@ -185,6 +193,9 @@ their entries.
   since `ServerMsg`'s `unsafe impl` would hide them.
 - **A read record is at a sixteen byte boundary.** `RecordBytes::read` is its only constructor, and it
   copies one that is not.
+- **A record keeps a look only for its very bytes** (O173): `RecordBytes::check` validates before it keeps, a
+  constructor keeps nothing, and a clone keeps it only as a handle to a read record's buffer, never as a copy of
+  bytes of their own.
 - **A walked partition's bytes are held no longer than its page's draw.** `WalkPage` and
   `PartitionBody` hold both, and a driver that reads a page's rows drops the page before it awaits
   anything long.

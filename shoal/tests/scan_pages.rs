@@ -1544,3 +1544,165 @@ async fn what_a_cut_partition_costs() -> Result<(), TestError> {
     drop(client);
     Ok(())
 }
+
+/// Write the big group alone, archive it by two starts, the second replaying nothing, and start the
+/// node a third time
+///
+/// Returns the node at its third start and its client.
+///
+/// # Arguments
+///
+/// * `conf` - The node's configuration
+async fn big_group_archived(conf: &Conf) -> Result<(Shoal<PageDbClient>, ShoalPool<PageDb>), TestError> {
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    insert_entries(&client, &(0..BIG_ROWS).map(wide).collect::<Vec<Entry>>()).await?;
+    // a start replays what its logs still held into memory over the archive of what they had
+    // compacted, and compacts them; after a second, nothing is replayed and the group is archived alone
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    pool.exit()?;
+    drop(client);
+    utils::start_with_conf::<PageDb>(conf.clone()).await
+}
+
+/// What a scan of the sorted table in pages of 64 KiB came to: the big group's rows, the pages that
+/// stopped inside it, and its node's figures before and after
+struct CutScan {
+    /// The big group's rows a scan in partitions handed out, in order; empty for one in rows
+    big: Vec<u64>,
+    /// The rows it handed out
+    rows: u64,
+    /// The pages that stopped inside a partition
+    cut: usize,
+    /// The bytes of archived records its pages read
+    from_archives: u64,
+    /// The bytes of resident partitions its pages handed out
+    from_memory: u64,
+    /// Its node's figures before it
+    before: ScanFigures,
+    /// And after it
+    after: ScanFigures,
+}
+
+impl CutScan {
+    /// Scan the sorted table whole in pages of 64 KiB, in partitions or in rows, and keep what it came to
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - The node
+    /// * `rows` - Whether its pages are answered in rows
+    fn of(pool: &ShoalPool<PageDb>, rows: bool) -> Self {
+        let mut scan = small_pages();
+        if rows {
+            scan = scan.in_rows(RkyvSupport::serialize(&EntryScan::new().spec()).expect("a spec archives").to_vec());
+        }
+        let before = walks(pool);
+        let mut by_group = BTreeMap::new();
+        let mut pages = Vec::new();
+        while !scan.done() {
+            let paged = scan.page(pool);
+            take_rows(&paged, &mut by_group);
+            pages.push(paged);
+            assert!(pages.len() < 10_000, "the scan never ended");
+        }
+        let after = walks(pool);
+        CutScan {
+            big: by_group.remove(&BIG).unwrap_or_default(),
+            rows: pages.iter().map(|paged| paged.read.rows).sum(),
+            cut: pages.iter().filter(|paged| !paged.read.position.is_empty()).count(),
+            from_archives: pages.iter().map(|paged| paged.read.from_archives).sum(),
+            from_memory: pages.iter().map(|paged| paged.read.from_memory).sum(),
+            before,
+            after,
+        }
+    }
+
+    /// The records the scan's node validated on its walks' path, and their bytes
+    fn validated(&self) -> (u64, u64) {
+        // the later figures less the earlier
+        (
+            self.after.validated - self.before.validated,
+            self.after.validated_bytes - self.before.validated_bytes,
+        )
+    }
+
+    /// The records of archives its node read
+    fn reads(&self) -> u64 {
+        // the scan class's, the later less the earlier
+        self.after.scan.reads - self.before.scan.reads
+    }
+}
+
+/// A sorted partition far past a page, handed out across pages from its archive in partitions and in
+/// rows, has each record its scan reads validated once, by the first look its page takes at it: where
+/// the page is cut, or its fold. Neither the fold after a cut nor the rows encoder validates it again,
+/// so the node's validations are its reads of records and their bytes the bytes it read, and every row
+/// is handed out once
+/// ([O173](../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+#[tokio::test]
+async fn a_cut_partition_validates_each_record_it_reads_once() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = split_conf(&temp_dir);
+    let (client, pool) = big_group_archived(&conf).await?;
+    until_archived(&pool, "Entry");
+    for rows in [false, true] {
+        let scanned = CutScan::of(&pool, rows);
+        // every row once, the partition cut at most pages, nothing resident
+        assert_eq!(scanned.rows, BIG_ROWS, "rows={rows}");
+        if !rows {
+            assert_eq!(scanned.big, (0..BIG_ROWS).collect::<Vec<u64>>());
+        }
+        assert!(scanned.cut >= 3, "600 KiB in pages of 64 KiB was cut {} times", scanned.cut);
+        assert_eq!(scanned.from_memory, 0);
+        // each record read validated once: as many validations as reads, of the bytes read
+        let (validated, validated_bytes) = scanned.validated();
+        assert_eq!(
+            (validated, validated_bytes),
+            (scanned.reads(), scanned.from_archives),
+            "rows={rows}: validations and their bytes against the records read and their bytes"
+        );
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// The same partition held resident as its archive's records, which its get validated as it loaded
+/// them, is handed out across pages with no record validated by its walk or its fold: a page in
+/// partitions validates nothing, and a page in rows only the copies it hands out, once each, their
+/// bytes the bytes it handed out (O173)
+#[tokio::test]
+async fn a_resident_cut_partition_is_validated_only_as_its_copies() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // room for it resident, and records of at most 64 KiB, so it is some ten
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(64 << 10);
+    let (client, pool) = big_group_archived(&conf).await?;
+    // a get loads it as its archive's records, each validated once as it loads
+    let got = client.send_one(EntryGet::new(vec![BIG])).await?;
+    assert!(got.error().is_none(), "the get of the big group failed");
+    for rows in [false, true] {
+        let scanned = CutScan::of(&pool, rows);
+        // every row once, the partition cut at most pages, nothing read from its archive
+        assert_eq!(scanned.rows, BIG_ROWS, "rows={rows}");
+        if !rows {
+            assert_eq!(scanned.big, (0..BIG_ROWS).collect::<Vec<u64>>());
+        }
+        assert!(scanned.cut >= 3, "600 KiB in pages of 64 KiB was cut {} times", scanned.cut);
+        assert_eq!((scanned.reads(), scanned.from_archives), (0, 0), "rows={rows}: the group was read from its archive");
+        // nothing validated in partitions; in rows, each copy handed out once
+        let (validated, validated_bytes) = scanned.validated();
+        if rows {
+            assert_eq!(validated_bytes, scanned.from_memory, "a page in rows validated {validated} records");
+        } else {
+            assert_eq!((validated, validated_bytes), (0, 0), "a page in partitions validated");
+        }
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}

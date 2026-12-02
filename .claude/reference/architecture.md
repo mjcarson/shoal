@@ -207,7 +207,16 @@ go through `shoal`.**
     its read put it (`RecordBytes`): **a walk's record never leaves its executor as a glommio `ReadResult`**,
     since a page's answer crosses threads and `ServerMsg`'s `unsafe impl Send` checks none of it, **a walked
     partition's bytes are held no longer than its page's draw**, and a wave draws its reads in whole blocks at
-    its map's read alignment and copy room only where a fold will make bytes
+    its map's read alignment and copy room only where a fold will make bytes. Since
+    [O173](docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)
+    a record is validated once a page, by its first look, which keeps the archived type it validated as and its
+    root (`RecordBytes::check`, a `Look` for a table's span and fold, `ValidatedArchive::from_record` for a fold over
+    pieces, `piece.archived::<R::Partition>()` in the rows, aggregate and listing encoders): **a kept look is set only
+    by validating those very bytes, every constructor sets none, and a copy of bytes of their own keeps none**; a
+    resident archive's records are shared keeping their load's validation (`SharedRecord`, `shared_record`) **only
+    where a clone of its bytes is a handle to the same buffer** (`SharedBytes`). A record's span is learned once and
+    kept for its cut, `walk_edge` gone. Every validation on a walk's path is counted on its shard's thread
+    (`count_walk_validated`, `ScanFigures::validated`)
   - `server/shard/scan.rs`, `server/tables/walk/rows.rs` - A client's scan page (M24): a task over the walk of one
     tablet, admitted once ([F141](docs/src/features/scan-pages-over-tablets.md)), its tablets read in ascending order
     until its rows, its answer bytes, its work or its deadline, **no executor reading a tablet it does not host**

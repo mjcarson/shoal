@@ -22,7 +22,7 @@ pub mod walk;
 
 pub use bucket::Bucket;
 pub use ephemeral::{EphemeralSortedTable, EphemeralUnsortedTable};
-pub use partitions::{walk_validated, CheckedRecord, PartitionBytes, PartitionRead, RecordBytes};
+pub use partitions::{walk_validated, CheckedRecord, Look, PartitionBytes, PartitionRead, RecordBytes, SharedRecord};
 pub use persistent::{
     intent_row, ApplyStep, PartitionLoad, PersistentSortedTable, PersistentUnsortedTable,
 };

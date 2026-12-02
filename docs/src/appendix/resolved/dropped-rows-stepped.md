@@ -68,8 +68,9 @@ no count of its values, and a weight is a guess where an offer after each row is
 One row held to a filter of thousands of values is still one run, tens of microseconds at a spec's
 largest. A piece's validation is one run too, as it was: a record handed out where its read put it
 may be a mebibyte ([F133](../../features/bounded-records.md)), and
-[O173](../optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it) is
-the walk validating it more than once.
+~~[O173](../optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it) is
+the walk validating it more than once~~ since O173 a page validates it once, by its first look, and the rows
+encoder reads it as that look kept it.
 
 ## Tests
 

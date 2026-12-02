@@ -72,8 +72,9 @@ scan.
 
 A partition in memory in shared pieces (`split_shared`) is searched the same way with no bound. It
 reads no device and its pieces are already resident; it is left as it is.
-[O173](../optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it): a
-record passed over is validated to find its last key.
+~~[O173](../optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it): a
+record passed over is validated to find its last key.~~ Since O173 a record passed over is looked at once, and a
+resident one's look validates nothing: its load validated it.
 
 ## Tests
 

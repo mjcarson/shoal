@@ -298,9 +298,12 @@ where
 /// sort key, an unsorted one [`ArchivedUnsortedPartitionLayout`]. It is not a supertrait of the
 /// table traits, and no fingerprint mixes it in.
 pub trait PartitionedRow: Archive + Sized {
-    /// The archived partition a table of this row archives as
+    /// The archived partition a table of this row archives as, `'static` as every table's row is, so
+    /// a record a node's walk validated as it can say so by its type
+    /// ([O173](../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
     type Partition: ArchivedPartition<Row = <Self as Archive>::Archived>
-        + for<'a> CheckBytes<PartitionValidator<'a>>;
+        + for<'a> CheckBytes<PartitionValidator<'a>>
+        + 'static;
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ use crate::server::messages::{Answer, LoadedPartition, QueryMetadata, SealReply,
 use crate::server::replication::digest::{hash_partition, PartitionDigest, PendingDigest};
 use crate::server::replication::{CommandResult, ResultKind};
 use crate::server::stage_profile::{StageOp, StageStamps};
-use crate::server::tables::partitions::{count_walk_validated, RecordBytes, SortedPartition};
+use crate::server::tables::partitions::{count_walk_validated, ArchivedSortedPartition, RecordBytes, SharedRecord, SortedPartition};
 use crate::server::tables::storage::fs::{ChainRead, MAX_BASE_RECORDS};
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
@@ -34,7 +34,7 @@ use crate::server::steps::Steps;
 use crate::server::budget::Shed;
 use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded, COUNT_ROWS,
-    Edge, FoldRoom, Past, PendingWalk, PieceAsk, SortKeys, WalkBounds, WalkFolding, WalkPart,
+    FoldRoom, Look, PendingWalk, PieceAsk, SortKeys, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -3129,7 +3129,6 @@ where
             Self::walk_pieces,
         )
         .with_sort_keys(SortKeys {
-            edge: Self::walk_edge,
             order: Self::walk_order,
             span: Self::walk_span,
         })
@@ -3280,7 +3279,7 @@ where
                         pieces: read
                             .pieces()
                             .iter()
-                            .map(|piece| PartitionBytes::Record(piece.shared()))
+                            .map(|piece| SharedRecord::from(piece.shared_record()))
                             .collect(),
                     },
                     0,
@@ -3337,7 +3336,7 @@ where
                     pieces: read
                         .pieces()
                         .iter()
-                        .map(|piece| PartitionBytes::Record(piece.shared()))
+                        .map(|piece| SharedRecord::from(piece.shared_record()))
                         .collect(),
                 });
             }
@@ -3435,9 +3434,8 @@ where
             let mut fragments_held = Vec::with_capacity(fragments.len());
             for record in fragments {
                 let len = record.len();
-                fragments_held.push(ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(record).map_err(named)?);
-                // counted as a record validated on a walk's path (O173)
-                count_walk_validated(len);
+                // validated here only if no look at it kept that it was (O173)
+                fragments_held.push(ValidatedArchive::<SortedPartition<R>, RecordBytes>::from_record(record).map_err(named)?);
                 steps.take(len).await;
             }
             let mut fragment_rows: Vec<ArchivedRows<'_, R>> = fragments_held.iter().map(archived_rows).collect();
@@ -3454,9 +3452,8 @@ where
                 let record = match next.take() {
                     Some(bytes) => {
                         let len = bytes.len();
-                        let record = ValidatedArchive::<SortedPartition<R>, RecordBytes>::new(bytes).map_err(named)?;
-                        // counted as a record validated on a walk's path (O173)
-                        count_walk_validated(len);
+                        // validated here only if no look at it kept that it was (O173)
+                        let record = ValidatedArchive::<SortedPartition<R>, RecordBytes>::from_record(bytes).map_err(named)?;
                         steps.take(len).await;
                         Some(record)
                     }
@@ -3570,51 +3567,6 @@ where
         })
     }
 
-    /// Say where a record of a partition ends and where its rows lie beside a position, which a
-    /// page that hands a partition out part way cuts and resumes by
-    /// ([F142](../../../../docs/src/features/split-partitions.md))
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The partition key, for an error
-    /// * `record` - One record of the partition
-    /// * `after` - The archived sort key of a position, none to ask only where the record ends
-    fn walk_edge(key: u64, record: &[u8], after: Option<&[u8]>) -> Result<Edge, ServerError> {
-        // a record or a position that does not validate is named by its key
-        let named = |error: rkyv::rancor::Error| {
-            ServerError::GlommioGeneric(format!(
-                "walked partition {key:016x}'s record or position does not validate: {error}"
-            ))
-        };
-        let access = <SortedPartition<R> as RkyvSupport>::access(record).map_err(named)?;
-        // counted as a record validated on a walk's path (O173)
-        count_walk_validated(record.len());
-        let after = match after {
-            Some(bytes) => Some(<R::Sort as RkyvSupport>::access(bytes).map_err(named)?),
-            None => None,
-        };
-        // its first and last sort keys, tombstones' included, since a position counts rows covered
-        let mut rows = access.rows.iter();
-        let Some((first, _)) = rows.next() else {
-            return Ok(Edge {
-                last: None,
-                past: Past::None,
-            });
-        };
-        let last = rows.last().map_or(first, |(last, _)| last);
-        let past = match after {
-            None => Past::All,
-            Some(after) if last <= after => Past::None,
-            Some(after) if first > after => Past::All,
-            Some(_) => Past::Some,
-        };
-        let last = <R::Sort as RkyvSupport>::deserialize(last).map_err(named)?;
-        Ok(Edge {
-            last: Some(RkyvSupport::serialize(&last)?),
-            past,
-        })
-    }
-
     /// Say how two of a partition's archived sort keys order, which a page cut inside a partition
     /// under an overlay cuts its parts by and keeps a fragment by
     /// ([O172](../../../../docs/src/appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page))
@@ -3638,22 +3590,25 @@ where
     }
 
     /// Say a record's first and last archived sort keys, tombstones' included, or none for a record
-    /// that holds no row, which a page learns a fragment's span by (O172)
+    /// that holds no row, which a page learns a fragment's span by (O172), and since O173 where a
+    /// record it cuts a partition inside ends and where its rows lie beside a position, which
+    /// ~~`walk_edge` said, validating the record each time it was asked~~ a page asks once a record,
+    /// at its first look, and keeps
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
     ///
     /// # Arguments
     ///
     /// * `key` - The partition key, for an error
-    /// * `record` - One record of the partition
-    fn walk_span(key: u64, record: &[u8]) -> Result<Option<(AlignedVec, AlignedVec)>, ServerError> {
+    /// * `record` - A look at one record of the partition, which validates it unless an earlier look
+    ///   kept that it was
+    fn walk_span(key: u64, record: Look<'_>) -> Result<crate::server::tables::walk::Span, ServerError> {
         // a record that does not validate is named by its key
         let named = |error: rkyv::rancor::Error| {
             ServerError::GlommioGeneric(format!(
                 "walked partition {key:016x}'s record does not validate: {error}"
             ))
         };
-        let access = <SortedPartition<R> as RkyvSupport>::access(record).map_err(named)?;
-        // counted as a record validated on a walk's path (O173)
-        count_walk_validated(record.len());
+        let access = record.archived::<ArchivedSortedPartition<R>>().map_err(named)?;
         // its first and last keys, a tombstone's as a row's
         let mut rows = access.rows.iter();
         let Some((first, _)) = rows.next() else {
@@ -3682,7 +3637,7 @@ where
     /// * `resident` - The resident overlay, or a whole copy whose tombstones are to be taken out
     fn walk_fold(
         key: u64,
-        archived: Option<&[u8]>,
+        archived: Option<Look<'_>>,
         resident: Option<&[u8]>,
     ) -> Result<Option<Folded>, ServerError> {
         // a record that does not validate is named by its key
@@ -3693,12 +3648,10 @@ where
         };
         let partition = match (archived, resident) {
             (None, None) => return Ok(None),
-            // an archived record alone is handed out as it lies, validated and its live rows counted,
-            // unless it holds a tombstone
+            // an archived record alone is handed out as it lies, validated unless an earlier look kept
+            // that it was (O173) and its live rows counted, unless it holds a tombstone
             (Some(archived), None) => {
-                let access = <SortedPartition<R> as RkyvSupport>::access(archived).map_err(named)?;
-                // counted as a record validated on a walk's path (O173)
-                count_walk_validated(archived.len());
+                let access = archived.archived::<ArchivedSortedPartition<R>>().map_err(named)?;
                 let live = access.live_row_values().count();
                 if live == 0 {
                     return Ok(None);
@@ -3713,13 +3666,10 @@ where
             }
             // the resident rows, over the archived ones if there are any
             (archived, Some(resident)) => {
-                let access = <SortedPartition<R> as RkyvSupport>::access(resident).map_err(named)?;
-                // counted as a record validated on a walk's path (O173)
-                count_walk_validated(resident.len());
+                let access = Look::bytes(resident).archived::<ArchivedSortedPartition<R>>().map_err(named)?;
                 let mut partition = SortedPartition::<R>::deserialize(access).map_err(named)?;
                 if let Some(archived) = archived {
-                    let disk = <SortedPartition<R> as RkyvSupport>::access(archived).map_err(named)?;
-                    count_walk_validated(archived.len());
+                    let disk = archived.archived::<ArchivedSortedPartition<R>>().map_err(named)?;
                     partition.merge_from_disk(SortedPartition::<R>::deserialize(disk).map_err(named)?);
                 }
                 partition

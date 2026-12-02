@@ -1093,7 +1093,7 @@ mod tests {
     /// The test table's partition from what was read: its archived bytes as they are
     fn fold(
         _key: u64,
-        archived: Option<&[u8]>,
+        archived: Option<crate::server::tables::walk::Look<'_>>,
         _resident: Option<&[u8]>,
     ) -> Result<Option<Folded>, ServerError> {
         // every archived record handed out as it lies, as a table's fold hands one out (F134)
@@ -1912,20 +1912,16 @@ mod tests {
     /// A table's sort keys that are never read: a page that cuts nothing and goes on inside a partition
     /// only through a step that finds it deleted reads none
     fn unread_sort_keys() -> crate::server::tables::walk::SortKeys {
-        use crate::server::tables::walk::{Edge, SortKeys};
-        /// Where a record ends beside a position, never asked
-        fn edge(_key: u64, _record: &[u8], _after: Option<&[u8]>) -> Result<Edge, ServerError> {
-            Err(ServerError::GlommioGeneric("no sort key is read".into()))
-        }
+        use crate::server::tables::walk::{Look, SortKeys, Span};
         /// How two sort keys order, never asked
         fn order(_key: u64, _first: &[u8], _second: &[u8]) -> Result<std::cmp::Ordering, ServerError> {
             Err(ServerError::GlommioGeneric("no sort key is compared".into()))
         }
         /// A record's first and last sort keys, never asked
-        fn span(_key: u64, _record: &[u8]) -> Result<Option<(AlignedVec, AlignedVec)>, ServerError> {
+        fn span(_key: u64, _record: Look<'_>) -> Result<Span, ServerError> {
             Err(ServerError::GlommioGeneric("no record's span is read".into()))
         }
-        SortKeys { edge, order, span }
+        SortKeys { order, span }
     }
 
     /// The keys a page's encode steps were asked for and the sort key each asked from, as its loop saw them

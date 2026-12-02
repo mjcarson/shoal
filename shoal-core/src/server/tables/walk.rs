@@ -68,8 +68,9 @@ use crate::server::scans::{PagePace, PageWatch, ScanRead, TablePace};
 use crate::server::step_clock::CaptureClock;
 use crate::server::steps::{Steps, STEP};
 use crate::server::tables::partitions::{
-    ArchivedMaybeRow, RecordBytes, SortedPartition, UnsortedPartition, RECORD_BYTES_ALIGN,
+    ArchivedMaybeRow, RecordBytes, SharedRecord, SortedPartition, UnsortedPartition, RECORD_BYTES_ALIGN,
 };
+pub use crate::server::tables::partitions::Look;
 use crate::server::tables::storage::fs::index::{RunReads, Scan};
 use crate::server::tables::storage::fs::map::{ArchiveEntry, ARCHIVE_RECORD_ALIGN, RECORD_PREFIX_CHECKSUM};
 use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
@@ -412,24 +413,11 @@ pub enum Past {
     Some,
 }
 
-/// What a table says of one record of a sorted partition
-#[derive(Debug)]
-pub struct Edge {
-    /// The archived sort key of its last row, none for a record that holds no row
-    pub last: Option<AlignedVec>,
-    /// Where its rows lie beside the position it was asked about
-    pub past: Past,
-}
-
-/// Say where a sorted partition's record ends and where its rows lie beside a position
-///
-/// A table whose partitions can be handed out part way names one of these
-/// ([F142](../../../../docs/src/features/split-partitions.md)):
-///
-/// * `key` - The partition key, for an error
-/// * `record` - One record of the partition, validated here
-/// * `after` - The archived sort key of a position, none to ask only where the record ends
-pub type WalkEdge = fn(u64, &[u8], Option<&[u8]>) -> Result<Edge, ServerError>;
+/// A record's first and last archived sort keys, tombstones' included, none for a record that holds
+/// no row: what a page cut inside a partition knows of a record once it has looked at it
+/// ([F142](../../../../docs/src/features/split-partitions.md),
+/// [O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+pub type Span = Option<(AlignedVec, AlignedVec)>;
 
 /// Compare two of a sorted partition's archived sort keys, each validated here
 ///
@@ -443,22 +431,71 @@ pub type WalkEdge = fn(u64, &[u8], Option<&[u8]>) -> Result<Edge, ServerError>;
 pub type WalkOrder = fn(u64, &[u8], &[u8]) -> Result<std::cmp::Ordering, ServerError>;
 
 /// Say a record's first and last archived sort keys, tombstones' included, or none for a record that
-/// holds no row, which a page learns a fragment's span by (O172):
+/// holds no row, which a page learns a fragment's span by (O172), and since O173 where a record it
+/// cuts a partition inside ends and where its rows lie beside a position:
 ///
 /// * `key` - The partition key, for an error
-/// * `record` - One record of the partition, validated here
-pub type WalkSpan = fn(u64, &[u8]) -> Result<Option<(AlignedVec, AlignedVec)>, ServerError>;
+/// * `record` - One record of the partition, validated here unless an earlier look kept that it was
+pub type WalkSpan = fn(u64, Look<'_>) -> Result<Span, ServerError>;
 
 /// How a table whose partitions a page can hand out part way reads its sort keys
 /// ([F142](../../../../docs/src/features/split-partitions.md), O172)
+///
+/// ~~Where a record ends and where its rows lie beside a position were a third, `edge`, which
+/// validated the record each time a page asked~~ A record's span is asked once, by the first look a
+/// page takes at it, and kept beside it; where its rows lie beside a position is its span ordered
+/// against the position's key
+/// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)).
 #[derive(Debug, Clone, Copy)]
 pub struct SortKeys {
-    /// Where a record ends and where its rows lie beside a position
-    pub edge: WalkEdge,
     /// How two sort keys order
     pub order: WalkOrder,
     /// A record's first and last sort keys
     pub span: WalkSpan,
+}
+
+/// Where a record's rows lie beside a position, from its span: every row at or before it if its last
+/// key is, every row after it if its first key is, and some of each otherwise (O173)
+///
+/// # Arguments
+///
+/// * `key` - The partition key, for an error
+/// * `order` - How the table orders its sort keys
+/// * `span` - The record's first and last sort keys, none for a record of no row
+/// * `after` - The position's archived sort key
+fn past_of(key: u64, order: WalkOrder, span: Option<&(AlignedVec, AlignedVec)>, after: &[u8]) -> Result<Past, ServerError> {
+    // a record of no row lies wholly at or before any position
+    let Some((first, last)) = span else {
+        return Ok(Past::None);
+    };
+    // its last row at or before the position, then its first after it
+    if order(key, last, after)? != std::cmp::Ordering::Greater {
+        return Ok(Past::None);
+    }
+    if order(key, first, after)? == std::cmp::Ordering::Greater {
+        return Ok(Past::All);
+    }
+    Ok(Past::Some)
+}
+
+/// The last sort key of the record a page is cut after: from its span if a look learned it, or
+/// learned now by the one look the record gets, and kept (O173)
+///
+/// # Arguments
+///
+/// * `key` - The partition key, for an error
+/// * `span_of` - How the table reads a record's span
+/// * `record` - A look at the record
+/// * `known` - Its span, if a look learned it, which this keeps
+fn cut_after(key: u64, span_of: WalkSpan, record: Look<'_>, known: &mut Option<Span>) -> Result<Option<AlignedVec>, ServerError> {
+    // learned once, by the record's first look
+    let span = match known.take() {
+        Some(span) => span,
+        None => span_of(key, record)?,
+    };
+    let last = span.as_ref().map(|(_, last)| last.clone());
+    *known = Some(span);
+    Ok(last)
 }
 
 /// Whether a fragment whose keys run from `first` to `last` may hold a row of a window that starts
@@ -642,8 +679,10 @@ pub enum Captured {
     /// pieces is every record's, each folded alone
     /// ([F133](../../../../docs/src/features/bounded-records.md))
     Shared {
-        /// Each record's bytes in sort order, the table's own, which nothing changes
-        pieces: Vec<PartitionBytes>,
+        /// Each record's bytes in sort order, the table's own, which nothing changes, each keeping
+        /// that its load validated it, so no look a page takes at it validates it again
+        /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+        pieces: Vec<SharedRecord>,
     },
     /// A resident partition a count's capture counted where it lies: its live rows, which the count is,
     /// and nothing copied; handed out by its rows alone, its archive never read. New rows over an archive
@@ -747,9 +786,11 @@ impl Captured {
 /// A table names one of these for its partitions:
 ///
 /// * `key` - The partition key, for an error
-/// * `archived` - The record its archive holds, if it has one
+/// * `archived` - A look at the record its archive holds, if it has one, which validates it unless an
+///   earlier look kept that it was
+///   ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
 /// * `resident` - The resident overlay, or a whole copy whose tombstones are to be taken out
-pub type WalkFold = fn(u64, Option<&[u8]>, Option<&[u8]>) -> Result<Option<Folded>, ServerError>;
+pub type WalkFold = fn(u64, Option<Look<'_>>, Option<&[u8]>) -> Result<Option<Folded>, ServerError>;
 
 /// How many live rows an archived partition holds, judged from its archive map's entry alone with
 /// nothing read, or none where only a read of its records can say
@@ -3633,13 +3674,13 @@ impl PendingWalk {
                 // an overlay's new rows over whatever its archive holds, read whole: only a captured
                 // page, a backup's, holds an overlay as one
                 (None, Some(Captured::Overlay { bytes, .. })) => {
-                    let read = match &chain {
+                    let mut read = match &chain {
                         Some(chain) => self.read_whole(key, chain, &mut page).await?,
                         None => None,
                     };
                     page.resident += 1;
                     handled = bytes.len() + read.as_ref().map_or(0, |read| read.len());
-                    made_by((self.fold)(key, read.as_deref(), Some(&bytes))?, key)?.map(whole)
+                    made_by((self.fold)(key, read.as_mut().map(Look::record), Some(&bytes))?, key)?.map(whole)
                 }
                 // a partition only its archive holds, as the page's reader read it or read now: its
                 // records handed out as they lie, a record a step, and one with fragments over them
@@ -3930,7 +3971,7 @@ impl PendingWalk {
             }
             // held as its archive's records: a window of them, each as it lies
             Some(Captured::Shared { pieces }) => {
-                self.split_shared(key, pieces, resume, left, keys.edge, page, steps, draws)
+                self.split_shared(key, pieces, resume, left, keys, page, steps, draws)
                     .await
             }
             // whole after all: it shrank since the page was planned
@@ -4010,7 +4051,7 @@ impl PendingWalk {
         let chain = self.chain_now(key).await?;
         let mut read_bytes = 0u64;
         let mut window = match self
-            .window_following(key, chain, resume.as_ref(), left, keys.edge, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
+            .window_following(key, chain, resume.as_ref(), left, keys, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
             .await?
         {
             Ok(window) => window,
@@ -4052,7 +4093,7 @@ impl PendingWalk {
             if chain_after != window.chain {
                 release(draws.as_deref_mut(), window.drew);
                 window = match self
-                    .window_following(key, chain_after.take(), resume.as_ref(), left, keys.edge, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
+                    .window_following(key, chain_after.take(), resume.as_ref(), left, keys, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
                     .await?
                 {
                     Ok(window) => window,
@@ -4118,8 +4159,11 @@ impl PendingWalk {
         let hint = match &cut {
             Some(cut) if !at_window_end => {
                 let mut hint = window.at as u32;
-                for (place, record) in window.records.iter().enumerate() {
-                    if (keys.edge)(key, record, Some(cut))?.past != Past::None {
+                for (place, record) in window.records.iter_mut().enumerate() {
+                    // its span, by a look that keeps that it validated the record, so the fold
+                    // over it validates nothing again (O173)
+                    let span = (keys.span)(key, Look::record(record))?;
+                    if past_of(key, keys.order, span.as_ref(), cut)? != Past::None {
                         hint = (window.first + place) as u32 | Position::SEARCHING;
                         break;
                     }
@@ -4170,13 +4214,17 @@ impl PendingWalk {
     /// The position's hint is trusted only where the record before it ends at the position; else
     /// the record the position lies in is found from its sort key, and the rows before it folded out.
     ///
+    /// Each record keeps that its load validated it, so no look the page takes at it validates it
+    /// again, and the span a look learns of a record is kept for its cut
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)).
+    ///
     /// # Arguments
     ///
     /// * `key` - The partition's key
     /// * `pieces` - Its records in sort order
     /// * `resume` - Where the page goes on inside it
     /// * `left` - The bytes the page has left
-    /// * `edge` - How its table says where a record ends
+    /// * `keys` - How its table reads its sort keys
     /// * `page` - The page so far
     /// * `steps` - The page's steps
     /// * `draws` - A scan page's draws on its node's scan budget
@@ -4184,10 +4232,10 @@ impl PendingWalk {
     async fn split_shared(
         &mut self,
         key: u64,
-        mut pieces: Vec<PartitionBytes>,
+        mut pieces: Vec<SharedRecord>,
         resume: Option<Position>,
         left: u64,
-        edge: WalkEdge,
+        keys: SortKeys,
         page: &mut WalkRows,
         steps: &mut Steps,
         draws: Option<&mut PageDraws>,
@@ -4197,9 +4245,8 @@ impl PendingWalk {
         // the records before the hint lie at or before the position only if the last of them ends at it
         let trusted = match &resume {
             Some(position) if position.hint >= 1 && position.hint as usize <= total => {
-                edge(key, &pieces[position.hint as usize - 1], None)?
-                    .last
-                    .is_some_and(|last| last.as_slice() == position.sort.as_slice())
+                (keys.span)(key, Look::shared(&pieces[position.hint as usize - 1]))?
+                    .is_some_and(|(_, last)| last.as_slice() == position.sort.as_slice())
             }
             _ => false,
         };
@@ -4207,7 +4254,9 @@ impl PendingWalk {
             (Some(position), true) => position.hint as usize,
             _ => 0,
         };
-        let mut window: Vec<PartitionBytes> = Vec::new();
+        let mut window: Vec<SharedRecord> = Vec::new();
+        // the span of the window's last record, once a look learned it, which a cut after it takes
+        let mut last_span: Option<Span> = None;
         let mut window_bytes = 0u64;
         let mut straddles = false;
         let mut last = None;
@@ -4215,7 +4264,8 @@ impl PendingWalk {
             // the page has what it has left: cut after the last record taken, where a cursor can say so
             if window_bytes >= left {
                 if let Some(taken) = window.last() {
-                    let sort = edge(key, taken, None)?.last.filter(|sort| Position::fits(sort.len()));
+                    let sort = cut_after(key, keys.span, Look::shared(taken), &mut last_span)?
+                        .filter(|sort| Position::fits(sort.len()));
                     if sort.is_some() {
                         last = sort;
                         break;
@@ -4223,9 +4273,11 @@ impl PendingWalk {
                 }
             }
             // found from the sort key alone: a record wholly at or before the position is passed over
+            let mut looked = None;
             if !trusted && window.is_empty() {
                 if let Some(after) = after {
-                    match edge(key, &piece, Some(after))?.past {
+                    let span = (keys.span)(key, Look::shared(&piece))?;
+                    match past_of(key, keys.order, span.as_ref(), after)? {
                         Past::None => {
                             at += 1;
                             steps.take(piece.len()).await;
@@ -4234,10 +4286,12 @@ impl PendingWalk {
                         Past::Some => straddles = true,
                         Past::All => {}
                     }
+                    looked = Some(span);
                 }
             }
             window_bytes = window_bytes.saturating_add(piece.len() as u64);
             window.push(piece);
+            last_span = looked;
             at += 1;
         }
         if window.is_empty() {
@@ -4301,7 +4355,7 @@ impl PendingWalk {
     /// * `chain` - Where its records are, none for a partition with no archive
     /// * `resume` - Where the page goes on inside it
     /// * `left` - The bytes the page has left
-    /// * `edge` - How its table says where a record ends
+    /// * `keys` - How its table reads its sort keys
     /// * `page` - The page so far
     /// * `steps` - The page's steps
     /// * `draws` - A scan page's draws on its node's scan budget
@@ -4313,7 +4367,7 @@ impl PendingWalk {
         chain: Option<ChainEntry>,
         resume: Option<&Position>,
         left: u64,
-        edge: WalkEdge,
+        keys: SortKeys,
         page: &mut WalkRows,
         steps: &mut Steps,
         mut draws: Option<&mut PageDraws>,
@@ -4336,6 +4390,9 @@ impl PendingWalk {
         // the bytes of the records passed over looking for the position
         let mut passed_over = 0u64;
         let mut window: Vec<RecordBytes> = Vec::new();
+        // the span of the window's last record, once a look learned it, which a cut after it takes; the
+        // look kept that it validated the record, so nothing after validates it again (O173)
+        let mut last_span: Option<Span> = None;
         // where each record of the window lies and what its read holds of the page, which a fold
         // over them gives back as it passes each (O168)
         let (mut window_entries, mut window_needs): (Vec<ArchiveEntry>, Vec<u64>) = (Vec::new(), Vec::new());
@@ -4346,8 +4403,9 @@ impl PendingWalk {
         while at < records.len() {
             // the page has what it has left: cut after the last record taken, where a cursor can say so
             if window_bytes >= left {
-                if let Some(taken) = window.last() {
-                    let sort = edge(key, taken, None)?.last.filter(|sort| Position::fits(sort.len()));
+                if let Some(taken) = window.last_mut() {
+                    let sort = cut_after(key, keys.span, Look::record(taken), &mut last_span)?
+                        .filter(|sort| Position::fits(sort.len()));
                     if sort.is_some() {
                         last = sort;
                         break;
@@ -4363,7 +4421,7 @@ impl PendingWalk {
                     break;
                 }
             }
-            let read = match self.read_one(&map, &entry, page, pace.as_deref_mut()).await {
+            let mut read = match self.read_one(&map, &entry, page, pace.as_deref_mut()).await {
                 Ok(read) => read,
                 // its archive is gone: moved by a pass, pruned, or lost
                 Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
@@ -4379,10 +4437,13 @@ impl PendingWalk {
                 }
                 Err(error) => return Err(error),
             };
-            // found from the sort key alone: a record wholly at or before the position is passed over
+            // found from the sort key alone: a record wholly at or before the position is passed over,
+            // its span learned by the one look it gets
+            let mut looked = None;
             if !found && window.is_empty() {
                 if let Some(after) = after {
-                    match edge(key, &read, Some(after))?.past {
+                    let span = (keys.span)(key, Look::record(&mut read))?;
+                    match past_of(key, keys.order, span.as_ref(), after)? {
                         Past::None => {
                             release(draws.as_deref_mut(), need);
                             steps.take(read.len()).await;
@@ -4407,19 +4468,22 @@ impl PendingWalk {
                         Past::Some => straddles = true,
                         Past::All => {}
                     }
+                    looked = Some(span);
                 }
             }
             window_bytes = window_bytes.saturating_add(read.len() as u64);
             drew = drew.saturating_add(need);
             window.push(read);
+            last_span = looked;
             window_entries.push(entry);
             window_needs.push(need);
             at += 1;
         }
         // a draw that found no room cuts the partition at what was read, or sheds a page that read none
         if let Some(refused) = shed {
-            let sort = match window.last() {
-                Some(taken) => edge(key, taken, None)?.last.filter(|sort| Position::fits(sort.len())),
+            let sort = match window.last_mut() {
+                Some(taken) => cut_after(key, keys.span, Look::record(taken), &mut last_span)?
+                    .filter(|sort| Position::fits(sort.len())),
                 None => None,
             };
             if sort.is_none() {
@@ -4457,7 +4521,7 @@ impl PendingWalk {
     /// * `chain` - Where its records are, none for a partition with no archive
     /// * `resume` - Where the page goes on inside it
     /// * `left` - The bytes the page has left
-    /// * `edge` - How its table says where a record ends
+    /// * `keys` - How its table reads its sort keys
     /// * `page` - The page so far
     /// * `steps` - The page's steps
     /// * `draws` - A scan page's draws on its node's scan budget
@@ -4469,7 +4533,7 @@ impl PendingWalk {
         mut chain: Option<ChainEntry>,
         resume: Option<&Position>,
         left: u64,
-        edge: WalkEdge,
+        keys: SortKeys,
         page: &mut WalkRows,
         steps: &mut Steps,
         mut draws: Option<&mut PageDraws>,
@@ -4478,7 +4542,7 @@ impl PendingWalk {
         // where the chain says first, then where the map says it moved
         for _ in 0..SPLIT_MOVES {
             match self
-                .read_window(key, chain.take(), resume, left, edge, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
+                .read_window(key, chain.take(), resume, left, keys, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
                 .await?
             {
                 WindowRead::Window(window) => return Ok(Ok(window)),
@@ -4543,7 +4607,7 @@ impl PendingWalk {
                     return Ok(Fragments::Shed(refused));
                 }
             }
-            let read = match self.read_one(&map, fragment, page, pace.as_deref_mut()).await {
+            let mut read = match self.read_one(&map, fragment, page, pace.as_deref_mut()).await {
                 Ok(read) => read,
                 // moved under the page: read again where the map says it is now
                 Err(ServerError::Shoal(ShoalError::ArchiveMissing { archive, path })) => {
@@ -4561,7 +4625,8 @@ impl PendingWalk {
             kept.bytes = kept.bytes.saturating_add(read.len() as u64);
             // its span, kept by where it lies, so a later page reads it only where it meets that page's
             // window; a fragment of no row lays nothing over any
-            let meets = match (keys.span)(key, &read)? {
+            // the one look it gets before the fold, which keeps that it validated it (O173)
+            let meets = match (keys.span)(key, Look::record(&mut read))? {
                 Some((first, last)) => {
                     let meets = span_meets(key, keys.order, &first, &last, after, cut)?;
                     map.remember_fragment_span(fragment, first, last);
@@ -4613,7 +4678,7 @@ impl PendingWalk {
         let mut chain = Some(chain);
         for _ in 0..SPLIT_MOVES {
             let window = match self
-                .window_following(key, chain.take(), resume.as_ref(), left, keys.edge, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
+                .window_following(key, chain.take(), resume.as_ref(), left, keys, page, steps, draws.as_deref_mut(), pace.as_deref_mut())
                 .await?
             {
                 Ok(window) => window,
@@ -4960,7 +5025,11 @@ impl PendingWalk {
     /// Each record is validated and its live rows counted by the table's fold alone, and the page's
     /// steps take its bytes before the next, so no fold holds the loop for more than one record
     /// ([F133](../../../../docs/src/features/bounded-records.md),
-    /// [item 373](../../../../docs/src/appendix/resolved/whole-record-holds.md)). A record whose every
+    /// [item 373](../../../../docs/src/appendix/resolved/whole-record-holds.md)). A record an earlier
+    /// look validated, or a resident one its load did, is read where it lies with no validation, and
+    /// one the fold validates keeps that it was, so the record handed out as it lies is validated by
+    /// nothing after
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)). A record whose every
     /// row is live is handed out as it lies, never copied
     /// ([F134](../../../../docs/src/features/walked-records-uncopied.md)); one holding a tombstone is
     /// handed out as a copy of its live rows, drawn first where its kind says so; and a record with
@@ -4986,11 +5055,11 @@ impl PendingWalk {
         let mut rows = 0u32;
         let mut pieces = Vec::with_capacity(records.len());
         let mut piece_rows = Vec::with_capacity(records.len());
-        for record in records {
-            // one record validated and its live rows counted, then handed out or let go before the
-            // step is taken
+        for mut record in records {
+            // one record validated, unless a look kept that it was, and its live rows counted, then
+            // handed out or let go before the step is taken
             let len = record.len();
-            match (self.fold)(key, Some(&record), None)? {
+            match (self.fold)(key, Some(record.look()), None)? {
                 // every row live: the record as it lies
                 Some(Folded::AsItLies(live)) => {
                     rows = rows.saturating_add(live);
@@ -5160,6 +5229,10 @@ trait HandOut: std::ops::Deref<Target = [u8]> {
     /// partition's was drawn by its encode step already
     const COPY_DRAWN_AT_FOLD: bool;
 
+    /// A look at it for its table's fold, through what an earlier look kept of it
+    /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+    fn look(&mut self) -> Look<'_>;
+
     /// The record as a walked partition holds it
     fn handed_out(self) -> RecordBytes;
 }
@@ -5168,18 +5241,28 @@ impl HandOut for RecordBytes {
     /// A record read for a walk is drawn by its page as it is read, and its copy at the fold
     const COPY_DRAWN_AT_FOLD: bool = true;
 
-    /// Where its read put it, never copied
+    /// A look that keeps that it validated the record, which every look after it reads (O173)
+    fn look(&mut self) -> Look<'_> {
+        Look::record(self)
+    }
+
+    /// Where its read put it, never copied, keeping what its looks found
     fn handed_out(self) -> RecordBytes {
         self
     }
 }
 
-impl HandOut for PartitionBytes {
+impl HandOut for SharedRecord {
     /// A resident partition's bytes were drawn by the encode step that shared them
     const COPY_DRAWN_AT_FOLD: bool = false;
 
+    /// A look through what its load's validation found, which validates nothing (O173)
+    fn look(&mut self) -> Look<'_> {
+        Look::shared(self)
+    }
+
     /// A copy, since a resident partition's bytes are its table's and never leave its shard's
-    /// thread
+    /// thread; the copy is other bytes, which no look has validated
     fn handed_out(self) -> RecordBytes {
         RecordBytes::from(aligned(&self))
     }
@@ -5572,7 +5655,8 @@ mod batch_tests {
     fn whole_of(fake: &Fake) -> Captured {
         if fake.shared {
             Captured::Shared {
-                pieces: vec![PartitionBytes::Folded(bytes(fake.bytes))],
+                // fake bytes, which no validation found anything of, so none is kept (O173)
+                pieces: vec![crate::server::tables::SharedRecord::unkept(PartitionBytes::Folded(bytes(fake.bytes)))],
             }
         } else {
             Captured::Whole {
