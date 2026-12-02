@@ -1688,6 +1688,32 @@ pub fn idle_steps_held() -> bool {
     IDLE_STEPS_HELD.load(Ordering::Acquire)
 }
 
+/// Whether every shard's second inbox takes its steps as a busy loop's
+static IDLE_STEPS_FORCED: AtomicBool = AtomicBool::new(false);
+
+/// Have every shard's second inbox take each of its steps only once a forced step is due, as if a
+/// message always waited, or as it would
+///
+/// A loop whose inbox is never empty takes one step of its second inbox every 10 ms, or fifty of the
+/// last step's holds, whatever waits there ([F117](../../../docs/src/features/scan-class.md)). A test
+/// that measures what a scan costs beside a busy foreground holds every step to that pace, so how many
+/// steps a scan takes is what its time is, and keeps a foreground of its own in flight so the loop
+/// wakes to find each one due
+/// ([O174](../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)).
+///
+/// # Arguments
+///
+/// * `forced` - Whether every step is taken as a forced one
+pub fn force_idle_steps(forced: bool) {
+    IDLE_STEPS_FORCED.store(forced, Ordering::Release);
+}
+
+/// Whether every shard's second inbox takes its steps as a busy loop's, read only while a step waits
+#[must_use]
+pub fn idle_steps_forced() -> bool {
+    IDLE_STEPS_FORCED.load(Ordering::Acquire)
+}
+
 /// How many scan pages wait for their capture in every shard's second inbox
 static CAPTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 

@@ -11,7 +11,7 @@
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
-use shoal::client::Shoal;
+use shoal::client::{Errors, Shoal};
 use shoal::server::faults;
 use shoal::server::shard::scan::{ScanAsk, ScanRead};
 use shoal::shared::identity::TableId;
@@ -32,7 +32,8 @@ use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
 use shoal::ShoalPool;
 use shoal_derive::{db, ShoalSortedTable, ShoalUnsortedTable};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -103,6 +104,8 @@ fn turn() -> MutexGuard<'static, ()> {
     for table in ["Item", "Entry", "Blank"] {
         faults::hold_walk_reads(TableId::of(table).0, WalkClass::Scan, false);
     }
+    // and no second inbox paced as a busy loop's (O174)
+    faults::force_idle_steps(false);
     guard
 }
 
@@ -1702,6 +1705,245 @@ async fn a_resident_cut_partition_is_validated_only_as_its_copies() -> Result<()
             assert_eq!((validated, validated_bytes), (0, 0), "a page in partitions validated");
         }
     }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// How many tablets the sparse table's rows lie in, one row each, unless `SHOAL_O174_TABLETS` says
+const SPARSE_TABLETS: usize = 256;
+
+/// How many tasks keep a get each in flight on the node while a busy loop's scan runs
+const FOREGROUND_TASKS: usize = 4;
+
+/// Items each alone in a tablet of its own: the first item met in each of some tablets, by its id
+///
+/// # Arguments
+///
+/// * `tablets` - How many tablets they lie in
+fn sparse_items(tablets: usize) -> Vec<Item> {
+    // the ids in order, each kept only if its tablet holds no item yet
+    let mut held = BTreeSet::new();
+    let mut rows = Vec::with_capacity(tablets);
+    for id in 0u64.. {
+        let row = item(id);
+        if held.insert(tablet_of(row.get_partition_key())) {
+            rows.push(row);
+            if rows.len() == tablets {
+                break;
+            }
+        }
+    }
+    rows
+}
+
+/// A foreground of gets kept in flight on a node while a scan runs, so its shard's inbox is seldom
+/// empty for long, each get's time kept
+struct Foreground {
+    /// Set once the foreground is to stop
+    stop: Arc<AtomicBool>,
+    /// The tasks, each giving back its gets' times in nanoseconds
+    tasks: Vec<tokio::task::JoinHandle<Vec<u64>>>,
+    /// When it started
+    started: Instant,
+}
+
+impl Foreground {
+    /// Start [`FOREGROUND_TASKS`] tasks, each asking a get of the table never written and the next as
+    /// soon as it is answered
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The node's client, shared with its tasks
+    fn start(client: &Arc<Shoal<PageDbClient>>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let tasks = (0..FOREGROUND_TASKS as u64)
+            .map(|task| {
+                let (client, stop) = (client.clone(), stop.clone());
+                tokio::spawn(async move {
+                    // a get a turn until told to stop, each timed from its send to its answer
+                    let mut took = Vec::new();
+                    while !stop.load(Ordering::Acquire) {
+                        let sent = Instant::now();
+                        // a get of a table never written works and finds nothing, which is its answer
+                        let got = client.send_one(BlankGet::new(vec![task])).await;
+                        assert!(
+                            matches!(got, Ok(_) | Err(Errors::QueryDidNotSucceed { .. })),
+                            "a foreground get failed: {got:?}"
+                        );
+                        took.push(u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    }
+                    took
+                })
+            })
+            .collect();
+        Foreground {
+            stop,
+            tasks,
+            started: Instant::now(),
+        }
+    }
+
+    /// Stop it, and say what its gets came to: how many, how many a second, and their median and
+    /// 99th percentile in microseconds
+    async fn stop(self) -> serde_json::Value {
+        self.stop.store(true, Ordering::Release);
+        let mut took = Vec::new();
+        for task in self.tasks {
+            took.extend(task.await.expect("a foreground task panicked"));
+        }
+        let seconds = self.started.elapsed().as_secs_f64();
+        took.sort_unstable();
+        // a rank of the sorted times, none for a foreground that got nothing
+        let at = |rank: f64| -> f64 {
+            if took.is_empty() {
+                return 0.0;
+            }
+            // truncation is the rank's floor, which a percentile of a long run takes
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+            let index = ((took.len() - 1) as f64 * rank) as usize;
+            #[allow(clippy::cast_precision_loss)]
+            let micros = took[index] as f64 / 1_000.0;
+            micros
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let rate = took.len() as f64 / seconds;
+        serde_json::json!({
+            "gets": took.len(),
+            "gets_per_s": rate,
+            "p50_us": at(0.5),
+            "p99_us": at(0.99),
+        })
+    }
+}
+
+/// Scan the sparse table whole at a page's default bounds, in partitions, and say what the run cost
+/// its node, as one JSON line
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `state` - Whether its rows are read from their archives or resident
+/// * `busy` - Whether its loop takes its second inbox's steps as a busy loop's
+/// * `run` - Which run of its way this is
+/// * `tablets` - How many tablets, and so rows, the table holds
+fn sparse_run(pool: &ShoalPool<PageDb>, state: &str, busy: bool, run: usize, tablets: usize) -> serde_json::Value {
+    let mut scan = Scan::of("Item");
+    let before = walks(pool);
+    let started = Instant::now();
+    // every page asked and taken, as a client's driver takes it
+    let (mut handed, mut pages, mut read, mut from_archives, mut from_memory) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    while !scan.done() {
+        let paged = scan.page(pool);
+        handed += paged.read.rows;
+        pages += 1;
+        read += u64::from(paged.read.tablets_read);
+        from_archives += paged.read.from_archives;
+        from_memory += paged.read.from_memory;
+        assert!(pages < 100_000, "the scan never ended");
+    }
+    let took = started.elapsed();
+    let after = walks(pool);
+    assert_eq!(handed, tablets as u64, "{state} busy={busy} handed out {handed} rows");
+    // the scan class's own figures, the later less the earlier
+    let (was, now) = (&before.scan, &after.scan);
+    let past = |of: [u64; 3], from: [u64; 3]| -> [u64; 3] { [0, 1, 2].map(|at| of[at] - from[at]) };
+    serde_json::json!({
+        "state": state,
+        "loop": if busy { "busy" } else { "idle" },
+        "run": run,
+        "seconds": took.as_secs_f64(),
+        "rows": handed,
+        "pages": pages,
+        "tablets_read": read,
+        "from_archives": from_archives,
+        "from_memory": from_memory,
+        "captures": now.captures.all.steps - was.captures.all.steps,
+        "encodes": now.encodes.all.steps - was.encodes.all.steps,
+        "captures_past": past(now.captures.past, was.captures.past),
+        "captures_past_cpu": past(now.captures.past_cpu, was.captures.past_cpu),
+        "steps_past": past(now.steps_past, was.steps_past),
+        "reads": now.reads - was.reads,
+        "map_reads": now.map_reads - was.map_reads,
+        "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+    })
+}
+
+/// Scan the sparse table three times on an idle loop and three on a busy one, printing a JSON line a
+/// run, a busy run's with its foreground's gets beside it
+///
+/// # Arguments
+///
+/// * `client` - The node's client, shared with a busy run's foreground
+/// * `pool` - The node
+/// * `state` - Whether its rows are read from their archives or resident
+/// * `tablets` - How many tablets, and so rows, the table holds
+async fn sparse_runs(client: &Arc<Shoal<PageDbClient>>, pool: &ShoalPool<PageDb>, state: &str, tablets: usize) {
+    for busy in [false, true] {
+        for run in 0..3 {
+            // a busy loop: a foreground in flight first, then every step paced as a busy loop's
+            let foreground = busy.then(|| Foreground::start(client));
+            faults::force_idle_steps(busy);
+            // the scan blocks on its pages, so its worker's other tasks move off it while it does
+            let mut line = tokio::task::block_in_place(|| sparse_run(pool, state, busy, run, tablets));
+            faults::force_idle_steps(false);
+            if let Some(foreground) = foreground {
+                line["foreground"] = foreground.stop().await;
+            }
+            println!("{line}");
+        }
+    }
+}
+
+/// What a scan of a table spread thin over its tablets costs, a row in each of a few hundred, on an
+/// idle loop and beside a busy foreground, resident and from its archives: each run's wall time, its
+/// pages and the tablets they read, its capture and encode steps and those past 100 µs, and a busy
+/// run's foreground gets, three runs a way, a JSON line each
+/// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)).
+/// A busy loop is every shard's second inbox paced as a loop never idle paces it, one step every
+/// 10 ms or fifty holds (`faults::force_idle_steps`), beside four gets kept in flight. A measurement,
+/// not a check: run it on a quiet host in release, its storage on a filesystem that reads directly,
+/// its shard placed by the physical cores it keeps off
+///
+/// `SHOAL_O174_DIR=/optane/o174 SHOAL_O174_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_pages -- --ignored --nocapture --exact what_a_sparse_scan_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a sparse scan costs, printed rather than judged"]
+async fn what_a_sparse_scan_costs() -> Result<(), TestError> {
+    let _turn = turn();
+    let tablets = std::env::var("SHOAL_O174_TABLETS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(SPARSE_TABLETS);
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_O174_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // one shard, placed by the physical cores it keeps off: a taskset places only the client's threads
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.resources.exclude_cores = std::env::var("SHOAL_O174_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    // resident: written and scanned at once, every row in memory
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    insert_items(&client, &sparse_items(tablets)).await?;
+    sparse_runs(&client, &pool, "resident", tablets).await;
+    // archived: a start compacts what its logs held, a second replays nothing, and a third at a
+    // budget of one byte evicts every row, which a scan then reads from its archive alone
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    pool.exit()?;
+    drop(client);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    let client = Arc::new(client);
+    until_archived(&pool, "Item");
+    sparse_runs(&client, &pool, "archived", tablets).await;
     pool.exit()?;
     drop(client);
     Ok(())

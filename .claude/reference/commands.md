@@ -2167,6 +2167,13 @@ SHOAL_SCAN_CPU_DIR=/optane/o173 SHOAL_SCAN_CPU_EXCLUDE_CORES=0,1,2,3,4,5,6,7 tas
 # target/lab/o173-ab/wt-before and wt-after, four rounds a side by target/lab/o173-ab/inproc.sh (kept beside its runs in
 # ../shoal-benchmarks), europa's tmdb node stopped and never reef.service; then side by side
 python3 -I shoal-spike-scan/results/o173/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o173/inproc > shoal-spike-scan/results/o173/inproc-report.md
+# O174 (2026-12-02): several small tablets of a scan's page captured in one step. Its harness came first: a table of one
+# row in each of 256 tablets scanned whole, resident and archived, on an idle loop and on a busy one, a JSON line a run.
+# A busy loop is `faults::force_idle_steps`, every second-inbox step taken only once due as a never-idle loop takes it (one
+# every 10 ms), beside four tasks keeping gets of an empty table in flight; the predictions are
+# shoal-spike-scan/results/o174/predictions.md. `SHOAL_O174_TABLETS` sets the tablets (64 for a quick debug run)
+SHOAL_O174_DIR=/optane/o174 SHOAL_O174_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test scan_pages -- --ignored --nocapture --exact what_a_sparse_scan_costs
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

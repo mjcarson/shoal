@@ -7946,7 +7946,8 @@ where
             // once its bound is due, so a shard never idle cannot starve a scan for ever (F117);
             // the queue's length is read first, so an empty one costs one check a message
             while !self.idle.is_empty() && !crate::server::faults::idle_steps_held() {
-                let forced = !self.shard_local_rx.is_empty();
+                // a test may have every step taken as a busy loop's, a message always waiting (O174)
+                let forced = !self.shard_local_rx.is_empty() || crate::server::faults::idle_steps_forced();
                 if forced && !self.idle.forced_due(std::time::Instant::now()) {
                     break;
                 }
