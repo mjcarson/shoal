@@ -1265,3 +1265,35 @@ fn print_tick_way(state: &str, way: &str, took: std::time::Duration, rows: u64, 
         steps.map_cached / runs
     );
 }
+
+/// An aggregate's page reads its spec once, at its admission, however many tablets and walks it folds and
+/// whichever of its node's shards it lands on: a sum under a filter keeping one region in five over sales
+/// spread across every tablet of a node of several shards
+/// ([O176](../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+#[tokio::test]
+async fn an_aggregates_page_reads_its_spec_once() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<TallyDb>(&temp_dir).await?;
+    let sales: Vec<Sale> = (0..3000).map(sale).collect();
+    insert_sales(&client, &sales).await?;
+    // one region in five, its units summed
+    let filter = SaleFilter {
+        region: Some(vec![2]),
+        ..Default::default()
+    };
+    let kept: Vec<Sale> = sales.iter().filter(|sale| sale.region == 2).cloned().collect();
+    let before = walks(&pool);
+    let total = total_of(&client, SaleScan::new().filters(filter), every_term()).await?;
+    let after = walks(&pool);
+    assert_totals(&total, &kept);
+    // every page answered, each over many walks, and each read its spec once
+    let pages = after.client.answered - before.client.answered;
+    let walked = after.scan.pages - before.scan.pages;
+    let specs = after.specs_read - before.specs_read;
+    assert_eq!(after.client.refused, before.client.refused, "a page was refused");
+    assert!(walked >= pages * 4, "{walked} walks in {pages} pages, too few for a spec read a walk to show");
+    assert_eq!(specs, pages, "{pages} pages over {walked} walks read their spec {specs} times");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}

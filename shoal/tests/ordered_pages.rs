@@ -198,7 +198,7 @@ fn ordered_page(spec: &OrderedSpec, table: TableId, position: &[u8], rows: u32) 
         },
         floors: Vec::new(),
         terms: Vec::new(),
-        spec: spec.encode(),
+        spec: spec.encode().into(),
     }
 }
 
@@ -1254,6 +1254,30 @@ async fn what_an_ordered_page_of_whole_rows_costs() -> Result<(), TestError> {
             );
         }
     }
+    pool.exit()?;
+    Ok(())
+}
+
+/// An ordered page of whole rows reads its row spec once, at its admission, however many walks its index's
+/// steps take: a sensor's 200 days in pages of 200 rows walk a step of 32 of its index's entries at a time
+/// ([O176](../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+#[tokio::test]
+async fn an_ordered_page_of_whole_rows_reads_its_row_spec_once() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_config(&temp_dir)).await?;
+    let model = write(&client).await?;
+    let want: Vec<Reading> = model.range((5, 0)..(5, 200)).map(|(_, row)| row.clone()).collect();
+    let spec = bounds(5, None, true);
+    let before = figures(&pool);
+    let (rows, answers) = rows_of(&client, &spec, 200).await?;
+    let after = figures(&pool);
+    let (walks, _) = walks_between(&before, &after);
+    assert_eq!(rows, want);
+    // every page over many walks, and each read its row spec once
+    let pages = answers.len() as u64;
+    let specs = after.specs_read - before.specs_read;
+    assert!(walks > pages, "{walks} walks in {pages} pages, too few for a spec read a walk to show");
+    assert_eq!(specs, pages, "{pages} pages of whole rows over {walks} walks read their row spec {specs} times");
     pool.exit()?;
     Ok(())
 }

@@ -144,7 +144,7 @@ fn page_of(ask: &ClusterAsk) -> ScanPage {
         cursors: Vec::new(),
         floors: ask.floors.clone(),
         terms: Vec::new(),
-        spec: Vec::new(),
+        spec: bytes::Bytes::new(),
     }
 }
 

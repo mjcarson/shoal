@@ -32333,7 +32333,7 @@ fn note_page(
         cursors: Vec::new(),
         floors,
         terms: Vec::new(),
-        spec: plain_note_spec(),
+        spec: plain_note_spec().into(),
     }
 }
 
@@ -33666,7 +33666,8 @@ async fn aggregates_are_answered_only_once_their_wire_version_is_activated() -> 
     raw_page.layout = 0;
     raw_page.spec = shoal::shared::traits::RkyvSupport::serialize(&cluster::schema::NoteScan::new().spec())
         .expect("a spec archives")
-        .to_vec();
+        .to_vec()
+        .into();
     let raw = pinned(&addr).await.map_err(ok)?.ask_scan_page(&raw_page).await;
     assert!(
         matches!(&raw, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })),

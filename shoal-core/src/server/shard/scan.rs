@@ -42,6 +42,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use kanal::AsyncSender;
 use openraft_rt::WatchReceiver as _;
 use rkyv::util::AlignedVec;
@@ -69,6 +70,7 @@ use crate::server::steps::Steps;
 use crate::shared::protocol::stats::{PollHolds, StepKind, WalkClassFigures, STEP_BOUNDS_US};
 use crate::server::tables::walk::aggregate::AggregateBody;
 use crate::server::tables::walk::rows::RowsBody;
+use crate::server::tables::walk::spec::ReadSpec;
 use crate::server::tables::walk::{NamedKeys, PartitionBody, WalkedPartition, PACED_BOUND};
 use crate::shared::aggregates::{AggregateTerm, MAX_AGGREGATE_TERMS};
 use crate::server::ServerError;
@@ -136,9 +138,14 @@ pub struct ScanAsk {
     pub deadline: Duration,
     /// What the answer carries its rows as
     pub body: ScanBody,
-    /// The scan's spec, its table's archived filter and projection, as a page carried it; none
-    /// for a page asked in process for its partitions
-    pub spec: Vec<u8>,
+    /// The scan's spec, its table's archived filter and projection, as a page carried it, shared with
+    /// the frame it came in and never copied; none for a page asked in process for its partitions
+    pub spec: Bytes,
+    /// The same spec read once as its table's own types, by the page's first admission, and carried
+    /// with the page through its route, its wait and its task, so nothing reads its bytes again; none
+    /// until it is read, and for a page that names no spec
+    /// ([O176](../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    pub read: Option<ReadSpec>,
     /// The level a cluster's page is read at, its table's committed policy when it names none;
     /// a standalone node reads every page at its one copy
     /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
@@ -231,7 +238,8 @@ impl ScanAsk {
             work: u64::from(SCAN_DEFAULT_WORK_BYTES),
             deadline: SCAN_PAGE_TIME,
             body: ScanBody::Partitions,
-            spec: Vec::new(),
+            spec: Bytes::new(),
+            read: None,
             level: None,
             floors: Vec::new(),
             terms: Vec::new(),
@@ -262,9 +270,9 @@ impl ScanAsk {
     ///
     /// * `spec` - The table's archived filter and projection
     #[must_use]
-    pub fn in_rows(mut self, spec: Vec<u8>) -> Self {
+    pub fn in_rows(mut self, spec: impl Into<Bytes>) -> Self {
         self.body = ScanBody::Rows;
-        self.spec = spec;
+        self.spec = spec.into();
         self
     }
 
@@ -276,10 +284,10 @@ impl ScanAsk {
     /// * `spec` - The table's archived filter, and no projection
     /// * `terms` - The aggregate's terms
     #[must_use]
-    pub fn in_aggregate(mut self, spec: Vec<u8>, terms: Vec<AggregateTerm>) -> Self {
+    pub fn in_aggregate(mut self, spec: impl Into<Bytes>, terms: Vec<AggregateTerm>) -> Self {
         self.body = ScanBody::Aggregate;
         self.rows = AGGREGATE_ROWS;
-        self.spec = spec;
+        self.spec = spec.into();
         self.terms = terms;
         self
     }
@@ -307,6 +315,12 @@ impl ScanAsk {
         } else {
             page.rows_bound()
         };
+        // an ordered page's spec section is its bounds, read once, which its frame's judgment read whole
+        // (F166)
+        let ordered = match page.kind {
+            ScanTarget::Ordered => OrderedSpec::decode(&page.spec).ok(),
+            _ => None,
+        };
         ScanAsk {
             table: TableId(page.target),
             tablets: page.tablets.clone(),
@@ -316,26 +330,23 @@ impl ScanAsk {
             work: u64::from(page.work_bound()),
             deadline,
             body: page.body,
-            // an ordered page's spec section is its bounds, and its row spec, for whole rows, the spec its
-            // rows are written through (F166)
-            spec: match page.kind {
-                ScanTarget::Ordered => OrderedSpec::decode(&page.spec)
-                    .ok()
-                    .and_then(|spec| spec.rows)
-                    .unwrap_or_default(),
-                _ => page.spec.clone(),
+            // an ordered page's row spec, for whole rows, is the spec its rows are written through (F166);
+            // any other page's is the frame's own bytes, shared and never copied (O176)
+            spec: match &ordered {
+                Some(bounds) => bounds.rows.clone().map(Bytes::from).unwrap_or_default(),
+                None if page.kind == ScanTarget::Ordered => Bytes::new(),
+                None => page.spec.clone(),
             },
+            // read by the page's first admission
+            read: None,
             // the level and floors a cluster's page is read at, which a frame holds in order (F152)
             level: page.level,
             floors: page.floors.clone(),
             terms: page.terms.clone(),
             // a listing's, whose table its bucket's judgment names (F158)
             listing: page.kind == ScanTarget::Listing,
-            // an ordered page's bounds, which its frame's judgment read whole (F166)
-            ordered: match page.kind {
-                ScanTarget::Ordered => OrderedSpec::decode(&page.spec).ok(),
-                _ => None,
-            },
+            // an ordered page's bounds (F166)
+            ordered,
         }
     }
 
@@ -2257,6 +2268,26 @@ impl<D: ShoalDatabase> PageTask<D> {
         }
     }
 
+    /// The spec the page's admission read, which a page answered in rows or as an aggregate always holds
+    /// ([O176](../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    ///
+    /// # Arguments
+    ///
+    /// * `ask` - The page's ask, which carries it
+    ///
+    /// # Errors
+    ///
+    /// A page that reached its task holding none, refused by name, though admission never lets one by.
+    fn read_spec(ask: &ScanAsk) -> Result<&ReadSpec, Stop> {
+        // admission read it before the page took its place
+        ask.read.as_ref().ok_or_else(|| {
+            Stop::Refused(WalkRefusal::new(
+                ErrorCode::Internal,
+                "a page answered in rows or as an aggregate reached its task with no spec read",
+            ))
+        })
+    }
+
     /// Take a tablet's page into the page: its partitions, or their rows written into the page's
     /// answer, what it read and what it drew
     ///
@@ -2283,9 +2314,10 @@ impl<D: ShoalDatabase> PageTask<D> {
         if let Some(aggregate) = page.aggregate.as_mut() {
             // as an aggregate: each row held to the scan's filter, counted and folded into each term, in
             // the scan queue a step at a time; nothing is handed out, and the partitions and what they
-            // drew are let go with the tablet's page, here (F156)
-            let folded =
-                D::scan_aggregate(self.table, &self.ask.spec, &read.partitions, aggregate, &mut self.steps).await;
+            // drew are let go with the tablet's page, here (F156), the spec the one its admission read
+            // (O176)
+            let spec = Self::read_spec(&self.ask)?;
+            let folded = D::scan_aggregate(self.table, spec, &read.partitions, aggregate, &mut self.steps).await;
             if let Err(error) = folded {
                 // nothing of a page whose fold failed is answered: its scan asks it again from where it stood
                 return Err(Stop::Refused(WalkRefusal::new(
@@ -2307,9 +2339,11 @@ impl<D: ShoalDatabase> PageTask<D> {
                 D::scan_listing(self.table, &read.partitions, open, body, &self.budget, &mut self.steps, &given_up)
                     .await
             } else {
+                // the spec the page's admission read, never read again for a walk (O176)
+                let spec = Self::read_spec(&self.ask)?;
                 D::scan_rows(
                     self.table,
-                    &self.ask.spec,
+                    spec,
                     &read.partitions,
                     open,
                     body,
@@ -2444,14 +2478,17 @@ where
                 "a listing reads a bucket's object table alone",
             ));
         }
-        // the spec is its table's filter and projection, and only a scan that keeps every row and
-        // every field is answered in partitions (F143)
-        let plain = match call.ask.spec.is_empty() || call.ask.listing {
+        // the spec is its table's filter and projection, read once by the page's first admission and
+        // carried with it from there, through its route, its wait and its task (O176)
+        if call.ask.read.is_none() && !call.ask.spec.is_empty() && !call.ask.listing {
+            let read = D::read_scan_spec(table, &call.ask.spec)
+                .map_err(|why| WalkRefusal::new(ErrorCode::InvalidRequest, why))?;
+            call.ask.read = Some(read);
+        }
+        // only a scan that keeps every row and every field is answered in partitions (F143)
+        let plain = match call.ask.listing {
             true => None,
-            false => Some(
-                D::scan_plain(table, &call.ask.spec)
-                    .map_err(|why| WalkRefusal::new(ErrorCode::InvalidRequest, why))?,
-            ),
+            false => call.ask.read.as_ref().map(ReadSpec::is_plain),
         };
         match (call.ask.body, plain) {
             // a listing names no spec, and is answered in its entries (F158), as is an ordered page that
@@ -2478,8 +2515,7 @@ where
                 ));
             }
             (ScanBody::Aggregate, Some(_)) => {
-                let projects = D::scan_projects(table, &call.ask.spec)
-                    .map_err(|why| WalkRefusal::new(ErrorCode::InvalidRequest, why))?;
+                let projects = call.ask.read.as_ref().is_some_and(ReadSpec::is_projected);
                 if projects {
                     return Err(WalkRefusal::new(
                         ErrorCode::InvalidRequest,

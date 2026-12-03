@@ -13,6 +13,7 @@ use shoal::server::shard::scan::{ScanAsk, ScanRead};
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::tablet_of;
 use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::protocol::scan::{
     PageExpect, RowsPage, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, TabletSet,
     SCAN_MAX_ANSWER_BYTES,
@@ -220,7 +221,7 @@ impl Scan {
             cursors: self.cursors.values().cloned().collect(),
             floors: Vec::new(),
             terms: Vec::new(),
-            spec: self.spec.clone(),
+            spec: self.spec.clone().into(),
         }
     }
 
@@ -644,10 +645,10 @@ async fn a_page_whose_body_and_spec_do_not_go_together_is_refused() -> Result<()
     let projected = bytes_of(&FilmScan::new().projection::<FilmTitle>().spec());
     // partitions with a filter, and with a projection
     let mut ask = ScanAsk::of(table, TabletSet::all());
-    ask.spec = filtered.clone();
+    ask.spec = filtered.clone().into();
     refused(ask);
     let mut ask = ScanAsk::of(table, TabletSet::all());
-    ask.spec = projected;
+    ask.spec = projected.into();
     refused(ask);
     // rows with no spec, a spec of another table, and bytes that are no spec
     refused(ScanAsk::of(table, TabletSet::all()).in_rows(Vec::new()));
@@ -655,10 +656,68 @@ async fn a_page_whose_body_and_spec_do_not_go_together_is_refused() -> Result<()
     refused(ScanAsk::of(table, TabletSet::all()).in_rows(vec![7; 3]));
     // and a plain spec is answered either way
     let mut ask = ScanAsk::of(table, TabletSet::all());
-    ask.spec = plain.clone();
+    ask.spec = plain.clone().into();
     assert!(pool.scan_page(ask)?.is_ok());
     assert!(pool.scan_page(ScanAsk::of(table, TabletSet::all()).in_rows(plain))?.is_ok());
     assert!(pool.scan_page(ScanAsk::of(table, TabletSet::all()).in_rows(filtered))?.is_ok());
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// What every shard of a node's scans did since it started, its shards' figures summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn walks(pool: &ShoalPool<RowsDb>) -> ScanFigures {
+    // each shard's figures, summed as the control thread sums them
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures =
+            serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// A page in rows reads its spec once, at its admission, however many tablets and walks it reads and
+/// whichever of its node's shards it lands on: a filter keeping one year in forty over films spread
+/// across every tablet of a node of several shards, each page reading on from tablet to tablet
+/// ([O176](../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+#[tokio::test]
+async fn a_page_in_rows_reads_its_spec_once() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<RowsDb>(&temp_dir).await?;
+    let films: Vec<Film> = (0..3000).map(film).collect();
+    insert_films(&client, &films).await?;
+    // one year in forty, and each kept film's title alone
+    let filter = FilmFilter {
+        year: Some(vec![1985]),
+        ..Default::default()
+    };
+    let before = walks(&pool);
+    let mut scan = client
+        .scan(FilmScan::new().filters(filter).projection::<FilmTitle>())
+        .start()
+        .await?;
+    let mut kept = 0usize;
+    while let Some(page) = scan.next_page().await {
+        kept += page?.len();
+    }
+    drop(scan);
+    let after = walks(&pool);
+    assert_eq!(kept, films.iter().filter(|film| film.year == 1985).count());
+    // every page answered, each over many walks, and each read its spec once
+    let pages = after.client.answered - before.client.answered;
+    let walked = after.scan.pages - before.scan.pages;
+    let specs = after.specs_read - before.specs_read;
+    assert_eq!(after.client.refused, before.client.refused, "a page was refused");
+    assert!(walked >= pages * 4, "{walked} walks in {pages} pages, too few for a spec read a walk to show");
+    assert_eq!(specs, pages, "{pages} pages over {walked} walks read their spec {specs} times");
     pool.exit()?;
     drop(client);
     Ok(())

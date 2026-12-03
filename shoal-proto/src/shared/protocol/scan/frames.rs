@@ -32,7 +32,15 @@
 //!
 //! **A client checks an answer against the page it asked before it allocates for its body**
 //! ([`ScanAnswer::check_against`]).
+//!
+//! **A page's spec is never copied to be sent or read.** It is the frame's last section, so a client
+//! writes a page as two parts, its head ([`ScanPage::encode_head`]) and its scan's own spec buffer, and a
+//! node takes it as a slice of the frame it read ([`ScanPage::decode_shared`])
+//! ([O176](../../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet)).
 
+use std::ops::Range;
+
+use bytes::Bytes;
 use uuid::Uuid;
 
 use super::super::error::ErrorCode;
@@ -755,8 +763,10 @@ pub struct ScanPage {
     /// An aggregate's terms, each a sum, a least or a greatest of one field, which only a page answered
     /// as an aggregate carries, at most [`MAX_AGGREGATE_TERMS`]
     pub terms: Vec<AggregateTerm>,
-    /// The table's archived scan spec: its filter and its projection
-    pub spec: Vec<u8>,
+    /// The table's archived scan spec: its filter and its projection, shared with the scan that asks it
+    /// and with the frame a node read it from, never copied for a page
+    /// ([O176](../../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    pub spec: Bytes,
 }
 
 impl ScanPage {
@@ -929,7 +939,10 @@ impl ScanPage {
         None
     }
 
-    /// The bytes of this page's frame: the header, the head and its sections
+    /// The bytes of this page's frame in one buffer: the header, the head and its sections, the spec last
+    ///
+    /// A client writes its page as [`ScanPage::encode_head`] and its spec, two parts of one frame; this is
+    /// the same bytes, for whatever wants them together.
     ///
     /// # Arguments
     ///
@@ -940,6 +953,25 @@ impl ScanPage {
     /// A page that cannot be right, which no client of this build may send, or a frame longer
     /// than the server accepts.
     pub fn encode(&self, max_frame_bytes: u32) -> Result<Vec<u8>, ProtocolError> {
+        // the head and every section before the spec, then the spec
+        let mut bytes = self.encode_head(max_frame_bytes)?;
+        bytes.extend_from_slice(&self.spec);
+        Ok(bytes)
+    }
+
+    /// The bytes of this page's frame before its spec: the header, whose length counts the spec, the head
+    /// and every section before the spec, which follows them at a multiple of sixteen
+    /// ([O176](../../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    ///
+    /// # Arguments
+    ///
+    /// * `max_frame_bytes` - The server's frame bound
+    ///
+    /// # Errors
+    ///
+    /// A page that cannot be right, which no client of this build may send, or a frame longer
+    /// than the server accepts.
+    pub fn encode_head(&self, max_frame_bytes: u32) -> Result<Vec<u8>, ProtocolError> {
         // nothing is written that a server of this build would end the connection for
         self.judge()?;
         let body_len = SCAN_PAGE_HEAD_LEN
@@ -955,6 +987,7 @@ impl ScanPage {
             body_len,
             max_frame_bytes,
         )?;
+        // room for the spec too, for a caller that writes it into the same buffer
         let mut bytes = Vec::with_capacity(HEADER_LEN + body_len);
         bytes.extend_from_slice(&header.encode());
         // the fixed head
@@ -984,13 +1017,12 @@ impl ScanPage {
         #[allow(clippy::cast_possible_truncation)]
         bytes.extend_from_slice(&(self.spec.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&[0u8; 8]);
-        // the sections, the spec last at a multiple of sixteen
+        // the sections, the spec after them at a multiple of sixteen
         self.tablets.write(&mut bytes);
         write_cursors(&mut bytes, &self.cursors);
         write_floors(&mut bytes, &self.floors);
         write_positions(&mut bytes, &self.cursors);
         write_terms(&mut bytes, &self.terms);
-        bytes.extend_from_slice(&self.spec);
         Ok(bytes)
     }
 
@@ -1008,6 +1040,52 @@ impl ScanPage {
     ///
     /// A frame that cannot be right, which ends its connection.
     pub fn decode(header: &Header, body: &[u8]) -> Result<Self, ProtocolError> {
+        // the page read, and its spec copied out of the body it was read from
+        let (mut read, spec) = Self::decode_parts(header, body)?;
+        if let Some(spec) = spec {
+            read.spec = Bytes::copy_from_slice(&body[spec]);
+            read.judge()?;
+        }
+        Ok(read)
+    }
+
+    /// Read a page from its frame's header and a body it holds whole, its spec a slice of that body
+    /// rather than a copy ([O176](../../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    ///
+    /// The page's spec holds the body for as long as it lives, a frame's bytes at most.
+    ///
+    /// # Arguments
+    ///
+    /// * `header` - The frame's header
+    /// * `body` - Every byte after the header
+    ///
+    /// # Errors
+    ///
+    /// A frame that cannot be right, which ends its connection.
+    pub fn decode_shared(header: &Header, body: Bytes) -> Result<Self, ProtocolError> {
+        // the page read, and its spec the body's own bytes
+        let (mut read, spec) = Self::decode_parts(header, &body)?;
+        if let Some(spec) = spec {
+            read.spec = body.slice(spec);
+            read.judge()?;
+        }
+        Ok(read)
+    }
+
+    /// Read a page from its frame's header and body, all but its spec, and where its spec lies in the body
+    ///
+    /// Returns no range for a page whose tablets are cut by another count of bits, read no further than
+    /// its head and refused by name.
+    ///
+    /// # Arguments
+    ///
+    /// * `header` - The frame's header
+    /// * `body` - Every byte after the header
+    ///
+    /// # Errors
+    ///
+    /// A frame that cannot be right, which ends its connection.
+    fn decode_parts(header: &Header, body: &[u8]) -> Result<(Self, Option<Range<usize>>), ProtocolError> {
         // a page carries no flag in its header: nothing follows it in data frames
         if header.flags.bits() != 0 {
             return Err(ProtocolError::MalformedScan(
@@ -1091,12 +1169,12 @@ impl ScanPage {
             cursors: Vec::new(),
             floors: Vec::new(),
             terms: Vec::new(),
-            spec: Vec::new(),
+            spec: Bytes::new(),
         };
         // tablets cut by another count of bits size the bitmap otherwise: the head alone is
         // enough to refuse the page by name, and nothing after it is read
         if u32::from(tablet_bits) != TABLET_BITS {
-            return Ok(read);
+            return Ok((read, None));
         }
         // the bitmap, then the cursors, the floors and the positions
         let rest = &body[SCAN_PAGE_HEAD_LEN..];
@@ -1127,16 +1205,14 @@ impl ScanPage {
                 "a scan's terms are padded with something other than zeros",
             ));
         }
-        // and the spec fills what is left exactly
+        // and the spec fills what is left exactly, the body's last bytes
         let rest = &rest[padded..];
         if rest.len() != spec_len {
             return Err(ProtocolError::MalformedScan(
                 "a scan's page's sections do not fill its frame",
             ));
         }
-        read.spec = rest.to_vec();
-        read.judge()?;
-        Ok(read)
+        Ok((read, Some(body.len() - spec_len..body.len())))
     }
 
     /// Whether this page is one a frame can carry

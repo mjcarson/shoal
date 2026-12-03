@@ -457,8 +457,13 @@ where
         bounds: &crate::server::tables::walk::WalkBounds,
     ) -> Result<crate::server::tables::walk::PendingWalk, ServerError>;
 
-    /// Whether a scan's spec of a table keeps every row and every field, the only scan answered
-    /// in partitions ([F143](../../../docs/src/features/scan-rows.md))
+    /// Read a scan's spec of a table once, as the table's own filter and projection, for its page to
+    /// carry through its admission, its route, its wait and every walk of its task: whether it keeps
+    /// every row and every field, the only scan answered in partitions
+    /// ([F143](../../../docs/src/features/scan-rows.md)), and whether it names a projection, which a page
+    /// answered as an aggregate may not ([F156](../../../docs/src/features/shard-aggregates.md)), are judged
+    /// as it is read
+    /// ([O176](../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
     ///
     /// # Arguments
     ///
@@ -468,7 +473,10 @@ where
     /// # Errors
     ///
     /// Bytes that are not the table's filter and projection, by name, or a table no scan reads.
-    fn scan_plain(table: Self::TableNames, spec: &[u8]) -> Result<bool, &'static str>;
+    fn read_scan_spec(
+        table: Self::TableNames,
+        spec: &[u8],
+    ) -> Result<crate::server::tables::walk::spec::ReadSpec, &'static str>;
 
     /// Write some of a scan page's partitions of a table into its answer in rows, each row held
     /// to the spec's filter and built as its projection (F143)
@@ -476,7 +484,7 @@ where
     /// # Arguments
     ///
     /// * `table` - The table
-    /// * `spec` - The scan's spec, as a page carried it
+    /// * `spec` - The scan's spec, as its page's admission read it for this table (O176)
     /// * `partitions` - The partitions, as the walk handed them out, in key order
     /// * `open` - Whether the page stopped inside the last of them
     /// * `body` - The page's answer so far
@@ -486,7 +494,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn scan_rows<'a>(
         table: Self::TableNames,
-        spec: &'a [u8],
+        spec: &'a crate::server::tables::walk::spec::ReadSpec,
         partitions: &'a [crate::server::tables::walk::WalkedPartition],
         open: bool,
         body: &'a mut crate::server::tables::walk::rows::RowsBody,
@@ -521,19 +529,6 @@ where
         given_up: &'a dyn Fn() -> bool,
     ) -> crate::server::tables::walk::rows::Encoding<'a>;
 
-    /// Whether a scan's spec of a table names a projection, which a page answered as an aggregate may
-    /// not ([F156](../../../docs/src/features/shard-aggregates.md))
-    ///
-    /// # Arguments
-    ///
-    /// * `table` - The table
-    /// * `spec` - The scan's spec, as a page carried it
-    ///
-    /// # Errors
-    ///
-    /// Bytes that are not the table's filter and projection, by name, or a table no scan reads.
-    fn scan_projects(table: Self::TableNames, spec: &[u8]) -> Result<bool, &'static str>;
-
     /// What kind of number the field at a position of a table's rows is, if a scan's aggregate may name
     /// it: none for a field not marked `#[shoal(aggregate)]`, a position past its row's fields, and every
     /// field of a bucket's generated tables (F156)
@@ -553,13 +548,13 @@ where
     /// # Arguments
     ///
     /// * `table` - The table
-    /// * `spec` - The scan's spec, as a page carried it
+    /// * `spec` - The scan's spec, as its page's admission read it for this table (O176)
     /// * `partitions` - The partitions, as the walk handed them out, in key order
     /// * `body` - The page's aggregate so far
     /// * `steps` - The page's steps
     fn scan_aggregate<'a>(
         table: Self::TableNames,
-        spec: &'a [u8],
+        spec: &'a crate::server::tables::walk::spec::ReadSpec,
         partitions: &'a [crate::server::tables::walk::WalkedPartition],
         body: &'a mut crate::server::tables::walk::aggregate::AggregateBody,
         steps: &'a mut crate::server::steps::Steps,

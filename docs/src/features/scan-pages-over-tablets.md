@@ -35,7 +35,9 @@ then such a partition is handed out whole, as the walk hands it out.
 
 `ScanAsk` is what a page asks: a table, a set of tablets, a cursor for each tablet the scan left part
 way, and its bounds (`shoal-core/src/server/shard/scan.rs`). `ScanAsk::of_page` makes one from a
-`ScanPage` frame. A page goes to any executor, which hands it to the one hosting the lowest of its
+`ScanPage` frame, sharing its spec rather than copying it, and the page's first admission reads that spec
+once into the ask, which carries it to the executor it is handed to
+([O176](../appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet)). A page goes to any executor, which hands it to the one hosting the lowest of its
 tablets the node holds a copy of, once; that executor reads the tablets it hosts and refuses every
 other `HostedElsewhere`. Nothing is forwarded twice, and no tablet is read by an executor that does
 not host it.

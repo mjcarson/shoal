@@ -259,7 +259,7 @@ impl Scan {
             cursors: self.cursors.values().cloned().collect(),
             floors: Vec::new(),
             terms: Vec::new(),
-            spec: self.spec.clone(),
+            spec: self.spec.clone().into(),
         }
     }
 

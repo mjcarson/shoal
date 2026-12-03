@@ -42,6 +42,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
 use kanal::{AsyncReceiver, AsyncSender};
 use tracing::instrument;
@@ -358,8 +359,11 @@ impl AskFront {
             armed: true,
             left,
         };
-        let head = page.encode(self.peer_max_frame_bytes.load(std::sync::atomic::Ordering::Relaxed))?;
-        match tokio::time::timeout(wait, conn.shared.write(&mut [IoSlice::new(&head)])).await {
+        // the frame in two parts, its head and the scan's own spec after it, which is never copied into
+        // the head's buffer (O176)
+        let head = page.encode_head(self.peer_max_frame_bytes.load(std::sync::atomic::Ordering::Relaxed))?;
+        let mut parts = [IoSlice::new(&head), IoSlice::new(&page.spec)];
+        match tokio::time::timeout(wait, conn.shared.write(&mut parts)).await {
             Ok(written) => written?,
             Err(_) => {
                 // a server that stopped reading holds every page on the connection
@@ -802,8 +806,9 @@ pub struct Scan<'a, S: QuerySupport, T> {
     id: Uuid,
     /// What the scan is, which a token of it is held to
     identity: ScanIdentity,
-    /// Its spec, archived, as every page carries it
-    spec: Arc<Vec<u8>>,
+    /// Its spec, archived, which every page shares rather than copies
+    /// ([O176](../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    spec: Bytes,
     /// An aggregate's terms, as every page of one carries them; none for a scan of rows (F156)
     terms: Arc<Vec<AggregateTerm>>,
     /// The rows a page may hand out, the bytes its answer may reach and the bytes it may read
@@ -1639,7 +1644,8 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
                 (self.rows, self.answer_bytes, self.work)
             },
             identity,
-            spec: Arc::new(spec),
+            // the scan's one buffer of it, which every page shares (O176)
+            spec: Bytes::from(spec),
             terms: Arc::new(self.what.terms.clone().unwrap_or_default()),
             unplaced: TabletSet::new(),
             handed_cursors: cursors.clone(),
@@ -2054,7 +2060,8 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             cursors,
             floors: ask.floors.clone(),
             terms: self.terms.as_ref().clone(),
-            spec: self.spec.as_ref().clone(),
+            // the scan's own spec, shared, never copied (O176)
+            spec: self.spec.clone(),
         }
     }
 
@@ -2100,7 +2107,8 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             cursors,
             floors: Vec::new(),
             terms: self.terms.as_ref().clone(),
-            spec: self.spec.as_ref().clone(),
+            // the scan's own spec, shared, never copied (O176)
+            spec: self.spec.clone(),
         }
     }
 

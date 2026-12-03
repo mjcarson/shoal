@@ -1221,7 +1221,9 @@ async fn read_scan_frame<S: ShoalDatabase>(
     }
     let mut body = vec![0u8; body_len];
     tcp_rx.read_exact(&mut body).await?;
-    let page = crate::shared::protocol::scan::ScanPage::decode(header, &body)?;
+    // the page's spec a slice of the body read, which it holds, never a copy
+    // ([O176](../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    let page = crate::shared::protocol::scan::ScanPage::decode_shared(header, bytes::Bytes::from(body))?;
     // a page answered as an aggregate on a connection not granted aggregates is one no client of a build
     // that reads them sends, and ends the connection as a scan's page not granted scans does (F156)
     if page.body == crate::shared::protocol::scan::ScanBody::Aggregate

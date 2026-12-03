@@ -116,7 +116,7 @@ fn ordered_page(spec: &OrderedSpec, position: &[u8], rows: u32) -> ScanPage {
         },
         floors: Vec::new(),
         terms: Vec::new(),
-        spec: spec.encode(),
+        spec: spec.encode().into(),
     }
 }
 

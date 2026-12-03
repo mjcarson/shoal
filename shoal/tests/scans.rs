@@ -943,7 +943,7 @@ fn film_page() -> shoal::shared::protocol::scan::ScanPage {
         cursors: Vec::new(),
         floors: Vec::new(),
         terms: Vec::new(),
-        spec: RkyvSupport::serialize(&FilmScan::new().spec()).expect("a spec archives").to_vec(),
+        spec: RkyvSupport::serialize(&FilmScan::new().spec()).expect("a spec archives").to_vec().into(),
     }
 }
 

@@ -326,7 +326,7 @@ fn page_of(body: ScanBody, spec: Vec<u8>) -> ScanPage {
         cursors: Vec::new(),
         floors: Vec::new(),
         terms: Vec::new(),
-        spec,
+        spec: spec.into(),
     }
 }
 

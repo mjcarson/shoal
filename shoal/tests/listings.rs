@@ -183,7 +183,7 @@ fn listing_page(tablets: TabletSet) -> ScanPage {
         cursors: Vec::new(),
         floors: Vec::new(),
         terms: Vec::new(),
-        spec: Vec::new(),
+        spec: Vec::new().into(),
     }
 }
 

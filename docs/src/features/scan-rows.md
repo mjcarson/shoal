@@ -28,7 +28,10 @@ It is the fourth step of [M24](../future-work/scans/whats-left-todo.md#finishing
 `projection`, its `R::Projection`, the shapes a get carries
 (`shoal-proto/src/shared/queries/scan.rs`). It archives with rkyv, and a page carries its bytes.
 `ScanSpec::read` reads one a peer sent: in a buffer aligned to sixteen, validated as exactly its own
-bytes with a bound on how deep its pointers nest, before anything of it is used. A spec is **plain**
+bytes with a bound on how deep its pointers nest, before anything of it is used. Since
+[O176](../appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet)
+a page reads its spec once, at its first admission (`ShoalDatabase::read_scan_spec`), into a `ReadSpec`
+its ask carries through its route, its wait and its task. A spec is **plain**
 when it has no filter and its projection is the whole row.
 
 `TableScan<R, P>` is what a caller builds, and the derives name it: `MovieScan`, with `P` the row
@@ -48,8 +51,9 @@ partitions as they lie. `.spec()` is the scan's `ScanSpec`.
 ### Rows, written on the shard
 
 `ScanAsk::in_rows(spec)` asks a page in rows. As each of the page's tablets is read, its partitions go
-through `ShoalDatabase::scan_rows`, which the schema macro generates: it reads the spec as its table's,
-and dispatches on the spec's projection to `rows::encode::<Row, Projection>`
+through `ShoalDatabase::scan_rows`, which the schema macro generates: it ~~reads the spec as its table's~~
+takes the spec its page's admission read, as its table's (`ReadSpec::of`, O176), never reading its bytes
+again for a tablet, and dispatches on the spec's projection to `rows::encode::<Row, Projection>`
 (`shoal-core/src/server/tables/walk/rows.rs`).
 
 The encoder reads each partition as the walk handed it out, validated where it lies, and takes its

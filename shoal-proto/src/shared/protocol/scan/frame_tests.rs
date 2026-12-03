@@ -63,7 +63,7 @@ fn page() -> ScanPage {
                 boundary: 200,
             },
         ],
-        spec: vec![0xcd; 48],
+        spec: vec![0xcd; 48].into(),
     }
 }
 
@@ -390,14 +390,14 @@ fn a_listings_page_takes_no_spec_partitions_or_terms() {
         asked.kind = ScanTarget::Listing;
         asked.body = ScanBody::Rows;
         asked.layout = 0;
-        asked.spec = Vec::new();
+        asked.spec = bytes::Bytes::new();
         asked
     };
     let read = read_page(&listing().encode(MAX_FRAME).unwrap()).unwrap();
     assert_eq!((read.kind, read.refusal()), (ScanTarget::Listing, None));
     // a filter or a projection
     let mut asked = listing();
-    asked.spec = vec![0xcd; 48];
+    asked.spec = vec![0xcd; 48].into();
     let read = read_page(&asked.encode(MAX_FRAME).unwrap()).unwrap();
     assert_eq!(read.refusal().map(|(code, _)| code), Some(ErrorCode::InvalidRequest));
     // partitions
@@ -431,7 +431,7 @@ fn an_ordered_page_reads_one_tablets_range() {
         asked.layout = 0;
         asked.tablets = [4u16].into_iter().collect();
         asked.cursors = Vec::new();
-        asked.spec = spec.encode();
+        asked.spec = spec.encode().into();
         asked
     };
     let refused = |asked: ScanPage| {
@@ -448,7 +448,7 @@ fn an_ordered_page_reads_one_tablets_range() {
     }];
     assert_eq!(refused(asked), None);
     let mut asked = ordered();
-    asked.spec = OrderedSpec { rows: Some(vec![0xcd; 48]), ..spec.clone() }.encode();
+    asked.spec = OrderedSpec { rows: Some(vec![0xcd; 48]), ..spec.clone() }.encode().into();
     assert_eq!(refused(asked), None);
     // two tablets, bounds in another tablet, bounds that cannot be read
     let mut asked = ordered();
@@ -458,7 +458,7 @@ fn an_ordered_page_reads_one_tablets_range() {
     asked.tablets = [5u16].into_iter().collect();
     assert_eq!(refused(asked), Some(ErrorCode::InvalidRequest));
     let mut asked = ordered();
-    asked.spec = vec![0xcd; 48];
+    asked.spec = vec![0xcd; 48].into();
     assert_eq!(refused(asked), Some(ErrorCode::InvalidRequest));
     // a cursor off its tablet's first key, with no position, or outside the bounds
     for cursor in [
@@ -600,7 +600,7 @@ fn a_page_that_cannot_be_right_is_malformed() {
     asked.cursors.clear();
     assert!(asked.encode(MAX_FRAME).is_err());
     let mut asked = page();
-    asked.spec = vec![0; SCAN_MAX_SPEC_BYTES + 1];
+    asked.spec = vec![0; SCAN_MAX_SPEC_BYTES + 1].into();
     assert!(asked.encode(MAX_FRAME).is_err());
 }
 
@@ -1022,4 +1022,44 @@ fn a_tablet_set_is_its_bitmap() {
     assert_eq!(TabletSet::read(&bytes), set);
     assert_eq!(TabletSet::all().len(), TABLET_COUNT);
     assert_eq!(TabletSet::all().iter().last(), Some(4095));
+}
+
+/// A page's frame is its head and then its spec, the spec never copied into the head's buffer: the head and the
+/// scan's own spec written one after the other are the bytes `encode` writes, for a spec of a few bytes, of none
+/// and of the most a page carries, and the head ends at a multiple of sixteen past the header
+/// ([O176](../../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+#[test]
+fn a_pages_spec_is_its_frames_last_part() {
+    for spec_len in [48, 0, SCAN_MAX_SPEC_BYTES] {
+        let mut asked = page();
+        asked.spec = vec![0xcd; spec_len].into();
+        // the two parts a client writes, the second the page's own buffer
+        let head = asked.encode_head(MAX_FRAME).unwrap();
+        let mut parts = head.clone();
+        parts.extend_from_slice(&asked.spec);
+        assert_eq!(parts, asked.encode(MAX_FRAME).unwrap(), "a spec of {spec_len} bytes");
+        assert_eq!((head.len() - HEADER_LEN) % 16, 0, "the spec starts at a multiple of sixteen");
+        // and the header counts the spec the head's buffer does not hold
+        let header = Header::decode(head[..HEADER_LEN].try_into().expect("a header"), MAX_FRAME).unwrap();
+        assert_eq!(header.body_len(), head.len() - HEADER_LEN + spec_len);
+        assert_eq!(read_page(&parts).unwrap(), asked);
+    }
+}
+
+/// A node takes a page's spec as a slice of the frame's body it read and holds, never a copy, and reads every
+/// other section as a copy of the frame would
+/// ([O176](../../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+#[test]
+fn a_frames_spec_is_a_slice_of_its_body() {
+    let asked = page();
+    let frame = asked.encode(MAX_FRAME).unwrap();
+    let header = Header::decode(frame[..HEADER_LEN].try_into().expect("a header"), MAX_FRAME).unwrap();
+    let body = bytes::Bytes::copy_from_slice(&frame[HEADER_LEN..]);
+    let read = ScanPage::decode_shared(&header, body.clone()).unwrap();
+    assert_eq!(read, asked);
+    // the spec lies in the body itself, its last bytes
+    let spec_at = body.len() - asked.spec.len();
+    assert_eq!(read.spec.as_ptr(), body[spec_at..].as_ptr(), "the spec was copied out of its frame");
+    // and a page read from a borrowed body is the same page
+    assert_eq!(ScanPage::decode(&header, &body).unwrap(), read);
 }

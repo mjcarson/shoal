@@ -36,7 +36,11 @@ not granted it ends that connection.
 ### A page, from the socket to its shard
 
 The read relay checks a page's frame against `MAX_SCAN_PAGE_FRAME` before it allocates for it, reads
-it, and decodes it; a frame that cannot be right ends the connection there. A page that decodes goes
+it, and decodes it; a frame that cannot be right ends the connection there. Since
+[O176](../appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet)
+it decodes the page's spec as a slice of the frame's body it read (`ScanPage::decode_shared`), never a
+copy, and a client writes its page as two parts of one frame through `ConnShared::write`, its head
+(`ScanPage::encode_head`) and its scan's own spec buffer, the bytes on the wire the same. A page that decodes goes
 to the shard coordinating the connection (`handle_scan_frame`,
 `shoal-core/src/server/shard/scan.rs`), which judges it in this order and answers the first refusal
 with one `Error` frame under the page's id:
@@ -173,6 +177,9 @@ table's missing grant would end the scans beside it.
 
 - **A node grants scans only where it answers them, and only beside streams and cancels.**
 - **A page's frame is held to `MAX_SCAN_PAGE_FRAME` before anything is allocated for it.**
+- **A page's spec is the frame's last section**, so a client writes it as a part of its own and a node
+  takes it as a slice of the body it read (O176). A section after it would have to be copied into the
+  head's buffer, or written as a third part.
 - **The refusals keep their order**: a generated table before the grant, the grant before the
   fingerprint.
 - **A page is answered once**: by its answer, by one error frame, or by its cancel's.

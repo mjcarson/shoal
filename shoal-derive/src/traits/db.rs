@@ -476,9 +476,9 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#variant_ident => self.#field_ident.walk(bounds),
         }
     });
-    // build our scan arms: whether a spec of each table is plain, and its rows written by its
-    // projection; a bucket's generated tables are reached only through its listing
-    let scan_plain_arms = schema.tables.iter().map(|table| {
+    // build our scan arms: a spec of each table read once as its own types, and its rows written by
+    // its projection; a bucket's generated tables are reached only through its listing (O176)
+    let read_scan_spec_arms = schema.tables.iter().map(|table| {
         let variant_ident = &table.row;
         if table.bucket.is_some() {
             return quote! {
@@ -487,7 +487,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         }
         quote! {
             #table_names_ident::#variant_ident => {
-                ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec).map(|spec| spec.is_plain())
+                ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec)
+                    .map(::shoal::server::tables::walk::spec::ReadSpec::new)
             }
         }
     });
@@ -508,7 +509,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             quote! {
                 #projection_ident::#projection => {
                     ::shoal::server::tables::walk::rows::encode::<#variant_ident, #projection>(
-                        &spec, partitions, open, body, budget, steps, given_up,
+                        spec, partitions, open, body, budget, steps, given_up,
                     )
                     .await
                 }
@@ -516,14 +517,14 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         });
         quote! {
             #table_names_ident::#variant_ident => Box::pin(async move {
-                let spec = ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec)
-                    .map_err(|why| ::shoal::server::ServerError::GlommioGeneric(why.into()))?;
+                // the spec its page's admission read for this table, never read again here (O176)
+                let spec = spec.of::<#variant_ident>()?;
                 match spec.projection {
                     #(#projection_arms)*
                     // a scan that named no projection is answered with whole rows
                     _ => {
                         ::shoal::server::tables::walk::rows::encode::<#variant_ident, #variant_ident>(
-                            &spec, partitions, open, body, budget, steps, given_up,
+                            spec, partitions, open, body, budget, steps, given_up,
                         )
                         .await
                     }
@@ -531,22 +532,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             }),
         }
     });
-    // build our aggregate arms: whether a spec of each table projects, the kind of each field an
-    // aggregate may name, and its rows folded into an aggregate; a bucket's generated tables aggregate
-    // nothing (F156)
-    let scan_projects_arms = schema.tables.iter().map(|table| {
-        let variant_ident = &table.row;
-        if table.bucket.is_some() {
-            return quote! {
-                #table_names_ident::#variant_ident => Err("a generated table is never scanned"),
-            };
-        }
-        quote! {
-            #table_names_ident::#variant_ident => {
-                ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec).map(|spec| spec.is_projected())
-            }
-        }
-    });
+    // build our aggregate arms: the kind of each field an aggregate may name, and its rows folded into
+    // an aggregate; a bucket's generated tables aggregate nothing (F156)
     let aggregate_kind_arms = schema.tables.iter().map(|table| {
         let variant_ident = &table.row;
         if table.bucket.is_some() {
@@ -573,9 +560,9 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         }
         quote! {
             #table_names_ident::#variant_ident => Box::pin(async move {
-                let spec = ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec)
-                    .map_err(|why| ::shoal::server::ServerError::GlommioGeneric(why.into()))?;
-                ::shoal::server::tables::walk::aggregate::fold::<#variant_ident>(&spec, partitions, body, steps).await
+                // the spec its page's admission read for this table, never read again here (O176)
+                let spec = spec.of::<#variant_ident>()?;
+                ::shoal::server::tables::walk::aggregate::fold::<#variant_ident>(spec, partitions, body, steps).await
             }),
         }
     });
@@ -1001,10 +988,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 }
             }
 
-            /// Whether a scan's spec of a table keeps every row and every field (F143)
-            fn scan_plain(table: Self::TableNames, spec: &[u8]) -> Result<bool, &'static str> {
+            /// Read a scan's spec of a table once, as the table's own types (F143, O176)
+            fn read_scan_spec(
+                table: Self::TableNames,
+                spec: &[u8],
+            ) -> Result<::shoal::server::tables::walk::spec::ReadSpec, &'static str> {
                 match table {
-                    #(#scan_plain_arms)*
+                    #(#read_scan_spec_arms)*
                 }
             }
 
@@ -1012,7 +1002,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #[allow(clippy::too_many_arguments)]
             fn scan_rows<'a>(
                 table: Self::TableNames,
-                spec: &'a [u8],
+                spec: &'a ::shoal::server::tables::walk::spec::ReadSpec,
                 partitions: &'a [::shoal::server::tables::walk::WalkedPartition],
                 open: bool,
                 body: &'a mut ::shoal::server::tables::walk::rows::RowsBody,
@@ -1047,13 +1037,6 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 }
             }
 
-            /// Whether a scan's spec of a table names a projection (F156)
-            fn scan_projects(table: Self::TableNames, spec: &[u8]) -> Result<bool, &'static str> {
-                match table {
-                    #(#scan_projects_arms)*
-                }
-            }
-
             /// What kind of number a field of a table's rows is, if a scan's aggregate may name it (F156)
             fn aggregate_kind(
                 table: Self::TableNames,
@@ -1067,7 +1050,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             /// Fold some of a scan page's partitions of a table into its aggregate (F156)
             fn scan_aggregate<'a>(
                 table: Self::TableNames,
-                spec: &'a [u8],
+                spec: &'a ::shoal::server::tables::walk::spec::ReadSpec,
                 partitions: &'a [::shoal::server::tables::walk::WalkedPartition],
                 body: &'a mut ::shoal::server::tables::walk::aggregate::AggregateBody,
                 steps: &'a mut ::shoal::server::steps::Steps,
