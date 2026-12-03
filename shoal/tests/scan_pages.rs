@@ -1744,10 +1744,50 @@ fn sparse_items(tablets: usize) -> Vec<Item> {
 struct Foreground {
     /// Set once the foreground is to stop
     stop: Arc<AtomicBool>,
-    /// The tasks, each giving back its gets' times in nanoseconds
-    tasks: Vec<tokio::task::JoinHandle<Vec<u64>>>,
+    /// The tasks, each giving back its gets, each by when it was sent after the foreground started and how
+    /// long it took, in nanoseconds
+    tasks: Vec<tokio::task::JoinHandle<Vec<(u64, u64)>>>,
     /// When it started
     started: Instant,
+}
+
+/// How long a busy run's foreground runs whatever its scan takes, so both sides' tails are also read over
+/// one window holding one scan: longer than any scan of the measurement on either side
+/// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+const FOREGROUND_WINDOW: Duration = Duration::from_secs(6);
+
+/// Some gets' times as one JSON object: how many, how many a second over a time, and their median, 99th
+/// and 99.9th percentiles and longest, in microseconds
+///
+/// # Arguments
+///
+/// * `took` - The gets' times, in nanoseconds
+/// * `seconds` - The time they were asked over
+fn gets_of(mut took: Vec<u64>, seconds: f64) -> serde_json::Value {
+    took.sort_unstable();
+    // a rank of the sorted times, none for a foreground that got nothing
+    let at = |rank: f64| -> f64 {
+        if took.is_empty() {
+            return 0.0;
+        }
+        // truncation is the rank's floor, which a percentile of a long run takes
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+        let index = ((took.len() - 1) as f64 * rank) as usize;
+        #[allow(clippy::cast_precision_loss)]
+        let micros = took[index] as f64 / 1_000.0;
+        micros
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let rate = took.len() as f64 / seconds;
+    serde_json::json!({
+        "seconds": seconds,
+        "gets": took.len(),
+        "gets_per_s": rate,
+        "p50_us": at(0.5),
+        "p99_us": at(0.99),
+        "p999_us": at(0.999),
+        "max_us": at(1.0),
+    })
 }
 
 impl Foreground {
@@ -1759,11 +1799,13 @@ impl Foreground {
     /// * `client` - The node's client, shared with its tasks
     fn start(client: &Arc<Shoal<PageDbClient>>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
         let tasks = (0..FOREGROUND_TASKS as u64)
             .map(|task| {
                 let (client, stop) = (client.clone(), stop.clone());
                 tokio::spawn(async move {
                     // a get a turn until told to stop, each timed from its send to its answer
+                    let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
                     let mut took = Vec::new();
                     while !stop.load(Ordering::Acquire) {
                         let sent = Instant::now();
@@ -1773,50 +1815,68 @@ impl Foreground {
                             matches!(got, Ok(_) | Err(Errors::QueryDidNotSucceed { .. })),
                             "a foreground get failed: {got:?}"
                         );
-                        took.push(u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        took.push((nanos(sent.duration_since(started)), nanos(sent.elapsed())));
                     }
                     took
                 })
             })
             .collect();
-        Foreground {
-            stop,
-            tasks,
-            started: Instant::now(),
-        }
+        Foreground { stop, tasks, started }
     }
 
-    /// Stop it, and say what its gets came to: how many, how many a second, and their median and
-    /// 99th percentile in microseconds
-    async fn stop(self) -> serde_json::Value {
+    /// Stop it, and say what its gets came to: those sent before a time, its scan's end, and those over a
+    /// window from its start, which it runs on to before it stops
+    ///
+    /// Returns the gets sent before the time, and those of the whole window.
+    ///
+    /// # Arguments
+    ///
+    /// * `ended` - When the scan it ran beside ended
+    /// * `window` - How long from its start it runs, at least to `ended`
+    async fn stop(self, ended: Instant, window: Duration) -> (serde_json::Value, serde_json::Value) {
+        // on to the window's end, then stopped
+        tokio::time::sleep_until(tokio::time::Instant::from_std(self.started + window)).await;
         self.stop.store(true, Ordering::Release);
-        let mut took = Vec::new();
+        let mut gets = Vec::new();
         for task in self.tasks {
-            took.extend(task.await.expect("a foreground task panicked"));
+            gets.extend(task.await.expect("a foreground task panicked"));
         }
-        let seconds = self.started.elapsed().as_secs_f64();
-        took.sort_unstable();
-        // a rank of the sorted times, none for a foreground that got nothing
-        let at = |rank: f64| -> f64 {
-            if took.is_empty() {
-                return 0.0;
-            }
-            // truncation is the rank's floor, which a percentile of a long run takes
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-            let index = ((took.len() - 1) as f64 * rank) as usize;
-            #[allow(clippy::cast_precision_loss)]
-            let micros = took[index] as f64 / 1_000.0;
-            micros
-        };
+        let whole = self.started.elapsed().as_secs_f64();
+        // the gets sent while the scan ran, and every get
+        let scan_ns = u64::try_from(ended.saturating_duration_since(self.started).as_nanos()).unwrap_or(u64::MAX);
+        let during: Vec<u64> = gets.iter().filter(|(sent, _)| *sent <= scan_ns).map(|(_, took)| *took).collect();
         #[allow(clippy::cast_precision_loss)]
-        let rate = took.len() as f64 / seconds;
-        serde_json::json!({
-            "gets": took.len(),
-            "gets_per_s": rate,
-            "p50_us": at(0.5),
-            "p99_us": at(0.99),
-        })
+        let scan_seconds = (scan_ns as f64 / 1e9).max(f64::MIN_POSITIVE);
+        let all: Vec<u64> = gets.into_iter().map(|(_, took)| took).collect();
+        (gets_of(during, scan_seconds), gets_of(all, whole))
     }
+}
+
+/// Where a run's time on its shard went, as one JSON object: the shard threads' own cpu over the run,
+/// the scan class's cpu by its part, its captures' and encode steps' on the loop and its pages' merges'
+/// and tasks' off it, and the polls of its merges, readers and tasks past each bound, so a busy run's
+/// foreground tail can be read beside what shared its shard
+/// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+///
+/// # Arguments
+///
+/// * `before` - The node's figures before the run
+/// * `after` - And after it
+/// * `shard_cpu_ns` - The shard threads' own cpu over the run, in nanoseconds
+fn sparse_diagnosis(before: &ScanFigures, after: &ScanFigures, shard_cpu_ns: u64) -> serde_json::Value {
+    // the scan class's figures, the later less the earlier
+    let (was, now) = (&before.scan, &after.scan);
+    let past = |of: [u64; 3], from: [u64; 3]| -> [u64; 3] { [0, 1, 2].map(|at| of[at] - from[at]) };
+    serde_json::json!({
+        "shard_cpu_ns": shard_cpu_ns,
+        "capture_cpu_ns": now.captures.all.cpu_ns - was.captures.all.cpu_ns,
+        "encode_cpu_ns": now.encodes.all.cpu_ns - was.encodes.all.cpu_ns,
+        "merge_cpu_ns": now.merge_cpu_ns - was.merge_cpu_ns,
+        "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+        "merge_polls_past": past(now.polls.merges.past, was.polls.merges.past),
+        "reader_polls_past": past(now.polls.readers.past, was.polls.readers.past),
+        "task_polls_past": past(now.polls.tasks.past, was.polls.tasks.past),
+    })
 }
 
 /// Scan the sparse table whole at a page's default bounds, in partitions, and say what the run cost
@@ -1884,16 +1944,40 @@ fn sparse_run(pool: &ShoalPool<PageDb>, state: &str, busy: bool, run: usize, tab
 /// * `state` - Whether its rows are read from their archives or resident
 /// * `tablets` - How many tablets, and so rows, the table holds
 async fn sparse_runs(client: &Arc<Shoal<PageDbClient>>, pool: &ShoalPool<PageDb>, state: &str, tablets: usize) {
+    // the foreground alone first, no scan beside it, which a busy run's gets are judged against
+    for run in 0..3 {
+        let foreground = Foreground::start(client);
+        let (before, cpu_before) = (walks(pool), shards_cpu());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let diagnosis = sparse_diagnosis(&before, &walks(pool), shards_cpu().saturating_sub(cpu_before));
+        let (gets, _) = foreground.stop(Instant::now(), Duration::ZERO).await;
+        let line = serde_json::json!({
+            "state": state,
+            "loop": "control",
+            "run": run,
+            "seconds": 0.5,
+            "foreground": gets,
+            "diagnosis": diagnosis,
+        });
+        println!("{line}");
+    }
     for busy in [false, true] {
         for run in 0..3 {
             // a busy loop: a foreground in flight first, then every step paced as a busy loop's
             let foreground = busy.then(|| Foreground::start(client));
             faults::force_idle_steps(busy);
+            // what shared the shard over the run, read around it
+            let (before, cpu_before) = (walks(pool), shards_cpu());
             // the scan blocks on its pages, so its worker's other tasks move off it while it does
             let mut line = tokio::task::block_in_place(|| sparse_run(pool, state, busy, run, tablets));
+            let ended = Instant::now();
+            line["diagnosis"] = sparse_diagnosis(&before, &walks(pool), shards_cpu().saturating_sub(cpu_before));
             faults::force_idle_steps(false);
+            // its gets while the scan ran, and over a window as long on either side
             if let Some(foreground) = foreground {
-                line["foreground"] = foreground.stop().await;
+                let (during, window) = foreground.stop(ended, FOREGROUND_WINDOW).await;
+                line["foreground"] = during;
+                line["window"] = window;
             }
             println!("{line}");
         }
