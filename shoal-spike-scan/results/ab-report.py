@@ -21,7 +21,7 @@ What each reads:
 - `keyword`: the cell beside a full scan of `Keyword` (`rw50/b1/scan`): the scan's partitions a second and
   the cell's read p99 during it, and from every member's own figures over the arm the scan's encode steps a
   resident partition, their wall a resident partition and its steps past 100 us.
-- `pace`: a scan's pace on each Zen1 member's device, over the scan of Big alone and the cell beside the
+- `pace`: a scan's pace on each member's device (each Zen1 member's until O187), over the scan of Big alone and the cell beside the
   scan of Big, a directory a setting of `scans.device_reads`: the scan's partitions a second, the device's
   busy time a MiB the scans took and its reads' size, the reads that waited for a place and the takes that
   waited their turn a second with their mean waits, the pages ended short, and the cost a byte learned.
@@ -47,6 +47,11 @@ page they read. And Big alone's partitions a second over its whole arm, warmup a
 members' own over the arm: a scan of Big alone repeats, each scan a fast start and then a tail the Zen1 members
 read alone, so the measured minute's rate moves with where it falls in that cycle; and every node's cpu over the
 arm a 1,000 partitions the arm read, where the older figure divides it by the measured minute's partitions.
+
+Since O187 (2026-12-03) `big` also reads, over the scan of Big alone, each member's dry seconds a minute, the seconds
+of its node's own series in which it read no partition while another member read, which is that tail, and its paced
+MiB a second over the seconds it read; and each member's tablets taken from another member's lane, which client
+pages count since O187 as the walk does. `pace` reads every member, europa among them, not the Zen1 members alone.
 """
 
 import json
@@ -132,6 +137,9 @@ def copies_figures(scan, label, out):
         return
     for name in sorted(members):
         out[f"{name} share of pages, {label}"] = members[name].get("pages", 0) / pages
+    # each member's tablets taken from another's lane, counted on client pages since O187 as on the walk
+    for name in sorted(members):
+        out[f"{name} tablets taken from another lane, {label}"] = members[name].get("taken", 0)
     out[f"pages a leader's copy answered, {label}"] = sum(member.get("led", 0) for member in members.values()) / pages
     out[f"tablets taken from another lane, {label}"] = sum(member.get("taken", 0) for member in members.values())
 
@@ -274,6 +282,49 @@ def zen1_per_sec(run, path):
     return rate
 
 
+def dry_figures(run, label, out):
+    """Each member's seconds a minute it read nothing while another read, and its paced MiB a second while it read,
+    over a run's every-second series of its node's own figures (O187)
+
+    A whole scan of Big ends at the pace of the members that hold its last tablets, so a member that has read
+    everything it can take stands idle until they finish: its dry seconds. While it reads, its pace is what its
+    device's share and byte ceiling allow it.
+
+    Arguments:
+        run: the run
+        label: what the run was, for the figures' names
+        out: where the figures go
+    """
+    series = [sample for sample in run.get("server_series") or [] if sample.get("scans")]
+    if len(series) < 2:
+        return
+    members = sorted({member for sample in series for member in sample["scans"]})
+    span = (series[-1]["at_ms"] - series[0]["at_ms"]) / 1000
+    if span <= 0:
+        return
+    dry = {member: 0.0 for member in members}
+    reading = {member: [0.0, 0] for member in members}
+    for before, after in zip(series, series[1:]):
+        secs = (after["at_ms"] - before["at_ms"]) / 1000
+        if secs <= 0:
+            continue
+        moved = {member: _at(after["scans"].get(member), ("scan", "partitions"))
+                 - _at(before["scans"].get(member), ("scan", "partitions")) for member in members}
+        for member in members:
+            if moved[member] <= 0 and any(moved[other] > 0 for other in members if other != member):
+                dry[member] += secs
+            elif moved[member] > 0:
+                paced = sum(_at(after["scans"].get(member), (key,)) - _at(before["scans"].get(member), (key,))
+                            for key in ("idle_bytes", "trickled_bytes"))
+                reading[member][0] += secs
+                reading[member][1] += paced
+    for member in members:
+        out[f"{member} dry s a minute, {label}"] = dry[member] * 60 / span
+        secs, paced = reading[member]
+        if secs:
+            out[f"{member} paced MiB/s while reading, {label}"] = paced / secs / (1 << 20)
+
+
 def map_figures(run, label, out):
     """The Zen1 members' reads of their archive maps over a run, beside the data their scan read (O181)
 
@@ -400,6 +451,8 @@ def big_figures(capture):
         copies_figures(during.get("scan"), "beside the cell", out)
         paced_figures(beside, out)
         map_figures(beside, "beside the cell", out)
+        # each member's idle seconds while another read the scan, and its pace while it read (O187)
+        dry_figures(beside, "beside the cell", out)
     # the cell alone after the restart, every row of Big on disk beside it (O149)
     cell = arm(capture, "rw50/b1/none")
     if cell is not None:
@@ -413,8 +466,13 @@ def big_figures(capture):
         scan = measured.get("scan") or {}
         out["Big alone partitions/s"] = scan.get("partitions_per_sec")
         out["Big alone MiB/s"] = (scan.get("bytes_per_sec") or 0) / (1 << 20) or None
+        # its pages a million partitions, which a stream's batch smaller than its pages read would raise (O187)
+        if scan.get("partitions"):
+            out["Big alone pages a million partitions"] = (scan.get("pages") or 0) * 1e6 / scan["partitions"]
         copies_figures(scan, "Big alone", out)
         map_figures(alone, "Big alone", out)
+        # each member's idle seconds while another read, and its pace while it read (O187)
+        dry_figures(alone, "Big alone", out)
         # over its whole arm, warmup and measure, about four whole scans of Big: the measured minute holds one scan
         # and part of the next, so where it falls in a scan's cycle, its fast start or its Zen1-bound tail, moves the
         # minute's rate more than a few percent (O181)
@@ -490,7 +548,7 @@ def wall_alone(run):
 
 
 def pace_rows(label, capture):
-    """A Big round's pace figures, an arm and a Zen1 member a row
+    """A Big round's pace figures, an arm and a member a row
 
     Arguments:
         label: the round's setting and number
@@ -507,7 +565,8 @@ def pace_rows(label, capture):
         secs = max((series[-1]["at_ms"] - series[0]["at_ms"]) / 1000, 1e-9)
         window = (run.get("measured") or {}) if arm_id.startswith("scan/") else ((((run.get("event") or {}).get("windows") or {}).get("during")) or {})
         partitions = (window.get("scan") or {}).get("partitions_per_sec")
-        for host in ZEN1:
+        # every member, europa among them since O187, whose takes wait on its byte ceiling while it reads
+        for host in sorted({member for sample in series for member in sample["scans"]}):
             first, last = series[0]["scans"].get(host) or {}, series[-1]["scans"].get(host) or {}
             moved = lambda *path: _at(last, path) - _at(first, path)
             byte_count = moved("idle_bytes") + moved("trickled_bytes")
@@ -543,7 +602,7 @@ def _at(figures, path):
 
 
 def pace(dirs):
-    """Print each setting's Big rounds' pace, an arm and a Zen1 member a row
+    """Print each setting's Big rounds' pace, an arm and a member a row
 
     Arguments:
         dirs: the results directories, a setting each

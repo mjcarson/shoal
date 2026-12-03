@@ -133,6 +133,8 @@ struct Stream {
     slot: u16,
     /// The tablets of its page in flight, ascending, and none while it has none
     batch: Vec<u16>,
+    /// How many of its batch's tablets it took from another member's lane
+    taken: usize,
     /// Whether a page of it is in flight
     busy: bool,
     /// When it may ask again, after sheds or pages that moved nothing
@@ -155,6 +157,8 @@ pub(super) struct ClusterAsk {
     pub(super) slot: u16,
     /// Its tablets
     pub(super) tablets: TabletSet,
+    /// How many of its tablets its stream took from another member's lane
+    pub(super) taken: usize,
     /// The floors it carries, ascending by group
     pub(super) floors: Vec<ScanFloor>,
     /// Whether it asks each tablet's group, some of them not learned yet
@@ -460,6 +464,16 @@ impl ClusterState {
         self.lane_tablet(tablet).holders
     }
 
+    /// How many tablets wait in each member's lane, by its node
+    #[cfg(test)]
+    pub(super) fn lane_lengths_for_tests(&self) -> BTreeMap<NodeId, usize> {
+        self.members
+            .iter()
+            .zip(&self.lanes)
+            .map(|(node, lane)| (*node, lane.len()))
+            .collect()
+    }
+
     /// Give every member's executor that a lane holds a copy on the streams it has none of yet
     fn add_streams(&mut self) {
         if !self.streams_wanted {
@@ -480,6 +494,7 @@ impl ClusterState {
                     member: *member,
                     slot: *slot,
                     batch: Vec::new(),
+                    taken: 0,
                     busy: false,
                     wait_until: None,
                     idle_rounds: 0,
@@ -853,9 +868,11 @@ impl ClusterState {
             } else {
                 scan_lanes::take(std::slice::from_mut(&mut lanes[member]), 0, *prefer, fits)
             };
-            let Some((dealt, _)) = taken else {
+            let Some((dealt, from_another)) = taken else {
                 break;
             };
+            // a tablet taken from another member's lane is counted on the page it is asked in
+            self.streams[at].taken += usize::from(from_another);
             let tablet = dealt.tablet;
             let alone = tablets.get(&tablet).is_some_and(|state| state.alone);
             if quorum {
@@ -926,6 +943,7 @@ impl ClusterState {
             node: self.members[stream.member],
             slot: stream.slot,
             tablets,
+            taken: stream.taken,
             floors,
             groups: unlearned,
             held: self.floors.clone(),
@@ -963,6 +981,8 @@ impl ClusterState {
     fn put_back(&mut self, at: usize, now: Instant) -> Result<(), Errors> {
         let member = self.streams[at].member;
         let batch = std::mem::take(&mut self.streams[at].batch);
+        // what it took from another's lane is its member's own now, and counted once already
+        self.streams[at].taken = 0;
         // its lowest tablet at the very front, as it was asked
         for tablet in batch.into_iter().rev() {
             if !self.tablets.contains_key(&tablet) {
@@ -1298,6 +1318,8 @@ impl ClusterState {
                 | ErrorCode::WireVersion),
             ) => {
                 let why = format!("a page of this scan failed: {error}");
+                // its batch goes where its failure sends it, none of it taken by this stream any longer
+                self.streams[at].taken = 0;
                 for tablet in std::mem::take(&mut self.streams[at].batch) {
                     self.refused(tablet, member, code, why.clone(), now)?;
                 }

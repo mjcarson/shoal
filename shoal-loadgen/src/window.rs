@@ -273,14 +273,16 @@ impl ScanWindow {
         }
     }
 
-    /// Count a tablet a member's streams took up from another member's lane
-    /// ([X38](../../docs/src/future-work/scans/copies-two-ways.md))
+    /// Count tablets a member's streams took up from another member's lane
+    /// ([X38](../../docs/src/future-work/scans/copies-two-ways.md)), on a walk or on a client's page
+    /// ([O187](../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages))
     ///
     /// # Arguments
     ///
-    /// * `member` - The member whose stream took it, by name
-    pub fn taken(&mut self, member: &str) {
-        self.members.entry(member.to_string()).or_default().taken += 1;
+    /// * `member` - The member whose stream took them, by name
+    /// * `tablets` - How many it took
+    pub fn taken(&mut self, member: &str, tablets: u64) {
+        self.members.entry(member.to_string()).or_default().taken += tablets;
     }
 
     /// Count a page asked again because its copy could not answer yet
@@ -1130,7 +1132,7 @@ mod tests {
                 ..page(5, 500)
             },
         );
-        second.scan_mut().taken("europa");
+        second.scan_mut().taken("europa", 1);
         second.scan_mut().shed += 3;
         second.scan_mut().wait("Unavailable", "titan: installing".to_string());
         second.scan_mut().wait("Unavailable", "titan: still installing".to_string());

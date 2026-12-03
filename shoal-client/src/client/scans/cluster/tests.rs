@@ -177,6 +177,24 @@ fn whole(routes: &RouteTable, page: &ScanPage, boundary: u64) -> ScanAnswer {
     answer
 }
 
+/// An answer that read some tablets of a page whole and stopped part way into the next, as a page of
+/// rows does once its answer is full, or read every tablet whole when it asked no more
+///
+/// # Arguments
+///
+/// * `routes` - The routes whose groups it reads the tablets in
+/// * `page` - The page
+/// * `boundary` - The boundary every group is read at
+/// * `finish` - How many of its tablets it read whole before the one it stopped in
+fn partway(routes: &RouteTable, page: &ScanPage, boundary: u64, finish: usize) -> ScanAnswer {
+    let mut answer = whole(routes, page, boundary);
+    // the tablet it stopped in, past the ones it finished, if the page asked one
+    if let Some(stopped) = page.tablets.iter().nth(finish) {
+        answer.reached = Some(tablet_range(stopped).0 + 1);
+    }
+    answer
+}
+
 /// An answer refusing every tablet of a page by one code
 ///
 /// # Arguments
@@ -973,4 +991,43 @@ fn a_member_on_an_older_wire_is_routed_around() {
         matches!(ended, Err(Errors::Server { code: ErrorCode::WireVersion, .. })),
         "a scan no copy can answer went on: {ended:?}"
     );
+}
+
+/// A page's ask counts the tablets its stream took from another member's lane, each once: a member
+/// whose lane is read asks the rest from the others', and a tablet it took and put back part read is
+/// its own after ([O187](../../../../../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages))
+#[test]
+fn a_pages_ask_counts_the_tablets_it_took_from_another_lane() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..TABLET_COUNT_U16).collect();
+    let mut state = scan_with(&routes, ReadLevel::One, &tablets, Vec::new(), 1, Duration::from_secs(60));
+    let now = Instant::now();
+    // the member whose pages are answered, and what it was dealt
+    let reader = routes.members[0].node;
+    let dealt = state.lane_lengths_for_tests()[&reader];
+    let (mut taken, mut finished, mut rounds) = (0usize, 0usize, 0);
+    loop {
+        rounds += 1;
+        assert!(rounds < 10_000, "the reader never ran out of tablets it could ask");
+        let asks = state.next_asks(64, now).expect("patient");
+        // the others' pages are never answered, so their streams hold their batches and take nothing
+        let mine: Vec<ClusterAsk> = asks.into_iter().filter(|ask| ask.node == reader).collect();
+        if mine.is_empty() {
+            break;
+        }
+        for ask in mine {
+            taken += ask.taken;
+            // each page reads one tablet whole and stops in its next, so a taken tablet goes back part read
+            let page = page_of(&ask);
+            let answer = partway(&routes, &page, 10, 1);
+            state.judge(&ask, &page, &answer, now).expect("no token");
+            let done = answer.finished(&page);
+            finished += done.len();
+            state.take(&ask, &answer, &done, true, now).expect("patient");
+        }
+    }
+    // it read its own lane and took the rest from the others', every one counted once
+    assert!(taken > 0, "a reader whose lane ran out took nothing from another");
+    assert_eq!(finished, dealt + taken, "it finished {finished} tablets of {dealt} dealt, {taken} counted taken");
 }

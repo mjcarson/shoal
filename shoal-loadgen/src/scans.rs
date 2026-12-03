@@ -1292,7 +1292,7 @@ where
                     };
                     // a tablet another member's lane held, counted as its member's (X38)
                     if let (true, Some(member)) = (from_another, home.and_then(|home| driver.members.get(home))) {
-                        record(&seconds, &clock, |window| window.scan_mut().taken(&member.name));
+                        record(&seconds, &clock, |window| window.scan_mut().taken(&member.name, 1));
                     }
                     let walked_tablet = driver
                         .walk_tablet(
@@ -1599,6 +1599,10 @@ where
                         window.record(&kind, Outcome::Ok(waited));
                         let scan = window.scan_mut();
                         scan.page(&member, &figures);
+                        // the tablets its stream took from another member's lane, which its walk counts too (O187)
+                        if facts.taken > 0 {
+                            scan.taken(&member, facts.taken as u64);
+                        }
                         count_asked_again(scan, again, refusals);
                         if pages == 0 {
                             scan.first_page_us.push(micros(started.elapsed()));

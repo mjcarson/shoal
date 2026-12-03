@@ -744,6 +744,9 @@ pub struct PageFacts {
     pub groups: Vec<ScanFloor>,
     /// Each tablet it read, ascending: those it finished and the one it stopped in
     pub tablets: Vec<TabletFacts>,
+    /// How many of the tablets it asked its stream took from another member's lane, on a cluster
+    /// ([O187](../../../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages))
+    pub taken: usize,
 }
 
 /// One tablet a page read
@@ -2246,7 +2249,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             self.cursors.remove(&tablet);
         }
         // asked when its floors were held, which an oracle reads its floor by (Resolved #411)
-        let facts = facts_of(&page, &answer, ask.asked, now, Some((ask.node, ask.slot)), |tablet| {
+        let facts = facts_of(&page, &answer, ask.asked, now, Some((ask.node, ask.slot)), ask.taken, |tablet| {
             groups.get(&tablet).copied()
         });
         if let Some(cursor) = cursor {
@@ -2361,7 +2364,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         let moved = !finished.is_empty()
             || elsewhere > 0
             || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
-        let facts = facts_of(&page, &answer, at, Instant::now(), None, |_| None);
+        let facts = facts_of(&page, &answer, at, Instant::now(), None, 0, |_| None);
         for tablet in finished.iter() {
             stream.tablets.remove(tablet);
             self.cursors.remove(&tablet);
@@ -2418,6 +2421,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
 /// * `asked` - When it was asked
 /// * `answered` - When its whole answer was in
 /// * `place` - The node and slot it was asked of, on a cluster
+/// * `taken` - How many of its tablets its stream took from another member's lane
 /// * `group_of` - The group each tablet was read in, as the scan knows it
 fn facts_of(
     page: &ScanPage,
@@ -2425,6 +2429,7 @@ fn facts_of(
     asked: Instant,
     answered: Instant,
     place: Option<(NodeId, u16)>,
+    taken: usize,
     group_of: impl Fn(u16) -> Option<u64>,
 ) -> PageFacts {
     let mut tablets = Vec::new();
@@ -2457,6 +2462,7 @@ fn facts_of(
         floors: page.floors.clone(),
         groups: answer.groups.clone(),
         tablets,
+        taken,
     }
 }
 
