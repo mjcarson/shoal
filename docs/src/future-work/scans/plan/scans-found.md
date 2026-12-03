@@ -870,21 +870,33 @@ nodes:
       - performance: { text: "No way of the harness is slower than the commit before beyond its ranges, by its shard's cpu or its wall time, the rule's second clause: met built as one codegen unit a side; with the default 16 the one-kind way was 1.020 times, in code O176 does not change", test: "shoal/tests/scan_cpu.rs::what_a_spec_costs", status: met }
   - id: "O177"
     title: "O177 Small copies a chunk and a row, shoalctl's rows formatted again"
-    status: in-progress
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page"]
     description:
       why: "The rows encoder clones a chunk's groups and makes its vectors afresh each chunk, a client reading partitions copies each row twice, and shoalctl formats every kept row again at each page, without bound."
-      what: "Each of these copies a row once, and shoalctl's scan view keeps its rows to a cap and formats each once, so a long scroll costs it nothing quadratic."
-      details: "Decided with the user (2026-12-03): measured in process on europa as O175 and O176 were, both sides built as one codegen unit from the start, by a rule written before either side runs; shoalctl's view keeps at most 10,000 rows; the scroll defect found reading shoalctl, a view past 65,535 lines, is filed and resolved as item 480 (node:I480)."
+      what: "A chunk of rows is serialized where its rows lie into a root reserved once, its vectors reused by the next; a row read in partitions is deserialized once; shoalctl's scan view keeps its latest 10,000 rows and draws each once, so a long scroll costs it nothing quadratic."
+      details: "Decided with the user (2026-12-03): measured in process on europa as O175 and O176 were, both sides built as one codegen unit from the start, by a rule written before either side runs; shoalctl's view keeps at most 10,000 rows; the scroll defect found reading shoalctl, a view past 65,535 lines, is filed and resolved as item 480 (node:I480). **Applied** (2026-12-03), both clauses of the rule held: a row read in partitions cost its client 0.680 times what it did at 64 B, disjoint, and a row in rows cost its shard 0.972 to 0.985 times, every way disjoint. In partitions the shard spent less too, 2.0 and 8.9% at a kibibyte, disjoint, in its merges and wave readers, as its client held each answer for less of a run; not placed. The record is `shoal-spike-scan/results/o177/README.md`."
+    performance:
+      labels: ["The commit before", "O177"]
+      metrics:
+        - { name: "a resident scan in partitions of 64 B one-row partitions at the largest page, the client's cpu, ns a row", key: "partitions-client-cpu-small-max", unit: "ns", better: lower, before: [187.1, 184.3, 189.2], after: [127.2, 125.4, 130.0] }
+        - { name: "the same at a page's default bounds, ns a row", key: "partitions-client-cpu-small-default", unit: "ns", better: lower, before: [186.5, 186.1, 187.1], after: [127.6, 126.6, 128.6] }
+        - { name: "a resident scan in partitions of kibibyte one-row partitions at the largest page, the client's cpu, ns a row", key: "partitions-client-cpu-kib-max", unit: "ns", better: lower, before: [448.5, 435.6, 464.1], after: [336.3, 335.7, 338.4] }
+        - { name: "a resident scan in rows of 64 B rows at the largest page, the shard's cpu, ns a row", key: "rows-shard-cpu-small-max", unit: "ns", better: lower, before: [1043.6, 1039.6, 1059.6], after: [1028.4, 1012.7, 1031.2] }
+        - { name: "the same at a page's default bounds, ns a row", key: "rows-shard-cpu-small-default", unit: "ns", better: lower, before: [1125.0, 1113.5, 1131.6], after: [1101.7, 1094.1, 1111.5] }
+        - { name: "a resident scan in rows of kibibyte rows at the largest page, the shard's cpu, ns a row", key: "rows-shard-cpu-kib-max", unit: "ns", better: lower, before: [1520.8, 1514.4, 1538.3], after: [1478.0, 1474.5, 1484.9] }
+        - { name: "the control, a resident scan in rows of 64 B rows at the largest page, the client's cpu, ns a row", key: "rows-client-cpu-small-max", unit: "ns", better: lower, before: [104.6, 101.7, 105.9], after: [104.0, 101.6, 105.9] }
+        - { name: "a client's allocations a row reading 5,000 rows of two out of line strings in partitions, debug", key: "partitions-client-allocations-a-row", better: lower, before: 4.01, after: 2.01 }
+      note: "`what_small_copies_cost` (shoal/tests/scan_cpu.rs, ignored): 200,000 unsorted items one a partition, of 64 B and of kibibyte bodies, resident, each scanned whole through the client in rows and in partitions at the default page and the largest (10,000 rows, 4 MiB). The shard's cpu is its thread's, its connection's writer's included; the client's is every other thread, the test's own and tokio's workers. In process on europa, release, both sides built as one codegen unit, one shard on cpu 8, the client on 12 to 14, storage on the Optane, the tmdb node stopped, governor powersave. `3504e64e` against `0ac92531`, four rounds a side A B B A B A A B, a round's figure the median of three runs; each figure `[median, lo, hi]` over the rounds (2026-12-03). The allocations are `a_row_read_in_partitions_allocates_as_one_read_in_rows`'s count, 2.01 in rows on both sides."
     acceptance:
       - unit: { text: "A chunk's root serialized in place, from its gathering, is the bytes an owned GetRows of its rows makes, rows archived and built alike", test: "shoal-core/src/server/tables/walk/rows.rs::tests::a_chunks_root_is_a_gets_answer_of_its_rows", status: met }
       - unit: { text: "A warmed chunk gathers its rows asking the allocator for nothing and serializes them asking only for its root, once for rows with nothing out of line", test: "shoal-core/src/server/tables/walk/rows.rs::tests::a_warmed_chunk_allocates_only_its_root", status: met }
       - integration: { text: "A client reading a scan in partitions allocates no more a row than one reading it in rows, and hands out the same rows", test: "shoal/tests/scan_copies.rs::a_row_read_in_partitions_allocates_as_one_read_in_rows", status: met }
       - integration: { text: "A page in rows shed part way still answers what it covered, O183's chunk made again included", test: "shoal/tests/rows_page_sheds.rs", status: met }
       - unit: { text: "shoalctl's scan view formats each row once over a long scroll, again only when a page widens a column, keeps at most 10,000 rows numbered from the scan's first, and draws what it drew before when none were let go", test: "shoalctl/tests/scan_view.rs::a_long_scroll_formats_each_row_once", status: met }
-      - performance: { text: "In process, the client's cpu a row of a resident scan in partitions of 64 B rows at the largest page is lower than the commit before, the ranges disjoint (partitions-client-cpu-small-max)" }
-      - performance: { text: "No way of the harness is slower than the commit before beyond its ranges, by its shard's cpu a row, its client's, or its wall time" }
+      - performance: { text: "In process, the client's cpu a row of a resident scan in partitions of 64 B rows at the largest page is lower than the commit before, the ranges disjoint: at most side A's least (partitions-client-cpu-small-max)", metric: "partitions-client-cpu-small-max", at-most: 184.3 }
+      - performance: { text: "No way of the harness is slower than the commit before beyond its ranges, by its shard's cpu a row, its client's, or its wall time", test: "shoal/tests/scan_cpu.rs::what_small_copies_cost", status: met }
   - id: "O178"
     title: "O178 A client's connection probes small answers for no loss, not taken"
     status: done

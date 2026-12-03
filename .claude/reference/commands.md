@@ -2240,6 +2240,12 @@ cargo test -p shoalctl --test scan_view
 # item 480 (2026-12-03): a tab's view past 65,535 lines scrolled back and never reached its end; its row, failing on
 # the tree before ("the view moved back from line 59980 to line 4444 of 70000")
 cargo test -p shoalctl --test scan_view -- --exact a_view_past_65535_lines_scrolls_to_its_end
+# O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
+# (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
+# target/lab/o177-ab/wt-before and wt-after, four rounds a side by target/lab/o177-ab/inproc-cgu1.sh (kept beside its
+# runs in ../shoal-benchmarks), europa's tmdb node stopped and never reef.service; then side by side, each figure the
+# median of a round's three runs
+python3 -I shoal-spike-scan/results/o177/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o177/inproc-cgu1 > shoal-spike-scan/results/o177/inproc-cgu1-report.md
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row
