@@ -841,11 +841,33 @@ nodes:
       - performance: { text: "No way of the harness, rows or partitions, resident or archived, is slower than the commit before beyond its ranges, by its shard's cpu a row or its wall time", test: "shoal/tests/scan_cpu.rs::what_a_body_in_partitions_costs", status: met }
   - id: "O176"
     title: "O176 A scan's spec copied a page and read again a tablet"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet"]
     description:
       why: "A scan's spec, up to 64 KiB, is copied into every page's frame and the page's ask, and validated and deserialized at admission and again for every tablet whose rows it writes."
-      what: "A page reads its spec once into its task, however many tablets it writes rows from, and the client sends the spec as a part of a vectored frame rather than a copy."
+      what: "A page reads its spec once, at its first admission, into a typed `ReadSpec` its ask carries through its route, its wait and its task; the node takes the spec as a slice of the frame it read, and the client writes it as the second part of a page's frame from one buffer every page shares."
+      details: "Decided with the user (2026-12-03): measured in process on europa as O174 and O175 were, the commit before (`eaa9fbb6`, with the harness, `what_a_spec_costs` in `shoal/tests/scan_cpu.rs`) against O176 (`21a1a71e`), by a rule written before either side ran. **Applied** (2026-12-03): the 3,000-title way spent 0.362 times its shard's cpu a page, disjoint. Built with the default 16 codegen units, the one-kind way was 1.020 times, disjoint, its extra in the loop's capture and encode steps O176 does not change; a profile found the two builds inline differently there. As the user asked, both sides were built again as one codegen unit each: 0.350 times, and no way slower beyond its ranges (one kind 1.000). Found on the way: O207 (a filter's values searched in a line for every row) and `ab-one-codegen-unit`. The record is `shoal-spike-scan/results/o176/README.md`."
+    performance:
+      labels: ["The commit before", "O176"]
+      metrics:
+        - { name: "a resident scan in rows filtered by one kind and 3,000 titles, the shard's cpu, ms a page", key: "spec-filter-cpu-page", unit: "ms", better: lower, before: [80.35, 76.83, 83.96], after: [29.06, 29.01, 29.31] }
+        - { name: "the same, built as one codegen unit a side, ms a page", key: "spec-filter-cpu-page-cgu1", unit: "ms", better: lower, before: [80.30, 76.04, 83.97], after: [28.08, 27.94, 28.26] }
+        - { name: "a sum under the same filter, ms a page", key: "spec-aggregate-cpu-page", unit: "ms", better: lower, before: [80.05, 76.26, 83.86], after: [28.77, 28.60, 28.97] }
+        - { name: "filtered by one kind and 300 titles, ms a page", key: "spec-filter-300-cpu-page", unit: "ms", better: lower, before: [32.59, 32.23, 33.17], after: [28.44, 28.34, 28.75] }
+        - { name: "filtered by one kind alone, ms a page", key: "spec-one-kind-cpu-page", unit: "ms", better: lower, before: [27.77, 27.65, 28.26], after: [28.33, 28.29, 28.43] }
+        - { name: "filtered by one kind alone, built as one codegen unit a side, ms a page", key: "spec-one-kind-cpu-page-cgu1", unit: "ms", better: lower, before: [27.42, 27.08, 27.44], after: [27.41, 27.14, 27.70] }
+        - { name: "no filter, ms a page", key: "spec-no-filter-cpu-page", unit: "ms", better: lower, before: [1.13, 1.12, 1.14], after: [1.14, 1.14, 1.14] }
+        - { name: "no filter, built as one codegen unit a side, ms a page", key: "spec-no-filter-cpu-page-cgu1", unit: "ms", better: lower, before: [1.09, 1.09, 1.11], after: [1.11, 1.10, 1.12] }
+        - { name: "specs read by a scan of 7 pages over 4,105 walks", key: "spec-reads-a-scan", better: lower, before: 4112, after: 7 }
+      note: "`what_a_spec_costs` (shoal/tests/scan_cpu.rs, ignored): 200,000 64 B items, one a partition, over every tablet of one shard, resident, scanned whole through the client in rows at a page's default bounds with no filter, one kind, that kind and 300 and 3,000 titles (55,848 bytes of spec), and as a sum under the largest. In process on europa, release, the shard on cpu 8, the client on 12 to 14, storage on the Optane, the tmdb node stopped, powersave, four rounds a side A B B A B A A B, each the median of three runs; then again with both sides built as one codegen unit (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`). Figures are [median, least, greatest] over the rounds."
+    acceptance:
+      - integration: { text: "A page in rows or as an aggregate reads its spec once, however many tablets and walks it reads and wherever it is routed: the node's `specs_read` counts one a page", test: "shoal/tests/scan_rows.rs::a_page_in_rows_reads_its_spec_once", status: met }
+      - integration: { text: "An ordered page of whole rows reads its row spec once, however many walks its index's steps take", test: "shoal/tests/ordered_pages.rs::an_ordered_page_of_whole_rows_reads_its_row_spec_once", status: met }
+      - unit: { text: "A page's frame is written as two parts, its head and the scan's own spec buffer, the same bytes `encode` wrote before", test: "shoal-proto/src/shared/protocol/scan/frame_tests.rs::a_pages_spec_is_its_frames_last_part", status: met }
+      - unit: { text: "The node takes a frame's spec as a slice of the frame it read, never a copy", test: "shoal-proto/src/shared/protocol/scan/frame_tests.rs::a_frames_spec_is_a_slice_of_its_body", status: met }
+      - performance: { text: "A resident scan in rows of 200,000 64 B rows over every tablet, filtered by one kind and 3,000 titles, costs its shard less cpu a page than the commit before, the ranges disjoint: at most side A's least (spec-filter-cpu-page)", metric: "spec-filter-cpu-page", at-most: 76.83 }
+      - performance: { text: "No way of the harness is slower than the commit before beyond its ranges, by its shard's cpu or its wall time, the rule's second clause: met built as one codegen unit a side; with the default 16 the one-kind way was 1.020 times, in code O176 does not change", test: "shoal/tests/scan_cpu.rs::what_a_spec_costs", status: met }
   - id: "O177"
     title: "O177 Small copies a chunk and a row, shoalctl's rows formatted again"
     optional: true
@@ -1336,6 +1358,23 @@ nodes:
       why: "After O175 a resident scan in partitions still costs its shard 1.12 times a kibibyte row's cpu in rows and 1.08 a 64 B row's, the excess all outside the parts the scan class counts: its writer, its sends and its drops."
       what: "What a scan in partitions spends outside its counted parts is profiled and placed, so it costs its shard no more than the same scan in rows, as F132 promised."
       details: "Found by O175's in-process A/B (2026-12-03), its figures in `shoal-spike-scan/results/o175/README.md`. Unknown until profiled: a body in partitions is two parts a row to its writer where a rows body is a few a page, and each resident partition is a buffer of its own freed as its range goes."
+  - id: "O207"
+    title: "O207 A filter of many values searched in a line for every row"
+    optional: true
+    needs: ["O176"]
+    docs: ["../../../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row"]
+    description:
+      why: "A table's filter matches each row against each field's values by a linear search (`iter().any`, `shoal-derive/src/tables.rs`), so a scan whose filter names thousands of values compares every row it reads against every one."
+      what: "A filter's values are looked up rather than searched, once its spec is read, so a long filter costs a row about what a short one does."
+      details: "Found by reading while building O176's harness (2026-12-03). Nothing is built or measured for it; its benchmark is `what_a_spec_costs` (`shoal/tests/scan_cpu.rs`) with the titles checked first."
+  - id: "ab-one-codegen-unit"
+    title: "An in-process A/B built with one codegen unit"
+    optional: true
+    docs: ["../../../appendix/todos.md#an-in-process-ab-built-with-one-codegen-unit"]
+    description:
+      why: "Under the workspace's default release profile, 16 codegen units and no LTO, two builds a change apart inline differently in code the change never touches; O176's A/B missed its rule by 2% that way and passed built as one unit a side."
+      what: "The user decides whether the in-process A/B recipe and the lab's before and after build both sides with one codegen unit, so a difference of a few percent is the change's and not the build's."
+      details: "Found by O176's A/B (2026-12-03), beside item 66 (the release profile nothing has been reading). The record is `shoal-spike-scan/results/o176/README.md`."
 ---
 # Found on the way, any time
 

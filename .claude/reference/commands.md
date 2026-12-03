@@ -2206,6 +2206,23 @@ python3 -I shoal-spike-scan/results/o175/inproc-report.py ../shoal-benchmarks/sh
 # `SHOAL_O176_ROWS` sets the table's rows (200,000; 20,000 for a debug run)
 SHOAL_O176_DIR=/optane/o176 SHOAL_O176_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
     --test scan_cpu -- --ignored --nocapture --exact what_a_spec_costs
+# The change (21a1a71e): a ReadSpec read once at a page's first admission and carried through its route, wait and task;
+# a page's spec Bytes, a slice of the frame the node read, written by the client as its frame's second part. Its rows
+# (the three counts failing on the tree before, 2,121, 2,124 and 11 reads for 2 pages)
+cargo test -p shoal --test scan_rows -- --exact a_page_in_rows_reads_its_spec_once
+cargo test -p shoal --test scan_aggregates -- --exact an_aggregates_page_reads_its_spec_once
+cargo test -p shoal --test ordered_pages -- --exact an_ordered_page_of_whole_rows_reads_its_row_spec_once
+cargo test -p shoal-proto --lib -- a_pages_spec_is_its_frames_last_part a_frames_spec_is_a_slice_of_its_body
+# the A/B: the commit before (eaa9fbb6) against O176 (21a1a71e), release scan_cpu binaries built one after the other in
+# target/lab/o176-ab/wt-before and wt-after, four rounds a side by target/lab/o176-ab/inproc.sh (kept beside its runs in
+# ../shoal-benchmarks), europa's tmdb node stopped and never reef.service; then side by side
+python3 -I shoal-spike-scan/results/o176/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o176/inproc > shoal-spike-scan/results/o176/inproc-report.md
+# its rule's second clause missed by 2% on one way: profiled by perf.sh (sudo perf record, cycles and instructions of the
+# shard thread `unnamed-1`, A B B A), compared by symbol
+python3 -I shoal-spike-scan/results/o176/perf-symbols.py ../shoal-benchmarks/shoal-spike-scan/results/o176/perf
+# and run again with both sides built as one codegen unit (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1
+# in each worktree, one after the other), by inproc-cgu1.sh, where both clauses held
+python3 -I shoal-spike-scan/results/o176/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o176/inproc-cgu1 > shoal-spike-scan/results/o176/inproc-cgu1-report.md
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

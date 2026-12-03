@@ -4171,3 +4171,26 @@ F162 is kept at apply since F164 and read by every ordered scan since F166 to F1
   [O194](optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations) and
   [O195](optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds) are taken first,
   the exit's step clause meets them, the index's or not.
+
+## An in-process A/B built with one codegen unit
+
+Found by [O176](optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet)'s A/B
+(2026-12-03, [the record](../../../shoal-spike-scan/results/o176/README.md)). The workspace sets no release profile, so
+an A/B's two release builds take 16 codegen units and no LTO each, and a change to one module of `shoal-core`
+repartitions the crate's units: inlining moves across code the change never touches.
+
+- **What it cost the record.** O176's side B spent 1.020 times side A's shard cpu on a way where it does strictly
+  less work. The miss sat in the loop's capture and encode steps, which O176 does not change. A profile found
+  `UnsortedPartition::serialize_unsized` out of line on one side only, and glommio's `yield_if_needed` inlined into
+  fewer callers.
+- **Built with one codegen unit a side** (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, no repository change), the miss
+  went away: 1.000 times, the ranges overlapping. Every result the change was for held as before.
+- **The question.** Should the in-process A/B recipe, and the lab's before and after, build both sides with one
+  codegen unit, so a difference of a few percent is the change's and not the build's? [Item
+  66](known-issues.md#66-the-release-profile-nothing-has-been-reading) asks the same of every release build, since the
+  workspace has no release profile and `shoalctl`'s is ignored.
+  - It costs each side's build several minutes more.
+  - Its figures stop being the default build's, which is the one deployed (`target/deploy` is built with the
+    workspace's profile too).
+  - Left for the user to decide. Until then an A/B that misses by a few percent on code its change does not touch
+    is rebuilt so before it is judged.
