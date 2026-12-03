@@ -121,7 +121,10 @@ A refusal is a `PartitionBodyError`, converted into the client's `Errors::Partit
   `MORE` on each piece but the last, which ends it.
 - `parts()` hands out the heads, the walk's own buffers and a static padding, with nothing copied. Since
   [F134](walked-records-uncopied.md) an archived record's buffer is the heap buffer its read filled, so a
-  body's root is where the device put it.
+  body's root is where the device put it. Since
+  [O175](../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)
+  the range its writer streams holds every head and padding in one buffer, and each root as it lies with
+  no owner of its own, so it allocates nothing a chunk.
   `to_aligned()` copies them into one buffer, as a client lands one.
 - The body holds the draw until it is dropped.
 - It writes nothing the reader would refuse: keys out of order, an empty piece, a piece of no rows,

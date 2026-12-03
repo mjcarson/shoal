@@ -77,7 +77,10 @@ part, which is moved out, never copied.
   `static`, never written.
 - **A window over the parts is a plain iterator of byte slices** (`RangeParts::window`). The relay
   maps it to `IoSlice`s, the archive writes it, and a test concatenates it. A frame's slices are
-  gathered into a `Vec` per frame, a few at most against a mebibyte written.
+  gathered into a `Vec` per frame, a few at most against a mebibyte written. Since
+  [O175](../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)
+  a window looks for its first part from the part the last one started in (a cursor the range keeps),
+  so a scan's answer of tens of thousands of parts is cut into frames stepping over each once.
 - **The checksum keeps one running digest inside a part and the combine across parts.** That is a
   multiplication per part, not one per step.
 - **`gather`'s contract is unchanged.** It answers every position with exactly the range's bytes, a

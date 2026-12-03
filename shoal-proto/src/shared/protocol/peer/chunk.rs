@@ -654,9 +654,11 @@ pub enum ChunkReply {
 pub enum ChunkBytes {
     /// A buffer of their own
     Owned(Vec<u8>),
-    /// The body of the frame they arrived in, from a place in it on
+    /// An aligned buffer of their own from a place in it on: the body of the frame they arrived in,
+    /// or a buffer a scan's walk encoded, moved into its answer's range whole
+    /// ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
     Framed {
-        /// The frame's body, as the link read it
+        /// The buffer: a frame's body as the link read it, or a walk's encoding
         body: AlignedVec,
         /// Where the bytes start in it
         at: usize,

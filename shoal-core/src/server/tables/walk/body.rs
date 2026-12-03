@@ -11,11 +11,19 @@
 //!
 //! **A body holds its page's draw until it is dropped.** The draw is the page's buffers' share of
 //! the scan budget, and those buffers are the body's roots, so a client that reads nothing keeps
-//! the budget seeing the memory it holds (W4: a page's answer holds its draw until written).
+//! the budget seeing the memory it holds (W4: a page's answer holds its draw until written). Its
+//! range holds the draw in turn, and its place among its connection's pages, until its last frame
+//! is written or it is dropped ([`range_of`]).
 //!
 //! **No byte is copied.** [`PartitionBody::parts`] hands out the heads, the walk's own buffers
 //! and a static padding, for a write of them in one call; [`PartitionBody::to_aligned`] copies
 //! them into one buffer only for a reader in process.
+//!
+//! **A body's range allocates nothing a chunk**
+//! ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)):
+//! its roots go in as they lie, a read record as its read's buffer and an encoded one as its own,
+//! between slices of one buffer of every head and padding ([`gaps_of`]). A part is never given an
+//! owner of its own to hold the page's holds by: the range holds them.
 //!
 //! **A body is written only as a client's reader would read it**: a partition whole when its fold
 //! made one piece, its pieces counted and in order, every count fitting its head. What would not
@@ -24,10 +32,13 @@
 use rkyv::util::AlignedVec;
 
 use crate::server::budget::Permit;
+use crate::server::objects::RangeParts;
 use crate::server::scans::OwedPage;
+use crate::server::tables::partitions::RecordBytes;
 use crate::server::tables::walk::WalkedPartition;
 use crate::server::ServerError;
 use crate::shared::partitions::PARTITION_LAYOUT;
+use crate::shared::protocol::peer::chunk::ChunkBytes;
 use crate::shared::protocol::scan::{padding_of, ChunkHead, CHUNK_ALIGN, CHUNK_HEAD_LEN};
 
 /// The bytes a root is padded with
@@ -48,7 +59,7 @@ pub struct PartitionBody {
     drawn: Vec<Permit>,
 }
 
-/// What a page's answer holds until every root of its body is written or dropped: its draws on the
+/// What a page's answer holds until its range is written or dropped: its draws on the
 /// scan budget ([F144](../../../../../docs/src/features/scan-pages-on-the-wire.md)), and its place
 /// among the pages its connection owes, so a connection holds no more answers unwritten than it may
 /// have pages in flight ([item 380](../../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
@@ -86,56 +97,63 @@ impl AnswerHolds {
     }
 }
 
-/// One root of an answer's body as its connection's writer holds it: the root where it lies, and
-/// what the page's answer holds, which goes only once every root of the body is written or dropped
-/// ([F144](../../../../../docs/src/features/scan-pages-on-the-wire.md))
-pub(crate) struct HeldRoot<B> {
-    /// The root's bytes
-    pub(crate) bytes: B,
-    /// What the page's answer holds: its draws and its place among its connection's pages
-    pub(crate) _held: std::sync::Arc<AnswerHolds>,
-}
-
-impl<B: std::ops::Deref<Target = [u8]>> AsRef<[u8]> for HeldRoot<B> {
-    /// The root's bytes
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-/// A body's chunks as the range a connection's writer streams: each head, each root where it
-/// lies, and each root's padding as a run of zeros, nothing of a root copied
+/// Every head of a body's chunks and every root's padding in one buffer, in the body's order: each
+/// chunk's head, then its root's padding, so the gap between two roots is one slice of it
+/// ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
 ///
 /// # Arguments
 ///
-/// * `chunks` - Each chunk's encoded head and its root, in order
-/// * `held` - What the page's answer holds, held by every root until the last is written or dropped, and
-///   by the range itself when it holds no chunk
-pub(crate) fn range_of<B>(
-    chunks: impl Iterator<Item = ([u8; CHUNK_HEAD_LEN], B)>,
+/// * `heads` - Each chunk's encoded head, in order
+/// * `lens` - Each chunk's root's length, in the same order
+pub(crate) fn gaps_of(heads: &[[u8; CHUNK_HEAD_LEN]], lens: impl Iterator<Item = usize>) -> bytes::Bytes {
+    // room for every head and the most padding any root takes, so the buffer is allocated once
+    let mut gaps = Vec::with_capacity(heads.len() * (CHUNK_HEAD_LEN + CHUNK_ALIGN - 1));
+    for (head, len) in heads.iter().zip(lens) {
+        // the chunk's head, then the padding after its root
+        gaps.extend_from_slice(head);
+        gaps.extend_from_slice(&PADDING[..padding_of(len)]);
+    }
+    bytes::Bytes::from(gaps)
+}
+
+/// A body's chunks as the range a connection's writer streams: each root where it lies, between
+/// slices of one buffer of every head and padding, nothing of a root copied and nothing allocated a
+/// chunk ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
+///
+/// The range holds what the page's answer holds, its draws and its place among its connection's
+/// pages, until its last frame is written or it is dropped, whatever its parts
+/// ([item 430](../../../../../docs/src/appendix/resolved/empty-answers-hold-their-place.md)).
+///
+/// # Arguments
+///
+/// * `gaps` - Every head and padding, as [`gaps_of`] laid them out for these roots
+/// * `chunks` - How many chunks the body holds
+/// * `roots` - Each chunk's root, in the heads' order, of the lengths the gaps were laid out for
+/// * `held` - What the page's answer holds
+pub(crate) fn range_of(
+    gaps: bytes::Bytes,
+    chunks: usize,
+    roots: impl Iterator<Item = ChunkBytes>,
     held: AnswerHolds,
-) -> crate::server::objects::RangeParts
-where
-    B: std::ops::Deref<Target = [u8]> + Send + 'static,
-{
-    use crate::shared::protocol::peer::chunk::ChunkBytes;
-    let held = std::sync::Arc::new(held);
-    let mut range = crate::server::objects::RangeParts::new();
-    for (head, root) in chunks {
-        let padding = padding_of(root.len()) as u64;
-        range.push_bytes(ChunkBytes::Owned(head.to_vec()));
-        range.push_bytes(ChunkBytes::Shared(bytes::Bytes::from_owner(HeldRoot {
-            bytes: root,
-            _held: held.clone(),
-        })));
-        range.push_zeros(padding);
+) -> RangeParts {
+    // a gap before each root and one after the last, every part pushed once
+    let mut range = RangeParts::with_capacity(2 * chunks + 1);
+    let mut at = 0;
+    let mut padding = 0;
+    // a root for each head, as the gaps were laid out for the two zipped
+    for root in roots.take(chunks) {
+        // the last root's padding and this one's head, then the root where it lies
+        let gap = padding + CHUNK_HEAD_LEN;
+        range.push_bytes(ChunkBytes::Shared(gaps.slice(at..at + gap)));
+        at += gap;
+        padding = padding_of(root.len());
+        range.push_bytes(root);
     }
-    // an answer of no chunk has no root to hold its place and its draws by, so its range holds them,
-    // until its frame is written or dropped as a body's last root would
-    // ([item 430](../../../../../docs/src/appendix/resolved/empty-answers-hold-their-place.md))
-    if range.is_empty() {
-        range.hold(held);
-    }
+    // and the last root's padding, which an empty slice of leaves out
+    range.push_bytes(ChunkBytes::Shared(gaps.slice(at..at + padding)));
+    debug_assert_eq!(at + padding, gaps.len(), "the gaps were laid out for other roots");
+    // the page's holds go with the range, whose parts carry nothing of their own
+    range.hold(std::sync::Arc::new(held));
     range
 }
 
@@ -153,13 +171,21 @@ impl PartitionBody {
         owed: Option<std::sync::Arc<OwedPage>>,
         held_by: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> crate::server::objects::RangeParts {
-        // every piece of every partition in order, each behind its head
+        // every head and padding laid out for the pieces' lengths, in order
+        let lens = self
+            .partitions
+            .iter()
+            .flat_map(WalkedPartition::pieces)
+            .map(|piece| piece.len());
+        let gaps = gaps_of(&self.heads, lens);
+        // then every piece of every partition in order, moved where it lies
         let roots = self
             .partitions
             .into_iter()
-            .flat_map(|partition| std::iter::once(partition.bytes).chain(partition.more));
+            .flat_map(|partition| std::iter::once(partition.bytes).chain(partition.more))
+            .map(RecordBytes::into_chunk);
         let held = AnswerHolds::of(self.drawn, owed, held_by);
-        range_of(self.heads.into_iter().zip(roots), held)
+        range_of(gaps, self.heads.len(), roots, held)
     }
 
     /// Write a page's partitions as an answer's body
@@ -512,6 +538,162 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("empty"));
+    }
+
+    /// A page's worth of one-row partitions, every other one a read record lying in one read's
+    /// buffer as an archive's records do and the rest bytes of their own, with each one's root's
+    /// address and length
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many partitions
+    fn one_row_partitions(count: u64) -> (Vec<WalkedPartition>, Vec<(usize, usize)>) {
+        // every piece, archived
+        let pieces: Vec<AlignedVec> = (0..count).map(|key| piece(key, key..key + 1)).collect();
+        // the read ones laid in one buffer, each at a sixteen byte boundary as a read leaves them
+        let mut buffer: AlignedVec = AlignedVec::new();
+        let mut spans = Vec::with_capacity(pieces.len());
+        for piece in pieces.iter().step_by(2) {
+            let at = buffer.len();
+            buffer.extend_from_slice(piece);
+            buffer.extend_from_slice(&PADDING[..padding_of(piece.len())]);
+            spans.push(at..at + piece.len());
+        }
+        let read = bytes::Bytes::from_owner(buffer);
+        let mut spans = spans.into_iter();
+        // each partition of its piece, a read record or bytes of its own in turn
+        let mut roots = Vec::with_capacity(pieces.len());
+        let partitions = pieces
+            .into_iter()
+            .enumerate()
+            .map(|(at, piece)| {
+                let bytes = if at % 2 == 0 {
+                    let span = spans.next().expect("a span for each read piece");
+                    RecordBytes::read(read.slice(span))
+                } else {
+                    RecordBytes::from(piece)
+                };
+                roots.push((bytes.as_ptr() as usize, bytes.len()));
+                WalkedPartition {
+                    key: at as u64,
+                    rows: 1,
+                    bytes,
+                    more: Vec::new(),
+                    more_rows: Vec::new(),
+                }
+            })
+            .collect();
+        (partitions, roots)
+    }
+
+    /// A body's range makes the same few allocations whatever partitions it holds, and holds each of
+    /// their roots where the walk left it, between slices of one buffer of heads and padding
+    /// ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
+    #[test]
+    fn a_bodys_range_allocates_nothing_a_partition() {
+        use crate::server::alloc_count::allocations_of;
+        use crate::server::objects::RangePart;
+        let mut made = Vec::new();
+        for count in [1_000u64, 10_000] {
+            let (partitions, roots) = one_row_partitions(count);
+            let body = PartitionBody::of(partitions, Vec::new()).expect("a walk's page is written");
+            let len = body.len();
+            // the range as the page's answer hands it to its connection's writer, counted
+            let (range, allocations) = allocations_of(|| body.into_range(None, None));
+            made.push(allocations);
+            eprintln!("{count} partitions: {allocations} allocations, {} parts", range.parts().len());
+            assert_eq!(range.len(), len, "the range is the body's bytes");
+            // a root and a gap before it a chunk, and the last padding
+            assert!(
+                range.parts().len() as u64 <= 2 * count + 1,
+                "{count} partitions in {} parts, {allocations} allocations",
+                range.parts().len()
+            );
+            // every root is a part where the walk left it, never copied
+            let bytes = |part: &RangePart| -> (usize, usize) {
+                match part {
+                    RangePart::Bytes(bytes) => (bytes.as_ptr() as usize, bytes.len()),
+                    RangePart::Zeros(len) => panic!("a body's range holds a run of {len} zeros"),
+                }
+            };
+            let parts: Vec<(usize, usize)> = range.parts().iter().map(bytes).collect();
+            let held: std::collections::HashSet<(usize, usize)> = parts.iter().copied().collect();
+            assert!(roots.iter().all(|root| held.contains(root)), "a root was copied");
+            // and the rest are one buffer's slices, each where the last ended
+            let roots: std::collections::HashSet<(usize, usize)> = roots.into_iter().collect();
+            let gaps: Vec<(usize, usize)> = parts.into_iter().filter(|part| !roots.contains(part)).collect();
+            assert!(
+                gaps.windows(2).all(|pair| pair[0].0 + pair[0].1 == pair[1].0),
+                "the heads and paddings are not one buffer"
+            );
+        }
+        // the same few whatever the partitions
+        assert_eq!(made[0], made[1], "allocations of 1,000 and of 10,000 partitions' ranges");
+        assert!(made[1] <= 5, "a range of 10,000 partitions made {} allocations", made[1]);
+    }
+
+    /// A body's range, in partitions with pieces and in rows, is the body's bytes in every frame a
+    /// writer cuts of it, and holds its page's draw until it is dropped (O175)
+    #[test]
+    fn a_bodys_range_is_its_bytes_and_holds_its_draw() {
+        // a partitions body of whole partitions and one in pieces, holding a draw
+        let budget = Budget::new("scan", 1 << 20);
+        let permit = budget.try_draw(4096).expect("the budget has room");
+        let mut partitions: Vec<WalkedPartition> = one_row_partitions(2_000).0;
+        partitions.insert(1, walked(1, &[0..40, 40..90, 90..91]));
+        for (at, partition) in partitions.iter_mut().enumerate() {
+            partition.key = at as u64;
+        }
+        let body = PartitionBody::of(partitions, vec![permit]).expect("a walk's page is written");
+        let flat = body.to_aligned();
+        let range = body.into_range(None, None);
+        // a rows body of chunks of every padding
+        let mut rows = super::super::rows::RowsBody::default();
+        let mut flat_rows = Vec::new();
+        for (at, root_len) in [37usize, 16, 1, 100_000, 15, 64].into_iter().enumerate() {
+            let head = [at as u8; CHUNK_HEAD_LEN];
+            let mut root = AlignedVec::new();
+            root.extend_from_slice(&vec![(at as u8) ^ 0x5a; root_len]);
+            flat_rows.extend_from_slice(&head);
+            flat_rows.extend_from_slice(&root);
+            flat_rows.extend_from_slice(&PADDING[..padding_of(root_len)]);
+            rows.heads.push(head);
+            rows.roots.push(root);
+            rows.len += (CHUNK_HEAD_LEN + root_len + padding_of(root_len)) as u64;
+        }
+        let mut rows_range = rows.into_range(None, None);
+        // every frame a writer cuts of each, in order, is the body's bytes there
+        let mut range = range;
+        frames_are_bytes(&mut range, &flat);
+        frames_are_bytes(&mut rows_range, &flat_rows);
+        // the draw is held by the range once its frames are cut, until it goes
+        assert_eq!(budget.used(), 4096, "the range holds its page's draw");
+        drop(range);
+        assert_eq!(budget.used(), 0, "a dropped range gives its page's draw back");
+    }
+
+    /// Every data frame a writer cuts of a range at each frame size, in order, is the bytes the
+    /// range stands for there
+    ///
+    /// # Arguments
+    ///
+    /// * `range` - The range
+    /// * `flat` - The bytes it stands for
+    fn frames_are_bytes(range: &mut crate::server::objects::RangeParts, flat: &[u8]) {
+        assert_eq!(range.len(), flat.len() as u64);
+        for frame in [4_096usize, 64 << 10, 256 << 10, 1 << 20] {
+            // each frame from where the last ended, the last one short
+            let mut offset = 0;
+            while offset < flat.len() {
+                let len = frame.min(flat.len() - offset);
+                let written: Vec<u8> = range
+                    .window(offset as u64, len as u64)
+                    .flat_map(|slice| slice.iter().copied())
+                    .collect();
+                assert!(written == flat[offset..offset + len], "the frame at {offset} of {frame}");
+                offset += len;
+            }
+        }
     }
 
     /// A body keeps its page's draw from the scan budget until it is dropped, written or not

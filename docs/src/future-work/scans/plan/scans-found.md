@@ -811,11 +811,21 @@ nodes:
       - performance: { text: "The foreground's get p99 while the archived busy scan runs is no worse than the commit before, as the rule was written: at most side A's greatest (sparse-scan-foreground-p99-archived-busy). Unmet, 1.41 times; over a 6 s window holding the same scan it was 0.986 times, disjoint (sparse-scan-foreground-p99-window-archived-busy)", metric: "sparse-scan-foreground-p99-archived-busy", at-most: 63.8 }
   - id: "O175"
     title: "O175 A body in partitions allocates twice a partition"
+    status: in-progress
     optional: true
     docs: ["../../../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part"]
     description:
       why: "A page's body in partitions makes two small allocations a partition for its parts, and its writer finds each data frame's first part by a search from the range's first, quadratic in its parts."
-      what: "A body's chunk heads share one buffer and the writer keeps a cursor across a range's windows, so cutting a body into frames is linear in its parts."
+      what: "A body's range is its roots where the walk left them between slices of one buffer of heads and padding, holding its page's holds itself, so it allocates nothing a partition, and the writer keeps a cursor across its windows, so cutting it into frames is linear in its parts."
+      details: "Decided with the user (2026-12-03): every allocation a partition is cut, not only the heads (a root's owner too, the range holding the page's holds as item 430's empty answer already did), and measured in process on europa as O173 and O174 were, by a rule set before either side runs."
+    acceptance:
+      - unit: { text: "A body's range of 1,000 and of 10,000 one-row partitions, read and of their own, makes the same few allocations (at most 5), is at most 2N+1 parts, its gaps slices of one buffer and its roots the walk's own bytes", test: "shoal-core/src/server/tables/walk/body.rs::tests::a_bodys_range_allocates_nothing_a_partition" }
+      - unit: { text: "Windows cut in order leave the range's cursor on each window's first part, and every window, in order, backward or repeated, is the bytes the range stands for", test: "shoal-core/src/server/objects/range.rs::tests::windows_in_order_step_over_each_part_once" }
+      - unit: { text: "A body's range, in partitions with pieces and in rows, is its bytes at frames of 4 KiB to 1 MiB, and holds its page's draw until it is dropped", test: "shoal-core/src/server/tables/walk/body.rs::tests::a_bodys_range_is_its_bytes_and_holds_its_draw" }
+      - integration: { text: "A scan in partitions and in rows across many data frames hands out every row once, no frame past SCAN_DATA_FRAME_BYTES", test: "shoal/tests/scans.rs::a_scan_frame_under_ktls_is_written_in_pieces" }
+      - integration: { text: "A page's answer holds its draw and its place among its connection's pages until it is written, an empty one too (items 380 and 430)", test: "shoal/tests/scan_frames.rs::an_empty_answer_holds_its_place_until_it_is_written" }
+      - performance: { text: "In process, the shard's cpu a row of a resident scan in partitions at the max page of 64 B one-row partitions is lower than the commit before, the ranges disjoint (body-partitions-cpu-small-resident-max)" }
+      - performance: { text: "No way of the harness, rows or partitions, resident or archived, is slower than the commit before beyond its ranges" }
   - id: "O176"
     title: "O176 A scan's spec copied a page and read again a tablet"
     optional: true

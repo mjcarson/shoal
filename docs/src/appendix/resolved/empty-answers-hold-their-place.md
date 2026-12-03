@@ -44,7 +44,9 @@ assertion `left == right` failed: ScanPageFigures { answered: 9, ended: [0, 1, 8
 or dropped whatever its parts. Ranges appended to one another keep each other's (`RangeParts::hold`, `append`).
 
 **An answer with no chunk now keeps its holds.** `range_of` puts its `AnswerHolds` in the range it returns
-whenever it pushed no chunk. A page answered as an aggregate does the same in `scan_reply`.
+~~whenever it pushed no chunk~~ for every answer since
+[O175](../optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part),
+whose roots carry no owner of their own to hold them by. A page answered as an aggregate does the same in `scan_reply`.
 
 **The holds now last until the frame is written.** A whole reply is held by its connection's writer until
 `write_whole` returns, so the holds go when the frame is written or the reply is dropped: a cancel, a stall, or

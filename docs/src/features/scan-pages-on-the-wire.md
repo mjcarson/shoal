@@ -67,14 +67,20 @@ keeps moving.
 
 A page that was read is answered `ScanAnswer`: the page's id, its head and sections, then its body in
 `Data` frames under the same id. The body is handed to the connection's writer as the range an object
-read's answer is: each chunk's head, each root where the page left it, and each root's padding as a
-run of zeros, with nothing of a root copied (`PartitionBody::into_range`, `RowsBody::into_range`). The
-writer cuts it into frames of at most `SCAN_DATA_FRAME_BYTES`, 256 KiB, and takes its other answers
-between them.
+read's answer is: ~~each chunk's head, each root where the page left it, and each root's padding as a
+run of zeros~~ since [O175](../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part) each root where the page left it, a read record as
+its read's buffer and an encoded one moved whole, between slices of one buffer that holds every head and
+every padding (`gaps_of`), so a body's range allocates nothing a chunk; with nothing of a root copied
+(`PartitionBody::into_range`, `RowsBody::into_range`). The writer cuts it into frames of at most
+`SCAN_DATA_FRAME_BYTES`, 256 KiB, and takes its other answers between them, each frame looking for its
+first part from where the last started (`RangeParts::window`), so cutting a body steps over each part
+once.
 
-**Every root holds the page's draw.** The draw goes back once the last root is dropped: when the
-answer's last frame is written, or when the answer is dropped unwritten because its page was cancelled
-or its connection ended.
+**~~Every root~~ The range holds the page's draw.** The draw goes back once ~~the last root~~ the range
+is dropped: when the answer's last frame is written, or when the answer is dropped unwritten because its
+page was cancelled or its connection ended. Until O175 every root held it, each in a `Bytes` with an
+owner of its own (`HeldRoot`); the range has held an empty answer's since item 430, and holds every
+answer's since O175.
 
 ### Cancel, and a client that leaves
 
@@ -104,9 +110,11 @@ bytes drawn now. A page's reads are still counted as the scan class's
 as a read of an object is, so the write relay's streaming, its interleaving, its cut on a cancel and
 its backpressure hold for it with one more kind of reply (`ReplyKind::Scan`).
 
-**The draw rides in the bytes.** A buffer the writer holds carries the permits it was read under
-(`HeldRoot`), so nothing has to remember to give them back: when the writer is done with the bytes,
-however it came to be done, they go.
+**The draw rides in the ~~bytes~~ range.** ~~A buffer the writer holds carries the permits it was read
+under (`HeldRoot`)~~ The range the writer holds carries the permits its page was read under, since
+[O175](../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part) (`RangeParts::hold`), so nothing has to remember to give them back: when
+the writer is done with the ~~bytes~~ range, however it came to be done, they go. A root needs no owner
+of its own to carry them, which was an allocation a chunk.
 
 **Refused by name where the node could have served another page.** Only what no client of this build
 could send ends a connection. A client that asks too much, or of a table it may not scan, learns why

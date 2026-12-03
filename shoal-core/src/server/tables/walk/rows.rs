@@ -197,7 +197,14 @@ impl RowsBody {
         held_by: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> crate::server::objects::RangeParts {
         let held = super::body::AnswerHolds::of(self.drawn, owed, held_by);
-        super::body::range_of(self.heads.into_iter().zip(self.roots), held)
+        // every head and padding laid out for the roots' lengths, then each root moved in whole
+        // ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
+        let gaps = super::body::gaps_of(&self.heads, self.roots.iter().map(AlignedVec::len));
+        let roots = self
+            .roots
+            .into_iter()
+            .map(|body| crate::shared::protocol::peer::chunk::ChunkBytes::Framed { body, at: 0 });
+        super::body::range_of(gaps, self.heads.len(), roots, held)
     }
 
     /// Where the body stands now

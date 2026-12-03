@@ -63,7 +63,8 @@ In three parts, committed apart, the last with [F148](../../features/scan-shares
 
 - **A connection owes at most eight pages, their answers written or not.** Each page takes a place among its
   connection's owed pages (`OwedPage`, `server/scans.rs`; `Walks::serve`), which rides its answer's body beside its
-  draws until the last frame is written (`AnswerHolds` in `HeldRoot`); a cancel gives it back as it is read, the
+  draws until the last frame is written (`AnswerHolds` in ~~`HeldRoot`~~ the range, since
+  [O175](../optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)); a cancel gives it back as it is read, the
   page found by its id while its answer waits unwritten, and the connection's end gives every one back. A
   connection's ninth page is shed by name.
 - **An unread answer's wait is bounded, and an ended connection holds nothing.** The write relay watches each scan

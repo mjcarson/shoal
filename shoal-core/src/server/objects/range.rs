@@ -21,6 +21,14 @@
 //!
 //! **A range is `Send`**: it rides a reply, which crosses shards for a table's answer even though an
 //! object's stays on the shard that ran it.
+//!
+//! **A range's cursor names a part and where that part starts in the range, and nothing more.** A
+//! window in order starts from the part the last one started in, so a writer that cuts a range into
+//! data frames steps over each part once
+//! ([O175](../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)).
+//! A push or an append never moves a part's start, and a run of zeros joined to the last part only
+//! lengthens it, so a cursor is never left past a part it named; a window before the cursor's part
+//! starts again from the range's first.
 
 use crate::shared::checksum::{self, Chain, Crc64};
 use crate::shared::protocol::peer::chunk::ChunkBytes;
@@ -68,10 +76,23 @@ pub struct RangeParts {
     parts: Vec<RangePart>,
     /// How many bytes they are together
     len: u64,
-    /// What an answer holds until the range is written or dropped when it has no part to hold it by: a
-    /// scan's page's place among its connection's pages and its draws
-    /// ([item 430](../../../../docs/src/appendix/resolved/empty-answers-hold-their-place.md))
+    /// What an answer holds until the range is written or dropped: a scan's page's place among its
+    /// connection's pages and its draws, which an answer of no part had nothing else to hold by
+    /// ([item 430](../../../../docs/src/appendix/resolved/empty-answers-hold-their-place.md)), and
+    /// since O175 every scan answer's, whose parts carry nothing of their own
     held: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// The part the last window started in, from which a window after it starts looking (O175)
+    cursor: Cursor,
+}
+
+/// A part of a range and where it starts in the range: where a window starts looking for its first
+/// part ([O175](../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Cursor {
+    /// The part's place among the range's parts
+    part: usize,
+    /// Where its bytes start in the range
+    start: u64,
 }
 
 impl RangeParts {
@@ -79,6 +100,20 @@ impl RangeParts {
     #[must_use]
     pub fn new() -> Self {
         RangeParts::default()
+    }
+
+    /// A range of nothing yet, with room for some parts, so a range built of a known count of them
+    /// grows its parts once (O175)
+    ///
+    /// # Arguments
+    ///
+    /// * `parts` - The parts it will hold
+    #[must_use]
+    pub fn with_capacity(parts: usize) -> Self {
+        RangeParts {
+            parts: Vec::with_capacity(parts),
+            ..RangeParts::default()
+        }
     }
 
     /// Add a holder's bytes at the range's end
@@ -160,16 +195,46 @@ impl RangeParts {
 
     /// The bytes of a window of the range, in order, as slices of its parts and of the zero block
     ///
-    /// The window is cut to the range's end. What a data frame of a read's answer is written from.
+    /// The window is cut to the range's end. What a data frame of a read's answer is written from. A
+    /// window looks for its first part from the part the last window started in, so a range cut into
+    /// windows in order steps over each of its parts once; a window before that part looks from the
+    /// range's first
+    /// ([O175](../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)).
     ///
     /// # Arguments
     ///
     /// * `offset` - Where in the range the window starts
     /// * `len` - How long it is
-    pub fn window(&self, offset: u64, len: u64) -> impl Iterator<Item = &[u8]> + '_ {
+    pub fn window(&mut self, offset: u64, len: u64) -> impl Iterator<Item = &[u8]> + '_ {
+        // a window before the cursor's part looks from the range's first part again
+        if offset < self.cursor.start {
+            self.cursor = Cursor::default();
+        }
+        // and the cursor steps on to the part that holds the window's first byte, if any does
+        while let Some(part) = self.parts.get(self.cursor.part) {
+            let end = self.cursor.start + part.len();
+            if end > offset {
+                break;
+            }
+            self.cursor = Cursor {
+                part: self.cursor.part + 1,
+                start: end,
+            };
+        }
+        self.window_from(self.cursor, offset, len)
+    }
+
+    /// The bytes of a window of the range, looking for its first part from a part at or before it
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - A part at or before the window's first, and where it starts
+    /// * `offset` - Where in the range the window starts
+    /// * `len` - How long it is
+    fn window_from(&self, from: Cursor, offset: u64, len: u64) -> impl Iterator<Item = &[u8]> + '_ {
         let end = offset.saturating_add(len).min(self.len);
-        // each part with where it starts in the range
-        let starts = self.parts.iter().scan(0u64, |at, part| {
+        // each part from the cursor's on, with where it starts in the range
+        let starts = self.parts[from.part..].iter().scan(from.start, |at, part| {
             let start = *at;
             *at += part.len();
             Some((start, part))
@@ -197,7 +262,8 @@ impl RangeParts {
 
     /// Every byte of the range, in order, as slices of its parts and of the zero block
     pub fn slices(&self) -> impl Iterator<Item = &[u8]> + '_ {
-        self.window(0, self.len)
+        // from the range's first part, leaving the cursor where it is
+        self.window_from(Cursor::default(), 0, self.len)
     }
 
     /// The range's CRC-64/NVME, on the shard that holds it
@@ -373,7 +439,7 @@ mod tests {
     /// range stands for at that window, as the copied buffer's frames were
     #[test]
     fn a_window_is_the_bytes_the_range_stands_for() {
-        let (range, flat) = shapes();
+        let (mut range, flat) = shapes();
         assert_eq!(range.len(), flat.len() as u64);
         // empty parts are dropped and runs of zeros joined
         assert!(range.parts().iter().all(|part| !part.is_empty()));
@@ -411,6 +477,67 @@ mod tests {
         assert_eq!(range.window(300_000, 0).count(), 0, "an empty window");
         // and the whole, in one buffer
         assert!(range.into_vec() == flat);
+    }
+
+    /// Windows cut in order leave the range's cursor on each window's first part, so a writer steps
+    /// over each part once; and every window, in order, backward or repeated, is the bytes the range
+    /// stands for
+    /// ([O175](../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
+    #[test]
+    fn windows_in_order_step_over_each_part_once() {
+        // a page's body of many small parts, as a scan's answer in partitions is: a gap and a root a
+        // chunk, with runs of zeros among them
+        let mut range = RangeParts::with_capacity(60_001);
+        let mut flat = Vec::new();
+        for at in 0..30_000u64 {
+            let part = seeded(32 + (at % 97) as usize, at);
+            range.push_bytes(ChunkBytes::Owned(part.clone()));
+            flat.extend(&part);
+            if at % 1_000 == 999 {
+                range.push_zeros(at % 13 + 1);
+                flat.extend(std::iter::repeat_n(0u8, (at % 13 + 1) as usize));
+            }
+        }
+        // where each part starts in the range
+        let starts: Vec<u64> = range
+            .parts()
+            .iter()
+            .scan(0u64, |at, part| {
+                let start = *at;
+                *at += part.len();
+                Some(start)
+            })
+            .collect();
+        // windows of each frame size, in order: each is its bytes, and leaves the cursor on the part
+        // holding its first byte, so a cut steps no part twice
+        for frame in [4_096usize, 64 << 10, 256 << 10] {
+            let mut offset = 0;
+            let mut stepped_to = 0;
+            while offset < flat.len() {
+                let len = frame.min(flat.len() - offset);
+                let written: Vec<u8> = range
+                    .window(offset as u64, len as u64)
+                    .flat_map(|slice| slice.iter().copied())
+                    .collect();
+                assert!(written == flat[offset..offset + len], "the frame at {offset} of {frame}");
+                let first = starts.partition_point(|start| *start <= offset as u64) - 1;
+                assert_eq!(range.cursor.part, first, "the cursor after the frame at {offset} of {frame}");
+                assert_eq!(range.cursor.start, starts[first]);
+                assert!(range.cursor.part >= stepped_to, "the cursor went back within a cut");
+                stepped_to = range.cursor.part;
+                offset += len;
+            }
+        }
+        // backward, repeated, and past the end: each the bytes the range stands for
+        for (offset, len) in [(900_000u64, 5_000u64), (10, 70), (10, 70), (1_500_000, 1), (0, u64::MAX), (u64::MAX, 3)] {
+            let end = offset.saturating_add(len).min(flat.len() as u64);
+            let start = offset.min(end);
+            let written: Vec<u8> = range.window(offset, len).flat_map(|slice| slice.iter().copied()).collect();
+            assert!(written == flat[start as usize..end as usize], "the window at {offset} of {len}");
+        }
+        // and the whole, from the start whatever the cursor
+        let whole: Vec<u8> = range.slices().flat_map(|slice| slice.iter().copied()).collect();
+        assert!(whole == flat);
     }
 
     /// A range's checksum, folded from its parts and its zeros by their lengths, is the checksum of

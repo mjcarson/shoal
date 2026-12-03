@@ -315,6 +315,20 @@ impl RecordBytes {
         }
     }
 
+    /// The record's bytes as a part of a range a connection's writer streams, where they lie: a read
+    /// record as its range of its read's buffer, bytes of their own moved whole, neither copied nor
+    /// given an owner of its own
+    /// ([O175](../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
+    #[must_use]
+    pub fn into_chunk(self) -> crate::shared::protocol::peer::chunk::ChunkBytes {
+        use crate::shared::protocol::peer::chunk::ChunkBytes;
+        // what holds the bytes becomes the part, and what a look kept goes with the record
+        match self.held {
+            HeldBytes::Read(read) => ChunkBytes::Shared(read),
+            HeldBytes::Owned(owned) => ChunkBytes::Framed { body: owned, at: 0 },
+        }
+    }
+
     /// Whether these are a record where its read put it, never copied
     #[must_use]
     pub fn is_read(&self) -> bool {
