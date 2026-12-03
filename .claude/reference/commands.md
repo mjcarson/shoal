@@ -2174,6 +2174,17 @@ python3 -I shoal-spike-scan/results/o173/inproc-report.py ../shoal-benchmarks/sh
 # shoal-spike-scan/results/o174/predictions.md. `SHOAL_O174_TABLETS` sets the tablets (64 for a quick debug run)
 SHOAL_O174_DIR=/optane/o174 SHOAL_O174_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
     --test scan_pages -- --ignored --nocapture --exact what_a_sparse_scan_costs
+# The change (13e7d83d): a capture step takes its page's next small tablets ahead of their walks; its rows
+cargo test -p shoal --test scan_pages -- small_tablets_are_captured_several_to_a_step a_page_leaves_no_capture_ahead_once_answered a_refused_tablet_is_never_captured_ahead
+cargo test -p shoal --test scan_frames a_cancelled_page_leaves_no_capture_ahead
+cargo test -p shoal-core --lib -- a_capture_ahead_answers_only_the_walk_it_was_taken_for a_lowered_page_ends_at_its_lower_bound_and_is_never_raised a_warmed_run_of_small_captures_allocates_nothing an_ended_pages_resident_deque_is_kept_within_its_bounds
+# the A/B: the commit before (6813df03) against O174 (13e7d83d), release scan_pages binaries built one after the other in
+# target/lab/o174-ab/wt-before and wt-after, four rounds a side by target/lab/o174-ab/inproc.sh (kept beside its runs in
+# ../shoal-benchmarks), europa's tmdb node stopped and never reef.service. Its foreground's p99 clause failed, so a
+# second A/B with the harness's diagnosis (b030d78b, cherry-picked onto both sides) placed it, its runs in inproc-diag/
+OUT=../shoal-benchmarks/shoal-spike-scan/results/o174/inproc-diag sh target/lab/o174-ab/inproc.sh
+python3 -I shoal-spike-scan/results/o174/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o174/inproc > shoal-spike-scan/results/o174/inproc-report.md
+python3 -I shoal-spike-scan/results/o174/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o174/inproc-diag > shoal-spike-scan/results/o174/inproc-diag-report.md
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

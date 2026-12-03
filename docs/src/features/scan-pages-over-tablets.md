@@ -198,6 +198,14 @@ that read nothing, where it was 4,096 pages, each a turn of the second inbox. Th
 measured a scan's rate and its cost beside the foreground
 ([M24's exit](../future-work/scans/m24-exit.md), 2026-11-12).
 
+Since [O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)
+a sparse table's tablets share their capture steps. In process (2026-12-03, one shard, one row in each of 256
+tablets), beside a loop paced as a busy one, an archived scan took 0.160 s where it took 2.562, its capture steps 16
+where they were 256, and a resident one 2.72 s where it took 5.12, its encode steps the same. Idle, the archived scan
+took as long and the resident one 0.90 times. The foreground's gets while the archived scan ran had a p99 1.41 times
+as high, the same scan work done in a sixteenth of the time; over one window holding the scan it was 0.986 times
+([the record](../../../shoal-spike-scan/results/o174/README.md)).
+
 ## Tests
 
 | Test | Where | Breaks if |
