@@ -1989,6 +1989,18 @@ BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o182-ab/wt-before AB_B=$PWD/target/la
     sh shoal-spike-scan/results/m23-lab.sh start          # QUICK=1 first in a LAB of its own; then fetch, verify
 python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o182/cluster/m23 \
     > shoal-spike-scan/results/o182/cluster-report.md
+# O187's cluster A/B, as O182's: the commit before with O187's figures (wt-before, d699fb57) against O187's batch by
+# reach (wt-after, 771bfc28), in target/lab/o187-ab; BUILD names a side's worktree, or the run stops at its first check.
+# Every host's root under 85% or the run refuses (free / first: the weekly cargo-target-sweep, incremental)
+LAB=target/lab/o187-ab BUILD=$PWD/target/lab/o187-ab/wt-before sh shoal-spike-scan/results/m23-lab.sh build
+LAB=target/lab/o187-ab BUILD=$PWD/target/lab/o187-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh build
+BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o187-ab/wt-before AB_B=$PWD/target/lab/o187-ab/wt-after \
+    BUILD=$PWD/target/lab/o187-ab/wt-before LAB=target/lab/o187-cluster OUT=../shoal-benchmarks/shoal-spike-scan/results/o187/cluster \
+    sh shoal-spike-scan/results/m23-lab.sh start          # snapshot first; QUICK=1 in a LAB of its own; then fetch, verify
+python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o187/cluster/m23 \
+    > shoal-spike-scan/results/o187/cluster-report.md   # each member's dry seconds, paced MiB/s while reading, tablets taken
+python3 -I shoal-spike-scan/results/ab-report.py pace ../shoal-benchmarks/shoal-spike-scan/results/o187/cluster/m23 \
+    > shoal-spike-scan/results/o187/pace.md             # every member's pace, europa's since O187
 # X41, a scan answer's hop between shards, measured, not taken: two pinned executors in process, and the same built for
 # znver1 on a Zen1 host, its node stopped and its governor at performance for the run
 cargo run -p shoal-spike --release -- hop --host 10 --writer 11 --sink 14

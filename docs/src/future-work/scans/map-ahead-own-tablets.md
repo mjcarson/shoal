@@ -17,7 +17,10 @@ about 29 read for each walk page of one tablet holding about 1.7 a run, the map 
 
 By the time it was taken up the bench scanned through a client's pages (M25), and the one-tablet walk ran only under
 `--scan-path walk`. What was left on the default path was a cluster's page. It names up to 64 tablets of one member's
-slot, dealt from a lane in an order drawn from the scan's id. A page reads its tablets in ascending order, but they lie
+slot (since [O187](batch-by-reach.md), twice what its stream's last page read into, four to six for a page of Big's
+rows, which reads less of the map ahead:
+[O209](../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets)),
+dealt from a lane in an order drawn from the scan's id. A page reads its tablets in ascending order, but they lie
 about thirteen of a shard's tablets apart, past the nine a read covers. M25's exit read the map so on the Zen1 hosts in
 sixteen-page reads: 137 to 141 bytes a partition, 13.2 to 13.6% of the data's bytes.
 

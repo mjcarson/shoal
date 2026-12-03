@@ -58,8 +58,11 @@ the ahead, and taking O182 needed that.
 - **The cell's read p99 leans higher beside one stream on titan's node**, by its medians, though no range is apart
   ([on titan's node](#on-titans-node)). The rule holds; the lean is not explained. On the cluster the cell's p99s were
   the same.
-- **Why europa answers more at one stream a shard is not known**
-  ([O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages)).
+- ~~**Why europa answers more at one stream a shard is not known**~~
+  ([O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages)). Found by O187
+  ([the record](batch-by-reach.md#the-cause)): each stream's page held 64 tablets out of every stealer's reach, so a
+  Zen1 member's last 64 tablets a stream were read at its device's share with europa idle, twice as many at two
+  streams a shard. Europa stood idle 29.6 s a minute of Big alone at two against 17.2 at one.
 - **One node, one link, one scan.** What half a class left free buys another principal's scan was not measured; F148's
   shares decide how it is spent.
 
@@ -148,10 +151,11 @@ shorter; and the cell's p99s overlap.
 
 **Where the gain comes from.**
 - **The Zen1 members read as fast as before**: each is held by its 970 EVO's share.
-- **Europa answers far more of the scan.** At two streams a shard a second page of each of europa's shards held europa
-  back, and at one it did not. The cause is not followed here. It is what
-  [O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages) asks, and its
-  entry now carries this run.
+- **Europa answers far more of the scan.** ~~At two streams a shard a second page of each of europa's shards held europa
+  back, and at one it did not. The cause is not followed here.~~ Europa read at its byte ceiling on both sides while it
+  read, and stood idle for each scan's tail on both: the Zen1 members' pages held their last 64 tablets a stream, which
+  no steal could reach, and two streams a shard hold twice as many. Europa was idle 29.6 s a minute of Big alone at two
+  streams and 17.2 at one ([O187](batch-by-reach.md#the-cause)).
 - **The nodes spent 0.70 of the cpu a partition**, fewer pages being asked of a class that sheds what it cannot take.
 
 **Against the predictions**, written before the rounds:

@@ -1,6 +1,9 @@
 # O187. A cluster scan's stream asks as many tablets as its pages read
 
-**Built 2026-12-03, its A/B on the lab's cluster to follow.** This record covers
+**Measured and taken, 2026-12-03**, by a rule written before the rounds. On the lab's cluster, eight rounds found a
+scan of Big alone 1.31 times as fast and a whole scan beside the cell 0.49 of the time, the cell unmoved. Europa
+answered 0.72 of the pages rather than 0.62 and stood idle for none of a scan
+([on the cluster](#on-the-cluster)). This record covers
 [O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages): what held
 europa's share of a cluster scan through client pages, the change it was answered by, and what that change was
 measured to do.
@@ -92,7 +95,7 @@ With the change the slower members held 13 tablets at most while the faster stoo
   lane runs short, leaving its back to stealers. It needs a rule for where the tail begins, and leaves 64 tablets a
   stream out of reach until then.
 - **Raising europa's byte ceiling.** It is what holds europa while it reads, but not what left it idle; filed apart as
-  O208.
+  [O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device).
 
 ## Invariants to uphold
 
@@ -100,6 +103,86 @@ With the change the slower members held 13 tablets at most while the faster stoo
   what a page will not reach waits in a lane.
 - **A tablet taken from another member's lane is counted once**, on the page that took it; put back part read, it is
   its taker's own.
+
+## Limitations
+
+- **A smaller batch reads less of a Zen1 member's map ahead.** Since
+  [O181](../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)
+  a page reads its map ahead only through its own tablets. Four to six of them make map reads of 21.7 KB rather than
+  30.3, so a 970 EVO's share bought 2.2% fewer partitions a second, the ranges disjoint. Filed as
+  [O209](../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets).
+- **A page asks a few more times at the scan's tail**, its lanes nearly empty: Big alone took 1.7% more pages a
+  million partitions.
+- **Europa is held by its byte ceiling throughout now**, 99 MiB a second while it reads
+  ([O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device)).
+- **Leaders answer more of a scan beside the cell**: 0.39 of its pages against 0.28, as europa, which leads most
+  groups, takes the tail it leads once none it follows waits ([Q38](copies-two-ways.md)). On the lab that is the
+  Optane, which carries both.
+- **One shape of cluster.** Three members, one device far faster than the others. A cluster of like devices has
+  little tail to share.
+
+## Performance
+
+### On the cluster
+
+M23's Big rounds through client pages, `BIG_ONLY=1 AB_SIDES=1` in the order A B B A A B B A (2026-12-03):
+- **side A** is the commit before (d699fb57), with O187's figures;
+- **side B** is O187's (771bfc28);
+- every round is a fresh `m23` cluster on the lab's three hosts, preloaded and restarted, then Big's capture;
+- every scan runs through client pages at the client's default of one stream a shard;
+- the hosts run under `performance`, and every scan setting is the product's default.
+
+The figures come from `ab-report.py big` and `pace` (`shoal-spike-scan/results/o187/cluster-report.md` and
+`pace.md`). The captures are under `../shoal-benchmarks` at the same path, and every host was identical to its
+snapshot after.
+
+| Figure | Batch of 64 (A) | Batch by reach (B) | B/A | Ranges |
+| --- | --- | --- | --- | --- |
+| Big alone, partitions a second over its arm | 93,100 [93,080, 93,610] | 121,700 [121,200, 122,400] | 1.307 | disjoint |
+| Big alone, partitions a second over its measured minute | 94,040 [92,010, 94,310] | 121,800 [121,400, 122,600] | 1.295 | disjoint |
+| The whole scan of Big beside the cell, s | 63.4 [55.3, 66.3] | 31.2 [30.5, 33.1] | 0.492 | disjoint |
+| Europa's share of Big alone's pages | 0.617 [0.608, 0.619] | 0.716 [0.716, 0.717] | 1.159 | disjoint |
+| Europa's share of the pages beside the cell | 0.738 [0.732, 0.750] | 0.869 [0.857, 0.881] | 1.178 | disjoint |
+| Europa's dry seconds a minute, Big alone | 17.9 [16.2, 19.0] | 0 [0, 0] | 0 | disjoint |
+| Europa's dry seconds a minute, beside the cell | 11.9 [10.6, 12.4] | 0.75 [0.75, 1.50] | 0.063 | disjoint |
+| Europa's paced MiB a second while it reads, Big alone | 93.9 [91.4, 97.2] | 99.0 [98.6, 99.5] | 1.054 | disjoint |
+| Tablets europa took from another lane, Big alone's minute | 2,268 [2,258, 2,284] | 3,308 [3,193, 3,390] | 1.458 | disjoint |
+| The Zen1 members' partitions a second, Big alone | 35,980 [35,880, 36,180] | 35,200 [35,090, 35,280] | 0.978 | disjoint |
+| Big alone's pages a million partitions | 1,005 [1,005, 1,007] | 1,023 [1,021, 1,025] | 1.017 | disjoint |
+| Node cpu ms a 1,000 partitions over its arm, Big alone | 20.96 [20.88, 21.01] | 16.63 [16.44, 16.66] | 0.794 | disjoint |
+| The cell's read p99 beside the scan, ms | 3.54 [3.26, 3.72] | 3.44 [3.17, 3.90] | 0.973 | overlapping |
+| The cell's insert p99 beside the scan, ms | 33.3 [32.6, 34.4] | 32.3 [31.6, 34.1] | 0.971 | overlapping |
+| The cell alone, inserts a second | 1,657 [1,635, 1,671] | 1,653 [1,627, 1,701] | 0.998 | overlapping |
+
+Against the rule, every clause holds. Big alone is faster, and the whole scan beside the cell shorter, both by
+disjoint ranges. The cell's read and insert p99 beside the scan are lower by their medians, every range
+overlapping. So O187 is taken.
+
+**Where the gain comes from.**
+- **Europa reads to each scan's end.** It stood idle 17.9 s of every minute of Big alone on side A and none on side B,
+  its pace while it read its byte ceiling on both sides. Its takes waited 250 to 255 times a second for about 14.7 ms
+  on side A and 429 to 431 times for about 12.9 ms on side B: the ceiling binding the longer, not a turn.
+- **The Zen1 members read 2.2% less a second.** Their device's time a MiB rose from 3.50 to 3.55 ms to 3.60 to
+  3.67, their map reads 21.7 KB against 30.3 (O209). Their share of the pages fell to 0.14 each, as europa took the
+  tail.
+- **The nodes spent 0.79 of the cpu a partition over the arm**, the Optane's partitions cheaper to read than the
+  970 EVOs', and a page's ask smaller to plan.
+
+**Against the predictions**, written before the rounds:
+1. **Held**: Big alone read 121,700 partitions a second over its arm, inside 105,000 to 125,000, the ranges disjoint.
+2. **Held**: europa answered 0.716 of Big alone's pages, inside 0.66 to 0.72.
+3. **Held**: europa's dry seconds a minute fell to 0, the Zen1 members' stayed 0.
+4. **Held**: europa took 3,193 to 3,390 tablets from the Zen1 members' lanes in each measured minute of Big alone, and
+   2,258 to 2,284 on side A, which took them as the lanes ran low and not at the tail. The Zen1 members took 0 to 21
+   on side B, at the scan's very end.
+5. **Missed**: Big alone took 1.7% more pages a million partitions, disjoint, not within 1%. At the tail a lane holds
+   fewer tablets than a page reads into, so the page ends at its batch.
+6. **Held**: the whole scan beside the cell took 31.2 s, inside 28 to 42.
+7. **Held**: the cell's p99s overlap, both lower by their medians. The risk named, europa at its ceiling for a whole
+   scan, did not show.
+8. **Partly missed**: the cell alone and Keyword alone are unmoved, but the Zen1 members read 2.2% fewer partitions a
+   second, disjoint. The prediction held them to their devices' share on both sides. Their share bought less
+   because their map reads were smaller.
 
 ## Tests
 
@@ -111,6 +194,9 @@ With the change the slower members held 13 tablets at most while the faster stoo
 
 ## Related
 
+- [O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device) and
+  [O209](../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets),
+  found by it.
 - [O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages), filed by
   [F156's lab leg](../../features/shard-aggregates.md#on-the-lab).
 - [O182](one-stream-a-shard.md), whose A/B moved europa's share; [X38](copies-two-ways.md), whose walk had europa answer

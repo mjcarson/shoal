@@ -560,6 +560,16 @@ taken: a client's scan now asks one page at a time of each executor unless it na
   partitions a second, and a whole scan beside the cell took 0.66 of the time, the cell unmoved. Europa answered 0.62
   of the pages rather than 0.43, which O187 now carries.
 
+**O187 was found and taken** on 2026-12-03 ([the record](batch-by-reach.md)), its box green. O182's own captures,
+read member by member every 2 s, showed europa at its byte ceiling whenever it read, at one stream a shard and at
+two. Then it stood idle for each scan's tail, 29.6 s a minute of Big alone at two streams and 17.2 at one, while the
+Zen1 members read the 64 tablets a stream their pages held, out of every stealer's reach. A cluster scan's stream now
+asks twice the tablets its last page read into, 4 to 64. On M23's Big rounds, four a side by a rule written before
+them, Big alone read 1.31 times as many partitions a second and a whole scan beside the cell took 0.49 of the time,
+the cell unmoved. Europa answered 0.72 of the pages and stood idle for none of a scan. Two optimizations were found
+on the way and wait beside the rest: O208, europa's byte ceiling, one figure for every device; and O209, a smaller
+batch reading less of a Zen1 member's map ahead, 2.2% of its partitions a second.
+
 **X40 is reported and saved positions are built** (2026-11-15, [the record](saved-positions-priced.md),
 [F150](../../features/saved-positions.md)), both boxes green. At the depth a lab-sized node holds of the smallest
 rows, 62,914 partitions a tablet, a planned page's pass over its tablet's resident keys held its loop up to 840 µs

@@ -449,7 +449,9 @@ The predictions, held or missed on these figures:
    side A. They were held by their devices' share, as above. The walk's 131,000 a second (X38) had europa answer
    0.69 of its pages. A count had it answer 0.55, its device below its share and its byte ceiling, its takes waiting
    all the same
-   ([O187](../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages)).
+   ([O187](../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages)). O187 found
+   europa at its byte ceiling while it read and idle for each scan's tail, held in the Zen1 members' pages of 64
+   tablets, which the arm's averages put under its ceiling ([the record](../future-work/scans/batch-by-reach.md#the-cause)).
 3. **Missed: a count of `Big` beside the cell took 0.73 of the rows scan's time**, 72.1 s against 98.3, disjoint, but
    not under half nor under 55 s, for the same reason.
 4. **Held: europa answered 0.550 of a count's pages** with `Big` alone, against 0.431 of a rows scan's. That is

@@ -1024,11 +1024,32 @@ nodes:
       - unit: { text: "A scan page's walk is admitted up to `AGGREGATE_WALK_LIMIT`, and a driver's or an admin read's no further than `WALK_MAX_LIMIT`", test: "shoal-core/src/server/shard/walk.rs::tests::only_a_scan_pages_walk_asks_past_walk_max_limit", status: met }
   - id: "O187"
     title: "O187 What holds europa's share of a scan through client pages"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages"]
     description:
       why: "A cluster scan through client pages ends when the Zen1 hosts' device shares do, and europa answers less of it than its device has room for, its takes waiting anyway; why is unknown."
-      what: "The cause is found, europa's lane running dry with too few steals or its takes waiting their turn behind each other, and a remedy chosen that lets europa answer more of a scan."
+      what: "Found and taken - a cluster scan's stream asks twice the tablets its last page read into, so the scan's tail stays in the lanes and europa reads it rather than standing idle while the slower members' pages hold it."
+      details: "The cause, read from O182's captures (2026-12-03): europa read at its byte ceiling while it read, at one stream a shard and at two, and stood idle 29.6 s a minute of Big alone at two and 17.2 at one, while the Zen1 members finished the 64 tablets a stream their pages held, out of every stealer's reach. Decided with the user: a stream asks twice what its last page read into, 4 to 64, taken by the rule written before the rounds ([the record](../batch-by-reach.md)). Found on the way: O208 and O209."
+    performance:
+      labels: ["Batch of 64", "Batch by reach"]
+      metrics:
+        - { name: "Big alone, partitions a second over its arm", key: "big-alone-pps", better: higher, before: [93100, 93080, 93610], after: [121700, 121200, 122400] }
+        - { name: "europa's share of Big alone's pages", key: "europa-share-big-alone", better: higher, before: [0.617, 0.608, 0.619], after: [0.716, 0.716, 0.717] }
+        - { name: "europa's dry seconds a minute of Big alone", key: "europa-dry-s-a-minute", unit: "s", better: lower, before: [17.9, 16.2, 19.0], after: [0, 0, 0] }
+        - { name: "the whole scan of Big beside the cell, seconds", key: "whole-scan-beside-cell-s", unit: "s", better: lower, before: [63.4, 55.3, 66.3], after: [31.2, 30.5, 33.1] }
+        - { name: "the cell's read p99 beside the scan, ms", key: "cell-read-p99-beside-scan", unit: "ms", better: lower, before: [3.54, 3.26, 3.72], after: [3.44, 3.17, 3.90] }
+        - { name: "the cell's insert p99 beside the scan, ms", key: "cell-insert-p99-beside-scan", unit: "ms", better: lower, before: [33.3, 32.6, 34.4], after: [32.3, 31.6, 34.1] }
+        - { name: "the Zen1 members' partitions a second, Big alone (O209)", key: "zen1-pps-big-alone", better: higher, before: [35980, 35880, 36180], after: [35200, 35090, 35280] }
+        - { name: "Big alone's pages a million partitions", key: "big-alone-pages-a-million", better: lower, before: [1005, 1005, 1007], after: [1023, 1021, 1025] }
+      note: "M23's Big rounds through client pages on the lab's cluster, d699fb57 against 771bfc28, A B B A A B B A, four rounds a side, every scan setting the default, one stream a shard, `performance` governor (2026-12-03). Each figure `[median, lo, hi]` from `ab-report.py big` (`shoal-spike-scan/results/o187/cluster-report.md`)."
+    acceptance:
+      - unit: { text: "Once every lane is empty, the tablets a cluster scan's pages in flight hold are no more than their pages read into, so a faster member reads the tail rather than waiting on whole batches", test: "shoal-client/src/client/scans/cluster/tests.rs::a_faster_member_reads_the_tail_rather_than_waiting_on_whole_batches", status: met }
+      - unit: { text: "A cluster scan's stream asks twice the tablets its last page read into, at least `BATCH_MIN` (4) and at most `BATCH`", test: "shoal-client/src/client/scans/cluster/tests.rs::a_stream_asks_twice_the_tablets_its_last_page_read_into", status: met }
+      - unit: { text: "A cluster scan's ask counts the tablets of its page taken from another member's lane, and the bench credits them to the member on client pages", test: "shoal-client/src/client/scans/cluster/tests.rs::a_pages_ask_counts_the_tablets_it_took_from_another_lane", status: met }
+      - performance: { text: "On M23's Big rounds, Big alone reads more partitions a second over its arm than the commit before, the ranges disjoint (its median past side A's fastest round, 93,610)", metric: "big-alone-pps", at-least: 93610 }
+      - performance: { text: "On M23's Big rounds, europa answers more of Big alone's pages than the commit before, the ranges disjoint (its median past side A's highest round, 0.619)", metric: "europa-share-big-alone", at-least: 0.619 }
+      - performance: { text: "The cell's read and insert p99 beside the whole scan of Big are not higher than the commit before's by a disjoint range", test: "shoal-spike-scan/results/o187/cluster-report.md", status: met }
   - id: "O188"
     title: "O188 A resident partition's encode step costs its loop half a microsecond"
     optional: true
@@ -1399,6 +1420,22 @@ nodes:
       why: "A table's filter matches each row against each field's values by a linear search (`iter().any`, `shoal-derive/src/tables.rs`), so a scan whose filter names thousands of values compares every row it reads against every one."
       what: "A filter's values are looked up rather than searched, once its spec is read, so a long filter costs a row about what a short one does."
       details: "Found by reading while building O176's harness (2026-12-03). Nothing is built or measured for it; its benchmark is `what_a_spec_costs` (`shoal/tests/scan_cpu.rs`) with the titles checked first."
+  - id: "O208"
+    title: "O208 A device's scan byte ceiling is one figure whatever the device"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device"]
+    description:
+      why: "`scans.ceiling` is 100 MiB a second for every device unless named, so europa's Optane is held at it whenever it reads a scan, its device busy 60 of its 75 ms share, while the 970 EVOs never reach it."
+      what: "A device's scan byte ceiling follows its class or its learned cost a byte, chosen by the cell measured beside a scan at each, so a fast device reads a scan faster where the cell allows it."
+      details: "Found by O187 (2026-12-03), read from O182's captures: europa paced at 99.9 MiB a second within a 2 s sample of Big alone, 84,000 to 87,000 partitions a second, its takes waiting on the ceiling 361 to 382 times a second. Nothing is built or measured for it."
+  - id: "O209"
+    title: "O209 A page's map reads ahead only through its batch, which O187 made a few tablets"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets"]
+    description:
+      why: "Since O181 a scan page reads its map ahead only through its own tablets, and since O187 a cluster scan's page asks four to six of them, so a 970 EVO's map reads fell from 30.3 KB to 21.7 and its share bought 2.2% fewer partitions a second."
+      what: "A page's map is read ahead through the tablets its stream will ask next, or by a floor of pages, so a smaller batch costs a slow device's share nothing in smaller map reads."
+      details: "Found by O187's A/B on the lab (2026-12-03): the Zen1 members read 35,200 partitions a second against 35,980, disjoint, their device's time a MiB 3.60 to 3.67 ms against 3.50 to 3.55. Nothing is built for it."
   - id: "ab-one-codegen-unit"
     title: "An in-process A/B built with one codegen unit"
     optional: true
