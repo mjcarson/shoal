@@ -8,10 +8,11 @@ use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
 use shoal::server::conf::Conf;
 use shoal::shared::protocol::stats::ScanFigures;
+use shoal::shared::protocol::stats::StepTotals;
 use shoal::storage::FileSystem;
-use shoal::tables::PersistentUnsortedTable;
+use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
 use shoal::ShoalPool;
-use shoal_derive::{db, ShoalProjection, ShoalUnsortedTable};
+use shoal_derive::{db, ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 use std::time::{Duration, Instant};
 
 mod utils;
@@ -49,12 +50,33 @@ pub struct ItemTitle {
     pub title: String,
 }
 
-/// A schema of one table
+/// An event of about a kibibyte, many of them a partition, which O188's harness scans beside the items
+/// ([O188](../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, Eq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "ExecDb")]
+pub struct Event {
+    /// The partition key
+    #[shoal(partition)]
+    pub group: u64,
+    /// The sort key, the event's place in its group
+    #[shoal(sort)]
+    pub seq: u64,
+    /// One of a hundred kinds, which a scan can filter on
+    #[shoal(filter)]
+    pub kind: u32,
+    /// Some bytes, so a row has a size
+    pub body: String,
+}
+
+/// A schema of the items, and since O188 the events beside them
 #[db]
 pub struct ExecDb {
     /// The table the scans read
     #[shoal(projections(ItemTitle))]
     pub items: PersistentUnsortedTable<Item, FileSystem>,
+    /// Many rows a partition, which O188's harness scans beside the items (O188)
+    pub events: PersistentSortedTable<Event, FileSystem>,
 }
 
 /// An item of a kind its id gives, a hundred kinds in turn
@@ -837,6 +859,321 @@ async fn what_small_copies_cost() -> Result<(), TestError> {
         for (way, partitions, page) in COPY_WAYS {
             for run in 0..3 {
                 let line = body_run(&client, &pool, ("resident", body, way, run), partitions, page, count).await?;
+                println!("{line}");
+            }
+        }
+        pool.exit()?;
+        drop(client);
+    }
+    Ok(())
+}
+
+/// The rows of a group of O188's events, each group one partition
+const EVENTS_A_GROUP: u64 = 100;
+
+/// The kind every filter of O188's harness keeps, one in a hundred
+const ENCODE_KIND: u32 = 1;
+
+/// Which of O188's tables a run reads
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncodeTable {
+    /// The unsorted items, one row a partition
+    Items,
+    /// The sorted events, [`EVENTS_A_GROUP`] rows a partition
+    Events,
+}
+
+impl EncodeTable {
+    /// The table's name in a run's JSON line
+    fn name(self) -> &'static str {
+        // the items by their one row a partition, the events by their many
+        match self {
+            Self::Items => "items",
+            Self::Events => "events",
+        }
+    }
+}
+
+/// How one of O188's runs reads its table
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncodeWay {
+    /// Every row, in rows at a page's default bounds
+    Rows,
+    /// One kind in a hundred, in rows
+    Filtered,
+    /// Each row's title alone, in rows
+    Projected,
+    /// A sum of every row's kind
+    Summed,
+}
+
+impl EncodeWay {
+    /// The way's name in a run's JSON line
+    fn name(self) -> &'static str {
+        // each way by what it keeps of a row
+        match self {
+            Self::Rows => "rows",
+            Self::Filtered => "filtered, one kind in a hundred",
+            Self::Projected => "projected to its title",
+            Self::Summed => "a sum of every row's kind",
+        }
+    }
+
+    /// The rows the way keeps of a table of some rows, every kind as common as another
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The rows the table holds
+    fn kept(self, count: u64) -> u64 {
+        // a filter keeps its kind's hundredth, and every other way every row
+        match self {
+            Self::Filtered => count / 100,
+            Self::Rows | Self::Projected | Self::Summed => count,
+        }
+    }
+}
+
+/// The ways O188's harness reads each table: the items every way X42 read them, the events in rows and
+/// filtered
+const ENCODE_WAYS: [(EncodeTable, EncodeWay); 6] = [
+    (EncodeTable::Items, EncodeWay::Rows),
+    (EncodeTable::Items, EncodeWay::Filtered),
+    (EncodeTable::Items, EncodeWay::Projected),
+    (EncodeTable::Items, EncodeWay::Summed),
+    (EncodeTable::Events, EncodeWay::Rows),
+    (EncodeTable::Events, EncodeWay::Filtered),
+];
+
+/// Count every row a started scan hands out, a page at a time
+macro_rules! rows_of {
+    ($scan:expr) => {{
+        // every page taken, its rows counted
+        let mut scan = $scan;
+        let mut read = 0u64;
+        while let Some(page) = scan.next_page().await {
+            read += page?.len() as u64;
+        }
+        read
+    }};
+}
+
+/// Read one of O188's tables whole one way through the client, and say how many rows it kept
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `table` - The table
+/// * `way` - How it is read
+async fn read_encode_way(client: &Shoal<ExecDbClient>, table: EncodeTable, way: EncodeWay) -> Result<u64, TestError> {
+    // each table's own scan, as the way asks it
+    Ok(match (table, way) {
+        (EncodeTable::Items, EncodeWay::Rows) => rows_of!(client.scan(ItemScan::new()).start().await?),
+        (EncodeTable::Items, EncodeWay::Filtered) => {
+            let filter = ItemFilter {
+                kind: Some(vec![ENCODE_KIND]),
+                ..Default::default()
+            };
+            rows_of!(client.scan(ItemScan::new().filters(filter)).start().await?)
+        }
+        (EncodeTable::Items, EncodeWay::Projected) => {
+            rows_of!(client.scan(ItemScan::new().projection::<ItemTitle>()).start().await?)
+        }
+        (EncodeTable::Items, EncodeWay::Summed) => {
+            let asked = shoal::aggregates::Aggregates::new().sum(ItemAggregate::Kind);
+            let mut running = client.aggregate(ItemScan::new(), asked).start().await?;
+            running.total().await?.rows
+        }
+        (EncodeTable::Events, EncodeWay::Rows) => rows_of!(client.scan(EventScan::new()).start().await?),
+        (EncodeTable::Events, EncodeWay::Filtered) => {
+            let filter = EventFilter {
+                kind: Some(vec![ENCODE_KIND]),
+                ..Default::default()
+            };
+            rows_of!(client.scan(EventScan::new().filters(filter)).start().await?)
+        }
+        (EncodeTable::Events, other) => panic!("the events are never read {}", other.name()),
+    })
+}
+
+/// One kind of loop step's figures across a run, the later less the earlier, as JSON
+///
+/// # Arguments
+///
+/// * `was` - The step kind's totals before the run
+/// * `now` - Its totals after
+fn step_figures(was: &StepTotals, now: &StepTotals) -> serde_json::Value {
+    // each figure the later less the earlier
+    serde_json::json!({
+        "steps": now.steps - was.steps,
+        "wall_ns": now.wall_ns - was.wall_ns,
+        "cpu_ns": now.cpu_ns - was.cpu_ns,
+        "keys": now.keys - was.keys,
+        "rows": now.rows - was.rows,
+        "bytes": now.bytes - was.bytes,
+    })
+}
+
+/// Read one of O188's tables whole one way through the client, over its connection to the node, and
+/// say what the run cost the node, its captures and its encode steps apart, as one JSON line
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `labels` - The run's items' body size and its number
+/// * `table` - The table read
+/// * `way` - How it is read
+/// * `count` - The rows the table holds
+async fn encode_run(
+    client: &Shoal<ExecDbClient>,
+    pool: &ShoalPool<ExecDb>,
+    labels: (usize, usize),
+    table: EncodeTable,
+    way: EncodeWay,
+    count: u64,
+) -> Result<serde_json::Value, TestError> {
+    let (body, run) = labels;
+    let before = walks(pool);
+    // every thread's time on its cpu, the node's executors' and the client's alike (O177)
+    let threads_before = threads_cpu();
+    let started = Instant::now();
+    let read = read_encode_way(client, table, way).await?;
+    let took = started.elapsed();
+    let threads = threads_cpu_between(&threads_before, &threads_cpu());
+    // the node's executors are the shards' threads, its connection's writer among them; every other
+    // thread is the client's, the test's own and its runtime's workers
+    let cpu: u64 = threads.iter().filter(|(name, _)| name.starts_with("unnamed-")).map(|(_, nanos)| nanos).sum();
+    let client_cpu: u64 = threads.iter().filter(|(name, _)| !name.starts_with("unnamed-")).map(|(_, nanos)| nanos).sum();
+    let after = walks(pool);
+    let kept = way.kept(count);
+    assert_eq!(read, kept, "{} {} kept {read} rows", table.name(), way.name());
+    // the scan class's own figures, the later less the earlier: its captures and its encode steps apart
+    let (was, now) = (&before.scan, &after.scan);
+    let captures = step_figures(&was.captures.all, &now.captures.all);
+    let encodes = step_figures(&was.encodes.all, &now.encodes.all);
+    // an encode step's keys and its cpu a key, which a table of a row a partition pays a row
+    let encode_steps = now.encodes.all.steps - was.encodes.all.steps;
+    let encode_keys = now.encodes.all.keys - was.encodes.all.keys;
+    let encode_cpu = now.encodes.all.cpu_ns - was.encodes.all.cpu_ns;
+    #[allow(clippy::cast_precision_loss)]
+    let keys_a_step = if encode_steps == 0 { 0.0 } else { encode_keys as f64 / encode_steps as f64 };
+    #[allow(clippy::cast_precision_loss)]
+    let cpu_a_key = if encode_keys == 0 { 0.0 } else { encode_cpu as f64 / encode_keys as f64 };
+    Ok(serde_json::json!({
+        "table": table.name(),
+        "body_bytes": body,
+        "way": way.name(),
+        "run": run,
+        "seconds": took.as_secs_f64(),
+        "rows": count,
+        "kept": read,
+        "pages": after.client.answered - before.client.answered,
+        "shards_cpu_ns": cpu,
+        "client_cpu_ns": client_cpu,
+        "threads_cpu_ns": threads,
+        "captures": captures,
+        "encodes": encodes,
+        "encode_keys_a_step": keys_a_step,
+        "encode_cpu_a_key_ns": cpu_a_key,
+        "merge_cpu_ns": now.merge_cpu_ns - was.merge_cpu_ns,
+        "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+        "resident": now.resident - was.resident,
+        "reads": now.reads - was.reads,
+    }))
+}
+
+/// Write events, five hundred a bundle, every one acknowledged
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `rows` - The events
+async fn insert_events(client: &Shoal<ExecDbClient>, rows: &[Event]) -> Result<(), TestError> {
+    for chunk in rows.chunks(500) {
+        // a bundle of the chunk's inserts, each answered without an error
+        let mut bundle = client.query();
+        for row in chunk {
+            bundle = bundle.add(row.clone());
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write failed");
+        }
+    }
+    Ok(())
+}
+
+/// An event of a group, of a kind its place gives, a hundred kinds in turn
+///
+/// # Arguments
+///
+/// * `at` - Its place among every event
+/// * `body` - The bytes of its body
+fn event(at: u64, body: usize) -> Event {
+    Event {
+        group: at / EVENTS_A_GROUP,
+        seq: at % EVENTS_A_GROUP,
+        // truncation cannot happen: the remainder is under a hundred
+        #[allow(clippy::cast_possible_truncation)]
+        kind: (at % 100) as u32,
+        body: "e".repeat(body),
+    }
+}
+
+/// What a resident scan's encode steps cost their shard's loop
+/// ([O188](../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)):
+/// unsorted items of 64 bytes and of a kibibyte, one a partition, each table read whole through the
+/// client every way X42 read it, in rows, filtered to one kind in a hundred, projected to its title, and
+/// summed; and beside the kibibyte items as many sorted events of a kibibyte, a hundred a partition,
+/// read in rows and filtered. Every row resident. Each run says its captures and its encode steps apart,
+/// each kind's steps, own cpu, keys, rows and bytes, an encode step's keys and its cpu a key, beside its
+/// pages' merges and tasks, the shard thread's cpu and the client's, three runs a way, a JSON line each.
+/// A measurement, not a check: run it on a quiet host in release, its storage on a filesystem that reads
+/// directly, its shard placed by the physical cores it keeps off and the client by a taskset.
+/// `SHOAL_O188_ROWS` sets the rows of each table (200,000), for a quick run
+///
+/// `SHOAL_O188_DIR=/optane/o188 SHOAL_O188_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_an_encode_step_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a resident scan's encode steps cost, printed rather than judged"]
+async fn what_an_encode_step_costs() -> Result<(), TestError> {
+    // the rows of each table, and the physical cores the shard keeps off: a taskset places only the
+    // client's threads
+    let count: u64 = std::env::var("SHOAL_O188_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(200_000);
+    let exclude: Vec<usize> = std::env::var("SHOAL_O188_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    for body in [64usize, 1_000] {
+        // a node of its own for each size, under the directory named or cargo's own
+        let temp_dir = match std::env::var("SHOAL_O188_DIR") {
+            Ok(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                tempfile::TempDir::new_in(dir)?
+            }
+            Err(_) => utils::test_dir(),
+        };
+        // one shard with room for every row resident
+        let mut conf = utils::build_single_shard_config(&temp_dir);
+        conf.resources.memory = 2 << 30;
+        conf.resources.exclude_cores.clone_from(&exclude);
+        let (client, pool) = start(conf).await?;
+        let rows: Vec<Item> = (0..count).map(|id| sized_item(id, body)).collect();
+        insert_items(&client, &rows).await?;
+        drop(rows);
+        // the events beside the kibibyte items alone, a hundred a partition
+        if body == 1_000 {
+            let events: Vec<Event> = (0..count).map(|at| event(at, body)).collect();
+            insert_events(&client, &events).await?;
+        }
+        // every way of the tables this node holds three times, a JSON line a run
+        for (table, way) in ENCODE_WAYS {
+            if table == EncodeTable::Events && body != 1_000 {
+                continue;
+            }
+            for run in 0..3 {
+                let line = encode_run(&client, &pool, (body, run), table, way, count).await?;
                 println!("{line}");
             }
         }

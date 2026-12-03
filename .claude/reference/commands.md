@@ -2258,6 +2258,15 @@ cargo test -p shoalctl --test scan_view -- --exact a_view_past_65535_lines_scrol
 # runs in ../shoal-benchmarks), europa's tmdb node stopped and never reef.service; then side by side, each figure the
 # median of a round's three runs
 python3 -I shoal-spike-scan/results/o177/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o177/inproc-cgu1 > shoal-spike-scan/results/o177/inproc-cgu1-report.md
+# O188 (2026-12-03): a resident partition's encode step on its loop, three sides (A the tree before, B the same output
+# made cheaper, C the filter and projection on the loop). Its harness came first: unsorted items of 64 B and of a kibibyte,
+# one a partition, and sorted events of a kibibyte a hundred a partition, resident, read whole through the client in rows,
+# filtered to one kind in a hundred, projected to the title and summed (the events in rows and filtered), a JSON line a run
+# with the captures and the encode steps apart (steps, cpu, keys, rows, bytes), keys a step and cpu a key; the predictions
+# are shoal-spike-scan/results/o188/predictions.md. `SHOAL_O188_ROWS` sets each table's rows (200,000; 3,000 for a debug
+# run, where a step takes 1.4 keys of 4,096 tablets' few rows)
+SHOAL_O188_DIR=/optane/o188 SHOAL_O188_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test scan_cpu -- --ignored --nocapture --exact what_an_encode_step_costs
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

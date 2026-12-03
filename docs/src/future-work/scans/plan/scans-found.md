@@ -1052,13 +1052,24 @@ nodes:
       - performance: { text: "The cell's read and insert p99 beside the whole scan of Big are not higher than the commit before's by a disjoint range", test: "shoal-spike-scan/results/o187/cluster-report.md", status: met }
   - id: "O188"
     title: "O188 A resident partition's encode step costs its loop half a microsecond"
+    status: in-progress
     optional: true
     needs: ["X42"]
     docs: ["../../../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond"]
     description:
       why: "A resident scan's encode steps cost their loops about half a microsecond a row, half its shards' whole cost, since a table of a row a partition pays a step's fixed costs every row."
       what: "A resident partition's encode step is profiled, its lookup, serialization and message apart, and made cheaper on its loop, so a resident scan, filtered or not, costs its shards less."
-      details: "X42 settled Q37 on it: what a scan costs its shards is made cheaper on them, not moved off them."
+      details: "X42 settled Q37 on it: what a scan costs its shards is made cheaper on them, not moved off them. Decided with the user (2026-12-03): three sides, A the tree before with the harness, B the same output made cheaper (a row serialized at its counted size, the copy deadline's clock read every fourth row, and what else the profile points to), C B with the scan's filter and projection applied to the typed row in the step (unsorted tables, pages in rows), each measured against A and the choice made with the user afterwards; side A profiled first, its split and B's and C's designs taken to the user before either is built; measured in process on europa (one codegen unit a side, four rounds, as O175 to O177) and on titan's resident arms of M24's exit harness (PACE_ONLY=1, rows, filtered and projected at the default share, sides added to m24-exit-lab.sh)."
+    acceptance:
+      - performance: { text: "In process, side B's encode steps' own cpu a row of a resident scan in rows of kibibyte one-row partitions is lower than side A's, the ranges disjoint (encode-cpu-rows-kib)" }
+      - performance: { text: "In process, side C's encode steps' own cpu a row of a resident filtered scan of kibibyte one-row partitions, against side A's (encode-cpu-filtered-kib)" }
+      - performance: { text: "In process, side C's encode steps' own cpu a row of a resident projected scan of kibibyte one-row partitions, against side A's (encode-cpu-projected-kib)" }
+      - unit: { text: "A row serialized at its counted size is the bytes rkyv's to_bytes makes of it, and an encode step allocates once a resident row" }
+      - unit: { text: "An encode batch past its copy's deadline starts no partition more than three rows past it" }
+      - integration: { text: "Side C's resident filtered and projected pages hand out exactly the rows the same rows archived hand out, cut where side A's are, every row read counted, a dropped row hiding its archived copy" }
+      - integration: { text: "The scan suites pass on side B and on side C (scan_encodes, tablet_walk, scan_rows, scans, scan_pages, rows_page_sheds, listings)" }
+      - performance: { text: "No way of the in-process harness is slower on side B or side C than side A beyond its ranges, by its shard's cpu a row, its client's or its wall time" }
+      - performance: { text: "On titan, the cell's read p99 beside a resident scan in rows, filtered and projected at the default share, and the scan's node cpu a row, each side against A, reported (titan-cell-read-p99-filtered)" }
   - id: "O189"
     title: "O189 A scan page's merge costs more a partition than its rows' work"
     optional: true
