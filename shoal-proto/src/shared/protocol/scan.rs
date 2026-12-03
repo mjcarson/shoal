@@ -792,6 +792,36 @@ where
     }
 }
 
+impl<R: PartitionedRow> PartitionPage<R> {
+    /// Every row it hands out as a projection of its table's rows, in order, each built once from where it lies: a
+    /// whole row deserialized as it is, any other projection read out of its row's archive, never a row deserialized
+    /// and then copied again
+    /// ([O177](../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page))
+    ///
+    /// # Errors
+    ///
+    /// Fails if a row cannot be deserialized, which a validated row only fails for an allocation.
+    pub fn into_projected<P>(self) -> Result<Vec<P>, rkyv::rancor::Error>
+    where
+        P: crate::shared::traits::ShoalProjection<Row = R>,
+        R: crate::shared::traits::ShoalTableSupport,
+        <P as rkyv::Archive>::Archived: rkyv::Deserialize<P, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    {
+        // as many rows as the page counted, each built from where it lies
+        let mut rows = Vec::with_capacity(self.rows as usize);
+        for row in self.rows() {
+            let projected = match P::ARCHIVED_IDENTITY {
+                // a whole row is its own archive, deserialized once
+                Some(identity) => rkyv::deserialize::<P, rkyv::rancor::Error>(identity(row))?,
+                // and any other projection reads the fields it names out of its row's
+                None => P::from_archived(row),
+            };
+            rows.push(projected);
+        }
+        Ok(rows)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

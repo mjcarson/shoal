@@ -7,6 +7,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Style},
+    text::Line,
     widgets::{Block, Borders, Paragraph},
 };
 use shoal::traits::QuerySupport;
@@ -59,8 +60,12 @@ impl TabContent {
         // say so when these rows answer a query that is no longer the one in the box
         let stale = matches!(selected, Some(tab) if tab.error.is_some() && !tab.content.is_empty());
         let title = if stale { "Results (stale)" } else { "Results" };
+        // only the lines the pane shows, inside its border: so a line past any count is reached, and no line
+        // past those is laid out each frame (item 480)
+        let shown = usize::from(area.height.saturating_sub(2));
+        let window: Vec<Line> = text.lines().skip(scroll_y).take(shown).map(Line::from).collect();
         // build a paragraph with the tab's content
-        let content = Paragraph::new(text)
+        let content = Paragraph::new(window)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -68,7 +73,7 @@ impl TabContent {
                     .border_style(Style::default().fg(Color::Cyan)),
             )
             .style(Style::default().fg(Color::White))
-            .scroll((scroll_y, scroll_x));
+            .scroll((0, scroll_x));
         // render the content widget
         frame.render_widget(content, area);
     }

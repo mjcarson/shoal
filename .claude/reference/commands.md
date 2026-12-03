@@ -2230,6 +2230,16 @@ python3 -I shoal-spike-scan/results/o176/inproc-report.py ../shoal-benchmarks/sh
 # shoal-spike-scan/results/o177/predictions.md. `SHOAL_O177_ROWS` sets each table's rows (200,000; 3,000 for a debug run)
 SHOAL_O177_DIR=/optane/o177 SHOAL_O177_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
     --test scan_cpu -- --ignored --nocapture --exact what_small_copies_cost
+# The change: a chunk of rows serialized where it lies (RowsRef) into a root reserved at its size in line, the next
+# chunk gathering into the vectors the last left; a page in partitions read into rows once (into_projected); shoalctl's
+# scan view kept to 10,000 rows, each drawn once (ScanView::push_page). Its rows (scan_copies failing on the tree
+# before, 4.01 allocations a row in partitions against 2.01 in rows; --nocapture prints both)
+cargo test -p shoal-core --lib -- a_chunks_root_is_a_gets_answer_of_its_rows a_warmed_chunk_allocates_only_its_root
+cargo test -p shoal --test scan_copies -- --nocapture
+cargo test -p shoalctl --test scan_view
+# item 480 (2026-12-03): a tab's view past 65,535 lines scrolled back and never reached its end; its row, failing on
+# the tree before ("the view moved back from line 59980 to line 4444 of 70000")
+cargo test -p shoalctl --test scan_view -- --exact a_view_past_65535_lines_scrolls_to_its_end
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

@@ -11,5 +11,6 @@ pub use help_overlay::HelpOverlay;
 pub use status_bar::StatusBar;
 pub use tab::{
     ClusterState, CompletionMenu, CompletionState, ErrorBar, QueryError, QueryLayout, QueryRow,
-    Tab, TabContent, TabKind, TabQueryBar, TabSelector, TabState, layout_query,
+    SCAN_VIEW_ROWS, ScanView, Tab, TabContent, TabKind, TabQueryBar, TabSelector, TabState,
+    format_ascii_table, layout_query,
 };

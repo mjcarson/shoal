@@ -383,7 +383,10 @@ identifier is not, so `from movie` fails while `from Movie` works.
 **`WHERE` is mandatory and must constrain a partition key** in a `SELECT`. Every get starts by
 locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` cannot express a full
 scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
-at a time: scroll down to the end of what is drawn for the next page. `SELECT * FROM Movie` and
+at a time: scroll down to the end of what is drawn for the next page. The tab keeps the latest 10,000 rows, a
+line above them saying how many earlier ones it let go
+([O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
+and any view scrolls to its last line however long it is ([item 480](../appendix/resolved/long-views-scroll-to-their-end.md)). `SELECT * FROM Movie` and
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
 then fails to bind because `title` is a filter, not the partition key. `SCAN COUNT(*), AVG(vote_average)
 FROM Movie` counts and averages where the rows are and draws the total as one row under its headings

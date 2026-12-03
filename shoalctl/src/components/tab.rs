@@ -14,6 +14,7 @@ use ratatui::{
 };
 use shoal::shared::queries::parser;
 use shoal::{client::Shoal, traits::QuerySupport};
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
@@ -26,8 +27,10 @@ mod completion;
 mod content;
 mod error;
 mod query_bar;
+mod table;
 
 pub use completion::{CompletionMenu, CompletionState};
+pub use table::format_ascii_table;
 pub use content::TabContent;
 pub use error::{ErrorBar, QueryError};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
@@ -66,6 +69,12 @@ pub struct ClusterState {
 /// waits until the view has asked for another. The tab says it wants one by raising `wanted`,
 /// and stops the scan by clearing `alive`: the task drops its scan, which cancels the pages it
 /// has in flight.
+///
+/// **It keeps its latest [`SCAN_VIEW_ROWS`] rows, and draws each once**
+/// ([O177](../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)).
+/// A page's rows are drawn as they come, at columns as wide as every row so far needs; a page that widens a
+/// column draws the rows kept again, at most the cap, and the earliest rows are let go past it. So a page
+/// costs the view its own rows and a bounded copy, however long the scan is scrolled.
 #[derive(Debug, Clone, Default)]
 pub struct ScanView {
     /// Whether the scan's task should keep going; cleared when the tab closes or runs another
@@ -75,13 +84,129 @@ pub struct ScanView {
     pub wanted: Arc<std::sync::atomic::AtomicU64>,
     /// The name of each column: a table's fields, or an aggregate's headings as its statement spelled them
     pub headers: Vec<String>,
-    /// Every row handed out so far
-    pub rows: Vec<Vec<String>>,
+    /// The rows it keeps, the latest [`SCAN_VIEW_ROWS`] handed out, as they were handed out
+    pub rows: VecDeque<Vec<String>>,
+    /// Each kept row drawn, its line and the separator under it, at `widths`
+    drawn: VecDeque<String>,
+    /// Each column's width, the row number's first: what every row handed out so far needs, only ever grown
+    widths: Vec<usize>,
+    /// The rows handed out before the first it keeps, let go
+    pub dropped: u64,
+    /// How many times it has drawn a row: a page's own rows, and every row kept again when a page widens a column
+    pub formatted: u64,
     /// Whether the scan has ended
     pub done: bool,
 }
 
+/// The most rows a scan's view keeps, its earliest let go as later pages come
+/// ([O177](../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)):
+/// about 20,000 lines, a row and the separator under it, as decided with the user (2026-12-03)
+pub const SCAN_VIEW_ROWS: usize = 10_000;
+
 impl ScanView {
+    /// A view of a scan just started, of columns of these names and no rows yet
+    ///
+    /// # Arguments
+    ///
+    /// * `headers` - The name of each column
+    #[must_use]
+    pub fn started(headers: Vec<String>) -> Self {
+        ScanView {
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            headers,
+            ..ScanView::default()
+        }
+    }
+
+    /// Take a page of the scan's rows under those before it: each drawn once, every row kept drawn again only
+    /// if the page widens a column, and the earliest let go past [`SCAN_VIEW_ROWS`]
+    ///
+    /// Returns the lines the view lost above the rows it still shows, which a tab moves its scroll back by so
+    /// the rows on its screen stay where they are.
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page's rows, a value a column
+    pub fn push_page(&mut self, page: Vec<Vec<String>>) -> usize {
+        // the widths every row so far and this page need, the row number's by the scan's count
+        let total = self.dropped + (self.rows.len() + page.len()) as u64;
+        let headers: Vec<&str> = self.headers.iter().map(String::as_str).collect();
+        let mut widths = if self.widths.is_empty() { table::widths_of(&headers, &[]) } else { self.widths.clone() };
+        widths[0] = widths[0].max(table::digits(total));
+        for row in &page {
+            for (at, value) in row.iter().enumerate() {
+                if let Some(width) = widths.get_mut(at + 1) {
+                    *width = (*width).max(value.len());
+                }
+            }
+        }
+        // a page that widens a column draws every row kept again, at most the cap of them
+        if widths != self.widths {
+            self.widths = widths;
+            let separator = table::separator(&self.widths);
+            let first = self.dropped;
+            self.drawn = self
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(at, row)| table::row_lines(first + at as u64 + 1, row, &self.widths, &separator))
+                .collect();
+            self.formatted += self.rows.len() as u64;
+        }
+        // each of its own rows drawn once, numbered from the scan's first
+        let separator = table::separator(&self.widths);
+        let mut number = self.dropped + self.rows.len() as u64;
+        for row in page {
+            number += 1;
+            self.drawn.push_back(table::row_lines(number, &row, &self.widths, &separator));
+            self.formatted += 1;
+            self.rows.push_back(row);
+        }
+        // the earliest let go past the cap, two lines each above the rows still shown
+        let noted = self.dropped > 0;
+        let mut lost = 0;
+        while self.rows.len() > SCAN_VIEW_ROWS {
+            self.rows.pop_front();
+            self.drawn.pop_front();
+            self.dropped += 1;
+            lost += 2;
+        }
+        // less the line saying so, which is above them the first time any are let go
+        if !noted && self.dropped > 0 {
+            lost -= 1;
+        }
+        lost
+    }
+
+    /// What a tab showing the scan draws: its head, a line saying how many earlier rows it let go, the rows it
+    /// keeps, and how many it has handed out and whether more would come
+    ///
+    /// Nothing is drawn here but its head and its last line; the rows were drawn as they came.
+    pub fn content(&self) -> String {
+        // the head at the widths its rows were drawn at, or at its headers' alone before any came
+        let headers: Vec<&str> = self.headers.iter().map(String::as_str).collect();
+        let widths = if self.widths.is_empty() { table::widths_of(&headers, &[]) } else { self.widths.clone() };
+        let separator = table::separator(&widths);
+        let drawn: usize = self.drawn.iter().map(String::len).sum();
+        let mut content = String::with_capacity(drawn + 4 * separator.len() + 128);
+        content.push_str(&table::head(&headers, &widths, &separator));
+        // the rows let go, said above those kept
+        if self.dropped > 0 {
+            content.push_str(&format!("-- the first {} rows are no longer kept --\n", self.dropped));
+        }
+        for row in &self.drawn {
+            content.push_str(row);
+        }
+        // and every row it handed out, kept or not
+        let total = self.dropped + self.rows.len() as u64;
+        if self.done {
+            content.push_str(&format!("-- {total} rows, the scan has ended --"));
+        } else {
+            content.push_str(&format!("-- {total} rows so far, scroll down for the next page --"));
+        }
+        content
+    }
+
     /// Stop the scan, if one is running
     pub fn stop(&self) {
         self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -350,12 +475,39 @@ pub struct Tab<S: QuerySupport> {
     pub query_cursor: usize,
     /// The completions on offer for the query as it currently stands
     pub completion: CompletionState,
-    /// Vertical scroll offset for the content area
-    pub scroll_y: u16,
+    /// Vertical scroll offset for the content area, in lines: any number of them, since the pane draws only the
+    /// lines it shows ([item 480](../../../docs/src/appendix/resolved/long-views-scroll-to-their-end.md))
+    pub scroll_y: usize,
     /// Horizontal scroll offset for the content area
     pub scroll_x: u16,
     /// The type of queries this Tab can handle
     phantom: PhantomData<S>,
+}
+
+impl<S: QuerySupport> Tab<S> {
+    /// Show a page of this tab's scan under the pages before it, the rows on its screen kept where they are as
+    /// its view lets its earliest go, or the refusal that ended the scan under the rows it handed out
+    /// ([O177](../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page))
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The page's rows, or the refusal that ended the scan
+    /// * `done` - Whether the scan has ended
+    pub fn show_scan_page(&mut self, rows: Result<Vec<Vec<String>>, String>, done: bool) {
+        self.scan.done = done;
+        match rows {
+            Ok(rows) => {
+                // the lines let go were above those on the screen, so the screen moves back by them
+                let lost = self.scan.push_page(rows);
+                self.scroll_y = self.scroll_y.saturating_sub(lost);
+                self.error = None;
+            }
+            // the rows handed out so far stay, under the refusal that ended the scan
+            Err(error) => self.error = Some(QueryError::plain(format!("Error: {error}"))),
+        }
+        // its head and last line drawn again, around the rows drawn as they came
+        self.content = self.scan.content();
+    }
 }
 
 impl<S: QuerySupport + Sync + Send> Tab<S>
@@ -581,13 +733,9 @@ where
                 }
             };
             // a view of its own, so a page of the scan before it is told apart and dropped
-            self.scan = ScanView {
-                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                wanted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                headers: shoal::shared::queries::ShqlList::HEADERS.iter().map(ToString::to_string).collect(),
-                rows: Vec::new(),
-                done: false,
-            };
+            self.scan = ScanView::started(
+                shoal::shared::queries::ShqlList::HEADERS.iter().map(ToString::to_string).collect(),
+            );
             self.content = format!("listing {}...", list.bucket_name);
             self.error = None;
             self.scroll_y = 0;
@@ -619,13 +767,7 @@ where
                 }
             };
             drop(ordered);
-            self.scan = ScanView {
-                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                wanted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                headers: headers.iter().map(ToString::to_string).collect(),
-                rows: Vec::new(),
-                done: false,
-            };
+            self.scan = ScanView::started(headers.iter().map(ToString::to_string).collect());
             self.content = "reading in order...".to_owned();
             self.error = None;
             self.scroll_y = 0;
@@ -648,17 +790,11 @@ where
                 }
             };
             // a view of its own, so a page of the scan before it is told apart and dropped
-            self.scan = ScanView {
-                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                wanted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                // an aggregate's columns are its statement's, a scan's of rows its table's fields (F156)
-                headers: match &scan.aggregate {
-                    Some(aggregate) => aggregate.headings.clone(),
-                    None => scan.headers.iter().map(ToString::to_string).collect(),
-                },
-                rows: Vec::new(),
-                done: false,
-            };
+            // an aggregate's columns are its statement's, a scan's of rows its table's fields (F156)
+            self.scan = ScanView::started(match &scan.aggregate {
+                Some(aggregate) => aggregate.headings.clone(),
+                None => scan.headers.iter().map(ToString::to_string).collect(),
+            });
             self.content = format!("scanning {}...", scan.table_name);
             self.error = None;
             self.scroll_y = 0;
@@ -1362,19 +1498,16 @@ where
             if tab.content.is_empty() {
                 return;
             }
-            // compute content dimensions
-            let line_count = tab.content.lines().count() as u16;
-            let max_line_width = tab
-                .content
-                .lines()
-                .map(|l| l.width() as u16)
-                .max()
-                .unwrap_or(0);
-            // max scroll is content size minus viewport, floored at 0
-            let max_y = line_count.saturating_sub(vh);
-            let max_x = max_line_width.saturating_sub(vw);
+            // compute content dimensions, its lines however many: a count cut to 16 bits wrapped past
+            // 65,535 and sent the view back up (item 480)
+            let line_count = tab.content.lines().count();
+            let max_line_width = tab.content.lines().map(UnicodeWidthStr::width).max().unwrap_or(0);
+            // max scroll is content size minus viewport, floored at 0; a line wider than 16 bits counts as as
+            // wide as they go
+            let max_y = line_count.saturating_sub(usize::from(vh));
+            let max_x = u16::try_from(max_line_width).unwrap_or(u16::MAX).saturating_sub(vw);
             // apply delta and clamp
-            tab.scroll_y = tab.scroll_y.saturating_add_signed(dy).min(max_y);
+            tab.scroll_y = tab.scroll_y.saturating_add_signed(isize::from(dy)).min(max_y);
             tab.scroll_x = tab.scroll_x.saturating_add_signed(dx).min(max_x);
             // a scan's next page is asked for as the view reaches the end of what it has
             if dy > 0 && tab.scroll_y >= max_y && tab.scan.running() {

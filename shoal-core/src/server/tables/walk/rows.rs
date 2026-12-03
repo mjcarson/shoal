@@ -27,12 +27,19 @@
 //! back to by making that chunk again from the rows the encoder still holds, up to the partition's end and under the
 //! chunk's own draws, never a draw of its own; one that ended inside the shed chunk is in no chunk placed, and the
 //! mark before it is cut back to.
+//!
+//! **A chunk's rows are copied once, into its root**
+//! ([O177](../../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)).
+//! Its root is serialized from what it gathered where it lies ([`RowsRef`]), into a buffer reserved at the root's
+//! size in line, and the vectors it gathered into are emptied and gathered into again by the next chunk.
 
 use std::sync::Arc;
 
-use rkyv::rancor::Strategy;
+use rkyv::rancor::{Fallible, Source, Strategy};
+use rkyv::ser::{Allocator, Writer};
 use rkyv::util::AlignedVec;
-use rkyv::Archive;
+use rkyv::vec::{ArchivedVec, VecResolver};
+use rkyv::{Archive, Place, Serialize};
 
 use super::WalkedPartition;
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
@@ -41,9 +48,16 @@ use crate::server::ServerError;
 use crate::shared::partitions::{ArchivedPartition, PartitionedRow};
 use crate::shared::protocol::scan::{padding_of, ChunkHead, ChunkKind, CHUNK_HEAD_LEN};
 use crate::shared::queries::ScanSpec;
-use crate::shared::responses::{GetRows, RowGroup};
+use crate::shared::rearchive::Rearchive;
+use crate::shared::responses::{ArchivedGetRows, ArchivedRowGroup, RowGroup};
 use crate::shared::row_ref::RowRef;
 use crate::shared::traits::{ShoalProjection, ShoalTableSupport};
+
+/// The serializer a chunk's root is written by: rkyv's own, into a buffer aligned as a client's is
+pub type RootSerializer<'a> = Strategy<
+    rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'a>, rkyv::ser::sharing::Share>,
+    rkyv::rancor::Error,
+>;
 
 /// A page's rows being written into its answer: what the scan budget shed, if a chunk found no
 /// room in it, or why a partition could not be written
@@ -376,7 +390,7 @@ struct Mark {
     key: u64,
 }
 
-impl<P: Archive> Gathering<'_, P> {
+impl<'a, P: Archive> Gathering<'a, P> {
     /// A chunk of no rows yet
     fn new() -> Self {
         Gathering {
@@ -388,18 +402,34 @@ impl<P: Archive> Gathering<'_, P> {
         }
     }
 
-    /// Its rows as a get's answer hands them out, each still where its partition holds it or built
-    fn rows(&self) -> Vec<RowRef<'_, P>>
-    where
-        P: ShoalProjection,
-    {
-        self.found
-            .iter()
-            .map(|found| match found {
-                Found::Archived(archived) => RowRef::archived(*archived),
-                Found::Built(at) => RowRef::new(&self.scratch[*at]),
-            })
-            .collect()
+    /// A chunk of no rows yet, in the vectors a chunk done with left behind if there are any, so a page's
+    /// chunks after its first gather asking the allocator for nothing
+    /// ([O177](../../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page))
+    ///
+    /// # Arguments
+    ///
+    /// * `spare` - The vectors a chunk done with left behind, emptied
+    fn take(spare: &mut Option<Self>) -> Self {
+        spare.take().unwrap_or_else(Self::new)
+    }
+
+    /// Empty a chunk done with and leave its vectors for the next chunk to gather into, unless one is
+    /// left there already
+    ///
+    /// # Arguments
+    ///
+    /// * `spare` - Where the next chunk takes its vectors from
+    fn recycle(mut self, spare: &mut Option<Self>) {
+        // its rows and the projections built for them let go, its vectors kept
+        self.found.clear();
+        self.scratch.clear();
+        self.groups.clear();
+        self.bytes = 0;
+        self.whole = None;
+        // one chunk's vectors are enough to gather the next into
+        if spare.is_none() {
+            *spare = Some(self);
+        }
     }
 
     /// Keep only its rows up to a partition's end, and the projections they name
@@ -415,6 +445,106 @@ impl<P: Archive> Gathering<'_, P> {
         let built = self.found.iter().filter(|found| matches!(found, Found::Built(_))).count();
         self.scratch.truncate(built);
         self.whole = None;
+    }
+}
+
+impl<'a, P: Rearchive> Gathering<'a, P> {
+    /// A row as a get's answer hands it out, still where its partition holds it or built in the chunk's scratch
+    ///
+    /// # Arguments
+    ///
+    /// * `found` - The row, one of the chunk's
+    fn row(&self, found: &Found<'a, P>) -> RowRef<'_, P> {
+        match found {
+            Found::Archived(archived) => RowRef::archived(*archived),
+            Found::Built(at) => RowRef::new(&self.scratch[*at]),
+        }
+    }
+
+    /// The bytes its root comes to in line, the most padding between its parts included: its rows' archived
+    /// shapes, its groups' and the answer's own
+    ///
+    /// A root is never less than this less the padding, so a buffer reserved at it is never more than the root
+    /// comes to by more than that padding; a root whose rows hold nothing out of line comes to no more than it.
+    fn inline_bytes(&self) -> usize {
+        // the most padding before its rows' shapes, before its groups' and before the answer's own
+        let padding = align_of::<P::Archived>() + align_of::<ArchivedRowGroup>() + align_of::<ArchivedGetRows<P>>() - 3;
+        self.found.len() * size_of::<P::Archived>()
+            + self.groups.len() * size_of::<ArchivedRowGroup>()
+            + size_of::<ArchivedGetRows<P>>()
+            + padding
+    }
+
+    /// Serialize the chunk as its root, a get's answer of its rows, from where they lie and into a buffer reserved
+    /// at the root's size in line
+    /// ([O177](../../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page))
+    ///
+    /// # Errors
+    ///
+    /// Fails if a row cannot be serialized.
+    fn serialize(&self) -> Result<AlignedVec, rkyv::rancor::Error>
+    where
+        for<'b> P: Serialize<RootSerializer<'b>>,
+    {
+        // the buffer reserved before anything is written, so a root of rows held in line is never grown
+        let reserved = AlignedVec::with_capacity(self.inline_bytes());
+        rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(&RowsRef { chunk: self }, reserved)
+    }
+}
+
+/// A chunk's root as it archives: a get's answer of its rows, each still where its partition holds it or built
+/// in the chunk's scratch, and of its groups, both borrowed from the chunk being gathered and never gathered again
+/// into vectors of their own
+/// ([O177](../../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page))
+///
+/// It writes a `GetRows`'s fields in their order, its rows and then its groups, as rkyv's derive of it does, so its
+/// bytes are an owned answer's, as `ordered.rs`'s `ChunkRef` does for an ordered page's entries
+/// ([item 461](../../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md)).
+struct RowsRef<'c, 'a, P: Archive> {
+    /// The chunk being gathered
+    chunk: &'c Gathering<'a, P>,
+}
+
+impl<P: Rearchive> Archive for RowsRef<'_, '_, P> {
+    type Archived = ArchivedGetRows<P>;
+    /// Where its rows and its groups were written
+    type Resolver = (VecResolver, VecResolver);
+
+    /// Write the root: its rows' and its groups' relative pointers and lengths
+    ///
+    /// # Arguments
+    ///
+    /// * `resolver` - Where its rows and groups were written
+    /// * `out` - Where the root belongs
+    fn resolve(&self, resolver: Self::Resolver, out: Place<Self::Archived>) {
+        rkyv::munge::munge!(let ArchivedGetRows { rows, groups } = out);
+        ArchivedVec::resolve_from_len(self.chunk.found.len(), resolver.0, rows);
+        ArchivedVec::resolve_from_len(self.chunk.groups.len(), resolver.1, groups);
+    }
+}
+
+impl<P, S> Serialize<S> for RowsRef<'_, '_, P>
+where
+    P: Rearchive + Serialize<S>,
+    S: Fallible + Allocator + Writer + ?Sized,
+    S::Error: Source,
+{
+    /// Write every row of the chunk from where it lies, each as the row itself would write it, and then its groups,
+    /// as an owned answer's are written
+    ///
+    /// # Arguments
+    ///
+    /// * `serializer` - Where they go
+    fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        let chunk = self.chunk;
+        // each row borrowed where it lies, never gathered into a vector of rows of its own
+        let rows = ArchivedVec::serialize_from_iter::<RowRef<'_, P>, _, _>(
+            chunk.found.iter().map(|found| chunk.row(found)),
+            serializer,
+        )?;
+        // and the groups as the chunk holds them, never copied
+        let groups = ArchivedVec::serialize_from_slice(&chunk.groups, serializer)?;
+        Ok((rows, groups))
     }
 }
 
@@ -449,12 +579,7 @@ pub async fn encode<R, P>(
 where
     R: ShoalTableSupport + PartitionedRow,
     P: ShoalProjection<Row = R>,
-    for<'r, 'a> GetRows<RowRef<'r, P>>: rkyv::Serialize<
-        Strategy<
-            rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'a>, rkyv::ser::sharing::Share>,
-            rkyv::rancor::Error,
-        >,
-    >,
+    for<'b> P: Serialize<RootSerializer<'b>>,
 {
     // a partition that does not validate is named by its key
     let named = |key: u64, error: rkyv::rancor::Error| {
@@ -464,6 +589,8 @@ where
     let mut chunk = Gathering::<P>::new();
     // the chunk placed last that a partition ended inside, kept up to that end so a shed can make it again (O183)
     let mut marked: Option<Gathering<'_, P>> = None;
+    // the vectors a chunk done with left behind, which the next chunk gathers into (O177)
+    let mut spare: Option<Gathering<'_, P>> = None;
     let last_partition = partitions.len().saturating_sub(1);
     // every partition before this tablet's is whole in the body, which a shed is cut back to (item 389)
     body.mark_whole(None);
@@ -515,8 +642,9 @@ where
                 chunk.bytes += each;
                 // a step's bytes of rows are a chunk, which ends inside this partition
                 if chunk.bytes >= STEP as u64 {
-                    let full = std::mem::replace(&mut chunk, Gathering::new());
-                    if let Err(shed) = write_chunk(full, None, &mut marked, body, budget, steps, given_up).await? {
+                    let full = std::mem::replace(&mut chunk, Gathering::take(&mut spare));
+                    let kept = (&mut marked, &mut spare);
+                    if let Err(shed) = write_chunk(full, None, kept, body, budget, steps, given_up).await? {
                         return Ok(Err(shed));
                     }
                 }
@@ -525,8 +653,9 @@ where
             // the page stopped inside it
             let ended = index + 1 == pieces && !(open && at == last_partition);
             if ended && chunk.bytes >= STEP as u64 {
-                let full = std::mem::replace(&mut chunk, Gathering::new());
-                if let Err(shed) = write_chunk(full, Some(key), &mut marked, body, budget, steps, given_up).await? {
+                let full = std::mem::replace(&mut chunk, Gathering::take(&mut spare));
+                let kept = (&mut marked, &mut spare);
+                if let Err(shed) = write_chunk(full, Some(key), kept, body, budget, steps, given_up).await? {
                     return Ok(Err(shed));
                 }
             }
@@ -537,7 +666,10 @@ where
                 // every row of it is in a chunk, none waiting, so it is whole in the body: one whose last chunk
                 // ended at its end, or whose every row the filter dropped (item 389)
                 body.mark_whole(Some(key));
-                marked = None;
+                // the chunk kept for a shed is done with, its vectors left for the next (O177)
+                if let Some(done) = marked.take() {
+                    done.recycle(&mut spare);
+                }
             } else {
                 // it ended inside the chunk being gathered, and is whole once that chunk is placed (O183)
                 chunk.whole = Some(Mark {
@@ -550,7 +682,7 @@ where
     }
     // what is left is the last chunk, which ends its last partition unless the page stopped inside it
     let through = chunk.groups.last().map(|group| group.partition).filter(|_| !open);
-    write_chunk(chunk, through, &mut marked, body, budget, steps, given_up).await
+    write_chunk(chunk, through, (&mut marked, &mut spare), body, budget, steps, given_up).await
 }
 
 /// Write a gathered chunk into the page's answer and mark where a partition ended inside it, or, if the scan budget
@@ -565,7 +697,8 @@ where
 ///
 /// * `chunk` - The chunk's rows
 /// * `through` - The key the chunk ends, if it ends one
-/// * `kept` - The chunk placed last that a partition ended inside, kept up to that end
+/// * `kept` - The chunk placed last that a partition ended inside, kept up to that end, and the vectors a chunk done
+///   with left behind for the next to gather into (O177)
 /// * `body` - The page's answer so far
 /// * `budget` - The node's scan budget
 /// * `steps` - The page's steps
@@ -573,7 +706,7 @@ where
 async fn write_chunk<'a, P>(
     mut chunk: Gathering<'a, P>,
     through: Option<u64>,
-    kept: &mut Option<Gathering<'a, P>>,
+    kept: (&mut Option<Gathering<'a, P>>, &mut Option<Gathering<'a, P>>),
     body: &mut RowsBody,
     budget: &Arc<Budget>,
     steps: &mut Steps,
@@ -581,13 +714,9 @@ async fn write_chunk<'a, P>(
 ) -> Result<Result<(), Shed>, ServerError>
 where
     P: ShoalProjection,
-    for<'r, 'b> GetRows<RowRef<'r, P>>: rkyv::Serialize<
-        Strategy<
-            rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'b>, rkyv::ser::sharing::Share>,
-            rkyv::rancor::Error,
-        >,
-    >,
+    for<'b> P: Serialize<RootSerializer<'b>>,
 {
+    let (kept, spare) = kept;
     // the body as it stood before the chunk, which a partition that ended inside it is cut back past
     let before = body.state(None);
     if let Err(shed) = flush(&chunk, through, body, budget, steps, given_up).await? {
@@ -602,16 +731,24 @@ where
         // a chunk that ends where a partition did leaves the body whole there
         Some(mark) if mark.rows == chunk.found.len() => {
             body.mark_whole(Some(mark.key));
-            *kept = None;
+            // the chunk kept before and this one are both done with, their vectors left for the next (O177)
+            if let Some(done) = kept.take() {
+                done.recycle(spare);
+            }
+            chunk.recycle(spare);
         }
         // one a partition ended inside is kept up to that end, the body marked inside it
         Some(mark) => {
             body.mark_inside(before, mark.key);
             chunk.keep_to(mark);
-            *kept = Some(chunk);
+            // the one it replaces is done with
+            if let Some(done) = kept.replace(chunk) {
+                done.recycle(spare);
+            }
         }
-        // and one no partition ended inside leaves the last mark, and the chunk it names, as they were
-        None => {}
+        // and one no partition ended inside leaves the last mark, and the chunk it names, as they were, its own
+        // vectors left for the next
+        None => chunk.recycle(spare),
     }
     Ok(Ok(()))
 }
@@ -631,23 +768,13 @@ where
 async fn remake<P>(kept: &Gathering<'_, P>, body: &mut RowsBody, steps: &mut Steps)
 where
     P: ShoalProjection,
-    for<'r, 'b> GetRows<RowRef<'r, P>>: rkyv::Serialize<
-        Strategy<
-            rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'b>, rkyv::ser::sharing::Share>,
-            rkyv::rancor::Error,
-        >,
-    >,
+    for<'b> P: Serialize<RootSerializer<'b>>,
 {
-    // a get's answer of its rows up to the partition's end, as the chunk was first made
-    let got = GetRows {
-        rows: kept.rows(),
-        groups: kept.groups.clone(),
-    };
+    // a get's answer of its rows up to the partition's end, as the chunk was first made, serialized where they lie;
     // one that cannot be serialized again is cut back past
-    let Ok(root) = rkyv::to_bytes::<rkyv::rancor::Error>(&got) else {
+    let Ok(root) = kept.serialize() else {
         return;
     };
-    drop(got);
     let made = root.len();
     // it ends the last partition it holds rows of
     let placed = Chunk {
@@ -686,12 +813,7 @@ async fn flush<P>(
 ) -> Result<Result<(), Shed>, ServerError>
 where
     P: ShoalProjection,
-    for<'r, 'a> GetRows<RowRef<'r, P>>: rkyv::Serialize<
-        Strategy<
-            rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'a>, rkyv::ser::sharing::Share>,
-            rkyv::rancor::Error,
-        >,
-    >,
+    for<'b> P: Serialize<RootSerializer<'b>>,
 {
     // a chunk of no rows is no chunk
     if chunk.found.is_empty() {
@@ -710,16 +832,12 @@ where
         Ok(permit) => permit,
         Err(shed) => return Ok(Err(shed)),
     };
-    // a get's answer of rows that are still where their partitions hold them
-    let rows = chunk.rows();
-    let count = rows.len();
-    let got = GetRows {
-        rows,
-        groups: chunk.groups.clone(),
-    };
-    let root = rkyv::to_bytes::<rkyv::rancor::Error>(&got)
+    // a get's answer of rows that are still where their partitions hold them, serialized from where they lie into a
+    // root reserved at its size in line (O177)
+    let count = chunk.found.len();
+    let root = chunk
+        .serialize()
         .map_err(|error| ServerError::GlommioGeneric(format!("a scan's rows could not be serialized: {error}")))?;
-    drop(got);
     // placed into the body as a chunk of rows
     let placed = Chunk {
         root,
@@ -846,12 +964,107 @@ impl RowsBody {
 
 #[cfg(test)]
 mod tests {
-    use super::{held_bytes, Chunk, RowsBody};
+    use super::{held_bytes, Chunk, Found, Gathering, RowsBody};
     use crate::server::budget::Budget;
     use crate::shared::protocol::scan::{padding_of, ChunkKind, CHUNK_HEAD_LEN};
-    use crate::shared::responses::RowGroup;
+    use crate::shared::responses::{GetRows, RowGroup};
     use rkyv::util::AlignedVec;
     use std::sync::Arc;
+
+    /// Some strings archived as a vector, which a chunk's rows can lie in as a partition's do
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The strings
+    fn archive_of(rows: &[String]) -> AlignedVec {
+        rkyv::to_bytes::<rkyv::rancor::Error>(&rows.to_vec()).expect("strings archive")
+    }
+
+    /// The strings an archive of them holds, where they lie
+    ///
+    /// # Arguments
+    ///
+    /// * `archive` - The archive
+    fn archived(archive: &AlignedVec) -> &rkyv::Archived<Vec<String>> {
+        rkyv::access::<rkyv::Archived<Vec<String>>, rkyv::rancor::Error>(archive).expect("an archive of strings")
+    }
+
+    /// Gather every row an archive of strings holds into a chunk, ten a partition, as the encoder gathers a
+    /// partition's rows where they lie
+    ///
+    /// # Arguments
+    ///
+    /// * `chunk` - The chunk
+    /// * `lies` - The strings, where they lie
+    fn gather<'a>(chunk: &mut Gathering<'a, String>, lies: &'a rkyv::Archived<Vec<String>>) {
+        for (at, row) in lies.iter().enumerate() {
+            chunk.found.push(Found::Archived(row));
+            // each row's partition, a group a partition
+            let partition = at as u64 / 10;
+            match chunk.groups.last_mut() {
+                Some(group) if group.partition == partition => group.len += 1,
+                _ => chunk.groups.push(RowGroup { partition, len: 1 }),
+            }
+        }
+    }
+
+    /// A chunk's root serialized in place from what it gathered is the bytes an owned answer of the same rows and
+    /// groups serializes to, its rows where a partition holds them and built in its scratch alike, short and long
+    /// (O177)
+    #[test]
+    fn a_chunks_root_is_a_gets_answer_of_its_rows() {
+        // two rows where they lie, one in line and one out, and two built, likewise
+        let lying = vec!["short".to_owned(), "a row long enough to lie out of line".to_owned()];
+        let archive = archive_of(&lying);
+        let lies = archived(&archive);
+        let built = vec!["built".to_owned(), "a built row long enough to lie out of line".to_owned()];
+        let mut chunk = Gathering::<String>::new();
+        chunk.found = vec![Found::Archived(&lies[0]), Found::Built(0), Found::Archived(&lies[1]), Found::Built(1)];
+        chunk.scratch.clone_from(&built);
+        chunk.groups = vec![RowGroup { partition: 7, len: 1 }, RowGroup { partition: 9, len: 3 }];
+        let root = chunk.serialize().expect("a chunk serializes");
+        // the answer an owned get of the same rows would make
+        let owned = GetRows {
+            rows: vec![lying[0].clone(), built[0].clone(), lying[1].clone(), built[1].clone()],
+            groups: chunk.groups.clone(),
+        };
+        let expected = rkyv::to_bytes::<rkyv::rancor::Error>(&owned).expect("an owned answer serializes");
+        assert_eq!(root.as_slice(), expected.as_slice(), "a chunk's root is not an owned answer's bytes");
+        // and an empty chunk's root is an empty answer's
+        let empty = Gathering::<String>::new().serialize().expect("an empty chunk serializes");
+        let none = GetRows::<String> { rows: Vec::new(), groups: Vec::new() };
+        assert_eq!(empty.as_slice(), rkyv::to_bytes::<rkyv::rancor::Error>(&none).expect("serializes").as_slice());
+    }
+
+    /// A chunk gathered into the vectors a chunk before it left behind asks the allocator for nothing, and its root,
+    /// its rows held in line, asks for its own buffer once and is never grown (O177)
+    #[test]
+    fn a_warmed_chunk_allocates_only_its_root() {
+        // a thousand short rows where they lie, ten a partition
+        let rows: Vec<String> = (0..1_000).map(|at| format!("r{at}")).collect();
+        let archive = archive_of(&rows);
+        let lies = archived(&archive);
+        // a page's first chunks, gathered, serialized and done with, each leaving its vectors behind
+        let mut spare = None;
+        for _ in 0..3 {
+            let mut chunk = Gathering::take(&mut spare);
+            gather(&mut chunk, lies);
+            chunk.serialize().expect("a chunk serializes");
+            chunk.recycle(&mut spare);
+        }
+        // and the next, its gathering and its serialization counted apart
+        let mut chunk = Gathering::take(&mut spare);
+        assert!(chunk.found.is_empty() && chunk.groups.is_empty() && chunk.bytes == 0, "a spare chunk holds rows");
+        let ((), gathered) = crate::server::alloc_count::allocations_of(|| gather(&mut chunk, lies));
+        assert_eq!(gathered, 0, "a warmed chunk's rows allocated {gathered} times");
+        let (root, made) = crate::server::alloc_count::allocations_of(|| chunk.serialize().expect("a chunk serializes"));
+        assert_eq!(made, 1, "a warmed chunk's serialization allocated {made} times, its root once");
+        // reserved at its size in line, its padding at most to spare
+        assert!(root.capacity() >= root.len() && root.capacity() < root.len() + 16, "{} of {}", root.len(), root.capacity());
+        // the bytes a get of the same rows makes
+        let owned = GetRows { rows: rows.clone(), groups: chunk.groups.clone() };
+        assert_eq!(root.as_slice(), rkyv::to_bytes::<rkyv::rancor::Error>(&owned).expect("serializes").as_slice());
+    }
 
     /// A chunk of some bytes of root over some partitions' rows
     ///

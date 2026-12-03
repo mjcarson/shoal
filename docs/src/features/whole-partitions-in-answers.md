@@ -110,6 +110,10 @@ Only a page that passed exists:
 - `rows()` reads every row where it lies, in place.
 - `partition_keys()` is for M24's check of tablets and cursors.
 - `into_rows()` deserializes them.
+- `into_projected::<P>()` builds each as the scan's projection, once from where it lies: a whole row,
+  the only projection a scan in partitions asks, deserialized as it is. The client's scan reads its
+  pages so since [O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page); ~~it deserialized every row and then copied each
+  into the row it handed out~~.
 
 A refusal is a `PartitionBodyError`, converted into the client's `Errors::PartitionBody`.
 

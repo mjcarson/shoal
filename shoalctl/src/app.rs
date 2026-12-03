@@ -19,100 +19,8 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::components::{
     CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, TabContent, TabQueryBar,
-    TabSelector, TabState,
+    TabSelector, TabState, format_ascii_table,
 };
-
-/// What a tab showing a scan draws: the rows handed out so far, and whether more would come
-///
-/// # Arguments
-///
-/// * `headers` - The name of each column
-/// * `rows` - Every row handed out so far
-/// * `done` - Whether the scan has ended
-fn scan_content(headers: &[&str], rows: &[Vec<String>], done: bool) -> String {
-    let mut content = format_ascii_table(headers, rows);
-    if !content.ends_with('\n') {
-        content.push('\n');
-    }
-    if done {
-        content.push_str(&format!("-- {} rows, the scan has ended --", rows.len()));
-    } else {
-        content.push_str(&format!("-- {} rows so far, scroll down for the next page --", rows.len()));
-    }
-    content
-}
-
-/// Format column headers and row data as an ASCII table
-///
-/// Produces output like:
-/// ```text
-/// +----+----------+---------+
-/// | #  | Keyword  | Title   |
-/// +----+----------+---------+
-/// | 1  | alien    | Dune    |
-/// +----+----------+---------+
-/// | 2  | alien    | Zeta    |
-/// +----+----------+---------+
-/// ```
-fn format_ascii_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    // calculate column widths: first column is the row number
-    let row_count_width = if rows.is_empty() {
-        1
-    } else {
-        rows.len().to_string().len()
-    };
-    let num_col_width = std::cmp::max(1, row_count_width);
-    // calculate the width for each data column
-    let col_widths: Vec<usize> = headers
-        .iter()
-        .enumerate()
-        .map(|(i, header)| {
-            let max_data = rows.iter().map(|row| row[i].len()).max().unwrap_or(0);
-            std::cmp::max(header.len(), max_data)
-        })
-        .collect();
-    // build the separator line
-    let mut separator = String::from("+");
-    separator.push_str(&format!("-{}-+", "-".repeat(num_col_width)));
-    for width in &col_widths {
-        separator.push_str(&format!("-{}-+", "-".repeat(*width)));
-    }
-    // build the header row
-    let mut header_row = String::from("|");
-    header_row.push_str(&format!(" {:<width$} |", "#", width = num_col_width));
-    for (i, header) in headers.iter().enumerate() {
-        header_row.push_str(&format!(" {:<width$} |", header, width = col_widths[i]));
-    }
-    // build the output
-    let mut output = String::new();
-    output.push_str(&separator);
-    output.push('\n');
-    output.push_str(&header_row);
-    output.push('\n');
-    output.push_str(&separator);
-    output.push('\n');
-    // add each data row
-    for (row_idx, row) in rows.iter().enumerate() {
-        let mut row_str = String::from("|");
-        row_str.push_str(&format!(
-            " {:<width$} |",
-            row_idx + 1,
-            width = num_col_width
-        ));
-        for (col_idx, value) in row.iter().enumerate() {
-            row_str.push_str(&format!(
-                " {:<width$} |",
-                value,
-                width = col_widths[col_idx]
-            ));
-        }
-        output.push_str(&row_str);
-        output.push('\n');
-        output.push_str(&separator);
-        output.push('\n');
-    }
-    output
-}
 
 /// The result of a query execution
 pub enum QueryResult<S: QuerySupport> {
@@ -560,17 +468,8 @@ where
         if !std::sync::Arc::ptr_eq(alive, &tab.scan.alive) {
             return;
         }
-        tab.scan.done = done;
-        match rows {
-            Ok(rows) => {
-                tab.scan.rows.extend(rows);
-                tab.error = None;
-            }
-            // the rows handed out so far stay, under the refusal that ended the scan
-            Err(error) => tab.error = Some(QueryError::plain(format!("Error: {error}"))),
-        }
-        let headers: Vec<&str> = tab.scan.headers.iter().map(String::as_str).collect();
-        tab.content = scan_content(&headers, &tab.scan.rows, done);
+        // its rows drawn once each under the rows before them, the view kept to its cap (O177)
+        tab.show_scan_page(rows, done);
     }
 
     /// Draw a cluster tab's frames, and read the record it follows once more

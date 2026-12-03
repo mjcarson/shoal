@@ -65,7 +65,10 @@ encoder of rows.
 
 Once the rows gathered hold about a step's bytes, 64 KiB, they are written as one chunk: a
 `GetRows<P>`, the rows and the partitions each run of them came from, behind a chunk head of kind
-`Rows`. Each chunk is drawn from the scan budget before it is made and its draw shrunk to what it came
+`Rows`. Since [O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page) it is serialized from what was gathered where it lies (`RowsRef`), never
+gathered again into a vector of rows nor a copy of its groups, into a root reserved at its size in line,
+and the next chunk gathers into the vectors the last left behind; a warmed chunk whose rows hold nothing
+out of line asks the allocator for its root alone. Each chunk is drawn from the scan budget before it is made and its draw shrunk to what it came
 to; the page's steps are taken after each, so no more than a step's bytes of rows are written without
 yielding. ~~That was the only place they were taken, so a filter that kept little read a whole tablet
 page of rows without yielding~~ Since [Resolved #382](../appendix/resolved/dropped-rows-stepped.md)

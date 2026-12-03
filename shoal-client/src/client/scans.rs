@@ -488,13 +488,9 @@ where
         let unread = |error: rkyv::rancor::Error| Errors::Config(format!("a scan's row could not be read: {error}"));
         match body {
             ScanBody::Rows => RowsPage::<P>::read(bytes, expect)?.into_rows().map_err(unread),
-            // only a scan of whole rows asks for partitions, so each row is the projection itself
-            ScanBody::Partitions => Ok(PartitionPage::<R>::read(bytes, expect)?
-                .into_rows()
-                .map_err(unread)?
-                .iter()
-                .map(P::from_row)
-                .collect()),
+            // only a scan of whole rows asks for partitions, so each row is the projection itself, deserialized
+            // once from where it lies (O177)
+            ScanBody::Partitions => PartitionPage::<R>::read(bytes, expect)?.into_projected::<P>().map_err(unread),
             // an aggregate's page answers no rows, and is never read as a page of them
             ScanBody::Aggregate => Err(Errors::Config(
                 "an aggregate's page has no rows to read".to_string(),
