@@ -2264,7 +2264,8 @@ python3 -I shoal-spike-scan/results/o177/inproc-report.py ../shoal-benchmarks/sh
 # filtered to one kind in a hundred, projected to the title and summed (the events in rows and filtered), a JSON line a run
 # with the captures and the encode steps apart (steps, cpu, keys, rows, bytes), keys a step and cpu a key; the predictions
 # are shoal-spike-scan/results/o188/predictions.md. `SHOAL_O188_ROWS` sets each table's rows (200,000; 3,000 for a debug
-# run, where a step takes 1.4 keys of 4,096 tablets' few rows)
+# run, where a step takes 1.4 keys of 4,096 tablets' few rows), and SHOAL_SCAN_CPU_ALLOCATOR=mimalloc runs the binary on a
+# node program's allocator (the system's otherwise, which every scan_cpu measurement before O188 ran on)
 SHOAL_O188_DIR=/optane/o188 SHOAL_O188_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
     --test scan_cpu -- --ignored --nocapture --exact what_an_encode_step_costs
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's

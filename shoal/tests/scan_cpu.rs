@@ -13,11 +13,113 @@ use shoal::storage::FileSystem;
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
 use shoal::ShoalPool;
 use shoal_derive::{db, ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 mod utils;
 
 use utils::TestError;
+
+/// The allocator every allocation of this binary goes to, chosen once, at its first allocation, as
+/// `page_holds` chooses its own (item 375): the system's, as every measurement here before O188 ran, or
+/// mimalloc, which every Shoal node program runs with
+/// ([O188](../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+struct Chosen;
+
+/// Which allocator was chosen: none yet, the system's, or mimalloc
+static CHOICE: AtomicU8 = AtomicU8::new(0);
+
+/// The choice standing for the system's allocator
+const SYSTEM: u8 = 1;
+
+/// The choice standing for mimalloc
+const MIMALLOC: u8 = 2;
+
+/// The allocator this binary's allocations go to, read from `SHOAL_SCAN_CPU_ALLOCATOR` at the first of
+/// them and the same for every one after it
+fn choice() -> u8 {
+    // chosen already: one load
+    let chosen = CHOICE.load(Ordering::Relaxed);
+    if chosen != 0 {
+        return chosen;
+    }
+    // SAFETY: the name is a nul-terminated literal, and getenv reads the environment, allocating
+    // nothing, so it may be called from inside an allocation
+    let named = unsafe { libc::getenv(c"SHOAL_SCAN_CPU_ALLOCATOR".as_ptr()) };
+    // SAFETY: a pointer getenv did not return null for is a nul-terminated string it holds
+    let picked = if !named.is_null() && unsafe { std::ffi::CStr::from_ptr(named) }.to_bytes() == b"mimalloc" {
+        MIMALLOC
+    } else {
+        SYSTEM
+    };
+    // the first thread to choose decides for every other, which would choose the same
+    match CHOICE.compare_exchange(0, picked, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => picked,
+        Err(chosen) => chosen,
+    }
+}
+
+/// The chosen allocator's name, as a run's JSON line says it
+fn allocator_name() -> &'static str {
+    // the choice made at the first allocation
+    match choice() {
+        MIMALLOC => "mimalloc",
+        _ => "system",
+    }
+}
+
+// SAFETY: every call goes to one allocator, the one chosen at the first, so a block is always
+// freed or grown by the allocator that made it
+unsafe impl GlobalAlloc for Chosen {
+    /// A block from the chosen allocator
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.alloc(layout),
+                _ => System.alloc(layout),
+            }
+        }
+    }
+
+    /// A zeroed block from the chosen allocator
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.alloc_zeroed(layout),
+                _ => System.alloc_zeroed(layout),
+            }
+        }
+    }
+
+    /// A block given back to the allocator that made it
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract is passed on whole, and the block was made by this choice
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.dealloc(ptr, layout),
+                _ => System.dealloc(ptr, layout),
+            }
+        }
+    }
+
+    /// A block grown or shrunk by the allocator that made it
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole, and the block was made by this choice
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.realloc(ptr, layout, new_size),
+                _ => System.realloc(ptr, layout, new_size),
+            }
+        }
+    }
+}
+
+/// Every allocation of this binary, the node's and the client's alike
+#[global_allocator]
+static GLOBAL: Chosen = Chosen;
 
 /// An item of about a kibibyte, which a scan can filter on its kind and project to its title
 #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf)]
@@ -1060,6 +1162,7 @@ async fn encode_run(
     #[allow(clippy::cast_precision_loss)]
     let cpu_a_key = if encode_keys == 0 { 0.0 } else { encode_cpu as f64 / encode_keys as f64 };
     Ok(serde_json::json!({
+        "allocator": allocator_name(),
         "table": table.name(),
         "body_bytes": body,
         "way": way.name(),
@@ -1130,7 +1233,9 @@ fn event(at: u64, body: usize) -> Event {
 /// pages' merges and tasks, the shard thread's cpu and the client's, three runs a way, a JSON line each.
 /// A measurement, not a check: run it on a quiet host in release, its storage on a filesystem that reads
 /// directly, its shard placed by the physical cores it keeps off and the client by a taskset.
-/// `SHOAL_O188_ROWS` sets the rows of each table (200,000), for a quick run
+/// `SHOAL_O188_ROWS` sets the rows of each table (200,000), for a quick run, and
+/// `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs the binary on the allocator a node program runs with, the
+/// system's otherwise; each line names it
 ///
 /// `SHOAL_O188_DIR=/optane/o188 SHOAL_O188_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_an_encode_step_costs`
 #[tokio::test(flavor = "multi_thread")]
