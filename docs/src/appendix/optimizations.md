@@ -7004,3 +7004,15 @@ reads its step's small records in a few runs, short of the mebibyte a cost is le
 | **Blocks** | Nothing |
 | **Tradeoff** | Read-ahead a stream does not use is a 970 EVO's share spent on bytes no page reads, which is what O181 took away. A lane's next tablets are its stream's to read only while no faster member takes them, and at a scan's tail it does |
 | **Benchmark** | `m23-lab.sh` with `BIG_ONLY=1 AB_SIDES=1`: the Zen1 members' partitions a second and map bytes a read and a partition (`ab-report.py big`), and their device's time a MiB (`ab-report.py pace`) |
+
+### O210. A sorted partition written fresh stays an overlay after its merge, so a scan reads its archive
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [O188](#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s harness (2026-12-03). Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** in process on europa (`what_an_encode_step_costs`, side A, release, one shard, the Optane): a scan of 200,000 sorted events of a kibibyte, a hundred a partition, every partition resident since it was written, read 1,946 archived records for its 2,000 partitions and took 1.91 to 2.01 s, where its shard's threads spent 0.29 to 0.32 s of cpu and as many unsorted items took 0.34 s. The cause by reading: a write to a key not resident makes its partition with `SortedPartition::new`, which says it may have rows on disk (`check_disk`), and only a get that reads storage and finds nothing clears it ([Resolved #80](resolved/never-flushed-partitions.md), `mark_absent_from_disk`). A merge that archives the partition from that very copy leaves it set, so a scan plans every such partition as new rows over an archive, folds its pieces over a read of the archive after its last step (F126), and paces each read by its device's share of busy time (F128). The archive holds nothing the resident copy lacks |
+| **Difficulty** | Low to place, careful to judge. A merge could clear `check_disk` on a resident copy whose key had no archived record before the merge, since every row of the record it writes passed through that copy first (Resolved #80's argument), for instance in the step that marks a compacted segment's partitions evictable (O159). A partition evicted and written again blind is made anew, assuming disk again |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A copy wrongly said whole would hide archived rows a scan or a get would miss, so the rule has to hold for every way a partition is made: a write, a read of its archive, a move or an install. Measured by a scan of resident sorted partitions, and the cell's writes beside it, before it is taken |
+| **Benchmark** | `what_an_encode_step_costs` (`shoal/tests/scan_cpu.rs`): the events' reads and seconds a run, before and after |

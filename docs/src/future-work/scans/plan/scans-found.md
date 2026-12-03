@@ -1447,6 +1447,14 @@ nodes:
       why: "Since O181 a scan page reads its map ahead only through its own tablets, and since O187 a cluster scan's page asks four to six of them, so a 970 EVO's map reads fell from 30.3 KB to 21.7 and its share bought 2.2% fewer partitions a second."
       what: "A page's map is read ahead through the tablets its stream will ask next, or by a floor of pages, so a smaller batch costs a slow device's share nothing in smaller map reads."
       details: "Found by O187's A/B on the lab (2026-12-03): the Zen1 members read 35,200 partitions a second against 35,980, disjoint, their device's time a MiB 3.60 to 3.67 ms against 3.50 to 3.55. Nothing is built for it."
+  - id: "O210"
+    title: "O210 A sorted partition written fresh stays an overlay after its merge"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive"]
+    description:
+      why: "A sorted partition written to a key not resident keeps check_disk after its merge archives it, so a scan of resident partitions folds each over a paced read of its archive, 1,946 reads for 2,000 partitions."
+      what: "A merge clears check_disk on a resident copy whose key held no archived record before it, so a scan of freshly written sorted partitions reads no archive."
+      details: "Found by O188's harness (2026-12-03): 200,000 sorted events a hundred a partition, every one resident, took 1.91 to 2.01 s against 0.29 to 0.32 s of its shard's cpu, on europa in process. Cause by reading: SortedPartition::new assumes disk, and only a get that finds nothing clears it (Resolved #80)."
   - id: "ab-one-codegen-unit"
     title: "An in-process A/B built with one codegen unit"
     optional: true

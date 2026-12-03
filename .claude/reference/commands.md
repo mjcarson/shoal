@@ -2280,6 +2280,22 @@ cargo test -p shoal-core --lib -- a_value_serialized_in_a_step_is_its_to_bytes a
 # side C: a page in rows that filters or projects has its loaded unsorted rows held to its spec on the loop; its rows,
 # in a binary of their own since one holds every encode step
 cargo test -p shoal --test scan_loop_spec
+# O188's A/B/C in process: A 7c849dcf, B 08bff8ba, C f3a4991b, each built as one codegen unit in
+# target/lab/o188-ab/wt-{a,b,c} (target/lab/o188-ab/build-cgu1.sh, one after the other), four rounds a side in the order
+# A B C C B A B C A A C B, each round on the system's allocator and mimalloc in turn, europa's tmdb node stopped and never
+# reef.service; then side by side, a round's figure the median of its three runs, and the rules judged
+sh shoal-spike-scan/results/o188/inproc-cgu1.sh
+python3 -I shoal-spike-scan/results/o188/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o188/inproc-cgu1 \
+    > shoal-spike-scan/results/o188/inproc-cgu1-report.md
+# and on titan, M24's exit harness with sides (AB_ORDER): each side's programs built with znver1 in a worktree of its own
+# at its commit, one after the other, then the pace sweep's resident arms at the default share, each side's in turn,
+# rotated by round, and the control once a round on side A
+for side in a b c; do LAB=target/lab/o188-lab BUILD=$PWD/target/lab/o188-lab/wt-$side BUILD_AT=<commit> \
+    sh shoal-spike-scan/results/m24-exit-lab.sh build; done
+PACE_ONLY=1 ROUNDS=4 SHARES="p25=25% projected=25% filtered=25%" AB_ORDER="A B C" \
+    AB_A=$PWD/target/lab/o188-lab/wt-a AB_B=$PWD/target/lab/o188-lab/wt-b AB_C=$PWD/target/lab/o188-lab/wt-c \
+    BUILD=$PWD/target/lab/o188-lab/wt-a LAB=target/lab/o188-lab OUT=../shoal-benchmarks/shoal-spike-scan/results/o188/lab \
+    sh shoal-spike-scan/results/m24-exit-lab.sh start    # snapshot and check first, QUICK=1 in a LAB of its own; then fetch, verify
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

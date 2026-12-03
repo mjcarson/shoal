@@ -90,6 +90,15 @@
 #     names its streams, so no arm moves with the client's default. Its captures are read by
 #     `x39-report.py o182`, its rule and predictions in shoal-spike-scan/results/o182/predictions.md.
 #
+# And O188's A/B/C (docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond),
+# a resident partition's encode step on its loop, sides of builds of their own:
+#
+#   - AB_ORDER (`A B C`) with PACE_ONLY=1 runs every item of SHARES on each side in turn, AB_ORDER rotated by
+#     the round so each side takes each place, then the control once on the first side. A side is a worktree
+#     of its own (AB_A, AB_B, AB_C, each BUILD unless named), built by `build` with BUILD naming it and
+#     BUILD_AT its commit; its node program is staged on the node, stopped, before its arms, and each arm's
+#     tag carries the side's letter (`p25A`, `projectedB`), which the report keeps apart as it keeps tags.
+#
 #   sh shoal-spike-scan/results/m24-exit-lab.sh snapshot    # both hosts' state, before anything
 #   sh shoal-spike-scan/results/m24-exit-lab.sh build       # the worktree at HEAD, znver1
 #   sh shoal-spike-scan/results/m24-exit-lab.sh check       # the build, the hosts, the clocks
@@ -113,6 +122,14 @@ case $LAB in /*) ;; *) LAB=$REPO/$LAB ;; esac
 case $OUT in /*) ;; *) OUT=$REPO/$OUT ;; esac
 BUILD=${BUILD:-$LAB/wt}
 BIN=$BUILD/target/deploy/release
+# the commit `build` builds its worktree at, the repository's HEAD unless named, so a side's is its own (O188)
+BUILD_AT=${BUILD_AT:-}
+# O188's sides: the order a round runs them in before it rotates, none for a run of one build, and each side's
+# worktree
+AB_ORDER=${AB_ORDER:-}
+AB_A=${AB_A:-$BUILD}
+AB_B=${AB_B:-$BUILD}
+AB_C=${AB_C:-$BUILD}
 SNAP=$LAB/snap
 CAPS=$LAB/captures
 CHANGES=$OUT/m24-exit-host-changes.txt
@@ -283,12 +300,57 @@ restore() {
 build_ok() {
     [ -x "$BIN/m24-node" ] && [ -x "$BIN/m24-exit" ] || die "build the exit's programs in $BUILD first (\`build\`)"
     [ -z "$(git -C "$BUILD" status --porcelain --untracked-files=no)" ] || die "$BUILD has uncommitted changes"
+    # and every side's, each its own worktree's (O188)
+    for bo_side in $AB_ORDER; do
+        bo_build=$(side_build "$bo_side")
+        [ -x "$bo_build/target/deploy/release/m24-node" ] && [ -x "$bo_build/target/deploy/release/m24-exit" ] \
+            || die "build side $bo_side's programs in $bo_build first (\`BUILD=$bo_build BUILD_AT=<commit> build\`)"
+        [ -z "$(git -C "$bo_build" status --porcelain --untracked-files=no)" ] || die "$bo_build has uncommitted changes"
+    done
+}
+
+# a side's worktree, by its letter (O188)
+side_build() {
+    case $1 in
+        A) echo "$AB_A" ;;
+        B) echo "$AB_B" ;;
+        C) echo "$AB_C" ;;
+        *) die "AB_ORDER names $1, which is no side" ;;
+    esac
+}
+
+# a round's sides, AB_ORDER rotated by the round, so each side takes each place in turn (O188)
+round_sides() {
+    rs_count=$(echo $AB_ORDER | wc -w)
+    rs_turns=$(( ($1 - 1) % rs_count ))
+    # shellcheck disable=SC2086
+    set -- $AB_ORDER
+    while [ "$rs_turns" -gt 0 ]; do
+        rs_first=$1; shift; set -- "$@" "$rs_first"
+        rs_turns=$((rs_turns - 1))
+    done
+    echo "$@"
+}
+
+# a side's programs the run's: its driver here, and its node program staged on the node, stopped first and
+# its program put in place by a rename, so a running program is never written over (O188)
+side_use() {
+    su_side=$1
+    su_build=$(side_build "$su_side")
+    BIN=$su_build/target/deploy/release
+    node_down
+    scp -q "$BIN/m24-node" "$NODE_HOST:/tmp/m24-exit-node" || die "side $su_side's node program did not copy"
+    on "$NODE_HOST" "sudo install -o shoal -g shoal -m 755 /tmp/m24-exit-node $STAGE/m24-node.new && sudo mv $STAGE/m24-node.new $STAGE/m24-node && rm -f /tmp/m24-exit-node" \
+        || die "side $su_side's node program was not staged"
+    echo "== $(date -u +%FT%TZ) side $su_side, $(git -C "$su_build" rev-parse --short HEAD), $(sha256sum "$BIN/m24-node" | cut -c1-16)"
+    changed "$NODE_HOST: side $su_side's node program staged in $STAGE"
 }
 
 # the exit's two programs built for the Zen1 node in a clean worktree at the repository's HEAD
 cmd_build() {
     mkdir -p "$LAB"
-    bd_head=$(git -C "$REPO" rev-parse HEAD)
+    # the repository's HEAD, or the commit a side is built at (O188)
+    bd_head=$(git -C "$REPO" rev-parse "${BUILD_AT:-HEAD}")
     if [ -d "$BUILD" ]; then
         git -C "$BUILD" checkout -q --detach "$bd_head" || die "the worktree could not move to $bd_head"
     else
@@ -844,12 +906,32 @@ bulk_arm() {
 round_pace() {
     rd=$1
     echo "== $(date -u +%FT%TZ) round $rd, the pace sweep"
-    rp_items="$SHARES ctl=ctl"
+    samplers_start "$rd"
+    if [ -n "$AB_ORDER" ]; then
+        # every item on each side in the round's order, then the control once, on the first side (O188)
+        for rp_round_side in $(round_sides "$rd"); do
+            side_use "$rp_round_side"
+            pace_items "$rd" "$SHARES" "$rp_round_side"
+        done
+        side_use "${AB_ORDER%% *}"
+        pace_items "$rd" "ctl=ctl" ""
+    else
+        pace_items "$rd" "$SHARES ctl=ctl" ""
+    fi
+    samplers_stop
+    round_figures "$rd"
+}
+
+# a round's items of the pace sweep, their order reversed by round, each arm's tag carrying a side's letter if one
+# is named (O188)
+pace_items() {
+    rd=$1; rp_items=$2; rp_side=$3
     # the order reversed by round, so no share always follows another
     if [ $((rd % 2)) -eq 0 ]; then rp_items=$(printf '%s\n' $rp_items | sed '1!G;h;$!d' | tr '\n' ' '); fi
-    samplers_start "$rd"
     for rp_item in $rp_items; do
         rp_tag=${rp_item%%=*}; rp_value=${rp_item#*=}
+        # its label's tag, with its side's letter for a run of sides (O188)
+        rp_lab=$rp_tag$rp_side
         case $rp_tag in
             ctl)
                 # every scan setting its default, and no scan
@@ -860,15 +942,15 @@ round_pace() {
                 # another client's cell beside a scan at the share, its middle window as long as a
                 # scan of the rows at that share takes
                 SCANS="link_share: $rp_value"
-                fresh_node "r$rd-pace-$rp_tag"
+                fresh_node "r$rd-pace-$rp_lab"
                 OTHER_DURING=$(share_secs "$rp_value")
-                other_arm "r$rd-pace-$rp_tag" "r$rd-pace-${rp_tag}scan" ;;
+                other_arm "r$rd-pace-$rp_lab" "r$rd-pace-${rp_tag}scan" ;;
             projected|filtered)
                 # every row read and encoded, almost nothing on the wire, scanned again and again
                 # for as long as a scan in rows takes at the share, so the cell has its seconds
                 SCANS="link_share: $rp_value"
-                fresh_node "r$rd-pace-$rp_tag"
-                arm "r$rd-pace-$rp_tag" "$rp_tag" resident "repeat=$(share_secs "$rp_value")" ;;
+                fresh_node "r$rd-pace-$rp_lab"
+                arm "r$rd-pace-$rp_lab" "$rp_tag" resident "repeat=$(share_secs "$rp_value")" ;;
             *)
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
@@ -904,29 +986,29 @@ round_pace() {
                 # a share of `cell` is the cell alone, a control under what the item moves
                 if [ "$rp_share" = cell ] && [ -n "$rp_bulk" ]; then
                     SCANS=""
-                    fresh_node "r$rd-pace-$rp_tag"
-                    bulk_arm "r$rd-pace-$rp_tag" "$rp_bulk" "$rp_sendcpu"
+                    fresh_node "r$rd-pace-$rp_lab"
+                    bulk_arm "r$rd-pace-$rp_lab" "$rp_bulk" "$rp_sendcpu"
                 elif [ "$rp_share" = cell ]; then
                     SCANS=""
-                    fresh_node "r$rd-pace-$rp_tag"
-                    [ -n "$rp_nodeslice" ] && node_slice "r$rd-pace-$rp_tag" "$rp_nodeslice"
-                    [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_tag"
-                    [ -n "$rp_alloc" ] && trace_start "r$rd-pace-$rp_tag" o180-alloc.bt alloc
-                    [ -n "$rp_steps" ] && trace_start "r$rd-pace-$rp_tag" o180-steps.bt steps
-                    [ -n "$rp_perf" ] && perf_start "r$rd-pace-$rp_tag"
-                    arm "r$rd-pace-$rp_tag" cell resident
+                    fresh_node "r$rd-pace-$rp_lab"
+                    [ -n "$rp_nodeslice" ] && node_slice "r$rd-pace-$rp_lab" "$rp_nodeslice"
+                    [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_lab"
+                    [ -n "$rp_alloc" ] && trace_start "r$rd-pace-$rp_lab" o180-alloc.bt alloc
+                    [ -n "$rp_steps" ] && trace_start "r$rd-pace-$rp_lab" o180-steps.bt steps
+                    [ -n "$rp_perf" ] && perf_start "r$rd-pace-$rp_lab"
+                    arm "r$rd-pace-$rp_lab" cell resident
                     [ -n "$rp_perf" ] && perf_stop
                     { [ -n "$rp_trace" ] || [ -n "$rp_alloc" ] || [ -n "$rp_steps" ]; } && trace_stop
                 else
                     SCANS="link_share: $rp_share"
-                    fresh_node "r$rd-pace-$rp_tag"
-                    [ -n "$rp_nodeslice" ] && node_slice "r$rd-pace-$rp_tag" "$rp_nodeslice"
-                    [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_tag"
-                    [ -n "$rp_alloc" ] && trace_start "r$rd-pace-$rp_tag" o180-alloc.bt alloc
-                    [ -n "$rp_steps" ] && trace_start "r$rd-pace-$rp_tag" o180-steps.bt steps
-                    [ -n "$rp_perf" ] && perf_start "r$rd-pace-$rp_tag"
+                    fresh_node "r$rd-pace-$rp_lab"
+                    [ -n "$rp_nodeslice" ] && node_slice "r$rd-pace-$rp_lab" "$rp_nodeslice"
+                    [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_lab"
+                    [ -n "$rp_alloc" ] && trace_start "r$rd-pace-$rp_lab" o180-alloc.bt alloc
+                    [ -n "$rp_steps" ] && trace_start "r$rd-pace-$rp_lab" o180-steps.bt steps
+                    [ -n "$rp_perf" ] && perf_start "r$rd-pace-$rp_lab"
                     # shellcheck disable=SC2086
-                    arm "r$rd-pace-$rp_tag" rows resident $rp_flags
+                    arm "r$rd-pace-$rp_lab" rows resident $rp_flags
                     [ -n "$rp_perf" ] && perf_stop
                     { [ -n "$rp_trace" ] || [ -n "$rp_alloc" ] || [ -n "$rp_steps" ]; } && trace_stop
                 fi
@@ -936,8 +1018,6 @@ round_pace() {
                 RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA=""; NETWORKING_EXTRA="" ;;
         esac
     done
-    samplers_stop
-    round_figures "$rd"
 }
 
 # the seconds a round's resident scan alone took, rounded up, or none before one ran
@@ -1020,6 +1100,12 @@ cmd_run() {
     {
         echo "commit $(git -C "$BUILD" rev-parse HEAD)"
         sha256sum "$BIN/m24-node" "$BIN/m24-exit"
+        # and each side's, its worktree's commit and programs (O188)
+        for rr_side in $AB_ORDER; do
+            rr_build=$(side_build "$rr_side")
+            echo "side $rr_side commit $(git -C "$rr_build" rev-parse HEAD)"
+            sha256sum "$rr_build/target/deploy/release/m24-node" "$rr_build/target/deploy/release/m24-exit"
+        done
         echo "node $NODE_HOST $NODE_ADDR:$PORT cores $CORES node_memory $NODE_MEMORY root $ROOT scans '${SCANS:-defaults}'"
         if [ -n "${PACE_ONLY:-}" ]; then
             echo "mode the pace sweep, shares $SHARES${OTHER_HOST:+, other client $OTHER_HOST cpus $OTHER_CPUS}"
@@ -1089,6 +1175,7 @@ cmd_start() {
         --setenv=SETTLE="$SETTLE" --setenv=NODE_MEMORY="$NODE_MEMORY" --setenv=CORES="$CORES" \
         --setenv=ROOT="$ROOT" --setenv=PORT="$PORT" --setenv=DRIVER_CPUS="$DRIVER_CPUS" --setenv=SAMPLER_CPU="$SAMPLER_CPU" \
         --setenv=PACE_ONLY="${PACE_ONLY:-}" --setenv=SHARES="$SHARES" --setenv=CONFIRM="${CONFIRM:-}" \
+        --setenv=AB_ORDER="$AB_ORDER" --setenv=AB_A="$AB_A" --setenv=AB_B="$AB_B" --setenv=AB_C="$AB_C" \
         --setenv=STREAMS_ONLY="${STREAMS_ONLY:-}" --setenv=AHEAD_ONLY="${AHEAD_ONLY:-}" --setenv=ONE_STREAM_ONLY="${ONE_STREAM_ONLY:-}" \
         --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=CONFIRM_BULK="$CONFIRM_BULK" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
         --setenv=NODE_HOST="$NODE_HOST" --setenv=STAGES="$STAGES" --setenv=STAGE_SAMPLE="$STAGE_SAMPLE" \
