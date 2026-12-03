@@ -381,3 +381,203 @@ async fn where_a_scans_cpu_lands() -> Result<(), TestError> {
     drop(client);
     Ok(())
 }
+
+/// An item of a size, one row in a partition of its own
+///
+/// # Arguments
+///
+/// * `id` - The item
+/// * `body` - The bytes of its body
+fn sized_item(id: u64, body: usize) -> Item {
+    Item {
+        id,
+        // truncation cannot happen: the remainder is under a hundred
+        #[allow(clippy::cast_possible_truncation)]
+        kind: (id % 100) as u32,
+        title: format!("item {id}"),
+        body: "i".repeat(body),
+    }
+}
+
+/// The time on its cpu of every thread of this process the node's executors run on, in
+/// nanoseconds: glommio names them `unnamed-` and a number, and a connection's writer runs on its
+/// shard's
+fn shards_cpu() -> u64 {
+    // the named threads' times, the shards' alone summed
+    threads_cpu()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("unnamed-"))
+        .map(|(_, nanos)| nanos)
+        .sum()
+}
+
+/// The most rows and bytes a page may ask for, the largest page a scan can take
+const MAX_PAGE: (u32, u32, u32) = (10_000, 4 << 20, 4 << 20);
+
+/// The ways O175's harness reads the table: in rows at the largest page, the control, and in
+/// partitions at a page's default bounds and at the largest
+const BODY_WAYS: [(&str, bool, Option<(u32, u32, u32)>); 3] = [
+    ("rows, max page", false, Some(MAX_PAGE)),
+    ("partitions, default page", true, None),
+    ("partitions, max page", true, Some(MAX_PAGE)),
+];
+
+/// Scan the table whole one way through the client, over its connection to the node, and say what the
+/// run cost the node, as one JSON line
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `labels` - The run's state, its rows' body size, its way and its number
+/// * `partitions` - Whether its pages are answered in partitions
+/// * `page` - The page's rows, answer bytes and work bytes it asks, or a page's default bounds
+/// * `count` - The rows the table holds
+async fn body_run(
+    client: &Shoal<ExecDbClient>,
+    pool: &ShoalPool<ExecDb>,
+    labels: (&str, usize, &str, usize),
+    partitions: bool,
+    page: Option<(u32, u32, u32)>,
+    count: u64,
+) -> Result<serde_json::Value, TestError> {
+    let (state, body, way, run) = labels;
+    // the scan as its way asks it
+    let ask = if partitions { ItemScan::new().partitions() } else { ItemScan::new() };
+    let before = walks(pool);
+    let cpu_before = shards_cpu();
+    let started = Instant::now();
+    let mut builder = client.scan(ask);
+    if let Some((rows, answer, work)) = page {
+        builder = builder.page(rows, answer, work);
+    }
+    let mut scan = builder.start().await?;
+    // every page taken, its rows counted
+    let mut read = 0u64;
+    while let Some(paged) = scan.next_page().await {
+        read += paged?.len() as u64;
+    }
+    let took = started.elapsed();
+    let cpu = shards_cpu().saturating_sub(cpu_before);
+    let after = walks(pool);
+    assert_eq!(read, count, "{state} {body} {way} handed out {read} rows");
+    // the client's count of the scan, and the scan class's own figures, the later less the earlier
+    let stats = scan.stats();
+    let (was, now) = (&before.scan, &after.scan);
+    let steps = |figures: &ScanFigures| figures.scan.captures.all.cpu_ns + figures.scan.encodes.all.cpu_ns;
+    let task_polls: [u64; 3] = [0, 1, 2].map(|at| now.polls.tasks.past[at] - was.polls.tasks.past[at]);
+    Ok(serde_json::json!({
+        "state": state,
+        "body_bytes": body,
+        "way": way,
+        "run": run,
+        "seconds": took.as_secs_f64(),
+        "rows": read,
+        "pages": stats.pages,
+        "bytes": stats.bytes,
+        "longest_frame": stats.longest_frame,
+        "shards_cpu_ns": cpu,
+        "steps_cpu_ns": steps(&after) - steps(&before),
+        "merge_cpu_ns": now.merge_cpu_ns - was.merge_cpu_ns,
+        "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+        "resident": now.resident - was.resident,
+        "reads": now.reads - was.reads,
+        "task_polls_past": task_polls,
+        "task_poll_longest_us": now.polls.tasks.longest_us,
+    }))
+}
+
+/// Wait until a scan of every row reads none of them from memory, once a node at the least memory
+/// budget has evicted what it archived
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+async fn until_archived(client: &Shoal<ExecDbClient>, pool: &ShoalPool<ExecDb>) -> Result<(), TestError> {
+    // a scan of rows counts what it took from memory, until nothing is
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let before = walks(pool);
+        let mut scan = client.scan(ItemScan::new()).start().await?;
+        while let Some(paged) = scan.next_page().await {
+            paged?;
+        }
+        if walks(pool).scan.resident == before.scan.resident {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "the items never left memory");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// What a page's body costs its node in partitions against in rows, a row in a partition of its own
+/// ([O175](../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)):
+/// unsorted items of a kibibyte, M24's shape, and of 64 bytes, each table scanned whole through the
+/// client in rows at the largest page, and in partitions at a page's default bounds and at the
+/// largest, resident and then archived. Each run's wall time, its pages and bytes, the node's shard
+/// thread's cpu, which its connection's writer runs on too, its pages' steps, merges and tasks, and
+/// its reads, three runs a way, a JSON line each. A measurement, not a check: run it on a quiet host
+/// in release, its storage on a filesystem that reads directly, its shard placed by the physical
+/// cores it keeps off. `SHOAL_O175_ROWS` sets the rows of each table (200,000), for a quick run
+///
+/// `SHOAL_O175_DIR=/optane/o175 SHOAL_O175_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_body_in_partitions_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a body in partitions costs, printed rather than judged"]
+async fn what_a_body_in_partitions_costs() -> Result<(), TestError> {
+    // the rows of each table, and the physical cores the shard keeps off: a taskset places only the
+    // client's threads
+    let count: u64 = std::env::var("SHOAL_O175_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(200_000);
+    let exclude: Vec<usize> = std::env::var("SHOAL_O175_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    for body in [1_000usize, 64] {
+        // a node of its own for each size, under the directory named or cargo's own
+        let temp_dir = match std::env::var("SHOAL_O175_DIR") {
+            Ok(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                tempfile::TempDir::new_in(dir)?
+            }
+            Err(_) => utils::test_dir(),
+        };
+        // one shard with room for every row resident
+        let mut conf = utils::build_single_shard_config(&temp_dir);
+        conf.resources.memory = 2 << 30;
+        conf.resources.exclude_cores.clone_from(&exclude);
+        let (client, pool) = start(conf.clone()).await?;
+        let rows: Vec<Item> = (0..count).map(|id| sized_item(id, body)).collect();
+        insert_items(&client, &rows).await?;
+        drop(rows);
+        let mut node = Some((client, pool));
+        for state in ["resident", "archived"] {
+            // archived: a start that compacts its logs, then one at the least budget, which evicts
+            // every row it archived
+            if state == "archived" {
+                let (client, pool) = node.take().expect("a node");
+                pool.exit()?;
+                drop(client);
+                let (client, pool) = start(conf.clone()).await?;
+                pool.exit()?;
+                drop(client);
+                conf.resources.memory = 1;
+                let (client, pool) = start(conf.clone()).await?;
+                until_archived(&client, &pool).await?;
+                node = Some((client, pool));
+            }
+            let (client, pool) = node.as_ref().expect("a node");
+            for (way, partitions, page) in BODY_WAYS {
+                for run in 0..3 {
+                    let line = body_run(client, pool, (state, body, way, run), partitions, page, count).await?;
+                    println!("{line}");
+                }
+            }
+        }
+        let (client, pool) = node.take().expect("a node");
+        pool.exit()?;
+        drop(client);
+    }
+    Ok(())
+}

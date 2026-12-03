@@ -2185,6 +2185,13 @@ cargo test -p shoal-core --lib -- a_capture_ahead_answers_only_the_walk_it_was_t
 OUT=../shoal-benchmarks/shoal-spike-scan/results/o174/inproc-diag sh target/lab/o174-ab/inproc.sh
 python3 -I shoal-spike-scan/results/o174/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o174/inproc > shoal-spike-scan/results/o174/inproc-report.md
 python3 -I shoal-spike-scan/results/o174/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o174/inproc-diag > shoal-spike-scan/results/o174/inproc-diag-report.md
+# O175 (2026-12-03): a page's body in partitions with no allocation a partition, cut into frames in linear time. Its
+# harness came first: unsorted items of a kibibyte and of 64 bytes, one a partition, scanned whole through the client in
+# rows at the largest page and in partitions at the default and the largest, resident and archived, a JSON line a run
+# with the shard thread's cpu (its connection's writer's too); the predictions are
+# shoal-spike-scan/results/o175/predictions.md. `SHOAL_O175_ROWS` sets each table's rows (200,000; 20,000 for a debug run)
+SHOAL_O175_DIR=/optane/o175 SHOAL_O175_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test scan_cpu -- --ignored --nocapture --exact what_a_body_in_partitions_costs
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row
