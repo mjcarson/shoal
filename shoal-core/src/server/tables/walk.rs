@@ -56,6 +56,7 @@ pub mod listing;
 pub mod ordered;
 mod reads;
 pub mod rows;
+pub mod spec;
 
 pub use reads::{READS_IN_FLIGHT, RUN_GAP, RUN_SPAN};
 pub use body::PartitionBody;

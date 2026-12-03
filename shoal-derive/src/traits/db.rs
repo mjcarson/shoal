@@ -487,7 +487,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         }
         quote! {
             #table_names_ident::#variant_ident => {
-                ::shoal::shared::queries::ScanSpec::<#variant_ident>::read(spec).map(|spec| spec.is_plain())
+                ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec).map(|spec| spec.is_plain())
             }
         }
     });
@@ -516,7 +516,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         });
         quote! {
             #table_names_ident::#variant_ident => Box::pin(async move {
-                let spec = ::shoal::shared::queries::ScanSpec::<#variant_ident>::read(spec)
+                let spec = ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec)
                     .map_err(|why| ::shoal::server::ServerError::GlommioGeneric(why.into()))?;
                 match spec.projection {
                     #(#projection_arms)*
@@ -543,7 +543,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         }
         quote! {
             #table_names_ident::#variant_ident => {
-                ::shoal::shared::queries::ScanSpec::<#variant_ident>::read(spec).map(|spec| spec.is_projected())
+                ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec).map(|spec| spec.is_projected())
             }
         }
     });
@@ -573,7 +573,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         }
         quote! {
             #table_names_ident::#variant_ident => Box::pin(async move {
-                let spec = ::shoal::shared::queries::ScanSpec::<#variant_ident>::read(spec)
+                let spec = ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec)
                     .map_err(|why| ::shoal::server::ServerError::GlommioGeneric(why.into()))?;
                 ::shoal::server::tables::walk::aggregate::fold::<#variant_ident>(&spec, partitions, body, steps).await
             }),

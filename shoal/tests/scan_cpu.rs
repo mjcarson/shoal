@@ -29,7 +29,9 @@ pub struct Item {
     /// One of a hundred kinds, which a scan can filter on and an aggregate sum
     #[shoal(filter, aggregate)]
     pub kind: u32,
-    /// Its title
+    /// Its title, which a scan can filter on
+    /// ([O176](../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    #[shoal(filter)]
     pub title: String,
     /// Some bytes, so a row has a size
     pub body: String,
@@ -579,5 +581,176 @@ async fn what_a_body_in_partitions_costs() -> Result<(), TestError> {
         pool.exit()?;
         drop(client);
     }
+    Ok(())
+}
+
+/// The kind every filter of O176's harness keeps, one in a hundred
+const SPEC_KIND: u32 = 7;
+
+/// The ways O176's harness reads the table, each in rows at a page's default bounds or as an aggregate:
+/// the titles its filter names beside its kind, if it names a filter
+const SPEC_WAYS: [(&str, Option<usize>, bool); 5] = [
+    ("no filter", None, false),
+    ("one kind", Some(0), false),
+    ("one kind, 300 titles", Some(300), false),
+    ("one kind, 3,000 titles", Some(3_000), false),
+    ("aggregate, one kind, 3,000 titles", Some(3_000), true),
+];
+
+/// A filter of one kind and some titles: the titles of the kind's first items the table holds, then
+/// titles past the table's last item, which match nothing
+///
+/// # Arguments
+///
+/// * `titles` - How many titles it names, none for the kind alone
+/// * `count` - The rows the table holds
+fn spec_filter(titles: usize, count: u64) -> ItemFilter {
+    // the kind's items in id order, then ids the table never held
+    let held = (u64::from(SPEC_KIND)..count).step_by(100);
+    let named: Vec<String> = held
+        .chain(count..)
+        .take(titles)
+        .map(|id| format!("item {id}"))
+        .collect();
+    ItemFilter {
+        kind: Some(vec![SPEC_KIND]),
+        title: (titles > 0).then_some(named),
+    }
+}
+
+/// Scan the table whole one of O176's ways through the client, over its connection to the node, and
+/// say what the run cost the node, as one JSON line
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `labels` - The run's way and its number
+/// * `filter` - The scan's filter, if it names one
+/// * `aggregate` - Whether the scan is a sum of its rows' kinds rather than its rows
+/// * `kept` - The rows the way keeps
+async fn spec_run(
+    client: &Shoal<ExecDbClient>,
+    pool: &ShoalPool<ExecDb>,
+    labels: (&str, usize),
+    filter: Option<ItemFilter>,
+    aggregate: bool,
+    kept: u64,
+) -> Result<serde_json::Value, TestError> {
+    let (way, run) = labels;
+    // the scan as its way asks it
+    let ask = match filter {
+        Some(filter) => ItemScan::new().filters(filter),
+        None => ItemScan::new(),
+    };
+    let before = walks(pool);
+    let cpu_before = shards_cpu();
+    let started = Instant::now();
+    // every row the way keeps, handed out a page at a time or folded into a sum
+    let read = if aggregate {
+        let asked = shoal::aggregates::Aggregates::new().sum(ItemAggregate::Kind);
+        let mut running = client.aggregate(ask, asked).start().await?;
+        running.total().await?.rows
+    } else {
+        let mut scan = client.scan(ask).start().await?;
+        let mut read = 0u64;
+        while let Some(paged) = scan.next_page().await {
+            read += paged?.len() as u64;
+        }
+        read
+    };
+    let took = started.elapsed();
+    let cpu = shards_cpu().saturating_sub(cpu_before);
+    let after = walks(pool);
+    assert_eq!(read, kept, "{way} kept {read} rows");
+    // the scan class's own figures, the later less the earlier
+    let (was, now) = (&before.scan, &after.scan);
+    let steps = |figures: &ScanFigures| figures.scan.captures.all.cpu_ns + figures.scan.encodes.all.cpu_ns;
+    let task_polls: [u64; 3] = [0, 1, 2].map(|at| now.polls.tasks.past[at] - was.polls.tasks.past[at]);
+    // the pages the node answered, and the specs they read, which the node's figures carry beside its
+    // classes
+    let pages = after.client.answered - before.client.answered;
+    let specs = after.specs_read - before.specs_read;
+    let spec_bytes = after.spec_bytes_read - before.spec_bytes_read;
+    Ok(serde_json::json!({
+        "way": way,
+        "run": run,
+        "seconds": took.as_secs_f64(),
+        "rows": read,
+        "pages": pages,
+        "refused": after.client.refused - before.client.refused,
+        "walks": now.pages - was.pages,
+        "specs_read": specs,
+        "spec_bytes_read": spec_bytes,
+        "spec_bytes": spec_bytes.checked_div(specs).unwrap_or(0),
+        "shards_cpu_ns": cpu,
+        "steps_cpu_ns": steps(&after) - steps(&before),
+        "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+        "resident": now.resident - was.resident,
+        "reads": now.reads - was.reads,
+        "task_polls_past": task_polls,
+        "task_poll_longest_us": now.polls.tasks.longest_us,
+    }))
+}
+
+/// What a scan's spec costs its node when its pages read it again for every tablet
+/// ([O176](../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet)):
+/// unsorted items of 64 bytes, one a partition, across every tablet of one shard, scanned whole through
+/// the client in rows at a page's default bounds with no filter, with one kind in a hundred, and with
+/// that kind and 300 and 3,000 titles beside it, the last about 60 KiB of spec, and as a sum under the
+/// largest filter. Every row is resident: a spec's reads are the same wherever the rows lie. Each run's
+/// wall time, its pages, the specs its node read and their bytes, the node's shard thread's cpu, its
+/// pages' steps and tasks, three runs a way, a JSON line each. A measurement, not a check: run it on a
+/// quiet host in release, its shard placed by the physical cores it keeps off. `SHOAL_O176_ROWS` sets
+/// the table's rows (200,000), for a quick run
+///
+/// `SHOAL_O176_DIR=/optane/o176 SHOAL_O176_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_spec_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a scan's spec costs, printed rather than judged"]
+async fn what_a_spec_costs() -> Result<(), TestError> {
+    // the table's rows, and the physical cores the shard keeps off: a taskset places only the client's
+    // threads
+    let count: u64 = std::env::var("SHOAL_O176_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(200_000);
+    let exclude: Vec<usize> = std::env::var("SHOAL_O176_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    // a node of its own, under the directory named or cargo's own
+    let temp_dir = match std::env::var("SHOAL_O176_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // one shard with room for every row resident
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.resources.memory = 2 << 30;
+    conf.resources.exclude_cores.clone_from(&exclude);
+    let (client, pool) = start(conf).await?;
+    let rows: Vec<Item> = (0..count).map(|id| sized_item(id, 64)).collect();
+    insert_items(&client, &rows).await?;
+    for (way, titles, aggregate) in SPEC_WAYS {
+        // the rows the way keeps: its kind's, and of them those its titles name
+        let filter = titles.map(|titles| spec_filter(titles, count));
+        let kept = rows
+            .iter()
+            .filter(|row| match &filter {
+                None => true,
+                Some(filter) => {
+                    filter.kind.as_ref().is_none_or(|kinds| kinds.contains(&row.kind))
+                        && filter.title.as_ref().is_none_or(|titles| titles.contains(&row.title))
+                }
+            })
+            .count() as u64;
+        for run in 0..3 {
+            let line = spec_run(&client, &pool, (way, run), filter.clone(), aggregate, kept).await?;
+            println!("{line}");
+        }
+    }
+    pool.exit()?;
+    drop(client);
     Ok(())
 }

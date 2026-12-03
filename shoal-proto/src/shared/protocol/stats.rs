@@ -2141,6 +2141,12 @@ pub struct ScanFigures {
     pub validated: u64,
     /// The bytes of those records, each validation's counted (O173)
     pub validated_bytes: u64,
+    /// The scan specs read since the node started, every shard's summed: each a validation and a
+    /// deserialization of the filter and projection a page carried
+    /// ([O176](../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+    pub specs_read: u64,
+    /// The bytes of those specs, each read's counted (O176)
+    pub spec_bytes_read: u64,
 }
 
 /// The pages of clients' scans a node answered, which its figures carry beside its walk classes
@@ -2301,6 +2307,9 @@ impl ScanFigures {
         // and the records each shard validated on its walks' path, its own (O173)
         self.validated += other.validated;
         self.validated_bytes += other.validated_bytes;
+        // and the specs each shard's pages read, its own (O176)
+        self.specs_read += other.specs_read;
+        self.spec_bytes_read += other.spec_bytes_read;
     }
 
     /// Whether the node walked nothing and its scans read nothing

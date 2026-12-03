@@ -2199,6 +2199,13 @@ cargo test -p shoal-core --lib -- a_bodys_range_allocates_nothing_a_partition a_
 # target/lab/o175-ab/wt-before and wt-after, four rounds a side by target/lab/o175-ab/inproc.sh (kept beside its runs in
 # ../shoal-benchmarks), europa's tmdb node stopped and never reef.service; then side by side
 python3 -I shoal-spike-scan/results/o175/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o175/inproc > shoal-spike-scan/results/o175/inproc-report.md
+# O176 (2026-12-03): a scan's spec read once a page and carried typed into its task, and sent uncopied. Its harness
+# came first: 200,000 64 B items over every tablet of one shard, scanned whole in rows at a page's default bounds with
+# no filter, one kind, that kind and 300 and 3,000 titles, and as a sum under the largest, a JSON line a run with the
+# specs its node read (`ScanFigures::specs_read`); the predictions are shoal-spike-scan/results/o176/predictions.md.
+# `SHOAL_O176_ROWS` sets the table's rows (200,000; 20,000 for a debug run)
+SHOAL_O176_DIR=/optane/o176 SHOAL_O176_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test scan_cpu -- --ignored --nocapture --exact what_a_spec_costs
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

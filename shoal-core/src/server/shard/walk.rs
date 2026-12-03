@@ -1480,6 +1480,12 @@ impl Walks {
         let (validated, validated_bytes) = crate::server::tables::walk_validated();
         figures.validated = validated;
         figures.validated_bytes = validated_bytes;
+        // and the scan specs its admissions and its pages' tasks read, which this shard's thread
+        // counted
+        // ([O176](../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
+        let (specs_read, spec_bytes_read) = crate::server::tables::walk::spec::specs_read();
+        figures.specs_read = specs_read;
+        figures.spec_bytes_read = spec_bytes_read;
         figures
     }
 
