@@ -51,7 +51,10 @@ const LOOKUP_READS_IN_FLIGHT: usize = 32;
 /// A walk page's view copies the delta's entries in its range on its shard's loop, and a buffer
 /// kept from an earlier scan takes them without asking the allocator
 /// ([O154](../../../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop)).
-const DELTA_POOL_BUFFERS: usize = 8;
+/// A capture step that takes a scan page's next tablets ahead of their walks makes a view of each and
+/// keeps them all, so a thread keeps one more for each of them
+/// ([O174](../../../../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)).
+const DELTA_POOL_BUFFERS: usize = 8 + crate::server::shard::walk::AHEAD_TABLETS;
 
 /// The most entries a kept delta copy holds room for; a larger one is let go when its scan ends
 const DELTA_POOL_ENTRIES: usize = 256;

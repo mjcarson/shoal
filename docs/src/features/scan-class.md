@@ -158,6 +158,14 @@ would rebuild the walk ahead of X16's baseline and X17's measurements.
 - **A scan page waiting for its capture counts against the scan class**, so the queue is bounded by
   `scans.pages_in_flight` a shard.
 - **An empty second inbox costs one length check a message.**
+- **A capture step takes its page's next tablets ahead of their walks only within an encode step's
+  bound** ([O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)):
+  no tablet once the step has held its loop 50 µs, none its table's counts call large, at most sixteen.
+  Such a tablet's copy is still read at its capture, and its walk reads it, on its own message in the
+  main inbox, only while that copy is the one the walk's admission finds (its group, its installs, an
+  applied index no lower); anything else lets it go and the walk waits here for a capture of its own.
+- **A tablet taken ahead never outlives its page**: its page's end, its shard's stop and its page passing
+  it each let it go.
 
 ## Performance
 

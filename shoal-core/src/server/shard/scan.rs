@@ -747,6 +747,9 @@ pub struct Scanned {
     /// entries, which no walk counts; none for any other page
     /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
     pub ordered: Option<Box<OrderedCounts>>,
+    /// The page's number on its shard, whose tablets captured ahead of their walks are let go with it
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    pub page: u64,
 }
 
 /// What an ordered page's task counted of itself, which its shard's loop adds to its scan class's figures
@@ -926,6 +929,10 @@ struct PageTask<D: ShoalDatabase> {
     /// What an ordered page counted of itself, set once it read its tablet's index, posted to its shard's
     /// loop as its task ends ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
     ordered: Option<Box<OrderedCounts>>,
+    /// The page's number on its shard, which its walks name it by, so a tablet its capture step took ahead
+    /// of its walk is found again
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    id: u64,
 }
 
 /// What reading one of a page's tablets came to
@@ -1405,6 +1412,31 @@ impl<D: ShoalDatabase> PageTask<D> {
             .binary_search_by_key(&tablet, |(judged, _, _)| *judged)
             .ok()
             .map(|at| self.copies[at].1)
+    }
+
+    /// The tablets of this page after one, ascending, each with the floor it is read at or past (zero for
+    /// none), that the capture step of that one's first walk may take ahead of their walks: at most
+    /// [`AHEAD_TABLETS`](super::walk::AHEAD_TABLETS), and none from the first a page before left part way,
+    /// whose walk goes on from its cursor; none for an ordered page, which reads one tablet
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet whose first walk is asked
+    fn ahead_of(&self, tablet: u16) -> Option<Box<[(u16, u64)]>> {
+        if self.ask.ordered.is_some() {
+            return None;
+        }
+        // the page's tablets that hold something, past this one, until one with a cursor
+        let past = self.read.partition_point(|read| *read <= tablet);
+        let next: Box<[(u16, u64)]> = self.read[past..]
+            .iter()
+            .copied()
+            .take_while(|next| self.ask.cursor_of(*next).is_none())
+            .take(super::walk::AHEAD_TABLETS)
+            .map(|next| (next, self.need_of(next).unwrap_or(0)))
+            .collect();
+        (!next.is_empty()).then_some(next)
     }
 
     /// The index a cluster's tablet is read at or past, its group's boundary at the page's admission,
@@ -2123,6 +2155,10 @@ impl<D: ShoalDatabase> PageTask<D> {
         // reads nothing, shared rather than copied (O181)
         let read = &self.read;
         let then = self.then.get_or_insert_with(|| Arc::from(read.as_slice())).clone();
+        // a tablet's first walk offers its capture step the page's tablets after it, to take ahead of
+        // their walks (O174)
+        let first = ask.after.is_none() && resume.is_none() && keys.is_none() && left.is_none();
+        let ahead = first.then(|| self.ahead_of(tablet)).flatten();
         // asked of this loop as a walk's page of the tablet alone, a scan's, admitted with this one
         let (reply, answer) = kanal::bounded(1);
         let call = WalkCall {
@@ -2135,6 +2171,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             resume,
             keys,
             then: Some(then),
+            page: Some(self.id),
+            ahead,
         };
         if self.loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
             return Err(stop(
@@ -2613,9 +2651,12 @@ where
             shard: self.shard_id,
             cpu: self.walks.cpu(),
             ordered: None,
+            // its own number, which its walks name it by (O174)
+            id: self.walks.page_number(),
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();
+        let page = task.id;
         let (reply, watch) = (call.reply, call.progress);
         let (principal, scan) = (call.principal.clone(), call.scan);
         let spawned = glommio::spawn_local_into(
@@ -2633,6 +2674,7 @@ where
                         scan,
                         holds,
                         ordered,
+                        page,
                     })))
                     .await;
             },
@@ -3054,6 +3096,8 @@ where
     /// * `scanned` - The page, as its task left it
     #[instrument(name = "Shard::handle_scanned", skip_all)]
     pub(super) fn handle_scanned(&mut self, scanned: Scanned) {
+        // the tablets it captured ahead of their walks and never asked go first, whatever it came to (O174)
+        self.walks.drop_ahead(scanned.page);
         self.walks.pages = self.walks.pages.saturating_sub(1);
         // what its task spent on this shard's cpu, whatever the page came to (F157), and how long its
         // polls held it (item 375)

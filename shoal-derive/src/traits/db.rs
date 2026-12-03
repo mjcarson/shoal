@@ -587,6 +587,14 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#variant_ident => self.#field_ident.tablet_holds(tablet),
         }
     });
+    // build our tablet counts arms, what a table holds of a tablet from its counts (O174)
+    let tablet_counts_arms = schema.tables.iter().map(|table| {
+        let field_ident = &table.access;
+        let variant_ident = &table.row;
+        quote! {
+            #table_names_ident::#variant_ident => self.#field_ident.tablet_counts(tablet),
+        }
+    });
     // build our encode tablet arms, an encode step of a table's planned partitions (F137)
     let encode_tablet_arms = schema.tables.iter().map(|table| {
         let field_ident = &table.access;
@@ -1073,6 +1081,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             fn tablet_holds(&self, table: Self::TableNames, tablet: u16) -> bool {
                 match table {
                     #(#tablet_holds_arms)*
+                }
+            }
+
+            /// What a table holds of a tablet, resident and archived, from its counts (O174)
+            fn tablet_counts(&self, table: Self::TableNames, tablet: u16) -> ::shoal::server::tables::walk::TabletCounts {
+                match table {
+                    #(#tablet_counts_arms)*
                 }
             }
 

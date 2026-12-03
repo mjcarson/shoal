@@ -2830,6 +2830,22 @@ where
             || self.storage.archive_holds_tablet(tablet)
     }
 
+    /// What this table holds of a tablet from the counts it keeps: its own map's resident partitions,
+    /// and its archive map's count of the tablet's partitions
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn tablet_counts(&self, tablet: u16) -> crate::server::tables::walk::TabletCounts {
+        // each count read where it is kept, nothing looked up
+        crate::server::tables::walk::TabletCounts {
+            resident: self.partitions.tablet_map(tablet).map_or(0, |map| map.len()),
+            archived: self.storage.archive_tablet_partitions(tablet),
+        }
+    }
+
     /// Drop every resident partition of some tablets, whatever generation it is stamped with
     ///
     /// What a snapshot install ends with on a persistent table: the archives now hold the

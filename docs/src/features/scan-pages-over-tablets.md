@@ -43,7 +43,11 @@ not host it.
 The page is admitted on its shard's loop and read by one task in the scan queue. The task asks its
 own loop for each tablet in turn, as a walk's page of that tablet alone, a scan's: from the tablet's
 cursor or its start, bounded by the rows and bytes the page has left. So each tablet is captured from
-the loop's second inbox, encoded in steps and read in waves exactly as a walk's page of it is. ~~A walk
+the loop's second inbox, encoded in steps and read in waves exactly as a walk's page of it is. Since
+[O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)
+a tablet's capture step also captures up to sixteen of the page's next small tablets ahead of their
+walks, each kept on its shard; the walk that asks for one starts its reads on its own message, with
+no step of the second inbox, while it is still what that walk would capture. ~~A walk
 that stops with more of its tablet to read ends the page there.~~ Since
 [item 429](../appendix/resolved/sub-walks-to-the-pages-bound.md) a walk that stopped at a bound of its own
 reads the tablet on. That means its partitions (counted against the page's rows), its bytes or its draw,
@@ -133,7 +137,10 @@ its bytes by the last one. The step after this one cuts a sorted partition too l
 
 **One capture over a whole range of tablets.** A page's capture on the loop is bounded by its
 tablet's resident keys; a capture over many tablets would hold the loop for all of them at once, which
-is what [item 353](../appendix/resolved/capture-allocations.md) spent three rounds removing.
+is what [item 353](../appendix/resolved/capture-allocations.md) spent three rounds removing. O174's
+step of several small tablets keeps that rule: each is still a capture of its own tablet, the run
+takes only tablets its table's counts call small, and none once the step has held its loop an encode
+step's 50 µs.
 
 **Forwarding a tablet to its executor.** A page that read tablets on two executors would have two
 positions, and its answer no single `reached`. A refusal the client routes by keeps a page one copy's
@@ -153,8 +160,13 @@ reads. Giving the excess back after each tablet keeps one budget honest instead 
   paced one ends itself after a second of waiting for its device.
 - **A page reads one tablet at a time.** Its reads within a tablet are in flight together
   ([F125](page-reads-in-runs.md)); tablets are not.
-- **Each tablet read is a capture step of the loop's second inbox**, as a walk's page of it is, so a
-  table of many small tablets takes a step a tablet.
+- ~~**Each tablet read is a capture step of the loop's second inbox**, as a walk's page of it is, so a
+  table of many small tablets takes a step a tablet.~~ Since
+  [O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)
+  a capture step takes up to sixteen of a page's next small tablets ahead of their walks, so a table of
+  many small tablets takes a capture step for every seventeen. Each resident tablet still takes an encode
+  step of its own
+  ([O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions)).
 - **A tablet emptied by deletes is read until a merge rewrites it**, since its counts still hold its
   dead partitions.
 - **No page reads a cluster's tablets yet.** A cluster node's tablets are refused or read as its map
@@ -198,6 +210,12 @@ measured a scan's rate and its cost beside the foreground
 | `a_scan_page_is_one_page_of_its_class` | the same | A page is counted by its tablets, or takes a driver's admission, or keeps its place once answered |
 | `a_page_keeps_no_draw_past_what_it_holds` | the same | A tablet's draw is kept past what its page holds, so a page of many tablets is shed by its own draws |
 | `a_permit_shrunk_gives_back_what_it_no_longer_holds` | `shoal-core`, `budget.rs` | A shrunk permit keeps its bytes, or gives them back twice |
+| `small_tablets_are_captured_several_to_a_step` | `shoal`, `scan_pages.rs` | O174: a page's small tablets take a capture step each again, or one taken ahead hands a row out twice, out of order or not at all, resident or archived, in partitions, rows or a count |
+| `a_page_leaves_no_capture_ahead_once_answered`, `a_cancelled_page_leaves_no_capture_ahead` (`scan_frames.rs`) | `shoal`, `scan_pages.rs` | O174: a tablet taken ahead is kept on its shard past its page's answer or its cancel |
+| `a_refused_tablet_is_never_captured_ahead` | `shoal`, `scan_pages.rs` | O174: a tablet a refusal names is taken ahead, using up a check its walk's refusal counts on, or a refused tablet's rows are handed out |
+| `a_capture_ahead_answers_only_the_walk_it_was_taken_for` | `shoal-core`, `shard/walk.rs` | O174: a tablet taken ahead answers a walk of another kind, floor or bound, or a copy installed, moved or behind since its capture |
+| `a_lowered_page_ends_at_its_lower_bound_and_is_never_raised` | `shoal-core`, `tables/walk/reads.rs` | O174: a tablet taken ahead is read past the bounds its walk asks, or raised past what its capture took |
+| `a_warmed_run_of_small_captures_allocates_nothing` | `shoal-core`, `tables/walk.rs` | O174: a step's run of small captures asks the allocator for deques on the loop, or an empty capture takes a kept one |
 
 ## Related
 
@@ -207,3 +225,5 @@ measured a scan's rate and its cost beside the foreground
 - [F116](scan-admission.md), [F117](scan-class.md) and [F118](scan-budget.md), the class, its second
   inbox and its budget
 - [F132](whole-partitions-in-answers.md), the body a page's partitions are written as
+- [O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything),
+  a page's small tablets captured several to a step

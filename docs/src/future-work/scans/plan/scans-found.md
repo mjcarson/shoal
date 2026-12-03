@@ -780,10 +780,21 @@ nodes:
   - id: "O174"
     title: "O174 A loop round trip for every tablet of a page"
     optional: true
+    status: in-progress
     docs: ["../../../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything"]
     description:
       why: "A scan's page reads each tablet as a walk page of its own, a round trip of its shard's loop, so beside a busy foreground a thinly spread table takes pages of a few rows."
-      what: "A page plans several small tablets in one capture, as an encode step takes several small partitions, so a sparse table's page takes fewer of its loop's round trips."
+      what: "A capture step of a page's tablet also captures up to 16 of its next small tablets, kept on the shard, so each of their walks starts its reads with no step of the loop's second inbox."
+      details: "Decided with the user (2026-12-02): captures only, measured in process on europa as O173 and O186 were, and applied only by a rule set before either side runs. A resident tablet still takes its encode step, so a resident sparse table gains about two times on a busy loop where an archived one gains up to the run; encoding a small tablet's partitions in its capture step is filed apart as O205, with the measured split."
+    acceptance:
+      - integration: { text: "A scan of many small tablets, resident and archived, in partitions, in rows and as a count, hands out every row once in key order, and takes at most a quarter as many capture steps as tablets it reads", test: "shoal/tests/scan_pages.rs::small_tablets_are_captured_several_to_a_step" }
+      - integration: { text: "Every tablet captured ahead is read or dropped once its page is answered (ahead equals ahead_read plus ahead_dropped), a page that ended at its rows on its first tablet or was abandoned included", test: "shoal/tests/scan_pages.rs::a_page_leaves_no_capture_ahead_once_answered" }
+      - integration: { text: "A tablet a walk refusal names is never captured ahead, and is refused by name while the page goes on as before", test: "shoal/tests/scan_pages.rs::a_refused_tablet_is_never_captured_ahead" }
+      - unit: { text: "A capture ahead is used only while its copy (group, installs, boundary), its floor and its kind still match the walk that asks it, and is dropped otherwise" }
+      - unit: { text: "A captured page's bounds are only ever lowered, and a page lowered to a smaller limit ends at it" }
+      - unit: { text: "A warmed run of AHEAD_TABLETS small captures allocates nothing on the loop, and a capture with no resident partition takes no kept deque" }
+      - performance: { text: "In process, an archived scan of a sparse table beside a busy loop is faster than the commit before, the ranges disjoint (sparse-scan-seconds-archived-busy)" }
+      - performance: { text: "The same scans on an idle loop are no slower than the commit before beyond their ranges, and the foreground's get p99 and the capture steps past 100 µs on their own cpu are no worse (sparse-scan-seconds-archived-idle)" }
   - id: "O175"
     title: "O175 A body in partitions allocates twice a partition"
     optional: true
@@ -1270,6 +1281,15 @@ nodes:
       why: "An aggregate's page answers no body, yet each of its walks is sized by `read_chunk`, the fewer of its 1 MiB answer bound and its work left, and a walk that meets that bound ends its page with three quarters of its 4 MiB of work left (item 479)."
       what: "An aggregate's walk is sized by the work its page has left, its draw from the scan budget judged apart, so its page ends at its work and takes fewer walks of a tablet."
       details: "Found by O186's plan (2026-12-02), and filed apart from it as decided with the user. O186's A/B then showed what the bound costs past a walk: once its walks met their bytes before their limit, an archived count took 14 pages a run against 4, each ended full at its answer bound (I479). The tradeoff: a walk's draw is sized by the same `read_chunk`, so a walk sized by its work would draw up to 4 MiB of a shard's default 8 MiB scan budget, two aggregate pages in flight holding all of it. The draw would need sizing apart from the walk's byte bound, or a page of small partitions would shed other scans."
+  - id: "O205"
+    title: "O205 A capture step encodes its small tablets' planned partitions"
+    optional: true
+    needs: ["O174"]
+    docs: ["../../../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions"]
+    description:
+      why: "With O174 a sparse resident table's tablets share their capture steps, but each still takes an encode step of the loop's second inbox for its few planned partitions, one every 10 ms beside a busy foreground."
+      what: "A capture step encodes a small tablet's planned partitions within an encode step's bounds, so a sparse resident table's tablets take a step several at a time as an archived one's do."
+      details: "Filed from O174's plan (2026-12-02), as decided with the user: O174 takes captures only, and this half is decided on its measured split. The answers would wait in the page's `encoded` as F137's do, and the page's draw would have to count them from its capture, which holds nothing of a planned page's today."
 ---
 # Found on the way, any time
 

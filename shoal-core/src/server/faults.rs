@@ -702,6 +702,30 @@ pub fn walk_tablet_refused(table: u64, tablet: u16) -> Option<crate::shared::pro
     }
 }
 
+/// Whether a test refuses any walk page of a tablet, without counting a check of its copy as
+/// [`walk_tablet_refused`] does
+///
+/// A capture step takes no tablet a test refuses ahead of its walk: its check would use up a count the
+/// test made for the checks a walk read makes, and the walk that asks for it later meets the refusal
+/// where it would have
+/// ([O174](../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)).
+///
+/// # Arguments
+///
+/// * `table` - The table, by its identity
+/// * `tablet` - The tablet
+#[must_use]
+pub fn walk_tablet_faulted(table: u64, tablet: u16) -> bool {
+    // nothing refused: one load
+    if !WALK_TABLETS_REFUSED_ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let entries = WALK_TABLETS_REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    entries
+        .iter()
+        .any(|(held_table, held_tablet, _, _, _)| (*held_table, *held_tablet) == (table, tablet))
+}
+
 /// Whether any table's partition reads are held, so the check costs one load until a test holds one
 static PARTITION_READS_HELD_ANY: AtomicBool = AtomicBool::new(false);
 
@@ -1178,6 +1202,32 @@ pub fn fix_encode_copy_time(time: Option<std::time::Duration>) {
 pub fn encode_copy_time() -> Option<std::time::Duration> {
     // nothing said: one load
     let nanos = ENCODE_COPY_NANOS.load(Ordering::Acquire);
+    (nanos > 0).then(|| std::time::Duration::from_nanos(nanos))
+}
+
+/// How long a test says a capture step may hold its loop before it takes no more tablets ahead of their
+/// walks, in nanoseconds; zero for the engine's own `AHEAD_TIME`
+static AHEAD_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Say how long a capture step may hold its loop before it takes no more tablets ahead of their walks,
+/// as a test's build speed would otherwise decide how many a step takes, or none to go back to the
+/// engine's
+/// ([O174](../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+///
+/// # Arguments
+///
+/// * `time` - How long a capture step may take tablets ahead, none for the engine's own
+pub fn fix_ahead_time(time: Option<std::time::Duration>) {
+    // a time said is at least a nanosecond, so none stays zero
+    let nanos = time.map_or(0, |time| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX).max(1));
+    AHEAD_NANOS.store(nanos, Ordering::Release);
+}
+
+/// How long a test says a capture step may take tablets ahead of their walks, if it says
+#[must_use]
+pub fn ahead_time() -> Option<std::time::Duration> {
+    // nothing said: one load
+    let nanos = AHEAD_NANOS.load(Ordering::Acquire);
     (nanos > 0).then(|| std::time::Duration::from_nanos(nanos))
 }
 

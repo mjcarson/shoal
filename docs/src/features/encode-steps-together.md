@@ -164,3 +164,7 @@ steps; [F130](loop-steps-by-kind.md), which counts them; [F136](capture-allocate
 beside it; [item 347](../appendix/resolved/encode-steps-by-rows.md),
 [item 350](../appendix/resolved/encode-copy-deadline.md) and
 [item 372](../appendix/resolved/encode-cost-relearned.md), whose rules it keeps.
+[O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)
+took a page's small tablets several to a capture step as this takes small partitions several to an encode
+step, its bound this step's; [O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions)
+would take their encode steps into that capture.

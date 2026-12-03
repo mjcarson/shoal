@@ -1388,6 +1388,19 @@ pub trait StorageSupport: Sized {
         false
     }
 
+    /// How many partitions this engine's archives count on a tablet, from counters it keeps and never
+    /// from its index: what a capture step judges a tablet small enough to take ahead of its walk by
+    /// ([O174](../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)).
+    /// An engine that stores nothing counts none.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    fn archive_tablet_partitions(&self, tablet: u16) -> u64 {
+        let _ = tablet;
+        0
+    }
+
     /// Note the WAL generation a replicated command is applied in
     ///
     /// On a cluster node the shard's shared WAL is the log and this engine writes none of its

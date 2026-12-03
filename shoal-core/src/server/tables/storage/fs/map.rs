@@ -1750,6 +1750,21 @@ impl ArchiveMap {
         })
     }
 
+    /// How many partitions the map counts on one tablet, chains of dead records included
+    ///
+    /// Read from the counters kept per tablet, never from the index, which a capture step judges a
+    /// tablet to take ahead of its walk by
+    /// ([O174](../../../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)).
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn tablet_partitions(&self, tablet: u16) -> u64 {
+        // a tablet the counters have never seen holds none
+        self.usage.borrow().partitions.get(usize::from(tablet)).copied().unwrap_or(0)
+    }
+
     /// How many partitions the map holds, from the counters
     #[must_use]
     pub fn partition_count(&self) -> u64 {

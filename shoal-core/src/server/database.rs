@@ -578,6 +578,16 @@ where
     /// * `tablet` - The tablet
     fn tablet_holds(&self, table: Self::TableNames, tablet: u16) -> bool;
 
+    /// What a table holds of a tablet, resident and archived, from the counts it keeps and never from
+    /// a read: what a scan page's capture step judges a tablet small enough to take ahead of its walk by
+    /// ([O174](../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `tablet` - The tablet
+    fn tablet_counts(&self, table: Self::TableNames, tablet: u16) -> crate::server::tables::walk::TabletCounts;
+
     /// An encode step of some of a table's planned partitions, each as a fresh lookup of its key
     /// finds it: the first as a step of one partition takes it, and each after it whole into the
     /// room the step has left or not at all

@@ -1808,6 +1808,16 @@ pub struct WalkClassFigures {
     /// or medium queue, apart from its loop steps, which holds its gets as long
     /// ([Resolved #375](../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md)); none from a build before it
     pub polls: PagePolls,
+    /// Tablets of a scan's page a capture step took ahead of their walks, each kept on its shard for the
+    /// walk that asks for it
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything));
+    /// none from a build before it
+    pub ahead: u64,
+    /// Those a walk read, its reads begun with no capture step of its own (O174)
+    pub ahead_read: u64,
+    /// Those let go unread: their page ended before it asked for them, or their copy, floor or kind no
+    /// longer matched the walk that did (O174)
+    pub ahead_dropped: u64,
 }
 
 /// The polls of one part of a class's pages that held their shard past each of [`STEP_BOUNDS_US`] by
@@ -1984,6 +1994,10 @@ impl WalkClassFigures {
         self.task_cpu_ns = self.task_cpu_ns.saturating_add(other.task_cpu_ns);
         // and their long polls off their loops, each part's apart (item 375)
         self.polls.absorb(&other.polls);
+        // and the tablets taken ahead of their walks, read and let go (O174)
+        self.ahead += other.ahead;
+        self.ahead_read += other.ahead_read;
+        self.ahead_dropped += other.ahead_dropped;
     }
 }
 

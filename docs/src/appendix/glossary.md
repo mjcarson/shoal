@@ -638,6 +638,14 @@ its shard's io_uring workers, which `resources.io_worker_cpus` can move off its 
 ([F139](../features/io-workers-off-the-shards.md)).
 Not the scan queue's steps of 64 KiB, which yield between them (see **Scan class**).
 
+**Capture ahead** (a scan page's tablets) — Since
+[O174](optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything),
+a capture step of a scan page's tablet also captures up to sixteen of the page's next small tablets
+(`AHEAD_TABLETS`), within an encode step's 50 µs, each kept on its shard (`Walks::ahead`) until the walk that
+asks for it starts its reads on its own message, with no step of the second inbox. It is read only while it
+is what that walk would capture (`ahead_holds`), its bounds lowered to the walk's, and let go otherwise, or
+when its page ends. A node counts them as `ahead`, `ahead_read` and `ahead_dropped`.
+
 **Service time** (`per_query`) — A benchmark sample covering one query and nothing else, taken by
 running at a bounded concurrency with one query outstanding per slot. What the `per_query`
 workloads [F8](../features/purpose-built-workloads.md) added produce, and the first such numbers

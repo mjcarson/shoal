@@ -11,6 +11,7 @@
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
+use shoal::aggregates::Aggregates;
 use shoal::client::{Errors, Shoal};
 use shoal::server::faults;
 use shoal::server::shard::scan::{ScanAsk, ScanRead};
@@ -104,8 +105,9 @@ fn turn() -> MutexGuard<'static, ()> {
     for table in ["Item", "Entry", "Blank"] {
         faults::hold_walk_reads(TableId::of(table).0, WalkClass::Scan, false);
     }
-    // and no second inbox paced as a busy loop's (O174)
+    // and no second inbox paced as a busy loop's, nor a capture step's bound fixed (O174)
     faults::force_idle_steps(false);
+    faults::fix_ahead_time(None);
     guard
 }
 
@@ -1866,6 +1868,9 @@ fn sparse_run(pool: &ShoalPool<PageDb>, state: &str, busy: bool, run: usize, tab
         "reads": now.reads - was.reads,
         "map_reads": now.map_reads - was.map_reads,
         "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+        "ahead": now.ahead - was.ahead,
+        "ahead_read": now.ahead_read - was.ahead_read,
+        "ahead_dropped": now.ahead_dropped - was.ahead_dropped,
     })
 }
 
@@ -1897,8 +1902,9 @@ async fn sparse_runs(client: &Arc<Shoal<PageDbClient>>, pool: &ShoalPool<PageDb>
 
 /// What a scan of a table spread thin over its tablets costs, a row in each of a few hundred, on an
 /// idle loop and beside a busy foreground, resident and from its archives: each run's wall time, its
-/// pages and the tablets they read, its capture and encode steps and those past 100 µs, and a busy
-/// run's foreground gets, three runs a way, a JSON line each
+/// pages and the tablets they read, its capture and encode steps and those past 100 µs, the tablets its
+/// capture steps took ahead of their walks, read and let go, and a busy run's foreground gets, three runs a
+/// way, a JSON line each
 /// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)).
 /// A busy loop is every shard's second inbox paced as a loop never idle paces it, one step every
 /// 10 ms or fifty holds (`faults::force_idle_steps`), beside four gets kept in flight. A measurement,
@@ -1944,6 +1950,219 @@ async fn what_a_sparse_scan_costs() -> Result<(), TestError> {
     let client = Arc::new(client);
     until_archived(&pool, "Item");
     sparse_runs(&client, &pool, "archived", tablets).await;
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// How many tablets the tests of tablets taken ahead of their walks spread their rows over, one row each
+const AHEAD_TEST_TABLETS: usize = 200;
+
+/// What a scan's node did between two readings of its figures: its capture steps, the tablets its
+/// pages read, and the tablets taken ahead of their walks, read and let go
+struct AheadSeen {
+    /// Capture steps
+    captures: u64,
+    /// Tablets taken ahead of their walks
+    ahead: u64,
+    /// Those a walk read
+    read: u64,
+    /// Those let go unread
+    dropped: u64,
+}
+
+impl AheadSeen {
+    /// The scan class's figures between two readings
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - The figures before
+    /// * `after` - And after
+    fn between(before: &ScanFigures, after: &ScanFigures) -> Self {
+        // the later less the earlier
+        let (was, now) = (&before.scan, &after.scan);
+        AheadSeen {
+            captures: now.captures.all.steps - was.captures.all.steps,
+            ahead: now.ahead - was.ahead,
+            read: now.ahead_read - was.ahead_read,
+            dropped: now.ahead_dropped - was.ahead_dropped,
+        }
+    }
+
+    /// Hold them to a scan of many small tablets: every tablet taken ahead read or let go, some read,
+    /// and at most a capture step for every four tablets read
+    ///
+    /// # Arguments
+    ///
+    /// * `way` - Which scan it was, for its failures
+    /// * `tablets` - The tablets its pages read
+    fn several_to_a_step(&self, way: &str, tablets: u64) {
+        assert_eq!(self.ahead, self.read + self.dropped, "{way}: a tablet taken ahead was neither read nor let go");
+        assert!(self.read > 0, "{way}: no tablet taken ahead was read");
+        assert!(
+            self.captures * 4 <= tablets,
+            "{way}: {} capture steps for {tablets} tablets read",
+            self.captures
+        );
+    }
+}
+
+/// Scan the items whole three ways, in partitions, in rows and as a count, each holding every row once
+/// and taking several small tablets to a capture step
+///
+/// # Arguments
+///
+/// * `client` - The node's client, which counts
+/// * `pool` - The node
+/// * `state` - Whether the items are read resident or from their archives
+/// * `rows` - The items
+async fn scan_small_tablets(
+    client: &Shoal<PageDbClient>,
+    pool: &ShoalPool<PageDb>,
+    state: &str,
+    rows: &[Item],
+) -> Result<(), TestError> {
+    let expected: Vec<u64> = keys_of(rows).into_iter().collect();
+    // in partitions: every key once, in ascending order, from as many tablets as there are rows
+    let before = walks(pool);
+    let (keys, pages) = scan_whole(pool, Scan::of("Item"));
+    let tablets: u64 = pages.iter().map(|paged| u64::from(paged.read.tablets_read)).sum();
+    assert_eq!(keys, expected, "{state}: a scan in partitions handed out otherwise than every key once in order");
+    assert_eq!(tablets, rows.len() as u64);
+    AheadSeen::between(&before, &walks(pool)).several_to_a_step(&format!("{state} partitions"), tablets);
+    // in rows: every row once
+    let before = walks(pool);
+    let spec = RkyvSupport::serialize(&ItemScan::new().spec()).expect("a spec archives").to_vec();
+    let mut scan = Scan::of("Item").in_rows(spec);
+    let (mut handed, mut tablets) = (0u64, 0u64);
+    while !scan.done() {
+        // a page in rows holds no partitions, so it is read by its rows and tablets alone
+        let paged = scan.page(pool);
+        handed += paged.read.rows;
+        tablets += u64::from(paged.read.tablets_read);
+        assert!(handed <= rows.len() as u64, "{state}: a scan in rows handed out a row twice");
+    }
+    assert_eq!(handed, rows.len() as u64, "{state}: a scan in rows handed out {handed} rows");
+    AheadSeen::between(&before, &walks(pool)).several_to_a_step(&format!("{state} rows"), tablets);
+    // as a count, through the client: every row, with as few capture steps
+    let before = walks(pool);
+    let counted = client.aggregate(ItemScan::new(), Aggregates::new()).start().await?.total().await?.rows;
+    assert_eq!(counted, rows.len() as u64, "{state}: a count came to {counted}");
+    AheadSeen::between(&before, &walks(pool)).several_to_a_step(&format!("{state} count"), rows.len() as u64);
+    Ok(())
+}
+
+/// A scan of a table spread thin over its tablets, a row in each of two hundred, takes its tablets
+/// several to a capture step: a step captures its own tablet and the next small ones of its page ahead of
+/// their walks, and each of their walks starts its reads with no step of its own. Resident and from their
+/// archives, in partitions, in rows and as a count, every row is handed out once and in key order, and
+/// there is at most one capture step for every four tablets read
+/// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+#[tokio::test]
+async fn small_tablets_are_captured_several_to_a_step() -> Result<(), TestError> {
+    let _turn = turn();
+    // a step takes every tablet its run may, whatever a debug build's captures cost
+    faults::fix_ahead_time(Some(Duration::from_secs(1)));
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    let rows = sparse_items(AHEAD_TEST_TABLETS);
+    // resident, written and scanned at once
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    insert_items(&client, &rows).await?;
+    scan_small_tablets(&client, &pool, "resident", &rows).await?;
+    // archived: two starts compact what the logs held, and a third at a budget of a byte evicts every row
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    pool.exit()?;
+    drop(client);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    until_archived(&pool, "Item");
+    scan_small_tablets(&client, &pool, "archived", &rows).await?;
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// Every tablet a capture step took ahead of its walk is read by its walk or let go once its page is
+/// answered: a page whose answer bound its first tablet's row meets lets go of every tablet it took ahead,
+/// and the scan that goes on from it takes them again, every row handed out once
+/// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+#[tokio::test]
+async fn a_page_leaves_no_capture_ahead_once_answered() -> Result<(), TestError> {
+    let _turn = turn();
+    faults::fix_ahead_time(Some(Duration::from_secs(1)));
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_single_shard_config(&temp_dir)).await?;
+    let rows = sparse_items(64);
+    insert_items(&client, &rows).await?;
+    // a page of a row's bytes ends at its first tablet's row, its tablets taken ahead read by no walk
+    let mut scan = Scan::of("Item");
+    scan.answer_bytes = 1;
+    let before = walks(&pool);
+    let first = scan.page(&pool);
+    let seen = AheadSeen::between(&before, &walks(&pool));
+    assert_eq!(first.read.ended, ScanEnded::AnswerBytes);
+    assert_eq!(first.read.tablets_read, 1, "a page of a row's bytes read more than its first tablet");
+    assert!(seen.ahead > 0, "the page's first capture took no tablet ahead");
+    assert_eq!((seen.read, seen.dropped), (0, seen.ahead), "a page answered kept a tablet taken ahead");
+    // the scan goes on at the default bounds: every row once, every tablet taken ahead read or let go
+    scan.answer_bytes = 0;
+    let mut keys = held(&first);
+    while !scan.done() {
+        keys.extend(held(&scan.page(&pool)));
+    }
+    let seen = AheadSeen::between(&before, &walks(&pool));
+    assert_eq!(keys, keys_of(&rows).into_iter().collect::<Vec<u64>>());
+    assert_eq!(seen.ahead, seen.read + seen.dropped);
+    assert!(seen.read > 0, "the scan read no tablet taken ahead");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A tablet a walk refusal names is never captured ahead of its walk: the walk that asks for it meets
+/// the refusal where it would have, the page names it refused and reads on, and every other tablet's row is
+/// handed out once
+/// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+#[tokio::test]
+async fn a_refused_tablet_is_never_captured_ahead() -> Result<(), TestError> {
+    let _turn = turn();
+    faults::fix_ahead_time(Some(Duration::from_secs(1)));
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_single_shard_config(&temp_dir)).await?;
+    let rows = sparse_items(64);
+    insert_items(&client, &rows).await?;
+    // the fifth tablet in key order refused, as a cluster's copy that cannot answer refuses it
+    let mut tablets: Vec<u16> = rows
+        .iter()
+        // truncation cannot happen: a tablet is twelve bits
+        .map(|row| tablet_of(row.get_partition_key()) as u16)
+        .collect();
+    tablets.sort_unstable();
+    let refused = tablets[4];
+    let item = TableId::of("Item").0;
+    faults::refuse_walk_tablet(item, refused, Some(ErrorCode::Unavailable));
+    let before = walks(&pool);
+    let paged = Scan::of("Item").page(&pool);
+    let seen = AheadSeen::between(&before, &walks(&pool));
+    faults::refuse_walk_tablet(item, refused, None);
+    // the page refused it by name and read every other tablet, taking some of them ahead
+    assert_eq!(paged.read.refusals.iter().map(|refusal| refusal.tablet).collect::<Vec<u16>>(), vec![refused]);
+    assert_eq!(paged.read.tablets_read, 63);
+    assert_eq!(paged.read.ended, ScanEnded::Tablets);
+    assert!(seen.read > 0, "no tablet was taken ahead");
+    assert_eq!(seen.ahead, seen.read + seen.dropped);
+    let keys = held(&paged);
+    let expected: Vec<u64> = rows
+        .iter()
+        .filter(|row| tablet_of(row.get_partition_key()) as u16 != refused)
+        .map(PartitionKeySupport::get_partition_key)
+        .collect::<BTreeSet<u64>>()
+        .into_iter()
+        .collect();
+    assert_eq!(keys, expected);
     pool.exit()?;
     drop(client);
     Ok(())

@@ -8539,6 +8539,8 @@ where
                             idle::IdleStep::MarkEvictable { .. } => (),
                         }
                     }
+                    // and the tablets captured ahead of their walks are let go, read by no walk (O174)
+                    self.walks.drop_every_ahead();
                     // the tablet groups stop first, on a task that posts back when they are
                     // down; the loop keeps applying for them until then, since a group mid
                     // apply has to hear the batch is through before it can stop

@@ -91,6 +91,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 fn turn() -> MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, false);
+    // and no capture step's bound fixed (O174)
+    faults::fix_ahead_time(None);
     guard
 }
 
@@ -794,6 +796,57 @@ async fn a_cancelled_page_stops_at_its_next_step() -> Result<(), TestError> {
         .await?;
     let answered = read_answer(&mut sock).await?;
     assert_eq!((answered.id, answered.refused.map(|(code, _)| code)), (next.page, Some(ErrorCode::Cancelled)));
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A cancelled page lets go of every tablet its capture step took ahead of their walks: its first tablet's
+/// reads held, so it is in flight with them taken, and once its cancel ends it every one is let go, none
+/// left on its shard and none read
+/// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+#[tokio::test]
+async fn a_cancelled_page_leaves_no_capture_ahead() -> Result<(), TestError> {
+    let _turn = turn();
+    // a step takes every tablet its run may, whatever a debug build's captures cost
+    faults::fix_ahead_time(Some(Duration::from_secs(1)));
+    let temp_dir = utils::test_dir();
+    // four hundred films, about one a tablet
+    let (client, pool, addr, _) = start(&temp_dir, 400, 50).await?;
+    let (mut sock, _) = raw(&addr, SCAN_CAPS, None).await?;
+    let before = figures(&pool);
+    // a page whose first tablet's reads are held, so it is in flight with its tablets taken ahead
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, true);
+    let page = page_of(ScanBody::Rows, plain());
+    sock.write_all(&page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?).await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while faults::walk_reads_waiting() == 0 {
+        assert!(Instant::now() < deadline, "the page never reached its reads");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let taken = figures(&pool).scan.ahead - before.scan.ahead;
+    assert!(taken > 0, "the page's first capture took no tablet ahead");
+    sock.write_all(&cancel::cancel_frame(&page.page, protocol::DEFAULT_MAX_FRAME_BYTES).expect("a cancel frames"))
+        .await?;
+    let answered = read_answer(&mut sock).await?;
+    assert_eq!(answered.refused.map(|(code, _)| code), Some(ErrorCode::Cancelled));
+    // once the page has stopped, every tablet it took ahead is let go and none was read
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let seen = figures(&pool);
+        let (ahead, read, dropped) = (
+            seen.scan.ahead - before.scan.ahead,
+            seen.scan.ahead_read - before.scan.ahead_read,
+            seen.scan.ahead_dropped - before.scan.ahead_dropped,
+        );
+        if seen.budget_used == 0 && faults::walk_reads_waiting() == 0 && ahead == read + dropped {
+            assert_eq!((ahead, read, dropped), (taken, 0, taken), "a cancelled page's tablets taken ahead");
+            break;
+        }
+        assert!(Instant::now() < deadline, "a cancelled page kept its tablets taken ahead: {seen:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, false);
     pool.exit()?;
     drop(client);
     Ok(())

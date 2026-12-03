@@ -223,6 +223,25 @@ pub fn walk_before(named: Option<&NamedKeys>, first: u64, second: u64) -> bool {
     }
 }
 
+/// What a table holds of one tablet, from the counts it keeps and never from a read
+/// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabletCounts {
+    /// The partitions its own map holds resident, tombstones among them
+    pub resident: usize,
+    /// The partitions its archive map counts, chains of dead records among them
+    pub archived: u64,
+}
+
+impl TabletCounts {
+    /// Every partition either count holds, a partition both hold counted twice
+    #[must_use]
+    pub fn partitions(&self) -> u64 {
+        // a count past what a u64 holds is not one a tablet reaches
+        (self.resident as u64).saturating_add(self.archived)
+    }
+}
+
 /// What one page of a walk asks a table for
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkBounds {
@@ -1768,11 +1787,24 @@ const RESIDENT_POOL_BUFFERS: usize = 4;
 /// The most captured partitions a kept deque holds room for; a larger one is let go
 const RESIDENT_POOL_ENTRIES: usize = 1024;
 
+/// How many emptied small deques a thread keeps besides, one for each tablet a capture step takes ahead
+/// of its walk, so a step of a page's next small tablets asks the allocator for none of their deques
+/// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+const RESIDENT_SMALL_BUFFERS: usize = crate::server::shard::walk::AHEAD_TABLETS;
+
+/// The most captured partitions a kept small deque holds room for: the most a tablet taken ahead of its
+/// walk holds resident (O174)
+const RESIDENT_SMALL_ENTRIES: usize = crate::server::shard::walk::AHEAD_RESIDENT;
+
 std::thread_local! {
     /// The resident keys of this thread's last capture, emptied and kept for the next (O154)
     static CAPTURE_KEYS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The deques of this thread's ended pages' captures, emptied and kept for the next (O154)
     static RESIDENT_POOL: std::cell::RefCell<Vec<VecDeque<(u64, Captured)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The small deques of this thread's ended pages' captures, emptied and kept for the next small
+    /// tablets' (O174)
+    static RESIDENT_SMALL_POOL: std::cell::RefCell<Vec<VecDeque<(u64, Captured)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1848,16 +1880,33 @@ impl Resident {
     /// * `room` - The partitions it is to hold
     #[must_use]
     pub fn with_room(room: usize) -> Self {
+        // a page of no resident partition needs no deque at all, and takes none a thread kept (O174)
+        if room == 0 {
+            return Resident::from(VecDeque::new());
+        }
         // a page of more partitions than a kept deque holds has one made fresh, and the kept ones
         // are left for the pages they hold
         if room > RESIDENT_POOL_ENTRIES {
             return Resident::from(VecDeque::with_capacity(room));
         }
-        // the last deque an ended page kept, which a thread's pages grow to what they capture
-        let kept = RESIDENT_POOL
-            .try_with(|pool| pool.borrow_mut().pop())
-            .ok()
-            .flatten();
+        // a small page's from the small deques first, so a capture step's run of small tablets finds
+        // one for each (O174); else the last deque an ended page kept, which a thread's pages grow to
+        // what they capture
+        let small = || {
+            RESIDENT_SMALL_POOL
+                .try_with(|pool| pool.borrow_mut().pop())
+                .ok()
+                .flatten()
+        };
+        let kept = (room <= RESIDENT_SMALL_ENTRIES)
+            .then(small)
+            .flatten()
+            .or_else(|| {
+                RESIDENT_POOL
+                    .try_with(|pool| pool.borrow_mut().pop())
+                    .ok()
+                    .flatten()
+            });
         let mut entries = kept.unwrap_or_default();
         // a kept deque with room already takes them without asking the allocator
         entries.reserve(room);
@@ -1915,8 +1964,23 @@ impl Drop for Resident {
         if room == 0 || room > RESIDENT_POOL_ENTRIES {
             return;
         }
-        let entries = std::mem::take(&mut self.entries);
-        // a thread being torn down keeps nothing
+        let mut entries = std::mem::take(&mut self.entries);
+        // a small deque among the small ones while they have room, for a capture step's next run of
+        // small tablets (O174); a thread being torn down keeps nothing
+        if room <= RESIDENT_SMALL_ENTRIES {
+            let kept = RESIDENT_SMALL_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < RESIDENT_SMALL_BUFFERS {
+                    pool.push(std::mem::take(&mut entries));
+                    return true;
+                }
+                false
+            });
+            if kept.unwrap_or(true) {
+                return;
+            }
+        }
+        // else among the thread's kept deques of any size, while it keeps few enough
         let _ = RESIDENT_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < RESIDENT_POOL_BUFFERS {
@@ -3217,6 +3281,33 @@ impl PendingWalk {
             _ => bounds.high,
         };
         Ok((captured, end, looked_up, kept))
+    }
+
+    /// Lower the bounds a captured page is read to, for a walk that asks less of it than its capture did:
+    /// a tablet a capture step took ahead of its walk, read once its page has handed out some of what it
+    /// may; never raise either, which what the capture took would not hold
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    ///
+    /// Returns whether its bounds are now these: false, and nothing changed, if either would rise.
+    ///
+    /// # Arguments
+    ///
+    /// * `limit` - The most partitions the page now holds
+    /// * `max_bytes` - The bytes past which it now holds no more
+    pub fn lower_to(&mut self, limit: usize, max_bytes: u64) -> bool {
+        // a bound above the capture's would hand out what the capture never took
+        if limit > self.bounds.limit || max_bytes > self.bounds.max_bytes {
+            return false;
+        }
+        self.bounds.limit = limit;
+        self.bounds.max_bytes = max_bytes;
+        true
+    }
+
+    /// Whether the page plans its resident partitions, each encoded later in a step of its loop (M23)
+    #[must_use]
+    pub fn plans(&self) -> bool {
+        self.bounds.plan
     }
 
     /// The page, with how many of its tablet's resident keys its capture looked at
@@ -5483,6 +5574,69 @@ mod capture_tests {
         assert_eq!(after.1, 0, "a capture after a large one made {} allocations", after.1);
     }
 
+    /// A run of small captures, each kept while the next is taken, as a capture step keeps the tablets of a
+    /// scan's page it takes ahead of their walks, asks the allocator for nothing once its thread has taken
+    /// such a run before; and a capture of no resident partition takes no kept deque at all
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    #[test]
+    fn a_warmed_run_of_small_captures_allocates_nothing() {
+        // a page of a whole tablet, planned, at a page's limit
+        let bounds = WalkBounds {
+            tablet: 0,
+            start: 0,
+            high: u64::MAX,
+            limit: 1_000,
+            max_bytes: u64::MAX,
+            plan: true,
+            cut: false,
+            resume: None,
+            fields: false,
+            keys: None,
+            read_on: ReadOn::driver(),
+            counts: false,
+        };
+        // every key planned, as a planned page names a live partition
+        let planned = |_key: u64| -> Result<Option<Captured>, ServerError> {
+            Ok(Some(Captured::Planned {
+                overlay: false,
+                live: true,
+                estimate: 100,
+            }))
+        };
+        // a step's own tablet and a full run after it, eight keys each, every one kept, and the
+        // allocations they made
+        let tablets = crate::server::shard::walk::AHEAD_TABLETS + 1;
+        let mut held = Vec::with_capacity(tablets * 2);
+        let run = |held: &mut Vec<super::Resident>| {
+            let ((), made) = allocations_of(|| {
+                for _ in 0..tablets {
+                    let mut clock = CaptureClock::start();
+                    let keys = (0..8u64).map(|at| at * 7);
+                    let (resident, _, _) = PendingWalk::capture(&bounds, keys, &mut clock, planned).expect("a capture");
+                    held.push(resident);
+                }
+            });
+            made
+        };
+        // a first run makes what the thread then keeps, and its pages' ends keep it
+        let first = run(&mut held);
+        assert!(first > 0, "a thread's first run made nothing");
+        held.clear();
+        // the next takes every deque it needs from what the thread kept
+        let again = run(&mut held);
+        assert_eq!(again, 0, "a warmed run of {tablets} small captures made {again} allocations");
+        held.clear();
+        // a capture of no resident key holds no deque, so a run beside it still finds one for each
+        let mut clock = CaptureClock::start();
+        let (empty, made) = allocations_of(|| {
+            PendingWalk::capture(&bounds, std::iter::empty(), &mut clock, planned).expect("a capture")
+        });
+        let (empty, _, _) = empty;
+        assert_eq!((empty.len(), empty.capacity(), made), (0, 0, 0), "an empty capture took a kept deque");
+        let beside = run(&mut held);
+        assert_eq!(beside, 0, "a run beside an empty capture made {beside} allocations");
+    }
+
     /// A capture takes at most a capture's most of its tablet's resident keys whatever its page's limit, the
     /// smallest of them, and ends its page at the last it took: an aggregate's walk asks past `WALK_MAX_LIMIT`,
     /// and only its archived partitions run on past what its capture took
@@ -5583,13 +5737,24 @@ mod capture_tests {
     }
 
     /// An ended page's deque of captured partitions is kept by its thread, emptied, up to a few and
-    /// only while it holds room for no more than a page's partitions (O154)
+    /// only while it holds room for no more than a page's partitions (O154); a small one among a run's
+    /// small ones first, as many as a capture step takes ahead of their walks
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
     #[test]
     fn an_ended_pages_resident_deque_is_kept_within_its_bounds() {
-        use super::{Resident, RESIDENT_POOL, RESIDENT_POOL_BUFFERS, RESIDENT_POOL_ENTRIES};
+        use super::{
+            Resident, RESIDENT_POOL, RESIDENT_POOL_BUFFERS, RESIDENT_POOL_ENTRIES, RESIDENT_SMALL_BUFFERS,
+            RESIDENT_SMALL_ENTRIES, RESIDENT_SMALL_POOL,
+        };
+        // what each of the thread's pools keeps, the small deques' apart since O174
         let kept = || RESIDENT_POOL.with(|pool| pool.borrow().iter().map(std::collections::VecDeque::capacity).collect::<Vec<_>>());
-        assert!(kept().is_empty(), "a fresh thread keeps nothing");
-        // one deque, holding a partition when its page ends, is kept empty
+        let small = || {
+            RESIDENT_SMALL_POOL.with(|pool| {
+                pool.borrow().iter().map(std::collections::VecDeque::capacity).collect::<Vec<_>>()
+            })
+        };
+        assert!(kept().is_empty() && small().is_empty(), "a fresh thread keeps nothing");
+        // one small deque, holding a partition when its page ends, is kept empty among the small ones
         let mut one = Resident::with_room(16);
         one.push_back((
             7,
@@ -5600,18 +5765,25 @@ mod capture_tests {
             },
         ));
         drop(one);
-        assert_eq!(kept().len(), 1);
-        assert!(RESIDENT_POOL.with(|pool| pool.borrow().iter().all(std::collections::VecDeque::is_empty)));
-        // a deque past a page's partitions is let go, and a deque taken back is the kept one
+        assert_eq!((small().len(), kept().len()), (1, 0));
+        assert!(RESIDENT_SMALL_POOL.with(|pool| pool.borrow().iter().all(std::collections::VecDeque::is_empty)));
+        // a deque past a small one's bound is kept among the others, and one past a page's partitions is let go
+        drop(Resident::with_room(RESIDENT_SMALL_ENTRIES + 1));
+        assert_eq!((small().len(), kept().len()), (1, 1));
         drop(Resident::with_room(RESIDENT_POOL_ENTRIES + 1));
-        assert_eq!(kept().len(), 1, "a deque past its bound was kept");
+        assert_eq!((small().len(), kept().len()), (1, 1), "a deque past its bound was kept");
+        // a small page takes the small kept one back, and a larger page the other
         let taken = Resident::with_room(4);
-        assert!(kept().is_empty() && taken.capacity() >= 16);
-        drop(taken);
-        // and no more than a few are kept
-        let many: Vec<Resident> = (0..RESIDENT_POOL_BUFFERS + 2).map(|_| Resident::with_room(8)).collect();
+        assert!(small().is_empty() && taken.capacity() >= 16);
+        let larger = Resident::with_room(RESIDENT_SMALL_ENTRIES + 1);
+        assert!(kept().is_empty() && larger.capacity() > RESIDENT_SMALL_ENTRIES);
+        drop((taken, larger));
+        // and no more than a few are kept: a run's small ones, and the thread's few besides
+        let many: Vec<Resident> = (0..RESIDENT_SMALL_BUFFERS + RESIDENT_POOL_BUFFERS + 2)
+            .map(|_| Resident::with_room(8))
+            .collect();
         drop(many);
-        assert_eq!(kept().len(), RESIDENT_POOL_BUFFERS);
+        assert_eq!((small().len(), kept().len()), (RESIDENT_SMALL_BUFFERS, RESIDENT_POOL_BUFFERS));
     }
 }
 

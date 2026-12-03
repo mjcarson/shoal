@@ -1400,6 +1400,15 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         self.map.holds_any(&[tablet])
     }
 
+    /// How many partitions the map counts on a tablet, chains of dead records included (O174)
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    fn archive_tablet_partitions(&self, tablet: u16) -> u64 {
+        self.map.tablet_partitions(tablet)
+    }
+
     /// Open this table's order index on this shard in its map directory, and give it to the map,
     /// where its compactor and every reader of the map find it (F164)
     ///

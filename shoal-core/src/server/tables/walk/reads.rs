@@ -1401,6 +1401,46 @@ mod tests {
         PendingWalk::new(bounds, end, resident, archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
     }
 
+    /// A captured page lowered to fewer partitions and bytes before it is read ends at them, as a page
+    /// captured at them would, its next the last it handed out; and it is never raised past what its capture
+    /// took, a refused lowering changing nothing
+    /// ([O174](../../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    #[test]
+    fn a_lowered_page_ends_at_its_lower_bound_and_is_never_raised() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // five records side by side in key order
+            let records = [10, 20, 30, 40, 50].map(|key| (Some(key), 4096));
+            write(&map, &records, 1).await;
+            // captured at a thousand partitions and a mebibyte, as a page's first walk of a tablet is
+            let mut page = page_of(&map, 0, 1000, true);
+            // raised past either bound, it is refused and left as it was
+            assert!(!page.lower_to(1001, 1 << 20), "a page's limit was raised");
+            assert!(!page.lower_to(2, (1 << 20) + 1), "a page's bytes were raised");
+            // lowered to two partitions, it hands out its first two and is left at the second
+            assert!(page.lower_to(2, 1 << 20));
+            let read = page.finish(Steps::yielding(), None, None).await.expect("a lowered page");
+            assert_eq!(keys_of(&read, |_| 1), vec![10, 20]);
+            assert_eq!(read.next, Some(20));
+            // and lowered to one record's bytes, it hands out its first alone
+            let mut page = page_of(&map, 0, 1000, true);
+            assert!(page.lower_to(1000, 1));
+            let read = page.finish(Steps::yielding(), None, None).await.expect("a lowered page");
+            assert_eq!(keys_of(&read, |_| 1), vec![10]);
+            assert_eq!(read.next, Some(10));
+            // a page left as captured reads every record
+            let read = page_of(&map, 0, 1000, true)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a page");
+            assert_eq!(keys_of(&read, |_| 1), vec![10, 20, 30, 40, 50]);
+            assert_eq!(read.next, None);
+            map.close_all().await.unwrap();
+        });
+    }
+
     /// A walk of named keys hands its partitions out in the order it names them, whatever their keys'
     /// order, reads its records in runs in disk order as any scan's page reads them, and a resident tombstone
     /// it names shadows its archived copy; stopped by its bound, it has covered a prefix of its keys in their

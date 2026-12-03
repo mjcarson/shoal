@@ -746,7 +746,18 @@ go through `shoal`.**
   while no message waits, or one at most every 10 ms and fifty of its holds. **A scan page's copy, boundary and
   installs are read at its capture from the second inbox, never carried from its admission**, and a driver's page
   is captured at its admission, as it always was (F116's class decides which), and since F129 planned there, its
-  encode steps taken from the main inbox in order. Since [F124](docs/src/features/scan-page-planned.md) a scan's page is
+  encode steps taken from the main inbox in order. Since
+  [O174](docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)
+  a scan page's capture step also captures up to `AHEAD_TABLETS` (16) of its page's next tablets ahead of their walks
+  (`capture_ahead`), **none once the step has held its loop `AHEAD_TIME` (50 µs), none its table's counts call large
+  (`tablet_counts`, over `AHEAD_RESIDENT` resident), none a test refuses, and none holding bytes of its own**, each
+  kept in the shard's one deque (`Walks::ahead`) with its copy as its capture read it. **Its walk reads it, on its own
+  message, only while `ahead_holds`**: the same first walk, kind, fields, count and floor, no more asked than its
+  capture took (`PendingWalk::lower_to` never raises a bound), and the same group and installs at an applied index no
+  lower; its reads are judged by `copy_changed` against its capture's copy. **A tablet taken ahead never outlives its
+  page**: `handle_scanned` lets its page's go before anything else, a walk past one lets it go, and a stopping shard
+  every one. A thread keeps `RESIDENT_SMALL_BUFFERS` small deques and `DELTA_POOL_BUFFERS` delta copies enough for a
+  run, so a warmed step asks the allocator for nothing. Since [F124](docs/src/features/scan-page-planned.md) a scan's page is
   planned there (`WalkBounds::plan`), copying nothing, and **every planned partition is encoded in a step of the second inbox
   over a fresh lookup of its key, an overlay folded only over the map as it is after that step, never the plan's view**.
   Since [F125](docs/src/features/page-reads-in-runs.md) it reads its archives in waves ahead of its merge

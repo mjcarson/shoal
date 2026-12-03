@@ -133,6 +133,19 @@ pub const AGGREGATE_WALK_LIMIT: u32 = 64 * 1024;
 /// slowed by something else, its core taken or its pages faulted in, moves it at most 1.75 times
 const ENCODE_RISE: u64 = 4;
 
+/// The most tablets of a scan's page one capture step takes ahead of their walks, each kept on its shard
+/// until the walk that asks for it starts its reads with no step of the loop's second inbox
+/// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+pub const AHEAD_TABLETS: usize = 16;
+
+/// The most resident partitions a tablet taken ahead of its walk holds by its table's counts, so a step's
+/// captures ahead are each as small as a step's batch of partitions (O174)
+pub const AHEAD_RESIDENT: usize = ENCODE_KEYS;
+
+/// How long a capture step may hold its loop before it takes no more tablets ahead of their walks: an
+/// encode step's bound, so a step overruns it by one small tablet's capture at most (O174)
+pub const AHEAD_TIME: Duration = ENCODE_TIME;
+
 /// What one page of a walk asks for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkAsk {
@@ -756,6 +769,14 @@ pub struct WalkCall {
     /// class's
     /// ([O181](../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
     pub then: Option<Arc<[u16]>>,
+    /// The shard's number for the scan page this is one tablet of, by which a tablet a capture step took
+    /// ahead of its walk is found again; none for every other page
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    pub page: Option<u64>,
+    /// The tablets of the scan's page after this one, ascending, each with the floor it is read at or past
+    /// (zero for none), which this page's capture step may take ahead of their walks; none for every
+    /// other page (O174)
+    pub ahead: Option<Box<[(u16, u64)]>>,
 }
 
 impl std::fmt::Debug for WalkCall {
@@ -818,6 +839,95 @@ pub struct QueuedCapture {
     keys: Option<Arc<NamedKeys>>,
     /// The tablets of the scan's page it is one tablet of, whose map its read ahead may run on through (O181)
     then: Option<Arc<[u16]>>,
+    /// The shard's number for the scan page it is one tablet of (O174)
+    page: Option<u64>,
+    /// The tablets of that page after it its capture step may take ahead of their walks, each with its
+    /// floor (O174)
+    ahead: Option<Box<[(u16, u64)]>>,
+}
+
+/// A tablet of a scan's page a capture step took ahead of its walk, kept on its shard until the walk that
+/// asks for it starts its reads, or its page ends
+/// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+#[derive(Debug)]
+struct Ahead {
+    /// The shard's number for the scan page it is one tablet of
+    page: u64,
+    /// What its capture asked of it: its page's first walk's bounds, with its own tablet and floor
+    ask: WalkAsk,
+    /// The capture
+    pending: crate::server::tables::walk::PendingWalk,
+    /// Its copy's group and installs, boundary and leadership, as its capture found them
+    copy: WalkCopy,
+    /// How long its own capture held the loop
+    held: Duration,
+}
+
+/// A copy's group and how many installs it had begun, the applied index it reached, and whether it
+/// led, as a page's checks found them: all none on a standalone node
+type WalkCopy = (Option<(GroupId, u64)>, Option<u64>, Option<bool>);
+
+/// The scan page a walk is one tablet of, and the tablets after it its capture step may take ahead of
+/// their walks; neither for every other walk
+/// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+#[derive(Debug, Default)]
+struct ScanOf {
+    /// The shard's number for the page
+    page: Option<u64>,
+    /// The tablets after it, ascending, each with its floor (zero for none)
+    ahead: Option<Box<[(u16, u64)]>>,
+}
+
+/// What a capture step took ahead of its tablets' walks: the captures, and their keys, rows, bytes and
+/// parts, which are the step's own with its tablet's (O174)
+#[derive(Debug, Default)]
+struct AheadRun {
+    /// How many tablets it took, each kept in its shard's deque in the order its page asks them
+    taken: u64,
+    /// The resident keys their captures looked at
+    looked_up: u64,
+    /// The rows their captures held
+    held_rows: u64,
+    /// The bytes their captures held
+    held_bytes: u64,
+    /// Their captures taken apart
+    parts: CaptureParts,
+}
+
+/// Whether a tablet captured ahead of its walk may answer the walk that asks for it now: asked as it was
+/// captured, no more of it asked than its capture took, read at the same floor, and its copy the one it
+/// was captured from, no install begun since and no index lost
+/// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+///
+/// # Arguments
+///
+/// * `captured` - What its capture asked of it
+/// * `asked` - What the walk asks
+/// * `then` - Its copy as its capture found it
+/// * `now` - Its copy as the walk's admission found it
+fn ahead_holds(captured: &WalkAsk, asked: &WalkAsk, then: &WalkCopy, now: &WalkCopy) -> bool {
+    // the same tablet's first walk, of the same kind and read at the same floor
+    let same = captured.table == asked.table
+        && captured.tablet == asked.tablet
+        && captured.low == asked.low
+        && captured.high == asked.high
+        && captured.after.is_none()
+        && asked.after.is_none()
+        && captured.class == asked.class
+        && captured.plan == asked.plan
+        && captured.fields == asked.fields
+        && captured.counts == asked.counts
+        && captured.at_least == asked.at_least;
+    // no more of it than its capture took
+    let within = asked.limit <= captured.limit && asked.max_bytes <= captured.max_bytes;
+    // the same copy: its group and its installs, and an applied index no lower than its capture's
+    let copy = then.0 == now.0
+        && match (then.1, now.1) {
+            (Some(boundary), Some(applied)) => applied >= boundary,
+            (None, None) => true,
+            _ => false,
+        };
+    same && within && copy
 }
 
 /// A refusal of a scan's page that found no room in its node's scan budget
@@ -988,6 +1098,13 @@ pub(super) struct Walks {
     /// on their own ([F152](../../../../docs/src/features/cluster-scan-pages.md),
     /// [Resolved #405](../../../../docs/src/appendix/resolved/scan-waits-shared.md))
     pub(super) waiting: std::rc::Rc<std::cell::RefCell<WaitingPages>>,
+    /// The number the next scan page over several tablets admitted here is known by, which its walks
+    /// name it by
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    next_page: u64,
+    /// The tablets of this shard's scan pages captured ahead of their walks, each page's in the order it
+    /// asks them, in one deque the shard keeps so a step that takes some asks the allocator for none (O174)
+    ahead: std::collections::VecDeque<Ahead>,
 }
 
 /// How many pages waiting on floors and barriers a shard holds for each place in its scan class
@@ -1035,7 +1152,77 @@ impl Walks {
             shard,
             cpu,
             waiting: std::rc::Rc::new(std::cell::RefCell::new(WaitingPages::default())),
+            next_page: 0,
+            // room for a full run of each page the scan class reads at once (O174)
+            ahead: std::collections::VecDeque::with_capacity(AHEAD_TABLETS * scans.pages_in_flight.max(1)),
         }
+    }
+
+    /// A number for a scan page over several tablets admitted on this shard, which its walks name it by
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    pub(super) fn page_number(&mut self) -> u64 {
+        // each page its own, never reused while the shard runs
+        let page = self.next_page;
+        self.next_page += 1;
+        page
+    }
+
+    /// Whether a scan page holds a tablet captured ahead of its walk already (O174)
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page's number
+    /// * `tablet` - The tablet
+    fn holds_ahead(&self, page: u64, tablet: u16) -> bool {
+        self.ahead.iter().any(|held| held.page == page && held.ask.tablet == tablet)
+    }
+
+    /// Take a scan page's tablet captured ahead of its walk, if it holds one, letting go of every tablet
+    /// of the page captured ahead below it, which the page has passed (O174)
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page's number
+    /// * `tablet` - The tablet its walk asks for
+    fn take_ahead(&mut self, page: u64, tablet: u16) -> Option<Ahead> {
+        // a page's tablets lie in the order it asks them, so one below the asked one is never asked
+        let mut found = None;
+        let mut passed = 0u64;
+        let mut at = 0;
+        while at < self.ahead.len() {
+            let held = &self.ahead[at];
+            if held.page == page && held.ask.tablet < tablet {
+                self.ahead.remove(at);
+                passed += 1;
+                continue;
+            }
+            if held.page == page && held.ask.tablet == tablet {
+                found = self.ahead.remove(at);
+                break;
+            }
+            at += 1;
+        }
+        self.figures.scan.ahead_dropped += passed;
+        found
+    }
+
+    /// Let go of every tablet a scan page holds captured ahead of their walks: its page answered, refused
+    /// or given up (O174)
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page's number
+    pub(super) fn drop_ahead(&mut self, page: u64) {
+        // its own alone, every other page's kept in its order
+        let before = self.ahead.len();
+        self.ahead.retain(|held| held.page != page);
+        self.figures.scan.ahead_dropped += (before - self.ahead.len()) as u64;
+    }
+
+    /// Let go of every tablet captured ahead of its walk, for a shard that is stopping (O174)
+    pub(super) fn drop_every_ahead(&mut self) {
+        self.figures.scan.ahead_dropped += self.ahead.len() as u64;
+        self.ahead.clear();
     }
 
     /// Whether this shard holds as many of a principal's scan pages waiting on floors and barriers as
@@ -1548,6 +1735,9 @@ pub async fn walk_page<D: ShoalDatabase>(
         resume: None,
         keys: None,
         then: None,
+        // no scan page's tablet, so none taken ahead of its walk (O174)
+        page: None,
+        ahead: None,
     };
     if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
         return Err(WalkRefusal::new(ErrorCode::Unavailable, LOOP_GONE));
@@ -1763,9 +1953,12 @@ where
             resume,
             keys,
             then,
+            page,
+            ahead,
         } = call;
         let class = ask.class;
-        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume, keys, then) {
+        let scan = ScanOf { page, ahead };
+        if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume, keys, then, scan) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
@@ -1788,6 +1981,8 @@ where
     /// * `keys` - The partitions it walks, named in the order it hands them out (O197)
     /// * `then` - The tablets of the scan's page it is one tablet of, whose map its read ahead may run on
     ///   through (O181)
+    /// * `scan` - The scan page it is one tablet of, and the tablets after it its capture may take ahead
+    ///   (O174)
     #[allow(clippy::too_many_arguments)]
     fn start_walk(
         &mut self,
@@ -1800,6 +1995,7 @@ where
         resume: Option<Vec<u8>>,
         keys: Option<Arc<NamedKeys>>,
         then: Option<Arc<[u16]>>,
+        scan: ScanOf,
     ) -> Result<(), WalkRefusal> {
         // a node that answers no scan says so, never as a refusal a scan asks again (F116)
         self.answers_scans(&ask)?;
@@ -1837,6 +2033,10 @@ where
                 resume,
                 keys,
                 then,
+                // a page's number is its own shard's, and only a tablet its own shard hosts is taken
+                // ahead of its walk (O174)
+                page: None,
+                ahead: None,
             };
             let mut comms = self.comms.clone();
             let reply = reply.clone();
@@ -1919,6 +2119,20 @@ where
                         .ok_or_else(|| scan_refusal(budget.note_shed(bytes), None))?
                 }
             };
+            // a tablet its page's capture step took ahead of its walk starts its reads now, with no
+            // step of the second inbox, while it is still what this walk would capture (O174)
+            let first = paged && ask.after.is_none() && resume.is_none() && keys.is_none();
+            let held = scan.page.filter(|_| first).and_then(|page| self.walks.take_ahead(page, ask.tablet));
+            let permit = match held {
+                Some(held) => {
+                    let now = (group, boundary, led);
+                    match self.read_ahead(held, ask, now, reply, permit, progress.clone(), paged) {
+                        Ok(started) => return started,
+                        Err(permit) => permit,
+                    }
+                }
+                None => permit,
+            };
             // a tablet of a scan's page over several waits in its page's place, never beside it
             if !paged {
                 self.walks.queued += 1;
@@ -1934,11 +2148,76 @@ where
                 resume,
                 keys,
                 then,
+                page: scan.page,
+                ahead: scan.ahead,
             })));
             return Ok(());
         }
-        // a driver's page is captured now, as every page was
-        self.read_page(ask, table, bounds, (group, boundary, led), reply, Duration::ZERO, Vec::new(), progress, false)
+        // a driver's page is captured now, as every page was, and takes no tablet ahead of its walk
+        self.read_page(
+            ask,
+            table,
+            bounds,
+            (group, boundary, led),
+            reply,
+            Duration::ZERO,
+            Vec::new(),
+            progress,
+            false,
+            ScanOf::default(),
+        )
+    }
+
+    /// Start the reads of a tablet its page's capture step took ahead of its walk, if it still answers the
+    /// walk that asks for it now: asked as it was captured, no more of it asked than its capture took, and
+    /// its copy the one it was captured from; its bounds lowered to the walk's, and its reads checked when
+    /// they land against its copy as its capture found it, so an install begun since refuses it
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    ///
+    /// Returns what starting its reads came to, or the walk's permit back for a capture of its own when the
+    /// one taken ahead no longer answers it, which is let go.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The tablet as its capture step took it
+    /// * `ask` - What the walk asks
+    /// * `now` - Its copy as the walk's admission found it
+    /// * `reply` - Where its answer goes
+    /// * `permit` - Its bytes, drawn from the scan budget (F118)
+    /// * `progress` - Where it counts what it has done, if anything waits on it (F128)
+    /// * `paged` - Whether it is one tablet of a scan's page over several (F141)
+    #[allow(clippy::too_many_arguments)]
+    fn read_ahead(
+        &mut self,
+        mut held: Ahead,
+        ask: WalkAsk,
+        now: WalkCopy,
+        reply: &kanal::Sender<Result<WalkPage, WalkRefusal>>,
+        permit: Permit,
+        progress: Option<Arc<PageWatch>>,
+        paged: bool,
+    ) -> Result<Result<(), WalkRefusal>, Permit> {
+        // asked as captured, on the same copy, and read to what this walk asks of it
+        let lowered = |held: &mut Ahead| held.pending.lower_to(ask.limit as usize, page_bytes(&ask));
+        if !ahead_holds(&held.ask, &ask, &held.copy, &now) || !lowered(&mut held) {
+            self.walks.class_figures(ask.class).ahead_dropped += 1;
+            return Err(permit);
+        }
+        self.walks.class_figures(ask.class).ahead_read += 1;
+        // read as a capture of its own would be, its copy its capture's and no wait for a capture
+        let captured_bytes = held.pending.held_bytes();
+        Ok(self.start_reads(
+            ask,
+            held.pending,
+            held.copy,
+            reply,
+            Duration::ZERO,
+            held.held,
+            captured_bytes,
+            vec![permit],
+            progress,
+            paged,
+        ))
     }
 
     /// Refuse a scan's page on a node that answers no scans, by name and by a code no scan asks
@@ -1981,6 +2260,8 @@ where
             resume,
             keys,
             then,
+            page,
+            ahead,
         } = queued;
         let class = ask.class;
         // a page its waiter gave up while it waited for its capture is let go uncaptured, its bytes
@@ -1989,8 +2270,9 @@ where
             self.walks.class_figures(class).abandoned += 1;
             return;
         }
+        let scan = ScanOf { page, ahead };
         if let Err(refusal) =
-            self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume, keys, then)
+            self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume, keys, then, scan)
         {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
@@ -2095,6 +2377,7 @@ where
     /// * `keys` - The partitions it walks, named in the order it hands them out (O197)
     /// * `then` - The tablets of the scan's page it is one tablet of, whose map its read ahead may run on
     ///   through (O181)
+    /// * `scan` - The scan page it is one tablet of, and the tablets after it its step may take ahead (O174)
     #[allow(clippy::too_many_arguments)]
     fn capture_now(
         &mut self,
@@ -2107,6 +2390,7 @@ where
         resume: Option<Vec<u8>>,
         keys: Option<Arc<NamedKeys>>,
         then: Option<Arc<[u16]>>,
+        scan: ScanOf,
     ) -> Result<(), WalkRefusal> {
         // the table and the bounds, as admission found them
         let table = D::table_of_id(ask.table).ok_or_else(|| {
@@ -2136,7 +2420,7 @@ where
                 "a page with nothing to walk waited to be captured",
             ));
         };
-        self.read_page(ask, table, bounds, copy, reply, queued, vec![permit], progress, paged)
+        self.read_page(ask, table, bounds, copy, reply, queued, vec![permit], progress, paged, scan)
     }
 
     /// Capture a page and hand its reads to a task in its class's queue
@@ -2153,30 +2437,38 @@ where
     /// * `drawn` - What a scan's page drew from the scan budget, none for a driver's (F118)
     /// * `progress` - Where a scan's page counts what it has done, if anything waits on it (F128)
     /// * `paged` - Whether it is one tablet of a scan's page over several (F141)
+    /// * `scan` - The scan page it is one tablet of, and the tablets after it this step may take ahead
+    ///   of their walks (O174)
     #[allow(clippy::too_many_arguments)]
     fn read_page(
         &mut self,
         ask: WalkAsk,
         table: D::TableNames,
         bounds: WalkBounds,
-        copy: (Option<(GroupId, u64)>, Option<u64>, Option<bool>),
+        copy: WalkCopy,
         reply: &kanal::Sender<Result<WalkPage, WalkRefusal>>,
         queued: Duration,
-        mut drawn: Vec<Permit>,
+        drawn: Vec<Permit>,
         progress: Option<Arc<PageWatch>>,
         paged: bool,
+        scan: ScanOf,
     ) -> Result<(), WalkRefusal> {
-        let (group, boundary, led) = copy;
         // the capture, which is the only part the loop waits on, timed by the wall and on this
         // thread's own cpu (F130)
         let clock = StepClock::start();
         let captured = self.tables.walk_tablet(table, &bounds);
+        // and the tablets its page reads next, captured ahead of their walks in the same step while it
+        // has room; a capture that failed takes none (O174)
+        let mut run = AheadRun::default();
+        if let (Ok(_), Some(page), Some(next)) = (&captured, scan.page, scan.ahead.as_deref()) {
+            self.capture_ahead(table, &ask, &bounds, page, next, &clock, &mut run);
+        }
         // a test may lengthen the step inside its clock, on its cpu or off it
         faults::stretch_step(StepKind::Capture);
         let time = clock.stop();
         let held = time.wall;
         // a capture that failed held the loop all the same, so it is a step its class held it for
-        let mut pending = match captured {
+        let pending = match captured {
             Ok(pending) => pending,
             Err(error) => {
                 self.walks.count_step(ask.class, StepKind::Capture, &time.sample(0, 0, 0), None, ask.table, ask.tablet);
@@ -2188,16 +2480,158 @@ where
         };
         // the capture is a step its class held this loop for, by its kind with the keys it looked
         // at and what it copied off the loop (M23, F130), and by its parts, its rest what of its wall
-        // they did not take, a table that does not time them giving none (item 353)
-        let sample = time.sample(pending.looked_up(), pending.held_rows(), pending.held_bytes());
-        let parts = pending.parts();
+        // they did not take, a table that does not time them giving none (item 353); the tablets it
+        // took ahead are of the same step, their keys, rows, bytes and parts with its own (O174)
+        let sample = time.sample(
+            pending.looked_up() + run.looked_up,
+            pending.held_rows() + run.held_rows,
+            pending.held_bytes() + run.held_bytes,
+        );
+        let mut parts = pending.parts();
+        parts.absorb(&run.parts);
         let parts = (parts.captures > 0).then(|| parts.with_rest(sample.wall_ns));
         self.walks.count_step(ask.class, StepKind::Capture, &sample, parts.as_ref(), ask.table, ask.tablet);
-        self.walks.class_figures(ask.class).resident_bytes += pending.held_bytes();
+        self.walks.class_figures(ask.class).resident_bytes += pending.held_bytes() + run.held_bytes;
+        // the tablets taken ahead, kept for the walks that ask for them
+        self.walks.class_figures(ask.class).ahead += run.taken;
+        // and its own reads started
+        let captured_bytes = pending.held_bytes();
+        self.start_reads(ask, pending, copy, reply, queued, held, captured_bytes, drawn, progress, paged)
+    }
+
+    /// Take the tablets of a scan's page after the one a capture step captured ahead of their walks, in
+    /// the same step: each small, unrefused and hosted here, in order, until one is not, or the step has
+    /// held its loop past [`AHEAD_TIME`], or the run's partitions by their counts pass what its page may
+    /// still hand out
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    ///
+    /// The first tablet that is not taken ends the run, so its walk is asked as every walk was and meets
+    /// whatever refuses it there. A capture that holds bytes of its own, captured whole, is let go: no draw
+    /// covers it until its walk asks.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The page's table
+    /// * `ask` - What the step's own tablet was asked for
+    /// * `bounds` - What the step's own tablet was captured by
+    /// * `page` - The scan page's number on this shard
+    /// * `next` - The tablets of the page after it, each with its floor
+    /// * `clock` - The step's clock
+    /// * `run` - What the run took
+    #[allow(clippy::too_many_arguments)]
+    fn capture_ahead(
+        &mut self,
+        table: D::TableNames,
+        ask: &WalkAsk,
+        bounds: &WalkBounds,
+        page: u64,
+        next: &[(u16, u64)],
+        clock: &StepClock,
+        run: &mut AheadRun,
+    ) {
+        // only a scan page's tablets over several are taken ahead
+        if ask.class != WalkClass::Scan || !bounds.plan || bounds.keys.is_some() {
+            return;
+        }
+        // how long the step may take tablets ahead, and the partitions its run may come to: what its page
+        // may still hand out, its own tablet's among them
+        let until = clock.began() + faults::ahead_time().unwrap_or(AHEAD_TIME);
+        let mut partitions = self.tables.tablet_counts(table, ask.tablet).partitions();
+        for (tablet, floor) in next.iter().copied().take(AHEAD_TABLETS) {
+            // no tablet starts once the step has held its loop its bound
+            if Instant::now() >= until {
+                break;
+            }
+            // nor one taken already, nor one a test refuses, whose checks it counts
+            if self.walks.holds_ahead(page, tablet) || faults::walk_tablet_faulted(ask.table.0, tablet) {
+                break;
+            }
+            // a small tablet, whose run stays within what the page may hand out
+            let counts = self.tables.tablet_counts(table, tablet);
+            partitions = partitions.saturating_add(counts.partitions());
+            if counts.resident > AHEAD_RESIDENT || partitions > u64::from(ask.limit) {
+                break;
+            }
+            // its page's first walk of it, at its own floor, checked as its own capture would check it
+            let (low, high) = tablet_range(tablet);
+            let ahead_ask = WalkAsk {
+                tablet,
+                low,
+                high,
+                after: None,
+                at_least: (floor > 0).then_some(floor),
+                ..*ask
+            };
+            let then = bounds.read_on.then.as_ref();
+            let Ok(Some(ahead_bounds)) = Self::walk_bounds(&ahead_ask, true, None, None, then) else {
+                break;
+            };
+            if self.walk_host(tablet).ok() != Some(self.shard_id) {
+                break;
+            }
+            let Ok(copy) = self.walk_copy(&ahead_ask, true) else {
+                break;
+            };
+            // its capture, timed by the wall as its own step's would be
+            let started = Instant::now();
+            let Ok(pending) = self.tables.walk_tablet(table, &ahead_bounds) else {
+                break;
+            };
+            let held = started.elapsed();
+            // a capture of whole partitions holds bytes no draw covers until its walk asks
+            if pending.held_bytes() > 0 {
+                break;
+            }
+            run.looked_up += pending.looked_up();
+            run.held_rows += pending.held_rows();
+            run.held_bytes += pending.held_bytes();
+            run.parts.absorb(&pending.parts());
+            run.taken += 1;
+            // kept in the shard's own deque, in the order its page asks them, for the walk that asks
+            self.walks.ahead.push_back(Ahead {
+                page,
+                ask: ahead_ask,
+                pending,
+                copy,
+                held,
+            });
+        }
+    }
+
+    /// Start a captured page's reads in a task of its class's queue: its encoder set, a scan page's
+    /// capture drawn for, its flight noted, and its task spawned
+    ///
+    /// # Arguments
+    ///
+    /// * `ask` - What the page asks for
+    /// * `pending` - Its capture
+    /// * `copy` - Its copy's group and installs, boundary and leadership, as its capture found them
+    /// * `reply` - Where its answer goes
+    /// * `queued` - How long it waited for its capture
+    /// * `held` - How long its capture held the loop
+    /// * `captured_bytes` - The bytes its capture copied off the loop
+    /// * `drawn` - What a scan's page drew from the scan budget, none for a driver's (F118)
+    /// * `progress` - Where a scan's page counts what it has done, if anything waits on it (F128)
+    /// * `paged` - Whether it is one tablet of a scan's page over several (F141)
+    #[allow(clippy::too_many_arguments)]
+    fn start_reads(
+        &mut self,
+        ask: WalkAsk,
+        mut pending: crate::server::tables::walk::PendingWalk,
+        copy: WalkCopy,
+        reply: &kanal::Sender<Result<WalkPage, WalkRefusal>>,
+        queued: Duration,
+        held: Duration,
+        captured_bytes: u64,
+        mut drawn: Vec<Permit>,
+        progress: Option<Arc<PageWatch>>,
+        paged: bool,
+    ) -> Result<(), WalkRefusal> {
+        let (group, boundary, led) = copy;
         // a planned page asks this loop for each resident partition, as a step of its second inbox
         // that names the page's table (M23)
-        let captured_bytes = pending.held_bytes();
-        if bounds.plan {
+        let plans = pending.plans();
+        if plans {
             let encode_tx = self.shard_local_tx.clone();
             let (table_id, class) = (ask.table, ask.class);
             pending.set_encoder(crate::server::tables::walk::Encoder(Box::new(
@@ -2251,7 +2685,7 @@ where
         let (queue, steps): (TaskQueueHandle, Steps) = match ask.class {
             // a planned driver's page yields in steps as a scan's does, in the queue drivers read in
             // (M23); one captured whole runs as every page did before
-            WalkClass::Driver if bounds.plan => (self._medium_priority, Steps::yielding()),
+            WalkClass::Driver if plans => (self._medium_priority, Steps::yielding()),
             WalkClass::Driver => (self._medium_priority, Steps::unyielding()),
             WalkClass::Scan => (self.scan_priority, Steps::yielding()),
         };
@@ -2783,6 +3217,9 @@ where
                 resume: None,
                 keys: None,
                 then: None,
+                // no scan page's tablet, so none taken ahead of its walk (O174)
+                page: None,
+                ahead: None,
             }),
             // a scan's page on a node answering none is refused by name before it draws (F116);
             // otherwise it draws its bytes first off the loop, waiting its turn for room until its
@@ -2808,6 +3245,9 @@ where
                                     resume: None,
                                     keys: None,
                                     then: None,
+                                    // no scan page's tablet, so none taken ahead of its walk (O174)
+                                    page: None,
+                                    ahead: None,
                                 };
                                 if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
                                     let _ = reply.try_send(Err(WalkRefusal::new(
@@ -2926,9 +3366,11 @@ pub(super) fn not_a_voter(
 #[cfg(test)]
 mod tests {
     use super::{
-        answered_while_moving, asked_past_sheds, most_partitions, named_refusal, page_bytes, refusal_level, EncodeCosts,
-        NamedKeys, WalkAsk, WalkRefusal, AGGREGATE_WALK_LIMIT, ENCODE_ROWS_FIRST, LOOP_GONE, NAMED_KEYS_MAX, SHED_WAIT,
+        ahead_holds, answered_while_moving, asked_past_sheds, most_partitions, named_refusal, page_bytes, refusal_level,
+        EncodeCosts, NamedKeys, WalkAsk, WalkCopy, WalkRefusal, AGGREGATE_WALK_LIMIT, ENCODE_ROWS_FIRST, LOOP_GONE,
+        NAMED_KEYS_MAX, SHED_WAIT,
     };
+    use crate::shared::identity::GroupId;
     use tracing::Level;
     use crate::shared::protocol::error::ErrorCode;
     use crate::shared::identity::TableId;
@@ -3221,5 +3663,53 @@ mod tests {
         let narrower = WalkAsk::range(table, 0, (10, 20));
         assert_eq!(refused(&wider, None, &named), Some(ErrorCode::InvalidRequest));
         assert_eq!(refused(&narrower, None, &named), Some(ErrorCode::InvalidRequest));
+    }
+
+    /// A tablet captured ahead of its walk answers the walk that asks for it only while it is what that walk
+    /// would capture: the same tablet's first walk, of the same kind and floor, asking no more of it than its
+    /// capture took, on the same copy, no install begun since and no index lost; anything else lets it go
+    /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
+    #[test]
+    fn a_capture_ahead_answers_only_the_walk_it_was_taken_for() {
+        // a scan page's first walk of tablet 7, and a standalone node's copy, which names nothing
+        let captured = WalkAsk::tablet(TableId::of("Item"), 7).as_scan();
+        let alone: WalkCopy = (None, None, None);
+        assert!(ahead_holds(&captured, &captured, &alone, &alone));
+        // a walk asking less of it is answered, one asking more is not
+        let less = WalkAsk {
+            limit: captured.limit - 1,
+            max_bytes: captured.max_bytes / 2,
+            ..captured
+        };
+        assert!(ahead_holds(&captured, &less, &alone, &alone));
+        assert!(!ahead_holds(&less, &captured, &alone, &alone), "a walk asking more than its capture took");
+        // another tablet, a later walk of it, another kind, fields or count, or another floor, are not
+        let other = WalkAsk::tablet(TableId::of("Item"), 8).as_scan();
+        let later = WalkAsk {
+            after: Some(captured.low + 1),
+            ..captured
+        };
+        let driver = WalkAsk::tablet(TableId::of("Item"), 7);
+        let fields = WalkAsk { fields: true, ..captured };
+        let counts = WalkAsk { counts: true, ..captured };
+        let floor = WalkAsk {
+            at_least: Some(9),
+            ..captured
+        };
+        for asked in [other, later, driver, fields, counts, floor] {
+            assert!(!ahead_holds(&captured, &asked, &alone, &alone), "{asked:?} answered by {captured:?}");
+        }
+        // a cluster's copy: the same group, installs and an index no lower is answered
+        let group = GroupId(3);
+        let then: WalkCopy = (Some((group, 2)), Some(40), Some(true));
+        let since: WalkCopy = (Some((group, 2)), Some(45), Some(false));
+        assert!(ahead_holds(&captured, &captured, &then, &since));
+        // an install begun since, another group, an index lost, or a copy gone standalone, are not
+        let installed: WalkCopy = (Some((group, 3)), Some(45), Some(true));
+        let moved: WalkCopy = (Some((GroupId(4), 2)), Some(45), Some(true));
+        let behind: WalkCopy = (Some((group, 2)), Some(39), Some(true));
+        for now in [installed, moved, behind, alone] {
+            assert!(!ahead_holds(&captured, &captured, &then, &now), "{now:?} answered a capture of {then:?}");
+        }
     }
 }
