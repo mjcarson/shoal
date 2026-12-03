@@ -5,11 +5,14 @@
 //! The scan deals every tablet it reads once, at its start, to the lane of one of its voter copies,
 //! followers first unless it names another choice ([`Prefer`]), in an order and with ties drawn from
 //! its id ([X38](../../../../../docs/src/future-work/scans/copies-two-ways.md)). Each member has streams
-//! of its own a slot it holds copies on, each asking one page at a time of that member's node over at
-//! most [`BATCH`] tablets taken from its lane and, once that is empty, from the back of the longest other
-//! lane holding a tablet it may read, so a member whose device is faster reads more. Whatever a page did
-//! not finish goes back to the front of its member's lane as the page is answered, so no tablet is held
-//! by a stream between its pages and the scan's tail is shared like the rest of it.
+//! of its own a slot it holds copies on, each asking one page at a time of that member's node over
+//! tablets taken from its lane and, once that is empty, from the back of the longest other lane holding a
+//! tablet it may read, so a member whose device is faster reads more. Whatever a page did not finish goes
+//! back to the front of its member's lane as the page is answered, so no tablet is held by a stream
+//! between its pages. A stream asks twice the tablets its last page read into, from [`BATCH_MIN`] to
+//! [`BATCH`], so a page in flight holds few more tablets than it reads and the scan's tail stays in the
+//! lanes, where a faster member's streams take it rather than wait for the slower members' pages
+//! ([O187](../../../../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages)).
 //!
 //! What a page's answer says is taken here: each tablet's group, from its map; each group's boundary,
 //! which raises the group's floor; and each refusal, which sends its tablet to another copy, to rest, or
@@ -51,6 +54,11 @@ use shoal_proto::shared::scan_lanes::{self, Dealt, Holder, Prefer};
 /// The most tablets one page of a cluster's scan asks: as many as a page carries cursors, so one
 /// whose every tablet was read part way still carries each
 pub(super) const BATCH: usize = 64;
+
+/// The fewest tablets a stream asks once its pages read into fewer: a page that stopped part way into
+/// its second tablet asks two more past it, so it ends at its answer's bytes, not at its batch's end
+/// ([O187](../../../../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages))
+pub(super) const BATCH_MIN: usize = 4;
 
 /// The shortest a tablet rests before it is dealt again, once every copy refused it or it had none
 const RESTING_MIN: Duration = Duration::from_millis(20);
@@ -135,6 +143,9 @@ struct Stream {
     batch: Vec<u16>,
     /// How many of its batch's tablets it took from another member's lane
     taken: usize,
+    /// How many tablets its next page asks at most: twice what its last page read into, from
+    /// [`BATCH_MIN`] to [`BATCH`], and [`BATCH`] before its first answer
+    want: usize,
     /// Whether a page of it is in flight
     busy: bool,
     /// When it may ask again, after sheds or pages that moved nothing
@@ -495,6 +506,7 @@ impl ClusterState {
                     slot: *slot,
                     batch: Vec::new(),
                     taken: 0,
+                    want: BATCH,
                     busy: false,
                     wait_until: None,
                     idle_rounds: 0,
@@ -821,7 +833,8 @@ impl ClusterState {
         let quorum = self.level == ReadLevel::Quorum;
         // the groups whose barrier this page takes
         let mut mine: BTreeSet<u64> = BTreeSet::new();
-        while self.streams[at].batch.len() < BATCH {
+        // no more than its pages read into, so the tablets it does not reach wait in a lane for any stream
+        while self.streams[at].batch.len() < self.streams[at].want {
             let empty = self.streams[at].batch.is_empty();
             let ClusterState {
                 lanes,
@@ -1180,6 +1193,18 @@ impl ClusterState {
         }
         let at = ask.stream;
         let member = self.streams[at].member;
+        // a page that moved asks next twice the tablets it read into, those it finished and the one it
+        // stopped in, so the tablets past them wait in a lane where a faster member's streams may take them
+        // (O187); a tablet asked alone says nothing of what its stream's pages read
+        let alone = ask.tablets.len() == 1
+            && ask
+                .tablets
+                .iter()
+                .all(|tablet| self.tablets.get(&tablet).is_some_and(|state| state.alone));
+        if moved && !alone && answer.reached.is_some() {
+            let reach = finished.len() + usize::from(answer.cursor().is_some());
+            self.streams[at].want = (2 * reach).clamp(BATCH_MIN, BATCH);
+        }
         // what it finished leaves the scan
         for tablet in finished.iter() {
             self.tablets.remove(&tablet);

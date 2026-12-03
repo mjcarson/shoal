@@ -1031,3 +1031,92 @@ fn a_pages_ask_counts_the_tablets_it_took_from_another_lane() {
     assert!(taken > 0, "a reader whose lane ran out took nothing from another");
     assert_eq!(finished, dealt + taken, "it finished {finished} tablets of {dealt} dealt, {taken} counted taken");
 }
+
+/// A faster member reads a scan's tail: once every lane is empty, the slower members' pages in flight
+/// hold no more tablets than their pages read into, never whole batches a stealer cannot reach
+/// ([O187](../../../../../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages))
+#[test]
+fn a_faster_member_reads_the_tail_rather_than_waiting_on_whole_batches() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..TABLET_COUNT_U16).collect();
+    let mut state = scan_with(&routes, ReadLevel::One, &tablets, Vec::new(), 1, Duration::from_secs(60));
+    let now = Instant::now();
+    // the fast member answers a page the round after it is asked, the others four rounds after
+    let fast = routes.members[0].node;
+    let slow_streams = 2 * usize::from(frame.members[1].shards);
+    let mut flight: Vec<(ClusterAsk, ScanPage, usize)> = Vec::new();
+    let (mut held_most, mut idle_rounds, mut round) = (0usize, 0usize, 0usize);
+    while !state.done() {
+        round += 1;
+        assert!(round < 100_000, "the scan never ended");
+        // every page due is answered: one tablet read whole and the page stopped in its next
+        let (due, waiting): (Vec<_>, Vec<_>) = flight.into_iter().partition(|(_, _, at)| *at <= round);
+        flight = waiting;
+        for (ask, page, _) in due {
+            let answer = partway(&routes, &page, 10, 1);
+            state.judge(&ask, &page, &answer, now).expect("no token");
+            let done = answer.finished(&page);
+            state.take(&ask, &answer, &done, true, now).expect("patient");
+        }
+        for ask in state.next_asks(64, now).expect("patient") {
+            let at = round + if ask.node == fast { 1 } else { 4 };
+            let page = page_of(&ask);
+            flight.push((ask, page, at));
+        }
+        // with every lane empty and the fast member asking nothing, what the slower pages hold is the tail
+        let lanes_empty = state.lane_lengths_for_tests().values().all(|len| *len == 0);
+        if lanes_empty && !flight.iter().any(|(ask, _, _)| ask.node == fast) && !flight.is_empty() {
+            idle_rounds += 1;
+            held_most = held_most.max(flight.iter().map(|(ask, _, _)| ask.tablets.len()).sum());
+        }
+    }
+    // a page reads into two tablets, so a stream asks four, and the slower streams hold no more
+    assert!(
+        held_most <= 4 * slow_streams,
+        "the slower members' {slow_streams} streams held {held_most} tablets in flight while the faster stood idle \
+         for {idle_rounds} rounds"
+    );
+}
+
+/// A stream asks twice the tablets its last page read into, from `BATCH_MIN` to `BATCH`: a page stopped
+/// in its first tablet asks the fewest next, and a page that read its whole batch asks twice as many,
+/// so a count or a page of small partitions grows back to a whole batch
+/// ([O187](../../../../../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages))
+#[test]
+fn a_stream_asks_twice_the_tablets_its_last_page_read_into() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..TABLET_COUNT_U16).collect();
+    let mut state = scan_with(&routes, ReadLevel::One, &tablets, Vec::new(), 1, Duration::from_secs(60));
+    let now = Instant::now();
+    // every stream's first page asks a whole batch; the one followed here is the first, the rest held
+    let mut asks = state.next_asks(64, now).expect("patient");
+    assert!(asks.iter().all(|ask| ask.tablets.len() == super::BATCH), "a first page asked less than a batch");
+    let mut ask = asks.remove(0);
+    // how far each page reads, by the tablets it finishes before the one it stops in, or all of them
+    let reads: [(Option<usize>, usize); 7] = [
+        (Some(0), super::BATCH_MIN),
+        (Some(1), super::BATCH_MIN),
+        (Some(2), 6),
+        (None, 12),
+        (None, 24),
+        (None, 48),
+        (None, super::BATCH),
+    ];
+    for (finish, next) in reads {
+        let page = page_of(&ask);
+        let answer = match finish {
+            Some(finish) => partway(&routes, &page, 10, finish),
+            None => whole(&routes, &page, 10),
+        };
+        state.judge(&ask, &page, &answer, now).expect("no token");
+        let done = answer.finished(&page);
+        state.take(&ask, &answer, &done, true, now).expect("patient");
+        // only the followed stream is idle, the others' pages still in flight
+        let mut again = state.next_asks(64, now).expect("patient");
+        assert_eq!(again.len(), 1, "only the stream answered asks again");
+        ask = again.remove(0);
+        assert_eq!(ask.tablets.len(), next, "a page read {finish:?} tablets whole of {}", page.tablets.len());
+    }
+}

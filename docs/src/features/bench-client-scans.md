@@ -63,8 +63,9 @@ the time; the preferred leader is the one the scan's dealing is judged by too.
   time of 1 µs for every page, read as 0.001 ms, until [Resolved #451](../appendix/resolved/ordered-pages-recorded-by-tablet.md),
   and since then stay empty, a page's times recorded only where its answer carries them (`PageFigures::times`). The
   node's figures are where they are read.
-- **Tablets taken from another member's lane are not counted on client pages**, since the client's driver takes them
-  inside its state.
+- ~~**Tablets taken from another member's lane are not counted on client pages**, since the client's driver takes them
+  inside its state.~~ Counted since [O187](../future-work/scans/batch-by-reach.md): a page's facts carry the tablets
+  its stream took (`PageFacts::taken`), which the bench credits to the page's member as its walk does.
 - **A cluster that has not activated the scans' wire version** refuses a client's scan by name (`WireVersion`); such a
   run names `--scan-path walk`.
 - **The driver's principal has to hold `scan`** on a deployed cluster's table; the walk needed an admin's connection.
