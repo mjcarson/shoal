@@ -447,7 +447,8 @@ async fn body_run(
     // the scan as its way asks it
     let ask = if partitions { ItemScan::new().partitions() } else { ItemScan::new() };
     let before = walks(pool);
-    let cpu_before = shards_cpu();
+    // every thread's time on its cpu, the node's executors' and the client's alike (O177)
+    let threads_before = threads_cpu();
     let started = Instant::now();
     let mut builder = client.scan(ask);
     if let Some((rows, answer, work)) = page {
@@ -460,7 +461,11 @@ async fn body_run(
         read += paged?.len() as u64;
     }
     let took = started.elapsed();
-    let cpu = shards_cpu().saturating_sub(cpu_before);
+    let threads = threads_cpu_between(&threads_before, &threads_cpu());
+    // the node's executors are the shards' threads, its connection's writer among them; every other
+    // thread is the client's, the test's own and its runtime's workers
+    let cpu: u64 = threads.iter().filter(|(name, _)| name.starts_with("unnamed-")).map(|(_, nanos)| nanos).sum();
+    let client_cpu: u64 = threads.iter().filter(|(name, _)| !name.starts_with("unnamed-")).map(|(_, nanos)| nanos).sum();
     let after = walks(pool);
     assert_eq!(read, count, "{state} {body} {way} handed out {read} rows");
     // the client's count of the scan, and the scan class's own figures, the later less the earlier
@@ -479,6 +484,8 @@ async fn body_run(
         "bytes": stats.bytes,
         "longest_frame": stats.longest_frame,
         "shards_cpu_ns": cpu,
+        "client_cpu_ns": client_cpu,
+        "threads_cpu_ns": threads,
         "steps_cpu_ns": steps(&after) - steps(&before),
         "merge_cpu_ns": now.merge_cpu_ns - was.merge_cpu_ns,
         "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
@@ -487,6 +494,25 @@ async fn body_run(
         "task_polls_past": task_polls,
         "task_poll_longest_us": now.polls.tasks.longest_us,
     }))
+}
+
+/// What each thread of this process spent on its cpu between two reads of [`threads_cpu`], by its
+/// name, in nanoseconds; a thread that started or ended between them counts what the reads saw of it
+/// ([O177](../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page))
+///
+/// # Arguments
+///
+/// * `before` - The first read
+/// * `after` - The second
+fn threads_cpu_between(
+    before: &std::collections::BTreeMap<String, u64>,
+    after: &std::collections::BTreeMap<String, u64>,
+) -> std::collections::BTreeMap<String, u64> {
+    // each name's later time less its earlier, none less than nothing
+    after
+        .iter()
+        .map(|(name, nanos)| (name.clone(), nanos.saturating_sub(before.get(name).copied().unwrap_or(0))))
+        .collect()
 }
 
 /// Wait until a scan of every row reads none of them from memory, once a node at the least memory
@@ -752,5 +778,70 @@ async fn what_a_spec_costs() -> Result<(), TestError> {
     }
     pool.exit()?;
     drop(client);
+    Ok(())
+}
+
+/// The ways O177's harness reads the table: in rows and in partitions, each at a page's default bounds
+/// and at the largest
+const COPY_WAYS: [(&str, bool, Option<(u32, u32, u32)>); 4] = [
+    ("rows, default page", false, None),
+    ("rows, max page", false, Some(MAX_PAGE)),
+    ("partitions, default page", true, None),
+    ("partitions, max page", true, Some(MAX_PAGE)),
+];
+
+/// What a scan's small copies cost its node and its client
+/// ([O177](../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)):
+/// unsorted items of 64 bytes and of a kibibyte, one a partition, every row resident, each table
+/// scanned whole through the client in rows and in partitions, each at a page's default bounds and at
+/// the largest. A chunk of rows is gathered and serialized on its shard, and a page in partitions is
+/// read into rows on the client, so each run says the node's shard thread's cpu, its connection's
+/// writer's included, and the client's: every other thread of the process, the test's own and its
+/// runtime's workers, by name. Each run's wall time, its pages and bytes, those figures and the
+/// node's counted parts, three runs a way, a JSON line each. A measurement, not a check: run it on a
+/// quiet host in release, its storage on a filesystem that reads directly, its shard placed by the
+/// physical cores it keeps off and the client by a taskset. `SHOAL_O177_ROWS` sets the rows of each
+/// table (200,000), for a quick run
+///
+/// `SHOAL_O177_DIR=/optane/o177 SHOAL_O177_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_small_copies_cost`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a scan's small copies cost, printed rather than judged"]
+async fn what_small_copies_cost() -> Result<(), TestError> {
+    // the rows of each table, and the physical cores the shard keeps off: a taskset places only the
+    // client's threads
+    let count: u64 = std::env::var("SHOAL_O177_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(200_000);
+    let exclude: Vec<usize> = std::env::var("SHOAL_O177_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    for body in [64usize, 1_000] {
+        // a node of its own for each size, under the directory named or cargo's own
+        let temp_dir = match std::env::var("SHOAL_O177_DIR") {
+            Ok(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                tempfile::TempDir::new_in(dir)?
+            }
+            Err(_) => utils::test_dir(),
+        };
+        // one shard with room for every row resident
+        let mut conf = utils::build_single_shard_config(&temp_dir);
+        conf.resources.memory = 2 << 30;
+        conf.resources.exclude_cores.clone_from(&exclude);
+        let (client, pool) = start(conf).await?;
+        let rows: Vec<Item> = (0..count).map(|id| sized_item(id, body)).collect();
+        insert_items(&client, &rows).await?;
+        drop(rows);
+        // every way three times, a JSON line a run
+        for (way, partitions, page) in COPY_WAYS {
+            for run in 0..3 {
+                let line = body_run(&client, &pool, ("resident", body, way, run), partitions, page, count).await?;
+                println!("{line}");
+            }
+        }
+        pool.exit()?;
+        drop(client);
+    }
     Ok(())
 }

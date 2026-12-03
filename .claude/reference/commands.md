@@ -2223,6 +2223,13 @@ python3 -I shoal-spike-scan/results/o176/perf-symbols.py ../shoal-benchmarks/sho
 # and run again with both sides built as one codegen unit (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1
 # in each worktree, one after the other), by inproc-cgu1.sh, where both clauses held
 python3 -I shoal-spike-scan/results/o176/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o176/inproc-cgu1 > shoal-spike-scan/results/o176/inproc-cgu1-report.md
+# O177 (2026-12-03): one copy a chunk of rows on the shard and one copy a row read in partitions on the client. Its
+# harness came first: unsorted items of 64 bytes and of a kibibyte, one a partition, resident, scanned whole through the
+# client in rows and in partitions at the default page and the largest, a JSON line a run with the shard thread's cpu
+# and the client's (every other thread of the process, `threads_cpu_ns` by name); the predictions are
+# shoal-spike-scan/results/o177/predictions.md. `SHOAL_O177_ROWS` sets each table's rows (200,000; 3,000 for a debug run)
+SHOAL_O177_DIR=/optane/o177 SHOAL_O177_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test scan_cpu -- --ignored --nocapture --exact what_small_copies_cost
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

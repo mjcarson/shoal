@@ -870,11 +870,21 @@ nodes:
       - performance: { text: "No way of the harness is slower than the commit before beyond its ranges, by its shard's cpu or its wall time, the rule's second clause: met built as one codegen unit a side; with the default 16 the one-kind way was 1.020 times, in code O176 does not change", test: "shoal/tests/scan_cpu.rs::what_a_spec_costs", status: met }
   - id: "O177"
     title: "O177 Small copies a chunk and a row, shoalctl's rows formatted again"
+    status: in-progress
     optional: true
     docs: ["../../../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page"]
     description:
       why: "The rows encoder clones a chunk's groups and makes its vectors afresh each chunk, a client reading partitions copies each row twice, and shoalctl formats every kept row again at each page, without bound."
       what: "Each of these copies a row once, and shoalctl's scan view keeps its rows to a cap and formats each once, so a long scroll costs it nothing quadratic."
+      details: "Decided with the user (2026-12-03): measured in process on europa as O175 and O176 were, both sides built as one codegen unit from the start, by a rule written before either side runs; shoalctl's view keeps at most 10,000 rows; the scroll defect found reading shoalctl, a view past 65,535 lines, is filed and resolved as item 480 (node:I480)."
+    acceptance:
+      - unit: { text: "A chunk's root serialized in place, from its gathering, is the bytes an owned GetRows of its rows makes, rows archived and built alike" }
+      - unit: { text: "A warmed chunk gathers its rows asking the allocator for nothing and serializes them asking only for its root, once for rows with nothing out of line" }
+      - integration: { text: "A client reading a scan in partitions allocates no more a row than one reading it in rows, and hands out the same rows" }
+      - integration: { text: "A page in rows shed part way still answers what it covered, O183's chunk made again included" }
+      - unit: { text: "shoalctl's scan view formats each row once over a long scroll, again only when a page widens a column, keeps at most 10,000 rows numbered from the scan's first, and draws what it drew before when none were let go" }
+      - performance: { text: "In process, the client's cpu a row of a resident scan in partitions of 64 B rows at the largest page is lower than the commit before, the ranges disjoint (partitions-client-cpu-small-max)" }
+      - performance: { text: "No way of the harness is slower than the commit before beyond its ranges, by its shard's cpu a row, its client's, or its wall time" }
   - id: "O178"
     title: "O178 A client's connection probes small answers for no loss, not taken"
     status: done
@@ -1330,6 +1340,15 @@ nodes:
       why: "Each walk of an aggregate's page is sized by its 1 MiB answer bound, and a walk whose next partition passes it ends full, which ends the page as `AnswerBytes` with three quarters of its 4 MiB of work left."
       what: "An aggregate's page ends at its work or its deadline, never at an answer bound it has nothing of, so an aggregate over large tablets takes the pages its work allows."
       details: "Found by O186's in-process A/B (2026-12-02): once O186's walks met their bytes before their limit, an archived count of 400,000 ticks took 14 pages a run against 4. Read from the source, the same holds on the tree before O186 for any aggregate over a tablet past 1 MiB, a tablet of 365-byte sales ending its page after about 2,870. O204's sizing of an aggregate's walk by its work would end it; short of that, an aggregate's page could read on after a full walk while its work has room, keeping F142's rule for a cut partition."
+  - id: "I480"
+    title: "Item 480: shoalctl's view past 65,535 lines scrolls back and never reaches its end"
+    status: in-progress
+    description:
+      why: "shoalctl counts a tab's lines as a u16, which wraps past 65,535 lines, about 32,766 scan rows, so a view scrolled down jumps back and asks a scan's next page from there, and ratatui's u16 scroll can never draw a line past 65,535."
+      what: "A tab's view scrolls through any number of lines to its last, drawing only the lines it shows, and asks a scan's next page only at its end."
+      details: "Found reading shoalctl's scan view for O177 (2026-12-03), and fixed in the same node, as decided with the user."
+    acceptance:
+      - unit: { text: "A view of 70,000 lines scrolled down never moves back, draws its last line at its end, and asks a running scan's next page only there" }
   - id: "O204"
     title: "O204 An aggregate's walk sized by its work, not its answer"
     optional: true
