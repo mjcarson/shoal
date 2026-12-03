@@ -586,8 +586,29 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
     let encode_tablet_arms = schema.tables.iter().map(|table| {
         let field_ident = &table.access;
         let variant_ident = &table.row;
+        // a bucket's generated tables are never scanned in rows, so no step holds their rows to a spec
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => self.#field_ident.encode_batch(batch, out),
+            };
+        }
+        // one arm a projection, each naming the type a kept row is built as on the loop (O188)
+        let projection_ident = format_ident!("{}Projection", variant_ident);
+        let projection_arms = table.projections.iter().map(|projection| {
+            quote! {
+                #projection_ident::#projection => self.#field_ident.encode_batch_as::<#projection>(batch, out),
+            }
+        });
         quote! {
-            #table_names_ident::#variant_ident => self.#field_ident.encode_batch(batch, out),
+            #table_names_ident::#variant_ident => match batch.spec {
+                // a page whose spec filters or projects has its rows held to it on the loop (O188)
+                Some(spec) => match spec.of::<#variant_ident>()?.projection {
+                    #(#projection_arms)*
+                    // a page that projects nothing takes its kept rows whole
+                    _ => self.#field_ident.encode_batch_as::<#variant_ident>(batch, out),
+                },
+                None => self.#field_ident.encode_batch(batch, out),
+            },
         }
     });
     // build our walked stripe arms, one for each bucket's stripe table

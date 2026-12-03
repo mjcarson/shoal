@@ -3204,6 +3204,31 @@ where
         )
     }
 
+    /// An encode step of some planned partitions for a page whose spec filters or projects, taken as
+    /// [`encode_batch`](Self::encode_batch) takes them: a sorted table holds no row to its page's spec on the
+    /// loop, so its page's task filters and projects every row as before
+    /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C holds an unsorted table's)
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - What the step asks for
+    /// * `out` - Where each key's answer goes
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`encode_batch`](Self::encode_batch) fails.
+    pub fn encode_batch_as<P>(
+        &self,
+        batch: &EncodeBatch,
+        out: &mut Vec<Option<Captured>>,
+    ) -> Result<EncodeTook, ServerError>
+    where
+        P: crate::shared::traits::ShoalProjection<Row = R>,
+    {
+        // every partition as a step of whole partitions takes it
+        self.encode_batch(batch, out)
+    }
+
     /// Count a resident partition's live rows where it lies, for a count's capture on the loop, within
     /// what is left of the rows the capture may step through
     /// ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))

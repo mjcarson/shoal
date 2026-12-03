@@ -2268,6 +2268,18 @@ python3 -I shoal-spike-scan/results/o177/inproc-report.py ../shoal-benchmarks/sh
 # node program's allocator (the system's otherwise, which every scan_cpu measurement before O188 ran on)
 SHOAL_O188_DIR=/optane/o188 SHOAL_O188_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
     --test scan_cpu -- --ignored --nocapture --exact what_an_encode_step_costs
+# side A's profile (europa, release, one codegen unit, frame pointers: DWARF unwinding left most of a shard's async
+# polls with no frame), the shard's cpu at 1 kHz on each allocator, then its samples by part and its encode steps by
+# what they did (the libc offsets named by where they lie)
+ALLOC=system sh shoal-spike-scan/results/o188/perf.sh; ALLOC=mimalloc sh shoal-spike-scan/results/o188/perf.sh
+python3 -I shoal-spike-scan/results/o188/perf-groups.py target/lab/o188-ab/prof-a-mimalloc.data
+# side B: a step's serializer (walk/serializer.rs), buffers reserved at their counted size, a sorted piece written where
+# its rows lie (PieceRef), the deadline's clock every fourth row; its rows
+cargo test -p shoal-core --lib -- a_value_serialized_in_a_step_is_its_to_bytes a_value_reserved_at_its_size_allocates_once \
+    a_step_allocates_once_a_row no_later_partition_starts_three_rows_past_the_copys_deadline a_borrowed_piece
+# side C: a page in rows that filters or projects has its loaded unsorted rows held to its spec on the loop; its rows,
+# in a binary of their own since one holds every encode step
+cargo test -p shoal --test scan_loop_spec
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

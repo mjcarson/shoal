@@ -50,6 +50,7 @@ use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
 use crate::shared::queries::{
+    ScanSpec,
     ConditionRefusal, UnsortedConditional, UnsortedExists, UnsortedGet, UnsortedQuery, UnsortedUpdate,
     UnsortedWrite,
 };
@@ -274,6 +275,15 @@ pub struct PersistentUnsortedTable<R: ShoalUnsortedTable, S: StorageSupport, N: 
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure_all)]
+/// The bytes past its archived root a projection built on an encode step's loop is reserved with, for
+/// what it holds out of line: most projections hold a few short fields, and one that holds more grows its
+/// buffer as rkyv grows any ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+const PROJECTED_SLACK: usize = 64;
+
+/// How an encode step builds a kept row as its page's projection and serializes it through the step's
+/// serializer ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+type Projector<'p, R> = dyn Fn(&R, &mut StepSerializer<'_>) -> Result<AlignedVec, rkyv::rancor::Error> + 'p;
+
 impl<R: ShoalUnsortedTable + 'static, S: StorageSupport, N: TableNameSupport>
     PersistentUnsortedTable<R, S, N>
 where
@@ -2671,13 +2681,78 @@ where
         batch: &EncodeBatch,
         out: &mut Vec<Option<Captured>>,
     ) -> Result<EncodeTook, ServerError> {
+        // a step of whole rows, its page's spec, if any, holding none of them (O188)
+        self.encode_batch_spec(batch, out, None, None)
+    }
+
+    /// An encode step of some planned partitions for a page whose spec filters or projects: each loaded row
+    /// held to its filter on the loop, dropped there or built as its projection `P`, every other row taken
+    /// as [`encode_batch`](Self::encode_batch) takes it
+    /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
+    ///
+    /// A row held as its archive's bytes is shared as before, its filter and projection the page's task's,
+    /// since sharing it copies nothing on the loop.
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - What the step asks for, its page's spec among it
+    /// * `out` - Where each key's answer goes
+    ///
+    /// # Errors
+    ///
+    /// Fails if the page's spec is not this table's, or a loaded row or its projection cannot be serialized.
+    pub fn encode_batch_as<P>(
+        &self,
+        batch: &EncodeBatch,
+        out: &mut Vec<Option<Captured>>,
+    ) -> Result<EncodeTook, ServerError>
+    where
+        P: ShoalProjection<Row = R>,
+    {
+        // the page's spec as this table's own, read once at its admission (O176)
+        let spec = match batch.spec {
+            Some(spec) => Some(spec.of::<R>()?),
+            None => None,
+        };
+        // a page of whole rows builds no projection, and one that projects builds `P` from each kept row
+        let project = |row: &R, serializer: &mut StepSerializer<'_>| {
+            serializer.serialize(&P::from_row(row), std::mem::size_of::<<P as Archive>::Archived>() + PROJECTED_SLACK)
+        };
+        let projector: Option<&Projector<'_, R>> = if P::IDENTITY.is_some() { None } else { Some(&project) };
+        self.encode_batch_spec(batch, out, spec, projector)
+    }
+
+    /// An encode step of some planned partitions, each loaded row held to a spec if one is given
+    /// (M23, F137, O188)
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - What the step asks for
+    /// * `out` - Where each key's answer goes
+    /// * `spec` - The page's spec, which each loaded row is held to on the loop, if any
+    /// * `projector` - How a kept row is built as its page's projection and serialized, none for whole rows
+    ///
+    /// # Errors
+    ///
+    /// Fails if a loaded row or its projection cannot be serialized.
+    fn encode_batch_spec(
+        &self,
+        batch: &EncodeBatch,
+        out: &mut Vec<Option<Captured>>,
+        spec: Option<&ScanSpec<R>>,
+        projector: Option<&Projector<'_, R>>,
+    ) -> Result<EncodeTook, ServerError> {
         // the tablet's own map, and nothing of any other tablet
         let map = self.partitions.tablet_map(batch.tablet);
         encode_batch(
             batch,
             out,
             |key| map.and_then(|map| map.get(&key)),
-            |entry, _, serializer| Self::walk_row(entry, batch.fields, serializer),
+            |entry, _, serializer| match Self::held_row(entry, spec, projector, serializer, u64::MAX)? {
+                // the first is taken whatever its bytes, as every step's first is
+                Some(EncodeFit::Taken(captured, _)) => Ok(captured),
+                _ => Self::walk_row(entry, batch.fields, serializer),
+            },
             |entry, room, serializer| {
                 // a deleted row hides its archived copy and needs no room
                 let live = match entry {
@@ -2691,6 +2766,10 @@ where
                 if room.rows == 0 {
                     return Ok(EncodeFit::Untaken { by_rows: true });
                 }
+                // a loaded row held to its page's spec: dropped, or its projection if it fits (O188)
+                if let Some(fit) = Self::held_row(entry, spec, projector, serializer, room.bytes)? {
+                    return Ok(fit);
+                }
                 let bytes = match entry {
                     MaybeLoaded::Loaded { .. } => entry.size() as u64,
                     MaybeLoaded::Accessible(read) => read.as_bytes().len() as u64,
@@ -2701,6 +2780,55 @@ where
                 Ok(EncodeFit::Taken(Self::walk_row(entry, batch.fields, serializer)?, 1))
             },
         )
+    }
+
+    /// A loaded live row held to its page's spec on the loop: dropped if its filter drops it, built as its
+    /// projection and serialized if the page projects and the projection fits the bytes left, or none for a
+    /// row taken as its step takes any, whole, shared or a shadow
+    /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The partition, as the table holds it
+    /// * `spec` - The page's spec, if its rows are held to it on the loop
+    /// * `projector` - How a kept row is built as its page's projection, none for whole rows
+    /// * `serializer` - The step's serializer
+    /// * `room` - The bytes the step has left for it
+    ///
+    /// # Errors
+    ///
+    /// Fails if its projection cannot be serialized.
+    fn held_row(
+        entry: &MaybeLoaded<UnsortedPartition<R>>,
+        spec: Option<&ScanSpec<R>>,
+        projector: Option<&Projector<'_, R>>,
+        serializer: &mut StepSerializer<'_>,
+        room: u64,
+    ) -> Result<Option<EncodeFit>, ServerError> {
+        // only a loaded live row of a page that holds its rows to its spec
+        let (Some(spec), MaybeLoaded::Loaded { partition, .. }) = (spec, entry) else {
+            return Ok(None);
+        };
+        let MaybeRow::Row(row) = &partition.row else {
+            return Ok(None);
+        };
+        // the page's bounds count it as its whole row, whatever it comes to
+        let estimate = partition.size as u64;
+        // a row the filter drops copies nothing and hands nothing out, read here as the task would read it
+        if spec.filters.as_ref().is_some_and(|filter| !R::is_filtered(filter, row)) {
+            return Ok(Some(EncodeFit::Taken(Captured::Dropped { estimate }, 1)));
+        }
+        // a page of whole rows takes a kept row whole, as every step does
+        let Some(project) = projector else {
+            return Ok(None);
+        };
+        // and a page that projects builds its projection here, into a buffer about its archived size, and
+        // leaves it for a step of its own if it does not fit what the step has left
+        let bytes = project(row, serializer)?;
+        if bytes.len() as u64 > room {
+            return Ok(Some(EncodeFit::Untaken { by_rows: false }));
+        }
+        Ok(Some(EncodeFit::Taken(Captured::Projected { bytes, estimate }, 1)))
     }
 
     /// One planned row as an encode step takes it: a loaded one serialized whole, or as its fields

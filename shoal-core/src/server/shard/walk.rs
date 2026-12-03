@@ -497,6 +497,17 @@ impl WalkPage {
         self.next.is_some() && !self.full && self.position.is_empty() && self.paced < PACED_BOUND
     }
 
+    /// Whether a scan's page whose rows are held to its spec on the loop can read its tablet on from where this
+    /// walk stopped, full or not: such a walk's bytes count a row dropped or projected on the loop as its whole
+    /// row, so it can come back full while its page's answer holds almost nothing, and the page reads on but
+    /// for a cut partition or a device that held it back
+    /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
+    #[must_use]
+    pub fn can_read_on_held(&self) -> bool {
+        // as can_read_on, but for its bytes
+        self.next.is_some() && self.position.is_empty() && self.paced < PACED_BOUND
+    }
+
     /// The page's partitions as an answer's body in partitions, the page's draw going with them
     ///
     /// Takes the partitions and the draw out of the page, leaving its figures - its cursor, its
@@ -777,6 +788,9 @@ pub struct WalkCall {
     /// (zero for none), which this page's capture step may take ahead of their walks; none for every
     /// other page (O174)
     pub ahead: Option<Box<[(u16, u64)]>>,
+    /// The scan's spec, for a scan's page in rows that filters or projects, which its encode steps hold each
+    /// loaded row of an unsorted table to on the loop ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C); none for every other page
+    pub spec: Option<crate::server::tables::walk::spec::ReadSpec>,
 }
 
 impl std::fmt::Debug for WalkCall {
@@ -844,6 +858,8 @@ pub struct QueuedCapture {
     /// The tablets of that page after it its capture step may take ahead of their walks, each with its
     /// floor (O174)
     ahead: Option<Box<[(u16, u64)]>>,
+    /// The scan's spec its encode steps hold its rows to on the loop, if any (O188)
+    spec: Option<crate::server::tables::walk::spec::ReadSpec>,
 }
 
 /// A tablet of a scan's page a capture step took ahead of its walk, kept on its shard until the walk that
@@ -876,6 +892,9 @@ struct ScanOf {
     page: Option<u64>,
     /// The tablets after it, ascending, each with its floor (zero for none)
     ahead: Option<Box<[(u16, u64)]>>,
+    /// The scan's spec, for a page in rows that filters or projects, which its encode steps hold its rows to
+    /// on the loop ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+    spec: Option<crate::server::tables::walk::spec::ReadSpec>,
 }
 
 /// What a capture step took ahead of its tablets' walks: the captures, and their keys, rows, bytes and
@@ -1741,9 +1760,10 @@ pub async fn walk_page<D: ShoalDatabase>(
         resume: None,
         keys: None,
         then: None,
-        // no scan page's tablet, so none taken ahead of its walk (O174)
+        // no scan page's tablet, so none taken ahead of its walk (O174), nor any spec held on the loop (O188)
         page: None,
         ahead: None,
+        spec: None,
     };
     if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
         return Err(WalkRefusal::new(ErrorCode::Unavailable, LOOP_GONE));
@@ -1961,9 +1981,10 @@ where
             then,
             page,
             ahead,
+            spec,
         } = call;
         let class = ask.class;
-        let scan = ScanOf { page, ahead };
+        let scan = ScanOf { page, ahead, spec };
         if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume, keys, then, scan) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
@@ -2013,7 +2034,7 @@ where
             )
         })?;
         // the range has to be the tablet's, the bounds the ones a page may ask, and its named keys its range's
-        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref(), then.as_ref())?;
+        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref(), then.as_ref(), scan.spec.as_ref())?;
         // the executor hosting the tablet on this node
         let host = self.walk_host(ask.tablet)?;
         if host != self.shard_id {
@@ -2043,6 +2064,8 @@ where
                 // ahead of its walk (O174)
                 page: None,
                 ahead: None,
+                // its spec goes with it, for the encode steps of the executor that reads it (O188)
+                spec: scan.spec,
             };
             let mut comms = self.comms.clone();
             let reply = reply.clone();
@@ -2156,6 +2179,7 @@ where
                 then,
                 page: scan.page,
                 ahead: scan.ahead,
+                spec: scan.spec,
             })));
             return Ok(());
         }
@@ -2268,6 +2292,7 @@ where
             then,
             page,
             ahead,
+            spec,
         } = queued;
         let class = ask.class;
         // a page its waiter gave up while it waited for its capture is let go uncaptured, its bytes
@@ -2276,7 +2301,7 @@ where
             self.walks.class_figures(class).abandoned += 1;
             return;
         }
-        let scan = ScanOf { page, ahead };
+        let scan = ScanOf { page, ahead, spec };
         if let Err(refusal) =
             self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume, keys, then, scan)
         {
@@ -2309,6 +2334,8 @@ where
             tablet: ask.tablet,
             keys: &ask.keys,
             fields: ask.fields,
+            // its page's spec, which its rows are held to on the loop (O188)
+            spec: ask.spec.as_ref(),
             piece: crate::server::tables::walk::PieceAsk {
                 after: ask.after.take(),
                 bytes: STEP as u64,
@@ -2405,7 +2432,7 @@ where
                 format!("this schema has no table with the identity {}", ask.table),
             )
         })?;
-        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref(), then.as_ref())?;
+        let bounds = Self::walk_bounds(&ask, paged, resume.as_deref(), keys.as_ref(), then.as_ref(), scan.spec.as_ref())?;
         // still hosted here: a rehome or a move cannot have taken it while the page waited
         if self.walk_host(ask.tablet)? != self.shard_id {
             return Err(WalkRefusal::new(
@@ -2569,7 +2596,8 @@ where
                 ..*ask
             };
             let then = bounds.read_on.then.as_ref();
-            let Ok(Some(ahead_bounds)) = Self::walk_bounds(&ahead_ask, true, None, None, then) else {
+            // its page's spec, as its first walk's (O188)
+            let Ok(Some(ahead_bounds)) = Self::walk_bounds(&ahead_ask, true, None, None, then, bounds.spec.as_ref()) else {
                 break;
             };
             if self.walk_host(tablet).ok() != Some(self.shard_id) {
@@ -2755,12 +2783,14 @@ where
     /// * `resume` - Where it goes on inside the partition at its cursor, if an earlier page cut it
     /// * `keys` - The partitions it walks, named in the order it hands them out, if it names them (O197)
     /// * `then` - The tablets of the scan's page it is one tablet of, if it is one (O181)
+    /// * `spec` - The scan's spec its encode steps hold its rows to on the loop, if any (O188)
     fn walk_bounds(
         ask: &WalkAsk,
         paged: bool,
         resume: Option<&[u8]>,
         keys: Option<&Arc<NamedKeys>>,
         then: Option<&Arc<[u16]>>,
+        spec: Option<&crate::server::tables::walk::spec::ReadSpec>,
     ) -> Result<Option<WalkBounds>, WalkRefusal> {
         // a tablet id is twelve bits
         if usize::from(ask.tablet) >= TABLET_COUNT {
@@ -2834,6 +2864,8 @@ where
             fields: ask.fields,
             // only a scan's page over several tablets counts its rows alone, as an aggregate's page asks (O184)
             counts: ask.counts && paged && ask.class == WalkClass::Scan,
+            // and only a scan's page has its rows held to its spec on the loop (O188)
+            spec: spec.filter(|_| ask.class == WalkClass::Scan).cloned(),
             keys: keys.cloned(),
             // a driver's walk goes on through its tablets in key order, so it reads its map ahead past
             // its tablet; a scan's reads it only as far as its own request does: to its range's last
@@ -3223,9 +3255,10 @@ where
                 resume: None,
                 keys: None,
                 then: None,
-                // no scan page's tablet, so none taken ahead of its walk (O174)
+                // no scan page's tablet, so none taken ahead of its walk (O174), nor any spec held on the loop (O188)
                 page: None,
                 ahead: None,
+                spec: None,
             }),
             // a scan's page on a node answering none is refused by name before it draws (F116);
             // otherwise it draws its bytes first off the loop, waiting its turn for room until its
@@ -3251,9 +3284,11 @@ where
                                     resume: None,
                                     keys: None,
                                     then: None,
-                                    // no scan page's tablet, so none taken ahead of its walk (O174)
+                                    // no scan page's tablet, so none taken ahead of its walk (O174), nor any
+                                    // spec held on the loop (O188)
                                     page: None,
                                     ahead: None,
+                                    spec: None,
                                 };
                                 if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
                                     let _ = reply.try_send(Err(WalkRefusal::new(

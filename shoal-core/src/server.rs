@@ -1083,9 +1083,10 @@ where
             resume: None,
             keys: None,
             then: None,
-            // no scan page's tablet, so none taken ahead of its walk (O174)
+            // no scan page's tablet, so none taken ahead of its walk (O174), nor any spec held on the loop (O188)
             page: None,
             ahead: None,
+            spec: None,
         })))
         .map_err(|_| ServerError::ShardFailed {
             shard: 0,

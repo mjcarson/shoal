@@ -2066,6 +2066,20 @@ impl<D: ShoalDatabase> PageTask<D> {
             .await
     }
 
+    /// The spec this page's encode steps hold its rows to on the loop: a page answered in rows whose spec
+    /// filters or projects, never an aggregate's, an ordered page's or a listing's, whose rows are read as
+    /// they always were ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page so far
+    fn loop_spec(&self, page: &ScanRead) -> Option<ReadSpec> {
+        // a page in rows of a table's own rows, read once at its admission
+        let rows = self.ask.body == ScanBody::Rows && !self.ask.listing && self.ask.ordered.is_none() && page.aggregate.is_none();
+        // and a spec that keeps something less than every row's every field
+        self.ask.read.as_ref().filter(|spec| rows && !spec.is_plain()).cloned()
+    }
+
     /// Read one walk of a tablet into the page, within what the page has left: a span of its keys for a
     /// page of its keys, or a step of its index's partitions, named in the index's order, for an ordered
     /// page of whole rows (F166,
@@ -2184,6 +2198,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             then: Some(then),
             page: Some(self.id),
             ahead,
+            // a page in rows that filters or projects has its rows held to its spec on the loop (O188)
+            spec: self.loop_spec(page),
         };
         if self.loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
             return Err(stop(
@@ -2227,15 +2243,28 @@ impl<D: ShoalDatabase> PageTask<D> {
                 if read.full {
                     let answer_left = self.ask.answer_bytes.saturating_sub(page.bytes);
                     let work_left = self.ask.work.saturating_sub(page.work);
-                    page.ended = if work_left < answer_left {
-                        ScanEnded::Work
-                    } else {
-                        ScanEnded::AnswerBytes
-                    };
-                    self.full = true;
+                    // a page whose rows are held to its spec on the loop counts a row dropped or projected
+                    // there against its walk's bytes as its whole row, so a walk can come back full of rows
+                    // that put almost nothing in its answer: such a page is full of its work alone, and reads
+                    // on otherwise, its own bounds judging its answer after every walk
+                    // ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
+                    let held = self.loop_spec(page).is_some();
+                    if !held || work_left < answer_left {
+                        page.ended = if work_left < answer_left {
+                            ScanEnded::Work
+                        } else {
+                            ScanEnded::AnswerBytes
+                        };
+                        self.full = true;
+                    }
                 }
-                // whether it could be read on from where it stopped, judged before its partitions are taken
-                let again = read.can_read_on();
+                // whether it could be read on from where it stopped, judged before its partitions are taken: a
+                // page held to its spec on the loop reads on past a walk full of its bytes alone (O188)
+                let again = if read.full && !self.full {
+                    read.can_read_on_held()
+                } else {
+                    read.can_read_on()
+                };
                 // read to its end, or left at a key
                 Ok(match self.take(page, read).await? {
                     None => WalkedTablet::Done,

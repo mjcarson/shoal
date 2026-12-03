@@ -102,6 +102,13 @@ where
     body.mark_whole(None);
     for (at, partition) in partitions.iter().enumerate() {
         let key = partition.key;
+        // a listing reads its rows' fields, never a row held to a filter on the loop
+        // ([O188](../../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+        if partition.kind != super::WalkedKind::Partition {
+            return Err(ServerError::GlommioGeneric(format!(
+                "a listing's partition {key:016x} was held to a filter on the loop"
+            )));
+        }
         if body.last_read != Some(key) {
             body.partitions_read += 1;
             body.last_read = Some(key);

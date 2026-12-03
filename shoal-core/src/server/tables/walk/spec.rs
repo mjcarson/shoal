@@ -136,6 +136,17 @@ impl ReadSpec {
     }
 }
 
+impl PartialEq for ReadSpec {
+    /// Two specs are the same read, one page's carried to its walks and its encode steps (O188): a spec is
+    /// never read twice for a page, so the same read is the same spec
+    fn eq(&self, other: &Self) -> bool {
+        // the one read both share
+        Arc::ptr_eq(&self.typed, &other.typed)
+    }
+}
+
+impl Eq for ReadSpec {}
+
 impl std::fmt::Debug for ReadSpec {
     /// What admission judged of the spec, since its filter's values are the table's own and many
     ///

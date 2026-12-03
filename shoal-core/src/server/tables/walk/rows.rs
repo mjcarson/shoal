@@ -35,17 +35,18 @@
 
 use std::sync::Arc;
 
+use rkyv::bytecheck::CheckBytes;
 use rkyv::rancor::{Fallible, Source, Strategy};
 use rkyv::ser::{Allocator, Writer};
 use rkyv::util::AlignedVec;
 use rkyv::vec::{ArchivedVec, VecResolver};
 use rkyv::{Archive, Place, Serialize};
 
-use super::WalkedPartition;
+use super::{WalkedKind, WalkedPartition};
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::steps::{Steps, STEP};
 use crate::server::ServerError;
-use crate::shared::partitions::{ArchivedPartition, PartitionedRow};
+use crate::shared::partitions::{ArchivedPartition, PartitionValidator, PartitionedRow};
 use crate::shared::protocol::scan::{padding_of, ChunkHead, ChunkKind, CHUNK_HEAD_LEN};
 use crate::shared::queries::ScanSpec;
 use crate::shared::rearchive::Rearchive;
@@ -580,6 +581,7 @@ where
     R: ShoalTableSupport + PartitionedRow,
     P: ShoalProjection<Row = R>,
     for<'b> P: Serialize<RootSerializer<'b>>,
+    <P as Archive>::Archived: rkyv::Portable + for<'v> CheckBytes<PartitionValidator<'v>> + 'static,
 {
     // a partition that does not validate is named by its key
     let named = |key: u64, error: rkyv::rancor::Error| {
@@ -600,8 +602,53 @@ where
             body.partitions_read += 1;
             body.last_read = Some(key);
         }
+        // a row its encode step held to the filter on the loop: dropped there, read and handed out nothing,
+        // or kept and built as its projection there, gathered as it lies
+        // ([O188](../../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
+        match partition.kind {
+            WalkedKind::Partition => {}
+            // its row read and dropped on the loop, counted into the page's steps by its size as a row the
+            // task reads and drops is, so the page offers its core up as it goes (Resolved #382)
+            WalkedKind::Dropped { estimate } => {
+                body.rows_read += u64::from(partition.rows);
+                body.stepped += estimate;
+                // truncation cannot happen: a row's count is far below a usize
+                #[allow(clippy::cast_possible_truncation)]
+                steps.take(estimate as usize).await;
+            }
+            WalkedKind::Projected { estimate } => {
+                let archived = partition
+                    .bytes
+                    .archived::<<P as Archive>::Archived>()
+                    .map_err(|error| named(key, error))?;
+                body.rows_read += 1;
+                // its row's size is its step's work, as a row the task projects is
+                body.stepped += estimate;
+                // truncation cannot happen: a row's count is far below a usize
+                #[allow(clippy::cast_possible_truncation)]
+                steps.take(estimate as usize).await;
+                chunk.found.push(Found::Archived(archived));
+                match chunk.groups.last_mut() {
+                    Some(group) if group.partition == key => group.len += 1,
+                    _ => chunk.groups.push(RowGroup { partition: key, len: 1 }),
+                }
+                // a chunk is filled by its rows' bytes, a projection's its own
+                let each = (partition.bytes.len() as u64).max(1);
+                chunk.bytes += each;
+                // a step's bytes of rows are a chunk, as a row gathered from its partition ends one
+                if chunk.bytes >= STEP as u64 {
+                    let full = std::mem::replace(&mut chunk, Gathering::take(&mut spare));
+                    let kept = (&mut marked, &mut spare);
+                    if let Err(shed) = write_chunk(full, None, kept, body, budget, steps, given_up).await? {
+                        return Ok(Err(shed));
+                    }
+                }
+            }
+        }
         let pieces = 1 + partition.more.len();
-        for (index, piece) in partition.pieces().enumerate() {
+        // a row held to the filter on the loop has no partition's pieces to read (O188)
+        let walked = if partition.kind == WalkedKind::Partition { pieces } else { 0 };
+        for (index, piece) in partition.pieces().enumerate().take(walked) {
             // the piece as its table's archived partition where it lies: validated only if no look the
             // walk took at it kept that it was, as a copy it hands out or a piece a fold made
             // ([O173](../../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))

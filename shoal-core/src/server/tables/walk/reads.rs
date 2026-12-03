@@ -1122,6 +1122,7 @@ mod tests {
             keys: None,
             read_on: ReadOn::driver(),
             counts: false,
+            spec: None,
         };
         // the view a table's walk takes, its cursors reading the map ahead to the page's high end
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high, None));
@@ -1150,6 +1151,7 @@ mod tests {
             keys: None,
             read_on: ReadOn::driver(),
             counts: false,
+            spec: None,
         };
         // the view a table's walk of fields alone takes
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high, None)).fields_only(true);
@@ -1393,6 +1395,7 @@ mod tests {
             keys: Some(named.clone()),
             read_on: ReadOn::driver(),
             counts: false,
+            spec: None,
         };
         // the view a table's walk of named keys takes, in their order, and a resident tombstone of 40
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk_points(named.sorted().clone())).in_order(named.clone());
@@ -1507,6 +1510,7 @@ mod tests {
                     keys: None,
                     read_on: ReadOn::driver(),
                     counts: false,
+                    spec: None,
                 };
                 let resident: VecDeque<(u64, Captured)> =
                     (1..=3_000u64).map(|key| (key * 10, Captured::Shadow)).collect();
@@ -1942,6 +1946,7 @@ mod tests {
             keys: None,
             read_on: ReadOn::driver(),
             counts: true,
+            spec: None,
         };
         // the view a table's walk takes, its cursors reading the map ahead to the page's high end
         let archived = ArchivedWalk::new(map.clone(), map.scan_walk(start, 1000, 1000, None));

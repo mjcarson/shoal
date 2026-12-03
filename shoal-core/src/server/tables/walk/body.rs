@@ -237,6 +237,10 @@ impl PartitionBody {
         let last = partitions.len().saturating_sub(1);
         for (at, partition) in partitions.iter().enumerate() {
             let key = partition.key;
+            // a page in partitions is a plain scan's, whose rows are never held to a filter on the loop (O188)
+            if partition.kind != super::WalkedKind::Partition {
+                return Err(refused(key, "its row was held to a filter on the loop"));
+            }
             // the page's last partition, when the page stopped inside it
             let open = cut && at == last;
             // keys rise across a page, as the reader holds them to
@@ -432,6 +436,7 @@ mod tests {
             bytes: bytes.into(),
             more: pieces.into_iter().map(RecordBytes::from).collect(),
             more_rows: counts[1..].to_vec(),
+            kind: crate::server::tables::walk::WalkedKind::Partition,
         }
     }
 
@@ -580,6 +585,7 @@ mod tests {
                     bytes,
                     more: Vec::new(),
                     more_rows: Vec::new(),
+                    kind: crate::server::tables::walk::WalkedKind::Partition,
                 }
             })
             .collect();

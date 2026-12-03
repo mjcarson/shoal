@@ -504,8 +504,11 @@ async fn a_filtered_page_reads_its_tablet_to_its_work() -> Result<(), TestError>
     let read: Vec<&ScanRead> = pages.iter().filter(|page| page.work > 0).collect();
     assert_eq!(read.len(), 2, "the tablet took {} pages: {ended:?}", read.len());
     assert_eq!(read[0].ended, ScanEnded::Work, "{ended:?}");
-    // past its work by no more than the one walk that crossed it
-    assert!(read[0].work >= 4 << 20 && read[0].work < (4 << 20) + (1 << 20), "{ended:?}");
+    // to its work, past it by no more than the one walk that crossed it, or short of it by less than a row where
+    // its last walk had no room for one: a page whose rows are held to its filter on the loop counts each by its
+    // estimate, and its walks end where the next does not fit
+    // ([O188](../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+    assert!(read[0].work + 4096 >= 4 << 20 && read[0].work < (4 << 20) + (1 << 20), "{ended:?}");
     pool.exit()?;
     drop(client);
     Ok(())

@@ -151,6 +151,13 @@ where
     let folds = !body.partial.terms.is_empty();
     for partition in partitions {
         let key = partition.key;
+        // an aggregate's page never has its rows held to its filter on the loop, whose answers are a page
+        // in rows's alone ([O188](../../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+        if partition.kind != super::WalkedKind::Partition {
+            return Err(ServerError::GlommioGeneric(format!(
+                "an aggregate's partition {key:016x} was held to its filter on the loop"
+            )));
+        }
         body.partitions_read = body.partitions_read.saturating_add(1);
         for piece in partition.pieces() {
             // the piece as its table's archived partition where it lies: validated only if no look the
