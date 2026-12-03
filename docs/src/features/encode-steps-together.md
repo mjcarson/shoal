@@ -57,11 +57,17 @@ no table's learned cost a row can stop being taught. Both are kept, below.
     its bytes, by its table's count, fit what is left of 64 KiB and its rows fit what is left of the
     rows an uncut step may take, `min(rows_of, ENCODE_ROWS_WHOLE)`; a shared one only if its records
     fit the bytes left; a shadow, or a key resident no longer, always, at no cost;
-  - **no key starts once the copy's deadline has passed** (`ENCODE_COPY_TIME`, 25 µs from the step's
-    start), whatever room is left;
+  - ~~**no key starts once the copy's deadline has passed**~~ **no key starts once the copy's deadline
+    has passed and three more rows were taken** (`ENCODE_COPY_TIME`, 25 µs from the step's start), whatever
+    room is left: since [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) the clock is read before a key only once four rows were taken since
+    its last read, as a piece's copy reads it (`PIECE_CLOCK_ROWS`), each key counted as one row at least;
   - **the first key that does not fit ends the step**, marked `held_by_rows` if its rows were why.
 - **The step is counted once**, its keys the keys it answered, so a node's figures still count every
   partition's key and rows once.
+- **Every partition the step copies is written through one serializer for the step** (`StepSerializer`,
+  [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)): its thread's arena and one sharing map held for the whole step, and each partition
+  written into a buffer reserved at its counted size, never grown from empty as `rkyv::to_bytes` grows one.
+  Its bytes are `to_bytes`'s.
 - **A step teaches over every row it encoded** (`EncodeCosts::learn`), each key's lookup inside its cost
   a row. A step whose rows allowance ended it teaches however few rows it took.
 - **A step that could not encode answers its first key as resident no longer**, so its archive is read
@@ -114,7 +120,8 @@ no table's learned cost a row can stop being taught. Both are kept, below.
 ## Invariants to uphold
 
 - **A step takes no more than 64 KiB and a row of its partitions together**, no more rows than its
-  table's cost allows, no more than 64 rows uncut, and **starts no partition past its copy's deadline**.
+  table's cost allows, no more than 64 rows uncut, and ~~**starts no partition past its copy's deadline**~~
+  **starts no partition once three rows were taken past its copy's deadline** ([O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)).
 - **Every partition after a step's first is taken whole or left, never cut**, and a step that continues
   a partition, or leaves rows of one to come, takes nothing else.
 - **Every key a step answers is a fresh lookup at that step**, answered in key order, the first always.
@@ -149,7 +156,8 @@ did not move past their noise. The drivers' rounds beside a device failed, a dee
 | `a_later_partition_is_taken_whole_or_left` | `shoal-core/src/server/tables/walk.rs` | A later partition is cut to fit, taken past 64 KiB together, a shared one's records not counted, or a key resident no longer ends the step |
 | `a_step_its_rows_ended_says_so` | `shoal-core/src/server/tables/walk.rs` | A step its rows allowance ended does not say so, or one its bytes ended does |
 | `a_partition_in_pieces_is_taken_alone` | `shoal-core/src/server/tables/walk.rs` | A step continuing a partition, or one whose first answer leaves rows to come, takes another partition |
-| `no_later_partition_starts_past_the_copys_deadline` | `shoal-core/src/server/tables/walk.rs` | A partition starts past the copy's deadline |
+| `no_later_partition_starts_three_rows_past_the_copys_deadline` (`no_later_partition_starts_past_the_copys_deadline` before O188) | `shoal-core/src/server/tables/walk.rs` | A partition starts once three rows were taken past the copy's deadline, or a run of shared partitions never reads the clock |
+| `a_step_allocates_once_a_row` | `shoal-core/src/server/tables/walk.rs` | A step of loaded rows allocates more than once a row ([O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)) |
 | `a_batch_its_rows_ended_teaches_however_few_it_took` | `shoal-core/src/server/shard/walk.rs` | Item 372 for batches: a batch held by its rows teaches nothing, or a batch of no rows divides by zero |
 | `small_planned_partitions_are_encoded_several_to_a_step` | `shoal/tests/scan_encodes.rs` | Small partitions take a step each, a key or a row is counted twice, or a page hands out otherwise than a page captured whole |
 | `a_large_partition_among_small_ones_is_taken_alone_in_pieces` | `shoal/tests/scan_encodes.rs` | A large partition after small ones is cut into a step that took them, or is handed out otherwise |

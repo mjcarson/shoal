@@ -1571,7 +1571,131 @@ pub struct SortedPartition<T: ShoalSortedTable> {
 /// How many rows a piece copies between reads of the clock: a piece runs at most three rows past
 /// its deadline, and a piece bounded to fewer rows never reads it
 /// ([item 350](../../../../docs/src/appendix/resolved/encode-copy-deadline.md))
-const PIECE_CLOCK_ROWS: usize = 4;
+pub(crate) const PIECE_CLOCK_ROWS: usize = 4;
+
+/// A piece of a sorted partition as an encode step takes it, its rows borrowed where the partition
+/// holds them and archived as a partition of those rows alone
+/// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+///
+/// It archives as [`SortedPartition`] archives: its key, its rows as a tree, its size and whether it
+/// may have rows on disk, in the layout's order, so its bytes are those of the partition a copy of its
+/// rows makes, as `rows.rs`'s `RowsRef` writes a chunk where its rows lie.
+pub struct PieceRef<'a, T: ShoalSortedTable> {
+    /// The partition it is a piece of
+    partition: &'a SortedPartition<T>,
+    /// The sort key it starts after, none from the partition's first row
+    after: Option<&'a T::Sort>,
+    /// How many rows it takes
+    rows: usize,
+    /// Its size, counted as a copy of its rows is
+    size: usize,
+    /// Its last row's sort key, none for a piece of no rows
+    last: Option<&'a T::Sort>,
+}
+
+impl<'a, T: ShoalSortedTable> PieceRef<'a, T> {
+    /// How many rows it takes, tombstones among them
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Its size, counted as a copy of its rows is, which its bytes are set beside (O163)
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Its last row's sort key, where the next piece starts after
+    #[must_use]
+    pub fn last(&self) -> Option<&'a T::Sort> {
+        self.last
+    }
+
+    /// Its rows in sort order, as many as it takes
+    fn entries(&self) -> ExactRows<'a, T> {
+        // the partition's rows past the cursor, no more than the piece takes
+        ExactRows {
+            range: self.partition.rows_after(self.after),
+            left: self.rows,
+        }
+    }
+}
+
+/// A piece's rows in sort order, as many as it takes, which a tree is archived from knowing its length
+struct ExactRows<'a, T: ShoalSortedTable> {
+    /// The partition's rows past the piece's cursor
+    range: std::collections::btree_map::Range<'a, T::Sort, MaybeRow<T>>,
+    /// How many of them are still to come
+    left: usize,
+}
+
+impl<'a, T: ShoalSortedTable> Iterator for ExactRows<'a, T> {
+    type Item = (&'a T::Sort, &'a MaybeRow<T>);
+
+    /// The next row, until the piece's count of them is reached
+    fn next(&mut self) -> Option<Self::Item> {
+        // none past the piece's last row
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        self.range.next()
+    }
+
+    /// Exactly the rows still to come, which the partition holds at least
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl<T: ShoalSortedTable> ExactSizeIterator for ExactRows<'_, T> {}
+
+impl<T: ShoalSortedTable> Archive for PieceRef<'_, T>
+where
+    <T::Sort as Archive>::Archived: Ord,
+{
+    type Archived = ArchivedSortedPartitionLayout<T::Sort, T>;
+    /// Where its rows' tree was written
+    type Resolver = rkyv::collections::btree_map::BTreeMapResolver;
+
+    /// Write the piece's root, as a partition of its rows alone writes its own
+    ///
+    /// # Arguments
+    ///
+    /// * `resolver` - Where its rows' tree was written
+    /// * `out` - Where the root belongs
+    fn resolve(&self, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        rkyv::munge::munge!(let ArchivedSortedPartitionLayout { key, rows, size, check_disk, tombstones: _ } = out);
+        // its partition's key and flag, its own rows and size
+        self.partition.key.resolve((), key);
+        rkyv::collections::btree_map::ArchivedBTreeMap::resolve_from_len(self.rows, resolver, rows);
+        self.size.resolve((), size);
+        self.partition.check_disk.resolve((), check_disk);
+    }
+}
+
+impl<T, S> Serialize<S> for PieceRef<'_, T>
+where
+    T: ShoalSortedTable + Serialize<S>,
+    T::Sort: Serialize<S>,
+    <T::Sort as Archive>::Archived: Ord,
+    S: rkyv::rancor::Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+    S::Error: Source,
+{
+    /// Write the piece's rows as a tree, each from where its partition holds it
+    ///
+    /// # Arguments
+    ///
+    /// * `serializer` - Where they go
+    fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        // the rows borrowed in sort order, as the partition's own tree writes them
+        rkyv::collections::btree_map::ArchivedBTreeMap::<
+            <T::Sort as Archive>::Archived,
+            <MaybeRow<T> as Archive>::Archived,
+        >::serialize_from_ordered_iter::<_, _, _, T::Sort, MaybeRow<T>, _>(self.entries(), serializer)
+    }
+}
 
 impl<T: ShoalSortedTable> SortedPartition<T> {
     /// A B-tree node's bytes: eleven slots of a key and a row, and a header
@@ -1675,6 +1799,11 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     /// loop its share of a step, the clock read every [`PIECE_CLOCK_ROWS`] rows
     /// ([item 350](../../../../docs/src/appendix/resolved/encode-copy-deadline.md)).
     ///
+    /// ~~What an encode step copies on its loop.~~ Since
+    /// [O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
+    /// a step takes [`piece_ref`](Self::piece_ref)'s rows where they lie, and this copy is kept for the
+    /// tests that hold a borrowed piece to the bytes it makes.
+    ///
     /// Returns the piece, and whether rows lie past it.
     ///
     /// # Arguments
@@ -1683,6 +1812,7 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     /// * `bytes` - About how much of the partition the piece takes
     /// * `rows` - The most rows the piece takes
     /// * `until` - When its copy has held its loop its share of a step, if it is timed
+    #[cfg(test)]
     #[must_use]
     pub fn piece(&self, after: Option<&T::Sort>, bytes: usize, rows: usize, until: Option<Instant>) -> (Self, bool) {
         // at least one row a piece, whatever it is asked
@@ -1744,6 +1874,95 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         };
         debug_assert_eq!(piece.size, piece.recounted(), "a piece's size is its rows' recount");
         (piece, more)
+    }
+
+    /// The rows past a cursor a piece takes, as [`piece`](Self::piece) cuts one, borrowed where this
+    /// partition holds them rather than copied
+    /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+    ///
+    /// The piece archives as a partition of those rows alone, the bytes [`piece`](Self::piece)'s copy
+    /// serializes to, so an encode step writes it without cloning a row or building a tree on its
+    /// loop. Each row is counted where it lies, its slot of a node included, which is what a copy of
+    /// it counts for a row holding no spare capacity, as every row a write decoded holds. The cut is
+    /// [`piece`](Self::piece)'s: its bytes, its rows, and its deadline, the clock read every
+    /// [`PIECE_CLOCK_ROWS`] rows; the piece's serialization follows its cut.
+    ///
+    /// Returns the piece, and whether any row is left past it.
+    ///
+    /// # Arguments
+    ///
+    /// * `after` - The sort key the piece starts after, none for the partition's first
+    /// * `bytes` - About how much of the partition the piece takes
+    /// * `rows` - The most rows the piece takes
+    /// * `until` - When its cut has held its loop its share of a step, if it is timed
+    #[must_use]
+    pub fn piece_ref<'a>(
+        &'a self,
+        after: Option<&'a T::Sort>,
+        bytes: usize,
+        rows: usize,
+        until: Option<Instant>,
+    ) -> (PieceRef<'a, T>, bool) {
+        // at least one row a piece, whatever it is asked
+        let most = rows.max(1);
+        // the rows past the cursor, in sort order
+        let mut range = self.rows_after(after);
+        // a test may make every row taken cost more than its table's rows have shown (item 350)
+        let slowed = crate::server::faults::piece_row_cost();
+        // each row counted where it lies, its slot of a node included, as a copy of it is counted
+        let slot = std::mem::size_of::<(T::Sort, MaybeRow<T>)>();
+        let mut taken = 0usize;
+        let mut counted = 0usize;
+        let mut heap = 0usize;
+        let mut last = None;
+        for (sort, row) in range.by_ref() {
+            if let Some(nanos) = slowed {
+                crate::server::faults::slow_piece_row(nanos);
+            }
+            // the row's heap and its key's, a tombstone holding none of its own
+            let key_heap = Self::key_heap(sort);
+            let row_heap = match row {
+                MaybeRow::Row(row) => Self::row_heap(row),
+                MaybeRow::Tombstone => 0,
+            };
+            heap += key_heap + row_heap;
+            counted += slot + key_heap + row_heap;
+            taken += 1;
+            last = Some(sort);
+            // a piece ends at its bytes or its rows, whichever it reaches first
+            if counted >= bytes || taken >= most {
+                break;
+            }
+            // or once its cut has held its loop its share of a step, the clock read every few rows
+            if taken.is_multiple_of(PIECE_CLOCK_ROWS) && until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+        }
+        // whether any row is left for the next piece
+        let more = range.next().is_some();
+        // its size counted as `recounted` counts a copy of it, from its rows' heap and its nodes
+        let size = heap + Self::nodes(taken) * Self::NODE_BYTES;
+        let piece = PieceRef {
+            partition: self,
+            after,
+            rows: taken,
+            size,
+            last,
+        };
+        (piece, more)
+    }
+
+    /// The rows past a cursor in sort order, every row for none
+    ///
+    /// # Arguments
+    ///
+    /// * `after` - The sort key the rows start after, none for the partition's first
+    fn rows_after<'a>(&'a self, after: Option<&T::Sort>) -> std::collections::btree_map::Range<'a, T::Sort, MaybeRow<T>> {
+        // past the cursor, or from the first row
+        match after {
+            Some(after) => self.rows.range((Bound::Excluded(after), Bound::Unbounded)),
+            None => self.rows.range(..),
+        }
     }
 
     /// What the tree's nodes cost after an entry is added or removed
@@ -4040,6 +4259,95 @@ mod tests {
         assert!(piece.size < partition.size, "{} of {}", piece.size, partition.size);
     }
 
+    /// A piece taken where its rows lie archives to the bytes its copy serializes to, cut at the same
+    /// row by its bytes, its rows or its deadline, its size, its last key and whether rows lie past it
+    /// the same, for rows holding no spare room as every row a write decoded holds
+    /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+    #[test]
+    fn a_borrowed_piece_is_its_copys_bytes() {
+        // thirty rows of growing bodies, two tombstones among them
+        let mut partition = SortedPartition::<TestRow>::new(7);
+        for at in 0..30 {
+            let mut row = TestRow::new(&format!("{at:02}"));
+            row.data = "d".repeat(at * 13);
+            partition.insert(row);
+        }
+        partition.tombstone(&"05".to_owned());
+        partition.tombstone(&"17".to_owned());
+        let past = Some(std::time::Instant::now());
+        // the first piece, one after a cursor, one cut by its bytes, one by its rows, one by a deadline
+        // past, and every row
+        let asks: [(Option<String>, usize, usize, Option<std::time::Instant>); 6] = [
+            (None, 2_000, 100, None),
+            (Some("09".to_owned()), 2_000, 100, None),
+            (None, 900, 100, None),
+            (None, usize::MAX, 7, None),
+            (Some("03".to_owned()), usize::MAX, 100, past),
+            (None, usize::MAX, 100, None),
+        ];
+        crate::server::tables::walk::StepSerializer::with(|step| {
+            for (after, bytes, rows, until) in asks {
+                let (copy, copy_more) = partition.piece(after.as_ref(), bytes, rows, until);
+                let (borrowed, more) = partition.piece_ref(after.as_ref(), bytes, rows, until);
+                let ask = format!("after {after:?}, {bytes} bytes, {rows} rows, timed {}", until.is_some());
+                assert_eq!((borrowed.rows(), more), (copy.rows.len(), copy_more), "{ask}");
+                assert_eq!(borrowed.size(), copy.size, "{ask}");
+                assert_eq!(borrowed.last(), copy.rows.keys().next_back(), "{ask}");
+                let written = step.serialize(&borrowed, borrowed.size()).expect("a borrowed piece archives");
+                let expected = RkyvSupport::serialize(&copy).expect("a copied piece archives");
+                assert_eq!(written.as_slice(), expected.as_slice(), "{ask}");
+            }
+        });
+    }
+
+    /// A piece taken where its rows lie ends at its deadline on every fourth row, as its copy did, and
+    /// counts a row holding spare room where it lies, with that room, so its size is at least its
+    /// copy's and its rows archive alike
+    /// ([item 350](../../../../docs/src/appendix/resolved/encode-copy-deadline.md),
+    /// [O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+    #[test]
+    fn a_borrowed_piece_ends_at_its_deadline_and_counts_rows_where_they_lie() {
+        // twenty rows whose strings hold spare room, a tombstone among them
+        let mut partition = SortedPartition::<TestRow>::new(0);
+        for at in 0..20 {
+            let mut data = String::with_capacity(256);
+            data.push_str("data");
+            let mut row = TestRow::new(&format!("{at:02}"));
+            row.data = data;
+            partition.insert(row);
+        }
+        partition.tombstone(&"05".to_owned());
+        // a deadline already past ends the piece at its fourth row, and the next goes on after it
+        let past = Some(std::time::Instant::now());
+        let (piece, more) = partition.piece_ref(None, usize::MAX, 100, past);
+        assert_eq!((piece.rows(), more), (4, true));
+        let (next, more) = partition.piece_ref(piece.last(), usize::MAX, 100, past);
+        assert_eq!((next.rows(), more), (4, true));
+        // a piece bounded to three rows ends at them, its clock never read
+        let (piece, _) = partition.piece_ref(None, usize::MAX, 3, past);
+        assert_eq!(piece.rows(), 3);
+        // every row with no deadline, counted where they lie: more than the copies, which drop the room
+        let (borrowed, more) = partition.piece_ref(None, usize::MAX, 100, None);
+        let (copy, _) = partition.piece(None, usize::MAX, 100, None);
+        assert_eq!((borrowed.rows(), more), (20, false));
+        assert!(borrowed.size() > copy.size, "{} against {}", borrowed.size(), copy.size);
+        assert_eq!(borrowed.size(), partition.size, "a piece of every row is counted as its partition is");
+        // and its rows archive as the copy's do
+        let written = crate::server::tables::walk::StepSerializer::with(|step| step.serialize(&borrowed, 0))
+            .expect("a borrowed piece archives");
+        let read = rkyv::access::<super::ArchivedSortedPartitionLayout<String, TestRow>, rkyv::rancor::Error>(&written)
+            .expect("a borrowed piece validates");
+        let copied = RkyvSupport::serialize(&copy).expect("a copied piece archives");
+        let copied = rkyv::access::<super::ArchivedSortedPartitionLayout<String, TestRow>, rkyv::rancor::Error>(&copied)
+            .expect("a copied piece validates");
+        // each read back as the layout a client reads, its rows compared as they print
+        let read: crate::shared::partitions::SortedPartitionLayout<String, TestRow> =
+            rkyv::deserialize::<_, rkyv::rancor::Error>(read).expect("a borrowed piece reads back");
+        let copied: crate::shared::partitions::SortedPartitionLayout<String, TestRow> =
+            rkyv::deserialize::<_, rkyv::rancor::Error>(copied).expect("a copied piece reads back");
+        assert_eq!(format!("{:?}", read.rows), format!("{:?}", copied.rows));
+    }
+
     /// Build an update for one row of our test partition
     ///
     /// # Arguments
@@ -5793,7 +6101,7 @@ mod tests {
         partition.rows.insert("c".to_owned(), MaybeRow::Row(TestRow::new("c")));
         let bytes = RkyvSupport::serialize(&partition).expect("a sorted partition archives");
         // read through the client's layout, validated as a client validates it
-        let archived = rkyv::access::<ArchivedSortedPartitionLayout<String, TestRow>, rkyv::rancor::Error>(
+        let archived = rkyv::access::<super::ArchivedSortedPartitionLayout<String, TestRow>, rkyv::rancor::Error>(
             &bytes,
         )
         .expect("the engine's bytes validate as the client's layout");

@@ -109,7 +109,12 @@ from a count learned elsewhere:
   of the copied rows after it cost about as much again and cannot be cut.
 - `SortedPartition::piece` reads the clock every fourth row it copies (`PIECE_CLOCK_ROWS`) and ends the
   piece once the deadline has passed: at least one row, and at most three past the deadline. A piece
-  bounded to fewer rows never reads it.
+  bounded to fewer rows never reads it. ~~It copies.~~ Since
+  [O188](../optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
+  a step's piece is `SortedPartition::piece_ref`, cut the same way over its rows where they lie and written
+  from them: the deadline bounds the cut, and the piece's serialization follows it, bounded by its rows and
+  bytes, where it was half the step beside a copy. A step's later partitions read the clock every fourth row
+  too, so none starts more than three rows past it.
 - **The whole path, which cannot be cut, is capped at 64 rows** (`ENCODE_ROWS_WHOLE`) as well as the
   learned rows and 64 KiB. A larger partition is taken as pieces under the deadline, and a first piece
   that took every row is handed out as a whole capture is, so its page folds nothing more.

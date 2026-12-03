@@ -34,7 +34,7 @@ use crate::server::steps::Steps;
 use crate::server::budget::Shed;
 use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded, COUNT_ROWS,
-    FoldRoom, Look, PendingWalk, PieceAsk, SortKeys, WalkBounds, WalkFolding, WalkPart,
+    FoldRoom, Look, PendingWalk, PieceAsk, SortKeys, StepSerializer, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -3083,7 +3083,9 @@ where
             // truncation cannot happen: a page bounds a partition's rows far below u32
             #[allow(clippy::cast_possible_truncation)]
             let captured = match entry {
-                MaybeLoaded::Loaded { partition, .. } => Self::capture_loaded(partition)?,
+                MaybeLoaded::Loaded { partition, .. } => {
+                    StepSerializer::with(|serializer| Self::capture_loaded(partition, serializer))?
+                }
                 // an archive held in memory is the partition as its archive holds it
                 MaybeLoaded::Accessible(read) => match read.pieces() {
                     [one] => {
@@ -3108,7 +3110,7 @@ where
                                 self.table_name
                             ))
                         })?;
-                        Self::capture_loaded(&partition)?
+                        StepSerializer::with(|serializer| Self::capture_loaded(&partition, serializer))?
                     }
                 },
             };
@@ -3143,15 +3145,18 @@ where
     /// # Arguments
     ///
     /// * `partition` - The partition
+    /// * `serializer` - The step's serializer, which writes it into a buffer reserved at its counted
+    ///   size (O188)
     ///
     /// # Errors
     ///
     /// Fails if the partition cannot be serialized.
-    fn capture_loaded(partition: &SortedPartition<R>) -> Result<Captured, ServerError> {
-        // new rows over an archive not read yet are merged with it off the loop
+    fn capture_loaded(partition: &SortedPartition<R>, serializer: &mut StepSerializer<'_>) -> Result<Captured, ServerError> {
+        // new rows over an archive not read yet are merged with it off the loop, written into a buffer
+        // reserved at the size the table counts it by, which is more than it archives to (O188)
         if partition.check_disk {
             return Ok(Captured::Overlay {
-                bytes: RkyvSupport::serialize(partition)?,
+                bytes: serializer.serialize(partition, partition.size())?,
                 live: partition.live_row_values().next().is_some(),
                 rows: u32::try_from(partition.rows.len()).unwrap_or(u32::MAX),
             });
@@ -3165,7 +3170,7 @@ where
         #[allow(clippy::cast_possible_truncation)]
         Ok(Captured::Whole {
             rows: live as u32,
-            bytes: RkyvSupport::serialize(partition)?,
+            bytes: serializer.serialize(partition, partition.size())?,
             strip: live != partition.rows.len(),
         })
     }
@@ -3259,11 +3264,16 @@ where
     ///
     /// * `entry` - The partition, as the table holds it
     /// * `room` - What the step has left
+    /// * `serializer` - The step's serializer (O188)
     ///
     /// # Errors
     ///
     /// Fails if a loaded partition cannot be serialized.
-    fn walk_whole(entry: &MaybeLoaded<SortedPartition<R>>, room: EncodeRoom) -> Result<EncodeFit, ServerError> {
+    fn walk_whole(
+        entry: &MaybeLoaded<SortedPartition<R>>,
+        room: EncodeRoom,
+        serializer: &mut StepSerializer<'_>,
+    ) -> Result<EncodeFit, ServerError> {
         match entry {
             // an archive held in memory: shared whole if the step can hold its records
             MaybeLoaded::Accessible(read) => {
@@ -3294,7 +3304,7 @@ where
                 if partition.size() as u64 > room.bytes {
                     return Ok(EncodeFit::Untaken { by_rows: false });
                 }
-                Ok(EncodeFit::Taken(Self::capture_loaded(partition)?, rows))
+                Ok(EncodeFit::Taken(Self::capture_loaded(partition, serializer)?, rows))
             }
         }
     }
@@ -3306,8 +3316,10 @@ where
     /// step is asked and it fits one in bytes and in the fewer of its rows and
     /// [`ENCODE_ROWS_WHOLE`](crate::server::shard::walk::ENCODE_ROWS_WHOLE), since that step cannot
     /// be cut; otherwise its rows past the last piece's are taken, a step's bytes of them by the
-    /// piece's own count, its rows at most, and no more than its copy takes before the step's
-    /// deadline, as a partition of them alone. A first piece that took every row is the partition
+    /// piece's own count, its rows at most, and no more than its cut takes before the step's
+    /// deadline, as a partition of them alone, written since
+    /// [O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
+    /// from its rows where they lie, never copied into a partition of their own first. A first piece that took every row is the partition
     /// whole, handed out as a capture would hand it out
     /// ([W5](../../../../docs/src/future-work/scans/tablet-reader.md#4-encode-resident-partitions-in-steps-on-the-loop),
     /// [item 347](../../../../docs/src/appendix/resolved/encode-steps-by-rows.md),
@@ -3317,6 +3329,7 @@ where
     ///
     /// * `entry` - The partition, as the table holds it
     /// * `piece` - What the step asks for
+    /// * `serializer` - The step's serializer (O188)
     ///
     /// # Errors
     ///
@@ -3324,6 +3337,7 @@ where
     fn walk_piece(
         entry: &MaybeLoaded<SortedPartition<R>>,
         piece: &PieceAsk,
+        serializer: &mut StepSerializer<'_>,
     ) -> Result<Captured, ServerError> {
         let partition = match entry {
             // an archive held in memory: its bytes shared, its live rows found off the loop
@@ -3346,7 +3360,7 @@ where
         // partition whole, nothing of it copied (item 350)
         let whole_rows = piece.rows.min(crate::server::shard::walk::ENCODE_ROWS_WHOLE);
         if piece.after.is_none() && partition.size() as u64 <= piece.bytes && partition.rows.len() <= whole_rows {
-            return Self::capture_loaded(partition);
+            return Self::capture_loaded(partition, serializer);
         }
         // the rows past the last piece's, a step's bytes of them
         let after = match &piece.after {
@@ -3359,22 +3373,24 @@ where
             None => None,
         };
         let bytes = usize::try_from(piece.bytes).unwrap_or(usize::MAX);
-        let (taken, more) = partition.piece(after.as_ref(), bytes, piece.rows, piece.until);
+        // the piece's rows borrowed where the partition holds them, never copied on the loop (O188)
+        let (taken, more) = partition.piece_ref(after.as_ref(), bytes, piece.rows, piece.until);
         // a first piece that took every row is the partition whole, handed out as a capture takes
         // it, so its page needs no fold of it (item 350)
         if piece.after.is_none() && !more {
-            return Self::capture_loaded(&taken);
+            return Self::capture_loaded(partition, serializer);
         }
         // the next step starts after this piece's last row, unless no row lies past it
-        let last = match taken.rows.keys().next_back() {
+        let last = match taken.last() {
             Some(last) if more => Some(RkyvSupport::serialize(last)?),
             _ => None,
         };
         Ok(Captured::Piece {
-            bytes: RkyvSupport::serialize(&taken)?,
+            // written from its rows where they lie, into a buffer reserved at its counted size (O188)
+            bytes: serializer.serialize(&taken, taken.size())?,
             overlay: partition.check_disk,
             last,
-            rows: u32::try_from(taken.rows.len()).unwrap_or(u32::MAX),
+            rows: u32::try_from(taken.rows()).unwrap_or(u32::MAX),
             // the piece's size and its partition's by one count, which its page projects the whole
             // partition's bytes from (O163)
             counted: taken.size() as u64,

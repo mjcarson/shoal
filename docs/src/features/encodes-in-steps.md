@@ -20,14 +20,15 @@ of them, 64 KiB (`WalkBounds::piece`, `PieceAsk`, `Shard::encode_step`), and sin
 [item 347](../appendix/resolved/encode-steps-by-rows.md) at most the rows 50 µs of its loop holds at
 what a row of its table has shown it costs that shard's steps (`PieceAsk::rows`, `EncodeCosts`), and since
 [item 350](../appendix/resolved/encode-copy-deadline.md) no more than its copy takes in 25 µs of its
-loop by the wall (`PieceAsk::until`, `ENCODE_COPY_TIME`). The table answers by what it holds of the key
-now:
+loop by the wall (`PieceAsk::until`, `ENCODE_COPY_TIME`). Since [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) a piece's rows are no
+longer copied: it is cut over its rows where they lie, by the same bytes, rows and deadline, and written from
+them. The table answers by what it holds of the key now:
 
 | The partition | The step answers |
 | --- | --- |
 | Held as its archive's validated bytes | The bytes shared, nothing copied on the loop (`Captured::Shared`, `ValidatedArchive::shared`), folded off it as an archived record is |
 | Loaded, and fitting one step in bytes and rows, on its first | The partition whole, as a page's capture takes it: an overlay, a whole copy or a shadow. Since [item 350](../appendix/resolved/encode-copy-deadline.md) only within 64 rows (`ENCODE_ROWS_WHOLE`), since that step cannot be cut; a first piece that took every row is handed out the same way |
-| A loaded sorted partition larger than a step | Its rows past the last piece's, about a step's bytes of them by the partition's own count, at most the step's rows and at least one, as a partition of them alone, tombstones included, and the archived sort key of its last row (`SortedPartition::piece`, `Captured::Piece`) |
+| A loaded sorted partition larger than a step | Its rows past the last piece's, about a step's bytes of them by the partition's own count, at most the step's rows and at least one, as a partition of them alone, tombstones included, and the archived sort key of its last row (~~`SortedPartition::piece`~~ `SortedPartition::piece_ref` since [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond), its rows written where they lie, `Captured::Piece`) |
 | An unsorted partition | Its one row, whole or shared |
 | Resident no longer, or with no live row | Nothing, or a shadow |
 
@@ -133,7 +134,13 @@ to be waited for, so a test can change a copy under a page whose steps it holds.
   more rows than its table's steps have shown 50 µs holds
   ([item 347](../appendix/resolved/encode-steps-by-rows.md)), nor more than its copy takes in 25 µs and
   three rows, nor, uncopied, more than 64 rows ([item 350](../appendix/resolved/encode-copy-deadline.md)).
-  A row is never split.
+  A row is never split. Since [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) a piece is cut over its rows where they lie by that deadline,
+  and its serialization follows the cut, bounded by its rows and bytes: the deadline bounds the cut, no
+  longer a copy, and a step's own cpu still teaches its table's cost a row. A later partition of a step
+  starts no more than three rows past it.
+- **A piece written where its rows lie is the bytes its copy would be**: its partition's key and flag,
+  its rows as a tree in sort order, and its size counted from its rows where they lie, which is its copy's
+  count for a row holding no spare room ([O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)).
 - **Every piece is taken over a fresh lookup of its key**, and a partition resident no longer between
   steps has its rest read from its archive as the map holds it after the last step.
 - **An overlay's pieces are folded over an archive ~~read after the last step, never before any piece's
@@ -159,7 +166,10 @@ beside X17's whole-partition steps.
 | `a_planned_partition_is_encoded_a_step_at_a_time` (`shoal/tests/scan_encodes.rs`) | A large resident partition is encoded in steps of at most 64 KiB and a row and handed out as a driver's capture hands it out; an accessible one is shared by one step that copies nothing |
 | `an_encode_step_takes_the_rows_its_time_holds` (same) | [Item 347](../appendix/resolved/encode-steps-by-rows.md)'s row: with a row said to cost 5 µs, a 400-row partition takes at least forty steps of at most ten rows, every row handed out; by bytes alone it took seven |
 | `an_encode_step_ends_once_its_rows_have_held_the_loop` (`shoal/tests/scan_encodes.rs`) | [Item 350](../appendix/resolved/encode-copy-deadline.md)'s row: with a learned cost of a nanosecond and rows that cost 5 µs each to copy, every piece ends at its copy's deadline and no step passes 100 µs on its own cpu; by its bytes it took 7 steps of 60 rows |
-| `a_piece_ends_at_its_deadline_on_every_fourth_row` and `a_pieces_size_is_its_rows_recount` (`shoal-core/src/server/tables/partitions.rs`) | A piece past its deadline ends at its fourth row, and its size is its copies' recount |
+| `a_piece_ends_at_its_deadline_on_every_fourth_row` and `a_pieces_size_is_its_rows_recount` (`shoal-core/src/server/tables/partitions.rs`) | A piece past its deadline ends at its fourth row, and its size is its copies' recount (the copy kept since [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) for the tests below) |
+| `a_borrowed_piece_is_its_copys_bytes` (same) | [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s row: a piece written where its rows lie is its copy's bytes, cut at the same row by its bytes, its rows or its deadline, its size and its last key the same |
+| `a_borrowed_piece_ends_at_its_deadline_and_counts_rows_where_they_lie` (same) | A borrowed piece ends at its deadline on its fourth row, and counts a row with spare room with it, its rows archived as its copy's |
+| `a_value_serialized_in_a_step_is_its_to_bytes` and `a_value_reserved_at_its_size_allocates_once` (`shoal-core/src/server/tables/walk/serializer.rs`) | A step's serializer writes `rkyv::to_bytes`'s bytes at any capacity, one allocation a value reserved at its size |
 | `an_encode_steps_rows_are_learned_from_its_tables_steps` (`shoal-core/src/server/shard/walk.rs`) | A table's steps take 32 rows until a step of eight or more shows a row's cost, then as many as 50 µs holds; one slow step moves the cost at most 1.75 times |
 | `an_evicted_partition_is_read_from_its_archive_at_or_after_the_boundary` (same) | W5's row: a partition evicted between two of a page's pieces is handed out from its archive as the map holds it after them, every row at or after the boundary; with the archive read before the steps it hands out rows older than the boundary |
 | `a_swept_overlay_never_brings_a_deleted_row_back` (same) | W5's row: an overlay whose tombstones a merge swept between two pieces is folded over the archive after them, and hides every row deleted before the page; with the archive read before the steps a deleted row comes back |

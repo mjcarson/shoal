@@ -56,11 +56,13 @@ pub mod listing;
 pub mod ordered;
 mod reads;
 pub mod rows;
+pub mod serializer;
 pub mod spec;
 
 pub use reads::{READS_IN_FLIGHT, RUN_GAP, RUN_SPAN};
 pub use body::PartitionBody;
 use reads::{PageReads, ReadState};
+pub use serializer::StepSerializer;
 
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::errors::ShoalError;
@@ -69,7 +71,8 @@ use crate::server::scans::{PagePace, PageWatch, ScanRead, TablePace};
 use crate::server::step_clock::CaptureClock;
 use crate::server::steps::{Steps, STEP};
 use crate::server::tables::partitions::{
-    ArchivedMaybeRow, RecordBytes, SharedRecord, SortedPartition, UnsortedPartition, RECORD_BYTES_ALIGN,
+    ArchivedMaybeRow, RecordBytes, SharedRecord, SortedPartition, UnsortedPartition, PIECE_CLOCK_ROWS,
+    RECORD_BYTES_ALIGN,
 };
 pub use crate::server::tables::partitions::Look;
 use crate::server::tables::storage::fs::index::{RunReads, Scan};
@@ -2130,7 +2133,12 @@ pub struct EncodeTook {
 /// has not passed, and only if the partition fits what is left. The first that does not fit ends
 /// the step, left for one of its own
 /// ([F137](../../../../docs/src/features/encode-steps-together.md),
-/// [item 350](../../../../docs/src/appendix/resolved/encode-copy-deadline.md)).
+/// [item 350](../../../../docs/src/appendix/resolved/encode-copy-deadline.md)). Since
+/// [O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
+/// the deadline's clock is read before a later key only once four rows were taken since it was last
+/// read, as a piece's copy reads it, so no partition starts more than three rows past it; and every
+/// partition the step copies is written through one [`StepSerializer`] for the whole step, which the
+/// table's takes are handed.
 ///
 /// Returns what the step encoded. Every key it took is answered in `out`, in order, the first
 /// always.
@@ -2140,8 +2148,9 @@ pub struct EncodeTook {
 /// * `batch` - What the step asks for
 /// * `out` - Where each key's answer goes
 /// * `lookup` - The table's partition of a key, if resident
-/// * `first` - How the table takes the first partition's step
-/// * `whole` - How the table takes a later partition whole into the room left, or leaves it
+/// * `first` - How the table takes the first partition's step, through the step's serializer
+/// * `whole` - How the table takes a later partition whole into the room left, or leaves it, through
+///   the step's serializer
 ///
 /// # Errors
 ///
@@ -2150,8 +2159,35 @@ pub fn encode_batch<'m, E: 'm>(
     batch: &EncodeBatch,
     out: &mut Vec<Option<Captured>>,
     lookup: impl Fn(u64) -> Option<&'m E>,
-    first: impl FnOnce(&E, &PieceAsk) -> Result<Captured, ServerError>,
-    mut whole: impl FnMut(&E, EncodeRoom) -> Result<EncodeFit, ServerError>,
+    first: impl FnOnce(&E, &PieceAsk, &mut StepSerializer<'_>) -> Result<Captured, ServerError>,
+    whole: impl FnMut(&E, EncodeRoom, &mut StepSerializer<'_>) -> Result<EncodeFit, ServerError>,
+) -> Result<EncodeTook, ServerError> {
+    // one serializer for every partition the step copies, its thread's arena held until it ends (O188)
+    StepSerializer::with(|serializer| encode_batch_with(batch, out, lookup, first, whole, serializer))
+}
+
+/// Take an encode step of some planned partitions through a serializer of the step's, as
+/// [`encode_batch`] says
+///
+/// # Arguments
+///
+/// * `batch` - What the step asks for
+/// * `out` - Where each key's answer goes
+/// * `lookup` - The table's partition of a key, if resident
+/// * `first` - How the table takes the first partition's step
+/// * `whole` - How the table takes a later partition whole into the room left, or leaves it
+/// * `serializer` - The step's serializer, which every take is handed (O188)
+///
+/// # Errors
+///
+/// Fails if a capture cannot be made.
+fn encode_batch_with<'m, E: 'm>(
+    batch: &EncodeBatch,
+    out: &mut Vec<Option<Captured>>,
+    lookup: impl Fn(u64) -> Option<&'m E>,
+    first: impl FnOnce(&E, &PieceAsk, &mut StepSerializer<'_>) -> Result<Captured, ServerError>,
+    mut whole: impl FnMut(&E, EncodeRoom, &mut StepSerializer<'_>) -> Result<EncodeFit, ServerError>,
+    serializer: &mut StepSerializer<'_>,
 ) -> Result<EncodeTook, ServerError> {
     let mut took = EncodeTook::default();
     let Some((&key, rest)) = batch.keys.split_first() else {
@@ -2167,7 +2203,7 @@ pub fn encode_batch<'m, E: 'm>(
     };
     // the first as today's step takes it
     let answer = match lookup(key) {
-        Some(entry) => Some(first(entry, &batch.piece)?),
+        Some(entry) => Some(first(entry, &batch.piece, serializer)?),
         None => None,
     };
     let more = match &answer {
@@ -2191,10 +2227,17 @@ pub fn encode_batch<'m, E: 'm>(
         .piece
         .rows
         .min(crate::server::shard::walk::ENCODE_ROWS_WHOLE);
+    // the rows taken since the deadline's clock was last read, the first key's among them, each key at
+    // least one so a run of shared or shadowed keys reads it too (O188)
+    let mut since = usize::try_from(out.iter().flatten().map(Captured::copied_rows).sum::<u64>()).unwrap_or(usize::MAX).max(1);
     for &key in rest {
-        // no key starts once the step's copy has held its loop its share of the step
-        if batch.piece.until.is_some_and(|until| std::time::Instant::now() >= until) {
-            break;
+        // no key starts once the step's copy has held its loop its share of the step, the clock read
+        // once four rows were taken since its last read, as a piece's copy reads it (O188)
+        if since >= PIECE_CLOCK_ROWS {
+            since = 0;
+            if batch.piece.until.is_some_and(|until| std::time::Instant::now() >= until) {
+                break;
+            }
         }
         // nor once the step holds its bytes or the rows an uncut step may take
         if held >= batch.piece.bytes || rows >= whole_rows {
@@ -2207,10 +2250,14 @@ pub fn encode_batch<'m, E: 'm>(
         };
         match lookup(key) {
             // resident no longer: its archive is read when the merge reaches it, costing nothing now
-            None => out.push(None),
-            Some(entry) => match whole(entry, room)? {
+            None => {
+                since += 1;
+                out.push(None);
+            }
+            Some(entry) => match whole(entry, room, serializer)? {
                 EncodeFit::Taken(captured, counted) => {
                     count(&captured, counted, &mut held, &mut rows, &mut took);
+                    since = since.saturating_add(counted.max(1));
                     out.push(Some(captured));
                 }
                 EncodeFit::Untaken { by_rows } => {
@@ -5790,7 +5837,7 @@ mod capture_tests {
 
 #[cfg(test)]
 mod batch_tests {
-    use super::{encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, PieceAsk};
+    use super::{encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, PieceAsk, StepSerializer};
     use crate::server::tables::PartitionBytes;
     use crate::server::ServerError;
     use rkyv::util::AlignedVec;
@@ -5846,7 +5893,8 @@ mod batch_tests {
     ///
     /// * `fake` - The partition
     /// * `room` - What the step has left
-    fn whole(fake: &Fake, room: EncodeRoom) -> Result<EncodeFit, ServerError> {
+    /// * `_serializer` - The step's serializer, which a fake partition needs none of
+    fn whole(fake: &Fake, room: EncodeRoom, _serializer: &mut StepSerializer<'_>) -> Result<EncodeFit, ServerError> {
         if !fake.shared && fake.rows > room.rows {
             return Ok(EncodeFit::Untaken { by_rows: true });
         }
@@ -5885,7 +5933,7 @@ mod batch_tests {
     /// * `table` - The partitions by key
     fn run(batch: &EncodeBatch, table: &HashMap<u64, Fake>) -> (Vec<Option<Captured>>, super::EncodeTook) {
         let mut out = Vec::new();
-        let took = encode_batch(batch, &mut out, |key| table.get(&key), |fake, _| Ok(whole_of(fake)), whole)
+        let took = encode_batch(batch, &mut out, |key| table.get(&key), |fake, _, _| Ok(whole_of(fake)), whole)
             .expect("a step");
         (out, took)
     }
@@ -5972,7 +6020,7 @@ mod batch_tests {
         assert_eq!(out.len(), 1);
         // a first answer that is a piece with rows to come ends the step
         let mut out = Vec::new();
-        let piece = |_: &Fake, _: &PieceAsk| -> Result<Captured, ServerError> {
+        let piece = |_: &Fake, _: &PieceAsk, _: &mut StepSerializer<'_>| -> Result<Captured, ServerError> {
             Ok(Captured::Piece {
                 bytes: bytes(100),
                 overlay: false,
@@ -5989,29 +6037,88 @@ mod batch_tests {
     }
 
     /// No partition after the first starts once the step's copy has held its loop its share of the
-    /// step, however much room is left (item 350, F137)
+    /// step and three more rows were taken, however much room is left: the clock is read once four rows
+    /// were taken since its last read, as a piece's copy reads it (item 350, F137,
+    /// [O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
     #[test]
-    fn no_later_partition_starts_past_the_copys_deadline() {
+    fn no_later_partition_starts_three_rows_past_the_copys_deadline() {
         let small = Fake { rows: 1, bytes: 100, shared: false };
         let table: HashMap<u64, Fake> = (0..10).map(|key| (key, small)).collect();
         let keys: Vec<u64> = (0..10).collect();
-        // a deadline already passed takes the first alone
+        // a deadline already passed: the first, three rows more, and the clock read at the fourth
         let (out, _) = run(&batch(&keys, 64, Some(Instant::now())), &table);
+        assert_eq!(out.len(), 4, "a step took {} one-row partitions past a passed deadline", out.len());
+        // a partition of four rows first reads the clock before the next, which then never starts
+        let table4: HashMap<u64, Fake> = (0..10).map(|key| (key, Fake { rows: 4, bytes: 100, shared: false })).collect();
+        let (out, _) = run(&batch(&keys, 64, Some(Instant::now())), &table4);
         assert_eq!(out.len(), 1);
-        // and a take that holds the loop 30 µs, past a deadline of 25: the first, and the one that
-        // started before the deadline, and none after
+        // a run of shared partitions, which count no rows, reads it every fourth key all the same
+        let shared: HashMap<u64, Fake> = (0..10).map(|key| (key, Fake { rows: 1, bytes: 100, shared: true })).collect();
+        let (out, _) = run(&batch(&keys, 64, Some(Instant::now())), &shared);
+        assert_eq!(out.len(), 4);
+        // and a take that holds the loop 30 µs, past a deadline of 25: the clock is read before the
+        // fifth key, by when the deadline had passed during the second, so three rows past it and none
+        // after
         let until = Instant::now() + Duration::from_micros(25);
-        let slow = |fake: &Fake, room: EncodeRoom| -> Result<EncodeFit, ServerError> {
+        let slow = |fake: &Fake, room: EncodeRoom, serializer: &mut StepSerializer<'_>| -> Result<EncodeFit, ServerError> {
             let began = Instant::now();
             while began.elapsed() < Duration::from_micros(30) {
                 std::hint::spin_loop();
             }
-            whole(fake, room)
+            whole(fake, room, serializer)
         };
         let mut out = Vec::new();
-        encode_batch(&batch(&keys, 64, Some(until)), &mut out, |key| table.get(&key), |fake, _| Ok(whole_of(fake)), slow)
+        encode_batch(&batch(&keys, 64, Some(until)), &mut out, |key| table.get(&key), |fake, _, _| Ok(whole_of(fake)), slow)
             .expect("a step");
-        assert_eq!(out.len(), 2, "a step started {} partitions past its deadline", out.len() - 2);
+        assert_eq!(out.len(), 4, "a step started {} partitions past its deadline", out.len() - 2);
+    }
+
+    /// A row of a title and a body, which a step serializes as a table serializes a loaded row
+    #[derive(Debug, rkyv::Archive, rkyv::Serialize)]
+    struct Row {
+        /// Its title, out of line past eight bytes
+        title: String,
+        /// Its body
+        body: String,
+    }
+
+    /// A step of loaded rows written through its serializer, each reserved at its size, allocates
+    /// once a row and nothing of its own, its answers' room made by its page
+    /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
+    #[test]
+    fn a_step_allocates_once_a_row() {
+        let rows: HashMap<u64, Row> = (0..40u64)
+            .map(|key| (key, Row { title: format!("item {key:08}"), body: "b".repeat(1_000) }))
+            .collect();
+        // each row's archived size, as a table's count would cover it
+        let size = rkyv::to_bytes::<rkyv::rancor::Error>(&rows[&0]).expect("archived").len();
+        let take = |row: &Row, serializer: &mut StepSerializer<'_>| -> Result<Captured, ServerError> {
+            Ok(Captured::Whole {
+                rows: 1,
+                bytes: serializer.serialize(row, size)?,
+                strip: false,
+            })
+        };
+        let keys: Vec<u64> = (0..40).collect();
+        let ask = batch(&keys, 64, None);
+        // the thread's arena warmed, as a shard's is after its first step
+        let mut out = Vec::with_capacity(keys.len());
+        encode_batch(&ask, &mut out, |key| rows.get(&key), |row, _, serializer| take(row, serializer), |row, _, serializer| {
+            Ok(EncodeFit::Taken(take(row, serializer)?, 1))
+        })
+        .expect("a step");
+        let mut out = Vec::with_capacity(keys.len());
+        let (took, made) = crate::server::alloc_count::allocations_of(|| {
+            encode_batch(&ask, &mut out, |key| rows.get(&key), |row, _, serializer| take(row, serializer), |row, _, serializer| {
+                Ok(EncodeFit::Taken(take(row, serializer)?, 1))
+            })
+            .expect("a step")
+        });
+        // forty kibibyte rows fit a step's 64 KiB and its 64 rows, so it takes every key
+        let taken = out.len() as u64;
+        assert_eq!(taken, 40, "a step took {taken} rows");
+        assert_eq!(u64::from(took.encoded_rows), taken);
+        assert_eq!(made, taken, "a step of {taken} rows allocated {made} times");
     }
 }
 

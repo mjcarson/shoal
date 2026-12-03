@@ -31,8 +31,8 @@ use crate::server::tables::partitions::PartitionRead;
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
 use crate::server::tables::walk::{
-    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeTook, Folded, Look, PendingWalk, WalkBounds,
-    WalkPart,
+    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeTook, Folded, Look, PendingWalk, StepSerializer,
+    WalkBounds, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -2677,8 +2677,8 @@ where
             batch,
             out,
             |key| map.and_then(|map| map.get(&key)),
-            |entry, _| Self::walk_row(entry, batch.fields),
-            |entry, room| {
+            |entry, _, serializer| Self::walk_row(entry, batch.fields, serializer),
+            |entry, room, serializer| {
                 // a deleted row hides its archived copy and needs no room
                 let live = match entry {
                     MaybeLoaded::Loaded { partition, .. } => matches!(partition.row, MaybeRow::Row(_)),
@@ -2698,7 +2698,7 @@ where
                 if bytes > room.bytes {
                     return Ok(EncodeFit::Untaken { by_rows: false });
                 }
-                Ok(EncodeFit::Taken(Self::walk_row(entry, batch.fields)?, 1))
+                Ok(EncodeFit::Taken(Self::walk_row(entry, batch.fields, serializer)?, 1))
             },
         )
     }
@@ -2711,27 +2711,39 @@ where
     /// but a loaded row's serialization
     /// ([W5](../../../../docs/src/future-work/scans/tablet-reader.md#4-encode-resident-partitions-in-steps-on-the-loop)).
     /// A page of fields alone reads none of the bytes a row keeps apart, resident or archived, so a
-    /// listing's resident row of inline objects is never serialized with their bytes.
+    /// listing's resident row of inline objects is never serialized with their bytes. Since
+    /// [O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
+    /// a loaded row is written through its step's serializer into a buffer reserved at its counted
+    /// size, so it is allocated once and never grown.
     ///
     /// # Arguments
     ///
     /// * `entry` - The partition, as the table holds it
     /// * `fields` - Whether the page reads fields alone
+    /// * `serializer` - The step's serializer
     ///
     /// # Errors
     ///
     /// Fails if a loaded partition cannot be serialized.
-    fn walk_row(entry: &MaybeLoaded<UnsortedPartition<R>>, fields: bool) -> Result<Captured, ServerError> {
+    fn walk_row(
+        entry: &MaybeLoaded<UnsortedPartition<R>>,
+        fields: bool,
+        serializer: &mut StepSerializer<'_>,
+    ) -> Result<Captured, ServerError> {
         // a deleted row hides its archived copy either way
         match entry {
             MaybeLoaded::Loaded { partition, .. } => match &partition.row {
                 MaybeRow::Row(row) => Ok(Captured::Whole {
                     rows: 1,
                     // its fields for a page of fields alone, where it keeps any bytes apart, the
-                    // same partition as its fields record holds it (F155, F158)
+                    // same partition as its fields record holds it (F155, F158); either reserved at
+                    // the size the table counts it by, which is more than it archives to (O188)
                     bytes: match (fields && !crate::server::faults::resident_whole()).then(|| row.fields_apart()).flatten() {
-                        Some(apart) => RkyvSupport::serialize(&UnsortedPartition::new(partition.key, apart))?,
-                        None => RkyvSupport::serialize(&**partition)?,
+                        Some(apart) => {
+                            let apart = UnsortedPartition::new(partition.key, apart);
+                            serializer.serialize(&apart, apart.size)?
+                        }
+                        None => serializer.serialize(&**partition, partition.size)?,
                     },
                     strip: false,
                 }),
