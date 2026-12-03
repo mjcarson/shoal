@@ -2192,6 +2192,13 @@ python3 -I shoal-spike-scan/results/o174/inproc-report.py ../shoal-benchmarks/sh
 # shoal-spike-scan/results/o175/predictions.md. `SHOAL_O175_ROWS` sets each table's rows (200,000; 20,000 for a debug run)
 SHOAL_O175_DIR=/optane/o175 SHOAL_O175_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
     --test scan_cpu -- --ignored --nocapture --exact what_a_body_in_partitions_costs
+# The change (67f1ed0a): heads and padding in one buffer, roots as they lie with no owner, the range holding the page's
+# holds, a cursor across a range's windows; its rows (the first failing on the tree before, 2,012 allocations for 1,000)
+cargo test -p shoal-core --lib -- a_bodys_range_allocates_nothing_a_partition a_bodys_range_is_its_bytes_and_holds_its_draw windows_in_order_step_over_each_part_once
+# the A/B: the commit before (3bdfb1bf) against O175 (67f1ed0a), release scan_cpu binaries built one after the other in
+# target/lab/o175-ab/wt-before and wt-after, four rounds a side by target/lab/o175-ab/inproc.sh (kept beside its runs in
+# ../shoal-benchmarks), europa's tmdb node stopped and never reef.service; then side by side
+python3 -I shoal-spike-scan/results/o175/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o175/inproc > shoal-spike-scan/results/o175/inproc-report.md
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

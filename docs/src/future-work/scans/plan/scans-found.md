@@ -811,21 +811,34 @@ nodes:
       - performance: { text: "The foreground's get p99 while the archived busy scan runs is no worse than the commit before, as the rule was written: at most side A's greatest (sparse-scan-foreground-p99-archived-busy). Unmet, 1.41 times; over a 6 s window holding the same scan it was 0.986 times, disjoint (sparse-scan-foreground-p99-window-archived-busy)", metric: "sparse-scan-foreground-p99-archived-busy", at-most: 63.8 }
   - id: "O175"
     title: "O175 A body in partitions allocates twice a partition"
-    status: in-progress
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part"]
     description:
       why: "A page's body in partitions makes two small allocations a partition for its parts, and its writer finds each data frame's first part by a search from the range's first, quadratic in its parts."
       what: "A body's range is its roots where the walk left them between slices of one buffer of heads and padding, holding its page's holds itself, so it allocates nothing a partition, and the writer keeps a cursor across its windows, so cutting it into frames is linear in its parts."
-      details: "Decided with the user (2026-12-03): every allocation a partition is cut, not only the heads (a root's owner too, the range holding the page's holds as item 430's empty answer already did), and measured in process on europa as O173 and O174 were, by a rule set before either side runs."
+      details: "Decided with the user (2026-12-03): every allocation a partition is cut, not only the heads (a root's owner too, the range holding the page's holds as item 430's empty answer already did), and measured in process on europa as O173 and O174 were, by a rule set before either side runs. **Applied** (2026-12-03), both clauses of the rule held: a resident scan of 64 B one-row partitions at the largest page spent 0.898 times its shard's cpu a row, disjoint, every scan in partitions spent less, and no way was slower beyond its ranges. A scan in partitions still costs its shard more than one in rows outside its counted parts, filed as O206. The record is `shoal-spike-scan/results/o175/README.md`."
+    performance:
+      labels: ["The commit before", "O175"]
+      metrics:
+        - { name: "a resident scan in partitions of 64 B one-row partitions at the largest page, the shard's cpu, ns a row", key: "body-partitions-cpu-small-resident-max", unit: "ns", better: lower, before: [1261.5, 1245.4, 1301.7], after: [1133.2, 1125.0, 1140.3] }
+        - { name: "the same at a page's default bounds, ns a row", key: "body-partitions-cpu-small-resident-default", unit: "ns", better: lower, before: [1336.6, 1320.6, 1356.1], after: [1230.0, 1225.6, 1235.1] }
+        - { name: "a resident scan in partitions of kibibyte one-row partitions at the largest page, ns a row", key: "body-partitions-cpu-kib-resident-max", unit: "ns", better: lower, before: [1808.4, 1780.4, 1854.3], after: [1704.6, 1694.4, 1711.9] }
+        - { name: "the same at a page's default bounds, ns a row", key: "body-partitions-cpu-kib-resident-default", unit: "ns", better: lower, before: [1651.1, 1631.0, 1664.5], after: [1567.1, 1564.2, 1573.8] }
+        - { name: "an archived scan in partitions of 64 B one-row partitions at the largest page, ns a row", key: "body-partitions-cpu-small-archived-max", unit: "ns", better: lower, before: [2152.2, 2138.1, 2177.9], after: [2027.9, 2026.9, 2036.6] }
+        - { name: "an archived scan in partitions of kibibyte one-row partitions at the largest page, ns a row", key: "body-partitions-cpu-kib-archived-max", unit: "ns", better: lower, before: [5343.6, 5297.6, 5387.6], after: [5255.3, 5231.6, 5265.6] }
+        - { name: "the control, a resident scan in rows of 64 B rows at the largest page, ns a row", key: "body-rows-cpu-small-resident-max", unit: "ns", better: lower, before: [1066.3, 1051.0, 1076.0], after: [1051.2, 1048.2, 1055.6] }
+        - { name: "the control, a resident scan in rows of kibibyte rows at the largest page, ns a row", key: "body-rows-cpu-kib-resident-max", unit: "ns", better: lower, before: [1507.1, 1480.2, 1533.5], after: [1521.2, 1508.8, 1525.7] }
+        - { name: "a body's range of 1,000 one-row partitions, allocations", key: "body-range-allocations-1000", better: lower, before: 2012, after: 5 }
+      note: "`what_a_body_in_partitions_costs` (shoal/tests/scan_cpu.rs, ignored): 200,000 unsorted items one a partition, of a kibibyte and of 64 bytes, each scanned whole through the client in rows at the largest page (10,000 rows, 4 MiB) and in partitions at the default and the largest, resident then archived. The shard's cpu is its thread's, its connection's writer's included. In process on europa, release, one shard on cpu 8, the client on 12 to 14, storage on the Optane, the tmdb node stopped, governor powersave. `3bdfb1bf` against `67f1ed0a`, four rounds a side A B B A B A A B, a round's figure its median of three runs by the shard's cpu; each figure `[median, lo, hi]` over the rounds (2026-12-03). The allocations are `a_bodys_range_allocates_nothing_a_partition`'s count, the same 5 for 10,000 partitions."
     acceptance:
-      - unit: { text: "A body's range of 1,000 and of 10,000 one-row partitions, read and of their own, makes the same few allocations (at most 5), is at most 2N+1 parts, its gaps slices of one buffer and its roots the walk's own bytes", test: "shoal-core/src/server/tables/walk/body.rs::tests::a_bodys_range_allocates_nothing_a_partition" }
-      - unit: { text: "Windows cut in order leave the range's cursor on each window's first part, and every window, in order, backward or repeated, is the bytes the range stands for", test: "shoal-core/src/server/objects/range.rs::tests::windows_in_order_step_over_each_part_once" }
-      - unit: { text: "A body's range, in partitions with pieces and in rows, is its bytes at frames of 4 KiB to 1 MiB, and holds its page's draw until it is dropped", test: "shoal-core/src/server/tables/walk/body.rs::tests::a_bodys_range_is_its_bytes_and_holds_its_draw" }
-      - integration: { text: "A scan in partitions and in rows across many data frames hands out every row once, no frame past SCAN_DATA_FRAME_BYTES", test: "shoal/tests/scans.rs::a_scan_frame_under_ktls_is_written_in_pieces" }
-      - integration: { text: "A page's answer holds its draw and its place among its connection's pages until it is written, an empty one too (items 380 and 430)", test: "shoal/tests/scan_frames.rs::an_empty_answer_holds_its_place_until_it_is_written" }
-      - performance: { text: "In process, the shard's cpu a row of a resident scan in partitions at the max page of 64 B one-row partitions is lower than the commit before, the ranges disjoint (body-partitions-cpu-small-resident-max)" }
-      - performance: { text: "No way of the harness, rows or partitions, resident or archived, is slower than the commit before beyond its ranges" }
+      - unit: { text: "A body's range of 1,000 and of 10,000 one-row partitions, read and of their own, makes the same few allocations (at most 5), is at most 2N+1 parts, its gaps slices of one buffer and its roots the walk's own bytes", test: "shoal-core/src/server/tables/walk/body.rs::tests::a_bodys_range_allocates_nothing_a_partition", status: met }
+      - unit: { text: "Windows cut in order leave the range's cursor on each window's first part, and every window, in order, backward or repeated, is the bytes the range stands for", test: "shoal-core/src/server/objects/range.rs::tests::windows_in_order_step_over_each_part_once", status: met }
+      - unit: { text: "A body's range, in partitions with pieces and in rows, is its bytes at frames of 4 KiB to 1 MiB, and holds its page's draw until it is dropped", test: "shoal-core/src/server/tables/walk/body.rs::tests::a_bodys_range_is_its_bytes_and_holds_its_draw", status: met }
+      - integration: { text: "A scan in partitions and in rows across many data frames hands out every row once, no frame past SCAN_DATA_FRAME_BYTES", test: "shoal/tests/scans.rs::a_scan_frame_under_ktls_is_written_in_pieces", status: met }
+      - integration: { text: "A page's answer holds its draw and its place among its connection's pages until it is written, an empty one too (items 380 and 430)", test: "shoal/tests/scan_frames.rs::an_empty_answer_holds_its_place_until_it_is_written", status: met }
+      - performance: { text: "In process, the shard's cpu a row of a resident scan in partitions at the largest page of 64 B one-row partitions is lower than the commit before, the ranges disjoint: at most side A's least (body-partitions-cpu-small-resident-max)", metric: "body-partitions-cpu-small-resident-max", at-most: 1245.4 }
+      - performance: { text: "No way of the harness, rows or partitions, resident or archived, is slower than the commit before beyond its ranges, by its shard's cpu a row or its wall time", test: "shoal/tests/scan_cpu.rs::what_a_body_in_partitions_costs", status: met }
   - id: "O176"
     title: "O176 A scan's spec copied a page and read again a tablet"
     optional: true
@@ -1314,6 +1327,15 @@ nodes:
       why: "With O174 a sparse resident table's tablets share their capture steps, but each still takes an encode step of the loop's second inbox for its few planned partitions, one every 10 ms beside a busy foreground."
       what: "A capture step encodes a small tablet's planned partitions within an encode step's bounds, so a sparse resident table's tablets take a step several at a time as an archived one's do."
       details: "Filed from O174's plan (2026-12-02), as decided with the user: O174 takes captures only, and this half is decided on its measured split. The answers would wait in the page's `encoded` as F137's do, and the page's draw would have to count them from its capture, which holds nothing of a planned page's today."
+  - id: "O206"
+    title: "O206 A scan in partitions costs its shard more than in rows"
+    optional: true
+    needs: ["O175"]
+    docs: ["../../../appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part"]
+    description:
+      why: "After O175 a resident scan in partitions still costs its shard 1.12 times a kibibyte row's cpu in rows and 1.08 a 64 B row's, the excess all outside the parts the scan class counts: its writer, its sends and its drops."
+      what: "What a scan in partitions spends outside its counted parts is profiled and placed, so it costs its shard no more than the same scan in rows, as F132 promised."
+      details: "Found by O175's in-process A/B (2026-12-03), its figures in `shoal-spike-scan/results/o175/README.md`. Unknown until profiled: a body in partitions is two parts a row to its writer where a rows body is a few a page, and each resident partition is a buffer of its own freed as its range goes."
 ---
 # Found on the way, any time
 
