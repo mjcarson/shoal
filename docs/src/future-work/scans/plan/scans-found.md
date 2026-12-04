@@ -761,25 +761,67 @@ nodes:
       why: "A fragment is held to its fold's end and its rows written again into the page's pieces, so a row past a step's bytes in a fragment is held twice and, past half the scan budget, refused `ResponseTooLarge`."
       what: "A fragment of one live row past a step's bytes is handed out where it lies, as a base record's lone row is, so its page holds it once."
       details: "Found by I377's fix (2026-12-04), by reading the source; not reproduced. Fix direction: the fold knows each fragment's rows; a fragment of one row whose key no newer fragment and no part holds needs no copy. A fragment of many rows cannot be cut out of its record."
+  - id: "I482"
+    title: "Item 482: two standalone updates past the row bound together"
+    docs: ["../../../appendix/known-issues.md#482-two-standalone-updates-of-one-row-judged-during-one-log-await-can-together-grow-it-past-its-row-bound"]
+    description:
+      why: "A standalone node judges an update against its row before logging it and applies it after the log's await, so two updates of one row judged during one backpressured await can together leave a row past its row bound."
+      what: "A standalone update is judged against its row as every update already logged for it will leave it, so no pair of updates grows a row past its bound."
+      details: "Found by I378's fix (2026-12-04), by reading the source; not reproduced. F164 accepts the same gap for a declared table's order entries. Fix direction: count the growth each logged-but-unapplied update was judged at against its partition until it applies, or apply before the commit's await and undo on a failed commit."
   - id: "I378"
     title: "Item 378: a row past its node's body bound refusable"
-    status: in-progress
+    status: done
     docs: ["../../../appendix/resolved/update-row-bound.md"]
     description:
       why: "A node floors its scan budget at its request body bound, but a row an update grew, or one written through a peer of a larger frame, can pass it and be refused."
       what: "Every row a node holds fits its scan budget's floor, by a bound on a row's archived size checked at every update, the same on every copy, and one frame for every member of a cluster."
-      details: "Decided with the user (2026-12-04), replacing F135's nothing on the write path for updates: every update is bounded at its apply against the node's row bound (a cluster node's frame, a standalone node's body bound), refused `RowTooLarge` when the row it leaves is past the bound and larger than before; a cluster's update carries the bound in its intent once wire 25 is activated, so every copy and every fold judges it alike. The row is measured by a counting pass whose count is order-independent. Every peer link refuses a peer naming another `max_frame_bytes`, and a cluster node floors at its frame. Measured in process and by a lab A/B on titan with a scratch update driver."
+      details: "Decided with the user (2026-12-04), replacing F135's nothing on the write path for updates: every update is bounded at its apply against the node's row bound (a cluster node's frame, a standalone node's body bound), refused `RowTooLarge` when the row it leaves is past the bound and larger than before; a cluster's update carries the bound in a boxed intent once wire 25 is activated, so every copy and every fold judges it alike. The row is measured by a counting pass whose count is order-independent. Every peer link refuses a peer naming another `max_frame_bytes`, and a cluster node floors at its frame. Measured in process (8 ns an update at any width) and by a lab A/B on titan with a scratch update driver (no difference). Found item 482."
     acceptance:
-      - unit: "A row's measure is at least its archive's length and the same whatever order a hash map in it was filled in"
-      - unit: "`swap_update` leaves the row and the update as they were"
-      - unit: "A cluster node's largest row is its frame even under a smaller body bound; a standalone node's is its body bound"
-      - unit: "A peer naming another frame is refused by name, on either end of the handshake"
-      - integration: "A standalone update that would take a row past its node's row bound is refused `RowTooLarge`, its row untouched, and the row is served by a scan after a restart and eviction, sorted and unsorted"
-      - integration: "On a cluster an update past the bound is applied below wire 25 and refused past it, an update that leaves an oversized row no larger is applied, and a refused update is still absent after a restart"
-      - integration: "A conditional update whose condition holds is refused by the bound"
-      - integration: "On a cluster of three an update past the bound is refused on every copy alike"
-      - integration: "A member restarted naming another frame has its links refused by name"
-      - performance: "An update's rate and latency on titan move within the sides' noise (update-rate)"
+      - unit: { text: "A row's measure is at least its archive's length and the same whatever order a hash map in it was filled in", test: "shoal-proto/src/shared/traits/measure.rs::tests::a_rows_measure_bounds_its_archive_whatever_its_order", status: met }
+      - unit: { text: "`swap_update` leaves the row and the update as they were", test: "shoal-core/src/server/tables/partitions.rs::tests::an_update_is_held_to_its_bound_by_the_row_it_leaves", status: met }
+      - unit: { text: "A cluster node's largest row is its frame even under a smaller body bound; a standalone node's is its body bound", test: "shoal-core/src/server/conf.rs::tests::a_scan_budget_is_at_least_the_largest_row_a_node_admits", status: met }
+      - unit: { text: "A peer naming another frame is refused by name, on either end of the handshake", test: "shoal-core/src/server/peer/tests.rs::a_peer_naming_another_frame_is_refused", status: met }
+      - integration: { text: "A standalone update that would take a row past its node's row bound is refused `RowTooLarge`, its row untouched, and the row is served by a scan after a restart and eviction, sorted and unsorted", test: "shoal/tests/row_bound.rs::an_update_past_the_row_bound_is_refused_by_name", status: met }
+      - integration: { text: "On a cluster an update past the bound is applied below wire 25 and refused past it, an update that leaves an oversized row no larger is applied, and a refused update is still absent after a restart", test: "shoal/tests/row_bound.rs::a_clusters_update_is_bounded_only_past_its_wire", status: met }
+      - integration: { text: "A conditional update whose condition holds is refused by the bound", test: "shoal/tests/row_bound.rs::a_conditional_update_past_the_bound_is_refused", status: met }
+      - integration: { text: "On a cluster of three an update past the bound is refused on every copy alike", test: "shoal/tests/cluster_fixture.rs::an_update_past_the_row_bound_is_refused_on_every_copy", status: met }
+      - integration: { text: "A member restarted naming another frame has its links refused by name", test: "shoal/tests/cluster_fixture.rs::a_member_naming_another_frame_is_refused_its_links", status: met }
+      - kind: performance
+        text: "An update's rate on titan at 1 KiB stays within the before side's range, at least its least round's 1,764 a second"
+        metric: update-rate
+        at-least: 1764
+    performance:
+      labels: ["95863904", "021fbd8c"]
+      note: "titan (Zen1, kernel 7.0.0-44), governor `performance`, its tmdb node stopped: a standalone node of two shards on cpus 2 and 4 in process with a lab branch's driver, its client on 6 and 7, `/opt/shoal` wiped before each run; 10,000 rows at a width, then 20 s of 16 writers updating them in turn; four rounds a side, alternating which runs first. `[median, least, greatest]` over the rounds; no pair of ranges is disjoint. The judgment alone, in process on europa (release, one codegen unit, cpu 8, median of 201 rounds of a thousand steps), is the after side of the last metric: it did not exist before. Records in `shoal-spike-scan/results/i378/` and `../shoal-benchmarks/shoal-spike-scan/results/i378/`."
+      metrics:
+        - name: "Updates a second at 1 KiB, 16 writers"
+          key: update-rate
+          better: higher
+          before: [1974, 1764, 2147]
+          after: [2008, 1751, 2118]
+        - name: "Update p50 at 1 KiB, µs"
+          key: update-p50
+          unit: µs
+          better: lower
+          before: [7259, 7121, 7544]
+          after: [7247, 7002, 7586]
+        - name: "Update p99 at 1 KiB, µs"
+          key: update-p99
+          unit: µs
+          better: lower
+          before: [19174, 15466, 23777]
+          after: [18638, 15291, 22953]
+        - name: "Updates a second by value width"
+          key: update-rate-by-width
+          better: higher
+          x: "width (bytes)"
+          points: [[64, 2133, 2130], [1024, 1974, 2008], [16384, 757, 757]]
+        - name: "The judgment of one update by row width, ns"
+          key: row-judgment-ns
+          unit: ns
+          better: lower
+          x: "row width (bytes)"
+          points: [[100, null, 7.9], [1024, null, 8.3], [65536, null, 8.1], [16777216, null, 7.9]]
   - id: "I379"
     title: "Item 379: a bench's restart timed on a survivor"
     docs: ["../../../appendix/known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up"]

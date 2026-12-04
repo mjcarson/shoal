@@ -994,10 +994,16 @@ fn a_lane_whose_answers_cannot_be_written_ends() {
     let (slice_a, slice_b) = (SliceId::mint(), SliceId::mint());
     // B listens, and serves its slice to one lane
     let store_b = store(root_b.path(), b, slice_b, None);
-    let (acceptor, at, map_tx) = accept_one(store_b.clone(), local(b, cluster), slice_b);
+    // both take frames of 128 KiB at most, half of B's chunk and its head, since every member of a cluster
+    // names one frame and a peer naming another is refused at its hello
+    // ([item 378](../../../../../docs/src/appendix/resolved/update-row-bound.md))
+    let narrow = Local {
+        max_frame_bytes: 128 << 10,
+        ..local(b, cluster)
+    };
+    let (acceptor, at, map_tx) = accept_one(store_b.clone(), narrow, slice_b);
     let map = Arc::new(map(cluster, a, b, at));
     map_tx.send(map.clone()).expect("the acceptor waits");
-    // A takes frames of 128 KiB at most, half of B's chunk and its head
     let store_a = store(
         root_a.path(),
         a,

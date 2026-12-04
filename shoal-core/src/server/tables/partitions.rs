@@ -4252,13 +4252,17 @@ mod tests {
                 SortedIntents::Conditional(conditional) => {
                     SortedIntents::Conditional(conditional.clone())
                 }
-                SortedIntents::Bounded { update, bound } => SortedIntents::Bounded {
-                    update: update.clone(),
-                    bound: *bound,
+                SortedIntents::Bounded { bounded } => SortedIntents::Bounded {
+                    bounded: crate::server::tables::persistent::sorted::BoundedSortedUpdate {
+                        update: bounded.update.clone(),
+                        bound: bounded.bound,
+                    },
                 },
-                SortedIntents::BoundedConditional { conditional, bound } => SortedIntents::BoundedConditional {
-                    conditional: conditional.clone(),
-                    bound: *bound,
+                SortedIntents::BoundedConditional { bounded } => SortedIntents::BoundedConditional {
+                    bounded: crate::server::tables::persistent::sorted::BoundedSortedConditional {
+                        conditional: bounded.conditional.clone(),
+                        bound: bounded.bound,
+                    },
                 },
             })
             .collect()

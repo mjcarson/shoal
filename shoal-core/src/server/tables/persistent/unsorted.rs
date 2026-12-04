@@ -122,20 +122,42 @@ pub enum UnsortedIntents<T: ShoalUnsortedTable + RkyvSupport> {
     /// [`ROW_BOUND_WIRE_VERSION`](crate::shared::protocol::ROW_BOUND_WIRE_VERSION), since a build before
     /// it reads none. A standalone table judges an update before it commits and logs the plain update
     /// it decided on. Appended, since rkyv derives this enum's encoding from its order.
+    ///
+    /// Each bounded intent's payload is boxed, so its variant adds a relative pointer and no more to the enum's
+    /// inline size, and every intent of a kind before it archives to the bytes it always did: a log written by
+    /// a build before it reads the same, and `undeclared_queries_and_intents_archive_to_frozen_bytes` holds it.
     Bounded {
-        /// The update
-        update: UnsortedUpdate<T>,
-        /// The largest row it may leave, the proposer's row bound
-        bound: u64,
+        /// The update and the bound it carries
+        #[rkyv(with = rkyv::with::AsBox)]
+        bounded: BoundedUnsortedUpdate<T>,
     },
     /// A conditional write held to a row bound as [`UnsortedIntents::Bounded`] is, which applies to it if
-    /// its write is an update (item 378). Appended.
+    /// its write is an update (item 378). Appended, its payload boxed.
     BoundedConditional {
-        /// The conditional write
-        conditional: UnsortedConditional<T>,
-        /// The largest row its update may leave, the proposer's row bound
-        bound: u64,
+        /// The conditional write and the bound it carries
+        #[rkyv(with = rkyv::with::AsBox)]
+        bounded: BoundedUnsortedConditional<T>,
     },
+}
+
+/// An update and the largest row it may leave, the payload of a bounded intent
+/// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+#[derive(Debug, Archive, Serialize, Deserialize)]
+pub struct BoundedUnsortedUpdate<T: ShoalUnsortedTable + RkyvSupport> {
+    /// The update
+    pub update: UnsortedUpdate<T>,
+    /// The largest row it may leave, the proposer's row bound
+    pub bound: u64,
+}
+
+/// A conditional write and the largest row its update may leave, the payload of a bounded conditional intent
+/// (item 378)
+#[derive(Debug, Archive, Serialize, Deserialize)]
+pub struct BoundedUnsortedConditional<T: ShoalUnsortedTable + RkyvSupport> {
+    /// The conditional write
+    pub conditional: UnsortedConditional<T>,
+    /// The largest row its update may leave, the proposer's row bound
+    pub bound: u64,
 }
 
 impl<T: ShoalUnsortedTable> UnsortedIntents<T>
@@ -193,8 +215,8 @@ where
             UnsortedIntents::Delete { partition_key, .. } => *partition_key,
             UnsortedIntents::Update(update) => update.partition_key,
             UnsortedIntents::Conditional(conditional) => conditional.partition_key(),
-            UnsortedIntents::Bounded { update, .. } => update.partition_key,
-            UnsortedIntents::BoundedConditional { conditional, .. } => conditional.partition_key(),
+            UnsortedIntents::Bounded { bounded } => bounded.update.partition_key,
+            UnsortedIntents::BoundedConditional { bounded } => bounded.conditional.partition_key(),
         }
     }
 }
@@ -1834,7 +1856,9 @@ where
             UnsortedQuery::Update(update) => (
                 update.partition_key,
                 match bound {
-                    Some(bound) => UnsortedIntents::Bounded { update: update.clone(), bound },
+                    Some(bound) => UnsortedIntents::Bounded {
+                        bounded: BoundedUnsortedUpdate { update: update.clone(), bound },
+                    },
                     None => UnsortedIntents::<R>::update(update.clone()),
                 },
             ),
@@ -1844,8 +1868,7 @@ where
                 conditional.partition_key(),
                 match (bound, &conditional.write) {
                     (Some(bound), UnsortedWrite::Update(_)) => UnsortedIntents::BoundedConditional {
-                        conditional: conditional.clone(),
-                        bound,
+                        bounded: BoundedUnsortedConditional { conditional: conditional.clone(), bound },
                     },
                     _ => UnsortedIntents::Conditional(conditional.clone()),
                 },
@@ -1955,9 +1978,10 @@ where
                 // judge it and apply the write it guarded, held to no row bound
                 self.apply_conditional(conditional, None, generation, skip_disk)
             }
-            ArchivedUnsortedIntents::Bounded { update, bound } => {
-                // decode the update this command carries
-                let update = match rkyv::deserialize::<UnsortedUpdate<R>, rkyv::rancor::Error>(update) {
+            ArchivedUnsortedIntents::Bounded { bounded } => {
+                // decode the update this command carries, and the bound it carries beside it
+                let bound = bounded.bound.to_native();
+                let update = match rkyv::deserialize::<UnsortedUpdate<R>, rkyv::rancor::Error>(&bounded.update) {
                     Ok(update) => update,
                     Err(error) => {
                         return ApplyStep::Refused(format!(
@@ -1966,14 +1990,15 @@ where
                     }
                 };
                 // update the row under this key unless it would grow past the bound it carries (item 378)
-                self.apply_update(update, Some(bound.to_native()), generation, skip_disk)
+                self.apply_update(update, Some(bound), generation, skip_disk)
             }
-            ArchivedUnsortedIntents::BoundedConditional { conditional, bound } => {
-                // decode the write and the condition it is applied under
+            ArchivedUnsortedIntents::BoundedConditional { bounded } => {
+                // decode the write and the condition it is applied under, and the bound beside them
+                let bound = bounded.bound.to_native();
                 let conditional = match rkyv::deserialize::<
                     UnsortedConditional<R>,
                     rkyv::rancor::Error,
-                >(conditional)
+                >(&bounded.conditional)
                 {
                     Ok(conditional) => conditional,
                     Err(error) => {
@@ -1983,7 +2008,7 @@ where
                     }
                 };
                 // judge it and apply the write it guarded, an update held to the bound it carries (item 378)
-                self.apply_conditional(conditional, Some(bound.to_native()), generation, skip_disk)
+                self.apply_conditional(conditional, Some(bound), generation, skip_disk)
             }
         }
     }
@@ -3457,13 +3482,15 @@ where
                 to_load.insert(update.partition_key.to_native());
             }
             // a condition is judged against the row, so the row has to be there to judge
-            ArchivedUnsortedIntents::Conditional(conditional)
-            | ArchivedUnsortedIntents::BoundedConditional { conditional, .. } => {
+            ArchivedUnsortedIntents::Conditional(conditional) => {
                 to_load.insert(conditional.partition_key());
             }
-            // a bounded update is judged against its row too (item 378)
-            ArchivedUnsortedIntents::Bounded { update, .. } => {
-                to_load.insert(update.partition_key.to_native());
+            // a bounded write is judged against its row too (item 378)
+            ArchivedUnsortedIntents::BoundedConditional { bounded } => {
+                to_load.insert(bounded.conditional.partition_key());
+            }
+            ArchivedUnsortedIntents::Bounded { bounded } => {
+                to_load.insert(bounded.update.partition_key.to_native());
             }
         }
         Ok(())
@@ -3523,22 +3550,26 @@ where
             // ([F68](../../../../docs/src/features/conditional-writes.md)); a bounded update keeps
             // the bound it carried, which it is judged against again below (item 378)
             let (intent, bound) = match intent {
-                UnsortedIntents::Conditional(conditional) | UnsortedIntents::BoundedConditional { conditional, .. }
-                    if maybe_partition.as_ref().map_or_else(
-                        || conditional.condition.judge(None),
-                        |partition| partition.judge(&conditional.condition),
-                    )
-                    .is_err() =>
-                {
-                    // a refused write changed nothing, so it is not folded
-                    continue;
+                UnsortedIntents::Bounded { bounded } => (UnsortedIntents::Update(bounded.update), Some(bounded.bound)),
+                UnsortedIntents::BoundedConditional { bounded } => {
+                    (UnsortedIntents::Conditional(bounded.conditional), Some(bounded.bound))
                 }
-                UnsortedIntents::Conditional(conditional) => (UnsortedIntents::guarded(conditional.write), None),
-                UnsortedIntents::BoundedConditional { conditional, bound } => {
-                    (UnsortedIntents::guarded(conditional.write), Some(bound))
-                }
-                UnsortedIntents::Bounded { update, bound } => (UnsortedIntents::Update(update), Some(bound)),
                 plain => (plain, None),
+            };
+            let intent = match intent {
+                UnsortedIntents::Conditional(conditional) => {
+                    // judge the condition against the row this fold holds, if any
+                    let judged = match &maybe_partition {
+                        Some(partition) => partition.judge(&conditional.condition),
+                        None => conditional.condition.judge(None),
+                    };
+                    // a refused write changed nothing, so it is not folded
+                    if judged.is_err() {
+                        continue;
+                    }
+                    UnsortedIntents::guarded(conditional.write)
+                }
+                plain => plain,
             };
             // apply this intent to our partition
             match intent {
@@ -3790,7 +3821,8 @@ where
                     Self::replay_intent(guarded, generation, partitions, memory_usage, stats, order)?;
                 }
             }
-            UnsortedIntents::BoundedConditional { conditional, bound } => {
+            UnsortedIntents::BoundedConditional { bounded } => {
+                let BoundedUnsortedConditional { conditional, bound } = bounded;
                 // judge the condition against the row as the replay so far left it
                 let judged = match partitions.get(&conditional.partition_key()) {
                     Some(partition) => partition.judge(&conditional.condition),
@@ -3800,13 +3832,16 @@ where
                 // the bound it carried (item 378)
                 if judged.is_ok() {
                     let guarded = match conditional.write {
-                        UnsortedWrite::Update(update) => UnsortedIntents::Bounded { update, bound },
+                        UnsortedWrite::Update(update) => UnsortedIntents::Bounded {
+                            bounded: BoundedUnsortedUpdate { update, bound },
+                        },
                         write => UnsortedIntents::guarded(write),
                     };
                     Self::replay_intent(guarded, generation, partitions, memory_usage, stats, order)?;
                 }
             }
-            UnsortedIntents::Bounded { mut update, bound } => {
+            UnsortedIntents::Bounded { bounded } => {
+                let BoundedUnsortedUpdate { mut update, bound } = bounded;
                 // judged against the bound it carried on the row as the replay so far left it, as it
                 // was at apply, and replayed as the plain update only if it was applied (item 378)
                 let grows = match partitions.get_mut(&update.partition_key) {

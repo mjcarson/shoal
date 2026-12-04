@@ -87,7 +87,10 @@ every peer link's hello rather than committed.
   entry. A refused update is answered `RowTooLarge` and nothing is logged, so its intent log holds only plain updates.
 - **A cluster** carries the bound in the update's intent: `build_intent(query, bound)` builds `Bounded { update, bound }`,
   or `BoundedConditional { conditional, bound }` for a conditional write whose write is an update, with the proposer's
-  row bound (`UnsortedIntents` and `SortedIntents`, appended). The shard passes the bound only once the cluster has
+  row bound (`UnsortedIntents` and `SortedIntents`, appended). Each holds its payload boxed (`AsBox`, a
+  `BoundedUnsortedUpdate` or `BoundedUnsortedConditional`, and the sorted twins), so its variant adds a relative pointer
+  to the enum's inline size and nothing more: held inline, the bound beside an update grew every intent's archive, an
+  insert's from 80 bytes to 88, and a log written before the fix would have been read at the wrong root. The shard passes the bound only once the cluster has
   activated `ROW_BOUND_WIRE_VERSION`, 25, so no build that cannot read the new intents ever sees one, and below it an
   update is proposed plain, as before.
 - **Every copy judges at apply** against the bound the intent carries, after the update's key, its order entry and its
@@ -137,6 +140,9 @@ every peer link's hello rather than committed.
 - **A bounded intent is proposed only once `ROW_BOUND_WIRE_VERSION` is activated**, and judged against the bound it
   carries, never a node's own setting.
 - **The judgment precedes everything the update changes**: the row, its order entry, its memory, its generation.
+- **A bounded intent's payload stays boxed**, and any variant appended to an intent enum is held to the enum's inline
+  size, so every intent of an earlier kind archives to the bytes it always did
+  (`undeclared_queries_and_intents_archive_to_frozen_bytes`).
 - **`swap_update` swaps exactly the fields `update` sets.** A field the derive's update sets and its swap does not
   would be measured as it was.
 - **Every peer link judges its peer's frame**, after its cluster and membership, on every lane.
@@ -146,7 +152,8 @@ every peer link's hello rather than committed.
 
 - **On a standalone node, two updates of one row judged during the same log await** can together pass the bound: each
   is judged against the row before either applies, as F164 accepts for its order entries. A log awaits only under its
-  backpressure. The row is kept, since both were logged.
+  backpressure. The row is kept, since both were logged. Filed as
+  [item 482](../known-issues.md#482-two-standalone-updates-of-one-row-judged-during-one-log-await-can-together-grow-it-past-its-row-bound).
 - **A row already past the bound stays**, refused by a scan as before, until an update shrinks it or it is deleted.
 - **A restore or a snapshot of rows past the bound** installs them as they are.
 - **A cluster below wire 25** proposes updates unbounded, as before.
@@ -167,6 +174,8 @@ every peer link's hello rather than committed.
 | `an_update_is_held_to_its_bound_by_the_row_it_leaves` (`shoal-core/src/server/tables/partitions.rs`) | The swap leaves the row or the update changed, or the rule refuses an update within the bound or one leaving an oversized row no larger |
 | `a_scan_budget_is_at_least_the_largest_row_a_node_admits` (`shoal-core/src/server/conf.rs`) | A cluster node under a smaller body bound floors at that bound, not its frame |
 | `a_peer_naming_another_frame_is_refused` (`shoal-core/src/server/peer/tests.rs`) | A member's, a joiner's or an ack's other frame is let in, or a foreign node is told of its frame rather than its cluster |
+| `undeclared_queries_and_intents_archive_to_frozen_bytes` (`shoal-core/src/server/tables/partitions.rs`) | Nothing, as it should: with the bounded payloads held inline, an insert intent archived to 88 bytes where it is frozen at 80, which this change's workspace run caught |
+| `a_lane_whose_answers_cannot_be_written_ends` (`shoal-core/src/server/objects/lane/tests.rs`) | Nothing: its two nodes name one frame of 128 KiB since, where they named two, which every peer link now refuses |
 | `every_peer_refusal_round_trips_and_unknown_fails_closed` (`shoal-proto/src/shared/protocol/peer/tests.rs`) | `FrameMismatch` is not byte 17 |
 | `an_update_past_the_row_bound_is_refused_on_every_copy` (`shoal/tests/cluster_fixture.rs`) | A cluster of three at a frame of 9 MiB applies a second field of 6 MiB, or a copy holds a row the refusal did not leave |
 | `a_member_naming_another_frame_is_refused_its_links` (same) | A member started again at twice the frame keeps its links and its copy takes a write; its peers' logs say `PeerFrame { ours: 18874368, theirs: 9437184 }` |
@@ -191,7 +200,24 @@ figure is the median of 201 rounds of a thousand steps, the row and the update h
   string's eight-byte head is a write of its own, rounded up to 16. Such a row near the bound can be refused an update
   that would fit it.
 
-On the lab: see below.
+**On the lab** (titan, Zen1, governor `performance`, 2026-12-04): the whole update path before (`95863904`) and after
+(`021fbd8c`), a lab branch's driver on each side (`shoal-spike-scan/results/i378/`). A standalone node of two shards on
+cpus 2 and 4, its client on 6 and 7, `/opt/shoal` wiped before each run; 10,000 rows at a width, then 20 s of 16
+writers updating them in turn; four rounds a side, alternating which side runs first. Medians over the rounds
+`[least, greatest]`:
+
+| Width | Updates a second before | After | p50 before (µs) | After | p99 before (µs) | After |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 B | 2,133 [1,437, 2,148] | 2,130 [804, 2,139] | 7,138 [7,094, 9,373] | 7,080 [6,965, 19,682] | 14,999 [13,728, 24,454] | 14,732 [14,405, 30,005] |
+| 1 KiB | 1,974 [1,764, 2,147] | 2,008 [1,751, 2,118] | 7,259 [7,121, 7,544] | 7,247 [7,002, 7,586] | 19,174 [15,466, 23,777] | 18,638 [15,291, 22,953] |
+| 16 KiB | 757 [705, 886] | 757 [687, 829] | 21,044 [18,538, 21,784] | 20,300 [18,926, 22,165] | 45,590 [44,591, 45,847] | 46,476 [43,567, 49,582] |
+
+- **No difference is a result**: every pair of ranges overlaps, and no median moved by 4%. The path waits on its syncs,
+  about 7 ms an update at 16 writers, so 8 ns is beyond any lab figure.
+- **Side b is `021fbd8c`, whose intents archived 8 bytes larger** until the follow-up boxed the bounded payloads (The
+  fix). The tree as shipped writes every intent's bytes as side a did, so its path carries the judgment alone.
+- **The fourth round at 64 B was slow on both sides**, 1,437 and 804 updates a second against 2,125 to 2,148 in every
+  other run at that width: the host's, not either build's.
 
 ## Related
 

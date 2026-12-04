@@ -723,7 +723,9 @@ go through `shoal`.**
   leaves measures past the bound and more than before (`partitions::row_grows_past`). A standalone node judges it
   before it is logged; **a cluster proposes a bounded intent (`Bounded`, `BoundedConditional`) only once wire 25 is
   activated** (`ROW_BOUND_WIRE_VERSION`), and **every apply, fold and replay judges it against the bound it carries,
-  never a node's own setting**, so a frame changed between apply and fold moves no verdict. **A row's measure is
+  never a node's own setting**, so a frame changed between apply and fold moves no verdict. **A bounded intent's payload
+  is boxed (`AsBox`)**, so it adds nothing to the intent enum's inline size and every earlier intent keeps its bytes
+  (`undeclared_queries_and_intents_archive_to_frozen_bytes`): **any variant appended to an intent enum is held so**. **A row's measure is
   `archived_len`, every write rounded up to 16 bytes, never rkyv's exact length**, which a hash map's iteration order
   can move between copies. **Every peer link refuses a peer naming another `max_frame_bytes`** (`judge_frame`,
   `PeerRefusal::FrameMismatch`), after the cluster and membership it names. No frame moved. Wire 25
