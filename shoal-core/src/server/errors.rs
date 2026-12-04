@@ -575,6 +575,9 @@ pub enum ShoalError {
     },
     /// A peer's hello named a lane this listener does not serve
     PeerLane { node: NodeId, lane: Lane },
+    /// A peer's hello named another largest frame than this node's, which every member names alike
+    /// ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md))
+    PeerFrame { node: NodeId, ours: u32, theirs: u32 },
     /// A peer's hello carried an incarnation the cluster has superseded
     PeerFenced {
         node: NodeId,
@@ -865,6 +868,11 @@ impl std::fmt::Display for ShoalError {
                 f,
                 "{node} runs {claimed} shards but the placement says {placed}; a query routed \
                  by that entry would name shards it does not have"
+            ),
+            ShoalError::PeerFrame { node, ours, theirs } => write!(
+                f,
+                "{node} names networking.max_frame_bytes {theirs} and this node {ours}; every member \
+                 of a cluster names one frame, since a row one admits has to fit every copy's scan budget"
             ),
             ShoalError::PeerSchema { node, ours, theirs } => write!(
                 f,

@@ -233,7 +233,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// ([O166](../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)).
 /// No frame moved: no node of a cluster cuts a snapshot in that format, version 4, until
 /// [`SNAPSHOT_PIECES_WIRE_VERSION`] is activated, since a build before it would install each piece over the one before.
-pub const PROTOCOL_VERSION: u8 = 24;
+///
+/// Went to 25 when a tablet group's update came to carry the largest row its proposer holds, so every copy refuses an
+/// update that would grow its row past it alike
+/// ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md)). No frame moved: no node of a cluster
+/// proposes a bounded update until [`ROW_BOUND_WIRE_VERSION`] is activated, since a build before it cannot read one.
+pub const PROTOCOL_VERSION: u8 = 25;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -332,6 +337,13 @@ pub const PACKED_PIECES_WIRE_VERSION: u8 = 23;
 /// ([O166](../../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)).
 /// A backup is cut by the same rule, and a standalone node's export carries pieces from its start.
 pub const SNAPSHOT_PIECES_WIRE_VERSION: u8 = 24;
+
+/// The wire version a cluster's nodes bound an update at: below it a tablet group's update carries no bound and is
+/// applied whatever row it leaves, since a build before it reads no bounded intent; past it each update carries its
+/// proposer's row bound, and every copy refuses alike an update that would grow its row past it
+/// ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md)). A standalone node bounds every update from
+/// its start.
+pub const ROW_BOUND_WIRE_VERSION: u8 = 25;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

@@ -763,10 +763,23 @@ nodes:
       details: "Found by I377's fix (2026-12-04), by reading the source; not reproduced. Fix direction: the fold knows each fragment's rows; a fragment of one row whose key no newer fragment and no part holds needs no copy. A fragment of many rows cannot be cut out of its record."
   - id: "I378"
     title: "Item 378: a row past its node's body bound refusable"
-    docs: ["../../../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan"]
+    status: in-progress
+    docs: ["../../../appendix/resolved/update-row-bound.md"]
     description:
       why: "A node floors its scan budget at its request body bound, but a row an update grew, or one written through a peer of a larger frame, can pass it and be refused."
-      what: "Every row a node holds fits its scan budget's floor, by a bound on a row's archived size checked at every write or by one frame committed for the whole cluster."
+      what: "Every row a node holds fits its scan budget's floor, by a bound on a row's archived size checked at every update, the same on every copy, and one frame for every member of a cluster."
+      details: "Decided with the user (2026-12-04), replacing F135's nothing on the write path for updates: every update is bounded at its apply against the node's row bound (a cluster node's frame, a standalone node's body bound), refused `RowTooLarge` when the row it leaves is past the bound and larger than before; a cluster's update carries the bound in its intent once wire 25 is activated, so every copy and every fold judges it alike. The row is measured by a counting pass whose count is order-independent. Every peer link refuses a peer naming another `max_frame_bytes`, and a cluster node floors at its frame. Measured in process and by a lab A/B on titan with a scratch update driver."
+    acceptance:
+      - unit: "A row's measure is at least its archive's length and the same whatever order a hash map in it was filled in"
+      - unit: "`swap_update` leaves the row and the update as they were"
+      - unit: "A cluster node's largest row is its frame even under a smaller body bound; a standalone node's is its body bound"
+      - unit: "A peer naming another frame is refused by name, on either end of the handshake"
+      - integration: "A standalone update that would take a row past its node's row bound is refused `RowTooLarge`, its row untouched, and the row is served by a scan after a restart and eviction, sorted and unsorted"
+      - integration: "On a cluster an update past the bound is applied below wire 25 and refused past it, an update that leaves an oversized row no larger is applied, and a refused update is still absent after a restart"
+      - integration: "A conditional update whose condition holds is refused by the bound"
+      - integration: "On a cluster of three an update past the bound is refused on every copy alike"
+      - integration: "A member restarted naming another frame has its links refused by name"
+      - performance: "An update's rate and latency on titan move within the sides' noise (update-rate)"
   - id: "I379"
     title: "Item 379: a bench's restart timed on a survivor"
     docs: ["../../../appendix/known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up"]

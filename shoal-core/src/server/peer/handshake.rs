@@ -581,6 +581,14 @@ fn check_peer(
             reason: PeerRefusal::CapabilityMissing,
         }));
     }
+    // and naming the frame this node does, which every member names alike (item 378)
+    if peer.max_frame_bytes != ours.max_frame_bytes {
+        return Err(ServerError::Shoal(ShoalError::PeerFrame {
+            node: found,
+            ours: ours.max_frame_bytes,
+            theirs: peer.max_frame_bytes,
+        }));
+    }
     Ok(negotiated)
 }
 
@@ -738,6 +746,10 @@ fn judge(
         {
             return (refusal, Err(error));
         }
+        // and naming the frame every member names
+        if let Err(refused) = judge_frame(hello, ours, found) {
+            return refused;
+        }
         return (PeerRefusal::Accepted, Ok((true, negotiated)));
     }
     // the cluster, which is what `Identity::verify_cluster` was written to check; a listener
@@ -754,13 +766,13 @@ fn judge(
             })),
         );
     }
-    let ours = admission.cluster().or(local.cluster);
-    if ours != Some(cluster) {
+    let our_cluster = admission.cluster().or(local.cluster);
+    if our_cluster != Some(cluster) {
         return (
             PeerRefusal::WrongCluster,
             Err(ServerError::Shoal(ShoalError::WrongCluster {
                 found: cluster,
-                expected: ours,
+                expected: our_cluster,
             })),
         );
     }
@@ -808,5 +820,38 @@ fn judge(
     if let Err((refusal, error)) = local.judge_schema(found, theirs, admission.committed_schema()) {
         return (refusal, Err(error));
     }
+    // and naming the frame every member names
+    if let Err(refused) = judge_frame(hello, ours, found) {
+        return refused;
+    }
     (PeerRefusal::Accepted, Ok((false, negotiated)))
+}
+
+/// Judge a peer's frame against this node's: every member of a cluster names one, a joiner's included,
+/// since a row a peer admits has to fit every copy's scan budget, and replication frames its appends at
+/// its own bound ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+///
+/// # Arguments
+///
+/// * `hello` - The hello the peer sent
+/// * `ours` - The hello this end wrote
+/// * `found` - The node the peer says it is
+#[allow(clippy::result_large_err)]
+fn judge_frame(
+    hello: &PeerHello,
+    ours: &PeerHello,
+    found: NodeId,
+) -> Result<(), (PeerRefusal, Result<(bool, Negotiated), ServerError>)> {
+    // the same frame, or a refusal naming both
+    if hello.max_frame_bytes == ours.max_frame_bytes {
+        return Ok(());
+    }
+    Err((
+        PeerRefusal::FrameMismatch,
+        Err(ServerError::Shoal(ShoalError::PeerFrame {
+            node: found,
+            ours: ours.max_frame_bytes,
+            theirs: hello.max_frame_bytes,
+        })),
+    ))
 }

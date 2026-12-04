@@ -538,7 +538,7 @@ fn a_sorted_write_a_table_cannot_commit_is_refused_and_changes_nothing() {
                 let (_, payload) = tables
                     .db
                     .sorted
-                    .build_intent(&insert)
+                    .build_intent(&insert, None)
                     .map_err(|error| format!("failed to build an intent: {error:?}"))?
                     .ok_or("an insert built no intent")?;
                 let step = tables.db.sorted.apply(&command(payload), 1, true);
@@ -662,7 +662,7 @@ fn an_unsorted_write_a_table_cannot_commit_is_refused_and_changes_nothing() {
                 let (_, payload) = tables
                     .db
                     .unsorted
-                    .build_intent(&insert)
+                    .build_intent(&insert, None)
                     .map_err(|error| format!("failed to build an intent: {error:?}"))?
                     .ok_or("an insert built no intent")?;
                 let step = tables.db.unsorted.apply(&command(payload), 1, true);

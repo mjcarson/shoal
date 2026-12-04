@@ -1439,15 +1439,17 @@ It found [item 471](../../appendix/known-issues.md#471-a-pages-merge-polls-hold-
 a page's merge polls past 100 µs, and [item 472](../../appendix/known-issues.md#472-a-taskset-on-an-in-process-timing-places-none-of-its-nodes-shards),
 a `taskset` that places no shard. Neither waits on a gate.
 [Item 377](../../appendix/resolved/resident-row-held-once.md)
-and [item 378](../../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan)
+and [item 378](../../appendix/resolved/update-row-bound.md)
 were found building [F135](../../features/scan-budget-floor.md) (2026-11-08). The floor holds a row once, the user's
 choice, so a resident or overlaid row, which its page ~~holds~~ held about twice, ~~is still~~ was refused past half
 the budget, a row past 32 MiB at the defaults. It is fixed (2026-12-04): a row past a step's bytes is never copied
 by a fold, handed out where it lies, and every other part and record is let go as the fold passes it, and its box
 is green. It found [item 481](../../appendix/known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page): a lone row in a fragment is still folded, so held
-twice until a merge writes it into the base. It waits on no gate. And a node floors its budget by its own request body bound, so a row an update grew past it, or one
-written through a peer of a larger frame, can still be refused. ~~Neither is~~ Item 378 is not named before a
-gate.
+twice until a merge writes it into the base. It waits on no gate. And a node ~~floors~~ floored its budget by its own request body bound, so a row an update grew past it, or one
+written through a peer of a larger frame, ~~can still be~~ could be refused. ~~Neither is~~ Item 378 ~~is~~ was not named before a
+gate. It is fixed (2026-12-04): every update is held to its node's row bound at apply, the same on every copy once
+wire 25 is activated, every peer link refuses a peer naming another frame, and a cluster node floors at its frame, and
+its box is green.
 [Item 364](../../appendix/resolved/dropped-client-connects-quietly.md)
 was found in O156's runs on titan (2026-11-05): a client dropped while its pool was opening a connection
 logged an ERROR at the hand-off to its stopped proxy, in every bench run. It is fixed (2026-11-06): the

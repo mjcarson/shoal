@@ -2884,17 +2884,33 @@ impl Conf {
         self
     }
 
+    /// The largest row a table of this node holds that an update may leave, in bytes
+    /// ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md))
+    ///
+    /// A standalone node's is its request body bound ([`Networking::request_body_bound`]): no client's
+    /// bundle is longer, so no row it inserts is larger. A cluster node's is its frame, which every
+    /// member names alike, since each peer link refuses a peer naming another: a cluster node's body
+    /// bound is never past its frame, so no member inserts a row past it, and every copy holds an update
+    /// to the same bound, which its intent carries.
+    #[must_use]
+    pub fn row_bound(&self) -> u64 {
+        // a cluster's frame, every member's alike, or the longest bundle a standalone node assembles
+        if self.cluster.is_some() {
+            u64::from(self.networking.max_frame_bytes)
+        } else {
+            self.networking.request_body_bound()
+        }
+    }
+
     /// The largest row this node admits, in bytes ([F135](../../../docs/src/features/scan-budget-floor.md))
     ///
-    /// A client's row arrives in a bundle no longer than the body this server assembles
-    /// ([`Networking::request_body_bound`]), and an inline object's row holds at most its pool's
-    /// threshold, which a start already holds to that bound; the larger of the two, so the floor
-    /// stands whichever check moves. Nothing bounds a row an update grows, nor one written through a
-    /// peer whose frame is larger than this node's.
+    /// Its row bound ([`Conf::row_bound`]), past which no insert's row arrives and no update leaves one
+    /// (item 378), and an inline object's row holds at most its pool's threshold, which a start already
+    /// holds to its body bound; the larger of the two, so the floor stands whichever check moves.
     #[must_use]
     pub fn largest_row(&self) -> u64 {
-        // the longest bundle a client's write arrives in
-        let bundle = self.networking.request_body_bound();
+        // the largest row an insert brings or an update leaves
+        let bundle = self.row_bound();
         // and the most bytes an object held in its row has, of every pool this node names
         let inline = self
             .storage
@@ -3021,6 +3037,14 @@ mod tests {
         inline.networking = Networking::default().max_frame_bytes(1 << 20);
         inline.storage.pools.insert("fast".to_string(), PoolSpec::new("ssd", Redundancy::Replicas(3)).inline(4 << 20));
         assert_eq!(inline.largest_row(), 4 << 20);
+        // a standalone node's row bound is its body bound, a cluster node's its frame even under a
+        // smaller body, since a peer's row arrives in a bundle of the frame every member names (item 378)
+        let mut shorter = Conf::default();
+        shorter.networking = Networking::default().max_frame_bytes(4 << 20).max_request_body_bytes(1 << 20);
+        assert_eq!((shorter.row_bound(), shorter.largest_row()), (1 << 20, 1 << 20));
+        let clustered = shorter.cluster(super::Cluster::default());
+        assert_eq!((clustered.row_bound(), clustered.largest_row()), (4 << 20, 4 << 20));
+        assert_eq!(clustered.scan_floor(), (4 << 20) + slack);
         // settled with the floor of a default node: a node of one shard keeps the row, not 8 MiB
         let floor = conf.scan_floor();
         let mut one = Resources::default();

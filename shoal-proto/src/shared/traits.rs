@@ -13,6 +13,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 pub mod cover;
+pub mod measure;
 pub mod ordered_key;
 mod sort_key;
 mod sorted;
@@ -23,6 +24,7 @@ use crate::shared::queries::parser::{FieldInfo, FieldRole, TypeValidator};
 use crate::shared::responses::{ArchivedResponseError, ResponseActionNames, ResponseError};
 
 pub use cover::CoverValue;
+pub use measure::{archived_len, ArchiveCount};
 pub use ordered_key::{check_ordered_key, encode_archived_desc, encode_desc, OrderedKey, OrderedKeyError, OrderedReader};
 pub use sort_key::{check_sort_key_order, SortKey};
 pub use sorted::ShoalSortedTable;
@@ -720,6 +722,25 @@ pub trait ShoalTableSupport:
         <Self::Aggregates as crate::shared::aggregates::AggregateFields>::from_position(position)
             .map(crate::shared::aggregates::AggregateFields::kind)
     }
+
+    /// Swap every field an update sets with this row's own, so the row holds the update's values and the
+    /// update the row's ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md))
+    ///
+    /// Swapping twice leaves both as they were, so a row is measured as an update would leave it with
+    /// nothing cloned: swap, measure, swap again.
+    ///
+    /// # Arguments
+    ///
+    /// * `update` - The update's values, which take the row's in their place
+    fn swap_update(&mut self, update: &mut Self::UpdateData);
+
+    /// What this row's archive measures, at least its exact length and the same on every copy that holds
+    /// the row ([`archived_len`], item 378)
+    ///
+    /// # Errors
+    ///
+    /// A row whose archive cannot be written.
+    fn archived_len(&self) -> Result<usize, rkyv::rancor::Error>;
 
     /// Determine if a row should be filtered
     ///

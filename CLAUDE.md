@@ -520,6 +520,7 @@ standalone node always has it.
 | 13 | rotational devices | 22 | ordered pages |
 | 14 | reclamation and device verbs | 23 | pieces packed past 128 records |
 | 15 | schema extension | 24 | snapshot format 4, partitions in pieces |
+| | | 25 | updates bounded at apply (`RowTooLarge`) |
 
 ### Wire protocol
 

@@ -134,6 +134,10 @@ pub enum ConditionRefusal {
     /// A write to a table with a declared order whose order encoding or covered fields pass the
     /// bound an index entry keeps (F164)
     OrderEntry,
+    /// An update that would leave its row's archive past the largest row its node holds, and larger
+    /// than the row was, so a scan's page could not hold it alone
+    /// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    RowTooLarge,
 }
 
 impl ConditionRefusal {
@@ -153,6 +157,9 @@ impl ConditionRefusal {
             }
             ConditionRefusal::OrderEntry => {
                 "the row's order encoding or covered fields pass the bound an index entry keeps"
+            }
+            ConditionRefusal::RowTooLarge => {
+                "the update would grow its row past the largest row its node holds, networking.max_frame_bytes on a cluster and the request body bound on a standalone node"
             }
         }
     }
@@ -177,6 +184,7 @@ impl ArchivedConditionRefusal {
             ArchivedConditionRefusal::Placement => ConditionRefusal::Placement,
             ArchivedConditionRefusal::KeyCollision => ConditionRefusal::KeyCollision,
             ArchivedConditionRefusal::OrderEntry => ConditionRefusal::OrderEntry,
+            ArchivedConditionRefusal::RowTooLarge => ConditionRefusal::RowTooLarge,
         }
     }
 }

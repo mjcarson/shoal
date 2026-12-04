@@ -532,7 +532,14 @@ past its record, released once the durability watermark passes it. See
 hold: `ResponseAction::Refused` with `RowExists`, `RowMissing` or `RowMismatch`, raised as
 `Errors::Refused`. A definite answer, not a failure, and remembered with the request's identity
 so a retry is refused again ([F68](../features/conditional-writes.md)). Not the same thing as an
-`ApplyOutcome::Refused`, which is a command that could not be applied at all.
+`ApplyOutcome::Refused`, which is a command that could not be applied at all. An update that would grow its row past
+its node's row bound is refused the same way, `RowTooLarge` ([Resolved #378](resolved/update-row-bound.md)).
+
+**Row bound** — `Conf::row_bound`, the largest row an update may leave: a standalone node's request body bound, a
+cluster node's `max_frame_bytes`, which every member names alike. An update whose row would measure past it, and more
+than before, is refused `RowTooLarge`: a standalone node's before it is logged, a cluster's at apply against the bound
+its intent carries, once wire 25 is activated. The scan budget's floor is never under it, so every row a node holds
+fits a page alone ([Resolved #378](resolved/update-row-bound.md)).
 
 **Recovery stats** — `RecoveryStats`, the counts of everything replaying a table's intent logs
 had to discard. Three of its four counters mean data was lost; `updates_after_delete` does not,

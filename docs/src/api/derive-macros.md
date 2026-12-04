@@ -175,7 +175,7 @@ Movie
     ├── PartitionKeySupport      — name(), get_partition_key(), ...
     ├── TableSchemaSupport       — field roles and type validators, for SHQL
     ├── TableRowFormat           — headers()/row_values(), for shoalctl
-    ├── ShoalTableSupport        — is_filtered / is_filtered_archived
+    ├── ShoalTableSupport        — is_filtered / is_filtered_archived, swap_update / archived_len (#378)
     ├── ShoalSortedTable | ShoalUnsortedTable
     ├── ShoalProjection          — the identity projection of the row into itself
     ├── ConditionalWrite         — if_matches, on the row, MovieUpdate and MovieDelete (F68)
@@ -376,6 +376,15 @@ of `UpdateData` matters because update intents are written for every update and 
 already implied by the partition being written to.
 
 Update fields are wrapped in `Option`, so an update carries only what it changes.
+
+Since [Resolved #378](../appendix/resolved/update-row-bound.md) the derive also writes two methods an update is held to
+its node's row bound with:
+
+- `swap_update(&mut self, &mut Self::UpdateData)` swaps every field the update sets with the row's own. Twice leaves
+  both as they were, so a row is measured as an update would leave it with nothing cloned.
+- `archived_len(&self)` is what the row's archive measures (`shoal::shared::traits::archived_len`), counted without
+  writing it: every write rounded up to 16 bytes, so the count is never under the archive's length and is the same
+  on every copy, whatever order a hash map in the row iterates in.
 
 ### Conditional writes
 

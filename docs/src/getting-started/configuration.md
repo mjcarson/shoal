@@ -46,7 +46,7 @@ resources:
 networking:
   interface: "127.0.0.1"             # default
   port: 12000                        # default
-  max_frame_bytes: 67108864          # default; 64 MiB
+  max_frame_bytes: 67108864          # default; 64 MiB; every member of a cluster names the same, or its peers refuse its links (#378)
   query_deadline: 10s                # default; how long a bundle may take in all
   max_queued_queries: 65536          # default; messages one shard may have waiting before a query to it is shed
   rto_min: 5ms                       # default; the least a client's connection waits to send lost data again, until it carries an object (TCP_RTO_MIN_US, #304); 0ms the kernel's
@@ -229,7 +229,9 @@ shards`, and a node where the two leave the rows nothing is refused at start, wh
 object work. A draw that does not fit waits up to 250 ms and is shed `Shedding`; a page that needs
 more than the whole budget is refused `ResponseTooLarge`. Since [F135](../features/scan-budget-floor.md)
 the budget is **never less than the largest row the node admits and a row's slack of 64 KiB**: its request
-body bound, `networking.max_request_body_bytes` or `max_frame_bytes`, about 64 MiB at the defaults. A default
+body bound, `networking.max_request_body_bytes` or `max_frame_bytes`, about 64 MiB at the defaults, and on a cluster
+node its `max_frame_bytes` ([Resolved #378](../appendix/resolved/update-row-bound.md)). An update that would grow a
+row past that bound is refused `RowTooLarge`, so no row is larger, on a cluster once wire 25 is activated. A default
 or a named budget under that is raised to it, said once at the start, so lowering the frame is what lowers
 it. Its waiting draws are served in turn: the first to wait waits up to 10 s for its room, or until its page
 is given up, and the draws behind it are shed at their 250 ms.
@@ -269,6 +271,22 @@ and `ShoalPool::bound_addr` return ([F36](../features/cluster-harness.md)).
 section: a misspelled `tls:` key under a block that ignored it would produce a server that starts,
 listens, and serves every query in clear, with nothing anywhere saying so
 ([F14](../features/encryption-in-transit.md)).
+
+#### networking.max_frame_bytes
+
+**The largest frame this node reads or writes**, 64 MiB by default, which a client learns at its hello
+([F10](../features/framing-and-protocol-evolution.md)). A client's bundle no longer than it, or than
+`max_request_body_bytes` where a standalone node streams one past it
+([F73](../features/bodies-across-frames.md)), is the largest row the node admits, and the scan budget never goes
+under it ([F135](../features/scan-budget-floor.md)). An update that would grow a row past it is refused
+`RowTooLarge` ([Resolved #378](../appendix/resolved/update-row-bound.md)).
+
+**Every member of a cluster names the same frame.** Each peer link refuses a peer naming another, by name
+(`PeerFrame`, `FrameMismatch`), on the control, replication and object lanes alike, a joiner's included: a row one
+member admits has to fit every copy's scan budget, and replication frames its appends at its own bound. So a frame
+is changed with every member of the cluster stopped; a member started again alone at another frame keeps its peers
+but none of its links, and its copies fall behind until it names the cluster's frame again. `shoaladm` renders no
+frame, so a deployed cluster runs the default on every node.
 
 #### networking.query_deadline
 

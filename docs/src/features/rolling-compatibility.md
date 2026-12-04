@@ -30,7 +30,11 @@ that was made before the page was written.
 ~~`PROTOCOL_VERSION` is 5~~ ~~`PROTOCOL_VERSION` is 6 since [#155](../appendix/resolved/restore-retry.md)~~
 ~~`PROTOCOL_VERSION` is 7 since~~ ~~`PROTOCOL_VERSION` is 15 since~~ ~~`PROTOCOL_VERSION` is 16 since~~
 ~~`PROTOCOL_VERSION` is 17 since~~ ~~`PROTOCOL_VERSION` is 18 since~~ ~~`PROTOCOL_VERSION` is 19 since~~
-~~`PROTOCOL_VERSION` is 23 since~~ `PROTOCOL_VERSION` is 24 since [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record), whose cluster nodes cut a snapshot, a
+~~`PROTOCOL_VERSION` is 23 since~~ ~~`PROTOCOL_VERSION` is 24 since~~ `PROTOCOL_VERSION` is 25 since
+[Resolved #378](../appendix/resolved/update-row-bound.md), whose cluster nodes put an update in a tablet group's log
+carrying the largest row its proposer holds, a bounded intent every copy refuses alike when the update would grow its
+row past it, only once 25 is activated (`ROW_BOUND_WIRE_VERSION`): a build before it reads no bounded intent. No frame
+moved at 25, so a cluster on 24 rolls onto it and can roll back until it activates. 24 came with [O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record), whose cluster nodes cut a snapshot, a
 backup's among them, carrying a partition in pieces as its records, file format 4, only once 24 is activated
 (`SNAPSHOT_PIECES_WIRE_VERSION`): a build before it would install each later record of a partition over the one
 before it. No frame moved at 24, so a cluster on 23 rolls onto it and can roll back until it activates. 23 came with
@@ -298,6 +302,9 @@ into a new directory. The refusals say so now rather than naming a milestone.
   ([O166](../appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)). The activation is the rollback boundary for disk because of this and nothing else, so **a restore file
   is never written past the format its cluster has activated**: a backup carrying a partition in pieces is refused
   by name by a cluster below wire 24, since every member installs the file the restore writes.
+- **A bounded intent is proposed only when `activated_wire >= ROW_BOUND_WIRE_VERSION`**, and judged at apply and at
+  every fold against the bound it carries, never a node's own setting
+  ([Resolved #378](../appendix/resolved/update-row-bound.md)).
 - **Every capability this build defines is in `REQUIRED_CAPABILITIES`** until one is made
   optional on purpose, with a gate at the place it is acted on. ~~`CAP_PRE_VOTE_V1` is the one
   made optional so far~~ Two are optional: `CAP_PRE_VOTE_V1`, gated in `GroupPeer::pre_vote` and `ControlPeer::pre_vote`

@@ -187,6 +187,10 @@ connection died" into an error naming both sizes. **A stream is bounded too**, b
 each side says at the hello, and is judged frame by frame: in order, within its declared length,
 `LAST` exactly at its end ([F73](../features/bodies-across-frames.md)). A stream that breaks those
 rules ends its connection; one the receiver will not take is refused by name and drained.
+Between the members of a cluster the bound is one: each peer link refuses, at its hello, a peer naming
+another `max_frame_bytes`, `FrameMismatch` by name, since a row one member admits has to fit every copy's
+scan budget and an append is framed at its sender's own bound
+([Resolved #378](../appendix/resolved/update-row-bound.md)).
 
 **A truncated frame is still indistinguishable from a slow one.** `read_exact` on the body waits
 for exactly as many bytes as the header claimed, with no deadline

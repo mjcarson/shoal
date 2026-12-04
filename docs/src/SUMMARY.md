@@ -707,6 +707,7 @@
   - [375. A get beside a 64 MiB partition's pages waited for its cpu behind another process, not for the pages](appendix/resolved/page-hold-was-a-shared-cpu.md)
   - [376. A scan's page over dead archived partitions read past its bound to the end of its range](appendix/resolved/dead-archived-bytes-counted.md)
   - [377. A resident or overlaid row past half the scan budget was refused by name](appendix/resolved/resident-row-held-once.md)
+  - [378. A row an update grew, or one a peer of a larger frame wrote, could be refused by a scan](appendix/resolved/update-row-bound.md)
   - [380. A client that never read its scans' answers held their draws on the scan budget](appendix/resolved/unread-scan-answers-bounded.md)
   - [381. A get that named no partition key was never answered](appendix/resolved/empty-get-refused.md)
   - [382. A scan in rows held its shard for every row its filter dropped](appendix/resolved/dropped-rows-stepped.md)

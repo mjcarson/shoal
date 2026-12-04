@@ -160,8 +160,9 @@ partition of small rows past half the budget is served too, where it was refused
 - **A lone row in a fragment** is written again into a piece: a fragment is held to the fold's end, and its rows are
   folded over the base. Its page holds it twice, the fragment and its piece, until a merge writes it into the base:
   [item 481](../known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page), filed by this fix.
-- **A row an update grew, or one written through a peer of a larger frame,** can still be past the floor
-  ([item 378](../known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan)).
+- ~~**A row an update grew, or one written through a peer of a larger frame,** can still be past the floor
+  (item 378).~~ Neither can since [Resolved #378](update-row-bound.md) (2026-12-04): an update is held to its node's
+  row bound, and every member of a cluster names one frame.
 
 ## Tests
 
@@ -228,5 +229,4 @@ range.
   whose projection now counts the parts once.
 - [F142](../../features/split-partitions.md) and [Resolved #476](overlay-judged-with-its-archive.md), the split pages
   this holds a row once on.
-- [Item 378](../known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan), the floor's
-  other open edge.
+- [Resolved #378](update-row-bound.md), the floor's other edge, closed since.

@@ -65,7 +65,7 @@ use crate::shared::traits::{
 /// # Arguments
 ///
 /// * `refusal` - Why it is refused
-fn refused_by(refusal: ConditionRefusal) -> ApplyStep {
+pub(super) fn refused_by(refusal: ConditionRefusal) -> ApplyStep {
     ApplyStep::Done(CommandResult {
         kind: ResultKind::Refused(refusal),
         ok: false,
@@ -78,7 +78,7 @@ fn refused_by(refusal: ConditionRefusal) -> ApplyStep {
 ///
 /// * `meta` - The write's metadata
 /// * `refusal` - Why it is refused
-fn refused_write<P>(meta: QueryMetadata, refusal: ConditionRefusal) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
+pub(super) fn refused_write<P>(meta: QueryMetadata, refusal: ConditionRefusal) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
     let response = Response {
         id: meta.id,
         index: meta.index,
@@ -91,7 +91,7 @@ use crate::storage::{
     link_released, FullArchiveMap, IntentReadSupport, LoaderMsg, Loaders, PendingResponse,
     RecoveryStats, ShouldPrune,
 };
-use crate::tables::partitions::{ArchivedMaybeRow, MaybeLoaded, MaybeRow, ValidatedArchive};
+use crate::tables::partitions::{ArchivedMaybeRow, Bounded, MaybeLoaded, MaybeRow, ValidatedArchive};
 
 /// The different types of entries in a shoal intent log
 #[derive(Debug, Archive, Serialize, Deserialize)]
@@ -114,6 +114,28 @@ pub enum UnsortedIntents<T: ShoalUnsortedTable + RkyvSupport> {
     /// ([F68](../../../../docs/src/features/conditional-writes.md)). Appended, since rkyv
     /// derives this enum's encoding from its order.
     Conditional(UnsortedConditional<T>),
+    /// An update held to the largest row its proposer holds: every copy, and every fold of its log,
+    /// refuses it alike when it would grow its row past that bound
+    /// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    ///
+    /// Only a tablet group's log carries one, once its cluster has activated
+    /// [`ROW_BOUND_WIRE_VERSION`](crate::shared::protocol::ROW_BOUND_WIRE_VERSION), since a build before
+    /// it reads none. A standalone table judges an update before it commits and logs the plain update
+    /// it decided on. Appended, since rkyv derives this enum's encoding from its order.
+    Bounded {
+        /// The update
+        update: UnsortedUpdate<T>,
+        /// The largest row it may leave, the proposer's row bound
+        bound: u64,
+    },
+    /// A conditional write held to a row bound as [`UnsortedIntents::Bounded`] is, which applies to it if
+    /// its write is an update (item 378). Appended.
+    BoundedConditional {
+        /// The conditional write
+        conditional: UnsortedConditional<T>,
+        /// The largest row its update may leave, the proposer's row bound
+        bound: u64,
+    },
 }
 
 impl<T: ShoalUnsortedTable> UnsortedIntents<T>
@@ -171,6 +193,8 @@ where
             UnsortedIntents::Delete { partition_key, .. } => *partition_key,
             UnsortedIntents::Update(update) => update.partition_key,
             UnsortedIntents::Conditional(conditional) => conditional.partition_key(),
+            UnsortedIntents::Bounded { update, .. } => update.partition_key,
+            UnsortedIntents::BoundedConditional { conditional, .. } => conditional.partition_key(),
         }
     }
 }
@@ -249,6 +273,9 @@ pub struct PersistentUnsortedTable<R: ShoalUnsortedTable, S: StorageSupport, N: 
     max_pending_writes: usize,
     /// The most queries this table holds parked on partition reads before it sheds one
     max_parked_queries: usize,
+    /// The largest row a standalone update may leave, judged before it is logged
+    /// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    row_bound: u64,
     /// The partitions a replicated apply asked to have read, and is waiting on
     ///
     /// Kept apart from `blocked`, which holds queries: an apply parks nothing here, the shard
@@ -437,6 +464,7 @@ where
             blocked: ParkedQueries::with_capacity(1000),
             max_pending_writes: conf.networking.max_pending_writes,
             max_parked_queries: conf.networking.max_parked_queries,
+            row_bound: conf.row_bound(),
             loading: HashSet::new(),
             stale: HashSet::new(),
             pending_data: PendingGets::with_capacity(500),
@@ -1591,7 +1619,7 @@ where
     async fn update<P>(
         &mut self,
         mut meta: QueryMetadata,
-        update: UnsortedUpdate<R>,
+        mut update: UnsortedUpdate<R>,
     ) -> Option<(Uuid, Uuid, StageStamps, Response<P>)>
     where
         for<'a> <<R as ShoalTableSupport>::UpdateData as Archive>::Archived: CheckBytes<
@@ -1623,7 +1651,7 @@ where
                     let key = update.partition_key;
                     // an accessible partition is read into rows before the commit, so a copy
                     // that cannot be read commits nothing
-                    let archived = match partition {
+                    let mut archived = match partition {
                         MaybeLoaded::Accessible(read) => {
                             match UnsortedPartition::<R>::deserialize(read.archived()) {
                                 Ok(loaded) => Some(loaded),
@@ -1634,6 +1662,21 @@ where
                         }
                         MaybeLoaded::Loaded { .. } => None,
                     };
+                    // an update that would grow its row past the node's row bound is refused by name
+                    // before it is logged, the row it measured left as it was (item 378)
+                    let grows = match (&mut archived, &mut *partition) {
+                        (Some(loaded), _) => loaded.grows_past(&mut update, self.row_bound),
+                        (None, MaybeLoaded::Loaded { partition, .. }) => partition.grows_past(&mut update, self.row_bound),
+                        (None, MaybeLoaded::Accessible(_)) => Ok(false),
+                    };
+                    match grows {
+                        Ok(false) => (),
+                        Ok(true) => return refused_write(meta, ConditionRefusal::RowTooLarge),
+                        // a row whose archive cannot be measured could not be logged either
+                        Err(error) => {
+                            return storage_write(meta, self.table_name, key, &ServerError::from(error))
+                        }
+                    }
                     // wrap our row in an update intent
                     let intent = UnsortedIntents::<R>::update(update);
                     // write this update to storage, or refuse it with the row untouched
@@ -1734,6 +1777,9 @@ where
     /// # Arguments
     ///
     /// * `query` - The query
+    /// * `bound` - The largest row an update may leave, which it carries to every copy, once its
+    ///   cluster has activated the wire that reads it; none below it
+    ///   ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
     ///
     /// # Errors
     ///
@@ -1741,6 +1787,7 @@ where
     pub fn build_intent(
         &self,
         query: &UnsortedQuery<R>,
+        bound: Option<u64>,
     ) -> Result<Option<(u64, Vec<u8>)>, ServerError>
     where
         for<'a> <<R as ShoalTableSupport>::UpdateData as Archive>::Archived: CheckBytes<
@@ -1783,15 +1830,25 @@ where
                 UnsortedIntents::Insert(row.clone()),
             ),
             UnsortedQuery::Delete { key, names } => (*key, UnsortedIntents::<R>::delete(*key, names.clone())),
+            // an update carries the bound every copy holds it to, once the cluster reads one (item 378)
             UnsortedQuery::Update(update) => (
                 update.partition_key,
-                UnsortedIntents::<R>::update(update.clone()),
+                match bound {
+                    Some(bound) => UnsortedIntents::Bounded { update: update.clone(), bound },
+                    None => UnsortedIntents::<R>::update(update.clone()),
+                },
             ),
             // a conditional write carries its condition to every replica, which judges it at
-            // apply in committed order
+            // apply in committed order, and an update under one its bound too
             UnsortedQuery::Conditional(conditional) => (
                 conditional.partition_key(),
-                UnsortedIntents::Conditional(conditional.clone()),
+                match (bound, &conditional.write) {
+                    (Some(bound), UnsortedWrite::Update(_)) => UnsortedIntents::BoundedConditional {
+                        conditional: conditional.clone(),
+                        bound,
+                    },
+                    _ => UnsortedIntents::Conditional(conditional.clone()),
+                },
             ),
             UnsortedQuery::Get(_) | UnsortedQuery::Exists(_) => return Ok(None),
         };
@@ -1879,7 +1936,7 @@ where
                         }
                     };
                 // update the row under this key, reading it first if it may be on disk
-                self.apply_update(update, generation, skip_disk)
+                self.apply_update(update, None, generation, skip_disk)
             }
             ArchivedUnsortedIntents::Conditional(archived) => {
                 // decode the write and the condition it is applied under
@@ -1895,72 +1952,121 @@ where
                         ))
                     }
                 };
-                // get the key of the partition this write is to
-                let key = conditional.partition_key();
-                // an insert into a declared table is judged for a collision before its condition, so a
-                // colliding write is refused by name whatever another key's row would say to it (F164)
-                if let (Some(order), UnsortedWrite::Insert { row, .. }) = (&self.order, &conditional.write) {
-                    let resident = self.partitions.get(&key);
-                    if resident.is_none() && !skip_disk {
-                        return ApplyStep::NeedsLoad(key);
-                    }
-                    match order::judge_insert(order, row, key, resident, false, true) {
-                        order::InsertJudged::Collision => {
-                        order.note_collision();
-                        return refused_by(ConditionRefusal::KeyCollision);
-                    }
-                        order::InsertJudged::TooLong(_) => return refused_by(ConditionRefusal::OrderEntry),
-                        _ => (),
-                    }
-                }
-                // and a delete or an update of a declared table's key is held to its name before its
-                // condition, refused by name on every copy whatever another key's row would say (item 441)
-                let names = match &conditional.write {
-                    UnsortedWrite::Insert { .. } => None,
-                    UnsortedWrite::Delete { names, .. } => Some(names),
-                    UnsortedWrite::Update(update) => Some(&update.names),
-                };
-                if let Some(names) = names {
-                    match self.partitions.get(&key) {
-                        Some(partition) if !partition.is_named(names) => {
-                            if let Some(order) = &self.order {
-                                order.note_collision();
-                            }
-                            return refused_by(ConditionRefusal::KeyCollision);
-                        }
-                        Some(_) => (),
-                        // the row may be on disk, which only a read can say
-                        None if !skip_disk => return ApplyStep::NeedsLoad(key),
-                        None => (),
-                    }
-                }
-                // judge the condition against the state every earlier command left
-                let judged = match self.partitions.get(&key) {
-                    // the partition is resident, so judge its row where it lies
-                    Some(partition) => partition.judge(&conditional.condition),
-                    // the row may be on disk, which only a read can say
-                    None if !skip_disk => return ApplyStep::NeedsLoad(key),
-                    // a read was tried and found nothing, so no row is stored here
-                    None => conditional.condition.judge(None),
-                };
-                // a write whose condition did not hold is refused and changes nothing
-                if let Err(reason) = judged {
-                    return ApplyStep::Done(CommandResult {
-                        kind: ResultKind::Refused(reason),
-                        ok: false,
-                    });
-                }
-                // the condition held, so apply the write it guarded as the plain write it is
-                match conditional.write {
-                    UnsortedWrite::Insert { row, .. } => self.apply_insert(row, generation, skip_disk),
-                    UnsortedWrite::Delete { partition_key, names } => {
-                        self.apply_delete(partition_key, &names, generation, skip_disk)
-                    }
-                    UnsortedWrite::Update(update) => {
-                        self.apply_update(update, generation, skip_disk)
-                    }
-                }
+                // judge it and apply the write it guarded, held to no row bound
+                self.apply_conditional(conditional, None, generation, skip_disk)
             }
+            ArchivedUnsortedIntents::Bounded { update, bound } => {
+                // decode the update this command carries
+                let update = match rkyv::deserialize::<UnsortedUpdate<R>, rkyv::rancor::Error>(update) {
+                    Ok(update) => update,
+                    Err(error) => {
+                        return ApplyStep::Refused(format!(
+                            "the command's update does not decode: {error}"
+                        ))
+                    }
+                };
+                // update the row under this key unless it would grow past the bound it carries (item 378)
+                self.apply_update(update, Some(bound.to_native()), generation, skip_disk)
+            }
+            ArchivedUnsortedIntents::BoundedConditional { conditional, bound } => {
+                // decode the write and the condition it is applied under
+                let conditional = match rkyv::deserialize::<
+                    UnsortedConditional<R>,
+                    rkyv::rancor::Error,
+                >(conditional)
+                {
+                    Ok(conditional) => conditional,
+                    Err(error) => {
+                        return ApplyStep::Refused(format!(
+                            "the command's conditional write does not decode: {error}"
+                        ))
+                    }
+                };
+                // judge it and apply the write it guarded, an update held to the bound it carries (item 378)
+                self.apply_conditional(conditional, Some(bound.to_native()), generation, skip_disk)
+            }
+        }
+    }
+
+    /// Judge a committed conditional write against the state every earlier command left, and apply
+    /// the write it guarded if its condition holds ([F68](../../../../docs/src/features/conditional-writes.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `conditional` - The conditional write
+    /// * `bound` - The largest row its update may leave, if it is held to one
+    ///   ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    /// * `generation` - The WAL generation the command's frame is in
+    /// * `skip_disk` - Whether a read of its partition was tried already
+    fn apply_conditional(
+        &mut self,
+        conditional: UnsortedConditional<R>,
+        bound: Option<u64>,
+        generation: u64,
+        skip_disk: bool,
+    ) -> ApplyStep {
+        // get the key of the partition this write is to
+        let key = conditional.partition_key();
+        // an insert into a declared table is judged for a collision before its condition, so a
+        // colliding write is refused by name whatever another key's row would say to it (F164)
+        if let (Some(order), UnsortedWrite::Insert { row, .. }) = (&self.order, &conditional.write) {
+            let resident = self.partitions.get(&key);
+            if resident.is_none() && !skip_disk {
+                return ApplyStep::NeedsLoad(key);
+            }
+            match order::judge_insert(order, row, key, resident, false, true) {
+                order::InsertJudged::Collision => {
+                order.note_collision();
+                return refused_by(ConditionRefusal::KeyCollision);
+            }
+                order::InsertJudged::TooLong(_) => return refused_by(ConditionRefusal::OrderEntry),
+                _ => (),
+            }
+        }
+        // and a delete or an update of a declared table's key is held to its name before its
+        // condition, refused by name on every copy whatever another key's row would say (item 441)
+        let names = match &conditional.write {
+            UnsortedWrite::Insert { .. } => None,
+            UnsortedWrite::Delete { names, .. } => Some(names),
+            UnsortedWrite::Update(update) => Some(&update.names),
+        };
+        if let Some(names) = names {
+            match self.partitions.get(&key) {
+                Some(partition) if !partition.is_named(names) => {
+                    if let Some(order) = &self.order {
+                        order.note_collision();
+                    }
+                    return refused_by(ConditionRefusal::KeyCollision);
+                }
+                Some(_) => (),
+                // the row may be on disk, which only a read can say
+                None if !skip_disk => return ApplyStep::NeedsLoad(key),
+                None => (),
+            }
+        }
+        // judge the condition against the state every earlier command left
+        let judged = match self.partitions.get(&key) {
+            // the partition is resident, so judge its row where it lies
+            Some(partition) => partition.judge(&conditional.condition),
+            // the row may be on disk, which only a read can say
+            None if !skip_disk => return ApplyStep::NeedsLoad(key),
+            // a read was tried and found nothing, so no row is stored here
+            None => conditional.condition.judge(None),
+        };
+        // a write whose condition did not hold is refused and changes nothing
+        if let Err(reason) = judged {
+            return ApplyStep::Done(CommandResult {
+                kind: ResultKind::Refused(reason),
+                ok: false,
+            });
+        }
+        // the condition held, so apply the write it guarded as the plain write it is
+        match conditional.write {
+            UnsortedWrite::Insert { row, .. } => self.apply_insert(row, generation, skip_disk),
+            UnsortedWrite::Delete { partition_key, names } => {
+                self.apply_delete(partition_key, &names, generation, skip_disk)
+            }
+            UnsortedWrite::Update(update) => self.apply_update(update, bound, generation, skip_disk),
         }
     }
 
@@ -2074,11 +2180,15 @@ where
     /// # Arguments
     ///
     /// * `update` - The update to apply
+    /// * `bound` - The largest row it may leave, if it is held to one: an update that would grow its row
+    ///   past it is refused by name, the same on every copy
+    ///   ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
     /// * `generation` - The WAL generation the command's frame is in
     /// * `skip_disk` - Whether to answer without reading, because a read was already tried
     fn apply_update(
         &mut self,
-        update: UnsortedUpdate<R>,
+        mut update: UnsortedUpdate<R>,
+        bound: Option<u64>,
         generation: u64,
         skip_disk: bool,
     ) -> ApplyStep {
@@ -2105,18 +2215,22 @@ where
                         },
                         None => order::UpdateJudged::Unchanged,
                     };
-                    if let (Some(order), order::UpdateJudged::Put) = (&self.order, judged) {
-                        order::put_judged(order, key, generation);
-                    }
+                    // the update applied unless it would grow its row past its bound, which every copy
+                    // measures alike, before its entry moves (item 378)
                     let before = partition.size();
-                    let loaded = match partition.update(&update) {
-                        Ok(loaded) => loaded,
+                    let loaded = match partition.update_bounded(&mut update, bound) {
+                        Ok(Bounded::Updated(loaded)) => loaded,
+                        Ok(Bounded::TooLarge) => return refused_by(ConditionRefusal::RowTooLarge),
                         Err(error) => {
                             return ApplyStep::Refused(format!(
                                 "the resident archive does not decode: {error}"
                             ))
                         }
                     };
+                    // and the cover it moved put in the same apply (F164)
+                    if let (Some(order), order::UpdateJudged::Put) = (&self.order, judged) {
+                        order::put_judged(order, key, generation);
+                    }
                     if let Some(loaded) = loaded {
                         *partition = MaybeLoaded::Loaded {
                             partition: Box::new(loaded),
@@ -3343,8 +3457,13 @@ where
                 to_load.insert(update.partition_key.to_native());
             }
             // a condition is judged against the row, so the row has to be there to judge
-            ArchivedUnsortedIntents::Conditional(conditional) => {
+            ArchivedUnsortedIntents::Conditional(conditional)
+            | ArchivedUnsortedIntents::BoundedConditional { conditional, .. } => {
                 to_load.insert(conditional.partition_key());
+            }
+            // a bounded update is judged against its row too (item 378)
+            ArchivedUnsortedIntents::Bounded { update, .. } => {
+                to_load.insert(update.partition_key.to_native());
             }
         }
         Ok(())
@@ -3401,27 +3520,33 @@ where
             // a conditional write is judged against the partition as this fold has left it,
             // which is the state it was judged against at apply, and only a write whose
             // condition held is folded, as the plain write it guarded
-            // ([F68](../../../../docs/src/features/conditional-writes.md))
-            let intent = match intent {
-                UnsortedIntents::Conditional(conditional) => {
-                    // judge the condition against the row this fold holds, if any
-                    let judged = match &maybe_partition {
-                        Some(partition) => partition.judge(&conditional.condition),
-                        None => conditional.condition.judge(None),
-                    };
+            // ([F68](../../../../docs/src/features/conditional-writes.md)); a bounded update keeps
+            // the bound it carried, which it is judged against again below (item 378)
+            let (intent, bound) = match intent {
+                UnsortedIntents::Conditional(conditional) | UnsortedIntents::BoundedConditional { conditional, .. }
+                    if maybe_partition.as_ref().map_or_else(
+                        || conditional.condition.judge(None),
+                        |partition| partition.judge(&conditional.condition),
+                    )
+                    .is_err() =>
+                {
                     // a refused write changed nothing, so it is not folded
-                    if judged.is_err() {
-                        continue;
-                    }
-                    UnsortedIntents::guarded(conditional.write)
+                    continue;
                 }
-                plain => plain,
+                UnsortedIntents::Conditional(conditional) => (UnsortedIntents::guarded(conditional.write), None),
+                UnsortedIntents::BoundedConditional { conditional, bound } => {
+                    (UnsortedIntents::guarded(conditional.write), Some(bound))
+                }
+                UnsortedIntents::Bounded { update, bound } => (UnsortedIntents::Update(update), Some(bound)),
+                plain => (plain, None),
             };
             // apply this intent to our partition
             match intent {
-                // a conditional write was made plain above
-                UnsortedIntents::Conditional(_) => {
-                    unreachable!("a conditional intent was made plain")
+                // a conditional or bounded write was made plain above
+                UnsortedIntents::Conditional(_)
+                | UnsortedIntents::Bounded { .. }
+                | UnsortedIntents::BoundedConditional { .. } => {
+                    unreachable!("a conditional or bounded intent was made plain")
                 }
                 UnsortedIntents::Insert(row) => {
                     // insert a new partition
@@ -3434,17 +3559,23 @@ where
                     // remember that this batch is what took this partition
                     deleted_here = true;
                 }
-                UnsortedIntents::Update(update) => {
+                UnsortedIntents::Update(mut update) => {
                     // apply this update if we have a partition
                     match &mut maybe_partition {
-                        Some(partition) => {
+                        Some(partition) => match partition.update_within(&mut update, bound) {
+                            // applied to a live row
+                            Ok(Some(true)) => (),
                             // a false here means this partition is a tombstone, which
                             // is the delete working rather than data going missing
-                            if !partition.update(&update) {
-                                // count this as a drop that cost us nothing
-                                stats.updates_after_delete += 1;
+                            Ok(Some(false)) => stats.updates_after_delete += 1,
+                            // an update past the bound it carried was refused at apply, as it is
+                            // here, so it is not folded (item 378)
+                            Ok(None) => (),
+                            // a row whose archive cannot be measured was refused at apply too
+                            Err(error) => {
+                                tracing::warn!("Skipping an update to partition {key} whose row cannot be measured: {error}");
                             }
-                        }
+                        },
                         // a delete in this batch took this partition, so dropping
                         // this update is that delete working rather than a loss
                         None if deleted_here => stats.updates_after_delete += 1,
@@ -3657,6 +3788,34 @@ where
                 if judged.is_ok() {
                     let guarded = UnsortedIntents::guarded(conditional.write);
                     Self::replay_intent(guarded, generation, partitions, memory_usage, stats, order)?;
+                }
+            }
+            UnsortedIntents::BoundedConditional { conditional, bound } => {
+                // judge the condition against the row as the replay so far left it
+                let judged = match partitions.get(&conditional.partition_key()) {
+                    Some(partition) => partition.judge(&conditional.condition),
+                    None => conditional.condition.judge(None),
+                };
+                // a write whose condition held is replayed as the write it guarded, an update held to
+                // the bound it carried (item 378)
+                if judged.is_ok() {
+                    let guarded = match conditional.write {
+                        UnsortedWrite::Update(update) => UnsortedIntents::Bounded { update, bound },
+                        write => UnsortedIntents::guarded(write),
+                    };
+                    Self::replay_intent(guarded, generation, partitions, memory_usage, stats, order)?;
+                }
+            }
+            UnsortedIntents::Bounded { mut update, bound } => {
+                // judged against the bound it carried on the row as the replay so far left it, as it
+                // was at apply, and replayed as the plain update only if it was applied (item 378)
+                let grows = match partitions.get_mut(&update.partition_key) {
+                    Some(partition) => partition.grows_past(&mut update, bound)?,
+                    None => false,
+                };
+                if !grows {
+                    let plain = UnsortedIntents::Update(update);
+                    Self::replay_intent(plain, generation, partitions, memory_usage, stats, order)?;
                 }
             }
         }

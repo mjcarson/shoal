@@ -718,6 +718,15 @@ go through `shoal`.**
   begins past the last row of the one before; an unsorted partition is never more than one), and refuses a key the file
   names twice; and **a restore file is never written past its cluster's activated format**: below 24 a backup holding
   pieces is refused by name (`in_pieces_past`). A partition with fragments over it is still folded. No frame moved. Wire 24
+- Since [Resolved #378](docs/src/appendix/resolved/update-row-bound.md) **an update is held to its node's row bound**
+  (`Conf::row_bound`: a standalone node's body bound, a cluster node's frame), refused `RowTooLarge` when the row it
+  leaves measures past the bound and more than before (`partitions::row_grows_past`). A standalone node judges it
+  before it is logged; **a cluster proposes a bounded intent (`Bounded`, `BoundedConditional`) only once wire 25 is
+  activated** (`ROW_BOUND_WIRE_VERSION`), and **every apply, fold and replay judges it against the bound it carries,
+  never a node's own setting**, so a frame changed between apply and fold moves no verdict. **A row's measure is
+  `archived_len`, every write rounded up to 16 bytes, never rkyv's exact length**, which a hash map's iteration order
+  can move between copies. **Every peer link refuses a peer naming another `max_frame_bytes`** (`judge_frame`,
+  `PeerRefusal::FrameMismatch`), after the cluster and membership it names. No frame moved. Wire 25
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

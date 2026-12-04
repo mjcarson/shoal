@@ -138,6 +138,18 @@ pub(super) fn add(
             }
         })
         .collect();
+    // swap each field an update sets with the row's own, so a row is measured as an update would
+    // leave it with nothing cloned (item 378)
+    let update_swaps: Vec<_> = update_fields
+        .iter()
+        .map(|(ident, _)| {
+            quote! {
+                if let Some(ref mut new_val) = update.#ident {
+                    ::std::mem::swap(&mut self.#ident, new_val);
+                }
+            }
+        })
+        .collect();
     // the fields a scan's aggregate may name, and each one's value where it lies archived
     let aggregates = add_aggregates(stream, name, aggregate_fields);
     let aggregate_values: Vec<_> = aggregate_fields
@@ -176,6 +188,17 @@ pub(super) fn add(
                     #(#aggregate_values)*
                     _ => None,
                 }
+            }
+
+            /// Swap every field an update sets with this row's own (item 378)
+            fn swap_update(&mut self, update: &mut Self::UpdateData) {
+                let _ = &update;
+                #(#update_swaps)*
+            }
+
+            /// What this row's archive measures, the same on every copy that holds it (item 378)
+            fn archived_len(&self) -> ::std::result::Result<usize, ::shoal::rkyv::rancor::Error> {
+                ::shoal::shared::traits::archived_len(self)
             }
 
             fn is_filtered(filter: &Self::Filters, row: &Self) -> bool {

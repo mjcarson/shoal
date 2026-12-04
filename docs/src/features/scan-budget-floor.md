@@ -37,7 +37,9 @@ are served in turn as what would end the round trips.
 **Decided with the user (2026-11-08):**
 
 1. The floor is derived from what the node admits, its request body bound and the largest inline
-   threshold of its pools. Nothing is added to the write path.
+   threshold of its pools. ~~Nothing is added to the write path.~~ Since
+   2026-12-04 an update is held to that bound at its apply, decided with the user for item 378
+   ([Resolved #378](../appendix/resolved/update-row-bound.md)).
 2. The floor holds the row once, with its slack, as X19 wrote. ~~A resident or overlaid row, which a page
    holds about twice, is refused past half the budget until those paths stop copying
    (item 377).~~ Those paths stopped copying a row past a step's bytes on 2026-12-04, so every row is held
@@ -48,8 +50,9 @@ are served in turn as what would end the round trips.
 
 ### The floor
 
-- **`Conf::largest_row`** (`shoal-core/src/server/conf.rs`) is the larger of the request body bound
-  and every inline threshold the node's own pools name.
+- **`Conf::largest_row`** (`shoal-core/src/server/conf.rs`) is the larger of ~~the request body bound~~ the
+  node's row bound (`Conf::row_bound`: a standalone node's request body bound, a cluster node's frame, since
+  [Resolved #378](../appendix/resolved/update-row-bound.md)) and every inline threshold the node's own pools name.
 - **`Conf::scan_floor`** is that row and `ROW_SLACK` (64 KiB), saturating. The slack is the room a page
   needs beside a lone row's bytes:
   - the record's header and its partition's own fields;
@@ -107,8 +110,10 @@ At the defaults a node keeps about 64 MiB:
 ## Design choices
 
 - **The floor is what the node admits, not a new bound.** A client's write arrives in a bundle no
-  longer than its request body bound, so no row a client writes is larger. Deriving the floor puts
-  nothing on the write path, and an operator lowers it with the settings that already bound a bundle.
+  longer than its request body bound, so no row a client ~~writes~~ inserts is larger. Deriving the floor puts
+  nothing on the ~~write path~~ insert's path, and an operator lowers it with the settings that already bound a bundle.
+  An update, which grows a row a bundle at a time, is held to the same bound at its apply since
+  [Resolved #378](../appendix/resolved/update-row-bound.md).
 - **The inline thresholds are read too**, though a start holds each to the body bound already, so the
   floor stands if that check ever moves.
 - **A named budget under the floor is raised, not refused.** The rule is "at least the largest row";
@@ -134,7 +139,9 @@ At the defaults a node keeps about 64 MiB:
 
 - **A new `max_row_bytes`, enforced at every write.** It would bound a row grown by updates, which this
   floor does not. But it puts a size check on every write's path, and in a cluster it needs an update's
-  refusal decided at apply, the same on every copy. The user chose to derive the floor.
+  refusal decided at apply, the same on every copy. The user chose to derive the floor. **Taken in part since**
+  (2026-12-04, with the user, [Resolved #378](../appendix/resolved/update-row-bound.md)): no new setting, but every
+  update is held at its apply to the node's row bound, which the floor is derived from, the same on every copy.
 - **A floor of twice the row.** No path would refuse a row for size, but at the defaults the budget
   would be 128 MiB on every node of fewer than sixteen shards. The resident and overlaid paths' copies
   are the thing to remove instead, and were removed ([Resolved #377](../appendix/resolved/resident-row-held-once.md)).
@@ -167,10 +174,13 @@ At the defaults a node keeps about 64 MiB:
   a partition with fragments over it is held about once, its bytes and one record's room. ~~At the defaults
   that is a row past 32 MiB.~~ A lone row in a fragment is still held twice until a merge writes it into the
   base ([item 481](../appendix/known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page)).
-- **A row larger than the node's own bound can still be refused by a scan.** An update can grow a row
+- ~~**A row larger than the node's own bound can still be refused by a scan.** An update can grow a row
   past the body bound, and a row can be written through a peer whose frame is larger than this node's,
-  since each node floors its budget by its own settings
-  ([item 378](../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan)).
+  since each node floors its budget by its own settings (item 378).~~ Since
+  [Resolved #378](../appendix/resolved/update-row-bound.md) (2026-12-04) an update that would grow its row past its
+  node's row bound is refused `RowTooLarge`, the same on every copy once wire 25 is activated, and every peer link
+  refuses a peer naming another frame, so every row a node holds fits its floor. A cluster below wire 25 still takes
+  such an update.
 - **A sorted partition of many rows past the budget is still refused** until M24 splits it across pages.
   The floor is a row's.
 - **The floor costs memory on a node of fewer than eight shards**, carved out of `node_memory` as the
@@ -259,6 +269,6 @@ a page its bytes once; [X19](../future-work/scans/the-edges.md), which decided b
 [item 374](../appendix/resolved/scan-draws-held-and-waited.md) and
 [item 370](../appendix/resolved/scan-partition-past-its-budget.md), whose Still open this closes in part;
 [items 377](../appendix/resolved/resident-row-held-once.md), resolved since,
-and [378](../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan),
-filed on the way; [F10](framing-and-protocol-evolution.md) and [F73](bodies-across-frames.md), whose
+and [378](../appendix/resolved/update-row-bound.md),
+filed on the way and resolved since; [F10](framing-and-protocol-evolution.md) and [F73](bodies-across-frames.md), whose
 frame and body bounds set the floor.

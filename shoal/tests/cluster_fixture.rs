@@ -1784,6 +1784,8 @@ async fn cluster_server_child() {
         Some("v3") => serve_child::<cluster::schema::v3::ObjectDb>(request, conf, trace_provider).await,
         // the declared order's schema, apart from the object schema's builds (F164)
         Some("ordered") => serve_child::<cluster::schema::OrderDb>(request, conf, trace_provider).await,
+        // the row bound's schema, a row of two fields an update grows (item 378)
+        Some("bounded") => serve_child::<cluster::schema::BoundDb>(request, conf, trace_provider).await,
         Some(other) => panic!("the fixture has no build {other} of the object schema"),
         None if objects => serve_child::<ObjectDb>(request, conf, trace_provider).await,
         None => serve_child::<TestDb>(request, conf, trace_provider).await,
@@ -39264,6 +39266,158 @@ async fn a_declared_tables_copies_keep_their_indexes_at_apply() -> Result<(), Fi
         }
         assert!(std::time::Instant::now() < deadline, "the first colliding key was never read back: {failed:?}");
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(())
+}
+
+/// A client of the row bound's schema pinned to one node (item 378)
+///
+/// # Arguments
+///
+/// * `addr` - The node's client endpoint
+async fn bounded_client(addr: impl ToString) -> Result<Shoal<cluster::schema::BoundDbClient>, FixtureError> {
+    Shoal::<cluster::schema::BoundDbClient>::builder()
+        .endpoint(addr)
+        .routing(Routing::Endpoints)
+        .build()
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("a bounded client: {error:?}")))
+}
+
+/// Read a memo at `One` from the node a client is pinned to, until it says what a test expects of it
+///
+/// # Arguments
+///
+/// * `client` - The client, pinned to the node
+/// * `key` - The memo's key
+/// * `expected` - What its fields' lengths should be, its head's and its tail's
+/// * `within` - How long to wait
+async fn wait_memo(
+    client: &Shoal<cluster::schema::BoundDbClient>,
+    key: u64,
+    expected: (usize, usize),
+    within: Duration,
+) -> Result<bool, FixtureError> {
+    use shoal::client::SendOptions;
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::traits::RkyvSupport;
+    let deadline = Instant::now() + within;
+    loop {
+        // this node's copy, as it holds it now
+        let get = cluster::schema::MemoGet::new(vec![key]);
+        if let Ok(response) = client.send_one_with(get, &SendOptions::new().read(ReadLevel::One)).await {
+            let lengths = response
+                .access::<cluster::schema::Memo>()
+                .ok()
+                .flatten()
+                .and_then(|rows| rows.first())
+                .and_then(|row| <cluster::schema::Memo as RkyvSupport>::deserialize(row).ok())
+                .map(|memo| (memo.head.len(), memo.tail.len()));
+            if lengths == Some(expected) {
+                return Ok(true);
+            }
+        }
+        if Instant::now() > deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The frame every row bound test's cluster names: past a default append batch, so it holds one, and
+/// under two of [`MEMO_FIELD_BYTES`] (item 378)
+const MEMO_FRAME_BYTES: u32 = 9 << 20;
+
+/// The bytes each memo update sets a field to: one fits a bundle of [`MEMO_FRAME_BYTES`], two do not
+const MEMO_FIELD_BYTES: usize = 6 << 20;
+
+/// A cluster's update that would grow its row past the frame every member names is refused by name, and
+/// every copy holds the row as the refusal left it
+/// ([item 378](../../docs/src/appendix/resolved/update-row-bound.md))
+///
+/// Three nodes at a factor of three, at a frame of 9 MiB and wire 25 activated. A memo's first field is
+/// grown to 6 MiB through node 0; its second grown beside it would leave a row of 12 MiB, and is refused
+/// `RowTooLarge`. Each node's own copy, read at `One` through a client pinned to it, holds the first field
+/// and an empty second.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_past_the_row_bound_is_refused_on_every_copy() -> Result<(), FixtureError> {
+    use cluster::schema::{Memo, MemoUpdate};
+    use shoal::shared::queries::ConditionRefusal;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .schema("bounded")
+        .max_frame_bytes(MEMO_FRAME_BYTES)
+        .start()
+        .await?;
+    activate_newest(&mut cluster)?;
+    let client = bounded_client(cluster.node(0).endpoints.client).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // a memo, and its first field grown under the bound
+    client.send_one(Memo { key: 3, head: String::new(), tail: String::new() }).await.map_err(ok)?;
+    let grow = |head: Option<String>, tail: Option<String>| MemoUpdate { partition_key: 3, head, tail };
+    client.send_one(grow(Some("h".repeat(MEMO_FIELD_BYTES)), None)).await.map_err(ok)?;
+    // the second beside it is refused by name
+    match client.send_one(grow(None, Some("t".repeat(MEMO_FIELD_BYTES)))).await {
+        Err(shoal::client::Errors::Refused { reason, .. }) => assert_eq!(reason, ConditionRefusal::RowTooLarge),
+        other => panic!("an update past the row bound was not refused: {other:?}"),
+    }
+    // and every copy holds the row as the refusal left it
+    for node in 0..3 {
+        let pinned = bounded_client(cluster.node(node).endpoints.client).await?;
+        assert!(
+            wait_memo(&pinned, 3, (MEMO_FIELD_BYTES, 0), Duration::from_secs(30)).await?,
+            "node {node}'s copy never held the row the refusal left"
+        );
+    }
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
+}
+
+/// A member started again naming another frame than the cluster's has its links refused, so its copy
+/// falls behind every write after, and catches up once it names the cluster's frame again
+/// ([item 378](../../docs/src/appendix/resolved/update-row-bound.md))
+///
+/// Three nodes at a factor of three. Node 2 is started again at twice the frame: a memo written through
+/// node 0 after reaches node 1's copy and never node 2's, whose peers refuse its hello. Started again at
+/// the cluster's frame, node 2's copy holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_naming_another_frame_is_refused_its_links() -> Result<(), FixtureError> {
+    use cluster::schema::Memo;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .schema("bounded")
+        .max_frame_bytes(MEMO_FRAME_BYTES)
+        .start()
+        .await?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // node 2 started again at twice the cluster's frame
+    cluster.restage(2, |staged| staged.max_frame_bytes = Some(MEMO_FRAME_BYTES * 2))?;
+    // a memo written through node 0 reaches node 1's copy, and never node 2's
+    let client = bounded_client(cluster.node(0).endpoints.client).await?;
+    client.send_one(Memo { key: 5, head: "h".repeat(64), tail: String::new() }).await.map_err(ok)?;
+    let one = bounded_client(cluster.node(1).endpoints.client).await?;
+    assert!(wait_memo(&one, 5, (64, 0), Duration::from_secs(30)).await?, "node 1's copy never held the memo");
+    let two = bounded_client(cluster.node(2).endpoints.client).await?;
+    assert!(
+        !wait_memo(&two, 5, (64, 0), Duration::from_secs(10)).await?,
+        "node 2's copy held a memo though it names another frame"
+    );
+    drop(two);
+    // started again at the cluster's frame, its copy catches up
+    cluster.restage(2, |staged| staged.max_frame_bytes = Some(MEMO_FRAME_BYTES))?;
+    cluster.wait_joined(&[0, 1, 2])?;
+    let two = bounded_client(cluster.node(2).endpoints.client).await?;
+    assert!(
+        wait_memo(&two, 5, (64, 0), Duration::from_secs(60)).await?,
+        "node 2's copy never caught up once it named the cluster's frame"
+    );
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
     }
     Ok(())
 }

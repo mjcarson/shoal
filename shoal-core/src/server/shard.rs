@@ -99,7 +99,7 @@ use crate::{
             stats::query_op_index,
             stream::{self, Hold, Inbound, Step},
             trace::{TraceContext, TRACE_CONTEXT_LEN},
-            Flags, Header, MessageType, ProtocolError, CONDITIONAL_WIRE_VERSION,
+            Flags, Header, MessageType, ProtocolError, CONDITIONAL_WIRE_VERSION, ROW_BOUND_WIRE_VERSION,
         },
         queries::{ArchivedQueries, Queries},
         responses::ResponseActionNames,
@@ -6439,8 +6439,12 @@ where
             // configuration it lives under: refused by name, never answered from files the
             // cluster no longer counts, and sent on by the origin to another holder
             // ([F45](../../../docs/src/features/replica-migration.md))
+            // an update carries the largest row its copies may leave once the cluster has activated the
+            // wire every member reads that at, so every copy and every fold refuses one past it alike
+            // ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md))
+            let bound = (self.map.get().activated_wire >= ROW_BOUND_WIRE_VERSION).then(|| self.conf.row_bound());
             // a write whose intent cannot be archived fails alone, as a write nothing accepted
-            let command = match self.tables.write_command(&query) {
+            let command = match self.tables.write_command(&query, bound) {
                 Ok(command) => command,
                 // a declared table's row past its entry's bound is the caller's to fix, by name (F164)
                 Err(ServerError::Shoal(crate::server::errors::ShoalError::OrderEntry(refusal))) => {

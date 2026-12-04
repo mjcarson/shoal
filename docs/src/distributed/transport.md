@@ -87,7 +87,7 @@ flowchart TB
     w -- yes --> l["lane served here?"]
     l -- no --> r6["LaneRefused"]
     l -- yes --> j["names no cluster?"]
-    j -- "yes: a joiner" --> jl["control lane only, schema checked,<br/>admitted as a joiner"]
+    j -- "yes: a joiner" --> jl["control lane only, schema and frame checked,<br/>admitted as a joiner"]
     j -- no --> k["our cluster?"]
     k -- no --> r7["WrongCluster / Removed"]
     k -- yes --> m["committed member at this<br/>incarnation and slot count?"]
@@ -96,8 +96,15 @@ flowchart TB
     m -- other count --> r10["ShardCountMismatch"]
     m -- yes --> s["schema id equal?"]
     s -- no --> r11["SchemaMismatch"]
-    s -- yes --> ok["Negotiated: version, capabilities,<br/>peer frame bound"]
+    s -- yes --> f["frame equal?"]
+    f -- no --> r12["FrameMismatch"]
+    f -- yes --> ok["Negotiated: version, capabilities,<br/>peer frame bound"]
 ```
+
+Since [Resolved #378](../appendix/resolved/update-row-bound.md) every member names one `max_frame_bytes`: a joiner and
+a member naming another are refused `FrameMismatch`, and a dialler refuses an ack naming another the same way
+(`ShoalError::PeerFrame`, naming both). A row one member admits has to fit every copy's scan budget, and a replication
+append is framed at its sender's own bound, which a peer of a smaller frame could not read.
 
 A shard judges membership against the map it holds (`Admission` over `MapCell`); the control
 thread against its applied state. A joiner - a hello naming no cluster - is admitted on the
@@ -284,6 +291,7 @@ the catch-up arms the bulk lane's bytes.
 | `control_elections_do_not_depend_on_data_shard_relay` | A stalled data receiver leaves direct control networking functional | M3 |
 | `trace_context_crosses_nodes_without_false_batch_parent` | Remote work retains the originating context or correct batch links | M2 |
 | `deadline_and_operation_id_survive_forwarding` | A redirect or reconnect cannot reset a budget or replay an accepted write under a new identity | M6 |
+| `a_peer_naming_another_frame_is_refused` | A member's, a joiner's or an ack's frame other than this node's is refused by name, after the cluster it names | Item 378 |
 | `mixed_versions_exchange_real_cluster_operations` | n and n−1 codecs carry queries, replication, snapshots and elections until an explicit activation | M10a |
 
 ## Related

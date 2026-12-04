@@ -355,6 +355,7 @@ fn every_peer_refusal_round_trips_and_unknown_fails_closed() {
         (PeerRefusal::Removed, 14),
         (PeerRefusal::CapabilityMissing, 15),
         (PeerRefusal::BelowCommittedSchema, 16),
+        (PeerRefusal::FrameMismatch, 17),
     ];
     for (reason, byte) in pinned {
         assert_eq!(reason.as_byte(), byte);

@@ -933,6 +933,83 @@ fn a_hello_names_its_slot_to_the_acceptor() {
     });
 }
 
+/// A peer naming another frame than this node's is refused by name at either end of its hello: an
+/// acceptor refuses a member's hello and a joiner's, after the cluster it names is judged, and a dialler
+/// refuses an ack naming another, though the acceptor let it in
+/// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+#[test]
+fn a_peer_naming_another_frame_is_refused() {
+    use crate::server::errors::ShoalError;
+    use crate::server::ServerError;
+    let cluster = ClusterId::mint();
+    let node0 = NodeId::mint();
+    let node1 = NodeId::mint();
+    let schema_id = 0x0378_0378_0378_0378;
+    let local = Local::new(&identity(node1, cluster), 2, &[schema_id], 1 << 20, None);
+    let dialler = Local::new(&identity(node0, cluster), 2, &[schema_id], 1 << 20, None);
+    let placement = two_nodes(cluster, node0, node1);
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let (c, n0) = (*cluster.0.as_bytes(), *node0.0.as_bytes());
+        // a hello naming twice this node's frame
+        let wider = |mut hello: PeerHello| {
+            hello.max_frame_bytes = 2 << 20;
+            hello
+        };
+        // a member's is refused by name
+        let hello = wider(a_hello(c, n0, 2, Lane::Data, schema_id));
+        let (reason, ok) = exchange(&listener, &local, &placement, &[Lane::Data], hello).await;
+        assert_eq!((reason, ok), (PeerRefusal::FrameMismatch, false));
+        // and a joiner's on the control lane
+        let hello = wider(a_hello([0; 16], [7; 16], 2, Lane::Control, schema_id));
+        let (reason, ok) = exchange(&listener, &local, &placement, &[Lane::Control], hello).await;
+        assert_eq!((reason, ok), (PeerRefusal::FrameMismatch, false));
+        // a foreign cluster's is refused as foreign first
+        let hello = wider(a_hello([9; 16], n0, 2, Lane::Data, schema_id));
+        let (reason, _) = exchange(&listener, &local, &placement, &[Lane::Data], hello).await;
+        assert_eq!(reason, PeerRefusal::WrongCluster);
+        // and a member naming the same frame is let in
+        let hello = a_hello(c, n0, 2, Lane::Data, schema_id);
+        let (reason, ok) = exchange(&listener, &local, &placement, &[Lane::Data], hello).await;
+        assert_eq!((reason, ok), (PeerRefusal::Accepted, true));
+        // a dialler reads an ack naming another frame from an acceptor that let it in, as a build
+        // before the check would
+        let addr = listener.local_addr().expect("a bound address");
+        let expected = handshake::PeerAddr {
+            node: Some(node1),
+            data: addr.to_string(),
+            control: addr.to_string(),
+            shards: 2,
+        };
+        let client = glommio::spawn_local(async move {
+            let mut sock = TcpStream::connect(addr).await.expect("connect");
+            handshake::dial(&mut sock, &dialler, Lane::Data, None, None, &expected, &PeerIdentity::Plaintext, true)
+                .await
+                .map(|_| ())
+        });
+        // the acceptor reads the hello whole and answers with a record naming a larger frame
+        let mut stream = listener.accept().await.expect("accept");
+        let mut header = [0u8; HEADER_LEN];
+        stream.read_exact(&mut header).await.expect("a header");
+        let len = u32::from_le_bytes(header[4..8].try_into().expect("four bytes")) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.expect("a hello");
+        let ack = PeerHelloAck {
+            hello: wider(local.hello(Lane::Data, None)),
+            reason: PeerRefusal::Accepted,
+        };
+        stream.write_all(&ack.frame(&[schema_id], 1 << 20).expect("an ack")).await.expect("write");
+        stream.flush().await.expect("flush");
+        match client.await {
+            Err(ServerError::Shoal(ShoalError::PeerFrame { ours, theirs, .. })) => {
+                assert_eq!((ours, theirs), (1 << 20, 2 << 20));
+            }
+            other => panic!("a dialler took an ack naming another frame: {other:?}"),
+        }
+    });
+}
+
 /// A lane given up after its hello loses no byte the dialler sent behind it (F84)
 ///
 /// The dialler writes its hello naming slot one and a replication request straight behind it,

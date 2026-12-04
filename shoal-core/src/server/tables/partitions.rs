@@ -27,8 +27,53 @@ use crate::shared::queries::{
 };
 use crate::shared::responses::ResponseAction;
 use crate::shared::traits::{
-    RkyvSupport, ShoalProjection, ShoalSortedTable, ShoalUnsortedTable, SortKey,
+    RkyvSupport, ShoalProjection, ShoalSortedTable, ShoalTableSupport, ShoalUnsortedTable, SortKey,
 };
+
+/// Whether an update would grow a row past a bound: the row it leaves measures past the bound and more
+/// than the row did before it ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+///
+/// The row is measured with the update's values swapped in and swapped back out, so both come back as they
+/// were with nothing cloned, and a row already past the bound may still take an update that leaves it no
+/// larger. Its measure is the same on every copy that holds the row, so every copy judges alike.
+///
+/// # Arguments
+///
+/// * `row` - The row the update is to
+/// * `update` - The update's values
+/// * `bound` - The largest row the update may leave
+///
+/// # Errors
+///
+/// A row whose archive cannot be written, with the row and the update left as they were.
+pub fn row_grows_past<R: ShoalTableSupport>(
+    row: &mut R,
+    update: &mut R::UpdateData,
+    bound: u64,
+) -> Result<bool, rkyv::rancor::Error> {
+    // the row as the update would leave it, measured between two swaps so neither is changed
+    row.swap_update(update);
+    let after = row.archived_len();
+    row.swap_update(update);
+    let after = after? as u64;
+    // a row within the bound is never refused, whatever it was before
+    if after <= bound {
+        return Ok(false);
+    }
+    // past it, an update is refused only if it grows the row
+    let before = row.archived_len()? as u64;
+    Ok(after > before)
+}
+
+/// What an update held to a row bound did to its partition (item 378)
+#[derive(Debug)]
+pub enum Bounded<P> {
+    /// The update would grow its row past the bound, so nothing was changed
+    TooLarge,
+    /// The update was applied, with the partition an accessible one was read into to replace it, if
+    /// it was one
+    Updated(Option<P>),
+}
 
 /// A partition a table holds, whatever its kind
 pub trait PartitionSupport {
@@ -1271,6 +1316,48 @@ impl<R: ShoalUnsortedTable> UnsortedPartition<R> {
         self.size = self.deep_size_of();
         true
     }
+
+    /// Whether an update would grow this partition's row past a bound, a deleted row never
+    /// ([`row_grows_past`], item 378)
+    ///
+    /// # Arguments
+    ///
+    /// * `update` - The update, its values swapped in and back out
+    /// * `bound` - The largest row the update may leave
+    ///
+    /// # Errors
+    ///
+    /// A row whose archive cannot be written.
+    pub fn grows_past(&mut self, update: &mut UnsortedUpdate<R>, bound: u64) -> Result<bool, rkyv::rancor::Error> {
+        // a deleted row takes no update, so none grows it
+        let MaybeRow::Row(row) = &mut self.row else {
+            return Ok(false);
+        };
+        row_grows_past(row, &mut update.update, bound)
+    }
+
+    /// Apply an update unless it would grow this partition's row past a bound (item 378)
+    ///
+    /// Returns whether a row was updated, or `None` with nothing changed when the update would grow its
+    /// row past the bound.
+    ///
+    /// # Arguments
+    ///
+    /// * `update` - The update to apply
+    /// * `bound` - The largest row the update may leave, if it is held to one
+    ///
+    /// # Errors
+    ///
+    /// A row whose archive cannot be written, with nothing changed.
+    pub fn update_within(&mut self, update: &mut UnsortedUpdate<R>, bound: Option<u64>) -> Result<Option<bool>, rkyv::rancor::Error> {
+        // an update that would grow its row past its bound changes nothing
+        if let Some(bound) = bound {
+            if self.grows_past(update, bound)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.update(update)))
+    }
 }
 
 impl<R: ShoalUnsortedTable, B: StableBytes> MaybeLoaded<UnsortedPartition<R>, B>
@@ -1443,10 +1530,70 @@ where
         }
     }
 
-    /// Update a row in this partition
+    /// Whether an update would grow this partition's row past a bound, reading an accessible partition
+    /// into rows to measure it and leaving it as it lies ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
     ///
-    /// Returns the deserialized partition if this update forced us to deserialize
-    /// it, so our caller can replace their accessible partition with it.
+    /// # Arguments
+    ///
+    /// * `update` - The update, its values swapped in and back out
+    /// * `bound` - The largest row the update may leave
+    ///
+    /// # Errors
+    ///
+    /// Fails if an accessible partition's archive does not deserialize, or a row's archive cannot be
+    /// written, having changed nothing.
+    pub fn grows_past(&mut self, update: &mut UnsortedUpdate<R>, bound: u64) -> Result<bool, rkyv::rancor::Error> {
+        match self {
+            // a loaded row is measured where it lies
+            MaybeLoaded::Loaded { partition, .. } => partition.grows_past(update, bound),
+            // an archived row is read into rows to be measured, and left archived
+            MaybeLoaded::Accessible(read) => UnsortedPartition::<R>::deserialize(&read.archived())?.grows_past(update, bound),
+        }
+    }
+
+    /// Update a row in this partition unless the update would grow it past a bound
+    /// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    ///
+    /// Answers the deserialized partition if this update forced us to deserialize it, so our caller
+    /// can replace their accessible partition with it, or that the update would grow its row past the
+    /// bound, with nothing changed. An update held to no bound is always applied.
+    ///
+    /// # Arguments
+    ///
+    /// * `update` - The update to apply, its values swapped in and back out to measure it
+    /// * `bound` - The largest row the update may leave, if it is held to one
+    ///
+    /// # Errors
+    ///
+    /// Fails if an accessible partition's archive does not deserialize, or a row's archive cannot be
+    /// written, having changed nothing ([Resolved #16](../../../docs/src/appendix/resolved/hot-path-panics.md)).
+    pub fn update_bounded(
+        &mut self,
+        update: &mut UnsortedUpdate<R>,
+        bound: Option<u64>,
+    ) -> Result<Bounded<UnsortedPartition<R>>, rkyv::rancor::Error> {
+        match self {
+            MaybeLoaded::Loaded { partition, .. } => {
+                // a loaded row is judged and updated where it lies
+                match partition.update_within(update, bound)? {
+                    Some(_) => Ok(Bounded::Updated(None)),
+                    None => Ok(Bounded::TooLarge),
+                }
+            }
+            MaybeLoaded::Accessible(read) => {
+                // an archived row is read into rows, judged there, and replaces the archive if updated
+                let mut loaded = UnsortedPartition::<R>::deserialize(&read.archived())?;
+                match loaded.update_within(update, bound)? {
+                    Some(_) => Ok(Bounded::Updated(Some(loaded))),
+                    None => Ok(Bounded::TooLarge),
+                }
+            }
+        }
+    }
+
+    /// Apply an update to this partition's row, reading an accessible partition into rows first
+    ///
+    /// Returns the partition an accessible one was read into, to replace it.
     ///
     /// # Arguments
     ///
@@ -2507,6 +2654,25 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         Some(diff)
     }
 
+    /// Whether an update would grow the row at its sort key past a bound, a missing or deleted row never
+    /// ([`row_grows_past`], [item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `update` - The update, its values swapped in and back out
+    /// * `bound` - The largest row the update may leave
+    ///
+    /// # Errors
+    ///
+    /// A row whose archive cannot be written.
+    pub fn grows_past(&mut self, update: &mut SortedUpdate<T>, bound: u64) -> Result<bool, rkyv::rancor::Error> {
+        // a row this partition does not hold live takes no update, so none grows it
+        let Some(row) = self.live_row_mut(&update.sort_key) else {
+            return Ok(false);
+        };
+        row_grows_past(row, &mut update.update, bound)
+    }
+
     /// Judge a conditional write's condition against the row at a sort key, if it can be
     ///
     /// Returns `None` when this partition holds nothing for the key and may have rows on disk
@@ -3338,6 +3504,16 @@ mod tests {
         type Projection = TestProjectionKind;
         type Aggregates = crate::shared::aggregates::NoAggregates;
 
+        /// A test row's update sets its payload, so it swaps its payload with the update's (item 378)
+        fn swap_update(&mut self, update: &mut Self::UpdateData) {
+            std::mem::swap(&mut self.data, update);
+        }
+
+        /// What a test row's archive measures (item 378)
+        fn archived_len(&self) -> Result<usize, rkyv::rancor::Error> {
+            crate::shared::traits::archived_len(self)
+        }
+
         /// A test row passes a filter naming its payload
         fn is_filtered(filter: &Self::Filters, row: &Self) -> bool {
             *filter == row.data
@@ -4076,6 +4252,14 @@ mod tests {
                 SortedIntents::Conditional(conditional) => {
                     SortedIntents::Conditional(conditional.clone())
                 }
+                SortedIntents::Bounded { update, bound } => SortedIntents::Bounded {
+                    update: update.clone(),
+                    bound: *bound,
+                },
+                SortedIntents::BoundedConditional { conditional, bound } => SortedIntents::BoundedConditional {
+                    conditional: conditional.clone(),
+                    bound: *bound,
+                },
             })
             .collect()
     }
@@ -4444,6 +4628,42 @@ mod tests {
             sort_key: sort_key.to_owned(),
             update: "updated".to_owned(),
         }
+    }
+
+    #[test]
+    /// An update is measured with its values swapped in and back out, leaving the row and the update as
+    /// they were, and is refused only when the row it leaves is past its bound and larger than before
+    /// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    fn an_update_is_held_to_its_bound_by_the_row_it_leaves() {
+        // a row of a kibibyte, and what its archive measures
+        let mut row = TestRow::new("a");
+        row.data = "d".repeat(1024);
+        let before = row.archived_len().expect("a row is measured") as u64;
+        // swapping twice leaves both as they were
+        let mut update = "u".repeat(4096);
+        row.swap_update(&mut update);
+        assert_eq!((row.data.len(), update.len()), (4096, 1024));
+        row.swap_update(&mut update);
+        assert_eq!((row.data.len(), update.len()), (1024, 4096));
+        // an update within its bound is never refused, and the judgment changes nothing
+        assert!(!super::row_grows_past(&mut row, &mut update, before + 4096).expect("measured"));
+        assert_eq!((row.data.len(), update.len()), (1024, 4096));
+        // one past it that grows the row is
+        assert!(super::row_grows_past(&mut row, &mut update, before + 1024).expect("measured"));
+        assert_eq!((row.data.len(), update.len()), (1024, 4096));
+        // one past it that leaves the row no larger is not, however far past the row already is
+        let mut same = "s".repeat(1024);
+        assert!(!super::row_grows_past(&mut row, &mut same, 16).expect("measured"));
+        let mut smaller = "s".repeat(10);
+        assert!(!super::row_grows_past(&mut row, &mut smaller, 16).expect("measured"));
+        // a partition's judgment takes its live row at the update's sort key, and none for a key it lacks
+        let mut partition = partition_of(&["a"]);
+        let mut grow = update_for("a");
+        grow.update = "g".repeat(1 << 16);
+        assert!(partition.grows_past(&mut grow, 4096).expect("measured"));
+        let mut missing = update_for("zz");
+        missing.update = "g".repeat(1 << 16);
+        assert!(!partition.grows_past(&mut missing, 4096).expect("measured"));
     }
 
     #[test]

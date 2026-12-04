@@ -212,6 +212,13 @@ pub enum PeerRefusal {
     /// door as a build below the activated wire version is
     /// ([F93](../../../../../docs/src/features/operations-and-the-real-cluster.md)).
     BelowCommittedSchema = 16,
+    /// The peer names another `networking.max_frame_bytes` than this node
+    ///
+    /// Every member of a cluster names one frame: a row a peer admits under a larger one could pass
+    /// the scan budget floor of a member under a smaller one, and replication frames its appends at its
+    /// own bound ([item 378](../../../../../docs/src/appendix/resolved/update-row-bound.md)). A build
+    /// from before the byte reads it as `Unrecognized`, which is still a refusal.
+    FrameMismatch = 17,
     /// A reason this build does not know, which is still a refusal
     Unrecognized = 255,
 }
@@ -247,6 +254,7 @@ impl PeerRefusal {
             14 => PeerRefusal::Removed,
             15 => PeerRefusal::CapabilityMissing,
             16 => PeerRefusal::BelowCommittedSchema,
+            17 => PeerRefusal::FrameMismatch,
             // a reason we cannot name is still a node that would not have us
             _ => PeerRefusal::Unrecognized,
         }
@@ -299,6 +307,9 @@ impl std::fmt::Display for PeerRefusal {
                 write!(f, "this build does not hold the schema the cluster committed")
             }
             PeerRefusal::NotJoinable => write!(f, "this node cannot admit a joiner here"),
+            PeerRefusal::FrameMismatch => {
+                write!(f, "names another networking.max_frame_bytes than this node, which every member names alike")
+            }
             PeerRefusal::Unrecognized => write!(f, "refused for a reason this build does not know"),
         }
     }

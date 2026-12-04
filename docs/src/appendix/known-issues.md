@@ -738,29 +738,6 @@ reserve, which Resolved #338 holds it to.
 shard) across the read-back, which the row reads only before and after it. Since this failure the row prints nothing
 more.
 
-### 378. A row past its node's request body bound can still be refused by a scan
-
-`Conf::largest_row` (`shoal-core/src/server/conf.rs`), the floor's measure of the largest row a node admits
-([F135](../features/scan-budget-floor.md))
-
-**Low.** A node floors its scan budget at the largest row it admits, which it takes to be its request body bound: no
-client's bundle is longer, so no row a client writes is larger. Two rows are larger, and a scan of either is refused
-`ResponseTooLarge` by name:
-
-- **A row an update grew.** An update sets a row's fields one bundle at a time, so a row of several large fields can pass
-  any one bundle. Nothing bounds a row's size at a write.
-- **A row written through a peer whose frame is larger.** Each node floors its budget by its own settings, and a cluster
-  whose nodes name different frames replicates a row admitted under the larger to a copy whose floor is the smaller. A
-  cluster node's bundle is held to its frame
-  ([item 208](#208-a-write-that-fits-a-client-frame-can-make-a-log-entry-no-peer-frame-carries)), so a cluster that
-  names one frame on every node has neither.
-
-**Established by reading the source**, while F135 was planned. Not reproduced.
-
-**Fix direction:** either a bound on a row's archived size checked at every write, an update's decided at apply the same
-on every copy, which F135 considered and the user did not take (2026-11-08); or a frame committed for the whole cluster,
-which every node floors by. Until then a row's size is the operator's to keep under the frame.
-
 ### 465. A polled read through device-mapper oopsed Ubuntu's 7.0.0-34 kernel
 
 `glommio/src/io/dma_file.rs` (`DmaFile::open_at`, the pollable judgement), `glommio/src/sys/uring.rs`

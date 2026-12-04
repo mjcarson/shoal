@@ -25,6 +25,8 @@ use crate::server::database::ShoalDatabase;
 use crate::server::messages::{Answer, LoadedPartition, QueryMetadata, SealReply, ServerMsg};
 use crate::server::replication::digest::{hash_partition, PartitionDigest, PendingDigest};
 use crate::server::replication::{CommandResult, ResultKind};
+use crate::server::tables::persistent::unsorted::{refused_by, refused_write};
+use crate::shared::queries::ConditionRefusal;
 use crate::server::stage_profile::{StageOp, StageStamps};
 use crate::server::tables::partitions::{count_walk_validated, ArchivedSortedPartition, RecordBytes, SharedRecord, SortedPartition};
 use crate::server::tables::storage::fs::{ChainRead, MAX_BASE_RECORDS};
@@ -67,6 +69,25 @@ use crate::tables::partitions::{
     ValidatedArchive, ValidatedPieces,
 };
 use rkyv::util::AlignedVec;
+
+/// Whether an update held to a bound would grow its row past it, never for one held to none
+/// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+///
+/// # Arguments
+///
+/// * `partition` - The partition the update is to
+/// * `update` - The update, its values swapped in and back out
+/// * `bound` - The largest row it may leave, if it is held to one
+fn grows<T: ShoalSortedTable>(
+    partition: &mut SortedPartition<T>,
+    update: &mut SortedUpdate<T>,
+    bound: Option<u64>,
+) -> Result<bool, rkyv::rancor::Error> {
+    match bound {
+        Some(bound) => partition.grows_past(update, bound),
+        None => Ok(false),
+    }
+}
 
 /// Apply an update to a partition during recovery and count it if it was dropped
 ///
@@ -127,6 +148,28 @@ pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
     /// ([F68](../../../../docs/src/features/conditional-writes.md)). Appended, since rkyv
     /// derives this enum's encoding from its order.
     Conditional(SortedConditional<T>),
+    /// An update held to the largest row its proposer holds: every copy, and every fold of its log,
+    /// refuses it alike when it would grow its row past that bound
+    /// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    ///
+    /// Only a tablet group's log carries one, once its cluster has activated
+    /// [`ROW_BOUND_WIRE_VERSION`](crate::shared::protocol::ROW_BOUND_WIRE_VERSION), since a build before
+    /// it reads none. A standalone table judges an update before it commits and logs the plain update
+    /// it decided on. Appended, since rkyv derives this enum's encoding from its order.
+    Bounded {
+        /// The update
+        update: SortedUpdate<T>,
+        /// The largest row it may leave, the proposer's row bound
+        bound: u64,
+    },
+    /// A conditional write held to a row bound as [`SortedIntents::Bounded`] is, which applies to it if
+    /// its write is an update (item 378). Appended.
+    BoundedConditional {
+        /// The conditional write
+        conditional: SortedConditional<T>,
+        /// The largest row its update may leave, the proposer's row bound
+        bound: u64,
+    },
 }
 
 impl<T: ShoalSortedTable> SortedIntents<T> {
@@ -158,6 +201,8 @@ impl<T: ShoalSortedTable> SortedIntents<T> {
             SortedIntents::Delete { partition_key, .. } => *partition_key,
             SortedIntents::Update(update) => update.partition_key,
             SortedIntents::Conditional(conditional) => conditional.partition_key(),
+            SortedIntents::Bounded { update, .. } => update.partition_key,
+            SortedIntents::BoundedConditional { conditional, .. } => conditional.partition_key(),
         }
     }
 
@@ -238,6 +283,9 @@ where
     max_pending_writes: usize,
     /// The most queries this table holds parked on partition reads before it sheds one
     max_parked_queries: usize,
+    /// The largest row a standalone update may leave, judged before it is logged
+    /// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    row_bound: u64,
     /// The partitions a replicated apply asked to have read, and is waiting on
     ///
     /// Kept apart from `blocked`, which holds queries: an apply parks nothing here, the shard
@@ -945,6 +993,7 @@ where
             blocked: ParkedQueries::with_capacity(1000),
             max_pending_writes: conf.networking.max_pending_writes,
             max_parked_queries: conf.networking.max_parked_queries,
+            row_bound: conf.row_bound(),
             loading: HashSet::new(),
             stale: HashSet::new(),
             memory_usage: memory_usage.clone(),
@@ -2326,7 +2375,7 @@ where
     async fn update<P>(
         &mut self,
         mut meta: QueryMetadata,
-        update: SortedUpdate<R>,
+        mut update: SortedUpdate<R>,
     ) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
         // get the partition we want to update
         match self.partitions.get_mut(&update.partition_key) {
@@ -2343,6 +2392,16 @@ where
                         if let Some(row) = partition.live_row_mut(&update.sort_key) {
                             // we were able to find this row so get its partitions key
                             let key = update.partition_key;
+                            // an update that would grow its row past the node's row bound is refused
+                            // by name before it is logged, the row it measured left as it was (item 378)
+                            match crate::server::tables::partitions::row_grows_past(row, &mut update.update, self.row_bound) {
+                                Ok(false) => (),
+                                Ok(true) => return refused_write(meta, ConditionRefusal::RowTooLarge),
+                                // a row whose archive cannot be measured could not be logged either
+                                Err(error) => {
+                                    return storage_write(meta, self.table_name, key, &ServerError::from(error))
+                                }
+                            }
                             // wrap our update in an update intent
                             let intent = SortedIntents::<R>::update(update);
                             // commit this intent to storage, or refuse it with the row untouched
@@ -2431,6 +2490,16 @@ where
                         // since this partition is accessible it must have been the full partition
                         // from disk so we don't need to check disk again
                         partition.check_disk = false;
+                        // an update that would grow its row past the node's row bound is refused by
+                        // name before it is logged, the archive left as it lies (item 378)
+                        match partition.grows_past(&mut update, self.row_bound) {
+                            Ok(false) => (),
+                            Ok(true) => return refused_write(meta, ConditionRefusal::RowTooLarge),
+                            Err(error) => {
+                                let key = update.partition_key;
+                                return storage_write(meta, self.table_name, key, &ServerError::from(error));
+                            }
+                        }
                         // try to update this partitions data
                         if let Some(diff) = partition.update(&update) {
                             // we were able to update this partition so get its key
@@ -2529,6 +2598,7 @@ where
     pub fn build_intent(
         &self,
         query: &SortedQuery<R>,
+        bound: Option<u64>,
     ) -> Result<Option<(u64, Vec<u8>)>, ServerError> {
         let (key, intent) = match query {
             SortedQuery::Insert { row, .. } => {
@@ -2537,15 +2607,25 @@ where
             SortedQuery::Delete { key, sort_key } => {
                 (*key, SortedIntents::<R>::delete(*key, sort_key.clone()))
             }
+            // an update carries the bound every copy holds it to, once the cluster reads one (item 378)
             SortedQuery::Update(update) => (
                 update.partition_key,
-                SortedIntents::<R>::update(update.clone()),
+                match bound {
+                    Some(bound) => SortedIntents::Bounded { update: update.clone(), bound },
+                    None => SortedIntents::<R>::update(update.clone()),
+                },
             ),
             // a conditional write carries its condition to every replica, which judges it at
-            // apply in committed order
+            // apply in committed order, and an update under one its bound too
             SortedQuery::Conditional(conditional) => (
                 conditional.partition_key(),
-                SortedIntents::Conditional(conditional.clone()),
+                match (bound, &conditional.write) {
+                    (Some(bound), SortedWrite::Update(_)) => SortedIntents::BoundedConditional {
+                        conditional: conditional.clone(),
+                        bound,
+                    },
+                    _ => SortedIntents::Conditional(conditional.clone()),
+                },
             ),
             SortedQuery::Get(_) | SortedQuery::Exists(_) => return Ok(None),
         };
@@ -2627,7 +2707,7 @@ where
                         }
                     };
                 // update the row, reading its partition first if it may be on disk
-                self.apply_update(update, generation, skip_disk)
+                self.apply_update(update, None, generation, skip_disk)
             }
             ArchivedSortedIntents::Conditional(archived) => {
                 // decode the write and the condition it is applied under
@@ -2641,54 +2721,103 @@ where
                         ))
                     }
                 };
-                // get the keys of the row this write is to
-                let key = conditional.partition_key();
-                let sort = conditional.write.sort_key();
-                // judge the condition against the state every earlier command left
-                let judged = match self.partitions.get(&key) {
-                    // a partition holding rows judges the row where it lies, unless it does not
-                    // hold the row and may have it on disk
-                    Some(MaybeLoaded::Loaded { partition, .. }) => {
-                        match partition.judge(&sort, &conditional.condition) {
-                            Some(judged) => judged,
-                            None if !skip_disk => return ApplyStep::NeedsLoad(key),
-                            // a read was tried and found nothing, so no row is stored here
-                            None => conditional.condition.judge(None),
-                        }
+                // judge it and apply the write it guarded, held to no row bound
+                self.apply_conditional(conditional, None, generation, skip_disk)
+            }
+            ArchivedSortedIntents::Bounded { update, bound } => {
+                // decode the update this command carries
+                let update = match rkyv::deserialize::<SortedUpdate<R>, rkyv::rancor::Error>(update) {
+                    Ok(update) => update,
+                    Err(error) => {
+                        return ApplyStep::Refused(format!(
+                            "the command's update does not decode: {error}"
+                        ))
                     }
-                    // a partition resident as its archive holds every row it has
-                    Some(MaybeLoaded::Accessible(read)) => {
-                        match deserialize_resident(read) {
-                            Ok(partition) => partition.judge_whole(&sort, &conditional.condition),
-                            Err(error) => {
-                                return ApplyStep::Refused(format!(
-                                    "the resident archive does not decode: {error}"
-                                ))
-                            }
-                        }
+                };
+                // update the row unless it would grow past the bound it carries (item 378)
+                self.apply_update(update, Some(bound.to_native()), generation, skip_disk)
+            }
+            ArchivedSortedIntents::BoundedConditional { conditional, bound } => {
+                // decode the write and the condition it is applied under
+                let conditional = match rkyv::deserialize::<SortedConditional<R>, rkyv::rancor::Error>(
+                    conditional,
+                ) {
+                    Ok(conditional) => conditional,
+                    Err(error) => {
+                        return ApplyStep::Refused(format!(
+                            "the command's conditional write does not decode: {error}"
+                        ))
                     }
-                    // the row may be on disk, which only a read can say
+                };
+                // judge it and apply the write it guarded, an update held to the bound it carries (item 378)
+                self.apply_conditional(conditional, Some(bound.to_native()), generation, skip_disk)
+            }
+        }
+    }
+
+    /// Judge a committed conditional write against the state every earlier command left, and apply
+    /// the write it guarded if its condition holds ([F68](../../../../docs/src/features/conditional-writes.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `conditional` - The conditional write
+    /// * `bound` - The largest row its update may leave, if it is held to one
+    ///   ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    /// * `generation` - The WAL generation the command's frame is in
+    /// * `skip_disk` - Whether a read of its partition was tried already
+    fn apply_conditional(
+        &mut self,
+        conditional: SortedConditional<R>,
+        bound: Option<u64>,
+        generation: u64,
+        skip_disk: bool,
+    ) -> ApplyStep {
+        // get the keys of the row this write is to
+        let key = conditional.partition_key();
+        let sort = conditional.write.sort_key();
+        // judge the condition against the state every earlier command left
+        let judged = match self.partitions.get(&key) {
+            // a partition holding rows judges the row where it lies, unless it does not
+            // hold the row and may have it on disk
+            Some(MaybeLoaded::Loaded { partition, .. }) => {
+                match partition.judge(&sort, &conditional.condition) {
+                    Some(judged) => judged,
                     None if !skip_disk => return ApplyStep::NeedsLoad(key),
                     // a read was tried and found nothing, so no row is stored here
                     None => conditional.condition.judge(None),
-                };
-                // a write whose condition did not hold is refused and changes nothing
-                if let Err(reason) = judged {
-                    return ApplyStep::Done(CommandResult {
-                        kind: ResultKind::Refused(reason),
-                        ok: false,
-                    });
-                }
-                // the condition held, so apply the write it guarded as the plain write it is
-                match conditional.write {
-                    SortedWrite::Insert { row, .. } => self.apply_insert(row, generation),
-                    SortedWrite::Delete {
-                        partition_key,
-                        sort_key,
-                    } => self.apply_delete(partition_key, sort_key, generation, skip_disk),
-                    SortedWrite::Update(update) => self.apply_update(update, generation, skip_disk),
                 }
             }
+            // a partition resident as its archive holds every row it has
+            Some(MaybeLoaded::Accessible(read)) => {
+                match deserialize_resident(read) {
+                    Ok(partition) => partition.judge_whole(&sort, &conditional.condition),
+                    Err(error) => {
+                        return ApplyStep::Refused(format!(
+                            "the resident archive does not decode: {error}"
+                        ))
+                    }
+                }
+            }
+            // the row may be on disk, which only a read can say
+            None if !skip_disk => return ApplyStep::NeedsLoad(key),
+            // a read was tried and found nothing, so no row is stored here
+            None => conditional.condition.judge(None),
+        };
+        // a write whose condition did not hold is refused and changes nothing
+        if let Err(reason) = judged {
+            return ApplyStep::Done(CommandResult {
+                kind: ResultKind::Refused(reason),
+                ok: false,
+            });
+        }
+        // the condition held, so apply the write it guarded as the plain write it is
+        match conditional.write {
+            SortedWrite::Insert { row, .. } => self.apply_insert(row, generation),
+            SortedWrite::Delete {
+                partition_key,
+                sort_key,
+            } => self.apply_delete(partition_key, sort_key, generation, skip_disk),
+            SortedWrite::Update(update) => self.apply_update(update, bound, generation, skip_disk),
         }
     }
 
@@ -2815,11 +2944,15 @@ where
     /// # Arguments
     ///
     /// * `update` - The update to apply
+    /// * `bound` - The largest row it may leave, if it is held to one: an update that would grow its row
+    ///   past it is refused by name, the same on every copy
+    ///   ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
     /// * `generation` - The WAL generation the command's frame is in
     /// * `skip_disk` - Whether to answer without reading, because a read was already tried
     fn apply_update(
         &mut self,
-        update: SortedUpdate<R>,
+        mut update: SortedUpdate<R>,
+        bound: Option<u64>,
         generation: u64,
         skip_disk: bool,
     ) -> ApplyStep {
@@ -2828,7 +2961,11 @@ where
             Some(MaybeLoaded::Loaded {
                 partition,
                 generation: stamped,
-            }) => match partition.update(&update) {
+            }) => match grows(partition, &mut update, bound) {
+                // an update that would grow its row past its bound changes nothing (item 378)
+                Ok(true) => return refused_by(ConditionRefusal::RowTooLarge),
+                Err(error) => return ApplyStep::Refused(format!("the row cannot be measured: {error}")),
+                Ok(false) => match partition.update(&update) {
                 Some(diff) => {
                     adjust_memory_usage(&self.memory_usage, diff);
                     *stamped = generation;
@@ -2836,6 +2973,7 @@ where
                 }
                 None if partition.check_disk && !skip_disk => return ApplyStep::NeedsLoad(key),
                 None => false,
+                },
             },
             Some(entry @ MaybeLoaded::Accessible(_)) => {
                 let MaybeLoaded::Accessible(read) = &*entry else {
@@ -2850,6 +2988,13 @@ where
                     }
                 };
                 partition.check_disk = false;
+                // an update that would grow its row past its bound changes nothing, the archive left as
+                // it lies (item 378)
+                match grows(&mut partition, &mut update, bound) {
+                    Ok(true) => return refused_by(ConditionRefusal::RowTooLarge),
+                    Err(error) => return ApplyStep::Refused(format!("the row cannot be measured: {error}")),
+                    Ok(false) => (),
+                }
                 let updated = partition.update(&update).is_some();
                 let before = entry.size();
                 *entry = MaybeLoaded::Loaded {
@@ -4482,11 +4627,14 @@ where
     ) -> Result<Self, Vec<Self::Intent>> {
         // an update changes a row the fragment does not have, and a conditional write is judged
         // against one, so a batch holding either is merged whole
-        // ([F68](../../../../docs/src/features/conditional-writes.md))
+        // ([F68](../../../../docs/src/features/conditional-writes.md)), a bounded one too (item 378)
         if intents.iter().any(|intent| {
             matches!(
                 intent,
-                SortedIntents::Update(_) | SortedIntents::Conditional(_)
+                SortedIntents::Update(_)
+                    | SortedIntents::Conditional(_)
+                    | SortedIntents::Bounded { .. }
+                    | SortedIntents::BoundedConditional { .. }
             )
         }) {
             return Err(intents);
@@ -4506,7 +4654,10 @@ where
                 SortedIntents::Delete { sort_key, .. } => {
                     slot + SortedPartition::<T>::key_heap(sort_key)
                 }
-                SortedIntents::Update(_) | SortedIntents::Conditional(_) => 0,
+                SortedIntents::Update(_)
+                | SortedIntents::Conditional(_)
+                | SortedIntents::Bounded { .. }
+                | SortedIntents::BoundedConditional { .. } => 0,
             });
             if counted > max_bytes {
                 return Err(intents);
@@ -4522,7 +4673,10 @@ where
                 SortedIntents::Delete { sort_key, .. } => {
                     fragment.tombstone(&sort_key);
                 }
-                SortedIntents::Update(_) | SortedIntents::Conditional(_) => {
+                SortedIntents::Update(_)
+                | SortedIntents::Conditional(_)
+                | SortedIntents::Bounded { .. }
+                | SortedIntents::BoundedConditional { .. } => {
                     unreachable!("a batch with an update or a condition was handed back")
                 }
             }
@@ -4634,6 +4788,9 @@ where
             SortedIntents::Update(update) => update.sort_key.clone(),
             // a conditional write judges and writes the row at its write's key alone
             SortedIntents::Conditional(conditional) => conditional.write.sort_key(),
+            // a bounded update or conditional write is the same, held to a bound (item 378)
+            SortedIntents::Bounded { update, .. } => update.sort_key.clone(),
+            SortedIntents::BoundedConditional { conditional, .. } => conditional.write.sort_key(),
         })
     }
 
@@ -4686,8 +4843,13 @@ where
                 to_load.insert(update.partition_key.to_native());
             }
             // a condition is judged against the row, so the row has to be there to judge
-            ArchivedSortedIntents::Conditional(conditional) => {
+            ArchivedSortedIntents::Conditional(conditional)
+            | ArchivedSortedIntents::BoundedConditional { conditional, .. } => {
                 to_load.insert(conditional.partition_key());
+            }
+            // a bounded update is judged against its row too (item 378)
+            ArchivedSortedIntents::Bounded { update, .. } => {
+                to_load.insert(update.partition_key.to_native());
             }
         }
         Ok(())
@@ -4743,23 +4905,29 @@ where
             // a conditional write is judged against the partition as this fold has left it,
             // which is the state it was judged against at apply, and only a write whose
             // condition held is folded, as the plain write it guarded
-            // ([F68](../../../../docs/src/features/conditional-writes.md))
-            let intent = match intent {
-                SortedIntents::Conditional(conditional) => {
-                    // the partition being folded is whole, so a row it lacks does not exist
-                    let sort = conditional.write.sort_key();
-                    // a refused write changed nothing, so it is not folded
-                    if entry.judge_whole(&sort, &conditional.condition).is_err() {
-                        continue;
-                    }
-                    SortedIntents::guarded(conditional.write)
+            // ([F68](../../../../docs/src/features/conditional-writes.md)); a bounded update keeps
+            // the bound it carried, which it is judged against again below (item 378)
+            let (intent, bound) = match intent {
+                SortedIntents::Conditional(conditional) | SortedIntents::BoundedConditional { conditional, .. }
+                    if entry.judge_whole(&conditional.write.sort_key(), &conditional.condition).is_err() =>
+                {
+                    // the partition being folded is whole, so a row it lacks does not exist, and a
+                    // refused write changed nothing, so it is not folded
+                    continue;
                 }
-                plain => plain,
+                SortedIntents::Conditional(conditional) => (SortedIntents::guarded(conditional.write), None),
+                SortedIntents::BoundedConditional { conditional, bound } => {
+                    (SortedIntents::guarded(conditional.write), Some(bound))
+                }
+                SortedIntents::Bounded { update, bound } => (SortedIntents::Update(update), Some(bound)),
+                plain => (plain, None),
             };
             match intent {
-                // a conditional write was made plain above
-                SortedIntents::Conditional(_) => {
-                    unreachable!("a conditional intent was made plain")
+                // a conditional or bounded write was made plain above
+                SortedIntents::Conditional(_)
+                | SortedIntents::Bounded { .. }
+                | SortedIntents::BoundedConditional { .. } => {
+                    unreachable!("a conditional or bounded intent was made plain")
                 }
                 SortedIntents::Insert(row) => {
                     // this row is live again, so a later miss on it is not a delete
@@ -4773,7 +4941,17 @@ where
                     // remember that this batch is what took this row
                     deleted_here.insert(sort_key);
                 }
-                SortedIntents::Update(update) => {
+                SortedIntents::Update(mut update) => {
+                    // an update past the bound it carried was refused at apply, as it is here, so it
+                    // is not folded; a row that cannot be measured was refused at apply too (item 378)
+                    match grows(entry, &mut update, bound) {
+                        Ok(false) => (),
+                        Ok(true) => continue,
+                        Err(error) => {
+                            tracing::warn!("Skipping an update to partition {key} whose row cannot be measured: {error}");
+                            continue;
+                        }
+                    }
                     // apply this update, and work out what a miss meant if it missed
                     if entry.update(&update).is_none() {
                         if deleted_here.contains(&update.sort_key) {
@@ -5007,6 +5185,48 @@ where
                         memory_usage,
                         stats,
                     );
+                }
+                // and a refused one changed nothing
+                0
+            }
+            SortedIntents::BoundedConditional { conditional, bound } => {
+                // get the keys of the row this write is to
+                let key = conditional.partition_key();
+                let sort = conditional.write.sort_key();
+                // judge the condition against the row as the replay so far left it
+                let judged = match partitions.get(&key) {
+                    Some(MaybeLoaded::Loaded { partition, .. }) => partition
+                        .judge(&sort, &conditional.condition)
+                        .unwrap_or_else(|| conditional.condition.judge(None)),
+                    Some(MaybeLoaded::Accessible(read)) => {
+                        deserialize_resident(read)?
+                            .judge_whole(&sort, &conditional.condition)
+                    }
+                    None => conditional.condition.judge(None),
+                };
+                // a write whose condition held is replayed as the write it guarded, an update held to
+                // the bound it carried (item 378)
+                if judged.is_ok() {
+                    let guarded = match conditional.write {
+                        SortedWrite::Update(update) => SortedIntents::Bounded { update, bound },
+                        write => SortedIntents::guarded(write),
+                    };
+                    return Self::replay_intent(guarded, generation, partitions, memory_usage, stats);
+                }
+                // and a refused one changed nothing
+                0
+            }
+            SortedIntents::Bounded { mut update, bound } => {
+                // judged against the bound it carried on the row as the replay so far left it, as it
+                // was at apply, and replayed as the plain update only if it was applied (item 378)
+                let grows = match partitions.get_mut(&update.partition_key) {
+                    Some(MaybeLoaded::Loaded { partition, .. }) => partition.grows_past(&mut update, bound)?,
+                    Some(MaybeLoaded::Accessible(read)) => deserialize_resident(read)?.grows_past(&mut update, bound)?,
+                    None => false,
+                };
+                if !grows {
+                    let plain = SortedIntents::Update(update);
+                    return Self::replay_intent(plain, generation, partitions, memory_usage, stats);
                 }
                 // and a refused one changed nothing
                 0
