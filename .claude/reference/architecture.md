@@ -216,7 +216,16 @@ go through `shoal`.**
     resident archive's records are shared keeping their load's validation (`SharedRecord`, `shared_record`) **only
     where a clone of its bytes is a handle to the same buffer** (`SharedBytes`). A record's span is learned once and
     kept for its cut, `walk_edge` gone. Every validation on a walk's path is counted on its shard's thread
-    (`count_walk_validated`, `ScanFigures::validated`)
+    (`count_walk_validated`, `ScanFigures::validated`). Since
+    [Resolved #377](docs/src/appendix/resolved/resident-row-held-once.md) **a row past a step's bytes is never copied
+    by a fold**: a step takes it alone (`piece_ref`), and the fold (`walk_pieces`) hands a part or a base record of one
+    live row past a step out where it lies (`lone_row`, `PieceSlot`), its draw kept as its piece's (`FoldRoom::kept_part`,
+    `kept_record`). **A fold never borrows a part across records of the base** (`PartRows` is made each record from
+    `HeldPart` and `PartState`) and **lets each part go, giving back what its step drew (`WalkPart::drawn`), once it is
+    done with it**. **A record past its table's record bound is never folded**, so `fold_room_over` draws no room for
+    it (`ArchivedWalk::record_bound`). **A split overlaid page holds no row it does not hand out**: a lone first step
+    its window does not reach is set aside, and `clamp_parts` lets go of a part's rows past the cut, keeping its bounds,
+    under which the archive's rows lie
   - `server/shard/scan.rs`, `server/tables/walk/rows.rs` - A client's scan page (M24): a task over the walk of one
     tablet, admitted once ([F141](docs/src/features/scan-pages-over-tablets.md)), its tablets read in ascending order
     until its rows, its answer bytes, its work or its deadline, **no executor reading a tablet it does not host**

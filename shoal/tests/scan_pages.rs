@@ -1250,6 +1250,138 @@ async fn a_partition_under_a_dense_overlay_reads_its_archive_about_once() -> Res
     Ok(())
 }
 
+/// A row of the big group past half the scan budget [`lone_conf`] names, which a bundle of its own
+/// holds within its frame
+///
+/// # Arguments
+///
+/// * `seq` - The row's place in the group
+fn lone(seq: u64) -> Entry {
+    Entry {
+        group: BIG,
+        seq,
+        body: format!("{seq:08} {}", "L".repeat(800_000)),
+    }
+}
+
+/// [`split_conf`]'s node at a scan budget of 1.25 MiB, under twice a [`lone`] row, its floor held
+/// under it by a frame of 1 MiB, which a bundle of one such row fits
+///
+/// # Arguments
+///
+/// * `temp_dir` - The server's storage directory
+fn lone_conf(temp_dir: &tempfile::TempDir) -> Conf {
+    let mut conf = split_conf(temp_dir);
+    conf.resources.scan_memory = Some(5 << 18);
+    conf.networking.max_frame_bytes = 1 << 20;
+    conf
+}
+
+/// Scan the sorted table to its end in pages of 128 KiB, none refused, and hold what it handed out to
+/// its rows: every small group whole, the big group's rows each once with the value written last
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `big` - The big group's rows as they were written last, by place
+/// * `case` - What the scan reads, for an assertion's message
+fn scan_lone(pool: &ShoalPool<PageDb>, big: &BTreeMap<u64, String>, case: &str) {
+    let mut scan = Scan::of("Entry");
+    scan.answer_bytes = 128 << 10;
+    let mut rows = BTreeMap::new();
+    let mut bodies: BTreeMap<u64, String> = BTreeMap::new();
+    let mut pages = 0;
+    while !scan.done() {
+        let paged = scan.page(pool);
+        // a refused tablet would leave the scan with rows it never handed out
+        assert!(paged.read.refusals.is_empty(), "{case}: a page was refused: {:?}", paged.read.refusals);
+        held(&paged);
+        take_rows(&paged, &mut rows);
+        for partition in &paged.read.partitions {
+            for row in walked_rows::<Entry>(partition).expect("a group reads back") {
+                if row.group == BIG {
+                    assert!(bodies.insert(row.seq, row.body).is_none(), "{case}: row {} handed out twice", row.seq);
+                }
+            }
+        }
+        // the page's answer let go once it is read, as a client lets it go, its draw with it
+        drop(paged);
+        pages += 1;
+        assert!(pages < 10_000, "{case}: the scan never ended");
+    }
+    check_groups(&rows, &big.keys().copied().collect::<Vec<u64>>());
+    for (seq, body) in big {
+        assert_eq!(bodies.get(seq).map(String::len), Some(body.len()), "{case}: row {seq}'s value");
+        assert_eq!(bodies.get(seq), Some(body), "{case}: row {seq} handed out with another value");
+    }
+    // the budget never held more than it is, and every draw came back once the answers went
+    let budget = pool.scan_budget();
+    eprintln!("{case}: {pages} pages, peak {} of {}", budget.peak(), budget.limit());
+    assert!(budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0, "{case}");
+}
+
+/// Wait until the sorted table's rows have all left memory, its pages each let go once read, as a
+/// client's are, so pages holding a row past half the budget never hold each other's room
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn until_archived_one_page_at_a_time(pool: &ShoalPool<PageDb>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut scan = Scan::of("Entry");
+        scan.answer_bytes = 128 << 10;
+        let mut from_memory = 0;
+        while !scan.done() {
+            from_memory += scan.page(pool).read.from_memory;
+        }
+        if from_memory == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the sorted table never left memory");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A sorted row past half the node's scan budget is handed out on a client's split pages, resident,
+/// archived under new rows, and new over its partition's archive, never refused for its size
+/// ([item 377](../../docs/src/appendix/resolved/resident-row-held-once.md))
+///
+/// A page that hands a partition out part way held a resident row's step beside the piece its fold
+/// wrote it again into, and an archived row's record beside the room for its copy: about twice the
+/// row, so the scan was refused `ResponseTooLarge` by the row's partition, though its node admitted
+/// the row.
+#[tokio::test]
+async fn a_row_past_half_the_budget_is_served_on_split_pages() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = lone_conf(&temp_dir);
+    // the big group and the small ones, and its 301st row written again past half the budget, all
+    // resident
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    write_groups(&client).await?;
+    insert_entries(&client, &[lone(301)]).await?;
+    let mut big: BTreeMap<u64, String> = (0..BIG_ROWS).map(|seq| (seq, wide(seq).body)).collect();
+    big.insert(301, lone(301).body);
+    scan_lone(&pool, &big, "a resident row");
+    pool.exit()?;
+    drop(client);
+    // archived by a start and evicted, with rows written over it since, an overlay of its archive
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    until_archived_one_page_at_a_time(&pool);
+    insert_entries(&client, &(1000..1004).map(wide).collect::<Vec<Entry>>()).await?;
+    big.extend((1000..1004).map(|seq| (seq, wide(seq).body)));
+    scan_lone(&pool, &big, "an archived row under new rows");
+    // and another written past half the budget over the archive, a new row of the overlay
+    insert_entries(&client, &[lone(451)]).await?;
+    big.insert(451, lone(451).body);
+    scan_lone(&pool, &big, "a new row over archived rows");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// A sorted partition handed out part way with fragments over it reads only the fragments over each
 /// page's window once it knows where each lies: two fragments of rows past its base are read by the
 /// first page and the last, never by every page between

@@ -51,6 +51,11 @@ partition passes ~~128~~ 945 records, as many as an index page names with its pi
 ([O164](optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones); 128 on a
 cluster before wire 23 is activated).
 
+**Lone row** (walk) — A sorted row past a step's bytes (64 KiB), which an encode step takes as a piece of its
+own and a merge, past the record bound, as a record of its own. A scan page's fold hands it out where it lies, its
+step's bytes or its read's, never deserialized nor written again, so its page holds it once
+([Resolved #377](resolved/resident-row-held-once.md)). A lone row in a fragment is still folded ([item 481](known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page)).
+
 **Floor** (a node's) — What a node holds resident that eviction cannot free: its executors and their
 rings, its groups, its indexes, the allocator's pages, and rows past their last archive. A node is
 **past its floor** when it is past `node_memory` by more than its evictable rows hold, so no eviction

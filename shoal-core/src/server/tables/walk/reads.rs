@@ -620,7 +620,7 @@ impl PendingWalk {
                 // other record of it needs since each is handed out where its read put it (F134): a
                 // record's room and the fragments', since the fold gives each record's read back once
                 // it has read past it, never a copy of the whole (O168)
-                let folded = super::fold_room(&ahead.chain);
+                let folded = super::fold_room(&ahead.chain, self.archived.bound());
                 let need = chain_need(&map, &ahead.chain)
                     .saturating_add(folded)
                     .saturating_add(RUN_GAP);

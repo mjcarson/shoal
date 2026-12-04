@@ -84,8 +84,11 @@ its warning reads word for word as before.
    a partition past half the budget, which a page holds twice, was shed on every ask. Since
    [O163](../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
    a planned partition in pieces is judged so after its first encode step, by what that piece projects
-   its page will hold, and an overlay's archive read is drawn with the fold's copies, so neither is
+   its page will hold, and an overlay's archive read is drawn with the fold's ~~copies~~ room, so neither is
    encoded whole or read before it is refused. Since
+   [Resolved #377](../appendix/resolved/resident-row-held-once.md) a page holds a resident or overlaid
+   partition about once, and a row past a step's bytes exactly once, so only a partition past the whole
+   budget is refused, and no row a node admits. Since
    [F125](page-reads-in-runs.md) a scan's page reads its archives in waves ahead of its merge, and
    **draws a wave whole before any of its reads is issued**, every run's span and every chain's
    records, then **each partition the wave read again as its merge folds it**, since the run's buffer

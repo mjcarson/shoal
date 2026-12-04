@@ -6095,7 +6095,7 @@ of four with its range:
 
 | | |
 | --- | --- |
-| **Rank** | ~~**any time**, optional, and **moot once M24 lands**: M24 splits a sorted partition across pages and keeps a scan budget of at least the largest row, so nothing is left to refuse for size ([X19's decisions](../future-work/scans/the-edges.md#what-it-says-for-the-design)).~~ Found by [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2 (2026-11-07). The floor is built ([F135](../features/scan-budget-floor.md), 2026-11-08) and holds a row once, so a resident or overlaid row past half the budget is still refused and ~~still~~ was encoded or read first ([item 377](known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)): this stays worth taking for those until item 377 is fixed. ~~**Built** (2026-11-28), to be measured below~~ **Applied** (2026-11-28, measured in process on europa below): a planned partition in pieces is judged after its first encode step by what that piece projects its page will hold, every step after it by what its parts' copies alone would take, and an overlay's archive read is drawn with the fold's copies before it is read. Each refusal X19's E2 met takes one step, 0.05 to 0.08 ms where it took 83 to 177 ms, and the cell's insert p99 beside back-to-back asks of one is 1.30 times its p99 alone where it was 2.70 |
+| **Rank** | ~~**any time**, optional, and **moot once M24 lands**: M24 splits a sorted partition across pages and keeps a scan budget of at least the largest row, so nothing is left to refuse for size ([X19's decisions](../future-work/scans/the-edges.md#what-it-says-for-the-design)).~~ Found by [X19](../future-work/scans/spikes.md#x19-the-edges)'s E2 (2026-11-07). The floor is built ([F135](../features/scan-budget-floor.md), 2026-11-08) and holds a row once, so a resident or overlaid row past half the budget ~~is still refused and ~~still~~ was encoded or read first (item 377): this stays worth taking for those until item 377 is fixed~~ was refused until [Resolved #377](resolved/resident-row-held-once.md) (2026-12-04) held it once; this stays worth taking for a partition past the whole budget. ~~**Built** (2026-11-28), to be measured below~~ **Applied** (2026-11-28, measured in process on europa below): a planned partition in pieces is judged after its first encode step by what that piece projects its page will hold, every step after it by what its parts' copies alone would take, and an overlay's archive read is drawn with the fold's copies before it is read. Each refusal X19's E2 met takes one step, 0.05 to 0.08 ms where it took 83 to 177 ms, and the cell's insert p99 beside back-to-back asks of one is 1.30 times its p99 alone where it was 2.70 |
 | **Impact** | Measured, by X19 on europa in process: a resident 15 MiB sorted partition, past what a four-shard node's budget holds beside its encode steps' parts, was refused `ResponseTooLarge` after 226 ms of encode steps at every ask, and back-to-back asks of it raised the cell's insert p99 on its shard 2.8 times its p99 alone, more than any page that was served. An overlaid 17 MiB partition is read and folded for 259 ms before it is refused. Since [Resolved #370](resolved/scan-partition-past-its-budget.md) a page's draw is judged by what it would hold, but a resident partition's holding is known only as its steps encode it. ~~An archived 17 MiB partition is read whole before its merge's draw is refused, 178 ms~~: since [Resolved #374](resolved/scan-draws-held-and-waited.md) a wave draws a partition's copy with its read, so an archived one past the budget is refused before it is read |
 | **Difficulty** | S. A partition's size is known before it is read or encoded: an overlay's archived records from the map, a resident one's bytes from its charge. Judging those against the whole budget before the first read or step would refuse it at once |
 | **Depends on** | nothing |
@@ -6127,8 +6127,11 @@ short and one that covered none is refused `ResponseTooLarge` by the partition's
 an ask, where the tree before took 75 (`left: 75, right: 1` on `3d6318c6`); an overlay of a few rows over a
 1.2 MiB archive is refused with its device's pace untouched, where the tree before took 1,232,896 bytes of it
 to read the archive first; and a resident 0.75 MiB partition is still handed out whole. An unsorted row is
-copied once by its step and never folded, so none of this judges it. Item 377 stays open: such a row is
-still refused, for one step's work now rather than its whole encoding.
+copied once by its step and never folded, so none of this judges it. ~~Item 377 stays open: such a row is
+still refused, for one step's work now rather than its whole encoding.~~ Since [Resolved #377](resolved/resident-row-held-once.md)
+(2026-12-04) a page holds a resident partition's parts once and an overlay's archive without a copy, so the
+projection counts the parts once beside an overlay's read and its fold's room, and these rows hold partitions
+past the whole budget: 2.5 MiB resident and a 2.1 MiB archive under 2 MiB.
 
 **Measured** (2026-11-28) in process on europa, as the Benchmark row asks: `scan_edges::what_a_refusal_past_the_budget_costs`,
 X19's E2 rebuilt as a test. The node is standalone, four shards, a 32 MiB scan budget and every row resident, its
@@ -6352,14 +6355,16 @@ run of the same code, before the merge's cpu was read, found the 64 MiB pages 66
 halved, 39.2 to 46.5 ms against 20.7 to 36.0, and is the same at the smaller sizes.
 
 **Left.**
-- An overlay's fold still draws its archive's read and a copy of it before it begins, and O163 projects that hold, so an
-  overlaid partition past half the budget is still refused
-  ([item 377](known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)); its
-  records are let go as the fold passes them, which a `FoldRoom` drawn as the fragments' folds draw it would turn into
-  room.
+- ~~An overlay's fold still draws its archive's read and a copy of it before it begins, and O163 projects that hold, so an
+  overlaid partition past half the budget is still refused (item 377); its records are let go as the fold passes them,
+  which a `FoldRoom` drawn as the fragments' folds draw it would turn into room.~~ Done by
+  [Resolved #377](resolved/resident-row-held-once.md) (2026-12-04): an overlay's fold draws its read and a record's room through a `FoldRoom`, and a
+  record of one row past a step is handed out where its read put it.
 - The fragments are held to the fold's end, and their rows land in the pieces too, so a partition whose fragments are
   large holds them twice.
-- A part's own rows (an overlay's or a resident rest's) are held to the fold's end beside the pieces made from them.
+- ~~A part's own rows (an overlay's or a resident rest's) are held to the fold's end beside the pieces made from them.~~
+  Done by [Resolved #377](resolved/resident-row-held-once.md): the fold lets each part go, and gives its draw back, once it is done with it, and hands a
+  part of one row past a step out where its step wrote it.
 
 ### O169. A paced walk's reads into fresh heap buffers take longer in flight
 
@@ -6418,7 +6423,11 @@ halved, 39.2 to 46.5 ms against 20.7 to 36.0, and is the same at the smaller siz
     loop is `read_window` now, shared by both), with what the page has left.
   - It asks the overlay's steps on until a piece reaches the window's last key (by `order`), the overlay ends, or the
     pieces hold what the page has left. It is cut at the nearer of the window's end and where they stopped
-    (`clamp_parts`), and the parts' bytes past the cut are given back.
+    (`clamp_parts`), and the parts' bytes past the cut are given back. Since
+    [Resolved #377](resolved/resident-row-held-once.md) (2026-12-04) a part whose own rows all lie past the cut gives
+    them back too, keeping its bounds, and a first step that took a lone row past a step's bytes lets it go before the
+    window is read, taking it again only once the window reaches it, so a page never holds a row it does not hand out
+    beside its window.
   - It takes the chain again after the last step and reads the window again if it moved, so the archive folded is
     the map's after every step, as W5's third fact has it.
   - A cut inside the window is hinted at the record it lies in, marked `SEARCHING`, which the next page's search

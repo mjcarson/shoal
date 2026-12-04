@@ -1384,7 +1384,9 @@ was found by X19's huge partition: a partition the budget cannot hold is read, o
 before it is refused. It is optional, and M24's split and floor leave nothing to refuse for size~~.~~ but a
 resident or overlaid row past half the budget, item 377, since the floor ([F135](../../features/scan-budget-floor.md))
 holds a row once. It is done for those (2026-11-28): one is refused after its first encode step, by what that
-piece projects its page will hold, and an overlay's before its archive is read; item 377 is still open.
+piece projects its page will hold, and an overlay's before its archive is read; ~~item 377 is still open~~ item 377
+is resolved since (2026-12-04), so the projection counts the parts once and refuses only what the budget could
+never hold.
 [Item 372](../../appendix/resolved/encode-cost-relearned.md) was found by X19's own run: one slow first encode
 step could hold a table's steps at a row or two for its shard's life, since a step of fewer than eight rows
 taught its cost nothing. It is fixed the same day, and its box is green.
@@ -1420,7 +1422,7 @@ and one of 17 MiB was refused on a four-shard node. It is optional, and M24's sp
 sorted partition holds. It is applied (2026-11-29): the fold reads its base a record at a time and gives each
 record's room back once it has read past it, so such a page draws its bytes and one record's room, 1.015 times
 a 64 MiB partition's where it drew 1.999, and E2's 17 MiB partition is served on a four-shard node. An overlay's fold
-keeps its draws, which stay item 377's.
+~~keeps its draws, which stay item 377's~~ draws the same way since item 377's fix.
 [O169](../../appendix/optimizations.md#o169-a-paced-walks-reads-into-fresh-heap-buffers-take-longer-in-flight)
 was found by the same run: a paced walk that hands every row out is 2% slower on F134. Its reads spend longer in
 flight, and the device-time pace charges that time. ~~Fresh heap pages faulted in for each read are the first
@@ -1436,12 +1438,16 @@ cpu, cpu 16 on europa, behind another process's thread, and with the shard on a 
 It found [item 471](../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page),
 a page's merge polls past 100 µs, and [item 472](../../appendix/known-issues.md#472-a-taskset-on-an-in-process-timing-places-none-of-its-nodes-shards),
 a `taskset` that places no shard. Neither waits on a gate.
-[Item 377](../../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)
+[Item 377](../../appendix/resolved/resident-row-held-once.md)
 and [item 378](../../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan)
 were found building [F135](../../features/scan-budget-floor.md) (2026-11-08). The floor holds a row once, the user's
-choice, so a resident or overlaid row, which its page holds about twice, is still refused past half the budget, a
-row past 32 MiB at the defaults. And a node floors its budget by its own request body bound, so a row an update grew
-past it, or one written through a peer of a larger frame, can still be refused. Neither is named before a gate.
+choice, so a resident or overlaid row, which its page ~~holds~~ held about twice, ~~is still~~ was refused past half
+the budget, a row past 32 MiB at the defaults. It is fixed (2026-12-04): a row past a step's bytes is never copied
+by a fold, handed out where it lies, and every other part and record is let go as the fold passes it, and its box
+is green. It found [item 481](../../appendix/known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page): a lone row in a fragment is still folded, so held
+twice until a merge writes it into the base. It waits on no gate. And a node floors its budget by its own request body bound, so a row an update grew past it, or one
+written through a peer of a larger frame, can still be refused. ~~Neither is~~ Item 378 is not named before a
+gate.
 [Item 364](../../appendix/resolved/dropped-client-connects-quietly.md)
 was found in O156's runs on titan (2026-11-05): a client dropped while its pool was opening a connection
 logged an ERROR at the hand-off to its stopped proxy, in every bench run. It is fixed (2026-11-06): the

@@ -38,9 +38,10 @@ are served in turn as what would end the round trips.
 
 1. The floor is derived from what the node admits, its request body bound and the largest inline
    threshold of its pools. Nothing is added to the write path.
-2. The floor holds the row once, with its slack, as X19 wrote. A resident or overlaid row, which a page
+2. The floor holds the row once, with its slack, as X19 wrote. ~~A resident or overlaid row, which a page
    holds about twice, is refused past half the budget until those paths stop copying
-   ([item 377](../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)).
+   (item 377).~~ Those paths stopped copying a row past a step's bytes on 2026-12-04, so every row is held
+   once ([Resolved #377](../appendix/resolved/resident-row-held-once.md)).
 3. The scan budget's waiting draws are served in turn. The object store's budget is unchanged.
 
 ## What it does
@@ -136,7 +137,7 @@ At the defaults a node keeps about 64 MiB:
   refusal decided at apply, the same on every copy. The user chose to derive the floor.
 - **A floor of twice the row.** No path would refuse a row for size, but at the defaults the budget
   would be 128 MiB on every node of fewer than sixteen shards. The resident and overlaid paths' copies
-  are the thing to remove instead (item 377).
+  are the thing to remove instead, and were removed ([Resolved #377](../appendix/resolved/resident-row-held-once.md)).
 - **The inline thresholds alone**, at most 16 MiB. A table row past the budget would still be refused,
   so the rule would hold for objects only.
 - **Refusing a named budget under the floor at the start.** See the design choices.
@@ -154,15 +155,18 @@ At the defaults a node keeps about 64 MiB:
 
 ## Limitations
 
-- **A resident or overlaid row past half the budget is still refused** `ResponseTooLarge`, since its page
+- ~~**A resident or overlaid row past half the budget is still refused** `ResponseTooLarge`, since its page
   holds it about twice: an encode's parts beside its fold's pieces, or an overlay's archive beside it
-  ([item 377](../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)).
-  Since [O163](../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
-  it is refused after one encode step, an overlay's before its archive is read.
-  ~~So is a partition with fragments over it, past half~~: since
+  (item 377).~~ Since [Resolved #377](../appendix/resolved/resident-row-held-once.md) (2026-12-04) a row past a step's bytes is never copied by a
+  fold, handed out where its step wrote it or its read put it, and every other part and record is let go as
+  the fold passes it, so a resident or overlaid row is held once and fits a page alone. Since
+  [O163](../appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
+  ~~it~~ a partition past the whole budget is refused after one encode step, an overlay's before its
+  archive is read. ~~So is a partition with fragments over it, past half~~: since
   [O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
-  a partition with fragments over it is held about once, its bytes and one record's room.
-  At the defaults that is a row past 32 MiB.
+  a partition with fragments over it is held about once, its bytes and one record's room. ~~At the defaults
+  that is a row past 32 MiB.~~ A lone row in a fragment is still held twice until a merge writes it into the
+  base ([item 481](../appendix/known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page)).
 - **A row larger than the node's own bound can still be refused by a scan.** An update can grow a row
   past the body bound, and a row can be written through a peer whose frame is larger than this node's,
   since each node floors its budget by its own settings
@@ -254,7 +258,7 @@ a page its bytes once; [X19](../future-work/scans/the-edges.md), which decided b
 [item 355](../appendix/resolved/scan-pages-served-in-turn.md), whose queue this shares;
 [item 374](../appendix/resolved/scan-draws-held-and-waited.md) and
 [item 370](../appendix/resolved/scan-partition-past-its-budget.md), whose Still open this closes in part;
-[items 377](../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)
+[items 377](../appendix/resolved/resident-row-held-once.md), resolved since,
 and [378](../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan),
 filed on the way; [F10](framing-and-protocol-evolution.md) and [F73](bodies-across-frames.md), whose
 frame and body bounds set the floor.

@@ -285,7 +285,7 @@ nodes:
     description:
       why: "A resident or overlaid partition the scan budget cannot hold is still encoded, or read and folded, before each refusal, and asks of it raise the cell's insert p99 on its shard."
       what: "A planned partition is judged after its first encode step by what that piece projects its page will hold, and an overlay's archive before it is read, so one the budget cannot hold is refused for one step's work."
-      details: "Since Resolved #374 an archived partition is refused before it is read. Applied 2026-11-28 (`57bc024e`, its timing corrected in `d0eaf766`): the user chose the first piece's projection over the charge alone, which counts node slots and runs 5 to 25% over the encoded bytes. Item 377 stays open: such a row is still refused, now for one step's work."
+      details: "Since Resolved #374 an archived partition is refused before it is read. Applied 2026-11-28 (`57bc024e`, its timing corrected in `d0eaf766`): the user chose the first piece's projection over the charge alone, which counts node slots and runs 5 to 25% over the encoded bytes. ~~Item 377 stays open: such a row is still refused, now for one step's work.~~ Item 377 is resolved since (2026-12-04): the projection counts the parts once, so it refuses only a partition past the whole budget."
     acceptance:
       - unit: { text: "A partition's first piece projects what its page will hold of it, by that piece's own bytes over its own count, with an overlay's archive read and its copy beside it", test: "shoal-core/src/server/tables/walk.rs::draws_tests::a_first_piece_projects_its_partitions_hold", status: met }
       - integration: { text: "A resident sorted partition the scan budget cannot hold is refused `ResponseTooLarge` by its key after one encode step an ask, never encoded whole first", test: "shoal/tests/scan_edges.rs::a_resident_partition_past_the_budget_is_refused_at_its_first_step", status: met }
@@ -562,7 +562,7 @@ nodes:
     description:
       why: "A fold over a sorted partition with fragments holds every record of it until its last piece is made, so its page draws about twice the partition's bytes and a large one is refused."
       what: "A fold reads its base a record at a time and gives each record's room back once it has read past it, holding only the fragments to the end, so its page draws its bytes and one record's room."
-      details: "A split page held no more than its work bound but twice it, and a whole tablet's walk as a scan or a partition within its page paid twice the partition. The overlay fold under a resident partition lets its records go too, since the fold is shared, but keeps its draws and O163's projection, which stay item 377's (the user's choice, 2026-11-29)."
+      details: "A split page held no more than its work bound but twice it, and a whole tablet's walk as a scan or a partition within its page paid twice the partition. The overlay fold under a resident partition lets its records go too, since the fold is shared, but ~~keeps~~ kept its draws and O163's projection, which ~~stay~~ stayed item 377's (the user's choice, 2026-11-29), until item 377's fix gave it the same room (2026-12-04)."
     acceptance:
       - unit: { text: "A fold's room gives each record's read back once the fold has passed it, covers each piece it makes past the room drawn ahead, and gives the rest back at its end", test: "shoal-core/src/server/tables/walk.rs::draws_tests::a_fold_room_gives_each_record_back_as_it_passes_it", status: met }
       - integration: { text: "A partition with a fragment over its base, past half the scan budget, is walked whole as a scan's page and served, its budget's peak at most its read and one record's room", test: "shoal/tests/scan_edges.rs::a_partition_with_a_fragment_over_it_is_held_about_once", status: met }
@@ -699,10 +699,68 @@ nodes:
       details: "Found by O172's workspace run (2026-11-30). Not O172's code, since `Note` is an unsorted table that no page cuts."
   - id: "I377"
     title: "Item 377: a resident row past half the scan budget refused"
-    docs: ["../../../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name"]
+    status: done
+    docs: ["../../../appendix/resolved/resident-row-held-once.md"]
     description:
       why: "A page holds a resident or overlaid row about twice, so a row past half the scan budget is refused `ResponseTooLarge` and ends its table's scan, though its node admitted the row."
-      what: "A resident row's steps and an overlay's fold hold the row once, as an archived row is held, so any row a node admits fits a page alone."
+      what: "A row past a step's bytes is never copied by a page's fold, handed out where its step wrote it or its read put it, and every other part and record is let go as the fold passes it, so any row a node admits fits a page alone."
+      details: "Decided with the user (2026-12-04): all the way, any row a node admits fits a page alone, measured in process as O168 was, a lab A/B only if the timing showed a cost (none did). A step takes a row past its bytes alone; the fold hands such a row out where it lies, a part's or a base record's, and lets every other part go as it passes it; an overlay draws its read and a record's room; O163's projection counts the parts once; a split overlaid page sets aside a lone first step its window does not reach and lets go of parts' rows past its cut. Still open: a lone row in a fragment is folded, and a partition spread past its records' count has records past the bound of many rows, drawn as made."
+    acceptance:
+      - unit: { text: "A piece ends before a row past its bytes unless the row is its first, so such a row is taken alone", test: "shoal-core/src/server/tables/partitions.rs::tests::a_row_past_a_pieces_bytes_is_taken_alone", status: met }
+      - unit: { text: "A fold's room gives each part back as the fold passes it and keeps what it hands out as it lies, a part's or a record's", test: "shoal-core/src/server/tables/walk.rs::draws_tests::a_fold_room_gives_each_part_back_and_keeps_what_it_hands_out", status: met }
+      - integration: { text: "A resident sorted row past half the scan budget, among small rows with a tombstone beside it, is served on a whole page, its peak within its page's bytes and a step's room", test: "shoal/tests/scan_edges.rs::a_resident_row_past_half_the_budget_is_served", status: met }
+      - integration: { text: "An overlaid row past half the scan budget, an archived row under new rows or a new row over archived ones, is served, its peak within its page's bytes and a record's room", test: "shoal/tests/scan_edges.rs::an_overlaid_row_past_half_the_budget_is_served", status: met }
+      - integration: { text: "A resident unsorted row past half the scan budget is served, held once", test: "shoal/tests/scan_edges.rs::an_unsorted_resident_row_past_half_the_budget_is_served", status: met }
+      - integration: { text: "A sorted row past half the scan budget is served on a client's split pages, resident, archived under new rows and new over its archive, every row once with the value written last", test: "shoal/tests/scan_pages.rs::a_row_past_half_the_budget_is_served_on_split_pages", status: met }
+      - integration: { text: "Every walk of a partition holding a lone row past a step, resident, archived, under new rows, hidden by a newer row and after a merge, hands out the rows a get reads, each lone row a piece of its own", test: "shoal/tests/bounded_records.rs::every_walk_of_a_lone_row_past_a_step_hands_out_what_a_get_reads", status: met }
+      - integration: { text: "A resident partition or an overlay past the whole scan budget is still refused by name, after one encode step or before its archive is read (O163)", test: "shoal/tests/scan_edges.rs::a_resident_partition_past_the_budget_is_refused_at_its_first_step", status: met }
+      - integration: { text: "A resident partition past half the scan budget, the old 1.5 MiB case under 2 MiB, is served, held about once", test: "shoal/tests/scan_edges.rs::a_resident_partition_past_half_the_budget_is_served", status: met }
+      - perf: { text: "A page of a partition holding a lone row of 16 MiB draws at most 1.1 times its bytes, resident, under new rows, new over its archive or under a fragment (row-draw-x), and a page of one with none is no slower, its rounds' ranges overlapping (plain-page-ms, overlaid-page-ms)", metric: row-draw-x, at-most: 1.1 }
+    performance:
+      labels: ["e3d60152", "I377"]
+      note: "`scan_edges`' `what_a_lone_row_draws` in release, in process on europa (2026-12-04): a partition of 4,096 kibibyte rows alone on a node of one shard off cores 0 to 7, a scan budget of 256 MiB, walked whole five times, with and without a lone row of 16 MiB; the release test binaries of e3d60152 and of the fix, each one codegen unit, ABBA twice. A peak is a count of bytes and repeated to the byte; a time is the median of four rounds, each the median of five pages, with the rounds' range. Placements: 1 resident, 2 archived under new rows, 3 new over its archive (with no lone row: archived, nothing over it), 4 under a fragment. Records in `shoal-spike-scan/results/i377/`."
+      metrics:
+        - name: "A page's peak draw over its partition's bytes, a lone row of 16 MiB among the rows"
+          key: row-draw-x
+          better: lower
+          x: "placement"
+          points: [[1, 2.0, 1.003], [2, 2.0, 1.049], [3, 2.0, 1.049], [4, 1.797, 1.05]]
+        - name: "The same with no lone row"
+          key: plain-draw-x
+          better: lower
+          x: "placement"
+          points: [[1, 2.0, 1.014], [2, 1.999, 1.236], [3, 1.001, 1.001], [4, 1.24, 1.24]]
+        - name: "A resident partition's page with a lone row, ms"
+          key: lone-row-page-ms
+          unit: ms
+          better: lower
+          before: [16.9, 16.5, 17.7]
+          after: [3.9, 3.7, 4.0]
+        - name: "A resident partition's page with none, ms"
+          key: plain-page-ms
+          unit: ms
+          better: lower
+          before: [2.7, 2.6, 2.8]
+          after: [2.8, 2.5, 2.8]
+        - name: "A partition under new rows, its page with none, ms"
+          key: overlaid-page-ms
+          unit: ms
+          better: lower
+          before: [22.1, 21.5, 23.0]
+          after: [22.3, 22.1, 22.4]
+        - name: "A resident page's merge cpu with a lone row, ms"
+          key: lone-row-merge-cpu-ms
+          unit: ms
+          better: lower
+          before: [11.94, 9.53, 14.25]
+          after: [1.32, 1.31, 1.36]
+  - id: "I481"
+    title: "Item 481: a lone row in a fragment held twice"
+    docs: ["../../../appendix/known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page"]
+    description:
+      why: "A fragment is held to its fold's end and its rows written again into the page's pieces, so a row past a step's bytes in a fragment is held twice and, past half the scan budget, refused `ResponseTooLarge`."
+      what: "A fragment of one live row past a step's bytes is handed out where it lies, as a base record's lone row is, so its page holds it once."
+      details: "Found by I377's fix (2026-12-04), by reading the source; not reproduced. Fix direction: the fold knows each fragment's rows; a fragment of one row whose key no newer fragment and no part holds needs no copy. A fragment of many rows cannot be cut out of its record."
   - id: "I378"
     title: "Item 378: a row past its node's body bound refusable"
     docs: ["../../../appendix/known-issues.md#378-a-row-past-its-nodes-request-body-bound-can-still-be-refused-by-a-scan"]

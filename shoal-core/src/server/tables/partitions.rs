@@ -769,6 +769,17 @@ impl<P, B: StableBytes> ValidatedArchive<P, B> {
         self.raw.clone()
     }
 
+    /// Give up the validated bytes themselves, which a walk's fold hands out where they lie rather
+    /// than reading them again
+    /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md))
+    ///
+    /// Taking them consumes the archive, so no unchecked read of them is left behind to outlive the
+    /// argument in [`Self::archived`].
+    pub fn into_raw(self) -> B {
+        // the bytes validation saw, moved out whole
+        self.raw
+    }
+
     /// Another handle to the same validated bytes as a walk's record, keeping that they validated as
     /// `P`'s archived type, so no look a walk takes at them validates them again
     /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
@@ -1600,6 +1611,7 @@ impl<'a, T: ShoalSortedTable> PieceRef<'a, T> {
         self.rows
     }
 
+
     /// Its size, counted as a copy of its rows is, which its bytes are set beside (O163)
     #[must_use]
     pub fn size(&self) -> usize {
@@ -1802,7 +1814,9 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     /// ~~What an encode step copies on its loop.~~ Since
     /// [O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
     /// a step takes [`piece_ref`](Self::piece_ref)'s rows where they lie, and this copy is kept for the
-    /// tests that hold a borrowed piece to the bytes it makes.
+    /// tests that hold a borrowed piece to the bytes it makes. It is cut as `piece_ref` cuts one: a row
+    /// whose own count reaches the piece's bytes is taken alone
+    /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)).
     ///
     /// Returns the piece, and whether rows lie past it.
     ///
@@ -1831,9 +1845,22 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         let mut counted = 0usize;
         let mut heap = 0usize;
         let mut tombstones = 0usize;
+        let mut ended_before = false;
         for (sort, row) in rows.by_ref() {
             if let Some(nanos) = slowed {
                 crate::server::faults::slow_piece_row(nanos);
+            }
+            // a row past the piece's bytes on its own, counted where it lies as `piece_ref` counts it, is
+            // taken alone, the piece ending before it unless it is the piece's first (item 377)
+            let lying = slot
+                + Self::key_heap(sort)
+                + match row {
+                    MaybeRow::Row(row) => Self::row_heap(row),
+                    MaybeRow::Tombstone => 0,
+                };
+            if !taken.is_empty() && lying >= bytes {
+                ended_before = true;
+                break;
             }
             // the row copied, then counted by its copy's heap
             let sort = sort.clone();
@@ -1861,8 +1888,8 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
                 break;
             }
         }
-        // whether any row is left for the next piece
-        let more = rows.next().is_some();
+        // whether any row is left for the next piece, the one it ended before among them
+        let more = ended_before || rows.next().is_some();
         // its size counted as `recounted` counts it, from the heap its copies hold and its nodes
         let size = heap + Self::nodes(taken.len()) * Self::NODE_BYTES;
         let piece = SortedPartition {
@@ -1886,6 +1913,11 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     /// it counts for a row holding no spare capacity, as every row a write decoded holds. The cut is
     /// [`piece`](Self::piece)'s: its bytes, its rows, and its deadline, the clock read every
     /// [`PIECE_CLOCK_ROWS`] rows; the piece's serialization follows its cut.
+    ///
+    /// A row whose own count reaches the piece's bytes is taken alone: a piece ends before it unless
+    /// it is the piece's first row. A lone live row's piece is what a page's fold hands out where it
+    /// lies, never deserialized and written again, so its page holds the row once
+    /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)).
     ///
     /// Returns the piece, and whether any row is left past it.
     ///
@@ -1915,6 +1947,7 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         let mut counted = 0usize;
         let mut heap = 0usize;
         let mut last = None;
+        let mut ended_before = false;
         for (sort, row) in range.by_ref() {
             if let Some(nanos) = slowed {
                 crate::server::faults::slow_piece_row(nanos);
@@ -1925,6 +1958,12 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
                 MaybeRow::Row(row) => Self::row_heap(row),
                 MaybeRow::Tombstone => 0,
             };
+            // a row past the piece's bytes on its own is taken alone, the piece ending before it
+            // unless it is the piece's first (item 377)
+            if taken > 0 && slot + key_heap + row_heap >= bytes {
+                ended_before = true;
+                break;
+            }
             heap += key_heap + row_heap;
             counted += slot + key_heap + row_heap;
             taken += 1;
@@ -1938,8 +1977,8 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
                 break;
             }
         }
-        // whether any row is left for the next piece
-        let more = range.next().is_some();
+        // whether any row is left for the next piece, the one it ended before among them
+        let more = ended_before || range.next().is_some();
         // its size counted as `recounted` counts a copy of it, from its rows' heap and its nodes
         let size = heap + Self::nodes(taken) * Self::NODE_BYTES;
         let piece = PieceRef {
@@ -4346,6 +4385,52 @@ mod tests {
         let copied: crate::shared::partitions::SortedPartitionLayout<String, TestRow> =
             rkyv::deserialize::<_, rkyv::rancor::Error>(copied).expect("a copied piece reads back");
         assert_eq!(format!("{:?}", read.rows), format!("{:?}", copied.rows));
+    }
+
+    /// A row whose own count reaches a piece's bytes is taken alone: a piece ends before it unless it
+    /// is the piece's first row, the borrowed piece and its copy alike, each archiving to the same bytes
+    /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md))
+    #[test]
+    fn a_row_past_a_pieces_bytes_is_taken_alone() {
+        // ten small rows over an archive, the sixth past a piece's bytes on its own
+        let mut partition = SortedPartition::<TestRow>::new(3);
+        for at in 0..10 {
+            partition.insert(TestRow::new(&format!("{at:02}")));
+        }
+        let mut big = TestRow::new("05");
+        big.data = "x".repeat(8_192);
+        partition.insert(big);
+        partition.check_disk = true;
+        let bytes = 4_096;
+        let four = "04".to_owned();
+        let five = "05".to_owned();
+        // the first piece takes the five small rows before it and ends before it, short of its bytes
+        let (first, more) = partition.piece_ref(None, bytes, 100, None);
+        assert_eq!((first.rows(), more), (5, true));
+        assert_eq!(first.last(), Some(&four));
+        // the next takes it alone
+        let (alone, more) = partition.piece_ref(Some(&four), bytes, 100, None);
+        assert_eq!((alone.rows(), more), (1, true));
+        assert_eq!(alone.last(), Some(&five));
+        // and the rest after it as before
+        let (rest, more) = partition.piece_ref(Some(&five), bytes, 100, None);
+        assert_eq!((rest.rows(), more), (4, false));
+        // the copy cuts the same pieces, and each borrowed piece archives to its copy's bytes
+        crate::server::tables::walk::StepSerializer::with(|step| {
+            for (after, piece) in [(None, &first), (Some(&four), &alone), (Some(&five), &rest)] {
+                let (copy, _) = partition.piece(after, bytes, 100, None);
+                assert_eq!(copy.rows.len(), piece.rows(), "after {after:?}");
+                let written = step.serialize(piece, piece.size()).expect("a borrowed piece archives");
+                let expected = RkyvSupport::serialize(&copy).expect("a copied piece archives");
+                assert_eq!(written.as_slice(), expected.as_slice(), "after {after:?}");
+            }
+        });
+        // a row past the bytes that is a piece's first is taken as every first row is
+        let (only, more) = partition.piece_ref(Some(&four), 1, 100, None);
+        assert_eq!((only.rows(), more), (1, true));
+        // and rows that reach the bytes together are taken together, as before
+        let (several, _) = partition.piece_ref(None, 300, 100, None);
+        assert!(several.rows() > 1, "{} rows", several.rows());
     }
 
     /// Build an update for one row of our test partition

@@ -130,10 +130,11 @@ says it does until M24 splits such a partition or does not.
   is refused for size once M24 lands. Until then a partition past half the budget ends its scan by name,
   ~~archived or resident~~ and since F134 an archived one only past the whole budget. The floor is built
   (2026-11-08, [F135](../../features/scan-budget-floor.md)): a node's scan budget is never less than its
-  request body bound and a row's slack, so an archived row it admits always fits a page alone. A resident or
-  overlaid row past half the budget is still refused
-  ([item 377](../known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)),
-  and so is a sorted partition of many rows past the whole budget until M24 splits it. Since
+  request body bound and a row's slack, so an archived row it admits always fits a page alone. ~~A resident or
+  overlaid row past half the budget is still refused (item 377)~~ A resident or overlaid row is held once too since
+  [Resolved #377](resident-row-held-once.md) (2026-12-04), so it fits a page alone as well,
+  and ~~so is~~ a sorted partition of many rows past the whole budget is still refused on a page that hands it out
+  whole until M24 splits it. Since
   [O163](../optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused)
   (2026-11-28) a planned one is judged after its first encode step by what that piece projects, and an overlay's
   archive before it is read, so neither is encoded whole or read first.

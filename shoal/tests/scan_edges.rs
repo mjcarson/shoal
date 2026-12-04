@@ -17,7 +17,11 @@
 //! before its archive is read, and three rows here hold that and its timing. Since
 //! [O168](../../docs/src/appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
 //! a partition with a fragment over its base is held about once too, its fold giving each record of
-//! the base back once it has read past it, and a row and a measurement here hold that.
+//! the base back once it has read past it, and a row and a measurement here hold that. Since
+//! [item 377](../../docs/src/appendix/resolved/resident-row-held-once.md) a resident or overlaid row past
+//! half the budget is held once, never copied by its page's fold, and a resident partition about once,
+//! its fold letting each step's part go as it passes it: four rows and a measurement here hold that, and
+//! O163's rows hold partitions past the whole budget.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -238,7 +242,19 @@ async fn delete_all(client: &Shoal<EdgeDbClient>, groups: &[u64], rows: u64) -> 
 /// * `tablet` - The tablet
 /// * `after` - The cursor, none for the tablet's first page
 fn scan_page(pool: &ShoalPool<EdgeDb>, tablet: u16, after: Option<u64>) -> Result<WalkPage, WalkRefusal> {
-    let mut ask = WalkAsk::tablet(TableId::of("Wide"), tablet).as_scan();
+    scan_page_of(pool, "Wide", tablet, after)
+}
+
+/// Ask one page of a scan of a tablet of a named table, after a cursor
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `table` - The table's name
+/// * `tablet` - The tablet
+/// * `after` - The cursor, none for the tablet's first page
+fn scan_page_of(pool: &ShoalPool<EdgeDb>, table: &str, tablet: u16, after: Option<u64>) -> Result<WalkPage, WalkRefusal> {
+    let mut ask = WalkAsk::tablet(TableId::of(table), tablet).as_scan();
     ask.after = after;
     pool.walk(ask).expect("the node took the page")
 }
@@ -343,13 +359,14 @@ async fn a_partition_no_scan_budget_holds_is_refused_by_name() -> Result<(), Tes
         assert!(refusal.msg.contains(&format!("{:016x}", key_of(large[0]))), "{refusal:?}");
         assert!(started.elapsed() < Duration::from_millis(250), "the refusal waited {:?}", started.elapsed());
     }
-    // a resident partition of about 1.5 MiB, written after the start and kept in its log, is refused
-    // so too, its steps' parts and its fold's pieces past the budget together
+    // a resident partition of about 2.5 MiB, written after the start and kept in its log, is refused
+    // so too, its steps' parts past the budget alone; ~~one of 1.5 MiB, its parts and its fold's pieces
+    // past the budget together~~, which its page holds about once since item 377
     let (resident_tablet, resident) = (2..)
         .map(|from| groups_in_one_tablet(from, 1))
         .find(|(tablet, _)| *tablet != large_tablet && *tablet != small_tablet)
         .expect("a third tablet");
-    let rows: Vec<Wide> = (0..1_500).map(|seq| wide(resident[0], seq)).collect();
+    let rows: Vec<Wide> = (0..2_500).map(|seq| wide(resident[0], seq)).collect();
     insert_all(&client, &rows).await?;
     let (refusal, sheds) = scan_tablet(&pool, resident_tablet, Duration::from_secs(2)).expect_err("a resident partition past the budget was handed out");
     assert_eq!(refusal.code, ErrorCode::ResponseTooLarge, "{refusal:?} after {sheds} sheds");
@@ -1058,19 +1075,22 @@ fn paced_bytes(pool: &ShoalPool<EdgeDb>) -> u64 {
 /// first encode step, at every ask, never encoded whole first
 /// ([O163](../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
 ///
-/// A page holds a resident partition's steps' parts and, at their end, the pieces its fold makes beside
-/// them, about twice the partition. Judged only at the fold's draw, a partition past half the budget
-/// was encoded whole, a step of its loop's second inbox for each 64 KiB of it, before each refusal:
-/// about two dozen steps an ask here, and X19 measured 226 ms of them for 15 MiB on europa.
+/// ~~A page holds a resident partition's steps' parts and, at their end, the pieces its fold makes beside
+/// them, about twice the partition.~~ A page holds a resident partition's steps' parts about once since
+/// [item 377](../../docs/src/appendix/resolved/resident-row-held-once.md), its fold letting each go as
+/// it passes it. Judged only at the fold's draw, a partition past the budget was encoded whole, a step
+/// of its loop's second inbox for each 64 KiB of it, before each refusal: about two dozen steps an ask
+/// here, and X19 measured 226 ms of them for 15 MiB on europa.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resident_partition_past_the_budget_is_refused_at_its_first_step() -> Result<(), TestError> {
     let _turn = turn();
     let temp_dir = utils::test_dir();
     let conf = conf(&temp_dir);
-    // a partition of about 1.5 MiB, written after the start and kept in its log, alone in its tablet
+    // a partition of about 2.5 MiB, past the budget of 2 MiB alone, written after the start and kept in
+    // its log, alone in its tablet
     let (tablet, groups) = groups_in_one_tablet(0, 1);
     let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
-    let rows: Vec<Wide> = (0..1_500).map(|seq| wide(groups[0], seq)).collect();
+    let rows: Vec<Wide> = (0..2_500).map(|seq| wide(groups[0], seq)).collect();
     insert_all(&client, &rows).await?;
     // refused by name at each ask, one encode step of it each time
     for ask in 0..3 {
@@ -1092,30 +1112,33 @@ async fn a_resident_partition_past_the_budget_is_refused_at_its_first_step() -> 
     Ok(())
 }
 
-/// An overlay whose archive and the pieces its fold makes cannot fit the node's scan budget beside its
-/// read is refused before its archive is read
+/// An overlay whose archive's read and the room its fold makes pieces in cannot fit the node's scan
+/// budget is refused before its archive is read
 /// ([O163](../../docs/src/appendix/optimizations.md#o163-a-partition-the-scan-budget-cannot-hold-is-read-or-encoded-before-it-is-refused))
 ///
-/// An overlay's page holds its archive's read and, once the fold begins, the fold's copy of it and of
-/// the overlay's rows beside them. The read was drawn alone, which the budget held, and read whole,
-/// and only the fold's draw was refused: X19 measured 259 ms of it for an overlaid 17 MiB partition.
+/// An overlay's page holds its archive's read and, once the fold begins, the pieces it makes beside
+/// it. The read was drawn alone, which the budget held, and read whole, and only the fold's draw was
+/// refused: X19 measured 259 ms of it for an overlaid 17 MiB partition. ~~Its read fit the budget alone
+/// and beside the fold's copy of it did not~~; since
+/// [item 377](../../docs/src/appendix/resolved/resident-row-held-once.md) the fold makes its pieces in
+/// a record's room, so the partition here is past the budget by its read.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_overlay_past_the_budget_is_refused_before_its_archive_is_read() -> Result<(), TestError> {
     let _turn = turn();
     let temp_dir = utils::test_dir();
     let conf = conf(&temp_dir);
-    // a partition of about 1.2 MiB, archived before a start, alone in its tablet: its read fits the
-    // budget of 2 MiB alone, and beside the fold's copy of it does not
+    // a partition of about 2.1 MiB, archived before a start, alone in its tablet: its read is past the
+    // budget of 2 MiB
     let (tablet, groups) = groups_in_one_tablet(0, 1);
     let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
-    let rows: Vec<Wide> = (0..1_150).map(|seq| wide(groups[0], seq)).collect();
+    let rows: Vec<Wide> = (0..2_100).map(|seq| wide(groups[0], seq)).collect();
     insert_all(&client, &rows).await?;
     pool.exit()?;
     drop(client);
     let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
     until_evicted(&pool, &[tablet]);
     // a few rows written over it since, an overlay of its archive
-    let rows: Vec<Wide> = (1_150..1_158).map(|seq| wide(groups[0], seq)).collect();
+    let rows: Vec<Wide> = (2_100..2_108).map(|seq| wide(groups[0], seq)).collect();
     insert_all(&client, &rows).await?;
     // refused by name, its archive never paced for a read
     let before = paced_bytes(&pool);
@@ -1142,7 +1165,7 @@ async fn a_resident_partition_the_budget_holds_is_served_whole() -> Result<(), T
     let _turn = turn();
     let temp_dir = utils::test_dir();
     let conf = conf(&temp_dir);
-    // a partition of about 0.75 MiB, written after the start: twice it fits a budget of 2 MiB
+    // a partition of about 0.75 MiB, written after the start: even twice it fits a budget of 2 MiB
     let (tablet, groups) = groups_in_one_tablet(0, 1);
     let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
     let rows: Vec<Wide> = (0..750).map(|seq| wide(groups[0], seq)).collect();
@@ -1162,6 +1185,398 @@ async fn a_resident_partition_the_budget_holds_is_served_whole() -> Result<(), T
     assert_eq!(budget.used(), 0);
     drop(client);
     pool.exit()?;
+    Ok(())
+}
+
+/// The largest frame the rows past half a scan budget are written under: a bundle of one such row
+/// fits it, and the floor it sets the scan budget at, its bound and a row's slack, stays under
+/// [`LONE_SCAN_MEMORY`] (F135)
+const LONE_FRAME_BYTES: u32 = 2 << 20;
+
+/// The scan budget a row past half of it is walked under
+const LONE_SCAN_MEMORY: usize = 3 << 20;
+
+/// A row's body past half [`LONE_SCAN_MEMORY`], whose bundle fits [`LONE_FRAME_BYTES`]
+const LONE_BODY_BYTES: usize = 1_800_000;
+
+/// The room a page holds beside a partition with a row past half its budget once it holds that row
+/// once: a step's draw, the pieces made of the small rows around the row before their parts are let
+/// go, and an overlay's record of them and a step's slack; never the row's copy
+/// ([item 377](../../docs/src/appendix/resolved/resident-row-held-once.md))
+const LONE_ROOM: u64 = 512 << 10;
+
+/// A node's conf for the rows past half its scan budget: [`conf`]'s, at [`LONE_FRAME_BYTES`] and
+/// [`LONE_SCAN_MEMORY`]
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage
+fn lone_conf(temp_dir: &tempfile::TempDir) -> Conf {
+    let mut conf = conf(temp_dir);
+    conf.resources.scan_memory = Some(LONE_SCAN_MEMORY);
+    conf.networking.max_frame_bytes = LONE_FRAME_BYTES;
+    conf
+}
+
+/// A row of a group past half [`LONE_SCAN_MEMORY`], which is written in a bundle of its own
+///
+/// # Arguments
+///
+/// * `group` - Its partition
+/// * `seq` - Its place in the partition
+fn lone(group: u64, seq: u64) -> Wide {
+    Wide {
+        group,
+        seq: format!("{seq:06}"),
+        body: "L".repeat(LONE_BODY_BYTES),
+    }
+}
+
+/// Delete some rows of a group through the client
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `group` - The group
+/// * `seqs` - The rows' places in it
+async fn delete_rows(client: &Shoal<EdgeDbClient>, group: u64, seqs: &[u64]) -> Result<(), TestError> {
+    let mut bundle = client.query();
+    for seq in seqs {
+        bundle = bundle.add(WideDelete::new(group, format!("{seq:06}")));
+    }
+    let mut answers = client.send(bundle).await?;
+    while let Some(answer) = answers.next().await? {
+        assert!(answer.error().is_none(), "a delete failed");
+    }
+    Ok(())
+}
+
+/// One page of a scan of a tablet of a table, which a row past half the budget must not be refused on
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `table` - The table's name
+/// * `tablet` - The tablet
+/// * `case` - What the page holds, for a refusal's message
+fn served(pool: &ShoalPool<EdgeDb>, table: &str, tablet: u16, case: &str) -> Result<WalkPage, TestError> {
+    scan_page_of(pool, table, tablet, None).map_err(|refusal| {
+        TestError::from(std::io::Error::other(format!(
+            "{case}, which its node admitted, was refused by its scan: {refusal:?}"
+        )))
+    })
+}
+
+/// A resident sorted row past half its node's scan budget is handed out whole on a scan's page, among
+/// small rows and beside a deleted one, its page holding it once
+/// ([item 377](../../docs/src/appendix/resolved/resident-row-held-once.md))
+///
+/// A page held a resident partition's steps' parts and, beside them, the pieces its fold wrote them
+/// again into: about twice the row. Past half the budget it was refused `ResponseTooLarge` by name,
+/// though its node admitted it, and its table's scan ended there. A step takes such a row alone now,
+/// and the fold hands that piece out where its step wrote it, letting every other part go as it passes
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resident_row_past_half_the_budget_is_served() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(lone_conf(&temp_dir)).await?;
+    // a hundred kibibyte rows at even places, the row past half the budget at an odd one among them,
+    // and one small row deleted, all written after the start and kept in its log
+    let rows: Vec<Wide> = (0..100).map(|at| wide(groups[0], at * 2)).collect();
+    insert_all(&client, &rows).await?;
+    insert_all(&client, &[lone(groups[0], 101)]).await?;
+    delete_rows(&client, groups[0], &[20]).await?;
+    // handed out whole, every live row, never refused for its size
+    let page = served(&pool, "Wide", tablet, "a resident row past half the budget")?;
+    assert_eq!(page.partitions.len(), 1, "the page did not hand out the row's partition");
+    assert_eq!(page.partitions[0].rows, 100);
+    // its page held the row once, its bytes and the room its steps and pieces take
+    let budget = pool.scan_budget();
+    let bound = page.bytes + LONE_ROOM;
+    eprintln!("resident: {} bytes, peak {} of {}", page.bytes, budget.peak(), budget.limit());
+    assert!(budget.peak() <= bound, "the page drew {} for {} bytes, past {bound}", budget.peak(), page.bytes);
+    drop(page);
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A sorted row past half its node's scan budget under an overlay is handed out on a scan's page,
+/// held once: an archived row with new rows written over its partition since, and a new row written
+/// over an archived partition of small rows
+/// ([item 377](../../docs/src/appendix/resolved/resident-row-held-once.md))
+///
+/// An overlay's page drew its archive's read and a copy of the archive and of the new rows beside it,
+/// so a row past half the budget, archived or new, was refused by name before its archive was read. The
+/// fold hands such a row out where it lies now, its record's or its step's, and the page draws its
+/// read beside the room for a record of the small rows' pieces.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlaid_row_past_half_the_budget_is_served() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = lone_conf(&temp_dir);
+    // two partitions of a hundred kibibyte rows at even places, each alone in its tablet, the first
+    // holding the row past half the budget too, all archived by a start and evicted
+    let (under_tablet, under) = groups_in_one_tablet(0, 1);
+    let (over_tablet, over) = (1..)
+        .map(|from| groups_in_one_tablet(from, 1))
+        .find(|(tablet, _)| *tablet != under_tablet)
+        .expect("another tablet");
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = [under[0], over[0]]
+        .iter()
+        .flat_map(|group| (0..100).map(move |at| wide(*group, at * 2)))
+        .collect();
+    insert_all(&client, &rows).await?;
+    insert_all(&client, &[lone(under[0], 101)]).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[under_tablet, over_tablet]);
+    // two small rows written over the first since, either side of its archived row; and the row past
+    // half the budget written over the second's archive
+    insert_all(&client, &[wide(under[0], 51), wide(under[0], 151)]).await?;
+    insert_all(&client, &[lone(over[0], 101)]).await?;
+    // each handed out whole, every row, never refused for its size
+    let mut largest = 0;
+    for (tablet, rows, case) in [
+        (under_tablet, 103, "an archived row past half the budget under new rows"),
+        (over_tablet, 101, "a new row past half the budget over archived rows"),
+    ] {
+        let page = served(&pool, "Wide", tablet, case)?;
+        assert_eq!(page.partitions.len(), 1, "{case}");
+        assert_eq!(page.partitions[0].rows, rows, "{case}");
+        largest = largest.max(page.bytes);
+    }
+    // neither page held its row twice, its read or its step's beside a copy
+    let budget = pool.scan_budget();
+    let bound = largest + LONE_ROOM;
+    eprintln!("overlaid: largest {largest} bytes, peak {} of {}", budget.peak(), budget.limit());
+    assert!(budget.peak() <= bound, "a page drew {} for at most {largest} bytes, past {bound}", budget.peak());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A resident unsorted row past half its node's scan budget is handed out on a scan's page, held once
+/// ([item 377](../../docs/src/appendix/resolved/resident-row-held-once.md))
+///
+/// An unsorted partition is one row, which an encode step takes whole and its page hands out where
+/// the step wrote it; this holds it to that, as item 377 holds a sorted row to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsorted_resident_row_past_half_the_budget_is_served() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(lone_conf(&temp_dir)).await?;
+    // one row past half the budget, written after the start and kept in its log
+    let cell = Cell {
+        id: 7,
+        body: "C".repeat(LONE_BODY_BYTES),
+    };
+    let tablet = u16::try_from(tablet_of(cell.get_partition_key())).expect("a tablet is twelve bits");
+    let mut answers = client.send(client.query().add(cell)).await?;
+    while let Some(answer) = answers.next().await? {
+        assert!(answer.error().is_none(), "a write failed");
+    }
+    // handed out whole, held once
+    let page = served(&pool, "Cell", tablet, "a resident unsorted row past half the budget")?;
+    assert_eq!(page.partitions.len(), 1, "the page did not hand out the row");
+    assert_eq!(page.partitions[0].rows, 1);
+    let budget = pool.scan_budget();
+    let bound = page.bytes + LONE_ROOM;
+    eprintln!("unsorted: {} bytes, peak {} of {}", page.bytes, budget.peak(), budget.limit());
+    assert!(budget.peak() <= bound, "the page drew {} for {} bytes, past {bound}", budget.peak(), page.bytes);
+    drop(page);
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A resident sorted partition past half its node's scan budget, which its page held about twice and
+/// refused by name, is handed out whole, held about once
+/// ([item 377](../../docs/src/appendix/resolved/resident-row-held-once.md))
+///
+/// The partition [`a_resident_partition_past_the_budget_is_refused_at_its_first_step`] refused at 1.5
+/// MiB under 2 MiB: its fold lets each of its steps' parts go as it passes it now, so its page holds the
+/// parts once and the pieces made since the last part it let go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resident_partition_past_half_the_budget_is_served() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    // a partition of about 1.5 MiB, written after the start and kept in its log, alone in its tablet
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    let rows: Vec<Wide> = (0..1_500).map(|seq| wide(groups[0], seq)).collect();
+    insert_all(&client, &rows).await?;
+    // handed out whole, every row
+    let page = served(&pool, "Wide", tablet, "a resident partition past half the budget")?;
+    assert_eq!(page.partitions.len(), 1, "the page did not hand out the partition");
+    assert_eq!(page.partitions[0].rows, 1_500);
+    // its page held its parts once, beside the pieces made of a part or two
+    let budget = pool.scan_budget();
+    let bound = page.bytes + LONE_ROOM;
+    eprintln!("resident partition: {} bytes, peak {} of {}", page.bytes, budget.peak(), budget.limit());
+    assert!(budget.peak() <= bound, "the page drew {} for {} bytes, past {bound}", budget.peak(), page.bytes);
+    drop(page);
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// What a measured case writes: its rows and their placement, resident or under an archive
+#[derive(Debug, Clone, Copy)]
+enum LoneCase {
+    /// Every row written after the start, kept in its log
+    Resident,
+    /// Every row archived by a start, a few small rows written over it since
+    Overlaid,
+    /// The small rows archived by a start, the lone row written over them since
+    NewOver,
+    /// Every row archived by a start, a few small rows over its base merged as a fragment by the next
+    UnderFragment,
+}
+
+/// One partition of 4,096 kibibyte rows at even places, alone in its tablet on a node of its own, with
+/// a row of `lone` bytes at an odd place among them if asked, placed as its case says; then a start
+/// that reads it as that case reads it
+///
+/// Returns the node, its client, the tablet and the partition's live rows.
+///
+/// # Arguments
+///
+/// * `conf` - The node's conf
+/// * `case` - Where the rows lie
+/// * `lone` - The lone row's body, none for none
+async fn lone_partition(
+    conf: &Conf,
+    case: LoneCase,
+    lone: Option<usize>,
+) -> Result<(Shoal<EdgeDbClient>, ShoalPool<EdgeDb>, u16, u64), TestError> {
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let group = groups[0];
+    let small: Vec<Wide> = (0..4_096).map(|at| wide(group, at * 2)).collect();
+    let big = lone.map(|bytes| Wide {
+        group,
+        // at an odd place no small row written over the partition takes, which lie 512 apart
+        seq: format!("{:06}", 4_099),
+        body: "L".repeat(bytes),
+    });
+    let over: Vec<Wide> = (0..16).map(|at| wide(group, at * 512 + 1)).collect();
+    let mut live = 4_096 + u64::from(big.is_some());
+    let (mut client, mut pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    insert_all(&client, &small).await?;
+    // a lone row written with the small rows, unless it is written over their archive
+    if let (Some(big), false) = (&big, matches!(case, LoneCase::NewOver)) {
+        insert_all(&client, std::slice::from_ref(big)).await?;
+    }
+    if !matches!(case, LoneCase::Resident) {
+        // archived by a start and evicted
+        pool.exit()?;
+        drop(client);
+        (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+        match case {
+            LoneCase::Overlaid => {
+                until_evicted(&pool, &[tablet]);
+                insert_all(&client, &over).await?;
+                live += 16;
+            }
+            LoneCase::NewOver => {
+                until_evicted(&pool, &[tablet]);
+                if let Some(big) = &big {
+                    insert_all(&client, std::slice::from_ref(big)).await?;
+                }
+            }
+            LoneCase::UnderFragment => {
+                // a few rows over its base, which the next start's merge writes as a fragment
+                insert_all(&client, &over).await?;
+                live += 16;
+                pool.exit()?;
+                drop(client);
+                (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+                until_evicted(&pool, &[tablet]);
+            }
+            LoneCase::Resident => {}
+        }
+    }
+    Ok((client, pool, tablet, live))
+}
+
+/// What a scan's page of a partition holding a row past a step's bytes draws from its node's scan
+/// budget against the partition's bytes, beside one with no such row, and how long the page takes,
+/// as one JSON line a case
+/// ([item 377](../../docs/src/appendix/resolved/resident-row-held-once.md))
+///
+/// A partition of 4,096 kibibyte rows, with and without a lone row of 16 MiB among them, resident,
+/// archived under a few new rows, the lone row new over the archive, and archived under a fragment;
+/// each alone in its tablet on a node of its own, one shard off cores 0 to 7 and a budget of 256 MiB,
+/// walked whole as a scan's page five times: the most its budget held (its peak, which no other page
+/// shares), each page's time, its pace's, and its merge's cpu. Its storage is under
+/// `SHOAL_LONE_DIR` (an XFS, as a node's roots are); it is run in release at the tree before item
+/// 377's fix and on it, each built as one codegen unit, and a peak is a count of bytes, which repeats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "a measurement, run in release on a quiet host with SHOAL_LONE_DIR set"]
+async fn what_a_lone_row_draws() -> Result<(), TestError> {
+    let _turn = turn();
+    let root = std::env::var_os("SHOAL_LONE_DIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), std::path::PathBuf::from);
+    // each placement with and without the lone row
+    let cases: [(&str, LoneCase, Option<usize>); 8] = [
+        ("resident-4MiB", LoneCase::Resident, None),
+        ("resident-4MiB-lone-16MiB", LoneCase::Resident, Some(16 << 20)),
+        ("overlaid-4MiB", LoneCase::Overlaid, None),
+        ("overlaid-4MiB-lone-16MiB", LoneCase::Overlaid, Some(16 << 20)),
+        ("new-over-4MiB", LoneCase::NewOver, None),
+        ("new-over-4MiB-lone-16MiB", LoneCase::NewOver, Some(16 << 20)),
+        ("fragment-4MiB", LoneCase::UnderFragment, None),
+        ("fragment-4MiB-lone-16MiB", LoneCase::UnderFragment, Some(16 << 20)),
+    ];
+    for (name, case, lone) in cases {
+        let temp_dir = tempfile::TempDir::new_in(&root)?;
+        // one shard off the cores the host's other work runs on, a frame that admits the lone row,
+        // and a budget past twice it
+        let mut conf = conf(&temp_dir);
+        conf.resources.cores = Some(1);
+        conf.resources.exclude_cores = (0..8).collect();
+        conf.resources.scan_memory = Some(256 << 20);
+        conf.networking.max_frame_bytes = shoal::shared::protocol::DEFAULT_MAX_FRAME_BYTES;
+        let (client, pool, tablet, live) = lone_partition(&conf, case, lone).await?;
+        // five pages of it, each handed out whole, timed, with what its pace held it and the cpu its
+        // merge took of the shard (F157)
+        let (mut millis, mut paced, mut merge, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+        for _ in 0..5 {
+            let cpu_before = walks(&pool).scan.merge_cpu_ns;
+            let started = Instant::now();
+            let page = scan_page(&pool, tablet, None).map_err(|refusal| {
+                TestError::from(std::io::Error::other(format!("{name} was refused: {refusal:?}")))
+            })?;
+            millis.push(started.elapsed().as_secs_f64() * 1e3);
+            paced.push(page.paced.as_secs_f64() * 1e3);
+            assert_eq!(page.partitions.len(), 1, "{name}");
+            assert_eq!(u64::from(page.partitions[0].rows), live, "{name}");
+            bytes = page.bytes;
+            drop(page);
+            merge.push((walks(&pool).scan.merge_cpu_ns - cpu_before) as f64 / 1e6);
+        }
+        let peak = pool.scan_budget().peak();
+        let line = serde_json::json!({
+            "case": name,
+            "bytes": bytes,
+            "peak": peak,
+            "peak_over_bytes": peak as f64 / bytes as f64,
+            "ms": millis,
+            "paced_ms": paced,
+            "merge_cpu_ms": merge,
+        });
+        println!("I377 {line}");
+        drop(client);
+        pool.exit()?;
+    }
     Ok(())
 }
 

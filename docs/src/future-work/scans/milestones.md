@@ -258,9 +258,10 @@ No partition may fail or go missing from a scan, so M24 splits, and refuses no p
 - **A scan budget's floor of the largest row a node admits**, so any row fits alone and waits its turn,
   never refused for size. **Done** (2026-11-08, [F135](../../features/scan-budget-floor.md)): a node's scan
   budget is never less than its request body bound and a row's slack, about 64 MiB at the defaults, and the
-  scan budget serves its waiting draws in turn. A resident or overlaid row, which a page still holds about
-  twice, is refused past half the budget
-  ([item 377](../../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)).
+  scan budget serves its waiting draws in turn. ~~A resident or overlaid row, which a page still holds about
+  twice, is refused past half the budget (item 377).~~ A resident or overlaid row is held once too since
+  [Resolved #377](../../appendix/resolved/resident-row-held-once.md) (2026-12-04), so no row a node admits is
+  refused for size.
 
 **Delivers.**
 - **A sorted partition too large for a page split across pages**, the cursor's reserved sort-key position

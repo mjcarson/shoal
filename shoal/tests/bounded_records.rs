@@ -512,6 +512,105 @@ async fn a_scan_page_folds_a_partition_in_pieces_a_record_at_a_time() -> Result<
     Ok(())
 }
 
+/// A body past a step's bytes, which an encode step takes as a piece alone and a merge writes as a
+/// record alone at the bound
+///
+/// # Arguments
+///
+/// * `tag` - What the body says it is
+fn lone_body(tag: &str) -> String {
+    format!("{tag}:{}", "L".repeat(200_000))
+}
+
+/// Hold a scan's page of a document to the lines the model holds and a get reads, and, unless a
+/// fragment may hold one, each line past a step's bytes to a piece of its own, handed out where it lay
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `client` - The client to read through
+/// * `model` - What the table holds
+/// * `doc` - The document
+/// * `alone` - Whether each line past a step's bytes is a piece of its own
+/// * `when` - What the table holds now, for an assertion's message
+async fn assert_lone_walk(
+    pool: &ShoalPool<PiecesDb>,
+    client: &Client,
+    model: &Model,
+    doc: &str,
+    alone: bool,
+    when: &str,
+) -> Result<(), TestError> {
+    let page = scan_page(pool, doc);
+    let (rows, _) = walked_lines(&page, doc);
+    assert_eq!(rows, held_lines(model, doc), "{when}: a scan's page");
+    assert_reads(client, model, doc, when).await?;
+    if alone {
+        // every piece holding a line past a step holds that line alone
+        let partition = page
+            .partitions
+            .iter()
+            .find(|partition| partition.key == key_of(doc))
+            .expect("the document's partition was handed out");
+        let lone = model[doc].values().filter(|body| body.len() > 100_000).count();
+        let mut pieces = 0;
+        for piece in partition.pieces() {
+            let lines = walked_sorted::<Line>(piece).expect("a piece reads back");
+            if lines.iter().any(|line| line.body.len() > 100_000) {
+                assert_eq!(lines.len(), 1, "{when}: a line past a step shares a piece of {} lines", lines.len());
+                pieces += 1;
+            }
+        }
+        assert_eq!(pieces, lone, "{when}: lines past a step in pieces of their own");
+    }
+    Ok(())
+}
+
+/// A partition holding a line past a step's bytes, which every walk hands out where it lies rather
+/// than writing it again, hands out the lines a get reads: resident beside a deleted line, archived as
+/// a record of its own, under new lines written over its archive, hidden by a small line written over
+/// it while a new such line lies over the archive, and with a fragment over its pieces
+/// ([item 377](../../docs/src/appendix/resolved/resident-row-held-once.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn every_walk_of_a_lone_row_past_a_step_hands_out_what_a_get_reads() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir, BOUND);
+    let mut model = Model::new();
+    // two hundred lines at even places, a line past a step's bytes at an odd one among them, and a
+    // line deleted, all resident
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    let lines = (0..200).map(|seq| line("lone", seq * 2, &body("first"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    write_lines(&client, &mut model, vec![line("lone", 101, &lone_body("first"))]).await?;
+    let gone = format!("{:06}", 40);
+    client.send_one(LineDelete::new("lone".to_owned(), gone.clone())).await?;
+    model.get_mut("lone").expect("the document").remove(&gone);
+    assert_lone_walk(&pool, &client, &model, "lone", true, "resident").await?;
+    stop(pool).await?;
+    // archived by a start, its lone line a record of its own
+    cycle(&conf).await?;
+    let chain = chains_on_disk(temp_dir.path())[&key_of("lone")].clone();
+    assert!(chain.pieces.len() >= 2, "{chain:?}");
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    assert_lone_walk(&pool, &client, &model, "lone", true, "archived").await?;
+    // lines written over its archive either side of the lone one, an overlay
+    let lines = vec![line("lone", 51, &body("overlay")), line("lone", 151, &body("overlay"))];
+    write_lines(&client, &mut model, lines).await?;
+    assert_lone_walk(&pool, &client, &model, "lone", true, "an archived lone line under new lines").await?;
+    // a new lone line over the archive, and the archived one written again small, which hides it
+    let lines = vec![line("lone", 251, &lone_body("new")), line("lone", 101, &body("again"))];
+    write_lines(&client, &mut model, lines).await?;
+    assert_lone_walk(&pool, &client, &model, "lone", true, "a new lone line over the archive").await?;
+    stop(pool).await?;
+    // merged by a start, then read with whatever fragment the merge left over its pieces
+    cycle(&conf).await?;
+    let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
+    assert_lone_walk(&pool, &client, &model, "lone", false, "merged").await?;
+    stop(pool).await?;
+    drop(client);
+    Ok(())
+}
+
 /// One page of a walk of a document's tablet, as a scan's page is asked, or why it was refused
 ///
 /// # Arguments

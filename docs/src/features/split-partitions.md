@@ -210,8 +210,9 @@ then carries half a page, and the scan asks about twice as many pages of it.
 - **A position found from its sort key alone reads the records before it once**, after a merge
   rewrote the partition under its scan.
 - **A row larger than a page is handed out alone and whole.** It cannot be split; the scan budget's
-  floor holds it ([F135](scan-budget-floor.md)), and a resident one past half the budget is still
-  refused ([item 377](../appendix/known-issues.md)).
+  floor holds it ([F135](scan-budget-floor.md)), ~~and a resident one past half the budget is still
+  refused (item 377)~~ and since [Resolved #377](../appendix/resolved/resident-row-held-once.md) a resident or overlaid one is held once too, a step's
+  piece of it alone handed out where the step wrote it.
 - **Only a scan's page over several tablets cuts.** A walk's page of one tablet, a driver's or an
   operator's, hands a partition out whole as it did.
 

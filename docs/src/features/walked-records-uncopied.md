@@ -161,12 +161,16 @@ their entries.
   Since [O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
   (2026-11-29) the fold lets each record of the base go once it has read past it, giving its room back, so
   such a partition costs its page its bytes and one record's room. An overlay is folded over its archive the
-  same way, and its fold lets its archive's records go too, but its page still draws the archive's read and a
-  copy of it before the fold, so X19's overlaid partition still draws twice its bytes
-  ([item 377](../appendix/known-issues.md#377-a-resident-or-overlaid-row-past-half-the-scan-budget-is-refused-by-name)).
-- **A resident partition still costs a page about twice its bytes**: a partition shared as its archive
+  same way, and its fold lets its archive's records go too, ~~but its page still draws the archive's read and a
+  copy of it before the fold, so X19's overlaid partition still draws twice its bytes (item 377)~~ and since
+  [Resolved #377](../appendix/resolved/resident-row-held-once.md) (2026-12-04) its page draws its read and a record's room, never a copy, and a lone
+  record past a step's bytes is handed out where its read put it.
+- ~~**A resident partition still costs a page about twice its bytes**: a partition shared as its archive
   is copied, and a loaded one's encode steps' parts sit beside the pieces its fold makes. X19's resident
-  row is unchanged by this, and a resident partition past half the budget is still refused by name.
+  row is unchanged by this, and a resident partition past half the budget is still refused by name.~~ **A
+  resident partition shared as its archive is still copied** off the loop. A loaded one's fold lets each of its
+  encode steps' parts go as it passes it, and hands a row past a step out where its step wrote it, so since
+  [Resolved #377](../appendix/resolved/resident-row-held-once.md) a resident partition costs its page about its bytes and X19's resident row is held once.
 - **Walk reads use no registered buffers** and share no overlapping read, unlike a get's. Each read fills a
   buffer the heap gave it, and a buffer handed out is freed wherever its page is dropped. On the lab, a paced
   walk that handed every row out was 2% slower, disjoint, because its reads spent longer in flight. ~~Fresh

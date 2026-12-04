@@ -103,6 +103,14 @@ asks, under a layout version of their own.
   `DiskRows` says the next record is needed only with its head empty, so nothing of a record outlives it; the
   fragments, which lie over every record, are held to the fold's end. A room gives back no more than its page
   counted for the reads, so a read that followed a moved partition never takes its page's count below what it holds.
+- **A fold lets each part go, and gives back what its step drew, once it is done with the part, and never borrows a
+  part across records of the base**: `PartRows` is made for each record from the part's held rows and where the fold
+  had got to in them (`PartState`)
+  ([Resolved #377](../appendix/resolved/resident-row-held-once.md)).
+- **A row past a step's bytes, alone in its part or its record of the base, is handed out where it lies**, never
+  deserialized nor written again, what was drawn for it kept as its piece's; the piece being filled is made first, so
+  the pieces keep their order. Its archive's `check_disk` goes out as it lies, as an archived record's always has
+  (F134): nothing reads it from a walk's pieces, and the fold reads a part's overlay from the part (item 377).
 - **A piece holds live rows alone, in sort order, and a partition's pieces are disjoint and in order.**
 - **A resident row is newer than its archive's, a tombstone hides its key, and a whole part shadows its
   archive within its bounds.**

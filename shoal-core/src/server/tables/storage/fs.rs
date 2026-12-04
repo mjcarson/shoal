@@ -1367,10 +1367,13 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         // a driver's past its tablet, since it goes on through its tablets in key order, and a scan's
         // only through the tablets its own page reads, an `Arc`'s count moved and nothing allocated
         // ([O181](../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss))
+        // the bound its merges cut records by, past which a record is a lone row its fold never
+        // copies (item 377)
         crate::server::tables::walk::ArchivedWalk::new(
             self.map.clone(),
             self.map.scan_walk(start, end, read_on.to, read_on.then.clone()),
         )
+        .record_bound(self.table_conf.throughput_sensitive.record_bound())
     }
 
     /// The map's index at a walk's named keys as it stands now, handed out in the walk's order, and the map
@@ -1388,7 +1391,9 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         // read kept in the scans' cache with nothing read ahead past it, since the keys lie scattered
         // over their tablet's
         let scan = self.map.scan_walk_points(named.sorted().clone());
-        crate::server::tables::walk::ArchivedWalk::new(self.map.clone(), scan).in_order(named)
+        crate::server::tables::walk::ArchivedWalk::new(self.map.clone(), scan)
+            .in_order(named)
+            .record_bound(self.table_conf.throughput_sensitive.record_bound())
     }
 
     /// Whether the map counts any partition on a tablet, a chain of dead records included
