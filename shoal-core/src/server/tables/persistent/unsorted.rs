@@ -274,7 +274,6 @@ pub struct PersistentUnsortedTable<R: ShoalUnsortedTable, S: StorageSupport, N: 
     order: Option<Rc<crate::server::tables::storage::fs::order_index::OrderIndex>>,
 }
 
-#[cfg_attr(feature = "hotpath", hotpath::measure_all)]
 /// The bytes past its archived root a projection built on an encode step's loop is reserved with, for
 /// what it holds out of line: most projections hold a few short fields, and one that holds more grows its
 /// buffer as rkyv grows any ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
@@ -284,6 +283,7 @@ const PROJECTED_SLACK: usize = 64;
 /// serializer ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
 type Projector<'p, R> = dyn Fn(&R, &mut StepSerializer<'_>) -> Result<AlignedVec, rkyv::rancor::Error> + 'p;
 
+#[cfg_attr(feature = "hotpath", hotpath::measure_all)]
 impl<R: ShoalUnsortedTable + 'static, S: StorageSupport, N: TableNameSupport>
     PersistentUnsortedTable<R, S, N>
 where
