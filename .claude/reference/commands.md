@@ -2296,6 +2296,8 @@ PACE_ONLY=1 ROUNDS=4 SHARES="p25=25% projected=25% filtered=25%" AB_ORDER="A B C
     AB_A=$PWD/target/lab/o188-lab/wt-a AB_B=$PWD/target/lab/o188-lab/wt-b AB_C=$PWD/target/lab/o188-lab/wt-c \
     BUILD=$PWD/target/lab/o188-lab/wt-a LAB=target/lab/o188-lab OUT=../shoal-benchmarks/shoal-spike-scan/results/o188/lab \
     sh shoal-spike-scan/results/m24-exit-lab.sh start    # snapshot and check first, QUICK=1 in a LAB of its own; then fetch, verify
+python3 -I shoal-spike-scan/results/o188/lab-report.py ../shoal-benchmarks/shoal-spike-scan/results/o188/lab/arms.json \
+    > shoal-spike-scan/results/o188/lab-report.md     # each way's sides beside each other: the cell's read p99, the steps' cpu
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

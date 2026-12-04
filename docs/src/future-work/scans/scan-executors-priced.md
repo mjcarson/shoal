@@ -99,7 +99,10 @@ runtime spent 4 to 50 ms a run, the most where every row was handed out.
 
 - [O188](../../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond):
   a resident partition's encode step costs its loop about half a microsecond on europa, half of a resident scan's cost
-  to its shards.
+  to its shards. **Applied** (2026-12-04): the step was mostly its allocator and a serializer built a row, not its
+  lookup. Each partition is now written into a buffer reserved at its size through one serializer a step, and a loaded
+  unsorted row is held to a filtered or projected page's spec on the loop; a filtered scan of kibibyte rows costs its
+  shard 0.62 to 0.68 times what it did, and on titan the cell's read p99 beside one fell from 2,337 µs to 1,116.
 - [O189](../../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows): a scan
   page's merge costs more a partition than its task's work on the partition's rows.
 - `a_captures_parts_are_timed_where_they_end`, a row of F130's whose wall-clock premise failed once beside a build,

@@ -57,7 +57,10 @@ again for a tablet, and dispatches on the spec's projection to `rows::encode::<R
 (`shoal-core/src/server/tables/walk/rows.rs`).
 
 The encoder reads each partition as the walk handed it out, validated where it lies, and takes its
-live rows in order. A row the filter drops is counted as read and goes no further. A row that passes is
+live rows in order. A row the filter drops is counted as read and goes no further. Since
+[O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) a loaded row of an unsorted table reaches it already held to the filter by its encode step
+on the loop: one the filter dropped there (`WalkedKind::Dropped`) is counted as read and stepped by its size, and a
+kept row of a projected page (`WalkedKind::Projected`) is its projection's archived bytes, gathered as they lie. A row that passes is
 gathered: the whole row as a reference to where it lies in its partition's archive, never materialized,
 or a projection built from it, only the fields it names read. That is a get's own path
 ([`RowRef`](grouped-responses.md), `Rearchive`, `ShoalProjection::from_archived`), so a scan adds no
@@ -82,7 +85,11 @@ partitions read before the filter, which the answer's head carries.
 
 A page's answer bytes are its chunks'. Its work is what it read. So a page whose filter keeps little
 reads on from tablet to tablet until it has read its work, 4 MiB unless asked, and ends there: with few
-rows or none, and a position that moved.
+rows or none, and a position that moved. Since [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) a row its encode step dropped or projected on the
+loop counts toward its walk's bytes as its whole row by the size its table counts it, so a walk of such a page can come
+back full of bytes its answer holds none of: the page ends at a full walk only by its work, and reads its tablet on
+otherwise, its own bounds judging its answer after every walk (`ScanRead`'s `can_read_on_held`). Its pages are cut by
+those counts, a little above the rows' archived bytes, so a filtered scan can take a page more.
 
 ### What is refused
 
@@ -206,6 +213,10 @@ wire.
 | `a_page_of_rows_that_breaks_a_rule_hands_out_none` | the same | Any one check of a body in rows is dropped |
 | `every_byte_of_a_body_in_rows_flipped_never_panics` | the same | A flipped byte panics the reader, or reads as a page its answer did not describe |
 | `the_client_halfs_ids_are_frozen` | `shoal-client-check`, `client_half.rs` | A scan struct moves a schema's fingerprint |
+| `a_page_held_to_its_spec_on_the_loop_hands_out_what_its_archive_does` | `shoal`, `scan_loop_spec.rs` | [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond): a page whose loaded rows are held to its filter or built as its projection on the loop hands out other rows, another order or another count of rows read than the same rows archived, or its filtered steps copy the rows they drop |
+| `a_dropped_row_hides_its_archived_copy` | the same | A loaded row the loop drops lets its archived copy, which the filter keeps, be handed out, is copied, or has its archive read (O188) |
+| `a_row_rewritten_after_its_page_planned_it_is_held_as_its_step_finds_it` | the same | A row is held to the filter as its page planned it rather than as its step's fresh lookup finds it (O188) |
+| `a_filtered_page_reads_its_tablet_to_its_work` | `shoal`, `scan_rows.rs` | Item 429's row; since O188 too a page held to its spec on the loop ends at a walk full of its bytes alone, its answer holding almost nothing |
 
 ## Related
 

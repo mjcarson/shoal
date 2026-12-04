@@ -97,7 +97,11 @@ partition may do.
 - **The page's progress moves before every further walk of a tablet**, so whatever ends the page ends it after
   rows it has already handed out.
 - **A page reads on only from a walk that stopped at a bound of its own and inside no partition.** It never
-  reads on from a `full` walk, a cut, or a walk its device held back.
+  reads on from a `full` walk, a cut, or a walk its device held back. ~~Never from a `full` walk.~~ Since
+  [O188](../optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) a page whose rows are held to its spec on the loop reads on from a walk full of its bytes alone, unless
+  its work was the bound that walk met (`can_read_on_held`): such a walk counts each row it dropped or projected as its
+  whole row, so it can be full while the page's answer holds almost nothing. Never from a cut, or a walk its device
+  held back.
 - **Every further walk moves the page past where it stood**, or the page ends: a walk that leaves the tablet
   where the last one did is never repeated.
 - **A page's first draw and each walk's draw are sized by `read_chunk`**, one rule.

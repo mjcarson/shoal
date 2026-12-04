@@ -219,6 +219,14 @@ has a latency goal, so a yield is real ([S13](../../object-storage/isolation.md#
 A page's work bound counts the bytes it read, not the rows it kept, so a filter that keeps little
 still ends its page in time.
 
+~~Every live row is held to the filter and projected here.~~ Since [O188](../../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) (2026-12-04) a loaded row of
+an unsorted table is held to its page's filter, and built as its projection, by its encode step on the loop (step 4),
+where the typed row lies: a row the filter drops is copied nowhere and handed to this step as a row read, and a kept
+row of a projected page as its projection's archived bytes, gathered as they lie. Every other row, a sorted table's,
+one held as its archive's bytes and every archived one, is held to the filter here as before. In process a filtered
+scan of kibibyte rows cost its shard 0.62 to 0.68 times what it did, and on titan the cell's read p99 beside a filtered
+scan fell from 2,337 µs to 1,116.
+
 **A limit is the client's.** A scan's limit across tablets is enforced by the driver, which stops
 asking; a page's row bound is a bound, not a limit.
 

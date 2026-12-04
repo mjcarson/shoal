@@ -47,7 +47,10 @@ no table's learned cost a row can stop being taught. Both are kept, below.
 ### The shard's step
 
 - **One table call a step** (`ShoalDatabase::encode_tablet`, generated beside `walk_tablet`, into each
-  table's `encode_batch`), where a step used to build a whole page of one key and take it apart. The
+  table's `encode_batch`), where a step used to build a whole page of one key and take it apart. Since
+  [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
+  a step whose page carries its spec is dispatched by the spec's projection to `encode_batch_as::<P>`, which an
+  unsorted table's steps hold each loaded row to. The
   answers go into a vector the page made with room for them, so the step allocates no container on
   its loop.
 - **`encode_batch`** (`tables/walk.rs`) is the rule both table kinds keep:

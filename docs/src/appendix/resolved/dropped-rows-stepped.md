@@ -59,7 +59,9 @@ no count of its values, and a weight is a guess where an offer after each row is
 ## Invariants to uphold
 
 - **Every row a page reads is a step's work, kept or not.** A new reason to drop a row, or a new
-  body, counts the row before it decides.
+  body, counts the row before it decides. Since [O188](../optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) a loaded row its encode step dropped or projected on the
+  loop is counted into the page's steps by its size as its table counts it, as a row the task reads is by its
+  bytes, though the task reads nothing of it.
 - **Work whose cost its bytes do not say offers the core up itself** (`Steps::offer`).
 - **A driver's page never yields**: `offer` and `take` do nothing for steps that do not yield.
 

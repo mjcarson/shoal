@@ -29,7 +29,7 @@ them. The table answers by what it holds of the key now:
 | Held as its archive's validated bytes | The bytes shared, nothing copied on the loop (`Captured::Shared`, `ValidatedArchive::shared`), folded off it as an archived record is |
 | Loaded, and fitting one step in bytes and rows, on its first | The partition whole, as a page's capture takes it: an overlay, a whole copy or a shadow. Since [item 350](../appendix/resolved/encode-copy-deadline.md) only within 64 rows (`ENCODE_ROWS_WHOLE`), since that step cannot be cut; a first piece that took every row is handed out the same way |
 | A loaded sorted partition larger than a step | Its rows past the last piece's, about a step's bytes of them by the partition's own count, at most the step's rows and at least one, as a partition of them alone, tombstones included, and the archived sort key of its last row (~~`SortedPartition::piece`~~ `SortedPartition::piece_ref` since [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond), its rows written where they lie, `Captured::Piece`) |
-| An unsorted partition | Its one row, whole or shared |
+| An unsorted partition | Its one row, whole or shared; since [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond), for a page in rows that filters or projects, a loaded row the filter drops answered `Captured::Dropped`, copied nowhere, and a kept row of a projected page as its projection (`Captured::Projected`) |
 | Resident no longer, or with no live row | Nothing, or a shadow |
 
 The page (`PendingWalk::encode_in_steps`) asks its steps one after another, each from the last
