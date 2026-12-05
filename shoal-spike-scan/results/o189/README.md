@@ -12,8 +12,8 @@ partition's rows, resident and still more archived. As decided with the user on 
 - the sides' designs were taken to the user before any was built;
 - the sides were measured in process on europa only.
 
-[The predictions](predictions.md) were written before anything ran in release. The raw runs, the profiles and the
-scripts' logs are in `../shoal-benchmarks/shoal-spike-scan/results/o189/`.
+[The predictions](predictions.md) were written before anything ran in release. The raw runs and the profiles are in
+`../shoal-benchmarks/shoal-spike-scan/results/o189/`, each profile xz-compressed (`xz -dk` before `perf script` reads it).
 
 **The harness.** `what_a_merge_costs` (`shoal/tests/scan_cpu.rs`, ignored).
 
@@ -175,3 +175,69 @@ The user chose on 2026-12-05, on side A's figures, to build and measure two side
 shard several microseconds, most of it the kernel's. A walk that read several small tablets' records together would
 read one run a merge job for all of them. It changes what a walk is, a tablet's walk with its copy checks, so it is
 filed as an optimization of its own.
+
+## In process
+
+**How.** `what_a_merge_costs` on each side (A `865b1d26`, B `cf75db4e`, C `8b59b73d`), each built as one codegen unit
+in a worktree of its own (`build-cgu1.sh`). Four rounds a side in the order A B C C B A B C A A C B
+(`inproc-cgu1.sh`), each round on the system's allocator and on mimalloc in turn, their order alternating by round, the
+data directory wiped before each run, the tmdb node stopped. A round's figure is the median of its three runs, and a
+side's the median over its rounds, `[least, greatest]`; `inproc-report.py` set the sides beside each other
+([every table](inproc-cgu1-report.md)). Every run handed out what its way keeps.
+
+**A page's merge and its wave readers, ns a row** (mimalloc; the system's malloc's ratios in brackets):
+
+| State | Items | Rows | Way | A | B | C | B/A | C/A |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| resident | 1 KiB | 200,000 | rows | 437 | 331 | 295 | **0.757** (0.738) | **0.674** (0.660) |
+| resident | 1 KiB | 200,000 | filtered | 404 | 320 | 284 | 0.790 (0.794) | 0.703 (0.701) |
+| resident | 64 B | 200,000 | rows | 390 | 290 | 264 | 0.746 (0.719) | 0.677 (0.647) |
+| resident | 1 KiB | 50,000 | rows | 545 | 452 | 425 | 0.830 (0.795) | 0.781 (0.742) |
+| archived | 1 KiB | 200,000 | rows | 1,711 | 1,508 | 1,475 | **0.881** (0.915) | **0.862** (0.874) |
+| archived | 1 KiB | 200,000 | filtered | 1,700 | 1,475 | 1,432 | 0.867 (0.897) | 0.843 (0.858) |
+| archived | 64 B | 200,000 | rows | 767 | 675 | 608 | 0.879 (0.830) | 0.792 (0.775) |
+| archived | 1 KiB | 50,000 | rows | 1,679 | 1,617 | 1,584 | 0.963 (0.914) | 0.943 (0.906) |
+
+Every ratio in this table is disjoint from A's, on both allocators. The archived merge
+alone, without its readers, fell further: C 0.758 of A's at a kibibyte and 0.729 at 64 B, while the wave readers stayed
+within their ranges on every side. The merge polled the same on every side, twice a resident walk.
+
+**The shard thread's cpu, ns a row, and the wall time** (mimalloc; C against A, the system's malloc in brackets):
+
+| State | Items | Rows | Way | Shard, A | Shard, C | C/A | Wall, C/A |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| resident | 1 KiB | 200,000 | rows | 1,456 | 1,270 | **0.872** (0.887) | 0.877 (0.892) |
+| resident | 1 KiB | 200,000 | filtered | 807 | 673 | 0.833 (0.835) | 0.834 (0.839) |
+| resident | 64 B | 200,000 | rows | 1,049 | 916 | 0.874 (0.861) | 0.881 (0.870) |
+| resident | 1 KiB | 50,000 | rows | 2,003 | 1,872 | 0.935 (0.928) | 0.953 (0.928) |
+| archived | 1 KiB | 200,000 | rows | 5,541 | 5,280 | **0.953** (0.956) | 0.981 (0.986) |
+| archived | 1 KiB | 200,000 | filtered | 5,045 | 4,722 | 0.936 (0.942) | 0.968 (0.977) |
+| archived | 64 B | 200,000 | rows | 2,095 | 1,953 | 0.932 (0.907) | 1.007 (0.998) |
+| archived | 1 KiB | 50,000 | rows | 7,054 | 7,023 | 0.996 (0.974) | 1.017 (0.999) |
+
+**What it says.**
+
+- **B takes a quarter off a resident merge, and C a third.** B's moves and allocations cost a resident kibibyte
+  partition 106 ns of its merge's 437 on mimalloc, and C's map cursor a further 36. A filtered or summed scan's merge
+  falls alike, since the merge does the same for a partition whatever its task keeps. A resident scan's shard spends
+  0.83 to 0.87 times what it did, and its wall time falls with it.
+- **An archived scan's merge falls by a seventh with its readers, by a quarter without them, and its shard by a
+  twentieth.** The readers and the reactor's reads are untouched, and the wall time is held by the device's pace,
+  within 0.97 to 1.02 of A's. What the archived scan costs is its reads,
+  [O211](../../../docs/src/appendix/optimizations.md#o211-a-walk-of-archived-one-row-partitions-reads-a-run-a-merge-job-a-tablet-at-a-time).
+- **At 50,000 rows a walk holds 12 partitions**, so its fixed costs, which neither side touched, weigh four times as
+  much a row, and every ratio is nearer one.
+- **The allocators agree.** The system's malloc saves a little more resident (0.660 against 0.674), as a heap
+  allocation costs it more.
+
+**The rules, as predictions.md set them.**
+
+1. **B and C are both eligible on both allocators.** The merge's cpu a row in rows of kibibyte items at 200,000 rows
+   is lower than A's, disjoint, resident and archived.
+2. **No way, table or state is slower than A beyond its ranges** on either side or allocator, by its shard's cpu a
+   row, its client's cpu a row or its wall time.
+
+## The choice
+
+The user chose on 2026-12-05, on these figures, to **keep C**: B's and C's commits both stay. C's map cursor saves a
+resident merge another 0.89 of B's, and costs nothing any figure here shows.

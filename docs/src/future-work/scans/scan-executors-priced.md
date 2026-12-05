@@ -104,7 +104,13 @@ runtime spent 4 to 50 ms a run, the most where every row was handed out.
   unsorted row is held to a filtered or projected page's spec on the loop; a filtered scan of kibibyte rows costs its
   shard 0.62 to 0.68 times what it did, and on titan the cell's read p99 beside one fell from 2,337 µs to 1,116.
 - [O189](../../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows): a scan
-  page's merge costs more a partition than its task's work on the partition's rows.
+  page's merge costs more a partition than its task's work on the partition's rows. **Applied** (2026-12-05): the merge's
+  cost was its partitions', not a walk's, most of it moving each partition's capture, entry and read state by value
+  across awaits and stepping the archive map's cursor for an entry it then threw away. A partition's fit is judged by
+  reference, a held answer taken as it stands, a lone record handed out with no vector, and the map's view stepped
+  with no await while its page is held; a resident merge costs 0.66 to 0.67 times what it did, and its shard 0.87 to
+  0.89. An archived scan's cost is its reads, filed as
+  [O211](../../appendix/optimizations.md#o211-a-walk-of-archived-one-row-partitions-reads-a-run-a-merge-job-a-tablet-at-a-time).
 - `a_captures_parts_are_timed_where_they_end`, a row of F130's whose wall-clock premise failed once beside a build,
   changed ([Tests That Fail Under Load](../../appendix/flaky-tests.md#left-the-page)).
 

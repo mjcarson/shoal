@@ -1227,21 +1227,36 @@ nodes:
       - performance: { text: "On titan, the cell's read p99 beside a resident scan in rows, filtered and projected at the default share, and the scan's node cpu a row, each side against A, reported (titan-cell-read-p99-filtered)", test: "shoal-spike-scan/results/o188/lab-report.py", status: met }
   - id: "O189"
     title: "O189 A scan page's merge costs more a partition than its rows' work"
-    status: in-progress
+    status: done
     optional: true
     needs: ["X42"]
     docs: ["../../../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows"]
     description:
       why: "A scan page's merge costs its shard more cpu a partition than the page's task spends validating, filtering and encoding the rows, resident and still more archived."
-      what: "A page's merge is profiled and made cheaper a partition, resident and archived, with the reactor's share of an archived scan's cost read beside it."
-      details: "Decided with the user (2026-12-05): run as O188 was. A harness and predictions first (`what_a_merge_costs`, shoal/tests/scan_cpu.rs, ignored: one shard, unsorted items of 64 B and a kibibyte at 200,000 rows and kibibyte items at 50,000, resident and archived, in rows, filtered, projected and summed; each part's polls and cpu apart); side A, the tree with the harness, profiled resident and archived with user and kernel cycles (frame pointers, `perf record -e cycles`), so the reactor's share is read; the sides' designs brought to the user at a checkpoint before any is built; the sides measured in process on europa only, one codegen unit a side, four rounds, both allocators, no lab hosts held; the choice between them the user's, on the figures. A first reading of O188's saved side A profile (resident, mimalloc, user cycles): about 30% of the merge stepped the archive map's cursor under resident keys, about 45% was `finish`'s own state machine and nested async calls, about 10% moves and allocations. A scan walks each of 4,096 tablets as a walk of its own, so at 200,000 rows a walk holds about 49 partitions and X42's figure a partition carries a 49th of a walk's fixed cost."
+      what: "A page's merge is profiled and made cheaper a partition, a partition's fit judged by reference, a held step answer taken as it stands, a lone record handed out with no vector, and the archive map's view stepped with no await while its page is held, so a resident scan's merge costs two thirds of what it did."
+      details: "Decided with the user (2026-12-05): run as O188 was, a harness and predictions first (`what_a_merge_costs`), side A profiled in user and kernel cycles, the sides' designs taken to the user before either was built, measured in process on europa only. Side A (865b1d26): a resident merge's cycles 47% its own code moving a partition's capture, chain and read state by value across awaits, 32% the archive map's cursor stepped for an entry a planned partition throws away; an archived scan's 55% the reactor's reads, 19 a walk of 48 records. **Applied, B and C both** (2026-12-05), the user's choice: B (cf75db4e) judges a partition's fit by reference (`page_fit`), takes a held answer as it stands (`held_capture`), hands a lone record out with no vector (`Handed`, `fold_piece`) and reserves the page's containers; C (8b59b73d) steps the map's view with no await while its page is held (`MergeCursor::try_next`). Both passed both rules on both allocators: a resident kibibyte merge 0.674 of A's on C, its shard 0.872; an archived one's merge and readers 0.862. Found on the way: O211, O212. The record is `shoal-spike-scan/results/o189/README.md`."
+    performance:
+      labels: ["Side A, the tree before", "Side C (B and C), applied"]
+      metrics:
+        - { name: "a kibibyte one-row partition's merge and wave readers in a resident scan in rows, their own cpu a row, mimalloc", key: "merge-cpu-rows-kib", unit: "ns", better: lower, before: [437, 434, 438], after: [295, 290, 305] }
+        - { name: "the same under the system's malloc", key: "merge-cpu-rows-kib-system", unit: "ns", better: lower, before: [447, 446, 449], after: [295, 294, 298] }
+        - { name: "a kibibyte one-row partition's merge and wave readers in an archived scan in rows, their own cpu a row, mimalloc", key: "merge-cpu-archived-kib", unit: "ns", better: lower, before: [1711, 1655, 1752], after: [1475, 1450, 1492] }
+        - { name: "the same under the system's malloc", key: "merge-cpu-archived-kib-system", unit: "ns", better: lower, before: [1721, 1692, 1787], after: [1504, 1462, 1544] }
+        - { name: "a 64 B one-row partition's merge in a resident scan in rows, its own cpu a row, mimalloc", key: "merge-cpu-rows-64b", unit: "ns", better: lower, before: [390, 387, 390], after: [264, 258, 268] }
+        - { name: "the shard's cpu a row of a resident scan of kibibyte one-row partitions in rows, mimalloc", key: "shard-cpu-rows-kib-mimalloc", unit: "ns", better: lower, before: [1456, 1419, 1483], after: [1270, 1237, 1352] }
+        - { name: "the shard's cpu a row of a resident scan of kibibyte one-row partitions in rows, system malloc", key: "shard-cpu-rows-kib", unit: "ns", better: lower, before: [1483, 1463, 1501], after: [1315, 1258, 1324] }
+        - { name: "the shard's cpu a row of an archived scan of kibibyte one-row partitions in rows, mimalloc", key: "shard-cpu-archived-kib-mimalloc", unit: "ns", better: lower, before: [5541, 5388, 5654], after: [5280, 5193, 5346] }
+        - { name: "the wall time of a resident scan of 200,000 kibibyte one-row partitions in rows, mimalloc", key: "scan-wall-rows-kib-mimalloc", unit: "ms", better: lower, before: [315, 309, 322], after: [276, 270, 294] }
+      note: "In process: what_a_merge_costs (shoal/tests/scan_cpu.rs, ignored), europa, release, each side built as one codegen unit, one shard on cpu 8, the client on 12 to 14, the Optane 900P (XFS, unpolled), the tmdb node stopped, powersave; 200,000 unsorted items of 64 B and a kibibyte and 50,000 of a kibibyte, resident then archived; A 865b1d26, B cf75db4e, C 8b59b73d, four rounds a side in the order A B C C B A B C A A C B, each on the system's malloc and mimalloc, a round's figure the median of three runs, each figure [median, least, greatest] over the rounds (2026-12-05). B alone: the resident merge 331 [324, 333], the archived 1,508 [1,472, 1,531] on mimalloc."
     acceptance:
-      - performance: { text: "In process, a chosen side's merge cpu a row of a resident scan in rows of kibibyte one-row partitions is lower than side A's, the ranges disjoint (merge-cpu-rows-kib)" }
-      - performance: { text: "In process, a chosen side's merge cpu a row of an archived scan in rows of kibibyte one-row partitions is lower than side A's, the ranges disjoint (merge-cpu-archived-kib); unmet, with the profile's reason in the record, if the checkpoint builds no side for the archived path" }
-      - performance: { text: "No way of the in-process harness is slower on a chosen side than side A beyond its ranges, by its shard thread's cpu a row, its client's cpu a row or its wall time" }
-      - feature: { text: "Side A's profile splits the merge's cpu, resident and archived, by what it does, and an archived scan's shard thread's kernel cycles by what they are (io_uring submit and reap, timers, wakes, the clock's own syscalls), recorded in shoal-spike-scan/results/o189/README.md" }
-      - integration: { text: "The scan suites pass on every side built (scan_encodes, tablet_walk, scan_rows, scans, scan_pages, rows_page_sheds, listings, page_holds, scan_aggregates)" }
-      - unit: { text: "A part's polls and own cpu are counted apart in its figures, every poll once, and absorbed across shards" }
+      - performance: { text: "In process, a chosen side's merge cpu a row of a resident scan in rows of kibibyte one-row partitions is lower than side A's, the ranges disjoint (merge-cpu-rows-kib)", metric: "merge-cpu-rows-kib", at-most: 434 }
+      - performance: { text: "In process, a chosen side's merge cpu a row of an archived scan in rows of kibibyte one-row partitions is lower than side A's, the ranges disjoint (merge-cpu-archived-kib)", metric: "merge-cpu-archived-kib", at-most: 1655 }
+      - performance: { text: "No way of the in-process harness is slower on a chosen side than side A beyond its ranges, by its shard thread's cpu a row, its client's cpu a row or its wall time", test: "shoal/tests/scan_cpu.rs::what_a_merge_costs", status: met }
+      - feature: { text: "Side A's profile splits the merge's cpu, resident and archived, by what it does, and an archived scan's shard thread's kernel cycles by what they are (io_uring submit and reap, timers, wakes, the clock's own syscalls), recorded in shoal-spike-scan/results/o189/README.md", test: "shoal-spike-scan/results/o189/perf-groups.py", status: met }
+      - integration: { text: "The scan suites pass on every side built (scan_encodes, tablet_walk, scan_rows, scans, scan_pages, rows_page_sheds, listings, page_holds, scan_aggregates)", test: "shoal/tests/scan_rows.rs", status: met }
+      - unit: { text: "A part's polls and own cpu are counted apart in its figures, every poll once, and absorbed across shards", test: "shoal-proto/src/shared/protocol/stats.rs::tests::a_parts_polls_and_cpu_are_counted_apart", status: met }
+      - unit: { text: "Side B: a partition's fit to its page is judged by reference as judge decided it by value, ending the page, handing it out whole or cutting it alike for every capture", test: "shoal-core/src/server/tables/walk.rs::fit_tests::a_partitions_fit_is_judged_by_reference", status: met }
+      - unit: { text: "Side C: the archive map's cursor stepped with no await hands out the entries the awaited cursor does, in the same order, and awaits only where it must read a map page", test: "shoal-core/src/server/tables/storage/fs/index/mod.rs::tests::a_view_stepped_with_no_await_hands_out_what_the_awaited_one_does", status: met }
   - id: "I416"
     title: "Item 416: a member whose name failed to resolve once routed by endpoints"
     docs: ["../../../appendix/known-issues.md#416-a-member-whose-address-failed-to-resolve-once-is-routed-through-the-endpoints-until-its-address-changes"]
@@ -1619,6 +1634,22 @@ nodes:
       why: "A sorted partition written to a key not resident keeps check_disk after its merge archives it, so a scan of resident partitions folds each over a paced read of its archive, 1,946 reads for 2,000 partitions."
       what: "A merge clears check_disk on a resident copy whose key held no archived record before it, so a scan of freshly written sorted partitions reads no archive."
       details: "Found by O188's harness (2026-12-03): 200,000 sorted events a hundred a partition, every one resident, took 1.91 to 2.01 s against 0.29 to 0.32 s of its shard's cpu, on europa in process. Cause by reading: SortedPartition::new assumes disk, and only a get that finds nothing clears it (Resolved #80)."
+  - id: "O211"
+    title: "O211 A walk of archived one-row partitions reads a run a merge job, a tablet at a time"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o211-a-walk-of-archived-one-row-partitions-reads-a-run-a-merge-job-a-tablet-at-a-time"]
+    description:
+      why: "A scan's walk of one tablet reads one short run in each merge job that wrote it, 19 device reads for 48 kibibyte records, so an archived scan's shard spends most of its cycles in the kernel's reads."
+      what: "A scan reads an archived table's records in fewer, larger runs, several small tablets' records a run, so its shard spends less of its cpu a row on reads."
+      details: "Found by O189's profile (2026-12-05), filed by the user's choice rather than built in O189. In process on europa, one shard, the Optane 900P unpolled, mimalloc, 200,000 kibibyte one-row partitions archived: 0.4 device reads a row, the shard 5,012 ns a row (2,650 in the kernel), 55% of its cycles the reactor's. A merge job writes partitions in key order and a tablet is a key's top twelve bits, so the next tablets' records lie right after a tablet's in each job. The record is `shoal-spike-scan/results/o189/README.md`."
+  - id: "O212"
+    title: "O212 A scan page's every poll reads its thread's cpu clock by syscall, twice"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice"]
+    description:
+      why: "F157 reads CLOCK_THREAD_CPUTIME_ID, a syscall on Linux, at both ends of every poll of a page's merge, readers and task, and F130 at every loop step, about 4% of a resident scan's shard cycles and 5% of an archived one's."
+      what: "A page's parts are timed with fewer thread-cpu syscalls, a short poll counted by its wall or the task clock read from a mapped perf event, F157's figures kept."
+      details: "Found by O189's profile (2026-12-05), in process on europa, user and kernel cycles. The record is `shoal-spike-scan/results/o189/README.md`."
   - id: "ab-one-codegen-unit"
     title: "An in-process A/B built with one codegen unit"
     optional: true

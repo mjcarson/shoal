@@ -2309,6 +2309,28 @@ python3 -I shoal-spike-scan/results/o188/lab-report.py ../shoal-benchmarks/shoal
 cargo test -p shoal-proto --lib a_parts_polls_and_cpu_are_counted_apart
 SHOAL_O189_DIR=/optane/o189 SHOAL_O189_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
     --test scan_cpu -- --ignored --nocapture --exact what_a_merge_costs
+# side A (865b1d26) in a worktree beside the repo (target/lab/o189-ab/wt-a, the forks symlinked beside it), built as one
+# codegen unit and again with frame pointers and line tables; its release runs on both allocators and their tables; its
+# profile, cycles in user and kernel on the shard's cpu stamped on CLOCK_MONOTONIC (perf record -k mono, under sudo), each
+# sample put in its run's window and split by part, the merge's and readers' by what they did and the kernel's by group
+sh shoal-spike-scan/results/o189/a-runs.sh
+python3 -I shoal-spike-scan/results/o189/a-report.py ../shoal-benchmarks/shoal-spike-scan/results/o189/a-release \
+    > shoal-spike-scan/results/o189/a-report.md
+ALLOC=system sh shoal-spike-scan/results/o189/perf.sh; ALLOC=mimalloc sh shoal-spike-scan/results/o189/perf.sh
+# (the profiles are kept xz-compressed in ../shoal-benchmarks: `xz -dk prof-a-*.data.xz` first)
+cd ../shoal-benchmarks/shoal-spike-scan/results/o189/profile && PERF="sudo -n perf" python3 -I \
+    ../../../../../shoal/shoal-spike-scan/results/o189/perf-groups.py prof-a-mimalloc.data prof-a-mimalloc-runs.txt
+# side B (cf75db4e): page_fit and split, held_capture, Handed, fold_piece; side C (8b59b73d): the map's view stepped with no
+# await (RunCursor::ready, MergeCursor::try_next, Scan::try_next, PageReads::head_now); their rows
+cargo test -p shoal-core --lib -- fit_tests a_view_stepped_with_no_await_hands_out_what_the_awaited_one_does
+# O189's A/B/C in process: each side in target/lab/o189-ab/wt-{a,b,c} built as one codegen unit (build-cgu1.sh builds B and
+# C, one after the other), four rounds a side in the order A B C C B A B C A A C B, each round on the system's allocator and
+# mimalloc in turn (RESUME=1 keeps the rounds taken), europa's tmdb node stopped and never reef.service; then side by side,
+# a round's figure the median of its three runs, and the rules judged
+sh shoal-spike-scan/results/o189/build-cgu1.sh
+sh shoal-spike-scan/results/o189/inproc-cgu1.sh
+python3 -I shoal-spike-scan/results/o189/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o189/inproc-cgu1 \
+    > shoal-spike-scan/results/o189/inproc-cgu1-report.md
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row
