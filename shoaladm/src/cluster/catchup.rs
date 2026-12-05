@@ -3,12 +3,15 @@
 //! A copy's `committed` is the commit its group's leader last sent it, so a node's own
 //! committed-to-applied gap (`lag_max`) reads zero until each leader has reached it, and a few
 //! entries on most polls under steady writes: it cannot say the node caught up. What can is each
-//! of the node's copies' applied index against the commit the other members' copies reported, read
-//! just before it. A copy that applied what they had committed is within one poll of its group
+//! of the node's copies' applied index against the commit the other members' copies reported a
+//! poll before. A copy that applied what they had committed then is within one poll of its group
 //! ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md)).
 //!
 //! The reads are the `Replication` admin read's answer as a node builds it: its node's
-//! replication, with every shard's report and every group in it.
+//! replication, with every shard's report and every group in it. A read is what its node's shards
+//! last reported, up to a detector tick old (500 ms by default), so two nodes' reads of one poll
+//! differ by up to a tick of a steady load: the reads judged against are a poll older than the
+//! node's own, and a poll is longer than a tick.
 
 use shoal::serde_json::Value;
 use std::collections::BTreeMap;
@@ -68,7 +71,7 @@ fn copies(read: &Value) -> Vec<Copy> {
 /// while it cannot be judged
 ///
 /// It is the most entries any of its copies applied short of the largest commit the other
-/// members' copies of that group reported, read just before its own; zero is caught up. A copy
+/// members' copies of that group reported, read a poll before its own; zero is caught up. A copy
 /// installing a snapshot is at least one behind. It cannot be judged while:
 ///
 /// - nothing answered for the other members;
@@ -83,7 +86,7 @@ fn copies(read: &Value) -> Vec<Copy> {
 ///
 /// * `node` - The node that came back
 /// * `itself` - Its own `Replication` read
-/// * `others` - The other members' `Replication` reads, taken before its own
+/// * `others` - The other members' `Replication` reads, taken a poll before its own
 #[must_use]
 pub fn behind(node: Uuid, itself: &Value, others: &[Value]) -> Option<u64> {
     // with nothing read for the other members there is nothing to judge it against

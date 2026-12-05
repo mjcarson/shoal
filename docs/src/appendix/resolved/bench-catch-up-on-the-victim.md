@@ -52,12 +52,15 @@ The lab run of the build before the fix and the build with it follows this chang
 
 **The judgment** is `crate::cluster::catchup::behind` (`shoaladm/src/cluster/catchup.rs`), a pure
 function of three things: the returning node's `Replication` read, and the other members' reads taken
-just before it.
+a poll before it.
 
 - A sample is the most entries any of the node's copies applied short of the largest `committed` the
   other members' copies of that group reported. Zero is caught up.
-- A copy that applied what the others had committed when they were read is within one poll of its
-  group, so the judgment holds under a steady load.
+- **The others' reads are a poll older than the node's.** A member's read is what its shards last
+  reported, up to a detector tick old (`cluster.failure_detector.interval_ms`, 500 ms by default), so
+  two nodes' reads of one poll differ by up to a tick of a steady load. A copy that applied what the
+  others had committed a poll (a second) before is within a poll of its group, which holds under a
+  load and does not hold for a node seconds behind.
 - A copy installing a snapshot is at least one behind.
 - **A poll is not judged** while nothing was read of the others, while the node has reported no shard
   or has groups starting, while a group the others say it hosts is missing from its report or not
@@ -78,9 +81,9 @@ deployed cluster's members need not each hold every group.
   for nothing.
 - After the `restart` mark it dials the node with the login until it answers, on a connection of its
   own, as shoaladm's upgrade waits on one.
-- It then takes, once a second, every other member's read and then the node's own, pushes each poll
-  that can be judged, and marks `converged` at loadgen's `converged`, the first of two samples in a
-  row at zero.
+- It then takes, once a second (`POLL`), every other member's read and then the node's own, judges
+  the node's against the others' of the poll before, pushes each poll that can be judged (never the
+  first), and marks `converged` at loadgen's `converged`, the first of two samples in a row at zero.
 - **A node that never answers by `--event-timeout` fails the event**, by name. It used to leave it
   `unfinished`, which a capture also says when the node answered and did not catch up.
 
@@ -103,15 +106,21 @@ is one path.
 - **The node's archived bytes or WAL segments settling level with the others'**, item 209's fallback.
   They settle on a compaction's schedule, not on the log, and a node's bytes need not match its
   peers' when its tablets differ.
+- **The others' reads of the same poll**, which the fix was first committed with (`e3c058ed`). On the
+  lab, a titan caught up under a steady load stayed 30 to 1,800 entries short of them for twenty
+  seconds and more, and its `converged` came only when the arm's inserts ran out: a tick of reports'
+  age, read as lag. A tolerance in entries would have to know each group's rate; a poll's age needs
+  none.
 - **Reusing a client of the node made before it went down.** Its pool would have to reconnect to a
   restarted process under the old client's state. A fresh connection, opened once the node answers,
   is what the upgrade's wait already trusts.
 
 ## Invariants to uphold
 
-- **Read the other members before the node.** The judgment counts a copy as caught up when it applied
-  what the others had committed when they were read; read after it, the others' commit would have
-  moved on and a healthy node would be judged behind.
+- **Judge the node against the others' reads of the poll before, and keep the poll longer than a
+  member's report tick.** Reads of one poll differ by up to a tick of a steady load, which reads as
+  a lag that never ends while the load runs (the lab's first run of the fix, below). A
+  `failure_detector.interval_ms` past a second would bring it back.
 - **Never judge a node by its own `committed`** while any other member's copy of the group answered.
 - **The event's clients are made before the arm's clock starts.** Dialing the members inside the arm
   would put a connection's cost in its seconds.
@@ -128,6 +137,10 @@ is one path.
   The judgment here lives under `cluster` so the upgrade can take it up.
 - A sample is a lower bound. When only some of a group's other copies answer, the largest commit among
   them may be under the leader's, and the node is judged against that.
+- **Caught up means within a poll of its groups**, a second of commits, not level with them: a node
+  that keeps a second behind under a load is called caught up.
+- Nothing ties the poll to a cluster's `failure_detector.interval_ms`. One set past a second reads a
+  caught-up node as behind under a load.
 
 ## Tests
 

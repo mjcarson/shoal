@@ -200,8 +200,9 @@ A rebalance or decommission records `p99_ratio_permille`, the during p99 over th
 After a restart, ~~the cluster's largest replication lag is sampled each second until two samples
 in a row are zero~~ the node itself is dialed once it answers, and each second every other
 member's `Replication` read is taken and then its own. A sample is how many entries its copies
-applied short of the largest commit the other members' copies reported, and it caught up at the
-first of two samples in a row at zero. A second it cannot be judged in, its groups still starting
+applied short of the largest commit the other members' copies reported a poll before, since a
+member's read is up to a detector tick old, and it caught up at the first of two samples in a row
+at zero: within a poll of its groups. A second it cannot be judged in, its groups still starting
 or a member unread, leaves no sample, and a node that never answers fails the event
 ([Resolved #209, #379](../appendix/resolved/bench-catch-up-on-the-victim.md)).
 

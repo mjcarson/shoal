@@ -1253,7 +1253,7 @@ upgrade page already names as a limitation ([Cluster upgrade](../features/cluste
 asked of the wrong node. Not reproduced.
 
 **Fix direction:** judge the node as the bench now does, by `crate::cluster::catchup::behind`: each of its copies'
-applied index against the largest commit the other members' copies reported, read just before its own, through a client
+applied index against the largest commit the other members' copies reported a poll before its own, through a client
 of every other member.
 
 ### 221. A strong exists takes no read barrier, and is never refused as stale or steered off an installing copy

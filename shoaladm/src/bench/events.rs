@@ -48,6 +48,12 @@ use crate::deploy::remote::{quote, Host};
 /// How long past an operation's done an arm keeps running, so the after window has something in it
 const AFTER_DONE: Duration = Duration::from_secs(10);
 
+/// How often a returning node's catch-up is sampled, which has to be longer than a member's report
+/// tick (`cluster.failure_detector.interval_ms`, 500 ms by default): each sample is judged against
+/// what the other members had committed a poll before
+/// ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md))
+const POLL: Duration = Duration::from_secs(1);
+
 /// What an event acts on, decided before the arm starts
 #[derive(Debug, Clone)]
 pub struct EventPlan {
@@ -208,10 +214,12 @@ async fn bring_back(target: &str, unit: &str, restore: &Arc<Mutex<Restore>>) -> 
 /// The node is dialed once it answers again, on a connection of its own as shoaladm's upgrade
 /// waits on one. Each second every other member's `Replication` read is taken, then the node's
 /// own, and a sample is how many entries its copies applied short of what the others' copies had
-/// committed ([`behind`]); caught up is two samples in a row at none. A second it cannot be judged
-/// in, a group still starting or a member unread, leaves no sample. A member's own lag never says
-/// whether the node caught up: a copy is told of a commit only by its leader, so a node that stayed
-/// up and one not yet reached both read none
+/// committed a poll before ([`behind`]); caught up is two samples in a row at none, the node within
+/// a poll of its groups. A read is its node's last report, up to a detector tick old, so the reads
+/// of one poll differ by that much of a steady load and are never judged against each other. A
+/// second it cannot be judged in, the first, a group still starting or a member unread, leaves no
+/// sample. A member's own lag never says whether the node caught up: a copy is told of a commit
+/// only by its leader, so a node that stayed up and one not yet reached both read none
 /// ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md)).
 ///
 /// # Arguments
@@ -252,24 +260,31 @@ where
         .await
         .map_err(|error| eyre!("{node} did not answer after its restart: {error}"))?;
     let mut samples = Vec::new();
+    // what the members that stayed up had committed at the poll before, which the node is judged
+    // against: a member's read is its shards' last report, up to a detector tick old, so two reads
+    // of one poll differ by that much of a steady load
+    let mut earlier: Option<Vec<shoal::serde_json::Value>> = None;
     while clock.started().elapsed() < deadline {
-        // the members that stayed up first, so what they committed was committed before its read
+        // the members that stayed up, read now for the next poll to judge against
         let mut others = Vec::with_capacity(returning.others.len());
         for other in &returning.others {
             if let Ok(read) = read(other, AdminKind::Replication).await {
                 others.push(read);
             }
         }
-        // then the node's own copies, judged against them
-        if let Ok(own) = read(&itself, AdminKind::Replication).await {
-            if let Some(gap) = behind(node, &own, &others) {
-                samples.push((clock.elapsed_ms(), gap));
-                if converged(&samples).is_some() {
-                    break;
+        // the node's own copies, judged against what the others had committed a poll ago
+        if let Some(earlier) = &earlier {
+            if let Ok(own) = read(&itself, AdminKind::Replication).await {
+                if let Some(gap) = behind(node, &own, earlier) {
+                    samples.push((clock.elapsed_ms(), gap));
+                    if converged(&samples).is_some() {
+                        break;
+                    }
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        earlier = Some(others);
+        tokio::time::sleep(POLL).await;
     }
     let converged_ms = converged(&samples);
     Ok(Catchup { samples, converged_ms })
