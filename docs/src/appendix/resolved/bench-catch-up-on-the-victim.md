@@ -46,7 +46,18 @@ established by reading: the report's `committed` field and the fork's append han
 says. Not reproduced by a test against the unfixed tree: the defect was in which node the bench
 asked, through a cluster, and no in-process test reaches the bench's event path.
 
-The lab run of the build before the fix and the build with it follows this change.
+**On the lab** (2026-12-05), `rw50` at 16 a bundle ran on a side cluster of europa, titan and hyperion at a factor
+of three, beside the user's `tmdb`. Titan was killed for about 15 s, with two runs a side. The record is
+`shoal-spike-scan/results/i379/`, and its captures are in `../shoal-benchmarks` at the same path.
+
+| Build | Converged after the restart | Its samples |
+| --- | --- | --- |
+| `6dd260ce`, before | 1.0 s, 4.0 s | a survivor's own lag: 0, 4, 56 |
+| `e3c058ed`, the others' reads of the same poll | 26.6 s, 23.3 s, once the arm's inserts ran out | titan 46,588 and 45,466 behind at 1.5 s, then 30 to 1,800 short under load |
+| `5db0e6ec`, the others' reads of the poll before | 6.8 s, 5.5 s, under load | titan 44,393 and 31,161 behind at 1.5 s, falling to none |
+
+So the build before marked titan caught up while it was tens of thousands of entries behind. The first commit of the
+fix found the reads' age, below.
 
 ## The fix
 

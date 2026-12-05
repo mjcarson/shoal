@@ -832,17 +832,25 @@ nodes:
       details: "Found by I379's fix (2026-12-04), by reading the source; not reproduced. A copy's `committed` is the leader's commit as last sent to it, so `upgrade::caught_up`'s `lag_max == 0` passes a node not yet reached. Fix direction: `restart_and_wait` takes `crate::cluster::catchup::behind` over an admin client of every other member, read a poll before the node."
   - id: "I379"
     title: "Item 379: a bench's restart timed on a survivor"
-    status: in-progress
+    status: done
     docs: ["../../../appendix/resolved/bench-catch-up-on-the-victim.md"]
     description:
       why: "A bench's kill or stop event times the victim's catch-up by polling a member that stayed up, whose own lag is near zero, so `converged_ms` says only when the members saw the victim up."
-      what: "The event times its catch-up on the restarted node itself, judging each of its copies' applied index against what the other members' copies committed, so a capture's `converged_ms` says when the victim's groups caught up."
-      details: "Decided with the user (2026-12-04): item 209 is the same defect and is resolved with it. A copy's `committed` is the leader's commit as last sent to it, so the victim's own `lag_max` reads zero until each leader reaches it and is rarely zero twice under steady writes; the victim's applied index per group is judged against the largest `committed` the other members' copies reported a poll before, since a member's read is up to a detector tick old. `upgrade::caught_up` has the same weakness and is filed as item 483, not fixed here. Proved by unit tests and a lab kill event, the build before and the fix."
+      what: "The event times its catch-up on the restarted node itself, judging each of its copies' applied index against what the other members' copies had committed a poll before, so a capture's `converged_ms` says when the victim's groups caught up."
+      details: "Decided with the user (2026-12-04): item 209 is the same defect and is resolved with it. A copy's `committed` is the leader's commit as last sent to it, so the victim's own `lag_max` reads zero until each leader reaches it and is rarely zero twice under steady writes; the victim's applied index per group is judged against the largest `committed` the other members' copies reported a poll before, since a member's read is its shards' last report, up to a 500 ms detector tick old. `upgrade::caught_up` has the same weakness and is filed as item 483 (I483), not fixed here. On the lab (2026-12-05, rw50 at 16 a bundle, titan killed for 15 s, two runs a side): the build before (6dd260ce) marked converged 1.0 s and 4.0 s after the restart on a survivor's lag of 0 to 56; the fix as first committed (e3c058ed), judging against the others' reads of the same poll, saw titan 46,588 and 45,466 behind at 1.5 s but then 30 to 1,800 short under load from the reads' age, converging only when the inserts ran out; the fix as kept (5db0e6ec) saw titan 44,393 and 31,161 behind and marked converged 6.8 s and 5.5 s after the restart, under load. The fourth criterion said the build before marks within about 2 s; its second run marked at 4.0 s, so it was reworded to what it is for. Its lab record is `shoal-spike-scan/results/i379/`."
     acceptance:
       - unit: "A returning node is judged behind by the most entries any of its copies applied short of what the other members' copies reported committed, and caught up at none"
+        status: met
+        test: "shoaladm/src/cluster/catchup.rs::tests::behind_by_the_gap_to_the_others_commit"
       - unit: "A node is never judged caught up while a group the other members say it hosts is missing from its report, starting, not up or installing"
+        status: met
+        test: "shoaladm/src/cluster/catchup.rs::tests::a_group_it_should_host_and_does_not_report_is_unjudged"
       - unit: "A group whose copies elsewhere did not answer leaves the node unjudged, and a group with no copy elsewhere is judged by its own commit"
-      - feature: "On the lab, the fixed build's `converged` mark lands when titan's groups caught up, where the build before marks it within about 2 s of the restart"
+        status: met
+        test: "shoaladm/src/cluster/catchup.rs::tests::a_group_no_other_copy_answered_is_unjudged"
+      - feature: "On the lab, the fixed build's `converged` mark lands when titan's samples fall to none, where the build before marks it while titan is still tens of thousands of entries behind"
+        status: met
+        test: "shoal-spike-scan/results/i379/README.md (lab run, 2026-12-05)"
   - id: "I381"
     title: "Item 381: a get that named no key was never answered"
     status: done

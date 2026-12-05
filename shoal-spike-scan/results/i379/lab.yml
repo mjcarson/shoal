@@ -1,0 +1,65 @@
+# I379's lab run: a side cluster for `shoaladm bench`'s kill event, run beside the user's tmdb
+# cluster (`--allow-neighbours`), never touching it. The bench copies this into `i379-bench`, every
+# root and device moved to `<path>-bench` and every port by 100, and tears that copy down after.
+#
+# Its roots are its own: europa's on the Optane, titan's and hyperion's on /xfs, since their
+# /optane is a directory on a root volume (hyperion's is 90% full). Its one pool device a node is
+# its own too, `<root>/shoal-i379-pool`, whose `-bench` directory is made by hand for the run and
+# removed after. Nothing here names /var/lib/reef, and no node is on europa's core 15.
+name: i379
+server: /home/mcarson/projects/claude/shoal/target/lab/i379/after/release/tmdb-dataset-node
+ports:
+  client: 13000
+  peer: 13001
+  control: 13002
+replication_factor: 3
+control_voters: 3
+retire_after: 15s
+tracing: Info
+user: shoal
+admin: admin
+users: [reader]
+grants:
+  reader:
+    tables:
+      '*': [read]
+    buckets:
+      '*': [read]
+pools:
+  fast:
+    class: ssd
+    redundancy: {replicas: 3}
+    failure_domain: host
+buckets:
+  Posters: {pool: fast}
+groups:
+  europa:
+    storage:
+      latency: /optane/shoal-i379
+    # two shards on cores 1 and 2, the object executor on the control core's other thread
+    resources:
+      cores: 2
+      memory: 2Gi
+      control_core_shared: false
+      object_cpus: [16]
+    devices:
+      - {path: /optane/shoal-i379-pool, class: ssd}
+  zen1:
+    storage:
+      latency: /xfs/shoal-i379
+    # two shards, the object executor on cpu 7
+    resources:
+      cores: 2
+      memory: 2Gi
+      control_core_shared: false
+      object_cpus: [7]
+    devices:
+      - {path: /xfs/shoal-i379-pool, class: ssd}
+nodes:
+- name: europa
+  address: 172.16.2.10
+  group: europa
+- name: titan
+  group: zen1
+- name: hyperion
+  group: zen1
