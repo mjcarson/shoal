@@ -150,7 +150,8 @@ A build carries `MIN_PEER_VERSION..=PROTOCOL_VERSION` and every link negotiates 
 both read ([C2](transport.md#compatibility-and-the-wire-version)). `Members.wire` reports the
 activated version and the range the members speak. The order: one failure domain at a time,
 stop, install, start - `cluster.transport.wire_version` pins a node at the old version through
-the window if wanted - wait for `Readiness` and for `Replication.lag_max` to reach zero; lift
+the window if wanted - wait for `Readiness` and for `Replication.lag_max` to reach zero (which a node behind
+reads until each leader has reached it, [item 483](../appendix/known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up)); lift
 the pins; when `min_member` is the new version, `Activate { wire }`, which the leader refuses
 until every non-removed member's running build reports it, never lowers, and past which a
 build below it is refused at the hello and stops itself at start. Rollback is a downgrade

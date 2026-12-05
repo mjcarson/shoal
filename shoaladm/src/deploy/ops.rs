@@ -365,6 +365,141 @@ pub struct Facts {
     pub claimed: bool,
 }
 
+/// The admin every node was configured with, carried to a task that dials a member away from
+/// its deployment
+///
+/// A bench's kill or stop event dials the node it started again once it answers, from the
+/// event's own task
+/// ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md)).
+#[derive(Clone)]
+pub struct AdminLogin {
+    /// The admin's principal
+    principal: String,
+    /// Its password
+    password: String,
+    /// The deployment's congestion control for objects, as its nodes' ends take (F112)
+    object_congestion: Option<String>,
+}
+
+impl std::fmt::Debug for AdminLogin {
+    /// Name the principal and the congestion control, never the password
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Where it is written
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminLogin")
+            .field("principal", &self.principal)
+            .field("password", &"<hidden>")
+            .field("object_congestion", &self.object_congestion)
+            .finish()
+    }
+}
+
+impl AdminLogin {
+    /// Connect to a node as the admin, retrying while it comes up
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The node's client address
+    /// * `deadline` - How long to keep trying while it comes up
+    ///
+    /// # Errors
+    ///
+    /// When no connection could be had by the deadline.
+    pub async fn connect<S>(&self, addr: &str, deadline: Instant) -> color_eyre::Result<Arc<Shoal<S>>>
+    where
+        S: QuerySupport + Send + Sync + 'static,
+        for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived:
+            rkyv::bytecheck::CheckBytes<
+                rkyv::rancor::Strategy<
+                    rkyv::validation::Validator<
+                        rkyv::validation::archive::ArchiveValidator<'a>,
+                        rkyv::validation::shared::SharedValidator,
+                    >,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        // an admin connection, which may reach a node of an older build by its fingerprint (F93)
+        let credentials = (self.principal.clone(), self.password.clone());
+        let congestion = self.object_congestion.as_deref();
+        connect_as(addr, deadline, Routing::default(), credentials, congestion, true).await
+    }
+}
+
+/// Connect to a node as a principal, saying where the client sends its queries
+///
+/// # Arguments
+///
+/// * `addr` - The node's client address
+/// * `deadline` - How long to keep trying while it comes up
+/// * `routing` - Where the client sends its queries
+/// * `credentials` - The principal and its password
+/// * `object_congestion` - The deployment's congestion control for objects (F112)
+/// * `admin` - Whether the connection carries admin requests alone, so a node of a build this
+///   one's schema appends to may be reached under that build's fingerprint
+///   ([F93](../../../docs/src/features/operations-and-the-real-cluster.md))
+///
+/// # Errors
+///
+/// When no connection could be had by the deadline.
+async fn connect_as<S>(
+    addr: &str,
+    deadline: Instant,
+    routing: Routing,
+    credentials: (String, String),
+    object_congestion: Option<&str>,
+    admin: bool,
+) -> color_eyre::Result<Arc<Shoal<S>>>
+where
+    S: QuerySupport + Send + Sync + 'static,
+    for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    let (principal, password) = credentials;
+    // the ancestor's fingerprint this connection presents, once a node of that build said so
+    let mut presented: Option<u64> = None;
+    loop {
+        // authenticate as the admin every node was configured with, or one of the users
+        let mut builder = Shoal::<S>::builder()
+            .endpoint(addr)
+            .credentials(Credentials::scram(principal.clone(), password.clone()))
+            .routing(routing)
+            // the deployment's congestion control for objects, as its nodes' ends take (F112)
+            .object_congestion(object_congestion);
+        if let Some(ancestor) = presented {
+            builder = builder.present_ancestor(ancestor);
+        }
+        let built = builder.build().await;
+        match built {
+            Ok(shoal) => return Ok(Arc::new(shoal)),
+            // a node still running the build this one replaces refuses this schema's
+            // fingerprint, and names its own: an admin connection presents that one, which
+            // this schema's lineage holds, and sends admin requests alone (F93)
+            Err(shoal::client::Errors::Handshake(shoal::client::ConnectError::Protocol(
+                shoal::shared::protocol::ProtocolError::SchemaMismatch { theirs, .. },
+            ))) if admin
+                && presented.is_none()
+                && theirs != S::SCHEMA_FINGERPRINT
+                && S::FINGERPRINT_LINEAGE.contains(&theirs) =>
+            {
+                presented = Some(theirs);
+            }
+            // a node that is still starting refuses; keep trying until the deadline
+            Err(_) if Instant::now() < deadline => tokio::time::sleep(POLL_INTERVAL).await,
+            Err(error) => return Err(eyre!("could not connect to {addr}: {error:?}")),
+        }
+    }
+}
+
 /// A deployment: an inventory, the state it keeps, and where its node program comes from
 pub struct Deployment {
     /// What to deploy
@@ -1371,8 +1506,8 @@ impl Deployment {
             >,
     {
         let credentials = self.principal()?;
-        self.connect_as(addr, deadline, routing, credentials, false)
-            .await
+        let congestion = self.inventory.object_congestion.as_deref();
+        connect_as(addr, deadline, routing, credentials, congestion, false).await
     }
 
     /// Connect to a node as the cluster's admin, whoever this command connects as
@@ -1407,81 +1542,21 @@ impl Deployment {
                 >,
             >,
     {
-        let credentials = (self.inventory.admin.clone(), self.state.password()?);
-        self.connect_as(addr, deadline, Routing::default(), credentials, true)
-            .await
+        // the admin's login, which a task away from the deployment dials with too
+        self.admin_login()?.connect(addr, deadline).await
     }
 
-    /// Connect to a node as a principal, saying where the client sends its queries
-    ///
-    /// # Arguments
-    ///
-    /// * `addr` - The node's client address
-    /// * `deadline` - How long to keep trying while it comes up
-    /// * `routing` - Where the client sends its queries
-    /// * `credentials` - The principal and its password
-    /// * `admin` - Whether the connection carries admin requests alone, so a node of a build this
-    ///   one's schema appends to may be reached under that build's fingerprint
-    ///   ([F93](../../../docs/src/features/operations-and-the-real-cluster.md))
+    /// The admin every node was configured with, as a login a task of its own can dial with
     ///
     /// # Errors
     ///
-    /// When no connection could be had by the deadline.
-    async fn connect_as<S>(
-        &self,
-        addr: &str,
-        deadline: Instant,
-        routing: Routing,
-        credentials: (String, String),
-        admin: bool,
-    ) -> color_eyre::Result<Arc<Shoal<S>>>
-    where
-        S: QuerySupport + Send + Sync + 'static,
-        for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived:
-            rkyv::bytecheck::CheckBytes<
-                rkyv::rancor::Strategy<
-                    rkyv::validation::Validator<
-                        rkyv::validation::archive::ArchiveValidator<'a>,
-                        rkyv::validation::shared::SharedValidator,
-                    >,
-                    rkyv::rancor::Error,
-                >,
-            >,
-    {
-        let (principal, password) = credentials;
-        // the ancestor's fingerprint this connection presents, once a node of that build said so
-        let mut presented: Option<u64> = None;
-        loop {
-            // authenticate as the admin every node was configured with, or one of the users
-            let mut builder = Shoal::<S>::builder()
-                .endpoint(addr)
-                .credentials(Credentials::scram(principal.clone(), password.clone()))
-                .routing(routing)
-                // the deployment's congestion control for objects, as its nodes' ends take (F112)
-                .object_congestion(self.inventory.object_congestion.as_deref());
-            if let Some(ancestor) = presented {
-                builder = builder.present_ancestor(ancestor);
-            }
-            let built = builder.build().await;
-            match built {
-                Ok(shoal) => return Ok(Arc::new(shoal)),
-                // a node still running the build this one replaces refuses this schema's
-                // fingerprint, and names its own: an admin connection presents that one, which
-                // this schema's lineage holds, and sends admin requests alone (F93)
-                Err(shoal::client::Errors::Handshake(shoal::client::ConnectError::Protocol(
-                    shoal::shared::protocol::ProtocolError::SchemaMismatch { theirs, .. },
-                ))) if admin
-                    && presented.is_none()
-                    && theirs != S::SCHEMA_FINGERPRINT
-                    && S::FINGERPRINT_LINEAGE.contains(&theirs) =>
-                {
-                    presented = Some(theirs);
-                }
-                // a node that is still starting refuses; keep trying until the deadline
-                Err(_) if Instant::now() < deadline => tokio::time::sleep(POLL_INTERVAL).await,
-                Err(error) => return Err(eyre!("could not connect to {addr}: {error:?}")),
-            }
-        }
+    /// When the admin's password cannot be read.
+    pub fn admin_login(&self) -> color_eyre::Result<AdminLogin> {
+        Ok(AdminLogin {
+            principal: self.inventory.admin.clone(),
+            password: self.state.password()?,
+            object_congestion: self.inventory.object_congestion.clone(),
+        })
     }
 
     /// Bootstrap a new cluster from the inventory's bootstrap set
@@ -2626,6 +2701,23 @@ pub fn seed_addresses(frame: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// An admin login carried to an event's task names its principal and never prints its password
+    /// ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md))
+    #[test]
+    fn an_admin_login_never_prints_its_password() {
+        // a login as a deployment hands one to a bench's event
+        let login = super::AdminLogin {
+            principal: "admin".to_string(),
+            password: "a-secret-of-the-state-dir".to_string(),
+            object_congestion: Some("bbr".to_string()),
+        };
+        let printed = format!("{login:?}");
+        // the principal and the congestion control are there, the password is not
+        assert!(printed.contains("admin"), "{printed}");
+        assert!(printed.contains("bbr"), "{printed}");
+        assert!(!printed.contains("a-secret-of-the-state-dir"), "{printed}");
+    }
 
     /// A deploy step asks its request again while the control group has no leader, and takes any
     /// other answer as it is (item 337)

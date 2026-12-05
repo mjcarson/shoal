@@ -239,17 +239,20 @@ impl Cluster {
         Ok(clients)
     }
 
-    /// Every member a scan asks its pages of, each by its name and node with a client as the
-    /// cluster's admin: the deployed nodes', or the one address ([F115](../../../docs/src/features/bench-scans.md))
+    /// Every member, each by its name and node with a client as the cluster's admin: the deployed
+    /// nodes', or the one address
     ///
-    /// An admin walk reads a table whole, so only an admin may ask on a cluster, whoever the
-    /// driver's own clients connect as; a node started by hand answers a connection that is not
-    /// authenticated. A member that does not answer is left out, and none answering is an error.
+    /// What a scan asks its pages of ([F115](../../../docs/src/features/bench-scans.md)): an
+    /// admin walk reads a table whole, so only an admin may ask on a cluster, whoever the driver's
+    /// own clients connect as; a node started by hand answers a connection that is not
+    /// authenticated. And what a kill or stop judges its node's catch-up against, every member but
+    /// that node ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md)).
+    /// A member that does not answer is left out, and none answering is an error.
     ///
     /// # Errors
     ///
     /// When no member answers.
-    async fn scan_members<S>(&self) -> color_eyre::Result<Vec<ScanMember<S>>>
+    async fn admin_members<S>(&self) -> color_eyre::Result<Vec<ScanMember<S>>>
     where
         S: QuerySupport + Send + Sync + 'static,
         for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
@@ -1911,15 +1914,18 @@ where
             Some(name.ok_or_else(|| eyre!("no node is the event's victim {victim:?}"))?)
         }
     };
-    let (node_id, target) = match &node {
+    let (node_id, target, addr) = match &node {
         Some(name) => {
             let found = record
                 .nodes
                 .get(name)
                 .ok_or_else(|| eyre!("{name} is not a deployed node of the cluster"))?;
-            (Some(found.node.clone()), Some(found.target.clone()))
+            // where it answers its clients, which a kill or stop dials once it is back
+            let address: std::net::IpAddr = found.address.parse()?;
+            let addr = crate::deploy::inventory::socket(address, deployment.inventory.ports.client);
+            (Some(found.node.clone()), Some(found.target.clone()), Some(addr))
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let table = spec
         .event_table
@@ -1947,6 +1953,7 @@ where
         node,
         node_id,
         target,
+        addr,
         unit,
         table,
         devices,
@@ -2081,7 +2088,7 @@ where
         let ordered = arm.scan.as_ref().is_some_and(|scan| scan.ordered)
             || (arm.event == EventKind::Scan
                 && spec.event_table.as_deref().is_some_and(|table| placements.contains_key(table)));
-        let scans = ScanDriver::new(cluster.scan_members::<S>().await?)
+        let scans = ScanDriver::new(cluster.admin_members::<S>().await?)
             .with_copies(spec.scan_copies)
             .with_placements(placements);
         let scans = match spec.scan_path {
@@ -2120,6 +2127,26 @@ where
             ready_event::<S>(ctx, cluster, arm, admin).await?;
             Some(event_plan::<S>(ctx, cluster, arm, admin).await?)
         }
+    };
+    // a kill or stop judges its node's catch-up against every member it leaves up, each read
+    // through an admin client of its own, and dials the node itself once it is back (items 209
+    // and 379)
+    let returning = match (&plan, cluster.deployment()) {
+        (Some(plan), Some(deployment)) if matches!(plan.kind, EventKind::Kill | EventKind::Stop) => {
+            let victim = plan.node_id.as_deref().and_then(|id| uuid::Uuid::parse_str(id).ok()).map(NodeId);
+            let others = cluster
+                .admin_members::<S>()
+                .await?
+                .into_iter()
+                .filter(|member| member.node != victim)
+                .map(|member| member.client)
+                .collect();
+            Some(super::events::Returning {
+                others,
+                login: deployment.admin_login()?,
+            })
+        }
+        _ => None,
     };
     // the main load: a table arm's picker over the tables, an object arm's buckets (F80), or a
     // scan arm's table (F115)
@@ -2277,6 +2304,7 @@ where
             plan,
             admin.clone(),
             scans.clone(),
+            returning,
             clock.clone(),
             restore.clone(),
             progress.clone(),

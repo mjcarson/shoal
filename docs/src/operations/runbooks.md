@@ -159,7 +159,10 @@ upgrade through the window.
 
 **Do.** Read `Members.wire`: `activated`, and the lowest and highest version members speak.
 Upgrade one failure domain at a time: stop the node, install the build, start it, wait for
-`Readiness` and for its groups to catch up (`Replication.lag_max` back to zero), then the next.
+`Readiness` and for its groups to catch up (`Replication.lag_max` back to zero, which need not mean caught up
+until each group's leader has reached the node: compare its groups' `applied` with another member's `committed`,
+[item 483](../appendix/known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up)),
+then the next.
 Inside the window the old and new builds negotiate the older version on every link. When every
 member reports the new version, `Activate { wire }`; it is refused naming any member below it.
 After the activation no member starts on a build below it, which is the rollback point.

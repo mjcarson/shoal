@@ -1239,9 +1239,9 @@ in five seconds at both. A scan of `Big` read 37.5 partitions a device read agai
 read again in those rounds, is 26.7 MiB a second of a Zen1 host's 970 EVO against 13.9 at the share's
 75 ms ([the record](../../appendix/optimizations.md#o149-larger-wal-segments-keep-a-tablets-records-together-four-times-longer),
 [W12](performance.md)). Its run found
-[item 379](../../appendix/known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up),
-drawn under *Found on the way*: a bench's kill event times its node's catch-up on a member that stayed
-up, so O149 timed its restarts on the node itself. **O147 is measured** (2026-11-10), its box green. It is
+[item 379](../../appendix/resolved/bench-catch-up-on-the-victim.md),
+drawn under *Found on the way*: a bench's kill event ~~times~~ timed its node's catch-up on a member that
+stayed up (fixed since, with item 209), so O149 timed its restarts on the node itself. **O147 is measured** (2026-11-10), its box green. It is
 built as [F139](../../features/io-workers-off-the-shards.md), `resources.io_worker_cpus`, and was measured on
 the lab, `own` against `control` and `spare`. Off their cpus a Zen1 node's shards were runnable but waiting a
 tenth as long, and the cell lost a quarter of its inserts, so by the user's rule **`own` stays the default**

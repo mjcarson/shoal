@@ -197,8 +197,13 @@ arm keeps running until it is done, up to `--event-timeout` past its time.
 - for a background operation, at its requested and done marks.
 
 A rebalance or decommission records `p99_ratio_permille`, the during p99 over the before p99.
-After a restart, the cluster's largest replication lag is sampled each second until two samples
-in a row are zero.
+After a restart, ~~the cluster's largest replication lag is sampled each second until two samples
+in a row are zero~~ the node itself is dialed once it answers, and each second every other
+member's `Replication` read is taken and then its own. A sample is how many entries its copies
+applied short of the largest commit the other members' copies reported, and it caught up at the
+first of two samples in a row at zero. A second it cannot be judged in, its groups still starting
+or a member unread, leaves no sample, and a node that never answers fails the event
+([Resolved #209, #379](../appendix/resolved/bench-catch-up-on-the-victim.md)).
 
 ### The screen
 
@@ -344,11 +349,13 @@ deployment cannot be held across a spawn.
 
 ## Limitations
 
-- **An event arm's `converged` mark does not measure the node that was stopped.** It waits on
+- ~~**An event arm's `converged` mark does not measure the node that was stopped.** It waits on
   the lag the admin's own node reports, so it is marked about a second after the restart
-  whatever the victim's state
-  ([item 209](../appendix/known-issues.md#209-a-bench-event-arms-converged-mark-reads-the-wrong-nodes-lag)).
-  Judge a catch-up by the members' own figures in `shoaladm stats --basic` until it is fixed.
+  whatever the victim's state (item 209).
+  Judge a catch-up by the members' own figures in `shoaladm stats --basic` until it is fixed.~~
+  Since [Resolved #209, #379](../appendix/resolved/bench-catch-up-on-the-victim.md) it is judged
+  on the node that came back, against what the other members' copies committed. **A sample is a
+  lower bound** when only some of a group's other copies answer.
 - **~~Closed loop only~~ The main load is a closed loop** unless `--rate` names its workload. A worker sends more as
   answers come back, so the load is set by the depth, not offered at a rate. Coordinated omission applies: a
   stall delays the queries behind it rather than piling them up. Since

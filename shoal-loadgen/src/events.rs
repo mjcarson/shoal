@@ -127,14 +127,15 @@ pub fn p99_ratio_permille(before: f64, during: f64) -> Option<u64> {
     Some((during / before * 1000.0).round() as u64)
 }
 
-/// When a node that came back caught up, from its lag sampled once a second
+/// When a node that came back caught up, from how far behind it was sampled once a second
 ///
-/// Caught up is two samples in a row with nothing to apply, so one lucky sample between
+/// Caught up is two samples in a row with nothing behind, so one lucky sample between
 /// batches is not taken for the end.
 ///
 /// # Arguments
 ///
-/// * `samples` - When each sample was taken, in milliseconds on the arm's clock, and the lag
+/// * `samples` - When each sample was taken, in milliseconds on the arm's clock, and how many
+///   entries the node was behind
 #[must_use]
 pub fn converged(samples: &[(u64, u64)]) -> Option<u64> {
     // the first of two caught up samples in a row
@@ -145,9 +146,15 @@ pub fn converged(samples: &[(u64, u64)]) -> Option<u64> {
 }
 
 /// What a returning node's catch up looked like
+///
+/// Since [Resolved #209, #379](../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md)
+/// a sample is judged on the node itself: how many entries its copies had applied short of what
+/// the other members' copies had committed, read just before. ~~The lag a member that stayed up
+/// reported of its own copies.~~
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catchup {
-    /// Each sample: when, in milliseconds on the arm's clock, and how many entries it lagged by
+    /// Each sample: when, in milliseconds on the arm's clock, and how many entries the node's
+    /// copies had applied short of what the other members' copies had committed
     pub samples: Vec<(u64, u64)>,
     /// When it caught up, if it did
     pub converged_ms: Option<u64>,

@@ -5322,11 +5322,14 @@ the cpu a partition, which is what O149 was filed for.
 
 **How a restart was timed.** By `reconfigure --force` on hyperion inside the cell's measured window, which
 stops the node with SIGTERM, starts it, and waits until the node itself has every shard and group up, admits
-writes, lags its leaders by nothing and installs no snapshot (shoaladm's rule since
+writes, ~~lags its leaders by nothing~~ reports no lag of its own (a copy is told of a commit only by its
+leader, so this need not mean it caught up, [item 483](known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up))
+and installs no snapshot (shoaladm's rule since
 [Resolved #137](resolved/upgrade-waits-for-groups.md)). The bench's `kill` event was not used, for two
 reasons. The bench never takes a node of an attached cluster down. And its catch-up reads the lag a member
 that stayed up reports, where a node whose groups are still starting reads as none
-([item 379](known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up)). A clean stop seals and
+(item 379, since [resolved](resolved/bench-catch-up-on-the-victim.md) with item 209, the node itself judged against the
+other members' copies). A clean stop seals and
 merges nothing, so the restarted node replays what a killed one would.
 
 **As built** (2026-11-09). `DEFAULT_SEGMENT_BYTES` is 40 MiB (`server/conf/cluster.rs`), and every path

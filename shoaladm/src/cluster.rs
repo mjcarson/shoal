@@ -19,6 +19,7 @@
 //! content, so every decision can be tested without a terminal.
 
 pub mod actions;
+pub mod catchup;
 pub mod model;
 pub mod stats;
 

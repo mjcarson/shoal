@@ -118,9 +118,9 @@ the 6,000 movies landed. On the build with it, the whole load ran once at 573 ro
 no failure. A plausible mechanism, established by reading and not by profiling: every retry to
 the stopped member read and encoded a batch of three hundred entries, 75 MiB, on the shard that
 also commits the group's writes. The bench's own catch-up mark could not be used to judge this:
-it reads the lag of the node the bench's admin client is connected to, never the node that was
-stopped
-([item 209](../known-issues.md#209-a-bench-event-arms-converged-mark-reads-the-wrong-nodes-lag)).
+it ~~reads~~ read the lag of the node the bench's admin client is connected to, never the node that was
+stopped (item 209, since [resolved](bench-catch-up-on-the-victim.md) with item 379: the node itself
+is judged against what the other members' copies committed).
 
 ## Alternatives rejected
 

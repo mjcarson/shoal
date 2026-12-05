@@ -148,7 +148,13 @@ upgrade, rebuild it (or point `server:` at another build) and run `upgrade`.
   build nowhere on the host.
 - **`caught_up` wants `lag_max == 0`.** A node under steady write load can show a lag of a few
   entries on most polls. The wait polls once a second for three minutes, so a single zero is
-  enough, but a heavily loaded cluster could time out and revert a healthy node.
+  enough, but a heavily loaded cluster could time out and revert a healthy node. **And a zero
+  need not mean caught up:** a copy is told of a commit only by its group's leader, so a node
+  restarted behind reads no lag until each leader reaches it, and the wait can move on to the
+  next node while this one is behind
+  ([item 483](../appendix/known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up)).
+  The bench's catch-up judges a node against the other members' copies instead
+  ([Resolved #209, #379](../appendix/resolved/bench-catch-up-on-the-victim.md)).
 - **After an activation, `--rollback` fails.** The older build refuses to start below the
   activated wire version. The wait fails and the swap is reverted, so the node comes back on
   the new build, and the error explains why. The same holds after an `ExtendSchema`, for a

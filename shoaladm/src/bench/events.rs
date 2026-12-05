@@ -36,11 +36,13 @@ use shoal_loadgen::scans::{record_whole, ScanDriver};
 use shoal_loadgen::spec::EventKind;
 use shoal_loadgen::window::Window;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::hosts::{dropin_path, remove_dropin_script, Change, Restore};
+use crate::cluster::catchup::behind;
 use crate::cluster::{ClusterAction, Follow};
+use crate::deploy::ops::AdminLogin;
 use crate::deploy::remote::{quote, Host};
 
 /// How long past an operation's done an arm keeps running, so the after window has something in it
@@ -57,6 +59,8 @@ pub struct EventPlan {
     pub node_id: Option<String>,
     /// How ssh reaches that node
     pub target: Option<String>,
+    /// Where that node answers its clients, which a kill or stop dials once it is started again
+    pub addr: Option<String>,
     /// The cluster's unit
     pub unit: String,
     /// The table a repair or backup acts on
@@ -92,6 +96,18 @@ pub struct EventRun {
     /// A scan's pages, a window a second of the arm's clock, which the arm's own seconds take in
     /// ([F115](../../../docs/src/features/bench-scans.md)); none for every other event
     pub seconds: Vec<Window>,
+}
+
+/// What a kill or stop event judges its node's catch-up with, made before the arm starts
+///
+/// The node is judged against the members that stayed up, each read through a client of its own,
+/// and dialed once it answers again
+/// ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md)).
+pub struct Returning<S: QuerySupport> {
+    /// An admin client of every member but the event's node
+    pub others: Vec<Arc<Shoal<S>>>,
+    /// How the event's node is dialed as the admin once it answers again
+    pub login: AdminLogin,
 }
 
 /// Leave a mark on the arm's clock, and show it
@@ -186,31 +202,68 @@ async fn bring_back(target: &str, unit: &str, restore: &Arc<Mutex<Restore>>) -> 
         .map(|_| ())
 }
 
-/// Sample the cluster's largest replication lag once a second until it holds at zero
+/// Sample how far the returning node is behind the members that stayed up, once a second until it
+/// holds at caught up
 ///
-/// Sampling starts once the returning node is up again: before it reports, the cluster's lag
-/// is the lag of the members that stayed, which was never the question.
+/// The node is dialed once it answers again, on a connection of its own as shoaladm's upgrade
+/// waits on one. Each second every other member's `Replication` read is taken, then the node's
+/// own, and a sample is how many entries its copies applied short of what the others' copies had
+/// committed ([`behind`]); caught up is two samples in a row at none. A second it cannot be judged
+/// in, a group still starting or a member unread, leaves no sample. A member's own lag never says
+/// whether the node caught up: a copy is told of a commit only by its leader, so a node that stayed
+/// up and one not yet reached both read none
+/// ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md)).
 ///
 /// # Arguments
 ///
-/// * `admin` - A client of a member that stayed up
+/// * `returning` - The clients of the members that stayed up, and how to dial the node
 /// * `clock` - The arm's clock
 /// * `node` - The returning node's id
+/// * `addr` - Where it answers its clients
 /// * `deadline` - When to stop sampling, since the arm started
-async fn catch_up<S>(admin: &Arc<Shoal<S>>, clock: &ArmClock, node: &str, deadline: Duration) -> Catchup
+///
+/// # Errors
+///
+/// When the node did not answer by the deadline.
+async fn catch_up<S>(
+    returning: &Returning<S>,
+    clock: &ArmClock,
+    node: Uuid,
+    addr: &str,
+    deadline: Duration,
+) -> color_eyre::Result<Catchup>
 where
     S: QuerySupport + Send + Sync + 'static,
+    for<'a> <<S as QuerySupport>::ResponseKinds as rkyv::Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
 {
-    // the lag every group reports, as the largest of them, once the node is back among them
+    // the node itself, dialed until it answers or the deadline passes
+    let left = deadline.saturating_sub(clock.started().elapsed());
+    let itself = returning
+        .login
+        .connect::<S>(addr, Instant::now() + left)
+        .await
+        .map_err(|error| eyre!("{node} did not answer after its restart: {error}"))?;
     let mut samples = Vec::new();
     while clock.started().elapsed() < deadline {
-        if let Ok(model) = crate::cluster::poll(admin).await {
-            let back = model
-                .members
-                .iter()
-                .any(|member| member.node == node && member.health.eq_ignore_ascii_case("up"));
-            if back {
-                samples.push((clock.elapsed_ms(), model.lag_max));
+        // the members that stayed up first, so what they committed was committed before its read
+        let mut others = Vec::with_capacity(returning.others.len());
+        for other in &returning.others {
+            if let Ok(read) = read(other, AdminKind::Replication).await {
+                others.push(read);
+            }
+        }
+        // then the node's own copies, judged against them
+        if let Ok(own) = read(&itself, AdminKind::Replication).await {
+            if let Some(gap) = behind(node, &own, &others) {
+                samples.push((clock.elapsed_ms(), gap));
                 if converged(&samples).is_some() {
                     break;
                 }
@@ -219,7 +272,7 @@ where
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let converged_ms = converged(&samples);
-    Catchup { samples, converged_ms }
+    Ok(Catchup { samples, converged_ms })
 }
 
 /// Send an admin operation the way the cluster tab does, and follow it until it is done
@@ -296,6 +349,7 @@ where
 /// * `plan` - What the event does and when
 /// * `admin` - A client of a member the event leaves up
 /// * `scans` - The scan driver, for a scan event: an admin client of every member
+/// * `returning` - What a kill or stop judges its node's catch-up with
 /// * `clock` - The arm's clock
 /// * `restore` - Where changes to the hosts are recorded
 /// * `progress` - Where marks are shown
@@ -303,12 +357,22 @@ pub async fn run<S>(
     plan: EventPlan,
     admin: Arc<Shoal<S>>,
     scans: Option<Arc<ScanDriver<S>>>,
+    returning: Option<Returning<S>>,
     clock: Arc<ArmClock>,
     restore: Arc<Mutex<Restore>>,
     progress: Progress,
 ) -> EventRun
 where
     S: QuerySupport + Send + Sync + 'static,
+    for<'a> <<S as QuerySupport>::ResponseKinds as rkyv::Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
 {
     let mut run = EventRun::default();
     until(&clock, plan.at).await;
@@ -320,7 +384,7 @@ where
     let outcome = match plan.kind {
         EventKind::None => Ok(true),
         EventKind::Kill | EventKind::Stop | EventKind::Remove => {
-            down_and_back(&plan, &admin, &clock, &restore, &progress, &mut run).await
+            down_and_back(&plan, &admin, returning.as_ref(), &clock, &restore, &progress, &mut run).await
         }
         EventKind::Rebalance => operate(&admin, "rebalance", &clock, plan.timeout, &mut run, &progress).await,
         EventKind::Decommission => {
@@ -426,6 +490,7 @@ where
 ///
 /// * `plan` - What the event does and when
 /// * `admin` - A client of a member that stays up
+/// * `returning` - What the node's catch-up is judged with, once it is started again
 /// * `clock` - The arm's clock
 /// * `restore` - Where changes to the hosts are recorded
 /// * `progress` - Where marks are shown
@@ -433,6 +498,7 @@ where
 async fn down_and_back<S>(
     plan: &EventPlan,
     admin: &Arc<Shoal<S>>,
+    returning: Option<&Returning<S>>,
     clock: &ArmClock,
     restore: &Arc<Mutex<Restore>>,
     progress: &Progress,
@@ -440,9 +506,34 @@ async fn down_and_back<S>(
 ) -> color_eyre::Result<bool>
 where
     S: QuerySupport + Send + Sync + 'static,
+    for<'a> <<S as QuerySupport>::ResponseKinds as rkyv::Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
 {
     let target = plan.target.clone().ok_or_else(|| eyre!("the event has no node"))?;
     let node = plan.node.clone().unwrap_or_default();
+    // a node brought back is judged on itself against the members that stayed up, so what that
+    // takes is had before it goes down; a removal never brings it back
+    let judged = match plan.kind {
+        EventKind::Remove => None,
+        _ => {
+            let returning =
+                returning.ok_or_else(|| eyre!("the event has no clients to judge its catch-up with"))?;
+            let id = plan
+                .node_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .ok_or_else(|| eyre!("the event's node has no id"))?;
+            let addr = plan.addr.clone().ok_or_else(|| eyre!("the event's node has no address"))?;
+            Some((returning, id, addr))
+        }
+    };
     match plan.kind {
         EventKind::Stop => {
             // a clean stop, which the unit does not restart from
@@ -457,10 +548,10 @@ where
         }
     }
     // a removal never brings the node back: it is removed from the cluster instead
-    if plan.kind == EventKind::Remove {
+    let Some((returning, id, addr)) = judged else {
         let id = plan.node_id.clone().unwrap_or_default();
         return operate(admin, &format!("remove {id}"), clock, plan.timeout, run, progress).await;
-    }
+    };
     // back up when it is due, even if the arm was stopped in the meantime
     until(clock, plan.restart_at).await;
     match plan.kind {
@@ -470,9 +561,10 @@ where
         _ => bring_back(&target, &plan.unit, restore).await?,
     }
     mark(run, clock, progress, "restart", Some(node));
-    // and how long its groups took to catch up, within the arm and its timeout
+    // and how long its groups took to catch up, within the arm and its timeout, judged on the node
+    // itself against the members that stayed up
     let deadline = clock.started().elapsed() + plan.timeout;
-    let catchup = catch_up(admin, clock, plan.node_id.as_deref().unwrap_or_default(), deadline).await;
+    let catchup = catch_up(returning, clock, id, &addr, deadline).await?;
     if let Some(at) = catchup.converged_ms {
         let converged = Mark {
             kind: "converged".to_string(),

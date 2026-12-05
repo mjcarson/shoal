@@ -822,12 +822,27 @@ nodes:
           better: lower
           x: "row width (bytes)"
           points: [[100, null, 7.9], [1024, null, 8.3], [65536, null, 8.1], [16777216, null, 7.9]]
+  - id: "I483"
+    title: "Item 483: an upgrade's wait takes a node's own lag of none for caught up"
+    needs: ["I379"]
+    docs: ["../../../appendix/known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up"]
+    description:
+      why: "shoaladm's upgrade, rollback and reconfigure move to the next node once a restarted node reports no lag of its own, which a node behind reads until each of its groups' leaders reaches it."
+      what: "The rolling wait judges a restarted node by its copies' applied index against what the other members' copies committed, as the bench's catch-up does since I379."
+      details: "Found by I379's fix (2026-12-04), by reading the source; not reproduced. A copy's `committed` is the leader's commit as last sent to it, so `upgrade::caught_up`'s `lag_max == 0` passes a node not yet reached. Fix direction: `restart_and_wait` takes `crate::cluster::catchup::behind` over an admin client of every other member, read before the node."
   - id: "I379"
     title: "Item 379: a bench's restart timed on a survivor"
-    docs: ["../../../appendix/known-issues.md#379-a-benchs-kill-or-stop-event-times-its-nodes-catch-up-on-a-member-that-stayed-up"]
+    status: in-progress
+    docs: ["../../../appendix/resolved/bench-catch-up-on-the-victim.md"]
     description:
       why: "A bench's kill or stop event times the victim's catch-up by polling a member that stayed up, whose own lag is near zero, so `converged_ms` says only when the members saw the victim up."
-      what: "The event times its catch-up on the restarted node itself, so a capture's `converged_ms` says when the victim's groups caught up."
+      what: "The event times its catch-up on the restarted node itself, judging each of its copies' applied index against what the other members' copies committed, so a capture's `converged_ms` says when the victim's groups caught up."
+      details: "Decided with the user (2026-12-04): item 209 is the same defect and is resolved with it. A copy's `committed` is the leader's commit as last sent to it, so the victim's own `lag_max` reads zero until each leader reaches it and is rarely zero twice under steady writes; the victim's applied index per group is judged against the largest `committed` the other members' copies report, read just before. `upgrade::caught_up` has the same weakness and is filed as item 483, not fixed here. Proved by unit tests and a lab kill event, the build before and the fix."
+    acceptance:
+      - unit: "A returning node is judged behind by the most entries any of its copies applied short of what the other members' copies reported committed, and caught up at none"
+      - unit: "A node is never judged caught up while a group the other members say it hosts is missing from its report, starting, not up or installing"
+      - unit: "A group whose copies elsewhere did not answer leaves the node unjudged, and a group with no copy elsewhere is judged by its own commit"
+      - feature: "On the lab, the fixed build's `converged` mark lands when titan's groups caught up, where the build before marks it within about 2 s of the restart"
   - id: "I381"
     title: "Item 381: a get that named no key was never answered"
     status: done
