@@ -695,6 +695,60 @@ impl RunCursor {
         }
     }
 
+    /// Take the current range's next page from the scans' cache, where a walk's cursor read it ahead
+    /// earlier, keeping its entries inside the range as a read of it would: whether there was one
+    /// ([item 392](../../../../../../../docs/src/appendix/resolved/scan-map-reads-paced-and-read-ahead.md))
+    fn take_cached(&mut self) -> bool {
+        let (low, high) = self.current.unwrap_or((0, u64::MAX));
+        // only a walk's cursor reads ahead into the scans' cache
+        let cached = self
+            .ahead
+            .as_ref()
+            .and_then(|ahead| ahead.cache.as_ref())
+            .and_then(|cache| cache.borrow_mut().get(self.run.id, self.next_page));
+        let Some(page) = cached else {
+            return false;
+        };
+        // counted for the walk's page, its entries kept, and the page after it next
+        if let Some(ahead) = &self.ahead {
+            ahead.counts.cached.set(ahead.counts.cached.get() + 1);
+        }
+        self.keep(&page.view(), low, high);
+        self.next_page += 1;
+        true
+    }
+
+    /// Whether the cursor's next entry is at hand with no read of the device: an entry read already,
+    /// or none left to read, its ranges moved on and the pages the scans' cache holds taken as a read
+    /// of them would take them
+    /// ([O189](../../../../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    pub fn ready(&mut self) -> bool {
+        loop {
+            // an entry already read is at hand
+            if !self.buffer.is_empty() {
+                return true;
+            }
+            // a range read to its end moves on to the next, and none left is the cursor's end
+            if self.current.is_none() || self.next_page >= self.end_page {
+                if !self.next_range() {
+                    return true;
+                }
+                continue;
+            }
+            // a page the scans' cache holds is taken, and one it does not is a read of the device
+            if !self.take_cached() {
+                return false;
+            }
+        }
+    }
+
+    /// The next entry of a cursor [`RunCursor::ready`] said has it at hand, or none once every range is
+    /// read (O189)
+    pub fn next_ready(&mut self) -> Option<(u64, Change)> {
+        // what `ready` read, or nothing left
+        self.buffer.pop_front()
+    }
+
     /// The next entry in key order, or none once every range is read, each read of the device
     /// admitted by its reader first (item 392)
     ///
@@ -714,22 +768,12 @@ impl RunCursor {
                 }
                 continue;
             }
-            let (low, high) = self.current.unwrap_or((0, u64::MAX));
             // a page a walk's cursor read ahead earlier is taken from the scans' cache, with no read
             // of the device (item 392)
-            let cached = self
-                .ahead
-                .as_ref()
-                .and_then(|ahead| ahead.cache.as_ref())
-                .and_then(|cache| cache.borrow_mut().get(self.run.id, self.next_page));
-            if let Some(page) = cached {
-                if let Some(ahead) = &self.ahead {
-                    ahead.counts.cached.set(ahead.counts.cached.get() + 1);
-                }
-                self.keep(&page.view(), low, high);
-                self.next_page += 1;
+            if self.take_cached() {
                 continue;
             }
+            let (low, high) = self.current.unwrap_or((0, u64::MAX));
             // a few pages at once, in one read: the range's pages left, or for a walk's cursor every
             // page up to the last its walk may read ahead to and on through its page's tablets, at
             // most `SCAN_PAGES` either way (item 392, O181)

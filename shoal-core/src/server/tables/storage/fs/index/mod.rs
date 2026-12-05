@@ -213,6 +213,48 @@ impl Source {
             Source::Run(cursor) => cursor.next_with(reads).await,
         }
     }
+
+    /// Whether the source's next entry is at hand with no read of the device: always the delta's, and a
+    /// run's where it read it already or the scans' cache holds its page
+    /// ([O189](../../../../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    fn ready(&mut self) -> bool {
+        // the delta was copied whole when the scan began
+        match self {
+            Source::Delta(_) => true,
+            Source::Run(cursor) => cursor.ready(),
+        }
+    }
+
+    /// The next entry of a source [`Source::ready`] said has it at hand, as [`Source::next_with`] hands
+    /// it out (O189)
+    fn next_ready(&mut self) -> Option<(u64, Change)> {
+        // the delta's handed out by value, cloned only while the delta still holds it
+        match self {
+            Source::Delta(copy) => copy
+                .entries
+                .pop_front()
+                .map(|(key, change)| (key, Rc::unwrap_or_clone(change))),
+            Source::Run(cursor) => cursor.next_ready(),
+        }
+    }
+}
+
+/// The source holding the smallest key of some sources' next entries, and the key; a tie goes to the
+/// newest source, which comes first
+///
+/// # Arguments
+///
+/// * `heads` - Each source's next entry, newest first
+fn smallest(heads: &[Option<(u64, Change)>]) -> Option<(usize, u64)> {
+    let mut best: Option<(usize, u64)> = None;
+    for (at, head) in heads.iter().enumerate() {
+        if let Some((key, _)) = head {
+            if best.is_none_or(|(_, smallest)| *key < smallest) {
+                best = Some((at, *key));
+            }
+        }
+    }
+    best
 }
 
 /// Several sources' entries merged in key order, the newest source's entry winning a key
@@ -261,15 +303,7 @@ impl MergeCursor {
             self.primed = true;
         }
         // the smallest key; a tie goes to the newest source, which comes first
-        let mut best: Option<(usize, u64)> = None;
-        for (at, head) in self.heads.iter().enumerate() {
-            if let Some((key, _)) = head {
-                if best.is_none_or(|(_, smallest)| *key < smallest) {
-                    best = Some((at, *key));
-                }
-            }
-        }
-        let Some((winner, key)) = best else {
+        let Some((winner, key)) = smallest(&self.heads) else {
             return Ok(None);
         };
         // the winner's entry, and its next read ahead
@@ -286,6 +320,42 @@ impl MergeCursor {
             }
         }
         Ok(entry)
+    }
+
+    /// The next key and what the newest source holding it says, removals included, as
+    /// [`MergeCursor::next_with`] hands it out, if every source it moves on has its next entry at hand
+    /// with no read of the device; none, having handed out nothing, where one would read, for the
+    /// awaited step to take
+    /// ([O189](../../../../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    pub fn try_next(&mut self) -> Option<Option<(u64, Change)>> {
+        // every source's first entry is read by an awaited step
+        if !self.primed {
+            return None;
+        }
+        // the smallest key, or none left
+        let Some((winner, key)) = smallest(&self.heads) else {
+            return Some(None);
+        };
+        // the winner moves on, and every older source holding the same key, each only if its next
+        // entry is at hand, so nothing is handed out unless all of them are
+        if !self.sources[winner].ready() {
+            return None;
+        }
+        for at in winner + 1..self.heads.len() {
+            let shadowed = self.heads[at].as_ref().is_some_and(|(older, _)| *older == key);
+            if shadowed && !self.sources[at].ready() {
+                return None;
+            }
+        }
+        // the winner's entry, its next at hand, and the same key in an older source skipped
+        let entry = self.heads[winner].take();
+        self.heads[winner] = self.sources[winner].next_ready();
+        for at in winner + 1..self.heads.len() {
+            if self.heads[at].as_ref().is_some_and(|(older, _)| *older == key) {
+                self.heads[at] = self.sources[at].next_ready();
+            }
+        }
+        Some(entry)
     }
 }
 
@@ -390,6 +460,22 @@ impl Scan {
                 Some((key, Change::Set(chain))) => return Ok(Some((key, chain))),
                 Some((_, Change::Removed)) => continue,
                 None => return Ok(None),
+            }
+        }
+    }
+
+    /// The next live partition in key order and its chain, as [`Scan::next_with`] hands it out, if its
+    /// cursors have it at hand with no read of the device; none where one would read, for the awaited
+    /// step to take from where this left off
+    /// ([O189](../../../../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    pub fn try_next(&mut self) -> Option<Option<(u64, ChainEntry)>> {
+        let merge = self.merge();
+        // a removal shadows what an older run holds and is never handed out
+        loop {
+            match merge.try_next()? {
+                Some((key, Change::Set(chain))) => return Some(Some((key, chain))),
+                Some((_, Change::Removed)) => continue,
+                None => return Some(None),
             }
         }
     }
@@ -1247,6 +1333,73 @@ mod tests {
         fn done(&mut self, _bytes: u64) {
             self.done += 1;
         }
+    }
+
+    /// A walk's view stepped with no await where its cursors have the next entry at hand hands out what
+    /// the awaited view does, in the same order, across runs and a delta that overwrite and remove each
+    /// other's keys, and never reads the device itself: every read is the awaited step's
+    /// ([O189](../../../../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    #[test]
+    fn a_view_stepped_with_no_await_hands_out_what_the_awaited_one_does() {
+        LocalExecutor::default().run(async {
+            let dir = test_dir();
+            let index = open(dir.path(), &ArchiveMapConf::builder()).await;
+            // an older run of 6,000 keys, a newer one moving every third and removing every fifth, and
+            // a delta over both moving every seventh and removing every eleventh
+            let keys = one_run(&index, 0..6_000).await;
+            let newer = Uuid::new_v4();
+            for at in (0..6_000u64).step_by(3) {
+                index.apply(key(at), Change::Set(chain(key(at), newer, at)));
+            }
+            for at in (0..6_000u64).step_by(5) {
+                index.apply(key(at), Change::Removed);
+            }
+            index.commit(MapState::default()).await.expect("a commit");
+            let delta = Uuid::new_v4();
+            for at in (0..6_000u64).step_by(7) {
+                index.apply(key(at), Change::Set(chain(key(at), delta, at)));
+            }
+            for at in (0..6_000u64).step_by(11) {
+                index.apply(key(at), Change::Removed);
+            }
+            // what the awaited view hands out of the whole range
+            let (low, high) = (keys[0], keys[keys.len() - 1]);
+            let mut awaited = index.scan(vec![(low, high)]);
+            let mut expected = Vec::new();
+            while let Some(found) = awaited.next_with(&mut super::Unpaced).await.expect("a read") {
+                expected.push(found);
+            }
+            // a walk of the same keys in pages of fifty, each page's view reading ahead to the last
+            // key and stepped with no await wherever it can be
+            let (mut handed, mut at_hand, mut awaited_steps) = (Vec::new(), 0usize, 0usize);
+            for page in keys.chunks(50) {
+                let mut scan = index.scan_walk(page[0], page[page.len() - 1], high, None);
+                loop {
+                    // a step with no await reads nothing of the device
+                    let reads_before = scan.reads().map(|counts| counts.reads.get());
+                    let next = match scan.try_next() {
+                        Some(next) => {
+                            assert_eq!(scan.reads().map(|counts| counts.reads.get()), reads_before);
+                            at_hand += 1;
+                            next
+                        }
+                        None => {
+                            awaited_steps += 1;
+                            scan.next_with(&mut super::Unpaced).await.expect("a read")
+                        }
+                    };
+                    match next {
+                        Some(found) => handed.push(found),
+                        None => break,
+                    }
+                }
+            }
+            // the same partitions and chains in the same order, most of them taken with no await
+            assert_eq!(handed.len(), expected.len());
+            assert!(handed == expected, "the walk's partitions differ from the awaited view's");
+            assert!(at_hand > awaited_steps * 4, "{at_hand} steps with no await, {awaited_steps} awaited");
+            index.close().await.expect("a close");
+        });
     }
 
     /// A walk's cursors read ahead no further than the last key its walk goes to, and keep nothing

@@ -323,6 +323,28 @@ impl PageReads {
         Ok(self.ahead.front().map(|ahead| ahead.key))
     }
 
+    /// The key of the archived partition at the front, looked ahead to if none is, as
+    /// [`PageReads::head`] finds it, if the view's cursors have it at hand with no read of the map's runs;
+    /// none where one would read, for the awaited step to take
+    /// ([O189](../../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    ///
+    /// # Arguments
+    ///
+    /// * `archived` - The page's view of its archive
+    pub(super) fn head_now(&mut self, archived: &mut ArchivedWalk) -> Option<Option<u64>> {
+        // the merge's next archived partition, read from the view only once it is needed
+        if self.ahead.is_empty() {
+            if let Some((key, chain)) = archived.try_next()? {
+                self.ahead.push_back(Ahead {
+                    key,
+                    chain,
+                    state: ReadState::Unplanned,
+                });
+            }
+        }
+        Some(self.ahead.front().map(|ahead| ahead.key))
+    }
+
     /// Take the archived partition at the front
     pub(super) fn pop(&mut self) -> Option<Ahead> {
         // the partition behind it is the front's number now
@@ -536,9 +558,17 @@ impl PendingWalk {
         loop {
             // the next partition looked ahead to, looked further for once every one is
             if at == self.reads.ahead.len() {
-                // a read of the map's runs it makes drawn and paced as the page's reads are (item 392)
-                let mut map_reads = PageMapReads::new(self.map_pace.as_mut().or(pace.as_deref_mut()), draws.as_deref_mut());
-                let next = match self.archived.next_with(&mut map_reads).await {
+                // with no await where the view's cursors have it at hand (O189), and a read of the map's
+                // runs it makes drawn and paced as the page's reads are (item 392)
+                let next = match self.archived.try_next() {
+                    Some(next) => Ok(next),
+                    None => {
+                        let mut map_reads =
+                            PageMapReads::new(self.map_pace.as_mut().or(pace.as_deref_mut()), draws.as_deref_mut());
+                        self.archived.next_with(&mut map_reads).await
+                    }
+                };
+                let next = match next {
                     // and one its budget has no room for is the wave's shed (item 392)
                     Err(ServerError::Shoal(ShoalError::ScanBudget { needed, limit, .. })) => {
                         return Ok(Err(Shed { needed, limit }));

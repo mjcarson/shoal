@@ -1885,15 +1885,41 @@ impl ArchivedWalk {
             (Some((_, scan)), Some(order)) => order.next_from(scan, reads).await?,
             (None, _) => None,
         };
-        // a page of fields alone reads a partition's fields record where it has one, as a partition
-        // of that record, and its whole record where it has none (F155)
+        Ok(self.as_read(next))
+    }
+
+    /// The next archived partition of the range and where its records are, as
+    /// [`ArchivedWalk::next_with`] hands it out, if the view's cursors have it at hand with no read of
+    /// the map's runs; none where one would read, or for a walk of named keys, for the awaited step to
+    /// take
+    /// ([O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    fn try_next(&mut self) -> Option<Option<(u64, ChainEntry)>> {
+        // an engine that stores nothing has nothing archived, and a walk of named keys' order is the
+        // awaited step's (O197)
+        let next = match (&mut self.inner, self.order.as_ref()) {
+            (Some((_, scan)), None) => scan.try_next()?,
+            (Some(_), Some(_)) => return None,
+            (None, _) => None,
+        };
+        Some(self.as_read(next))
+    }
+
+    /// A partition the view handed out, as the page reads it: a page of fields alone reads a
+    /// partition's fields record where it has one, as a partition of that record, and its whole record
+    /// where it has none (F155)
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - The partition and its chain, if the view had one
+    fn as_read(&self, next: Option<(u64, ChainEntry)>) -> Option<(u64, ChainEntry)> {
+        // a page of whole rows reads the chain as it is
         if !self.fields {
-            return Ok(next);
+            return next;
         }
-        Ok(next.map(|(key, chain)| match chain.fields_view() {
+        next.map(|(key, chain)| match chain.fields_view() {
             Some(fields) => (key, fields),
             None => (key, chain),
-        }))
+        })
     }
 
     /// What the view read of its map's runs: reads of the device, their bytes, and the map's pages
@@ -3793,11 +3819,16 @@ impl PendingWalk {
             faults::stretch_page_poll(faults::PagePoll::Merge);
             // the smaller of the two heads; a key both hold is the resident one's
             let resident_key = self.resident.front().map(|(key, _)| *key);
-            let archived_key = match self
-                .reads
-                .head(&mut self.archived, &mut PageMapReads::new(self.map_pace.as_mut().or(pace.as_mut()), draws.as_mut()))
-                .await
-            {
+            // the view's next archived key, with no await where its map's cursors have it at hand (O189)
+            let head = match self.reads.head_now(&mut self.archived) {
+                Some(key) => Ok(key),
+                None => {
+                    self.reads
+                        .head(&mut self.archived, &mut PageMapReads::new(self.map_pace.as_mut().or(pace.as_mut()), draws.as_mut()))
+                        .await
+                }
+            };
+            let archived_key = match head {
                 Ok(key) => key,
                 // a read of the map its budget has no room for ends the page short where it stands,
                 // as a record's read does, or sheds it if it covered nothing (item 392)
@@ -4235,14 +4266,18 @@ impl PendingWalk {
                 // a read of the map its budget has no room for leaves more to read, as far as the
                 // page can tell (item 392)
                 let more = !self.resident.is_empty()
-                    || match self
-                        .reads
-                        .head(
-                            &mut self.archived,
-                            &mut PageMapReads::new(self.map_pace.as_mut().or(pace.as_mut()), draws.as_mut()),
-                        )
-                        .await
-                    {
+                    || match match self.reads.head_now(&mut self.archived) {
+                        // with no await where the map's cursors have it at hand (O189)
+                        Some(key) => Ok(key),
+                        None => {
+                            self.reads
+                                .head(
+                                    &mut self.archived,
+                                    &mut PageMapReads::new(self.map_pace.as_mut().or(pace.as_mut()), draws.as_mut()),
+                                )
+                                .await
+                        }
+                    } {
                         Ok(key) => key.is_some(),
                         Err(ServerError::Shoal(ShoalError::ScanBudget { .. })) => true,
                         Err(error) => return Err(error),

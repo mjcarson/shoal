@@ -117,6 +117,13 @@ Through a node in process, a walk of 8,000 partitions in 4,096 pages read the ma
 - **`done` follows every `admit`**, whether the read succeeded or not, so a place among the device's scan reads and a
   draw's room are never held past their read.
 - **No borrow of a cache is held across an await.**
+- **A view's step with no await reads nothing of the device.** Since
+  [O189](../optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows) a walk's merge and
+  its wave's planning step the view with no await (`Scan::try_next`, `MergeCursor::try_next`, `RunCursor::ready`)
+  wherever the next entry is read already or its page is in the scans' cache, taking a cached page as a read of it
+  would, counted in `map_cached`. Where a cursor would read, the step hands out nothing and leaves the read to the
+  awaited `next_with`, so every read is still admitted by its page's `RunReads`
+  (`a_view_stepped_with_no_await_hands_out_what_the_awaited_one_does`).
 
 ## Still open
 
