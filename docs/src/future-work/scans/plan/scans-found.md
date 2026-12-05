@@ -1227,12 +1227,21 @@ nodes:
       - performance: { text: "On titan, the cell's read p99 beside a resident scan in rows, filtered and projected at the default share, and the scan's node cpu a row, each side against A, reported (titan-cell-read-p99-filtered)", test: "shoal-spike-scan/results/o188/lab-report.py", status: met }
   - id: "O189"
     title: "O189 A scan page's merge costs more a partition than its rows' work"
+    status: in-progress
     optional: true
     needs: ["X42"]
     docs: ["../../../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows"]
     description:
       why: "A scan page's merge costs its shard more cpu a partition than the page's task spends validating, filtering and encoding the rows, resident and still more archived."
       what: "A page's merge is profiled and made cheaper a partition, resident and archived, with the reactor's share of an archived scan's cost read beside it."
+      details: "Decided with the user (2026-12-05): run as O188 was. A harness and predictions first (`what_a_merge_costs`, shoal/tests/scan_cpu.rs, ignored: one shard, unsorted items of 64 B and a kibibyte at 200,000 rows and kibibyte items at 50,000, resident and archived, in rows, filtered, projected and summed; each part's polls and cpu apart); side A, the tree with the harness, profiled resident and archived with user and kernel cycles (frame pointers, `perf record -e cycles`), so the reactor's share is read; the sides' designs brought to the user at a checkpoint before any is built; the sides measured in process on europa only, one codegen unit a side, four rounds, both allocators, no lab hosts held; the choice between them the user's, on the figures. A first reading of O188's saved side A profile (resident, mimalloc, user cycles): about 30% of the merge stepped the archive map's cursor under resident keys, about 45% was `finish`'s own state machine and nested async calls, about 10% moves and allocations. A scan walks each of 4,096 tablets as a walk of its own, so at 200,000 rows a walk holds about 49 partitions and X42's figure a partition carries a 49th of a walk's fixed cost."
+    acceptance:
+      - performance: { text: "In process, a chosen side's merge cpu a row of a resident scan in rows of kibibyte one-row partitions is lower than side A's, the ranges disjoint (merge-cpu-rows-kib)" }
+      - performance: { text: "In process, a chosen side's merge cpu a row of an archived scan in rows of kibibyte one-row partitions is lower than side A's, the ranges disjoint (merge-cpu-archived-kib); unmet, with the profile's reason in the record, if the checkpoint builds no side for the archived path" }
+      - performance: { text: "No way of the in-process harness is slower on a chosen side than side A beyond its ranges, by its shard thread's cpu a row, its client's cpu a row or its wall time" }
+      - feature: { text: "Side A's profile splits the merge's cpu, resident and archived, by what it does, and an archived scan's shard thread's kernel cycles by what they are (io_uring submit and reap, timers, wakes, the clock's own syscalls), recorded in shoal-spike-scan/results/o189/README.md" }
+      - integration: { text: "The scan suites pass on every side built (scan_encodes, tablet_walk, scan_rows, scans, scan_pages, rows_page_sheds, listings, page_holds, scan_aggregates)" }
+      - unit: { text: "A part's polls and own cpu are counted apart in its figures, every poll once, and absorbed across shards" }
   - id: "I416"
     title: "Item 416: a member whose name failed to resolve once routed by endpoints"
     docs: ["../../../appendix/known-issues.md#416-a-member-whose-address-failed-to-resolve-once-is-routed-through-the-endpoints-until-its-address-changes"]

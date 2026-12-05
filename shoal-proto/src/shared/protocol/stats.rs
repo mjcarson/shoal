@@ -1136,6 +1136,9 @@ pub struct PollHolds {
     pub past: [u64; 3],
     /// Its longest poll by the wall, in nanoseconds
     pub longest_ns: u64,
+    /// Its polls, every one counted
+    /// ([O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    pub polls: u64,
 }
 
 impl PollHolds {
@@ -1153,8 +1156,9 @@ impl PollHolds {
                 *past += 1;
             }
         }
-        // and the longest
+        // and the longest, and the poll itself (O189)
         self.longest_ns = self.longest_ns.max(wall_ns);
+        self.polls = self.polls.saturating_add(1);
     }
 
     /// Add another future's polls to these, the longest kept as the longer
@@ -1169,6 +1173,7 @@ impl PollHolds {
             *past += more;
         }
         self.longest_ns = self.longest_ns.max(other.longest_ns);
+        self.polls = self.polls.saturating_add(other.polls);
     }
 }
 
@@ -1822,7 +1827,9 @@ pub struct WalkClassFigures {
 
 /// The polls of one part of a class's pages that held their shard past each of [`STEP_BOUNDS_US`] by
 /// the wall, and the longest since the node started
-/// ([Resolved #375](../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+/// ([Resolved #375](../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md)); and since
+/// [O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows)
+/// every poll of the part and its own cpu, so a page's merge, readers and task are each read apart
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PollFigures {
@@ -1830,6 +1837,10 @@ pub struct PollFigures {
     pub past: [u64; 3],
     /// The longest poll since the node started, in microseconds
     pub longest_us: u64,
+    /// Every poll of the part, past a bound or not; zero from a build before O189
+    pub polls: u64,
+    /// The part's own cpu across those polls, in nanoseconds; zero from a build before O189
+    pub cpu_ns: u64,
 }
 
 impl PollFigures {
@@ -1843,6 +1854,9 @@ impl PollFigures {
             *past += more;
         }
         self.longest_us = self.longest_us.max(holds.longest_ns / 1_000);
+        // every poll and its own cpu, the part's apart from the others' (O189)
+        self.polls = self.polls.saturating_add(holds.polls);
+        self.cpu_ns = self.cpu_ns.saturating_add(holds.cpu_ns);
     }
 
     /// Add another shard's figures to these, the longest the longer
@@ -1855,6 +1869,9 @@ impl PollFigures {
             *past += more;
         }
         self.longest_us = self.longest_us.max(other.longest_us);
+        // every poll and its cpu summed (O189)
+        self.polls = self.polls.saturating_add(other.polls);
+        self.cpu_ns = self.cpu_ns.saturating_add(other.cpu_ns);
     }
 }
 
@@ -3825,6 +3842,46 @@ mod tests {
         // a class's figures from a build before them, as written then
         let before: WalkClassFigures = serde_json::from_str(r#"{"pages":4}"#).expect("read without them");
         assert_eq!(before.polls, PagePolls::default());
+    }
+
+    /// Every poll of a page's part is counted once with its own cpu, each part apart from the others,
+    /// a node's the sum of its shards', and figures from a build before them read as none
+    /// ([O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    #[test]
+    fn a_parts_polls_and_cpu_are_counted_apart() {
+        // a merge of three polls, short or long, each counted once whatever bound it passed
+        let mut merge = PollHolds::default();
+        for (wall_us, cpu_us) in [(5, 4), (150, 120), (2_000, 30)] {
+            merge.count(wall_us * 1_000, cpu_us * 1_000);
+        }
+        assert_eq!((merge.polls, merge.cpu_ns), (3, 154_000));
+        // a reader's two polls added to it, one future's to another's
+        let mut reader = PollHolds::default();
+        reader.count(10_000, 9_000);
+        reader.count(20_000, 18_000);
+        let mut both = merge;
+        both.absorb(&reader);
+        assert_eq!((both.polls, both.cpu_ns), (5, 181_000));
+        // a class counts each part's polls and cpu apart, and the task's apart from both
+        let mut one = ScanFigures::default();
+        one.scan.polls.merges.held(&merge);
+        one.scan.polls.readers.held(&reader);
+        assert_eq!((one.scan.polls.merges.polls, one.scan.polls.merges.cpu_ns), (3, 154_000));
+        assert_eq!((one.scan.polls.readers.polls, one.scan.polls.readers.cpu_ns), (2, 27_000));
+        assert_eq!((one.scan.polls.tasks.polls, one.scan.polls.tasks.cpu_ns), (0, 0));
+        // two pages' merges on one shard summed
+        one.scan.polls.merges.held(&merge);
+        assert_eq!((one.scan.polls.merges.polls, one.scan.polls.merges.cpu_ns), (6, 308_000));
+        // and two shards' summed by part, a driver's apart from a scan's
+        let mut two = ScanFigures::default();
+        two.scan.polls.readers.held(&reader);
+        two.driver.polls.merges.held(&reader);
+        one.absorb(&two);
+        assert_eq!((one.scan.polls.readers.polls, one.scan.polls.readers.cpu_ns), (4, 54_000));
+        assert_eq!((one.scan.polls.merges.polls, one.driver.polls.merges.polls), (6, 2));
+        // a part's figures from a build before them, as written then
+        let before: PollFigures = serde_json::from_str(r#"{"past":[1,0,0],"longest_us":150}"#).expect("read without them");
+        assert_eq!((before.past, before.polls, before.cpu_ns), ([1, 0, 0], 0, 0));
     }
 
     /// A node's listings are its shards' summed, and figures from a build before them read as none

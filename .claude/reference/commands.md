@@ -2298,6 +2298,17 @@ PACE_ONLY=1 ROUNDS=4 SHARES="p25=25% projected=25% filtered=25%" AB_ORDER="A B C
     sh shoal-spike-scan/results/m24-exit-lab.sh start    # snapshot and check first, QUICK=1 in a LAB of its own; then fetch, verify
 python3 -I shoal-spike-scan/results/o188/lab-report.py ../shoal-benchmarks/shoal-spike-scan/results/o188/lab/arms.json \
     > shoal-spike-scan/results/o188/lab-report.md     # each way's sides beside each other: the cell's read p99, the steps' cpu
+# O189 (2026-12-05): a scan page's merge, profiled and made cheaper a partition, as O188 was (side A profiled, the sides'
+# designs taken to the user, in process on europa only). Its figures: each part's polls and own cpu apart
+# (`PollFigures::polls`, `cpu_ns`, merges, readers and tasks); its harness: one shard, unsorted items of 64 B and a kibibyte
+# at 200,000 rows and a kibibyte at 50,000 (about 49 and 12 partitions a tablet's walk), resident then archived (O175's
+# sequence), in rows, filtered, projected and summed, a JSON line a run with walks, the map's reads, each part's polls and
+# cpu, the shard thread's runs and user and system time, and the run's start and end on CLOCK_MONOTONIC for a profile
+# taken with `perf record -k mono`; the predictions are shoal-spike-scan/results/o189/predictions.md. `SHOAL_O189_ROWS`
+# sets the full tables' rows (3,000 for a debug run), SHOAL_SCAN_CPU_ALLOCATOR=mimalloc runs it on a node program's allocator
+cargo test -p shoal-proto --lib a_parts_polls_and_cpu_are_counted_apart
+SHOAL_O189_DIR=/optane/o189 SHOAL_O189_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test scan_cpu -- --ignored --nocapture --exact what_a_merge_costs
 # a scan's cpu by its part (F157): a future's own cpu read across its polls alone (`PolledCpu`, `CountedCpu`), a page's
 # merge and wave readers and a scan page's task counted as each class's `merge_cpu_ns` and `task_cpu_ns`; and X42's
 # measurement, which settled Q37 on the shards (a page's task 3 to 11% of a scan's cost to them): each part's cpu a row

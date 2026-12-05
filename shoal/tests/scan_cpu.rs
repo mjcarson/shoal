@@ -1287,3 +1287,268 @@ async fn what_an_encode_step_costs() -> Result<(), TestError> {
     }
     Ok(())
 }
+
+/// The node's shard threads' own figures from the kernel, every `unnamed-` executor's summed: its time on
+/// its cpu and its runs from `schedstat`, and its user and system time from `stat`
+/// ([O189](../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+#[derive(Debug, Clone, Copy, Default)]
+struct ShardThreads {
+    /// Their time on their cpus, in nanoseconds
+    on_cpu_ns: u64,
+    /// The times they were put on their cpus, which a thread that parks and wakes adds one to each wake
+    runs: u64,
+    /// Their time in user mode, in clock ticks
+    user_ticks: u64,
+    /// Their time in the kernel, in clock ticks
+    system_ticks: u64,
+}
+
+impl ShardThreads {
+    /// Read the shard threads' figures now
+    fn read() -> Self {
+        let mut threads = ShardThreads::default();
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return threads;
+        };
+        for task in tasks.flatten() {
+            let path = task.path();
+            // only the node's executors, which glommio names `unnamed-` and a number
+            let Ok(name) = std::fs::read_to_string(path.join("comm")) else {
+                continue;
+            };
+            if !name.trim().starts_with("unnamed-") {
+                continue;
+            }
+            // a thread that ended between the listing and the reads is skipped
+            let (Ok(schedstat), Ok(stat)) =
+                (std::fs::read_to_string(path.join("schedstat")), std::fs::read_to_string(path.join("stat")))
+            else {
+                continue;
+            };
+            // schedstat's first figure is its time on its cpu, its third its runs
+            let figures: Vec<u64> = schedstat.split_whitespace().filter_map(|figure| figure.parse().ok()).collect();
+            threads.on_cpu_ns += figures.first().copied().unwrap_or(0);
+            threads.runs += figures.get(2).copied().unwrap_or(0);
+            // stat's fields after its name's closing parenthesis start at its third, so utime and stime,
+            // its fourteenth and fifteenth, are the twelfth and thirteenth after it
+            let after = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+            let fields: Vec<&str> = after.split_whitespace().collect();
+            threads.user_ticks += fields.get(11).and_then(|ticks| ticks.parse().ok()).unwrap_or(0);
+            threads.system_ticks += fields.get(12).and_then(|ticks| ticks.parse().ok()).unwrap_or(0);
+        }
+        threads
+    }
+
+    /// What the threads spent between an earlier read and this one, as JSON, the ticks in nanoseconds
+    ///
+    /// # Arguments
+    ///
+    /// * `was` - The earlier read
+    fn since(&self, was: &ShardThreads) -> serde_json::Value {
+        // the kernel's clock ticks a second, 100 on every Linux this runs on
+        // SAFETY: sysconf reads a constant of the system and writes nothing
+        let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(100).max(1);
+        let tick_ns = 1_000_000_000 / ticks;
+        serde_json::json!({
+            "on_cpu_ns": self.on_cpu_ns.saturating_sub(was.on_cpu_ns),
+            "runs": self.runs.saturating_sub(was.runs),
+            "user_ns": self.user_ticks.saturating_sub(was.user_ticks) * tick_ns,
+            "system_ns": self.system_ticks.saturating_sub(was.system_ticks) * tick_ns,
+        })
+    }
+}
+
+/// The monotonic clock now, in nanoseconds: the clock `perf record -k mono` stamps its samples with, so a
+/// profile's samples are put in the run they fell in (O189)
+fn monotonic_ns() -> u64 {
+    // SAFETY: a zeroed timespec is a valid value of a plain C struct, and only an out parameter
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: CLOCK_MONOTONIC is a clock every Linux has, and the pointer is to a timespec that lives across
+    // the call; the call writes nothing else
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    let secs = u64::try_from(now.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
+    secs * 1_000_000_000 + nanos
+}
+
+/// One part of a page's polls across a run, the later less the earlier, as JSON
+///
+/// # Arguments
+///
+/// * `was` - The part's figures before the run
+/// * `now` - Its figures after
+fn poll_figures(
+    was: &shoal::shared::protocol::stats::PollFigures,
+    now: &shoal::shared::protocol::stats::PollFigures,
+) -> serde_json::Value {
+    // each figure the later less the earlier
+    let past: [u64; 3] = [0, 1, 2].map(|at| now.past[at] - was.past[at]);
+    serde_json::json!({
+        "polls": now.polls - was.polls,
+        "cpu_ns": now.cpu_ns - was.cpu_ns,
+        "past": past,
+    })
+}
+
+/// The ways O189's harness reads its items, every way X42 read them
+const MERGE_WAYS: [EncodeWay; 4] = [EncodeWay::Rows, EncodeWay::Filtered, EncodeWay::Projected, EncodeWay::Summed];
+
+/// Read O189's items whole one way through the client, over its connection to the node, and say what the
+/// run cost the node, its pages' merges, readers and tasks apart with their polls, as one JSON line
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `labels` - The run's state, its items' body size and its number
+/// * `way` - How it is read
+/// * `count` - The rows the table holds
+async fn merge_run(
+    client: &Shoal<ExecDbClient>,
+    pool: &ShoalPool<ExecDb>,
+    labels: (&str, usize, usize),
+    way: EncodeWay,
+    count: u64,
+) -> Result<serde_json::Value, TestError> {
+    let (state, body, run) = labels;
+    let before = walks(pool);
+    // every thread's time on its cpu, the node's executors' and the client's alike (O177), and the shard
+    // threads' runs and modes
+    let threads_before = threads_cpu();
+    let shards_before = ShardThreads::read();
+    let started_mono = monotonic_ns();
+    let started = Instant::now();
+    let read = read_encode_way(client, EncodeTable::Items, way).await?;
+    let took = started.elapsed();
+    let ended_mono = monotonic_ns();
+    let shards = ShardThreads::read().since(&shards_before);
+    let threads = threads_cpu_between(&threads_before, &threads_cpu());
+    // the node's executors are the shards' threads, its connection's writer among them; every other
+    // thread is the client's, the test's own and its runtime's workers
+    let cpu: u64 = threads.iter().filter(|(name, _)| name.starts_with("unnamed-")).map(|(_, nanos)| nanos).sum();
+    let client_cpu: u64 = threads.iter().filter(|(name, _)| !name.starts_with("unnamed-")).map(|(_, nanos)| nanos).sum();
+    let after = walks(pool);
+    // a filter keeps the ids of its kind, which a table of rows not a multiple of a hundred holds one
+    // more of if its last hundred reaches the kind
+    let kept = match way {
+        EncodeWay::Filtered => count / 100 + u64::from(count % 100 > u64::from(ENCODE_KIND)),
+        other => other.kept(count),
+    };
+    assert_eq!(read, kept, "{state} {body} {} kept {read} rows", way.name());
+    // the scan class's own figures, the later less the earlier
+    let (was, now) = (&before.scan, &after.scan);
+    Ok(serde_json::json!({
+        "allocator": allocator_name(),
+        "state": state,
+        "body_bytes": body,
+        "rows": count,
+        "way": way.name(),
+        "run": run,
+        "seconds": took.as_secs_f64(),
+        "started_mono_ns": started_mono,
+        "ended_mono_ns": ended_mono,
+        "kept": read,
+        "pages": after.client.answered - before.client.answered,
+        "walks": now.pages - was.pages,
+        "partitions": now.partitions - was.partitions,
+        "resident": now.resident - was.resident,
+        "archived": now.archived - was.archived,
+        "reads": now.reads - was.reads,
+        "map_reads": now.map_reads - was.map_reads,
+        "map_cached": now.map_cached - was.map_cached,
+        "validated_bytes": after.validated_bytes - before.validated_bytes,
+        "busy_us": after.busy_us - before.busy_us,
+        "take_waits": after.take_waits - before.take_waits,
+        "take_wait_us": after.take_wait_us - before.take_wait_us,
+        "read_waits": after.read_waits - before.read_waits,
+        "read_wait_us": after.read_wait_us - before.read_wait_us,
+        "shards_cpu_ns": cpu,
+        "shard_threads": shards,
+        "client_cpu_ns": client_cpu,
+        "threads_cpu_ns": threads,
+        "captures": step_figures(&was.captures.all, &now.captures.all),
+        "encodes": step_figures(&was.encodes.all, &now.encodes.all),
+        "merge_cpu_ns": now.merge_cpu_ns - was.merge_cpu_ns,
+        "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+        "merges": poll_figures(&was.polls.merges, &now.polls.merges),
+        "readers": poll_figures(&was.polls.readers, &now.polls.readers),
+        "tasks": poll_figures(&was.polls.tasks, &now.polls.tasks),
+    }))
+}
+
+/// What a scan page's merge costs its shard
+/// ([O189](../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows)):
+/// unsorted items of 64 bytes and of a kibibyte, one a partition, and kibibyte items at a quarter of the
+/// rows, so a tablet's walk holds about 12 partitions where the others' hold about 49, each a node of its
+/// own of one shard. Each table read whole through the client every way X42 read it, in rows, filtered
+/// to one kind in a hundred, projected to its title and summed, resident and then archived. Each run says
+/// its walks, partitions, reads and the map's, its pages' merges, wave readers and tasks apart, each with
+/// its polls and own cpu, its captures and encode steps, the shard thread's cpu, runs and user and system
+/// time, the client's cpu and its device's waits, and its start and end on the monotonic clock, three
+/// runs a way, a JSON line each. A measurement, not a check: run it on a quiet host in release, its
+/// storage on a filesystem that reads directly, its shard placed by the physical cores it keeps off and
+/// the client by a taskset. `SHOAL_O189_ROWS` sets the rows of the full tables (200,000), for a quick run,
+/// and `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs the binary on the allocator a node program runs with
+///
+/// `SHOAL_O189_DIR=/optane/o189 SHOAL_O189_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_merge_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a scan page's merge costs, printed rather than judged"]
+async fn what_a_merge_costs() -> Result<(), TestError> {
+    // the rows of the full tables, and the physical cores the shard keeps off: a taskset places only the
+    // client's threads
+    let count: u64 = std::env::var("SHOAL_O189_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(200_000);
+    let exclude: Vec<usize> = std::env::var("SHOAL_O189_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    // each node's items: their body's bytes and their rows, the last a quarter of the rows a tablet
+    for (body, rows) in [(64usize, count), (1_000, count), (1_000, count / 4)] {
+        // a node of its own for each, under the directory named or cargo's own
+        let temp_dir = match std::env::var("SHOAL_O189_DIR") {
+            Ok(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                tempfile::TempDir::new_in(dir)?
+            }
+            Err(_) => utils::test_dir(),
+        };
+        // one shard with room for every row resident
+        let mut conf = utils::build_single_shard_config(&temp_dir);
+        conf.resources.memory = 2 << 30;
+        conf.resources.exclude_cores.clone_from(&exclude);
+        let (client, pool) = start(conf.clone()).await?;
+        let items: Vec<Item> = (0..rows).map(|id| sized_item(id, body)).collect();
+        insert_items(&client, &items).await?;
+        drop(items);
+        let mut node = Some((client, pool));
+        for state in ["resident", "archived"] {
+            // archived: a start that compacts its logs, then one at the least budget, which evicts every
+            // row it archived (O175's sequence)
+            if state == "archived" {
+                let (client, pool) = node.take().expect("a node");
+                pool.exit()?;
+                drop(client);
+                let (client, pool) = start(conf.clone()).await?;
+                pool.exit()?;
+                drop(client);
+                conf.resources.memory = 1;
+                let (client, pool) = start(conf.clone()).await?;
+                until_archived(&client, &pool).await?;
+                node = Some((client, pool));
+            }
+            let (client, pool) = node.as_ref().expect("a node");
+            // every way three times, a JSON line a run
+            for way in MERGE_WAYS {
+                for run in 0..3 {
+                    let line = merge_run(client, pool, (state, body, run), way, rows).await?;
+                    println!("{line}");
+                }
+            }
+        }
+        let (client, pool) = node.take().expect("a node");
+        pool.exit()?;
+        drop(client);
+    }
+    Ok(())
+}
