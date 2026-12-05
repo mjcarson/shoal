@@ -1719,6 +1719,10 @@ What [F74](../features/client-routing.md) left, each recorded with its reason:
   ([O98](optimizations.md#o98-a-get-whose-keys-live-on-several-nodes-is-still-gathered-by-one)).
 - **Suspicion that learns.** A node is routed around for a fixed two seconds after a connection to
   it dies owing answers, by each client on its own.
+- **A member whose pools could not be built is not suspect.** While its build waits out its backoff
+  ([Resolved #416](resolved/member-lookups-retried.md)) its runs are still planned to it and sent
+  through the endpoints, which forward them, rather than to another holder. Not built: it changes
+  what a failure does rather than how long it lasts, and the endpoints answer what they are sent.
 - **The bench's wizard does not offer routing.** `shoaladm bench run --routing` and a spec file's
   `routing:` set it; the wizard's form leaves the default, `topology`.
 - **`macro/cluster/routing/*` arms in shoal-bench (optional).** F74 measured itself with

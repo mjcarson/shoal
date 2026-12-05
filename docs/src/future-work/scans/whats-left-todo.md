@@ -729,7 +729,8 @@ defects, now fixed and green, each reproduced by a test first where a test can r
 
 Three older defects the readers met are filed under *Found on the way, any time*:
 
-- [item 416](../../appendix/known-issues.md), F74's: a member whose name failed to resolve once;
+- ~~[item 416](../../appendix/known-issues.md), F74's: a member whose name failed to resolve once~~,
+  [resolved](../../appendix/resolved/member-lookups-retried.md): a failed build is tried again after a backoff, every lookup bounded;
 - ~~[item 421](../../appendix/known-issues.md), F45's: a node naming users that requires none~~,
   [resolved](../../appendix/resolved/users-require-authentication.md): such a node refuses to start, by name;
 - [item 422](../../appendix/known-issues.md), F115's: the admin walk's refusal naming its admins.

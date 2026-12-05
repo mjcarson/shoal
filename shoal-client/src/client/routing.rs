@@ -52,6 +52,59 @@ pub(crate) const SUSPECT_FOR: Duration = Duration::from_secs(2);
 /// ([O99](../../../../docs/src/appendix/optimizations.md)).
 pub const LEADER_HINT_FOR: Duration = Duration::from_secs(5);
 
+/// How long a member whose address could not be resolved is left before it is looked up again,
+/// the first time
+///
+/// Short enough that a resolver that blinked costs a member a second of hops through the
+/// endpoints, where a failed lookup once cut it off until its address changed
+/// ([item 416](../../../../docs/src/appendix/resolved/member-lookups-retried.md)).
+pub(crate) const REBUILD_AFTER: Duration = Duration::from_secs(1);
+
+/// The longest a member whose address keeps failing to resolve is left between lookups
+///
+/// Each failure doubles the wait up to this, so a name that no longer resolves costs a lookup and
+/// a warning twice a minute, and a send that meets a lookup in flight at most the lookup's bound.
+pub(crate) const REBUILD_AFTER_MOST: Duration = Duration::from_secs(30);
+
+/// When something that failed may be tried again: at once until it fails, then after a wait
+/// that doubles with each failure up to [`REBUILD_AFTER_MOST`]
+#[derive(Debug, Clone, Copy, Default)]
+struct Backoff {
+    /// The earliest it may be tried again, none while nothing has failed
+    at: Option<Instant>,
+    /// How long the next failure is left, none before the first
+    next: Option<Duration>,
+}
+
+impl Backoff {
+    /// Whether it must still wait before it is tried again
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The time it is asked at
+    fn waiting(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| now < at)
+    }
+
+    /// Count a failure, and return how long it is left before it is tried again
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The time it failed at
+    fn failed(&mut self, now: Instant) -> Duration {
+        // the first failure waits the least, and each after it twice the last, to the cap
+        let wait = self.next.unwrap_or(REBUILD_AFTER);
+        self.at = Some(now + wait);
+        self.next = Some((wait * 2).min(REBUILD_AFTER_MOST));
+        wait
+    }
+
+    /// Forget every failure, once it has succeeded
+    fn cleared(&mut self) {
+        *self = Backoff::default();
+    }
+}
+
 /// Where a client sends its queries
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Routing {
@@ -424,20 +477,42 @@ pub(crate) enum NodePools {
 struct NodeEntry {
     /// Where clients reach it, as the topology frame spelled it when this entry was made
     addr: String,
-    /// Its pools, built the first time a run goes there; none if it cannot be reached
-    pools: tokio::sync::OnceCell<Option<NodePools>>,
+    /// Its pools, built the first time a run goes there and it can be reached
+    pools: tokio::sync::OnceCell<NodePools>,
+    /// When a build that failed may be tried again: a failure is never kept for good
+    /// ([item 416](../../../../docs/src/appendix/resolved/member-lookups-retried.md))
+    retry: Mutex<Backoff>,
+}
+
+impl NodeEntry {
+    /// A node not yet routed to, at an address
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - Where clients reach it, as the topology frame spells it
+    fn new(addr: String) -> Self {
+        NodeEntry {
+            addr,
+            pools: tokio::sync::OnceCell::new(),
+            retry: Mutex::new(Backoff::default()),
+        }
+    }
 }
 
 /// Each member's client address as resolved, and which members are the client's own endpoints
 ///
-/// A member that advertises a name is resolved off the send path, once a route table version, so
-/// a plan never waits on a resolver.
+/// A member that advertises a name is resolved off the send path, once a route table version and
+/// again after a backoff while any name failed to resolve, so a plan never waits on a resolver
+/// and one failed lookup is not kept for the version
+/// ([item 416](../../../../docs/src/appendix/resolved/member-lookups-retried.md)).
 #[derive(Debug, Default)]
 struct Resolved {
     /// The route table version the addresses were resolved for
     version: u64,
     /// Whether a resolution is running
     pending: bool,
+    /// When a resolution in which a member's lookup failed is run again
+    retry: Backoff,
     /// Each member's address, by node, for those that resolved
     addrs: HashMap<NodeId, SocketAddr>,
     /// The version the homes below were judged for
@@ -467,6 +542,8 @@ pub(crate) struct Router {
     seeds: Vec<SocketAddr>,
     /// The members' resolved addresses, and which of them are the client's endpoints
     resolved: Arc<Mutex<Resolved>>,
+    /// What resolves the addresses members advertise
+    lookups: Lookups,
     /// Whether every endpoint the client was given is on this host
     seeds_loopback: bool,
     /// Every node routed to so far, by identity
@@ -494,6 +571,121 @@ pub(crate) struct Router {
 /// * `seeds_loopback` - Whether every endpoint the client was given is on this host
 fn dialable(addr: &SocketAddr, seeds_loopback: bool) -> bool {
     !addr.ip().is_unspecified() && addr.port() != 0 && (seeds_loopback || !addr.ip().is_loopback())
+}
+
+/// What a test armed a lookup of one address to do in place of the resolver
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Armed {
+    /// Fail, as a resolver that knows no such name does
+    Fail,
+    /// Never answer, as a resolver that went quiet does
+    Hang,
+}
+
+/// Resolves the addresses members advertise, each lookup given up at a bound
+///
+/// A resolver that never answers would otherwise hold a node's first send, and every send that
+/// waits on the same build, for as long as the system resolver's own retries take
+/// ([item 416](../../../../docs/src/appendix/resolved/member-lookups-retried.md)).
+#[derive(Clone)]
+struct Lookups {
+    /// How long one lookup may take before it is given up: the node pool's checkout bound
+    within: Duration,
+    /// What a test armed the next lookups of each address to do, the first match taken
+    #[cfg(test)]
+    armed: Arc<Mutex<Vec<(String, Armed)>>>,
+    /// How many lookups were asked, for a test
+    #[cfg(test)]
+    asked: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Lookups {
+    /// Resolve addresses, each lookup given up once it has taken longer than a bound
+    ///
+    /// # Arguments
+    ///
+    /// * `within` - How long one lookup may take
+    fn new(within: Duration) -> Self {
+        Lookups {
+            within,
+            #[cfg(test)]
+            armed: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            asked: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        }
+    }
+
+    /// Arm the next lookup of an address to fail or hang, for a test
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address, as a member advertises it
+    /// * `armed` - What its lookup does
+    #[cfg(test)]
+    pub(crate) fn arm(&self, addr: &str, armed: Armed) {
+        let mut armings = self.armed.lock().unwrap_or_else(PoisonError::into_inner);
+        armings.push((addr.to_string(), armed));
+    }
+
+    /// How many lookups were asked, for a test
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> u32 {
+        self.asked.load(Ordering::Relaxed)
+    }
+
+    /// The first address an advertised address resolves to, if it resolves within the bound
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address, as a member advertises it
+    ///
+    /// # Errors
+    ///
+    /// What the resolver said, that it named no address, or that it did not answer in time.
+    async fn first(&self, addr: &str) -> Result<SocketAddr, String> {
+        // the lookup given up at its bound; the resolver's own thread may finish it unheard
+        match tokio::time::timeout(self.within, self.resolve(addr)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(format!("it did not resolve within {:?}", self.within)),
+        }
+    }
+
+    /// The first address the resolver, or a test's armed answer, gives for an advertised address
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address, as a member advertises it
+    ///
+    /// # Errors
+    ///
+    /// What the resolver said, or that it named no address.
+    async fn resolve(&self, addr: &str) -> Result<SocketAddr, String> {
+        // a test's armed answer stands in for the resolver's
+        #[cfg(test)]
+        {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            let armed = {
+                let mut armings = self.armed.lock().unwrap_or_else(PoisonError::into_inner);
+                armings
+                    .iter()
+                    .position(|(armed, _)| armed == addr)
+                    .map(|at| armings.remove(at).1)
+            };
+            match armed {
+                Some(Armed::Fail) => return Err("a test armed it to fail".to_string()),
+                Some(Armed::Hang) => std::future::pending::<()>().await,
+                None => (),
+            }
+        }
+        // the resolver's first answer
+        match tokio::net::lookup_host(addr).await {
+            Ok(mut found) => found
+                .next()
+                .ok_or_else(|| "it resolved to no address".to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
 }
 
 impl Router {
@@ -530,6 +722,8 @@ impl Router {
             seed: (endpoints.len() == 1).then(|| endpoints[0]),
             seeds: endpoints.to_vec(),
             resolved: Arc::new(Mutex::new(Resolved::default())),
+            // a lookup is part of getting a node's first connection, so it shares that bound
+            lookups: Lookups::new(node_pool.connection_timeout),
             seeds_loopback: !endpoints.is_empty()
                 && endpoints.iter().all(|endpoint| endpoint.ip().is_loopback()),
             nodes: Mutex::new(HashMap::new()),
@@ -578,8 +772,11 @@ impl Router {
         if resolved.homes_version == routes.version && resolved.homes_final {
             return resolved.homes.clone();
         }
-        // resolve this version's names in the background, once
-        if resolved.version != routes.version && !resolved.pending {
+        // resolve this version's names in the background: once, and again after a backoff while
+        // any failed to resolve (item 416)
+        let stale = resolved.version != routes.version
+            || (resolved.retry.at.is_some() && !resolved.retry.waiting(Instant::now()));
+        if stale && !resolved.pending {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 resolved.pending = true;
                 let members: Vec<(NodeId, String)> = routes
@@ -588,14 +785,20 @@ impl Router {
                     .map(|member| (member.node, member.client.clone()))
                     .collect();
                 let shared = self.resolved.clone();
+                let lookups = self.lookups.clone();
                 let version = routes.version;
                 runtime.spawn(async move {
                     // each member's first answer, if its name resolves at all
                     let mut addrs = HashMap::with_capacity(members.len());
+                    let mut failed = false;
                     for (node, client) in members {
-                        if let Ok(mut found) = tokio::net::lookup_host(client.as_str()).await {
-                            if let Some(addr) = found.next() {
+                        match lookups.first(&client).await {
+                            Ok(addr) => {
                                 addrs.insert(node, addr);
+                            }
+                            Err(error) => {
+                                event!(Level::DEBUG, msg = "a member's address did not resolve, so it is not matched to the endpoints yet", %node, addr = %client, %error);
+                                failed = true;
                             }
                         }
                     }
@@ -603,6 +806,12 @@ impl Router {
                     resolved.version = version;
                     resolved.addrs = addrs;
                     resolved.pending = false;
+                    // a resolution any member's lookup failed in is run again after a backoff
+                    if failed {
+                        resolved.retry.failed(Instant::now());
+                    } else {
+                        resolved.retry.cleared();
+                    }
                 });
             }
         }
@@ -612,8 +821,12 @@ impl Router {
         for (at, member) in routes.members.iter().enumerate() {
             let addr = match member.client.parse::<SocketAddr>() {
                 Ok(addr) => Some(addr),
+                // a name resolved for this version
                 Err(_) if resolved.version == routes.version => {
-                    resolved.addrs.get(&member.node).copied()
+                    let found = resolved.addrs.get(&member.node).copied();
+                    // one that failed is not known yet, since it is looked up again
+                    known &= found.is_some();
+                    found
                 }
                 Err(_) => {
                     known = false;
@@ -799,8 +1012,12 @@ impl Router {
     /// The pools of a node, opened the first time anything is routed there
     ///
     /// None when the node is not in the newest route table, or its address cannot be resolved or
-    /// dialled: its runs go through the endpoints instead. A node whose address changed gets new
-    /// pools, and every node a newer table no longer names has its pools closed.
+    /// dialled: its runs go through the endpoints instead. A build that failed is tried again once
+    /// its backoff has passed, and none is tried meanwhile, so one failed lookup no longer cuts a
+    /// member off until its address changes
+    /// ([item 416](../../../../docs/src/appendix/resolved/member-lookups-retried.md)). A node
+    /// whose address changed gets new pools, and every node a newer table no longer names has its
+    /// pools closed.
     ///
     /// # Arguments
     ///
@@ -823,30 +1040,47 @@ impl Router {
             }
             let entry = nodes
                 .entry(node)
-                .or_insert_with(|| {
-                    Arc::new(NodeEntry {
-                        addr: addr.clone(),
-                        pools: tokio::sync::OnceCell::new(),
-                    })
-                })
+                .or_insert_with(|| Arc::new(NodeEntry::new(addr.clone())))
                 .clone();
             if entry.addr == addr {
                 entry
             } else {
-                let fresh = Arc::new(NodeEntry {
-                    addr,
-                    pools: tokio::sync::OnceCell::new(),
-                });
+                let fresh = Arc::new(NodeEntry::new(addr));
                 nodes.insert(node, fresh.clone());
                 fresh
             }
         };
-        // build them once, whoever asks first; everyone else waits for the same answer
+        // build them once, whoever asks first, and everyone else waits for the same answer; a
+        // failure is kept only for its backoff, recorded before the next waiter's turn, so the
+        // waiters behind a failed build give up at once rather than each asking the resolver
         entry
             .pools
-            .get_or_init(|| self.build(node, &entry.addr))
+            .get_or_try_init(|| async {
+                // a build that failed lately is not tried again until its backoff has passed
+                let waiting = {
+                    let retry = entry.retry.lock().unwrap_or_else(PoisonError::into_inner);
+                    retry.waiting(Instant::now())
+                };
+                if waiting {
+                    return Err(());
+                }
+                match self.build(node, &entry.addr).await {
+                    Ok(pools) => Ok(pools),
+                    // a failure waits out its backoff before any run asks for the node again
+                    Err(reason) => {
+                        let retry_in = {
+                            let mut retry =
+                                entry.retry.lock().unwrap_or_else(PoisonError::into_inner);
+                            retry.failed(Instant::now())
+                        };
+                        event!(Level::WARN, msg = "a member could not be reached, so its queries go through the endpoints until it is tried again", %node, addr = %entry.addr, %reason, ?retry_in);
+                        Err(())
+                    }
+                }
+            })
             .await
-            .clone()
+            .ok()
+            .cloned()
     }
 
     /// Resolve a node's address and open its pools
@@ -855,23 +1089,27 @@ impl Router {
     ///
     /// * `node` - The node
     /// * `addr` - Where clients reach it, as advertised
-    async fn build(&self, node: NodeId, addr: &str) -> Option<NodePools> {
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be reached: its address did not resolve, or resolved to one no client could
+    /// dial.
+    async fn build(&self, node: NodeId, addr: &str) -> Result<NodePools, String> {
         // resolve what it advertised, taking the first answer
-        let resolved = match tokio::net::lookup_host(addr).await {
-            Ok(mut addrs) => addrs.next(),
-            Err(error) => {
-                event!(Level::WARN, msg = "a member's address did not resolve, so its queries go through the endpoints", %node, addr, %error);
-                None
-            }
-        }?;
+        let resolved = self
+            .lookups
+            .first(addr)
+            .await
+            .map_err(|error| format!("its address did not resolve: {error}"))?;
         // an address no client could dial is routed through the endpoints instead
         if !dialable(&resolved, self.seeds_loopback) {
-            event!(Level::WARN, msg = "a member advertises an address this client cannot dial, so its queries go through the endpoints", %node, addr);
-            return None;
+            return Err(format!(
+                "it resolved to {resolved}, which this client cannot dial"
+            ));
         }
         // the node is the one endpoint this client was given, whose pools it already has
         if self.seed == Some(resolved) {
-            return Some(NodePools::Endpoints);
+            return Ok(NodePools::Endpoints);
         }
         // ask for the member's own name when it advertised one and the caller named none
         let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
@@ -903,7 +1141,7 @@ impl Router {
         // a place a page on every connection a scan may open to the node, eight a connection (F153)
         let places = super::scans::ScanPlaces::new(self.scan_connections, self.node_pool.max_size);
         event!(Level::DEBUG, msg = "opened a pool to a member", %node, %resolved);
-        Some(NodePools::Own {
+        Ok(NodePools::Own {
             pool,
             bulk,
             scan,
@@ -917,7 +1155,7 @@ impl Router {
         let mut held: Vec<(NodeId, u32, u32)> = nodes
             .iter()
             .filter_map(|(node, entry)| match entry.pools.get() {
-                Some(Some(NodePools::Own { pool, bulk, .. })) => Some((
+                Some(NodePools::Own { pool, bulk, .. }) => Some((
                     *node,
                     pool.state().connections,
                     bulk.as_ref().map_or(0, |bulk| bulk.state().connections),
@@ -1360,6 +1598,180 @@ mod tests {
         suspects.mark(node, "a test");
         assert!(suspects.is_suspect(node));
         assert!(!suspects.is_suspect(NodeId::from(8u64)));
+    }
+
+    /// A router over a frame, given its endpoints, whose node pools open no connection
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The topology frame it routes by
+    /// * `endpoints` - The endpoints the client was given
+    fn quiet_router(frame: TopologyFrame, endpoints: &[std::net::SocketAddr]) -> super::Router {
+        use super::super::{ShoalConnectionManager, StreamConfig, TopologyState};
+        use super::{PoolConfig, Router};
+        use std::sync::Arc;
+        // a manager that is never asked for a connection
+        let (proxy_tx, _proxy_rx) = kanal::unbounded_async();
+        let manager = ShoalConnectionManager::new(
+            endpoints.to_vec(),
+            Duration::from_secs(1),
+            proxy_tx,
+            &Arc::new(papaya::HashMap::new()),
+            &Arc::new(papaya::HashMap::new()),
+            &Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            &Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            0,
+            super::super::ClientOptions::new(),
+            StreamConfig::default(),
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .expect("a manager");
+        let topology = Arc::new(TopologyState::new());
+        topology.install(frame);
+        // pools that keep nothing idle, so building one dials nobody, and a short checkout
+        let node_pool = PoolConfig {
+            min_idle: 0,
+            max_size: 2,
+            connection_timeout: Duration::from_millis(200),
+            idle_timeout: None,
+            max_lifetime: None,
+        };
+        Router::new(
+            topology,
+            manager,
+            node_pool,
+            0,
+            0,
+            endpoints,
+            Arc::new(Suspects::default()),
+            Arc::new(super::LeaderHints::default()),
+        )
+    }
+
+    /// A member whose pools failed to build is built again once its backoff has passed, and no
+    /// lookup is asked of it meanwhile (item 416)
+    #[tokio::test]
+    async fn a_failed_build_is_tried_again_after_its_backoff() {
+        use super::{Armed, NodePools};
+        // a client pointed at a node that is not a member, so member 1 gets pools of its own
+        let endpoint: std::net::SocketAddr = "10.0.0.9:12000".parse().expect("an address");
+        let router = quiet_router(frame(3, 3, &[]), &[endpoint]);
+        let node = NodeId::from(1u64);
+        // its first lookup fails, as a resolver that blinked does
+        router.lookups.arm("10.0.0.1:12000", Armed::Fail);
+        assert!(router.pools(node).await.is_none());
+        assert_eq!(router.lookups.asked(), 1);
+        // asked again at once, it waits out its backoff without asking the resolver
+        assert!(router.pools(node).await.is_none());
+        assert_eq!(router.lookups.asked(), 1);
+        // once the backoff has passed it is built, and only once
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert!(
+            matches!(router.pools(node).await, Some(NodePools::Own { .. })),
+            "a member whose lookup failed once was not built again after its backoff"
+        );
+        assert_eq!(router.lookups.asked(), 2);
+        assert!(matches!(
+            router.pools(node).await,
+            Some(NodePools::Own { .. })
+        ));
+        assert_eq!(router.lookups.asked(), 2);
+    }
+
+    /// A lookup of a member's name that never answers is given up at the node pool's checkout
+    /// bound, its runs going through the endpoints (item 416)
+    #[tokio::test]
+    async fn a_lookup_that_never_answers_is_given_up() {
+        use super::Armed;
+        let endpoint: std::net::SocketAddr = "10.0.0.9:12000".parse().expect("an address");
+        let router = quiet_router(frame(3, 3, &[]), &[endpoint]);
+        // its lookup never answers, as a resolver that went quiet does
+        router.lookups.arm("10.0.0.1:12000", Armed::Hang);
+        let started = Instant::now();
+        let built =
+            tokio::time::timeout(Duration::from_secs(5), router.pools(NodeId::from(1u64))).await;
+        assert!(
+            matches!(built, Ok(None)),
+            "a lookup that never answered held its send for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A member advertising a name that failed to resolve when the client's homes were judged is
+    /// resolved again after the backoff, and matched to the client's endpoint (item 416)
+    #[tokio::test]
+    async fn a_home_whose_name_failed_is_resolved_again() {
+        use super::Armed;
+        // member 2 advertises a name, which resolves to one of the client's endpoints
+        let mut frame = frame(3, 3, &[]);
+        frame.members[1].client = "localhost:12000".to_string();
+        let endpoints: Vec<std::net::SocketAddr> = vec![
+            "127.0.0.1:12000".parse().expect("an address"),
+            "[::1]:12000".parse().expect("an address"),
+        ];
+        let router = quiet_router(frame, &endpoints);
+        let routes = router.routes().expect("a placed frame");
+        // its first lookup fails
+        router.lookups.arm("localhost:12000", Armed::Fail);
+        // the first judgement starts the resolution and knows no home yet
+        assert_eq!(router.homes(&routes), Vec::<u16>::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let landed = {
+                let resolved = router.resolved.lock().expect("the lock");
+                resolved.version == routes.version && !resolved.pending
+            };
+            if landed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the first resolution never landed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(router.homes(&routes), Vec::<u16>::new());
+        // past the backoff it is resolved again, and found to be the client's endpoint
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if router.homes(&routes) == vec![1] {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a member whose name failed to resolve once was never matched to the endpoints"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A failing build's wait starts at its least, doubles with each failure up to its cap, and
+    /// is forgotten once it succeeds (item 416)
+    #[test]
+    fn a_failing_builds_wait_doubles_to_its_cap() {
+        use super::{Backoff, REBUILD_AFTER, REBUILD_AFTER_MOST};
+        let now = Instant::now();
+        let mut retry = Backoff::default();
+        // nothing failed, so nothing waits
+        assert!(!retry.waiting(now));
+        // each failure waits twice the last, from a second to half a minute
+        let waits: Vec<u64> = (0..8).map(|_| retry.failed(now).as_secs()).collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(REBUILD_AFTER, Duration::from_secs(1));
+        assert_eq!(REBUILD_AFTER_MOST, Duration::from_secs(30));
+        // a failure waits until its time has passed, and no longer
+        assert!(retry.waiting(now + Duration::from_secs(29)));
+        assert!(!retry.waiting(now + Duration::from_secs(30)));
+        // a success forgets every failure, so the next starts at the least again
+        retry.cleared();
+        assert!(!retry.waiting(now));
+        assert_eq!(retry.failed(now), REBUILD_AFTER);
     }
 
     /// An address no client could dial is refused, and loopback only from a loopback client

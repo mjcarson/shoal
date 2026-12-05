@@ -50,6 +50,10 @@ pub struct PoolConfig {
     /// connection — that is [`Deadlines::handshake`]. A permanent refusal such as a schema
     /// mismatch is retried until this elapses, which is why such an error takes seconds to
     /// arrive rather than milliseconds.
+    ///
+    /// For the pool to each node a query is routed to ([`ShoalBuilder::node_pool`]) it also
+    /// bounds the lookup of the address the node advertises, which a node's first send waits on
+    /// ([item 416](../../../../docs/src/appendix/resolved/member-lookups-retried.md)).
     pub connection_timeout: Duration,
     /// How long an unused connection is kept before it is closed
     pub idle_timeout: Option<Duration>,

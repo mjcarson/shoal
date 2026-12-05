@@ -745,6 +745,7 @@
   - [413. A scan's page written to a connection whose reader had stopped waited out its whole wait](appendix/resolved/stopped-reader-checked-before-return.md)
   - [414. A cluster's scan took a map of another cluster, and counted a member's copy as often as a frame named it](appendix/resolved/cluster-scan-held-to-its-cluster.md)
   - [415. A cluster's scan judged only the groups an answer named, and ended for one member's build](appendix/resolved/cluster-scan-answers-judged-whole.md)
+  - [416. A member whose address failed to resolve once was routed through the endpoints until its address changed](appendix/resolved/member-lookups-retried.md)
   - [417. A scan page's floor nothing had committed held a shard's waiting place for 250 ms at no cost](appendix/resolved/floor-wait-held-to-what-is-heard.md)
   - [418. One scan page could ask 255 barriers at once](appendix/resolved/page-barriers-capped.md)
   - [419. A bootstrap's grants of `scan` were lost for good when its activation failed](appendix/resolved/scan-regrant-on-activate.md)

@@ -81,7 +81,9 @@ it would join, so a bundle is cut as rarely as it can be; the bundle's *home* - 
 client was given as its endpoint, when it is one, else a member chosen in turn bundle by bundle -
 so reads at `One` go where the client was pointed, as they did before it routed; and otherwise
 the member the most keys accept, ties to the first key's own choice. A member that advertises a
-name rather than an address is matched to the endpoints once it is resolved, off the send path. **A
+name rather than an address is matched to the endpoints once it is resolved, off the send path, and
+resolved again after a backoff while its name fails to
+([Resolved #416](../appendix/resolved/member-lookups-retried.md)). **A
 query is never split**: a get whose keys live on several nodes goes whole to one, and that node
 gathers the rest, as every coordinator does.
 
@@ -139,11 +141,20 @@ endpoint pool's connections already hear. A member whose address is the client's
 shares the endpoint pools. A node the newest frame no longer names, or names at another address,
 has its pools closed.
 
+A node's address is looked up when its pools are built, the lookup given up at the pool's
+checkout bound. ~~A build that failed was kept until the member's address changed~~ was the first
+version, and one lookup that failed cut a member off for as long as it kept its name. A build that
+fails is tried again after a backoff (`routing::REBUILD_AFTER`, one second, doubling with each
+failure to `REBUILD_AFTER_MOST`, thirty), and nothing asks the resolver for it meanwhile
+([Resolved #416](../appendix/resolved/member-lookups-retried.md)).
+
 ### When a guess is wrong
 
-- **A node that cannot give a connection** - its address does not resolve or names nobody a client
-  could dial, or its pool gives none within the checkout - has its runs sent through the
-  endpoints, and the bundle is never failed for it.
+- **A node that cannot give a connection** - its address does not resolve within the checkout or
+  names nobody a client could dial, or its pool gives none within the checkout - has its runs sent
+  through the endpoints, and the bundle is never failed for it. One whose pools could not be built
+  is tried again once its backoff has passed
+  ([Resolved #416](../appendix/resolved/member-lookups-retried.md)).
 - **A node a connection died on owing answers** is *suspect* for two seconds
   (`routing::SUSPECT_FOR`), and nothing is routed to it meanwhile; a connection reaped idle owed
   nothing and says nothing about its node. The control group calls a node that stays gone down,
@@ -302,6 +313,10 @@ test that holds a client's routes to the server's map runs in `shoal-core`.
   leader, and a client that did not ask would read it as its archive.
 - **A hint is advice.** A hinted node that cannot be reached is passed over, and a hinted node that
   no longer leads hops the write and hints again; nothing may wait on a hint being right.
+- **A failed build of a node's pools is never kept for good, and every lookup is bounded.** Only a
+  build that succeeds fills the node's `OnceCell`; a failure is recorded on its backoff inside the
+  init, before the next waiter is handed it, and every lookup goes through `Lookups::first`
+  ([Resolved #416](../appendix/resolved/member-lookups-retried.md)).
 - **A hint is evidence about a moment, and the preferred leader is where leads go.** Only a write
   that hops is told, so nothing corrects a hint for a client that reads; a hint is followed for
   `LEADER_HINT_FOR` and no longer, a bound set by the balancer's pace

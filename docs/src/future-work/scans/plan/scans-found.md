@@ -1259,10 +1259,17 @@ nodes:
       - unit: { text: "Side C: the archive map's cursor stepped with no await hands out the entries the awaited cursor does, in the same order, and awaits only where it must read a map page", test: "shoal-core/src/server/tables/storage/fs/index/mod.rs::tests::a_view_stepped_with_no_await_hands_out_what_the_awaited_one_does", status: met }
   - id: "I416"
     title: "Item 416: a member whose name failed to resolve once routed by endpoints"
-    docs: ["../../../appendix/known-issues.md#416-a-member-whose-address-failed-to-resolve-once-is-routed-through-the-endpoints-until-its-address-changes"]
+    status: done
+    docs: ["../../../appendix/resolved/member-lookups-retried.md"]
     description:
       why: "A client caches a failed lookup of a member's name until its address changes, so the member's queries go through the endpoints and every scan page to it is refused `Unavailable`."
       what: "A failed build of a member's pools is tried again after a backoff and every lookup runs under a timeout, so one failed lookup no longer cuts the member off."
+      details: "Reproduced on the unfixed tree through a seam that arms a lookup to fail or hang: a member whose first lookup failed stayed `None` past its backoff, a lookup that never answered held its send past five seconds, and a name that failed for the client's homes (the same cache, found on the way) was never matched to its endpoint. A failed build is tried again after 1 s doubling to 30 s, every lookup is given up at the node pool's `connection_timeout`, and the homes are resolved again on the same backoff."
+    acceptance:
+      - unit: { text: "A member whose pools failed to build is built again once its backoff has passed, and no lookup is asked of it during the backoff", test: "shoal-client/src/client/routing.rs::tests::a_failed_build_is_tried_again_after_its_backoff", status: met }
+      - unit: { text: "A lookup of a member's name that never answers is given up at the node pool's connection timeout, and its runs go through the endpoints", test: "shoal-client/src/client/routing.rs::tests::a_lookup_that_never_answers_is_given_up", status: met }
+      - unit: { text: "A member whose name failed to resolve when the client's homes were judged is resolved again after the backoff and matched to the client's endpoint", test: "shoal-client/src/client/routing.rs::tests::a_home_whose_name_failed_is_resolved_again", status: met }
+      - unit: { text: "A failing build's wait doubles from 1 s to its 30 s cap", test: "shoal-client/src/client/routing.rs::tests::a_failing_builds_wait_doubles_to_its_cap", status: met }
   - id: "I421"
     title: "Item 421: users named, none required: an unauthenticated connection holds all"
     status: done
