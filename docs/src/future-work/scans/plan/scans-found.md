@@ -1282,11 +1282,18 @@ nodes:
       - integration: { text: "A node naming users without requiring authentication refuses to start, naming the user and `required`, where it started and let a user granted one table write and read another", test: "shoal/tests/authorization.rs::users_without_authentication_required_refuse_the_start", status: met }
       - unit: { text: "`Auth::check_required` refuses users without `required`, naming every user in order and the setting, and passes users that are required, grants alone and no auth section", test: "shoal-core/src/server/conf.rs::tests::users_without_required_are_refused", status: met }
   - id: "I422"
-    title: "Item 422: the admin walk's refusal names the admins"
-    docs: ["../../../appendix/known-issues.md#422-the-admin-walks-refusal-names-the-clusters-admins-to-the-caller-it-refuses"]
+    title: "Item 422: an admin refusal names the cluster's admins"
+    status: done
+    docs: ["../../../appendix/resolved/admin-refusal-names-no-admins.md"]
     description:
-      why: "The admin walk refuses a caller who is not one of `cluster.admins` by listing the admins, which tells an unprivileged caller which principals to aim at."
-      what: "The admin walk's refusal names what was refused without the list, as a grant refusal names only what the caller holds."
+      why: "The admin walk refuses a caller who is not one of `cluster.admins` by listing the admins, which tells an unprivileged caller which principals to aim at; a mutation's, a stripe resolution's and the control plane's refusals do the same."
+      what: "Every admin refusal, the walk's, a mutation's at the shard and at the control plane, and a stripe resolution's, names who asked and what it may not do, never the admins, through one helper."
+      details: "Reproduced on the unfixed tree, bob's refused walk, `Initialize` and `ResolveStripe` each named `alice`. The three refusals beside the walk's were found on the way and fixed in the same change; every one is built by `authorize::not_an_admin`."
+    acceptance:
+      - integration: { text: "A non-admin's walk is refused `Unauthorized` naming the caller and no admin", test: "shoal/tests/cluster_fixture.rs::a_walk_needs_an_admin", status: met }
+      - integration: { text: "A non-admin's mutation is refused `Unauthorized` naming the caller and no admin", test: "shoal/tests/cluster_fixture.rs::admin_mutations_require_principal_and_operation_identity", status: met }
+      - integration: { text: "A non-admin's stripe resolution is refused `Unauthorized` naming the caller and no admin", test: "shoal/tests/cluster_fixture.rs::pool_admin_is_authorized_versioned_and_idempotent", status: met }
+      - unit: { text: "`not_an_admin` is `Unauthorized`, names the principal and the action, an unauthenticated connection as such, and no admin", test: "shoal-core/src/server/authorize.rs::tests::an_admin_refusal_names_who_asked_and_no_admin", status: met }
   - id: "I431"
     title: "Item 431: a client holds no scanned row or listed entry to where it came from"
     docs: ["../../../appendix/known-issues.md#431-a-client-holds-no-scanned-row-or-listed-entry-to-the-tablet-or-the-row-it-came-under"]

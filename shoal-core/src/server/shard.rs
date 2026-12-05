@@ -54,7 +54,7 @@ use std::{collections::HashMap, collections::HashSet, io::IoSlice};
 use tracing::{event, info_span, instrument, Instrument, Level, Span};
 use uuid::Uuid;
 
-use super::authorize::{Access, Authorizer, Positions};
+use super::authorize::{not_an_admin, Access, Authorizer, Positions};
 use super::cancel::CancelBoard;
 use super::control::{AdminCall, ControlRequest};
 use super::database::ShoalDatabase;
@@ -4222,16 +4222,8 @@ where
                     kind = request.kind.name(),
                     expected_version = request.expected_version,
                 );
-                let answer = refuse(AdminError::new(
-                    ErrorCode::Unauthorized,
-                    format!(
-                        "{} may not change the cluster; cluster.admins names {:?}",
-                        principal
-                            .as_deref()
-                            .unwrap_or("an unauthenticated connection"),
-                        map.admins
-                    ),
-                ));
+                // the reply names who asked, never the admins (item 422)
+                let answer = refuse(not_an_admin(principal.as_deref(), "change the cluster"));
                 self.answer_admin(&tx, id, &answer);
                 return;
             }
@@ -4362,14 +4354,8 @@ where
                 .as_ref()
                 .is_some_and(|principal| map.admins.contains(principal));
         if !allowed {
-            let answer = refuse(AdminError::new(
-                ErrorCode::Unauthorized,
-                format!(
-                    "{} may not resolve a stripe; cluster.admins names {:?}",
-                    principal.as_deref().unwrap_or("an unauthenticated connection"),
-                    map.admins
-                ),
-            ));
+            // the reply names who asked, never the admins (item 422)
+            let answer = refuse(not_an_admin(principal.as_deref(), "resolve a stripe"));
             self.answer_admin(&tx, id, &answer);
             return;
         }

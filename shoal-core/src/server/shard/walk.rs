@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 use super::idle::IdleStep;
 use super::{control_reply, Shard, ADMIN_TIMEOUT};
+use crate::server::authorize::not_an_admin;
 use crate::server::database::ShoalDatabase;
 use crate::server::errors::ShoalError;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
@@ -3217,21 +3218,20 @@ where
             principal.is_none()
         };
         if !allowed {
-            let msg = if self.control.is_some() {
-                format!(
-                    "{} may not walk a table; cluster.admins names {:?}",
-                    principal
-                        .as_deref()
-                        .unwrap_or("an unauthenticated connection"),
-                    map.admins
-                )
+            let error = if self.control.is_some() {
+                // a cluster's refusal names who asked, never its admins (item 422)
+                not_an_admin(principal.as_deref(), "walk a table")
             } else {
-                format!(
-                    "{} may not walk a table: a standalone node names no admins, and answers a walk only where it requires no authentication",
-                    principal.as_deref().unwrap_or("this connection")
+                // a standalone node names no admins, so there is no list to keep back
+                AdminError::new(
+                    ErrorCode::Unauthorized,
+                    format!(
+                        "{} may not walk a table: a standalone node names no admins, and answers a walk only where it requires no authentication",
+                        principal.as_deref().unwrap_or("this connection")
+                    ),
                 )
             };
-            let answer = refuse(AdminError::new(ErrorCode::Unauthorized, msg));
+            let answer = refuse(error);
             self.answer_admin(&tx, id, &answer);
             return;
         }

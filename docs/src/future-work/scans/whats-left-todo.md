@@ -733,7 +733,8 @@ Three older defects the readers met are filed under *Found on the way, any time*
   [resolved](../../appendix/resolved/member-lookups-retried.md): a failed build is tried again after a backoff, every lookup bounded;
 - ~~[item 421](../../appendix/known-issues.md), F45's: a node naming users that requires none~~,
   [resolved](../../appendix/resolved/users-require-authentication.md): such a node refuses to start, by name;
-- [item 422](../../appendix/known-issues.md), F115's: the admin walk's refusal naming its admins.
+- ~~[item 422](../../appendix/known-issues.md), F115's: the admin walk's refusal naming its admins~~,
+  [resolved](../../appendix/resolved/admin-refusal-names-no-admins.md): every admin refusal names who asked, never the admins.
 
 The exit's scan through a rebalance onto a spare, held to the oracle, is in beside the failure rows. With it the
 review's tests take the count to 3,343.

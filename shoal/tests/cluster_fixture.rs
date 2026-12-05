@@ -5163,10 +5163,11 @@ async fn readiness_distinguishes_process_control_and_data() -> Result<(), Fixtur
 /// Admin mutations require a principal and operation identity (C9 M3)
 ///
 /// With authentication required and one admin named, an unauthenticated connection is refused
-/// before it can ask anything, a user who is not an admin may read but not change, and the
-/// admin's change is refused against a stale version, applied against the right one, answered
-/// the same way for the same operation id without a second log entry, and refused for a fresh
-/// operation once the placement is initialized.
+/// before it can ask anything, a user who is not an admin may read but not change, refused by
+/// its own name and never the admins' (item 422), and the admin's change is refused against a
+/// stale version, applied against the right one, answered the same way for the same operation id
+/// without a second log entry, and refused for a fresh operation once the placement is
+/// initialized.
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_mutations_require_principal_and_operation_identity() -> Result<(), FixtureError> {
     use shoal::server::{AdminKind, AdminRequest};
@@ -5227,6 +5228,10 @@ async fn admin_mutations_require_principal_and_operation_identity() -> Result<()
         ErrorCode::Unauthorized,
         "{refused:?}"
     );
+    // the refusal names who asked, and never who could (item 422)
+    let error = refused.outcome.as_ref().expect_err("bob was allowed");
+    assert!(error.msg.contains("bob"), "the refusal named no caller: {error:?}");
+    assert!(!error.msg.contains("alice"), "the refusal named an admin: {error:?}");
     // the admin against a stale version
     let stale = alice.admin(&initialize(version + 7, op)).await?;
     assert_eq!(
@@ -34259,7 +34264,8 @@ async fn a_scan_page_reports_the_boundary_of_its_capture() -> Result<(), Fixture
     Ok(())
 }
 
-/// On a cluster only an admin may walk, a bucket's generated tables included (F87)
+/// On a cluster only an admin may walk, a bucket's generated tables included (F87), and the
+/// refusal names who asked and never the admins (item 422)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_walk_needs_an_admin() -> Result<(), FixtureError> {
     use shoal::server::{AdminKind, AdminRequest};
@@ -34302,6 +34308,10 @@ async fn a_walk_needs_an_admin() -> Result<(), FixtureError> {
         ErrorCode::Unauthorized,
         "{refused:?}"
     );
+    // the refusal names who asked, and never who could (item 422)
+    let error = refused.outcome.as_ref().expect_err("bob walked a table");
+    assert!(error.msg.contains("bob"), "the refusal named no caller: {error:?}");
+    assert!(!error.msg.contains("alice"), "the refusal named an admin: {error:?}");
     // alice is an admin, and is answered from the copy node zero holds
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -36695,7 +36705,8 @@ fn control_log_entries(bytes: &[u8], mut offset: usize) -> Vec<serde_json::Value
 /// a reweight, an extension to the schema the cluster serves and a device's failure are each
 /// refused to that user and against a stale version, applied against the version served, and
 /// answered the same for the same operation again without a second log entry; and a stripe's
-/// resolution, answered by a shard, is refused to that user too.
+/// resolution, answered by a shard, is refused to that user too, naming it and never the admins
+/// (item 422).
 #[tokio::test(flavor = "multi_thread")]
 async fn pool_admin_is_authorized_versioned_and_idempotent() -> Result<(), FixtureError> {
     use shoal::server::{AdminKind, AdminRequest};
@@ -36812,6 +36823,10 @@ async fn pool_admin_is_authorized_versioned_and_idempotent() -> Result<(), Fixtu
         Err(ErrorCode::Unauthorized),
         "{refused:?}"
     );
+    // the refusal names who asked, and never who could (item 422)
+    let error = refused.outcome.as_ref().expect_err("bob resolved a stripe");
+    assert!(error.msg.contains("bob"), "the refusal named no caller: {error:?}");
+    assert!(!error.msg.contains("alice"), "the refusal named an admin: {error:?}");
     // and the object is still what was put
     let (_, read) = alice
         .bucket::<cluster::schema::Reels>()

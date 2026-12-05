@@ -170,7 +170,9 @@ how long the reads took; a bucket's stripe table adds each stripe's consumer, ob
 digits, since a JSON number does not hold a `u128`), index and sequence.
 
 On a cluster only a principal `cluster.admins` names may ask, the rule a mutation is held to,
-since a walk reads a table whole and a bucket's generated tables are walked like any other. A
+since a walk reads a table whole and a bucket's generated tables are walked like any other. Any
+other is refused `Unauthorized` by its own name, never with the admins' (~~the refusal listed
+them~~, [Resolved #422](../appendix/resolved/admin-refusal-names-no-admins.md)). A
 standalone node names no admins, so it answers only a connection that is not authenticated,
 which on a node requiring none is its operator. `ShoalPool::walk` is the trusted seam a driver in
 the process and the fixture's `WALK` verb use.

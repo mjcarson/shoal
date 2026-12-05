@@ -62,6 +62,7 @@ use super::types::{
     served_of, BucketRecord, ControlCommand, ControlConfig, ControlResponse, ControlState,
     MemberHealth, MemberPhase, MemberRecord, MemberRole, MemberState, RefusalKind, Tombstone,
 };
+use crate::server::authorize::not_an_admin;
 use crate::server::conf::cluster::{
     BootstrapPolicy, DialOverride, Migration, Rebalance, Transport,
 };
@@ -1670,29 +1671,6 @@ impl Core {
             .is_some_and(|principal| admins.contains(principal))
     }
 
-    /// The refusal a principal that is not an admin is answered
-    ///
-    /// # Arguments
-    ///
-    /// * `principal` - Who asked, if the connection authenticated
-    /// * `state` - The applied state
-    fn not_admin(&self, principal: &Option<String>, state: &ControlState) -> AdminError {
-        let admins = state
-            .policy
-            .as_ref()
-            .map(|policy| policy.admins.clone())
-            .unwrap_or_default();
-        AdminError::new(
-            ErrorCode::Unauthorized,
-            format!(
-                "{} may not change the cluster; cluster.admins names {admins:?}",
-                principal
-                    .as_deref()
-                    .unwrap_or("an unauthenticated connection")
-            ),
-        )
-    }
-
     /// The committed record of a member, for dialling it
     fn record_of(&self, node: NodeId) -> Option<MemberRecord> {
         self.machine
@@ -3145,9 +3123,9 @@ impl Core {
             // nothing to commit ([F50](../../../../docs/src/features/cluster-operations.md))
             AdminKind::ReloadTls => {
                 if !call.trusted && !self.is_admin(&call.principal, &state) {
-                    let _ = call
-                        .reply
-                        .send(answer(Err(self.not_admin(&call.principal, &state))));
+                    // the reply names who asked, never the admins (item 422)
+                    let refused = not_an_admin(call.principal.as_deref(), "change the cluster");
+                    let _ = call.reply.send(answer(Err(refused)));
                     return;
                 }
                 // audited as every mutation is, though nothing is committed (F93)
@@ -3459,9 +3437,9 @@ impl Core {
         };
         // a mutation needs a principal the committed policy names, unless the process itself asks
         if !call.trusted && !self.is_admin(&call.principal, &state) {
-            let _ = call
-                .reply
-                .send(answer(Err(self.not_admin(&call.principal, &state))));
+            // the reply names who asked, never the admins (item 422)
+            let refused = not_an_admin(call.principal.as_deref(), "change the cluster");
+            let _ = call.reply.send(answer(Err(refused)));
             return;
         }
         // an operation seen before is answered as it was the first time, before the version

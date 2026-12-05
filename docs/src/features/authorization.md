@@ -313,6 +313,12 @@ reads it.
 same way, and a refused write changed nothing. A query of a bucket's generated table is refused
 `GeneratedTable` instead, whatever its principal holds ([F79](bucket-schema.md)).
 
+**A refusal names its caller alone.** A grant refusal names the principal and what it holds on the
+table; an admin refusal, a walk's, a mutation's at the shard or the control plane, or a stripe
+resolution's, names the principal and what it may not do, never `cluster.admins`, and every one is
+built by [`authorize::not_an_admin`](code:shoal-core/src/server/authorize.rs::not_an_admin) ([Resolved #422](../appendix/resolved/admin-refusal-names-no-admins.md)).
+A list of the admins would tell an unprivileged caller which principals to aim at.
+
 ## Performance
 
 **On a server that requires no authentication, one length load a bundle**: no connection has a

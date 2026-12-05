@@ -29,12 +29,41 @@
 //! **A table a bucket generated compiles to nothing for every principal but an admin**, whatever
 //! `*` grants. The front door refuses a client's query of one before this check is reached, so this
 //! is the second wall, not the first: a grant can never be what lets a client write a bucket's row.
+//!
+//! **An admin refusal names who asked, never the admins.** Every check of `cluster.admins`, the
+//! walk's, a mutation's at the shard and at the control plane, and a stripe resolution's, refuses
+//! through [`not_an_admin`], so none can hand an unprivileged caller the principals worth aiming at
+//! ([Resolved #422](../../../docs/src/appendix/resolved/admin-refusal-names-no-admins.md)).
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::shared::grants::{Grants, Privileges};
+use crate::shared::protocol::admin::AdminError;
+use crate::shared::protocol::error::ErrorCode;
 use crate::shared::traits::QuerySupport;
+
+/// The refusal answered to a principal `cluster.admins` does not name
+///
+/// It names who asked and what it may not do, and never the admins, as a grant refusal names
+/// only its caller: a list of them would tell an unprivileged caller which principals to aim at
+/// ([Resolved #422](../../../docs/src/appendix/resolved/admin-refusal-names-no-admins.md)). Every
+/// admin check refuses through it, so none can name them again. The server's own audit event may
+/// still name who asked; it is the reply that must not name the admins.
+///
+/// # Arguments
+///
+/// * `principal` - Who asked, if the connection authenticated
+/// * `action` - What it may not do, such as `walk a table`
+#[must_use]
+pub(crate) fn not_an_admin(principal: Option<&str>, action: &str) -> AdminError {
+    // name the caller, or say it authenticated as nobody
+    let who = principal.unwrap_or("an unauthenticated connection");
+    AdminError::new(
+        ErrorCode::Unauthorized,
+        format!("{who} may not {action}: it is not one of cluster.admins"),
+    )
+}
 
 /// What one principal may do to this node's tables and buckets, as a shard compiled it
 #[derive(Debug, Clone)]
@@ -285,5 +314,25 @@ mod tests {
         }
         // and an admin holds every bucket
         assert!(authorizer.access("admin").allows_bucket(1, Privileges::ALL));
+    }
+
+    /// An admin refusal is `Unauthorized` and names who asked and what it may not do, an
+    /// unauthenticated connection as such, and no admin, since it is given none (item 422)
+    #[test]
+    fn an_admin_refusal_names_who_asked_and_no_admin() {
+        // an authenticated principal that is not an admin, named with what it asked
+        let refused = not_an_admin(Some("bob"), "walk a table");
+        assert_eq!(refused.code(), ErrorCode::Unauthorized);
+        assert_eq!(
+            refused.msg,
+            "bob may not walk a table: it is not one of cluster.admins"
+        );
+        // a connection that authenticated as nobody, said so
+        let anonymous = not_an_admin(None, "change the cluster");
+        assert_eq!(anonymous.code(), ErrorCode::Unauthorized);
+        assert_eq!(
+            anonymous.msg,
+            "an unauthenticated connection may not change the cluster: it is not one of cluster.admins"
+        );
     }
 }
