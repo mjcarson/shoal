@@ -74,7 +74,11 @@ overlay's archive after its encode steps.
 - `Made` with its rows and bytes, for a resident copy or an overlay over its archive.
 
 `fold_apart` hands every live record of a partition out in its order, a step taken after each, as
-[F133](bounded-records.md) folds them. A resident partition held as its archive's bytes
+[F133](bounded-records.md) folds them. Since
+[O189](../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows) each
+record is folded by `fold_piece`, and a record a run read, of a partition of one record with nothing over it, is
+folded where it lies by `fold_piece` alone, with no chain read or vector made for it; a partition of one record is
+handed out with no vector of its pieces (`Handed::Whole`). A resident partition held as its archive's bytes
 (`Captured::Shared`) is still copied. Its buffer is the table's, read by a get on that shard, and never
 leaves its thread. The page's encode step drew the copy already, as it always did.
 

@@ -16,7 +16,8 @@ evicts the partition. The scan's page meets the partition in one of two ways:
 
 ## Cause
 
-F142's page judges each partition before it reads it (`PendingWalk::judge`, `shoal-core/src/server/tables/walk.rs`),
+F142's page judges each partition before it reads it (`PendingWalk::judge`, `shoal-core/src/server/tables/walk.rs`;
+`page_fit` since [O189](../optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows)),
 by what is known of it: an archived partition by its records' bytes, a resident one by its table's count. **A
 planned overlay was judged by its `estimate` alone**, the count of its resident rows, so a few rows over a large
 archive looked like a small partition:

@@ -2507,10 +2507,9 @@ struct SplitAsk {
     bytes: u64,
 }
 
-/// What a page that may cut a partition made of one before it read it (F142)
+/// What a page that may cut a partition made of one [`page_fit`] cut, before it read it (F142); one that
+/// does not fit what the page has left ends the page at [`page_fit`], never here (O189)
 enum Split {
-    /// It does not fit what the page has left: the page ends before it
-    Ends,
     /// The scan budget had no room for any of it
     Shed(Shed),
     /// It is handed out whole, read and folded as every partition is
@@ -2863,13 +2862,14 @@ impl PendingWalk {
     /// * `key` - The planned partition's key
     fn take_encoded(&mut self, key: u64) -> Option<Option<Captured>> {
         // answers are kept in the walk's order, ascending or its named keys' (O197), and one the merge
-        // passed is dropped
-        let named = self.bounds.keys.clone();
-        while let Some((front, _)) = self.encoded.front() {
-            if walk_before(named.as_deref(), key, *front) {
+        // passed is dropped; the named keys are borrowed apart from the answers, never cloned (O189)
+        let named = self.bounds.keys.as_deref();
+        let encoded = &mut self.encoded;
+        while let Some((front, _)) = encoded.front() {
+            if walk_before(named, key, *front) {
                 return None;
             }
-            let (front, answer) = self.encoded.pop_front()?;
+            let (front, answer) = encoded.pop_front()?;
             if front == key {
                 return Some(answer);
             }
@@ -2962,7 +2962,8 @@ impl PendingWalk {
                 draws.release(step - holds);
             }
         }
-        // the answers past the first wait for the merge, in key order
+        // the answers past the first wait for the merge, in key order, in room made for them at once (O189)
+        self.encoded.reserve(answers.len().saturating_sub(1));
         let mut answers = answers.into_iter();
         let answer = answers.next().flatten();
         for (next, later) in asked.into_iter().skip(1).zip(answers) {
@@ -3775,6 +3776,9 @@ impl PendingWalk {
     ) -> Result<WalkRows, ServerError> {
         let mut page = WalkRows::default();
         let limit = self.bounds.limit.max(1);
+        // room for the resident partitions it captured, which it hands out unless its bounds end it
+        // first, so its partitions are never grown and copied a doubling at a time (O189)
+        page.partitions.reserve(self.resident.len().min(limit));
         // a scan page's reads alone hold their places among its device's scan reads (F128)
         self.device = pace.as_ref().map(|pace| pace.device().clone());
         self.watch = pace.as_ref().and_then(PagePace::watch);
@@ -3880,23 +3884,36 @@ impl PendingWalk {
             let mut cut: Option<Position> = None;
             let mut cut_read = 0u64;
             let (captured, chain, state) = if self.bounds.cut {
-                match self
-                    .judge(key, captured, chain, state, resume, &mut page, &mut steps, draws.as_mut(), pace.as_mut())
-                    .await?
-                {
-                    Split::Ends => {
+                // judged by reference, so only a partition to cut is moved into its split (O189)
+                let fit = page_fit(
+                    captured.as_ref(),
+                    chain.as_ref(),
+                    resume.is_some(),
+                    self.sort_keys.is_some(),
+                    self.bounds.max_bytes,
+                    page.bytes.saturating_add(page.passed),
+                    page.covered.is_some(),
+                );
+                match fit {
+                    Fit::Ends => {
                         page.full = true;
                         let next = page.covered;
                         return Ok(self.ended(page, next, draws, pace.as_ref()));
                     }
-                    Split::Shed(shed) => return self.short(page, key, &shed, draws, pace.as_ref()),
-                    Split::Whole(captured, chain, state) => (captured, chain, state),
-                    Split::Cut(walked, position, read) => {
-                        made = Some(walked);
-                        cut = position;
-                        cut_read = read;
-                        (None, None, ReadState::Unplanned)
-                    }
+                    Fit::Whole => (captured, chain, state),
+                    Fit::Cut => match self
+                        .split(key, captured, chain, state, resume, &mut page, &mut steps, draws.as_mut(), pace.as_mut())
+                        .await?
+                    {
+                        Split::Shed(shed) => return self.short(page, key, &shed, draws, pace.as_ref()),
+                        Split::Whole(captured, chain, state) => (captured, chain, state),
+                        Split::Cut(walked, position, read) => {
+                            made = Some(walked);
+                            cut = position;
+                            cut_read = read;
+                            (None, None, ReadState::Unplanned)
+                        }
+                    },
                 }
             } else {
                 (captured, chain, state)
@@ -3915,12 +3932,23 @@ impl PendingWalk {
             let (captured, chain, state) = match captured {
                 Some(Captured::Planned { estimate, .. }) => {
                     page.planned += 1;
-                    // an earlier step's answer, if it took this partition beside its own (F137)
-                    let held = self.take_encoded(key);
-                    match self
-                        .encode_in_steps(key, estimate, held, &mut page, &mut steps, draws.as_mut(), pace.as_mut(), None)
-                        .await?
-                    {
+                    // an earlier step's answer, if it took this partition beside its own (F137); one that
+                    // needs no fold is the partition's capture as it stands, taken here as the step would
+                    // take it, a partition reached being the page moving (F128), with no step's future
+                    // made for it (O189)
+                    let encoded = match held_capture(self.take_encoded(key)) {
+                        Ok(answer) => {
+                            if let Some(pace) = pace.as_ref() {
+                                pace.progressed();
+                            }
+                            Ok((Encoded::Captured(Some(answer), None), None))
+                        }
+                        Err(held) => {
+                            self.encode_in_steps(key, estimate, held, &mut page, &mut steps, draws.as_mut(), pace.as_mut(), None)
+                                .await?
+                        }
+                    };
+                    match encoded {
                         Ok((Encoded::Captured(encoded, fresh), _)) => (encoded, fresh, ReadState::Unplanned),
                         // folded a step at a time already, its archive read and its work stepped
                         Ok((Encoded::Made(pieces), _)) => {
@@ -4017,15 +4045,23 @@ impl PendingWalk {
             let mut stands = 0u64;
             // what it hands out is its table's partition, but for a row its step held to its page's filter (O188)
             let mut kind = WalkedKind::Partition;
+            // a record a run read of a partition of one record with nothing over it is folded where it
+            // lies, with no read of its chain made of it (O189)
+            let (lone, state) = match state {
+                ReadState::Record(Ok(record)) if made.is_none() && captured.is_none() && chain.as_ref().is_some_and(ChainEntry::is_single) => {
+                    (Some(record), ReadState::Unplanned)
+                }
+                state => (None, state),
+            };
             let walked = match (made, captured) {
-                (Some(made), _) => made,
+                (Some(made), _) => made.map(Handed::Pieces),
                 // a row its step's filter dropped on the loop: one row read, no bytes, its archive hidden and
                 // not read, and its size counted toward the page's bound as its whole row would be (O188)
                 (None, Some(Captured::Dropped { estimate })) => {
                     page.resident += 1;
                     counted = estimate;
                     kind = WalkedKind::Dropped { estimate };
-                    Some((1, Vec::new(), Vec::new()))
+                    Some(Handed::Rows(1))
                 }
                 // a row its step's filter kept, built as its projection on the loop: its projection's bytes,
                 // its archive hidden and not read, and the rest of its row's size counted toward the page's
@@ -4035,16 +4071,16 @@ impl PendingWalk {
                     handled = bytes.len();
                     counted = estimate.saturating_sub(bytes.len() as u64);
                     kind = WalkedKind::Projected { estimate };
-                    Some(whole((1, RecordBytes::from(bytes))))
+                    Some(Handed::Whole(1, RecordBytes::from(bytes)))
                 }
                 // a whole resident copy is the state, and its archive is not read
                 (None, Some(Captured::Whole { rows, bytes, strip })) => {
                     page.resident += 1;
                     handled = bytes.len();
                     if strip {
-                        made_by((self.fold)(key, None, Some(&bytes))?, key)?.map(whole)
+                        made_by((self.fold)(key, None, Some(&bytes))?, key)?.map(Handed::whole)
                     } else {
-                        Some(whole((rows, RecordBytes::from(bytes))))
+                        Some(Handed::Whole(rows, RecordBytes::from(bytes)))
                     }
                 }
                 // a deleted partition hides its archived copy
@@ -4056,7 +4092,7 @@ impl PendingWalk {
                 (None, Some(Captured::Counted { rows, estimate, .. })) => {
                     page.resident += 1;
                     counted = estimate;
-                    (rows > 0).then(|| (rows, Vec::new(), Vec::new()))
+                    (rows > 0).then_some(Handed::Rows(rows))
                 }
                 // a resident partition its step shared as its archive's records, each folded off the
                 // loop as an archived record is, copied since its bytes never leave their shard's
@@ -4064,7 +4100,7 @@ impl PendingWalk {
                 (None, Some(Captured::Shared { pieces })) => {
                     page.resident += 1;
                     match self.fold_apart(key, pieces, &mut steps, None).await? {
-                        Ok(walked) => walked,
+                        Ok(walked) => walked.map(Handed::Pieces),
                         Err(shed) => return self.short(page, key, &shed, draws, pace.as_ref()),
                     }
                 }
@@ -4077,20 +4113,32 @@ impl PendingWalk {
                     };
                     page.resident += 1;
                     handled = bytes.len() + read.as_ref().map_or(0, |read| read.len());
-                    made_by((self.fold)(key, read.as_mut().map(Look::record), Some(&bytes))?, key)?.map(whole)
+                    made_by((self.fold)(key, read.as_mut().map(Look::record), Some(&bytes))?, key)?.map(Handed::whole)
                 }
                 // a partition only its archive holds, as the page's reader read it or read now: its
                 // records handed out as they lie, a record a step, and one with fragments over them
                 // folded in steps of the scan queue (F133, F134)
                 // an archived partition its entry counted: its live rows alone, no bytes, and its records
                 // never read (O185)
-                (None, None) => match (&chain, entry_counted) {
-                    (Some(chain), Some(rows)) => {
+                (None, None) => match (&chain, entry_counted, lone) {
+                    (Some(chain), Some(rows), _) => {
                         page.archived += 1;
                         stands = chain_bytes(chain);
-                        (rows > 0).then(|| (rows, Vec::new(), Vec::new()))
+                        (rows > 0).then_some(Handed::Rows(rows))
                     }
-                    (Some(chain), None) => match self.archived_partition(key, chain, state, &mut page).await? {
+                    // a lone record its run read, folded as it lies as a chain's base of one would be,
+                    // validated unless a look kept that it was, and its work counted into a step (O189)
+                    (Some(_), None, Some(record)) => {
+                        page.archived += 1;
+                        read_bytes = record.len();
+                        let piece = match self.fold_piece(key, record, draws.as_mut()).await? {
+                            Ok(piece) => piece,
+                            Err(shed) => return self.short(page, key, &shed, draws, pace.as_ref()),
+                        };
+                        steps.take(read_bytes).await;
+                        piece.map(Handed::whole)
+                    }
+                    (Some(chain), None, _) => match self.archived_partition(key, chain, state, &mut page).await? {
                         Some(read) => {
                             page.archived += 1;
                             read_bytes = read.len();
@@ -4116,14 +4164,14 @@ impl PendingWalk {
                                     if folding {
                                         own_read = 0;
                                     }
-                                    walked
+                                    walked.map(Handed::Pieces)
                                 }
                                 Err(shed) => return self.short(page, key, &shed, draws, pace.as_ref()),
                             }
                         }
                         None => None,
                     },
-                    (None, _) => None,
+                    (None, _, _) => None,
                 },
                 // a step always captures, so a planned partition is never planned again, and its
                 // pieces are folded before the merge reaches it
@@ -4139,16 +4187,16 @@ impl PendingWalk {
             // its entry (O185)
             page.passed = page.passed.saturating_add(counted).saturating_add(stands);
             // hand it out, every piece of it
-            if let Some((rows, mut pieces, piece_rows)) = walked {
-                let size: u64 = pieces.iter().map(|piece| piece.len() as u64).sum();
+            if let Some(handed) = walked {
+                // its first piece, every piece after it and the rows of each of those, none past the
+                // first for a partition whole, which needs no vector of its pieces (O189)
+                let (rows, bytes, pieces, more_rows) = handed.parts();
+                let size: u64 = bytes.len() as u64 + pieces.iter().map(|piece| piece.len() as u64).sum::<u64>();
                 page.bytes = page.bytes.saturating_add(size);
                 // a counted partition's memory is what its encoded copy's would have been (O184)
                 if read_bytes == 0 && cut_read == 0 {
                     page.from_memory = page.from_memory.saturating_add(size).saturating_add(counted);
                 }
-                let bytes = if pieces.is_empty() { RecordBytes::default() } else { pieces.remove(0) };
-                // the rows of each piece after the first, beside them: none for a partition whole
-                let more_rows = piece_rows.get(1..).map_or_else(Vec::new, <[u32]>::to_vec);
                 page.partitions.push(WalkedPartition {
                     key,
                     rows,
@@ -4205,15 +4253,12 @@ impl PendingWalk {
         }
     }
 
-    /// Judge a partition before a page that may cut one reads it
-    /// ([F142](../../../../docs/src/features/split-partitions.md))
-    ///
-    /// A partition known to hold more than the page has left ends the page before it, once the
-    /// page has covered a key. One that fits a page is handed out whole, as every partition was. A
-    /// sorted one too large for any page, or one the page goes on inside, is handed out part way. A
-    /// planned overlay is known by its own rows and the archive they lie over together, since a page
-    /// reads and hands out both
-    /// ([item 476](../../../../docs/src/appendix/resolved/overlay-judged-with-its-archive.md)).
+    /// Cut a partition its page judged too large to hand out whole, or one the page goes on inside
+    /// ([F142](../../../../docs/src/features/split-partitions.md)): a sorted one in memory or archived in
+    /// more than a record is handed out part way, and one deleted since the page before hands out
+    /// nothing. [`page_fit`] judges every partition before this, by reference, so only a partition it
+    /// cuts is moved here
+    /// ([O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows)).
     ///
     /// # Arguments
     ///
@@ -4226,8 +4271,12 @@ impl PendingWalk {
     /// * `steps` - The page's steps
     /// * `draws` - A scan page's draws on its node's scan budget
     /// * `pace` - A scan page's pace through its device
+    ///
+    /// # Errors
+    ///
+    /// Fails if the table's partitions are never cut, or a step or read of the partition fails.
     #[allow(clippy::too_many_arguments)]
-    async fn judge(
+    async fn split(
         &mut self,
         key: u64,
         captured: Option<Captured>,
@@ -4242,38 +4291,6 @@ impl PendingWalk {
         // what the page has left of its bytes, the dead partitions it read past among them
         let held = page.bytes.saturating_add(page.passed);
         let left = self.bounds.max_bytes.saturating_sub(held).max(1);
-        if resume.is_none() {
-            // what the partition is known to hold before anything of it is read or encoded: an
-            // overlay its own rows and the archive under them, which its page reads with them, since
-            // judged by its rows alone a large archive under a few was handed out whole past its page,
-            // or refused once it passed half the budget (item 476)
-            let known = match (&captured, &chain) {
-                (Some(Captured::Planned { estimate, overlay: true, .. }), Some(chain)) => {
-                    estimate.saturating_add(chain_bytes(chain))
-                }
-                (Some(Captured::Planned { estimate, .. }), _) => *estimate,
-                // a counted partition as its encoded copy would be, so a count's pages end where a
-                // page of rows's do (O184)
-                (Some(Captured::Counted { estimate, .. }), _) => *estimate,
-                (None, Some(chain)) => chain_bytes(chain),
-                _ => return Ok(Split::Whole(captured, chain, state)),
-            };
-            // one that does not fit what the page has left ends the page before it
-            if page.covered.is_some() && known > left {
-                return Ok(Split::Ends);
-            }
-            // a sorted one in memory, or archived in more than a record, can be handed out part way; a
-            // counted one holds nothing to cut, and is counted whole however large (O184)
-            let cuts = self.sort_keys.is_some()
-                && match (&captured, &chain) {
-                    (Some(Captured::Planned { .. }), _) => true,
-                    (None, Some(chain)) => !chain.is_single(),
-                    _ => false,
-                };
-            if known <= self.bounds.max_bytes || !cuts {
-                return Ok(Split::Whole(captured, chain, state));
-            }
-        }
         let Some(keys) = self.sort_keys else {
             return Err(ServerError::GlommioGeneric(format!(
                 "a page goes on inside partition {key:016x} of a table whose partitions are never cut"
@@ -5510,43 +5527,18 @@ impl PendingWalk {
         let mut rows = 0u32;
         let mut pieces = Vec::with_capacity(records.len());
         let mut piece_rows = Vec::with_capacity(records.len());
-        for mut record in records {
+        for record in records {
             // one record validated, unless a look kept that it was, and its live rows counted, then
             // handed out or let go before the step is taken
             let len = record.len();
-            match (self.fold)(key, Some(record.look()), None)? {
-                // every row live: the record as it lies
-                Some(Folded::AsItLies(live)) => {
+            match self.fold_piece(key, record, draws.as_deref_mut()).await? {
+                Ok(Some((live, bytes))) => {
                     rows = rows.saturating_add(live);
-                    pieces.push(record.handed_out());
+                    pieces.push(bytes);
                     piece_rows.push(live);
                 }
-                // a tombstone among its rows, which no merge writes: its live rows copied out once
-                // the page has drawn the copy, which is never larger than the record
-                Some(Folded::Strip) => {
-                    if B::COPY_DRAWN_AT_FOLD {
-                        if let Some(draws) = draws.as_deref_mut() {
-                            if let Err(shed) = draws.cover(len as u64).await {
-                                return Ok(Err(shed));
-                            }
-                        }
-                    }
-                    if let Some((live, bytes)) = made_by((self.fold)(key, None, Some(&record))?, key)? {
-                        rows = rows.saturating_add(live);
-                        pieces.push(bytes);
-                        piece_rows.push(live);
-                    }
-                    drop(record);
-                }
-                // what a fold made, which it never makes of an archived record alone
-                Some(Folded::Made(live, bytes)) => {
-                    rows = rows.saturating_add(live);
-                    pieces.push(RecordBytes::from(bytes));
-                    piece_rows.push(live);
-                    drop(record);
-                }
-                // no live row
-                None => drop(record),
+                Ok(None) => {}
+                Err(shed) => return Ok(Err(shed)),
             }
             // the record's work counted into a step, which a scan's page yields at (F117)
             steps.take(len).await;
@@ -5559,6 +5551,51 @@ impl PendingWalk {
             piece_rows.clear();
         }
         Ok(Ok(Some((rows, pieces, piece_rows))))
+    }
+
+    /// Fold one record of a partition into the piece a page hands out of it: the record as it lies when
+    /// every row of it lives, its live rows copied out once the page has drawn the copy when a tombstone
+    /// lies among them, or nothing when none lives
+    /// ([F134](../../../../docs/src/features/walked-records-uncopied.md),
+    /// [O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `record` - The record
+    /// * `draws` - A scan page's draws on its node's scan budget, none for a driver's page or for a
+    ///   record whose copy was drawn already
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record does not validate or its fold fails.
+    async fn fold_piece<B: HandOut>(
+        &self,
+        key: u64,
+        mut record: B,
+        draws: Option<&mut PageDraws>,
+    ) -> Result<Result<Option<(u32, RecordBytes)>, Shed>, ServerError> {
+        // the record validated, unless a look kept that it was, and its live rows counted
+        match (self.fold)(key, Some(record.look()), None)? {
+            // every row live: the record as it lies
+            Some(Folded::AsItLies(live)) => Ok(Ok(Some((live, record.handed_out())))),
+            // a tombstone among its rows, which no merge writes: its live rows copied out once the page
+            // has drawn the copy, which is never larger than the record
+            Some(Folded::Strip) => {
+                if B::COPY_DRAWN_AT_FOLD {
+                    if let Some(draws) = draws {
+                        if let Err(shed) = draws.cover(record.len() as u64).await {
+                            return Ok(Err(shed));
+                        }
+                    }
+                }
+                made_by((self.fold)(key, None, Some(&record))?, key).map(Ok)
+            }
+            // what a fold made, which it never makes of an archived record alone
+            Some(Folded::Made(live, bytes)) => Ok(Ok(Some((live, RecordBytes::from(bytes))))),
+            // no live row
+            None => Ok(Ok(None)),
+        }
     }
 
     /// Fold an archived partition's records into the pieces a page hands out: its records apart,
@@ -5769,6 +5806,150 @@ fn whole(walked: (u32, RecordBytes)) -> Walked {
     // its rows are its one piece's
     let (rows, bytes) = walked;
     (rows, vec![bytes], Vec::new())
+}
+
+/// What a page's merge hands out of a partition, one record of it kept out of a vector of its pieces
+/// ([O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+#[derive(Debug)]
+enum Handed {
+    /// A partition of one record, as a whole one is: its live rows and its bytes
+    Whole(u32, RecordBytes),
+    /// A partition counted and not copied: its live rows alone, and no bytes (O184, O185, O188)
+    Rows(u32),
+    /// A partition of its pieces, as a fold or a cut made them
+    Pieces(Walked),
+}
+
+impl Handed {
+    /// A partition of one record folded whole
+    ///
+    /// # Arguments
+    ///
+    /// * `walked` - Its live rows and its bytes
+    fn whole(walked: (u32, RecordBytes)) -> Self {
+        // its rows are its one record's
+        let (rows, bytes) = walked;
+        Handed::Whole(rows, bytes)
+    }
+
+    /// Its live rows, its first piece, every piece after it, and the live rows of each piece after the
+    /// first: none past the first for a partition whole, and no bytes for one counted
+    fn parts(self) -> (u32, RecordBytes, Vec<RecordBytes>, Vec<u32>) {
+        // one record allocates nothing; pieces give their first apart from the rest
+        match self {
+            Handed::Whole(rows, bytes) => (rows, bytes, Vec::new(), Vec::new()),
+            Handed::Rows(rows) => (rows, RecordBytes::default(), Vec::new(), Vec::new()),
+            Handed::Pieces((rows, mut pieces, piece_rows)) => {
+                let bytes = if pieces.is_empty() { RecordBytes::default() } else { pieces.remove(0) };
+                let more_rows = piece_rows.get(1..).map_or_else(Vec::new, <[u32]>::to_vec);
+                (rows, bytes, pieces, more_rows)
+            }
+        }
+    }
+}
+
+/// How a partition meets what its page has left, judged before anything of it is read or encoded
+/// ([F142](../../../../docs/src/features/split-partitions.md))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// It does not fit what the page has left, and the page ends before it
+    Ends,
+    /// It is handed out whole, as every partition was
+    Whole,
+    /// It is handed out part way, or the page goes on inside it
+    Cut,
+}
+
+/// Judge a partition before a page that may cut one reads it, by reference, so only a partition it
+/// cuts is moved into [`PendingWalk::split`]
+/// ([O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+///
+/// A partition known to hold more than the page has left ends the page before it, once the page has
+/// covered a key. One that fits a page is handed out whole, as every partition was. A sorted one too
+/// large for any page, or one the page goes on inside, is handed out part way. A planned overlay is
+/// known by its own rows and the archive they lie over together, since a page reads and hands out both
+/// ([item 476](../../../../docs/src/appendix/resolved/overlay-judged-with-its-archive.md)).
+///
+/// # Arguments
+///
+/// * `captured` - Its resident capture, if it has one
+/// * `chain` - Where the page's view says its archived records are, if it has any
+/// * `resumed` - Whether the page goes on inside it, as an earlier page handed it out part way
+/// * `sorted` - Whether its table reads sort keys, so its partitions can be cut
+/// * `max_bytes` - The page's bound of bytes
+/// * `held` - The bytes the page holds so far, the dead partitions it read past among them
+/// * `covered` - Whether the page has covered a key yet
+fn page_fit(
+    captured: Option<&Captured>,
+    chain: Option<&ChainEntry>,
+    resumed: bool,
+    sorted: bool,
+    max_bytes: u64,
+    held: u64,
+    covered: bool,
+) -> Fit {
+    // a page goes on inside a partition it cut before
+    if resumed {
+        return Fit::Cut;
+    }
+    // what the page has left of its bytes
+    let left = max_bytes.saturating_sub(held).max(1);
+    // what the partition is known to hold before anything of it is read or encoded: an overlay its own
+    // rows and the archive under them, which its page reads with them (item 476)
+    let known = match (captured, chain) {
+        (Some(Captured::Planned { estimate, overlay: true, .. }), Some(chain)) => {
+            estimate.saturating_add(chain_bytes(chain))
+        }
+        (Some(Captured::Planned { estimate, .. }), _) => *estimate,
+        // a counted partition as its encoded copy would be, so a count's pages end where a page of
+        // rows's do (O184)
+        (Some(Captured::Counted { estimate, .. }), _) => *estimate,
+        (None, Some(chain)) => chain_bytes(chain),
+        _ => return Fit::Whole,
+    };
+    // one that does not fit what the page has left ends the page before it
+    if covered && known > left {
+        return Fit::Ends;
+    }
+    // a sorted one in memory, or archived in more than a record, can be handed out part way; a counted
+    // one holds nothing to cut, and is counted whole however large (O184)
+    let cuts = sorted
+        && match (captured, chain) {
+            (Some(Captured::Planned { .. }), _) => true,
+            (None, Some(chain)) => !chain.is_single(),
+            _ => false,
+        };
+    if known <= max_bytes || !cuts {
+        return Fit::Whole;
+    }
+    Fit::Cut
+}
+
+/// An earlier step's answer for a planned partition that needs no fold, which is the partition's
+/// capture as it stands, as [`PendingWalk::encode_in_steps`] takes it: whole, shared, a shadow, or a row
+/// its step held to its page's filter; any other answer, or none, is given back for the step to take
+/// ([F137](../../../../docs/src/features/encode-steps-together.md),
+/// [O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+///
+/// # Arguments
+///
+/// * `held` - What the earlier step answered for the partition, if it took it
+///
+/// # Errors
+///
+/// Gives `held` back when it is not an answer the merge takes as it stands.
+fn held_capture(held: Option<Option<Captured>>) -> Result<Captured, Option<Option<Captured>>> {
+    // a partition resident no longer, a piece or one to fold is the step's to take
+    match held {
+        Some(Some(
+            answer @ (Captured::Whole { strip: false, .. }
+            | Captured::Shared { .. }
+            | Captured::Shadow
+            | Captured::Dropped { .. }
+            | Captured::Projected { .. }),
+        )) => Ok(answer),
+        other => Err(other),
+    }
 }
 
 #[cfg(test)]
@@ -6984,5 +7165,109 @@ mod split_tests {
         assert!(span_meets(7, order, &sort(1), &sort(2), None, cut.as_ref())?);
         assert!(span_meets(7, order, &sort(30), &sort(40), after.as_ref(), None)?);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{held_capture, page_fit, ArchiveEntry, Captured, ChainEntry, Fit};
+    use uuid::Uuid;
+
+    /// A chain of one record of some bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - The record's bytes
+    fn single(size: usize) -> ChainEntry {
+        ChainEntry::single(ArchiveEntry {
+            key: 7,
+            archive: Uuid::nil(),
+            offset: 0,
+            size,
+        })
+    }
+
+    /// A chain of a base and one piece after it, each of some bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - Each record's bytes
+    fn pieced(size: usize) -> ChainEntry {
+        let mut chain = single(size);
+        chain.pieces.push(ArchiveEntry {
+            key: 7,
+            archive: Uuid::nil(),
+            offset: 4_096,
+            size,
+        });
+        chain
+    }
+
+    /// A planned resident partition of some bytes, over an archive or not
+    ///
+    /// # Arguments
+    ///
+    /// * `estimate` - Its bytes as its table counts them
+    /// * `overlay` - Whether it is new rows over an archive
+    fn planned(estimate: u64, overlay: bool) -> Captured {
+        Captured::Planned {
+            overlay,
+            live: true,
+            estimate,
+        }
+    }
+
+    /// A partition's fit to its page is judged by reference as the page judged it before O189: it ends a
+    /// page that covered a key and has too little left, is handed out whole when it fits or cannot be
+    /// cut, an overlay judged with the archive under it, and is cut only when sorted and too large for
+    /// any page, or when the page goes on inside it
+    /// ([O189](../../../../docs/src/appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows))
+    #[test]
+    fn a_partitions_fit_is_judged_by_reference() {
+        // a page of 10,000 bytes holding 9,000, a key covered: 1,000 left
+        let (max, held) = (10_000, 9_000);
+        // a planned partition that fits, and one that does not, which ends the page
+        assert_eq!(page_fit(Some(&planned(900, false)), None, false, false, max, held, true), Fit::Whole);
+        assert_eq!(page_fit(Some(&planned(1_100, false)), None, false, false, max, held, true), Fit::Ends);
+        // the page's first partition is handed out whatever it holds
+        assert_eq!(page_fit(Some(&planned(1_100, false)), None, false, false, max, held, false), Fit::Whole);
+        // an overlay is known by its own rows and the archive under them (item 476)
+        let under = single(500);
+        assert_eq!(page_fit(Some(&planned(600, true)), Some(&under), false, false, max, held, true), Fit::Ends);
+        assert_eq!(page_fit(Some(&planned(600, false)), Some(&under), false, false, max, held, true), Fit::Whole);
+        // a counted partition as its encoded copy would be, never cut however large (O184)
+        let counted = Captured::Counted { rows: 3, overlay: false, estimate: 50_000 };
+        assert_eq!(page_fit(Some(&counted), None, false, true, max, 0, false), Fit::Whole);
+        assert_eq!(page_fit(Some(&counted), None, false, true, max, held, true), Fit::Ends);
+        // an archived partition by its chain's bytes
+        assert_eq!(page_fit(None, Some(&single(800)), false, false, max, held, true), Fit::Whole);
+        assert_eq!(page_fit(None, Some(&single(1_200)), false, false, max, held, true), Fit::Ends);
+        // too large for any page: cut when sorted and in memory, or archived in more than a record
+        assert_eq!(page_fit(Some(&planned(20_000, false)), None, false, true, max, 0, false), Fit::Cut);
+        assert_eq!(page_fit(Some(&planned(20_000, false)), None, false, false, max, 0, false), Fit::Whole);
+        assert_eq!(page_fit(None, Some(&pieced(15_000)), false, true, max, 0, false), Fit::Cut);
+        assert_eq!(page_fit(None, Some(&single(30_000)), false, true, max, 0, false), Fit::Whole);
+        // a shadow is handed out as it is, and a page going on inside a partition is cut
+        assert_eq!(page_fit(Some(&Captured::Shadow), None, false, true, max, held, true), Fit::Whole);
+        assert_eq!(page_fit(Some(&planned(10, false)), None, true, true, max, 0, true), Fit::Cut);
+    }
+
+    /// A held answer that needs no fold is the partition's capture as it stands, and any other is given
+    /// back for its step to take, as `encode_in_steps` takes each (O189)
+    #[test]
+    fn a_held_answer_is_taken_as_its_step_would_take_it() {
+        // a shadow and a dropped row are taken as they stand
+        assert!(matches!(held_capture(Some(Some(Captured::Shadow))), Ok(Captured::Shadow)));
+        assert!(matches!(
+            held_capture(Some(Some(Captured::Dropped { estimate: 9 }))),
+            Ok(Captured::Dropped { estimate: 9 })
+        ));
+        // no answer, a partition resident no longer, and one still planned are the step's
+        assert!(matches!(held_capture(None), Err(None)));
+        assert!(matches!(held_capture(Some(None)), Err(Some(None))));
+        assert!(matches!(
+            held_capture(Some(Some(planned(5, false)))),
+            Err(Some(Some(Captured::Planned { estimate: 5, .. })))
+        ));
     }
 }

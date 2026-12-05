@@ -38,7 +38,9 @@ over a shard's tablets ([F141](scan-pages-over-tablets.md)).
 
 A scan's page over several tablets may cut (`WalkBounds::cut`), and it judges each partition by what
 is known of it before anything of it is read or encoded: an archived one by its records' bytes, a
-resident one by its table's count of it (`PendingWalk::judge`).
+resident one by its table's count of it (~~`PendingWalk::judge`~~ `page_fit`, which since
+[O189](../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows) judges it by
+reference and moves only a partition it cuts into `PendingWalk::split`).
 
 - **It fits what the page has left**: handed out whole, as every partition was.
 - ~~A resident overlay is judged by its own rows~~ Since [item 476](../appendix/resolved/overlay-judged-with-its-archive.md) **a resident overlay is judged by its

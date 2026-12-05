@@ -42,7 +42,11 @@ no table's learned cost a row can stop being taught. Both are kept, below.
 - **Answers past the first wait in key order** (`PendingWalk::encoded`) for the merge to reach their
   partitions. There each is handled as its own step's answer would have been: a whole or shared one
   handed out, an overlay folded over its archive as the map holds it then, one resident no longer read
-  from its archive as the map holds it then.
+  from its archive as the map holds it then. Since
+  [O189](../appendix/optimizations.md#o189-a-scan-pages-merge-costs-more-a-partition-than-its-work-on-its-rows),
+  an answer that needs no fold (whole, shared, a shadow, or a row held to the page's filter) is taken
+  as it stands (`held_capture`), with no step's future made for it; the rest go through
+  `encode_in_steps` as before. The answers' deque is reserved for a step's answers at once.
 
 ### The shard's step
 

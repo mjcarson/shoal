@@ -1145,8 +1145,8 @@ nothing refused a cluster whose policy names admins.
 
 ### 479. An aggregate's page over a tablet past its answer bound ends there, as if its answer were full
 
-`PageTask::walk_span` and the `read.full` arm after it (`shoal-core/src/server/shard/scan.rs`); `PendingWalk::judge`
-(`shoal-core/src/server/tables/walk.rs`)
+`PageTask::walk_span` and the `read.full` arm after it (`shoal-core/src/server/shard/scan.rs`); `page_fit`
+(`shoal-core/src/server/tables/walk.rs`, ~~`PendingWalk::judge`~~ before O189)
 
 **Low: a page ended early and named for a bound it has nothing of, never a wrong total.**
 
@@ -1155,7 +1155,7 @@ nothing refused a cluster whose policy names admins.
   walk is sized by the whole answer bound, 1 MiB by default
   ([O204](optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)).
 - **How the walk ends.** A walk over several tablets may cut a partition ([F142](../features/split-partitions.md)). Its
-  next partition, if it does not fit what the walk has left, ends it `full` (`Split::Ends`). A counted partition is
+  next partition, if it does not fit what the walk has left, ends it `full` (`Fit::Ends`, ~~`Split::Ends`~~ before O189). A counted partition is
   judged so too, a resident one at its estimate (O184) and an archived one at its records' bytes, so a count's pages
   end where a page of rows's would.
 - **How the page ends.** The page takes a full walk as its answer having no room. It ends `ScanEnded::AnswerBytes`
